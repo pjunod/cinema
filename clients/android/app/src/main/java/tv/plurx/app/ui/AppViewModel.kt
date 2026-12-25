@@ -4,9 +4,11 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -17,6 +19,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import retrofit2.HttpException
+import java.io.IOException
 import java.net.URI
 import tv.plurx.app.data.ItemAnnotations
 import tv.plurx.app.data.Picture
@@ -40,6 +43,9 @@ import tv.plurx.app.data.User
 import tv.plurx.app.data.ViewerPreferences
 import tv.plurx.app.data.CreateSessionReq
 import tv.plurx.app.data.Decision
+import tv.plurx.app.data.ClusterFailover
+import tv.plurx.app.data.ClusterNode
+import tv.plurx.app.data.DiscoveredCluster
 import tv.plurx.app.data.DiscoveredServer
 import tv.plurx.app.data.Features
 import tv.plurx.app.data.HlsStart
@@ -58,6 +64,18 @@ import tv.plurx.app.data.SharedDecisionClient
 import tv.plurx.app.data.SharedPlaybackSubject
 import tv.plurx.app.data.PlurxApi
 import tv.plurx.app.data.parseRefusal
+import tv.plurx.app.data.BingeFrom
+import tv.plurx.app.data.BingeFromBody
+import tv.plurx.app.data.BingeOverview
+import tv.plurx.app.data.BingePerson
+import tv.plurx.app.data.BingeRailCard
+import tv.plurx.app.data.BingeReadOrder
+import tv.plurx.app.data.BingeStartBody
+import tv.plurx.app.data.BingeStatus
+import tv.plurx.app.data.BingeViewer
+import tv.plurx.app.data.bingeQuietRefusal
+import tv.plurx.app.data.bingeRailCards
+import tv.plurx.app.data.bingeRefusal
 import tv.plurx.app.player.PlaybackClientLog
 import tv.plurx.app.player.postPlaybackClientLog
 import tv.plurx.app.player.normalizedPlaybackMethod
@@ -71,6 +89,7 @@ import tv.plurx.app.data.Session
 import tv.plurx.app.data.ServerDiscovery
 import tv.plurx.app.data.Server
 import tv.plurx.app.data.SettingsStore
+import tv.plurx.app.data.sameCluster
 import tv.plurx.app.data.MediaFileDto
 import tv.plurx.app.data.shouldFallBackToLegacyDecision
 import tv.plurx.app.data.offline.OfflineBook
@@ -100,6 +119,8 @@ data class HomeState(
     val libraryItems: Map<Long, List<Item>> = emptyMap(),
     /** The reader's custom-tags Home layout; null until it lands or when the server has none. */
     val homeRows: HomeRows? = null,
+    /** The Binging rail; null when the person has no plan or invitation, or binge is off or failed. */
+    val binging: BingeHome? = null,
     val loading: Boolean = true,
     val error: String? = null,
 ) {
@@ -115,7 +136,25 @@ internal data class PlaybackDecision(
     val capabilities: CapabilitySnapshot,
 )
 
+/** What a cluster's public identity endpoint said about its picker row. */
+data class ClusterFacts(val name: String?, val presentsNodes: Boolean)
+
 data class PlaybackTarget(val itemId: Long, val fileId: Long, val startMs: Long = 0)
+
+/**
+ * The episode after the one that ended, whether or not its file is here: the
+ * Up next card names it either way. `playback` is null when there is nothing
+ * to play (offloaded, missing, not yet downloaded).
+ */
+data class UpNextTarget(val episode: Item, val showId: Long?, val playback: PlaybackTarget?)
+
+/** What the Home rail draws: the overview, the show items its cards open, and the names invitations carry. */
+data class BingeHome(
+    val overview: BingeOverview,
+    val cards: List<BingeRailCard>,
+    val shows: Map<Long, Item>,
+    val people: List<BingePerson>,
+)
 
 data class EpisodePlaybackTarget(val episode: Item, val playback: PlaybackTarget)
 
@@ -147,6 +186,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     val serverDiscovery = serverBrowser.state
 
+    /** By cluster id. Nodes are shown, and can be pinned, only while the server
+     *  presents them. */
+    private val _clusterFacts = MutableStateFlow<Map<String, ClusterFacts>>(emptyMap())
+    val clusterFacts: StateFlow<Map<String, ClusterFacts>> = _clusterFacts.asStateFlow()
+
+    /** Node labels learned while signed in, kept for the picker after leaving a
+     *  server. In memory only: the saved copy goes with the server. */
+    private val knownNodes = mutableMapOf<String, List<ClusterNode>>()
+
+    /** By cluster id: the addresses a signed-in session has used or been given.
+     *  Kept like [knownNodes], and tried before anything merely discovered. */
+    private val heldOrigins = mutableMapOf<String, List<String>>()
+
     private val _home = MutableStateFlow(HomeState())
     val home: StateFlow<HomeState> = _home.asStateFlow()
 
@@ -165,7 +217,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     val offlineRecords = OfflineDownloads.records
     val offlineBookRecords = OfflineBooks.records
 
+    /** The node serving this session. It moves when another node of the same
+     *  cluster takes over; [identityOrigin] does not. */
     var origin: String = ""
+        private set
+    /** Keys what is stored for this account, and the identity of the screens
+     *  that show it, so a change of node neither loses nor rebuilds them. */
+    var identityOrigin: String = ""
         private set
     var username: String? = null
         private set
@@ -191,10 +249,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var homeJob: Job? = null
     private var featuresJob: Job? = null
 
+    private val originMoves = Session.observeOriginMoves {
+        // Whatever read noticed the move is on a network thread.
+        viewModelScope.launch { followOrigin() }
+    }
+
+    override fun onCleared() {
+        Session.removeOriginMoveObserver(originMoves)
+        super.onCleared()
+    }
+
     init {
         viewModelScope.launch {
             val saved = settings.flow.first()
-            origin = saved.origin
+            val pin = saved.cluster.pinInForce
+            origin = if (saved.origin.isBlank()) "" else pin?.url ?: saved.origin
+            identityOrigin = saved.identityOrigin
             username = saved.username
             currentUserId = saved.userId
             serverInstanceId = saved.instanceId
@@ -221,7 +291,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
             when {
                 saved.origin.isNotBlank() && saved.token != null -> {
-                    bindOrigin(saved.origin, saved.token)
+                    // Until this launch has read the node list itself, the
+                    // saved one stands in: a read that cannot reach the last
+                    // origin that worked tries those nodes in order.
+                    bindOrigin(origin, saved.token)
+                    installSavedCluster(saved)
                     // A persisted bearer is enough to restore the app shell.
                     // Reachability is not: after Android reclaimed the process,
                     // waiting here left a resumed app on the otherwise-empty
@@ -229,38 +303,34 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     // the server was asleep. Paint Home immediately and let its
                     // existing error + refresh surface own transport failures.
                     _phase.value = Phase.Ready
+                    // Ask the saved address who it is before Home does. If it
+                    // has been given to another server, that one's refusal must
+                    // not sign this account out.
+                    withContext(Dispatchers.IO) { ClusterFailover.reach() }
+                    if (Session.token != saved.token) return@launch
+                    followOrigin()
                     loadHome()
-                    // Four attempts against a 20 s connect timeout, twice over
-                    // if rediscovery finds a candidate, can still hold recovery
-                    // for well over a minute on a TV whose network is coming up.
-                    // Bound the background check even though it no longer gates
-                    // first paint.
+                    // Several unavailable nodes, asked for up to four seconds
+                    // each, can hold recovery for most of a minute on a TV
+                    // whose network is coming up. Bound the background check
+                    // even though it no longer gates first paint.
                     val validation = withTimeoutOrNull(LAUNCH_VALIDATION_TIMEOUT_MS) {
-                        var result = validateSavedSession { api().me() }
+                        var result = validateSavedSession(attempts = 2) { api().me() }
                         if (result == SavedSessionValidation.ServerUnavailable) {
-                            val recovered = rediscoverSavedServer(saved.instanceId, saved.origin)
-                            if (recovered != null) {
-                                bindOrigin(recovered.origin, saved.token)
-                                serverName = recovered.info.name
-                                serverHostname = null
-                                Session.displayModeMatch = recovered.info.display_mode_match
-                                Session.displayAwareAuto = recovered.info.playback_display_aware_auto
-                                Session.autoAbr = recovered.info.playback_auto_abr
-                                Session.displayAwareAutoProtocol = recovered.info.display_aware_auto_protocol
-                                Session.decoderCompactionContract = recovered.info.decoder_compaction_contract
-                                Session.capabilityFeatures = recovered.info.capability_features
-                                settings.saveServerIdentity(
-                                    recovered.origin,
-                                    recovered.info.instance_id,
-                                )
-                                result = validateSavedSession { api().me() }
-                            }
+                            // None of the saved nodes answered. Look for the
+                            // cluster on this network, then try once more.
+                            rediscoverSavedServer()
+                            result = validateSavedSession { api().me() }
                         }
                         result
                     } ?: SavedSessionValidation.ServerUnavailable
+                    // A sign-out or another server chosen meanwhile wins.
+                    if (Session.token != saved.token) return@launch
+                    followOrigin()
                     when (validation) {
                         is SavedSessionValidation.Authenticated -> {
                             if (currentUserId != validation.user.id) invalidateLibraryPager()
+                            bingeRetire()
                             currentUser = validation.user
                             currentUserId = validation.user.id
                             settings.saveSession(
@@ -300,8 +370,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
                 saved.origin.isNotBlank() -> {
-                    Session.origin = saved.origin
-                    api = Net.api(saved.origin)
+                    bindOrigin(origin, null)
+                    installSavedCluster(saved)
                     _phase.value = Phase.NeedLogin
                 }
                 else -> _phase.value = Phase.NeedServer
@@ -325,12 +395,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun connect(server: DiscoveredServer) {
+    /**
+     * Connect to a picker row. The row is the cluster, so any of its nodes will
+     * do: each is asked, without credentials, until one answers with the row's
+     * cluster id, addresses already signed in through first. Naming a [node]
+     * instead pins the saved server to it, and choosing the row again unpins it.
+     */
+    fun connect(cluster: DiscoveredCluster, node: DiscoveredServer? = null) {
         _authError.value = null
         _busy.value = true
         viewModelScope.launch {
             try {
-                connectToOrigin(serverBrowser.resolve(server))
+                connectToAnyNode(cluster, node)
             } catch (e: Exception) {
                 _authError.value = e.message
                     ?: "The discovered server stopped responding. Try scanning again."
@@ -340,6 +416,57 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private suspend fun connectToAnyNode(cluster: DiscoveredCluster, node: DiscoveredServer?) {
+        var failure: Exception? = null
+        for (candidate in if (node == null) cluster.connectionOrder(heldFor(cluster.clusterId)) else listOf(node)) {
+            try {
+                val address = serverBrowser.resolve(candidate)
+                val expected = cluster.clusterId
+                if (expected != null && !sameCluster(expected, probe(address)?.instance_id)) {
+                    val name = if (node == null) clusterTitle(cluster) else nodeLabel(cluster, node)
+                    throw IOException("Couldn't reach $name")
+                }
+                connectToOrigin(address, expected, node?.let { nodeLabel(cluster, it) })
+                return
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (e: Exception) {
+                failure = e
+            }
+        }
+        throw failure ?: IOException("The discovered server stopped responding.")
+    }
+
+    private suspend fun probe(address: String): Server? =
+        withContext(Dispatchers.IO) { Net.probeServer(address) }
+
+    /** Learn a row's server name and whether its nodes may be shown: one public
+     *  request per cluster, to the first node that answers. */
+    suspend fun describe(cluster: DiscoveredCluster) {
+        val clusterId = cluster.clusterId ?: return
+        if (clusterId in _clusterFacts.value) return
+        for (node in cluster.connectionOrder(heldFor(clusterId))) {
+            val address = catchingUnlessCancelled { serverBrowser.resolve(node) }.getOrNull() ?: continue
+            val info = probe(address) ?: continue
+            if (!sameCluster(clusterId, info.instance_id)) continue
+            _clusterFacts.value += clusterId to ClusterFacts(info.name, info.present_nodes)
+            return
+        }
+    }
+
+    fun clusterTitle(cluster: DiscoveredCluster): String =
+        cluster.clusterId?.let { _clusterFacts.value[it] }?.name?.trim()?.takeIf { it.isNotEmpty() }
+            ?: cluster.fallbackTitle
+
+    /** The cluster's own label for a node, when an earlier sign-in learned one
+     *  for its address, before its discovered name. */
+    fun nodeLabel(cluster: DiscoveredCluster, node: DiscoveredServer): String {
+        val host = node.address?.let(ClusterNode::hostLabel)
+        return knownNodes[cluster.clusterId.orEmpty()]
+            ?.firstOrNull { host != null && ClusterNode.hostLabel(it.url) == host }?.label
+            ?: node.nodeLabel
+    }
+
     fun startServerDiscovery() = serverBrowser.start()
 
     fun stopServerDiscovery() = serverBrowser.stop()
@@ -347,6 +474,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun restartServerDiscovery() {
         serverBrowser.stop()
         serverBrowser.clear()
+        _clusterFacts.value = emptyMap()
         viewModelScope.launch {
             delay(350)
             if (_phase.value == Phase.NeedServer) serverBrowser.start()
@@ -358,13 +486,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _busy.value = true
         viewModelScope.launch {
             try {
+                // A login is never retried at another node, so first find one
+                // that answers. The password goes only to the chosen address or
+                // a node on this cluster's own list, never to a discovered one.
+                if (!reachChosenCluster()) throw IOException("No node answered")
                 val resp = api().login(LoginReq(username = user.trim(), password = pass))
                 invalidateLibraryPager()
+                bingeRetire()
                 Session.token = resp.token
                 currentUser = resp.user
                 currentUserId = resp.user.id
                 username = resp.user.username
                 settings.saveSession(origin, resp.token, resp.user.username, resp.user.id)
+                hold(serverInstanceId, listOf(origin) + heldFor(serverInstanceId))
                 _phase.value = Phase.Ready
                 // An expired saved login did not pass through connect, so its
                 // capability bootstrap is empty. Refresh after first paint;
@@ -375,6 +509,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 loadHome()
                 resumeOfflineProfile()
                 syncOfflineProgress()
+            } catch (_: IOException) {
+                val pin = Session.pinnedNode()
+                _authError.value = if (pin == null) "Couldn't reach ${serverName ?: origin}. Check this network and the server."
+                else "Couldn't reach ${pin.label}, the node this server is pinned to. Try again, or choose the server itself to use any node."
             } catch (_: Exception) {
                 _authError.value = "Wrong username or password"
             } finally {
@@ -408,6 +546,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         val rows = catchingUnlessCancelled { api().homeRows() }.getOrNull()
                         if (rows != null) _home.value = _home.value.copy(homeRows = rows)
                     }
+                    // The Binging rail, the same way: a failure is no rail.
+                    launch { refreshBinging() }
                     // The reader's lists never cost Home its load.
                     val watchlist = async { catchingUnlessCancelled { api().list("watchlist").items }.getOrDefault(emptyList()) }
                     val favorites = async { catchingUnlessCancelled { api().list("favorite").items }.getOrDefault(emptyList()) }
@@ -472,6 +612,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         currentUser = null
         currentUserId = null
         _home.value = HomeState()
+        bingeRetire()
         _features.value = Features()
         _authError.value = message
         _phase.value = Phase.NeedLogin
@@ -482,6 +623,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun logoutAndRemoveDownloads() = logout(removeDownloads = true)
 
     private fun logout(removeDownloads: Boolean) {
+        // Until this is over the session keeps its node, so a different origin
+        // below can only be a different sign-in.
+        val originHold = Session.holdOrigin()
         viewModelScope.launch {
             val instance = serverInstanceId
             val user = currentUserId
@@ -525,6 +669,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     currentUser = null
                     currentUserId = null
                     _home.value = HomeState()
+                    bingeRetire()
                     _features.value = Features()
                     _authError.value = if (confirmed) {
                         "Sign-out was confirmed by the server."
@@ -544,7 +689,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
             cancellation?.let { throw it }
-        }
+        }.invokeOnCompletion { originHold.close() }
     }
 
     /**
@@ -557,6 +702,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         invalidateLibraryPager()
         OfflineBooks.interruptProfile(serverInstanceId, currentUserId)
         Session.token = null
+        Session.configureCluster(null)
         Session.displayModeMatch = false
         Session.displayAwareAuto = false
         Session.autoAbr = false
@@ -566,7 +712,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         currentUser = null
         currentUserId = null
         serverInstanceId = null
+        identityOrigin = ""
         _home.value = HomeState()
+        bingeRetire()
         _features.value = Features()
         viewModelScope.launch { settings.clearServer() }
         _phase.value = Phase.NeedServer
@@ -818,14 +966,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         sort: String,
         presence: tv.plurx.app.data.LibraryPresence = tv.plurx.app.data.LibraryPresence.Disk,
     ): LibraryPager {
-        val profile = LibraryPagerProfile(Session.origin, serverInstanceId, currentUserId, Session.token)
+        val profile = LibraryPagerProfile(identityOrigin, serverInstanceId, currentUserId, Session.token)
         val active = activeLibraryPager
         if (active != null && activeLibraryPagerProfile == profile && active.ids == ids && active.sort == sort && activeLibraryPresence == presence) {
             return active
         }
         invalidateLibraryPager()
         // Never let an in-flight page borrow the next profile's global bearer.
-        val boundApi = profile.token?.let { Net.api(profile.origin, Net.profileClient(it)) }
+        val boundApi = profile.token?.let { Net.api(Session.origin, Net.profileClient(it)) }
         return LibraryPager(ids, sort, viewModelScope) { id, offset, order ->
             if (activeLibraryPagerProfile != profile) throw CancellationException("Library profile changed")
             val source = boundApi ?: error("Sign in to load this library")
@@ -992,7 +1140,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         api().markUnwatched(itemId).updated
     }
 
-    suspend fun nextEpisode(itemId: Long): PlaybackTarget? {
+    suspend fun nextEpisode(itemId: Long): PlaybackTarget? = upNext(itemId)?.playback
+
+    /** The episode after [itemId] in its show, with its file when it has one; null at the end or for a non-episode. */
+    suspend fun upNext(itemId: Long): UpNextTarget? {
         val current = itemDetail(itemId)
         if (current.item.kind != "episode") return null
         val season = current.ancestors.lastOrNull() ?: return null
@@ -1015,8 +1166,173 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
         val item = next ?: return null
         val detail = itemDetail(item.id)
-        val file = detail.files.firstOrNull { it.available } ?: return null
-        return PlaybackTarget(item.id, file.id)
+        val file = detail.files.firstOrNull { it.available }
+        return UpNextTarget(detail.item, show?.id, file?.let { PlaybackTarget(detail.item.id, it.id) })
+    }
+
+    /** Re-read the card's episode: its file may have landed since. */
+    suspend fun upNextRefresh(target: UpNextTarget): UpNextTarget {
+        val detail = itemDetail(target.episode.id)
+        val file = detail.files.firstOrNull { it.available }
+        return target.copy(episode = detail.item, playback = file?.let { PlaybackTarget(detail.item.id, it.id) })
+    }
+
+    // ---- binge plans (PIPELINE-CONTRACT-BINGE.md, "Screens") ----------------
+    //
+    // Thin calls; every decision is in data/Binge.kt. A read never throws to
+    // a screen: a failure keeps the last answer (null when there is none), and
+    // 404 or 409 `no_external_ids` is an answer with `supported = false`, so
+    // nothing here ever holds up a page or playback. A write throws the
+    // refusal it got, as a `RefusalException` when the server explained it.
+
+    //
+    // Binge answers belong to one person on one server: every cache lives in
+    // a [BingeCaches] keyed by both, so a read made for one account can never
+    // be shown to the next (an answer arriving after the switch is dropped),
+    // and [bingeRetire] empties it on every sign-out and sign-in.
+    //
+    // Reads of one show are sequenced, and the overview's likewise: an answer
+    // overtaken by a newer read of the same thing (a slow poll finishing after
+    // a write's re-read) is neither cached nor drawn.
+
+    private class BingeCaches(val owner: String) {
+        val shows = java.util.concurrent.ConcurrentHashMap<Long, BingeStatus>()
+        val showItems = java.util.concurrent.ConcurrentHashMap<Long, Item>()
+        @Volatile var people: Pair<Long, List<BingePerson>>? = null
+        val showReads = BingeReadOrder<Long>()
+        val overviewReads = BingeReadOrder<Unit>()
+    }
+
+    @Volatile private var bingeCaches = BingeCaches("")
+
+    private val bingeOwner: String get() = "${Session.origin}|${currentUserId ?: currentUser?.id}"
+
+    /** The current person's caches; a new, empty set when the person changed. */
+    private fun bingeCaches(): BingeCaches {
+        val owner = bingeOwner
+        val caches = bingeCaches
+        if (caches.owner == owner) return caches
+        return synchronized(this) {
+            bingeCaches.takeIf { it.owner == owner } ?: BingeCaches(owner).also { bingeCaches = it }
+        }
+    }
+
+    /** Forget every binge answer: sign-out, sign-in and account switch. */
+    internal fun bingeRetire() {
+        bingeCaches = BingeCaches("")
+        _home.value = _home.value.copy(binging = null)
+    }
+
+    /** The viewer the binge model derives roles for. */
+    internal val bingeViewer: BingeViewer
+        get() = BingeViewer(currentUserId ?: currentUser?.id, currentUser?.is_admin == true)
+
+    /** The last answer for a show, or null. */
+    internal fun bingeCached(showId: Long): BingeStatus? = bingeCaches().shows[showId]
+
+    /**
+     * The show's binge read. Null when there is nothing to draw: the read
+     * failed with no earlier answer, it was overtaken by a newer read of the
+     * same show, or the person changed while it was in flight.
+     */
+    internal suspend fun bingeShow(showId: Long): BingeStatus? {
+        val caches = bingeCaches()
+        val seq = caches.showReads.issue(showId)
+        val answer = try {
+            api().bingeShow(showId)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (e: Exception) {
+            if (bingeQuietRefusal(e)) BingeStatus(supported = false, reason = "no_show")
+            else return caches.shows[showId].takeIf { caches === bingeCaches() && !caches.showReads.overtaken(showId, seq) }
+        }
+        return bingeApplyShow(caches, showId, seq, answer)
+    }
+
+    /** Cache [answer] unless a newer read of the show already landed or the person changed. */
+    private fun bingeApplyShow(caches: BingeCaches, showId: Long, seq: Long, answer: BingeStatus): BingeStatus? = synchronized(caches) {
+        if (caches !== bingeCaches || caches.owner != bingeOwner) return null
+        if (!caches.showReads.land(showId, seq)) return null
+        caches.shows[showId] = answer
+        answer
+    }
+
+    /** Who the caller may invite, read at most every five minutes; the last list (or none) when it fails. */
+    internal suspend fun bingePeople(): List<BingePerson> {
+        val caches = bingeCaches()
+        val now = System.currentTimeMillis()
+        caches.people?.takeIf { now - it.first < 300_000L }?.let { return it.second }
+        val people = catchingUnlessCancelled { api().bingePeople() }.getOrNull()
+            ?.takeIf { it.supported }?.people ?: return caches.people?.second.orEmpty()
+        if (caches !== bingeCaches) return emptyList()
+        caches.people = now to people
+        return people
+    }
+
+    private suspend fun <T> bingeWrite(block: suspend () -> T): T = try {
+        block()
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (e: Exception) {
+        throw bingeRefusal(e)
+    }
+
+    internal suspend fun bingeStart(showId: Long, from: BingeFrom?, invite: List<Long>) =
+        bingeWrite { api().bingeStart(showId, BingeStartBody(from, invite)) }
+    internal suspend fun bingeJoin(showId: Long, from: BingeFrom?) = bingeWrite { api().bingeJoin(showId, BingeFromBody(from)) }
+    internal suspend fun bingeLeave(showId: Long) = bingeWrite { api().bingeLeave(showId) }
+    internal suspend fun bingeEnd(showId: Long) = bingeWrite { api().bingeEnd(showId) }
+    internal suspend fun bingeSkip(episodeId: Long) = bingeWrite { api().bingeSkip(episodeId) }
+    internal suspend fun bingeUnskip(episodeId: Long) = bingeWrite { api().bingeUnskip(episodeId) }
+    internal suspend fun bingeAccept(invitationId: String, from: BingeFrom?) =
+        bingeWrite { api().bingeAccept(invitationId, BingeFromBody(from)) }
+    internal suspend fun bingeDecline(invitationId: String) = bingeWrite { api().bingeDecline(invitationId) }
+    internal suspend fun bingeTakeBack(invitationId: String) = bingeWrite {
+        val answer = api().bingeTakeBack(invitationId)
+        if (!answer.isSuccessful) throw HttpException(answer)
+    }
+
+    /**
+     * Re-read the Binging rail into [home]. A failure keeps what is drawn; a
+     * `supported = false` answer, or no plan and no invitation, draws none.
+     * A show's title and poster are read once per app run, not every poll.
+     */
+    internal suspend fun refreshBinging() {
+        val caches = bingeCaches()
+        val seq = caches.overviewReads.issue(Unit)
+        val overview = try {
+            api().bingeOverview()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return
+        }
+        val cards = bingeRailCards(overview)
+        // Draw only the newest overview, and only for the person it was read for.
+        fun current() = caches === bingeCaches && caches.owner == bingeOwner && caches.overviewReads.land(Unit, seq)
+        if (cards.isEmpty()) {
+            synchronized(caches) {
+                if (!current()) return
+                _home.value = _home.value.copy(binging = null)
+            }
+            return
+        }
+        val shows = coroutineScope {
+            cards.map { it.show }.distinct().take(24).map { id ->
+                async {
+                    caches.showItems[id]?.let { return@async id to it }
+                    val item = catchingUnlessCancelled { itemDetail(id).item }.getOrNull() ?: return@async null
+                    caches.showItems[id] = item
+                    id to item
+                }
+            }.awaitAll().filterNotNull().toMap()
+        }
+        val people = if (overview.local.invitations.isNotEmpty()) bingePeople() else emptyList()
+        val drawn = cards.filter { it.show in shows }
+        synchronized(caches) {
+            if (!current()) return
+            _home.value = _home.value.copy(binging = if (drawn.isEmpty()) null else BingeHome(overview, drawn, shows, people))
+        }
     }
 
     suspend fun seriesPlayback(detail: ItemDetail): EpisodePlaybackTarget? = when (detail.item.kind) {
@@ -1178,41 +1494,97 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch { reportProgress(itemId, positionMs, durationMs, method) }
     }
 
-    private suspend fun connectToOrigin(normalized: String) {
+    private suspend fun connectToOrigin(normalized: String, expecting: String? = null, pinLabel: String? = null) {
         invalidateLibraryPager()
         // In memory and on disk, the token travels with the origin: this
         // server has not authenticated us yet, so nothing may be sent as if
         // it had.
         Session.token = null
+        Session.configureCluster(null)
         currentUser = null
         Session.origin = normalized
         val candidate = Net.api(normalized)
         val info = candidate.server()
+        if (expecting != null && !sameCluster(expecting, info.instance_id)) throw IOException("Another server answered")
         origin = normalized
         api = candidate
-        serverName = info.name
+        adoptServerFacts(info)
         serverHostname = null
+        if (identityOrigin.isEmpty() || !sameCluster(serverInstanceId, info.instance_id)) identityOrigin = normalized
         serverInstanceId = info.instance_id
-        Session.displayModeMatch = info.display_mode_match
-        Session.displayAwareAuto = info.playback_display_aware_auto
-        Session.autoAbr = info.playback_auto_abr
-        Session.displayAwareAutoProtocol = info.display_aware_auto_protocol
-        Session.decoderCompactionContract = info.decoder_compaction_contract
-        Session.capabilityFeatures = info.capability_features
-        settings.saveOrigin(normalized, info.instance_id)
+        // Only a server that presents its nodes can be pinned to one.
+        val pin = pinLabel?.takeIf { info.present_nodes }?.let { ClusterNode(normalized, it) }
+        Session.configureCluster(info.instance_id, identityOrigin)
+        Session.configureNodeOrigins(heldFor(info.instance_id), normalized)
+        Session.pin(pin)
+        settings.saveOrigin(normalized, info.instance_id, info.present_nodes, pin)
         _phase.value = Phase.NeedLogin
     }
 
     private fun bindOrigin(value: String, token: String?) {
         invalidateLibraryPager()
         origin = value
+        // Named before the token is there to be sent.
+        Session.token = null
         Session.origin = value
+        Session.configureCluster(serverInstanceId, identityOrigin)
         Session.token = token
         api = Net.api(value)
     }
 
+    /** The saved pin and node list, once [bindOrigin] has named the cluster. */
+    private fun installSavedCluster(saved: SettingsStore.Saved) {
+        val nodes = saved.cluster.nodes
+        Session.pin(saved.cluster.pinInForce)
+        Session.configureNodeOrigins(nodes.map { it.url }, origin)
+        if (saved.token != null) hold(saved.instanceId, listOf(origin) + nodes.map { it.url })
+    }
+
+    private fun heldFor(clusterId: String?): List<String> = heldOrigins[clusterId.orEmpty().lowercase()].orEmpty()
+
+    private fun hold(clusterId: String?, origins: List<String>) {
+        if (clusterId.isNullOrEmpty()) return
+        heldOrigins[clusterId.lowercase()] = origins.mapNotNull { Session.canonicalOrigin(it) }.distinct()
+            .take(ClusterNode.MAXIMUM_COUNT + 1)
+    }
+
+    private fun adoptServerFacts(info: Server) {
+        serverName = info.name
+        Session.displayModeMatch = info.display_mode_match
+        Session.displayAwareAuto = info.playback_display_aware_auto
+        Session.autoAbr = info.playback_auto_abr
+        Session.displayAwareAutoProtocol = info.display_aware_auto_protocol
+        Session.decoderCompactionContract = info.decoder_compaction_contract
+        Session.capabilityFeatures = info.capability_features
+    }
+
+    /** Another verified node took over this session ([Session.moveOrigin]). */
+    private fun followOrigin() {
+        val current = Session.origin
+        // Leaving the server forgets its id, and any move still on its way here.
+        if (serverInstanceId.isNullOrEmpty() || current.isEmpty() || current == origin) return
+        origin = current
+        api = Net.api(current)
+        viewModelScope.launch {
+            settings.recordWorkingOrigin(current)
+            if (_phase.value == Phase.Ready) backfillServerIdentity()
+        }
+    }
+
+    /** Whether the chosen address or a node on the cluster's list answers,
+     *  moving to it. A server that named no id is used as it is. */
+    private suspend fun reachChosenCluster(): Boolean {
+        if (Session.clusterId() == null) return true
+        val reached = withContext(Dispatchers.IO) { ClusterFailover.reach() }
+        followOrigin()
+        return reached
+    }
+
     /**
-     * Find the saved server again after its address moved.
+     * Find the saved cluster again after its addresses moved, and move the
+     * session to the first service that proves to be it. A pinned server has
+     * one address, so there is nothing to look for. Not for a login: see
+     * [ClusterFailover.reach].
      *
      * `availableServers()` starts NSD to do it. Whoever starts multicast
      * discovery owns stopping it, and this path is not the connect screen — no
@@ -1220,24 +1592,29 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * browser resolving for the rest of the process's life. The `finally` is
      * the whole point of the function's shape.
      */
-    private suspend fun rediscoverSavedServer(
-        expectedInstanceId: String?,
-        savedOrigin: String,
-    ): RecoveredServer? = try {
-        var found: RecoveredServer? = null
-        for (candidate in serverBrowser.availableServers()) {
-            val candidateOrigin = catchingUnlessCancelled { serverBrowser.resolve(candidate) }.getOrNull()
-                ?: continue
-            val info = catchingUnlessCancelled { Net.api(candidateOrigin).server() }.getOrNull()
-                ?: continue
-            if (matchesSavedServer(info.instance_id, expectedInstanceId, savedOrigin)) {
-                found = RecoveredServer(candidateOrigin, info)
-                break
+    private suspend fun rediscoverSavedServer(): Boolean {
+        if (Session.pinnedNode() != null) return false
+        try {
+            val expected = serverInstanceId
+            for (candidate in DiscoveredCluster.recoveryOrder(serverBrowser.availableServers(expected), expected)) {
+                val address = catchingUnlessCancelled { serverBrowser.resolve(candidate) }.getOrNull()
+                    ?: continue
+                if (expected.isNullOrEmpty()) {
+                    // Saved before servers had an id: its host name says which.
+                    val id = probe(address)?.instance_id ?: continue
+                    if (!matchesSavedServer(id, null, origin)) continue
+                    serverInstanceId = id
+                    Session.configureCluster(id, identityOrigin)
+                }
+                if (withContext(Dispatchers.IO) { ClusterFailover.adopt(address) }) {
+                    followOrigin()
+                    return true
+                }
             }
+            return false
+        } finally {
+            serverBrowser.stop()
         }
-        found
-    } finally {
-        serverBrowser.stop()
     }
 
     private suspend fun backfillServerIdentity() {
@@ -1246,35 +1623,59 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             authorization = Session::playbackAuthorization,
             fetch = { api().server() },
             apply = { info ->
+                val known = serverInstanceId
+                // An address that now names another server says nothing about
+                // this one.
+                if (!known.isNullOrEmpty() && !sameCluster(known, info.instance_id)) return@refreshAuthenticatedServerInfo
                 val node = catchingUnlessCancelled { api().serverNode() }.getOrNull()
+                if (known != info.instance_id) invalidateLibraryPager()
+                serverInstanceId = info.instance_id
+                adoptServerFacts(info)
                 serverName = node?.display_name ?: info.name
                 serverHostname = node?.hostname
-                if (serverInstanceId != info.instance_id) invalidateLibraryPager()
-                serverInstanceId = info.instance_id
-                Session.displayModeMatch = info.display_mode_match
-                Session.displayAwareAuto = info.playback_display_aware_auto
-                Session.autoAbr = info.playback_auto_abr
-                Session.displayAwareAutoProtocol = info.display_aware_auto_protocol
-                Session.decoderCompactionContract = info.decoder_compaction_contract
-                Session.capabilityFeatures = info.capability_features
+                Session.configureCluster(info.instance_id, identityOrigin)
                 settings.saveServerIdentity(expectedOrigin, info.instance_id, expectedOrigin = expectedOrigin)
+                // The server's switch decides whether a stored pin is in force.
+                val pin = settings.savePresentNodes(info.present_nodes)
+                // One that moves the session is asked who it is first.
+                if (pin != null && pin != Session.pinnedNode()) withContext(Dispatchers.IO) { ClusterFailover.prove(pin.url) }
+                if (Session.token == null) return@refreshAuthenticatedServerInfo
+                Session.pin(pin)
+                followOrigin()
                 refreshClusterIngress()
             },
         )
     }
 
     /**
-     * Ask the server which other ingresses may serve this household's media.
+     * Ask the server which nodes may serve this session, and remember them for
+     * a launch when this one is down.
      *
      * Signed-in only, and deliberately not part of `/server`: that endpoint is
      * how an unknown candidate is identified before anyone has decided to
      * trust it, so it is probed without a credential and must not carry the
-     * cluster's addresses. A single-node server answers with an empty list and
-     * everything below simply never fires.
+     * cluster's addresses. The request carries the token, so it can only have
+     * gone to an origin that satisfies the trust rule. A single-node server
+     * answers with an empty list and everything below simply never fires; a
+     * failure leaves the last list in place.
      */
     private suspend fun refreshClusterIngress() {
+        val captured = Session.playbackAuthorization()
         val ingress = catchingUnlessCancelled { api().clusterIngress() }.getOrNull() ?: return
-        Session.configureNodeOrigins(ingress.node_urls, origin)
+        if (captured.token == null || Session.playbackAuthorization() != captured) return
+        followOrigin()
+        val members = ingress.members
+        serverInstanceId?.lowercase()?.let { knownNodes[it] = members }
+        hold(serverInstanceId, listOf(origin) + members.map { it.url })
+        Session.configureNodeOrigins(members.map { it.url }, origin)
+        settings.saveClusterNodes(members)
+        // The answering node comes first, so this names the pinned one.
+        val pin = Session.pinnedNode()
+        val label = members.firstOrNull()?.label
+        if (pin != null && label != null && label != pin.label) {
+            Session.pin(pin.copy(label = label))
+            settings.relabelPin(label)
+        }
     }
 }
 
@@ -1282,12 +1683,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 internal fun acceptHlsSessionPresentation(started: HlsStart): HlsStart = started
 
 /**
- * The longest a saved session may hold the splash screen before Home takes
- * over. Home can retry and say why; the splash can only spin.
+ * The longest a launch looks for the saved cluster behind Home, which is
+ * already on screen: its last node, the saved list, then this network.
  */
-private const val LAUNCH_VALIDATION_TIMEOUT_MS = 12_000L
-
-private data class RecoveredServer(val origin: String, val info: Server)
+private const val LAUNCH_VALIDATION_TIMEOUT_MS = 60_000L
 
 /** Apply a capability response only to the authenticated profile that fetched it. */
 internal suspend fun refreshAuthenticatedServerInfo(

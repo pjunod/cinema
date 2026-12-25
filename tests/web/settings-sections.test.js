@@ -1140,7 +1140,7 @@ function developerPanels(){
       shippedSource("preparedHandoffEnabled"), shippedSource("liveTvSettingsCard"),
       shippedSource("liveTvEnableCard"), shippedSource("jellyfinCompatibilityCard"),
       "const document={getElementById:()=>null};",
-      shippedSource("verifiedDecodeCard"), shippedSource("decodeRecoveryCard"), shippedSource("hevcCopyCard"),
+      shippedSource("verifiedDecodeCard"), shippedSource("decodeRecoveryCard"), shippedSource("hevcCopyCard"), shippedSource("presentNodesCard"),
       // #309's sibling problem, twice over: a card or fragment `developerPanel`
       // calls has to be composed here or the panel throws on the name and this
       // whole gate reports one failure instead of checking anything.
@@ -1160,6 +1160,7 @@ function developerPanels(){
       shippedSource("pgsOverlayCard"),
       shippedSource("subtitleBackfillCard"),
       shippedSource("chapterThumbnailsCard"),
+      shippedSource("scrubPreviewsCard"),
       shippedSource("liveTvGuideCard"), shippedSource("liveTvDeinterlaceCard"),
       shippedConst("DEV_READINESS_LABEL"), shippedConst("LIVE_TV_GUIDE_DRAFT"),
       shippedSource("devReadinessRow"), shippedSource("devReadinessPill"),
@@ -1168,6 +1169,7 @@ function developerPanels(){
       "const PlurxClusterPanel=globalThis.PlurxClusterPanel;",
       shippedSource("clusterSettingRows"), shippedSource("clusterBackupChecks"), shippedSource("clusterSettingChecks"),
       shippedSource("clusterChecksChip"), shippedSource("clusterChecksMore"), shippedSource("clusterChecksHtml"),
+      "let CLUSTER_ROW_OPEN={};", shippedSource("clusterRowOpen"), shippedSource("clusterRow"), shippedSource("clusterBackupVerdict"),
       shippedSource("clusterSettingRow"),
       shippedSource("clusterPlacementEvidenceNow"), shippedSource("clusterPlacementChecks"), shippedSource("clusterFeatureClock"),
       // The fourth time (see above): `clusterBackupCard` shipped with the
@@ -1221,7 +1223,7 @@ function developerPanels(){
   return panels;
 }
 
-test("Developer holds three switches; everything else keeps its saves in its own section", () => {
+test("Developer holds four switches; everything else keeps its saves in its own section", () => {
   // Joined with newlines, never bare interpolation: `shippedSource` here
   // stops at the next `\nfunction `, so a fragment can end inside a trailing
   // `//` comment and swallow whatever follows it.
@@ -1251,14 +1253,14 @@ test("Developer holds three switches; everything else keeps its saves in its own
     dvr_reminder_lead_s: 300,
     dvr_webhook_url: "",
   };
-  // Developer is exactly three cards, each a name, one line and a switch with
+  // Developer is exactly four cards, each a name, one line and a switch with
   // its readiness inside a collapsed Details (2026-11-18 cleanup).
   const html = renderComposedPanel("developerPanel", () => panels.developerPanel(settings, readiness));
   assert.ok(html.startsWith("HEAD:Developer"), "the page heading comes first");
   assert.deepEqual([...html.matchAll(/CARDHEAD:([^|]*)\|/g)].map((m) => m[1]),
-    ["Mac video processing", "Mac HEVC output", "Unverified HEVC copy"], "Developer renders exactly these three cards");
-  assert.equal(html.split("CARD[").length - 1, 3);
-  assert.deepEqual([...html.matchAll(/TOG:([\w-]+)\|/g)].map((m) => m[1]), ["pmacosvideo", "pmacoshevc", "hevc-unverified"]);
+    ["Mac video processing", "Mac HEVC output", "Unverified HEVC copy", "Show individual nodes"], "Developer renders exactly these four cards");
+  assert.equal(html.split("CARD[").length - 1, 4);
+  assert.deepEqual([...html.matchAll(/TOG:([\w-]+)\|/g)].map((m) => m[1]), ["pmacosvideo", "pmacoshevc", "hevc-unverified", "present-nodes"]);
   assert.ok(html.includes("<details"), "readiness lives in a Details");
   assert.equal((html.match(/<details[^>]*>/g) || []).every((tag) => tag === '<details class="setdetails">'), true,
     "every Details in Developer is collapsed (no open attribute)");
@@ -1281,12 +1283,12 @@ test("Developer holds three switches; everything else keeps its saves in its own
   // rows are advisory: no hard gate in code. It lives in Cluster now, on one
   // list with the other cluster-wide switches and one Save for all of them.
   const clusterHtml = panels.clusterSettingsSection({ settings, developerReadiness: readiness });
-  assert.match(clusterHtml, /<input type="checkbox" id="cluster-clock-enforced">/, "enforcement is off by default");
+  assert.match(clusterHtml, /<input type="checkbox" id="cluster-clock-enforced" aria-label="Enforce clock guard">/, "enforcement is off by default");
   assert.match(clusterHtml, /Requirements are advisory and never prevent saving, in either direction/);
   assert.doesNotMatch(clusterHtml, /Leaves Developer when/, "a graduated card no longer waits on anything");
   assert.match(
     panels.clusterSettingsSection({ settings: { ...settings, cluster_clock_guard_enforced: true }, developerReadiness: readiness }),
-    /<input type="checkbox" id="cluster-clock-enforced" checked>/,
+    /<input type="checkbox" id="cluster-clock-enforced" checked aria-label="Enforce clock guard">/,
   );
   for (const id of ["cluster-placement-enabled", "cluster-takeover-enabled", "bounded-catalogue-reads", "subcluster"])
     assert.match(clusterHtml, new RegExp(`<input type="checkbox" id="${id}"`), `Cluster owns ${id}`);
@@ -1342,6 +1344,12 @@ test("Developer holds three switches; everything else keeps its saves in its own
     panels.playbackPanel({ ...settings, chapter_thumbnails: false }, readiness),
     /TOG:chthumb\|[^|]*\|[^|]*\|checked=false/,
   );
+  assert.match(graduatedPlayback, /TOG:scrubprev\|[^|]*\|[^|]*\|checked=true/);
+  assert.match(graduatedPlayback, /FOOT:saveScrubPreviews/);
+  assert.match(
+    panels.playbackPanel({ ...settings, scrub_previews: false }, readiness),
+    /TOG:scrubprev\|[^|]*\|[^|]*\|checked=false/,
+  );
   // The decoder controls sit inside Advanced server delivery: they change how
   // the server transcodes, not what a viewer picks.
   const advanced = graduatedPlayback.slice(graduatedPlayback.indexOf("<summary>Advanced server delivery</summary>"));
@@ -1368,7 +1376,7 @@ test("Developer holds three switches; everything else keeps its saves in its own
   const optedInSettings = {...settings,subtitle_cluster_sources:true,subtitle_backfill:true};
   const optedIn = panels.clusterSettingsSection({ settings: optedInSettings, developerReadiness: unmet })
     + panels.analysisSettingsPanel(optedInSettings, null, unmet);
-  assert.match(optedIn, /<input type="checkbox" id="subcluster" checked>/);
+  assert.match(optedIn, /<input type="checkbox" id="subcluster" checked aria-label="Shared subtitle tracks">/);
   // The chip counts only what was reported, and the server's evidence is
   // shown verbatim beside the requirement it belongs to.
   assert.match(optedIn, /data-clchip="subcluster"[^>]*><span class="clchip warn">0 of 1 checks<\/span>/);
@@ -1479,7 +1487,7 @@ test("unmet readiness cannot refuse the saved cluster or backfill switches", asy
   const nodes=new Map([
     ...ids.map((id,index)=>[id,{checked:index%2===0}]), ["subbackfill",{checked:true}],
     ["cluster-settings-error",{textContent:""}], ["subbackfillerr",{textContent:""}],
-    ["cluster-settings",{outerHTML:""}], ["subbackfillcard",{outerHTML:""}],
+    ["cluster-settings",{outerHTML:"",dataset:{revision:"1"}}], ["subbackfillcard",{outerHTML:""}],
   ]);
   const document={getElementById:id=>nodes.get(id)};
   const api=async (_path,request)=>{writes.push(request.body);return request.body;};
@@ -1506,6 +1514,12 @@ test("unmet readiness cannot refuse the saved cluster or backfill switches", asy
   assert.equal(nodes.get("subbackfillcard").outerHTML,"backfill: true");
   assert.equal(nodes.get("cluster-settings-error").textContent,"");
   assert.equal(nodes.get("subbackfillerr").textContent,"");
+  // A switch changed while the PUT is in flight was not sent, so the card is
+  // not replaced by the answer and its Save stays available.
+  const card=nodes.get("cluster-settings"); card.outerHTML="live";
+  const saving=save.saveClusterSettings(button); card.dataset.revision="2"; await saving;
+  assert.equal(card.outerHTML,"live");
+  assert.equal(button.disabled,false);
 });
 
 test("server guidance sends disabled Live TV features to their current settings", () => {
@@ -1592,7 +1606,7 @@ test("a section repaint carries kept settings cards across as live nodes", () =>
   // enabled Save, open disclosures and focus — so the node itself is kept.
   const make=(id,state)=>{
     const node={id,dataset:state?{state}:{},isConnected:true,contains:other=>other===node||other===node.child,replaced:null};
-    node.child={isConnected:true,focused:0,focus(){this.focused+=1;}};
+    node.child={isConnected:true,focused:0,focus(options){this.focused+=1;this.options=options;}};
     node.replaceWith=other=>{node.replaced=other;};
     return node;
   };
@@ -1609,6 +1623,7 @@ test("a section repaint carries kept settings cards across as live nodes", () =>
   keep.restore(captured);
   assert.equal(repainted.replaced,editing,"the repaint's copy is replaced by the node being edited");
   assert.equal(editing.child.focused,1,"focus goes back where it was");
+  assert.deepEqual(editing.child.options,{preventScroll:true},"and the page stays where the reader scrolled it");
   // Waiting for /settings is never kept over the cards themselves…
   dom={"cluster-settings":make("cluster-settings","loading")};
   assert.deepEqual(keep.capture("cluster").nodes,[]);
@@ -1631,6 +1646,17 @@ test("a section repaint carries kept settings cards across as live nodes", () =>
   assert.equal(freshSettings.replaced,settingsCard);
   assert.equal(freshBackup.replaced,backupCard);
   assert.equal(backupCard.child.focused,1);
+  // The log card is kept too, so a filter, a height and the full window outlast
+  // a status change — and moving the node must not lose the reader's place.
+  const logCard=make("cluster-log"), logBox={scrollTop:120};
+  logCard.querySelectorAll=selector=>selector==="[data-keep-scroll]"?[logBox]:[];
+  dom={"cluster-log":logCard}; active=null;
+  const logKeep=keep.capture("cluster"), freshLog=make("cluster-log");
+  freshLog.replaceWith=other=>{freshLog.replaced=other;logBox.scrollTop=0;};
+  dom={"cluster-log":freshLog};
+  keep.restore(logKeep);
+  assert.equal(freshLog.replaced,logCard);
+  assert.equal(logBox.scrollTop,120);
   // Analysis keeps the backfill card across its own panel's Save.
   const backfill=make("subbackfillcard"); dom={subbackfillcard:backfill}; active=null;
   assert.deepEqual(keep.capture("analysis").nodes,[backfill]);
@@ -2225,6 +2251,30 @@ test("HEVC override saves either choice without consulting advisory readiness", 
   }
 });
 
+test("Individual nodes save either choice, are off when unset, and keep an error in the card", async () => {
+  assert.match(developerPanels().developerPanel({}, null), /TOG:present-nodes\|[^\n]*checked=false/);
+  assert.match(developerPanels().developerPanel({cluster_present_nodes:true}, null), /TOG:present-nodes\|[^\n]*checked=true/);
+  const run = async (enabled, api) => {
+    const err={textContent:""}, card={outerHTML:""}, btn={disabled:false};
+    const save = new Function("api","document","cacheSettings","presentNodesCard","toast",
+      `${shippedSource("savePresentNodes")}\nreturn savePresentNodes;`)(api,
+      {getElementById:(id)=>id==="present-nodes-error"?err:id==="present-nodes-card"?card:{checked:enabled}},
+      ()=>{}, s=>`saved:${s.cluster_present_nodes}`, ()=>{});
+    await save(btn);
+    return {err,card,btn};
+  };
+  for (const enabled of [true, false]) {
+    const calls=[];
+    const {err,card}=await run(enabled, async (path, opts) => {calls.push([path,opts.body]);return {cluster_present_nodes:enabled};});
+    assert.deepEqual(calls, [["/settings",{cluster_present_nodes:enabled}]]);
+    assert.equal(card.outerHTML, `saved:${enabled}`);
+    assert.equal(err.textContent, "");
+  }
+  const {err,btn}=await run(true, async () => {throw new Error("offline");});
+  assert.equal(err.textContent, "offline");
+  assert.equal(btn.disabled, false, "a failed save can be retried");
+});
+
 test("Jellyfin compatibility saves both explicit choices without a readiness veto", async () => {
   for(const enabled of [true,false]) {
     const calls=[],err={textContent:""},btn={disabled:false};
@@ -2389,7 +2439,7 @@ test("a standalone server keeps every local switch; cluster switches live only i
   const clustered=panels.clusterSettingsSection({settings,developerReadiness:{items:[]}});
   assert.match(clustered,/Remote media placement[\s\S]*Shared subtitle tracks/);
   assert.match(panels.clusterBackupCard(settings,{items:[]}),/id="backup-destination"/);
-  assert.match(clustered,/<input type="checkbox" id="subcluster" checked>/,
+  assert.match(clustered,/<input type="checkbox" id="subcluster" checked aria-label="Shared subtitle tracks">/,
     "moving a control never changes its saved value");
 });
 

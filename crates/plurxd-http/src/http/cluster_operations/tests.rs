@@ -1500,7 +1500,7 @@ async fn failed_fresh_preflight_releases_its_planned_outage_lease() {
         || async {
             Err::<(), _>(ApiError::typed(
                 StatusCode::SERVICE_UNAVAILABLE,
-                "test_preflight_failed",
+                "maintenance_preflight_unsafe",
                 "test preflight failed",
             ))
         },
@@ -2602,7 +2602,7 @@ fn test_replication_status() -> plurx_core::cluster::migration::status::Replicat
 // an actual selected singleton, original opaque claims and timed local tokens.
 // No cache, fake Store/clock, native close or resource refund is manufactured.
 #[cfg(target_os = "linux")]
-mod adaptive_outage_http_regressions {
+pub(crate) mod adaptive_outage_http_regressions {
     use super::*;
     use futures_util::FutureExt as _;
     use plurx_core::cluster::migration::SelectedStore;
@@ -2622,7 +2622,7 @@ mod adaptive_outage_http_regressions {
 
     // Keep this actual Store setup/body on a finite owned stack. A failure
     // cannot drop the runtime behind an unreturned original selector.
-    fn run_owned<F>(body: F)
+    pub(crate) fn run_owned<F>(body: F)
     where
         F: for<'a> FnOnce(
                 &'a mut HttpOutageFixture,
@@ -2684,7 +2684,7 @@ mod adaptive_outage_http_regressions {
         }
     }
 
-    struct HttpOutageFixture {
+    pub(crate) struct HttpOutageFixture {
         root: Option<tempfile::TempDir>,
         selector: Option<tokio::task::JoinHandle<Selected>>,
         selected: Option<SelectedStore>,
@@ -2703,7 +2703,7 @@ mod adaptive_outage_http_regressions {
             }
         }
 
-        fn state(&self) -> &AppState {
+        pub(crate) fn state(&self) -> &AppState {
             self.state
                 .as_ref()
                 .expect("original selected HTTP AppState")
@@ -2784,7 +2784,7 @@ mod adaptive_outage_http_regressions {
             );
         }
 
-        async fn outage(
+        pub(crate) async fn outage(
             &mut self,
             duration: Duration,
         ) -> (Arc<ClusterOperationLease>, PlannedOutageFenceToken) {
@@ -3043,6 +3043,145 @@ mod adaptive_outage_http_regressions {
                 );
                 assert!(!state.shutdown.is_cancelled());
                 release_exact(&state, &next, next_token).await;
+            })
+        });
+    }
+
+    /// A Claim that this worker never registered has no owner to wait for, so
+    /// it cannot stop a planned restart.
+    #[test]
+    fn http_outage_closes_an_attempt_that_never_registered_before_requiring_zero() {
+        run_owned(|fixture| {
+            Box::pin(async move {
+                let (_dir, runtime, _root, _client) =
+                    plurx_core::adaptive_resources::runtime::attempt_root::bookkeeping_fixture()
+                        .await;
+                let mut state = fixture.state().clone();
+                state.resource_runtime = Some(Arc::clone(&runtime));
+                let mut claim = claim_input(state.store.as_ref(), &state.node_id).await;
+                claim.worker_instance_id = runtime.owner().owner_id;
+                assert!(matches!(
+                    state
+                        .store
+                        .claim_adaptive_attempt(&claim)
+                        .await
+                        .expect("actual durable Claim"),
+                    AttemptMutation::Applied(_)
+                ));
+                let (original, token) = fixture.outage(Duration::from_secs(60)).await;
+                require_adaptive_outage_zero(&state, &original, token)
+                    .await
+                    .expect("the ownerless attempt is closed under the outage");
+                let status = state
+                    .store
+                    .adaptive_request_status(&claim.binding.key, &claim.binding.principal)
+                    .await
+                    .expect("actual status")
+                    .expect("same request");
+                assert_eq!(status.attempts[0].phase, AttemptPhase::Closed);
+                release_exact(&state, &original, token).await;
+            })
+        });
+    }
+
+    /// A container crashes while it plays an adopted attempt, and restarts by
+    /// itself. The viewer is gone, so another node's maintenance ends the
+    /// route. The attempt then stops no planned restart.
+    ///
+    /// The earlier run is only an owner record that left no custody. A real
+    /// FEL run can leave its fixed planning graphs. That their restart closure
+    /// settles them is shown by the `planning_exit` tests, not here.
+    #[test]
+    fn http_outage_passes_after_a_crashed_container_lost_its_adopted_attempt() {
+        run_owned(|fixture| {
+            Box::pin(async move {
+                let (_dir, runtime, _root, _client, earlier) =
+                    plurx_core::adaptive_resources::runtime::attempt_root::restarted_bookkeeping_fixture()
+                        .await;
+                let mut state = fixture.state().clone();
+                state.resource_runtime = Some(Arc::clone(&runtime));
+                let mut claim = claim_input(state.store.as_ref(), &state.node_id).await;
+                claim.worker_instance_id = earlier.replaced;
+                assert!(matches!(
+                    state
+                        .store
+                        .claim_adaptive_attempt(&claim)
+                        .await
+                        .expect("actual durable Claim"),
+                    AttemptMutation::Applied(_)
+                ));
+                crate::http::internal_media_sessions::advance_claim(&state, &claim, true, true)
+                    .await;
+                let phase = || async {
+                    state
+                        .store
+                        .adaptive_request_status(&claim.binding.key, &claim.binding.principal)
+                        .await
+                        .expect("actual status")
+                        .expect("same request")
+                        .attempts[0]
+                        .phase
+                };
+
+                // The daemon's fence monitor does not run here. Without serving
+                // authority the passes would wait and never read a row.
+                state.cluster.test_fence().validation_set_ready(true).await;
+                // The row outlasts far more Store reads than a pass needs.
+                let still_held = || async {
+                    for _ in 0..100 {
+                        assert_eq!(phase().await, AttemptPhase::Winner);
+                    }
+                };
+                let maintenance = tokio::sync::watch::Sender::new(());
+                let passes = crate::close_previous_adaptive_attempts(
+                    state.clone(),
+                    maintenance.subscribe(),
+                    tokio_util::sync::CancellationToken::new(),
+                );
+                tokio::pin!(passes);
+                tokio::select! {
+                    () = &mut passes => panic!("the restarted daemon gave up on the row"),
+                    () = still_held() => {}
+                }
+
+                let (early, token) = fixture.outage(Duration::from_secs(60)).await;
+                let error = require_adaptive_outage_zero(&state, &early, token)
+                    .await
+                    .expect_err("the route may still have its viewer");
+                assert!(matches!(
+                    error,
+                    ApiError::Typed {
+                        status: StatusCode::CONFLICT,
+                        code: "adaptive_outage_cleanup_pending",
+                        ..
+                    }
+                ));
+                assert_eq!(phase().await, AttemptPhase::Winner);
+                release_exact(&state, &early, token).await;
+
+                // Another node's clock may be ahead of this one's.
+                state
+                    .store
+                    .maintain_media_sessions(
+                        i64::try_from(unix_ms()).expect("fixture clock") + 1_200_000,
+                    )
+                    .await
+                    .expect("another node's maintenance");
+                tokio::select! {
+                    () = &mut passes => panic!("this node had no signal yet"),
+                    () = still_held() => {}
+                }
+                maintenance.send_replace(());
+                tokio::time::timeout(Duration::from_secs(20), passes)
+                    .await
+                    .expect("the pass after this node's own maintenance");
+                assert_eq!(phase().await, AttemptPhase::Closed);
+
+                let (planned, token) = fixture.outage(Duration::from_secs(60)).await;
+                require_adaptive_outage_zero(&state, &planned, token)
+                    .await
+                    .expect("the planned restart goes ahead");
+                release_exact(&state, &planned, token).await;
             })
         });
     }

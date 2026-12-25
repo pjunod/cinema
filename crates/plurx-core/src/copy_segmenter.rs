@@ -280,6 +280,10 @@ pub trait CopyPublicationSink {
         async {}
     }
 
+    /// One fragment has arrived, before the segmenter decides whether it
+    /// completes a segment. The finest progress this pipe can show.
+    fn observe_fragment(&mut self, _fragment: &fmp4::Fragment) {}
+
     fn torn_down(&self) -> impl std::future::Future<Output = bool> + Send;
     fn write_init(
         &mut self,
@@ -774,9 +778,13 @@ async fn run_copy_pipe_with<R: AsyncRead + Unpin, S: CopyPublicationSink>(
                             } else {
                                 Segmenter::starting_at(init, policy, sink.first_media_sequence())
                             };
-                        segmenter = Some(candidate.retaining_hevc_parameter_sets(
-                            retain_hevc_parameter_sets && !guard_dvh1,
-                        ));
+                        segmenter = Some(
+                            candidate
+                                .retaining_hevc_parameter_sets(
+                                    retain_hevc_parameter_sets && !guard_dvh1,
+                                )
+                                .leading_with_soundtrack(true),
+                        );
                     }
                     if let Some(init) = guarded_dvh1_init.as_ref() {
                         if let Err(error) = fmp4::validate_rolling_dvh1_fragment(init, &fragment) {
@@ -786,6 +794,7 @@ async fn run_copy_pipe_with<R: AsyncRead + Unpin, S: CopyPublicationSink>(
                     let Some(seg) = segmenter.as_mut() else {
                         unreachable!("the first fragment constructs the segmenter");
                     };
+                    sink.observe_fragment(&fragment);
                     match seg.push(fragment) {
                         Ok(Some(published)) => {
                             if let Err(e) = sink.write_segment(&published).await {

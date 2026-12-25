@@ -86,7 +86,7 @@ class WorkerControlCiTests(unittest.TestCase):
         header = self.proof.split("    steps:\n", 1)[0]
         self.assertIn("    container:\n", header)
         self.assertIn("/noirr/plurx-ci@sha256:"
-                      "6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d", header)
+                      "0bceeb18293884dc3dd0fb4a8b1516d8083f69bdde97f7ad779c81d2945b34bc", header)
         self.assertIn("        password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}\n", header)
         self.assertIn("        shell: bash\n", header)
         self.assertNotIn("dtolnay/rust-toolchain", self.proof)
@@ -227,7 +227,9 @@ Path(option('--output')).write_bytes(b'offline pinned archive fixture')
             lines.append(line.removeprefix("          "))
         values = dict(PAPERWORK_RESULT="success", SCOPE_RESULT="success", STRUCTURE_RESULT="success",
                       PREFLIGHT_RESULT="success", RUST_UNITS_REQUIRED="true", RUST_UNITS_RESULT="success",
+                      RUST_REQUIRED="false", RUST_REUSE_RESULT="skipped", RUST_REUSED="",
                       RUST_RESULT="skipped", WEB_RESULT="skipped", APPLE_RESULT="skipped",
+                      APPLE_REQUIRED="false", DESKTOP_MACOS_REQUIRED="false",
                       ANDROID_RESULT="skipped", **outputs)
         environment = {key: value for key, value in os.environ.items()
                        if key not in {"WORKER_CONTROL_REQUIRED", "WORKER_CONTROL_RESULT"}}

@@ -1114,6 +1114,9 @@ const TABLES: &[TablePlan] = &[
             "updated_at",
             "manual_revision",
             "manual_origin",
+            "signal_phase",
+            "signal_watched",
+            "signal_source",
         ],
         order_by: "user_id, item_id",
         minimum_schema: 2,
@@ -1170,9 +1173,106 @@ const TABLES: &[TablePlan] = &[
             "created_at",
             "updated_at",
             "claim_until",
+            "event",
+            "user_ref",
+            "show_ref",
+            "seq",
+            "plan_show",
+            "plan_ref",
+            "consent",
+            "anon_user",
         ],
         order_by: "id",
         minimum_schema: 10,
+        import_filter: None,
+        sealed_columns: &[],
+        parent_first: false,
+    },
+    TablePlan {
+        name: "watched_seq",
+        columns: &["user_id", "show_id", "seq"],
+        order_by: "user_id, show_id",
+        minimum_schema: super::watch_signal::SQLITE_INTRODUCED_SCHEMA,
+        import_filter: None,
+        sealed_columns: &[],
+        parent_first: false,
+    },
+    // Binge plans (phase 2): who joined or asked to join which plan, who was
+    // invited, what a member chose to skip, and the starts this server sent
+    // are people's choices and are imported. A start travels with its queued
+    // `binge_start` (the outbox is imported), and a withdrawn one still owes
+    // Curator its leave. The plan-show mirror and the holder refs and sends
+    // are rebuilt by the plan-show poller, so they are not.
+    TablePlan {
+        name: "binge_member",
+        columns: &[
+            "plan_id",
+            "user_id",
+            "from_season",
+            "from_episode",
+            "joined_at",
+            "state",
+        ],
+        order_by: "plan_id, user_id",
+        minimum_schema: super::binge::SQLITE_INTRODUCED_SCHEMA,
+        import_filter: None,
+        sealed_columns: &[],
+        parent_first: false,
+    },
+    TablePlan {
+        name: "binge_invitation",
+        columns: &[
+            "id",
+            "show_tmdb",
+            "show_imdb",
+            "show_item",
+            "inviter",
+            "invitee",
+            "plan_id",
+            "created_at",
+            "state",
+        ],
+        order_by: "id",
+        minimum_schema: super::binge::SQLITE_INTRODUCED_SCHEMA,
+        import_filter: None,
+        sealed_columns: &[],
+        parent_first: false,
+    },
+    TablePlan {
+        name: "binge_join_queued",
+        columns: &["plan_id", "user_id"],
+        order_by: "plan_id, user_id",
+        minimum_schema: super::binge::SQLITE_V2_SCHEMA,
+        import_filter: None,
+        sealed_columns: &[],
+        parent_first: false,
+    },
+    TablePlan {
+        name: "binge_skip",
+        columns: &["user_id", "item_id", "at"],
+        order_by: "user_id, item_id",
+        minimum_schema: super::binge::SQLITE_INTRODUCED_SCHEMA,
+        import_filter: None,
+        sealed_columns: &[],
+        parent_first: false,
+    },
+    TablePlan {
+        name: "binge_start_intent",
+        columns: &[
+            "start_id",
+            "user_id",
+            "wire_id",
+            "show_item",
+            "show_tmdb",
+            "show_imdb",
+            "from_season",
+            "from_episode",
+            "at",
+            "settled",
+            "left_plan",
+        ],
+        order_by: "start_id",
+        minimum_schema: super::binge::SQLITE_V3_SCHEMA,
         import_filter: None,
         sealed_columns: &[],
         parent_first: false,
@@ -3065,6 +3165,18 @@ impl HiqliteAuthStore {
             }
         }
 
+        // The files insert trigger noted every imported file as freshly
+        // published. An import publishes nothing: the discovery backlog walk
+        // covers these files, and a real scan after the import must not queue
+        // behind the whole library.
+        self.client()
+            .execute(
+                "import_sqlite_backup_inner",
+                "DELETE FROM fragment_index_fresh_r1 WHERE true",
+                params!(),
+            )
+            .await?;
+
         use super::adaptive_resource_attempts::dvr_capture_custody as custody;
         if metadata.empty_modern_dvr_custody {
             // The verified source proved zero outstanding grants. The incoming
@@ -4195,7 +4307,18 @@ fn value_projection(table: TablePlan, schema_version: i64, qualify: bool) -> Str
         .columns
         .iter()
         .map(|column| {
-            if table.name == "watch_state" && *column == "manual_origin" {
+            if let Some(projection) = super::watch_signal::import_projection(
+                table.name,
+                column,
+                schema_version,
+                qualify,
+            ) {
+                projection.to_owned()
+            } else if let Some(projection) =
+                super::binge::import_projection(table.name, column, schema_version)
+            {
+                projection.to_owned()
+            } else if table.name == "watch_state" && *column == "manual_origin" {
                 // Origin is mutation context, never restored authority. Replaying
                 // it could advance an otherwise fenced binding during import.
                 "NULL".to_owned()

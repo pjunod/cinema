@@ -11,6 +11,7 @@ use super::hiqlite::{
     database_error, trace_statement, validate_sql, HiqliteAuthStore, TimedClient,
 };
 use super::offload::MARK_KEPT_PREDICATE;
+use super::title_logos::{TitleLogoCandidate, TitleLogoOutcome};
 use super::{
     directory_family_identity, directory_family_path_bounds, directory_matches_movie_path,
     directory_matches_show_path, item_sort_order_by, normalized_directory, ArtworkInventoryItem,
@@ -275,6 +276,7 @@ impl From<&mut Row<'_>> for ArtworkInventoryItem {
             id: row.get("id"),
             poster_path: row.get("poster_path"),
             backdrop_path: row.get("backdrop_path"),
+            logo_path: row.get("logo_path"),
         }
     }
 }
@@ -1233,6 +1235,24 @@ impl HiqliteAuthStore {
             .collect())
     }
 
+    pub(super) async fn local_title_logo(
+        &self,
+        item_id: i64,
+    ) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .client()
+            .query_map::<ArtworkFilenameRow, _>(
+                "local_title_logo",
+                crate::store::title_logos::CURRENT,
+                params!(item_id),
+            )
+            .await
+            .map_err(database_error)?
+            .into_iter()
+            .next()
+            .map(|row| row.filename))
+    }
+
     pub(super) async fn local_get_item_children(
         &self,
         parent_id: i64,
@@ -1712,10 +1732,11 @@ const DV_PACKET_SAMPLE_CANDIDATES: &str =
       ORDER BY id LIMIT $2";
 
 /// The packet-sample promotion (`set_file_packet_sample_dolby_vision`): the
-/// graft (`$1`), the Dolby Vision and frame columns (`$2`..`$11`) and
-/// `scanned_at` (`$12`), fenced to the source identity and probe publication
-/// (`$13`..`$17`), to a document with no graft and to a row with no Dolby Vision.
-const DV_PACKET_SAMPLE_PROMOTION: &str = "UPDATE files SET probe_json = json_set(probe_json, '$.plurx_dv_packet_sample_v1', json($1)), hdr = 'dolby_vision', hdr_format = $2, dv_profile = $3, dv_level = $4, dv_bl_compat_id = $5, dv_el_present = $6, dv_rpu_present = $7, max_cll = $8, max_fall = $9, mastering_max_luminance = $10, luminance_source = $11, scanned_at = $12 WHERE id = $13 AND path = $14 AND size = $15 AND mtime = $16 AND scanned_at = $17 AND json_valid(probe_json) AND instr(probe_json, 'plurx_dv_packet_sample_v1') = 0 AND dv_profile IS NULL AND (hdr IS NULL OR hdr <> 'dolby_vision')";
+/// graft's field (`$1`) and value (`$2`), the Dolby Vision and frame columns
+/// (`$3`..`$12`) and `scanned_at` (`$13`), fenced to the source identity and
+/// probe publication (`$14`..`$18`), to a document with neither graft and to a
+/// row with no Dolby Vision.
+const DV_PACKET_SAMPLE_PROMOTION: &str = "UPDATE files SET probe_json = CASE $1 WHEN 'plurx_dv_layers_v1' THEN json_set(probe_json, '$.plurx_dv_layers_v1', json($2)) ELSE json_set(probe_json, '$.plurx_dv_packet_sample_v1', json($2)) END, hdr = 'dolby_vision', hdr_format = $3, dv_profile = $4, dv_level = $5, dv_bl_compat_id = $6, dv_el_present = $7, dv_rpu_present = $8, max_cll = $9, max_fall = $10, mastering_max_luminance = $11, luminance_source = $12, scanned_at = $13 WHERE id = $14 AND path = $15 AND size = $16 AND mtime = $17 AND scanned_at = $18 AND json_valid(probe_json) AND instr(probe_json, 'plurx_dv_packet_sample_v1') = 0 AND instr(probe_json, 'plurx_dv_layers_v1') = 0 AND dv_profile IS NULL AND (hdr IS NULL OR hdr <> 'dolby_vision')";
 
 #[async_trait]
 impl MediaStore for HiqliteAuthStore {
@@ -2523,9 +2544,13 @@ impl MediaStore for HiqliteAuthStore {
         self.client()
             .query_map::<ArtworkInventoryItem, _>(
                 "items_with_artwork",
-                "SELECT id, poster_path, backdrop_path FROM items \
-                 WHERE poster_path IS NOT NULL OR backdrop_path IS NOT NULL \
-                 ORDER BY id",
+                "SELECT i.id, i.poster_path, i.backdrop_path, logo.filename AS logo_path \
+                 FROM items i \
+                 LEFT JOIN title_logos_r1 logo \
+                   ON logo.item_id = i.id AND logo.tmdb_id = i.tmdb_id \
+                 WHERE i.poster_path IS NOT NULL OR i.backdrop_path IS NOT NULL \
+                    OR logo.filename IS NOT NULL \
+                 ORDER BY i.id",
                 params!(),
             )
             .await
@@ -2536,28 +2561,123 @@ impl MediaStore for HiqliteAuthStore {
         &self,
         after_item_id: i64,
         limit: i64,
-    ) -> Result<Vec<Item>, StoreError> {
+    ) -> Result<Vec<ArtworkInventoryItem>, StoreError> {
         if after_item_id < 0 || !(1..=256).contains(&limit) {
             return Err(StoreError::Task(
                 "invalid artwork inventory page".to_owned(),
             ));
         }
-        items(
-            self.client()
-                .query_consistent_map::<ItemRow, _>(
-                    "items_with_artwork_page",
-                    format!(
-                        "SELECT {i} FROM items i
-                         WHERE i.id > $1
-                           AND (i.poster_path IS NOT NULL OR i.backdrop_path IS NOT NULL)
-                         ORDER BY i.id LIMIT $2",
-                        i = item_cols("i")
-                    ),
-                    params!(after_item_id, limit),
-                )
-                .await
-                .map_err(database_error)?,
-        )
+        self.client()
+            .query_consistent_map::<ArtworkInventoryItem, _>(
+                "items_with_artwork_page",
+                "SELECT i.id, i.poster_path, i.backdrop_path, logo.filename AS logo_path \
+                 FROM items i \
+                 LEFT JOIN title_logos_r1 logo \
+                   ON logo.item_id = i.id AND logo.tmdb_id = i.tmdb_id \
+                 WHERE i.id > $1 \
+                   AND (i.poster_path IS NOT NULL OR i.backdrop_path IS NOT NULL \
+                        OR logo.filename IS NOT NULL) \
+                 ORDER BY i.id LIMIT $2",
+                params!(after_item_id, limit),
+            )
+            .await
+            .map_err(database_error)
+    }
+
+    async fn title_logo(&self, item_id: i64) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .client()
+            // authority: the fallback when the bounded replica is not proven fresh.
+            .query_consistent_map::<ArtworkFilenameRow, _>(
+                "title_logo",
+                crate::store::title_logos::CURRENT,
+                params!(item_id),
+            )
+            .await
+            .map_err(database_error)?
+            .into_iter()
+            .next()
+            .map(|row| row.filename))
+    }
+
+    async fn title_logo_candidates(
+        &self,
+        now: i64,
+        limit: i64,
+    ) -> Result<Vec<TitleLogoCandidate>, StoreError> {
+        #[derive(Debug)]
+        struct CandidateRow {
+            item_id: i64,
+            kind: String,
+            tmdb_id: i64,
+        }
+        impl From<&mut Row<'_>> for CandidateRow {
+            fn from(row: &mut Row<'_>) -> Self {
+                Self {
+                    item_id: row.get("id"),
+                    kind: row.get("kind"),
+                    tmdb_id: row.get("tmdb_id"),
+                }
+            }
+        }
+        Ok(self
+            .client()
+            // authority: a stale page would ask TMDB again for titles just recorded.
+            .query_consistent_map::<CandidateRow, _>(
+                "title_logo_candidates",
+                crate::store::title_logos::CANDIDATES,
+                params!(now, limit.max(0)),
+            )
+            .await
+            .map_err(database_error)?
+            .into_iter()
+            .filter_map(|row| {
+                Some(TitleLogoCandidate {
+                    item_id: row.item_id,
+                    kind: ItemKind::parse(&row.kind)?,
+                    tmdb_id: row.tmdb_id,
+                })
+            })
+            .collect())
+    }
+
+    async fn put_title_logo(
+        &self,
+        candidate: &TitleLogoCandidate,
+        outcome: &TitleLogoOutcome,
+        now: i64,
+    ) -> Result<bool, StoreError> {
+        let (filename, retry_at, keep) = crate::store::title_logos::upsert_values(outcome, now);
+        let changed = self
+            .client()
+            .execute(
+                "put_title_logo",
+                crate::store::title_logos::UPSERT,
+                params!(
+                    filename,
+                    now,
+                    retry_at,
+                    candidate.item_id,
+                    candidate.tmdb_id,
+                    keep
+                ),
+            )
+            .await
+            .map_err(database_error)?;
+        Ok(changed == 1)
+    }
+
+    async fn forget_title_logo(&self, item_id: i64, filename: &str) -> Result<bool, StoreError> {
+        let changed = self
+            .client()
+            .execute(
+                "forget_title_logo",
+                crate::store::title_logos::FORGET,
+                params!(item_id, filename),
+            )
+            .await
+            .map_err(database_error)?;
+        Ok(changed == 1)
     }
 
     async fn artwork_filename_is_referenced(&self, filename: &str) -> Result<bool, StoreError> {
@@ -2567,7 +2687,11 @@ impl MediaStore for HiqliteAuthStore {
                 "artwork_filename_is_referenced",
                 "SELECT 1 AS count FROM items
                   WHERE poster_path = $1 OR backdrop_path = $1
-                  LIMIT 1",
+                 UNION ALL
+                 SELECT 1 AS count FROM title_logos_r1 logo
+                  JOIN items i ON i.id = logo.item_id AND i.tmdb_id = logo.tmdb_id
+                  WHERE logo.filename = $1
+                 LIMIT 1",
                 params!(filename),
             )
             .await
@@ -2602,7 +2726,11 @@ impl MediaStore for HiqliteAuthStore {
                   WHERE poster_path IN (SELECT value FROM json_each($1))
                  UNION
                  SELECT backdrop_path AS filename FROM items
-                  WHERE backdrop_path IN (SELECT value FROM json_each($1))",
+                  WHERE backdrop_path IN (SELECT value FROM json_each($1))
+                 UNION
+                 SELECT logo.filename AS filename FROM title_logos_r1 logo
+                  JOIN items i ON i.id = logo.item_id AND i.tmdb_id = logo.tmdb_id
+                  WHERE logo.filename IN (SELECT value FROM json_each($1))",
                 params!(encoded),
             )
             .await
@@ -4274,6 +4402,7 @@ impl MediaStore for HiqliteAuthStore {
                 "set_file_packet_sample_dolby_vision",
                 DV_PACKET_SAMPLE_PROMOTION,
                 params!(
+                    promotion.field,
                     promotion.graft.as_str(),
                     promotion.hdr_format.as_str(),
                     facts.profile,
@@ -4427,6 +4556,56 @@ impl MediaStore for HiqliteAuthStore {
                 )
             })
             .transpose()
+    }
+
+    async fn fragment_index_fresh(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<crate::store::fragment_index_fresh::FreshIndexFile>, StoreError> {
+        struct FreshRow {
+            file_id: i64,
+            revision: i64,
+        }
+        impl From<&mut Row<'_>> for FreshRow {
+            fn from(row: &mut Row<'_>) -> Self {
+                Self {
+                    file_id: row.get("file_id"),
+                    revision: row.get("revision"),
+                }
+            }
+        }
+        Ok(self
+            .client()
+            // authority: discovery orders by the committed fresh list; a lagging replica would re-walk files a peer has just settled.
+            .query_consistent_map::<FreshRow, _>(
+                "fragment_index_fresh",
+                crate::store::fragment_index_fresh::OLDEST,
+                params!(limit.max(0)),
+            )
+            .await
+            .map_err(database_error)?
+            .into_iter()
+            .map(|row| crate::store::fragment_index_fresh::FreshIndexFile {
+                file_id: row.file_id,
+                revision: row.revision,
+            })
+            .collect())
+    }
+
+    async fn settle_fragment_index_fresh(
+        &self,
+        fresh: crate::store::fragment_index_fresh::FreshIndexFile,
+    ) -> Result<bool, StoreError> {
+        let changed = self
+            .client()
+            .execute(
+                "settle_fragment_index_fresh",
+                crate::store::fragment_index_fresh::SETTLE,
+                params!(fresh.file_id, fresh.revision),
+            )
+            .await
+            .map_err(database_error)?;
+        Ok(changed == 1)
     }
 
     async fn set_file_frame_luminance(
@@ -4586,8 +4765,10 @@ impl MediaStore for HiqliteAuthStore {
                         AND json_extract(probe_json, '$.plurx_hevc_parameter_sets.mtime') IS json_extract($1, '$.mtime') \
                         AND (COALESCE(json_extract(probe_json, '$.plurx_hevc_parameter_sets.verdict'), '') IN ('constant', 'varying') \
                              OR (COALESCE(json_extract(probe_json, '$.plurx_hevc_parameter_sets.verdict'), '') = 'inconclusive' \
-                                 AND COALESCE(json_extract(probe_json, '$.plurx_hevc_parameter_sets.index_attempts'), 0) \
-                                    >= COALESCE(json_extract($1, '$.index_attempts'), 0))))",
+                                 AND (COALESCE(json_extract(probe_json, '$.plurx_hevc_parameter_sets.reader'), 0) > COALESCE(json_extract($1, '$.reader'), 0) \
+                                      OR (COALESCE(json_extract(probe_json, '$.plurx_hevc_parameter_sets.reader'), 0) = COALESCE(json_extract($1, '$.reader'), 0) \
+                                          AND COALESCE(json_extract(probe_json, '$.plurx_hevc_parameter_sets.index_attempts'), 0) \
+                                             >= COALESCE(json_extract($1, '$.index_attempts'), 0))))))",
                 params!(census_json, file_id, size, mtime),
             )
             .await
@@ -4682,6 +4863,29 @@ impl MediaStore for HiqliteAuthStore {
                         ),
                     ),
                     params!(after_id, limit.max(0)),
+                )
+                .await
+                .map_err(database_error)?,
+        )
+    }
+
+    async fn video_files_before(
+        &self,
+        before_id: i64,
+        limit: i64,
+    ) -> Result<Vec<MediaFile>, StoreError> {
+        // A local replica read: it only picks candidates, and the source is
+        // checked again before anything is read or published.
+        files(
+            self.client()
+                .query_map::<FileRow, _>(
+                    "video_files_before",
+                    format!(
+                        "SELECT {FILE_COLS} FROM files \
+                          WHERE video_codec IS NOT NULL AND duration_ms > 0 AND id < $1 \
+                          ORDER BY id DESC LIMIT $2"
+                    ),
+                    params!(before_id, limit.max(0)),
                 )
                 .await
                 .map_err(database_error)?,
@@ -5303,17 +5507,19 @@ impl WatchStore for HiqliteAuthStore {
                        FROM input \
                    ) \
                    INSERT INTO watch_state \
-                       (user_id, item_id, position_ms, duration_ms, watched, updated_at) \
+                       (user_id, item_id, position_ms, duration_ms, watched, updated_at, \
+                        signal_source) \
                    SELECT $4, $1, position_ms, duration_ms, \
                           CASE WHEN duration_ms IS NOT NULL \
                                     AND (position_ms * 1.0 / duration_ms) >= 0.95 \
-                               THEN 1 ELSE 0 END, $5 \
+                               THEN 1 ELSE 0 END, $5, 'playback' \
                    FROM normalized WHERE true \
                    ON CONFLICT(user_id, item_id) DO UPDATE SET \
                        position_ms = excluded.position_ms, \
                        duration_ms = COALESCE(excluded.duration_ms, watch_state.duration_ms), \
                        watched = watch_state.watched OR excluded.watched, \
-                       updated_at = excluded.updated_at \
+                       updated_at = excluded.updated_at, \
+                       signal_source = 'playback' \
                    WHERE $6 = 1 OR excluded.updated_at >= watch_state.updated_at \
                    RETURNING position_ms, duration_ms, watched, updated_at";
         validate_sql(sql)?;
@@ -5368,7 +5574,8 @@ impl WatchStore for HiqliteAuthStore {
                             AND ((SELECT position_ms FROM normalized) * 1.0 / \
                                  (SELECT duration_ms FROM normalized)) >= 0.95 \
                            THEN 1 ELSE 0 END, \
-                       updated_at = $4 \
+                       updated_at = $4, \
+                       signal_source = 'playback' \
                    WHERE user_id = $5 AND item_id = $1 \
                      AND position_ms = $6 AND duration_ms IS $7 \
                      AND watched = $8 AND updated_at = $9 \
@@ -5568,12 +5775,13 @@ impl WatchStore for HiqliteAuthStore {
             "apply_remote_watch",
             user_id,
             "INSERT INTO watch_state \
-                 (user_id, item_id, position_ms, duration_ms, watched, updated_at) \
-             VALUES ($1, $2, $3, $4, $5, $6) \
+                 (user_id, item_id, position_ms, duration_ms, watched, updated_at, signal_source) \
+             VALUES ($1, $2, $3, $4, $5, $6, 'absorb') \
              ON CONFLICT(user_id, item_id) DO UPDATE SET \
                  position_ms = excluded.position_ms, \
                  duration_ms = COALESCE(excluded.duration_ms, watch_state.duration_ms), \
-                 watched = excluded.watched, updated_at = excluded.updated_at",
+                 watched = excluded.watched, updated_at = excluded.updated_at, \
+                 signal_source = 'absorb'",
             params!(user_id, item_id, position_ms, duration_ms, watched, at),
         )
         .await?;

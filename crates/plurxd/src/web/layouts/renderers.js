@@ -95,6 +95,7 @@ function recomposeItemPresentation(page){
   main.replaceChildren(template.content);
   if(typeof aiCaptionBindPreplay==="function")aiCaptionBindPreplay(main,page);
   if(page.annotations&&page.item) paintAnnotationSlots(page.item.id,page.annotations);
+  bingeRepaint(page);
 }
 function layoutChrome(active, inner){
   LAYOUT_ACTIVE=active;

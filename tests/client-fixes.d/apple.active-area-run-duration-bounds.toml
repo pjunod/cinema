@@ -1,7 +1,0 @@
-[[fixes]]
-id = "apple.active-area-run-duration-bounds"
-commits = ["4ab834141c05e55f862b41b0101dcdf4538da3fa"]
-source = "clients/apple/Sources/CaptionHint.swift"
-source_anchor = "func validated() throws -> Self"
-test = "clients/apple/Tests/CaptionPlacementTests.swift"
-test_anchor = "func testTimelineRejectsAnUnrepresentableRunDuration()"

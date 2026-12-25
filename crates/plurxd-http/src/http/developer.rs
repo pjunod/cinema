@@ -778,6 +778,7 @@ pub(crate) async fn readiness(
             subtitle_cluster_sources(&state, cluster_sources_on).await,
             subtitle_backfill(&state, subtitle_backfill_on).await,
             chapter_thumbnails(&state).await,
+            scrub_previews(&state).await,
             dolby_vision_convert(convert_on),
             dolby_vision_hdr_processing(plurx_core::store::stored_switch(
                 settings.get(plurx_core::store::keys::DV_HDR_PROCESSING).map(String::as_str), false)),
@@ -2187,8 +2188,8 @@ fn dolby_vision_refit_items(
                 RequirementStatus::Unmet
             },
             evidence: format!(
-                "{} of {} Profile 7 FEL titles fitted for their current source ({} keep identity curves, {} refused by the helper). Fits run in the background while a switch is on.",
-                p.fitted, p.fel_titles, p.identity, p.refused
+                "{} of {} Profile 7 FEL titles fitted for their current source ({} keep identity curves, {} refused by the helper). {} more serve quick curves until their full fit. Fits run in the background while a switch is on.",
+                p.fitted, p.fel_titles, p.identity, p.refused, p.quick
             ),
         },
         Err(error) => DeveloperRequirement {
@@ -3231,6 +3232,79 @@ async fn chapter_thumbnails(state: &AppState) -> DeveloperEnableItem {
                     chapter_thumbs::EXTRACT_TIMEOUT.as_secs(),
                     human_bytes(bytes),
                     root.display()
+                ),
+            },
+        ],
+    }
+}
+
+/// Scrub previews: the pictures shown while a viewer drags the seek bar. Made
+/// by an idle sweep, so the rows say what it has made and what it is waiting
+/// for; none of them turns the switch.
+async fn scrub_previews(state: &AppState) -> DeveloperEnableItem {
+    let enabled = super::scrub_previews::enabled(&state.applied).await;
+    let counts = state.scrub_previews.snapshot();
+    let (complete, partial, bytes) = state.scrub_previews.footprint().await;
+    let tools = crate::still_picture::tools().await;
+    let missing = match (tools.zscale, tools.dolby) {
+        (true, true) => None,
+        (true, false) => Some("Dolby Vision Profile 5"),
+        (false, true) => Some("HDR10 and HLG"),
+        (false, false) => Some("HDR and Dolby Vision"),
+    };
+    let working = match counts.building {
+        Some((file, ready, total)) => {
+            format!("Working on file {file}: {ready} of {total} tiles are ready.")
+        }
+        None => {
+            "No set is being made now; the sweep only runs while this server is idle.".to_owned()
+        }
+    };
+    let waiting = match counts.waiting {
+        None => "",
+        Some(crate::scrub_previews::Waiting::Node) => {
+            " Waiting: a viewer or another background job is using this server."
+        }
+        Some(crate::scrub_previews::Waiting::Source) => {
+            " Waiting: a media folder has no reader slot free, or a viewer needs it."
+        }
+    };
+    DeveloperEnableItem {
+        id: "scrub_previews",
+        title: "Make scrub previews for the seek bar",
+        enabled: Some(enabled),
+        setting: Some("scrub_previews"),
+        requirements: vec![
+            DeveloperRequirement {
+                id: "scrub_previews_colour",
+                title: "ffmpeg can show HDR in ordinary colours",
+                status: if missing.is_none() {
+                    RequirementStatus::Met
+                } else {
+                    RequirementStatus::Unmet
+                },
+                evidence: match missing {
+                    None => "ffmpeg has the HDR10, HLG and Dolby Vision tone maps.".to_owned(),
+                    Some(kind) => format!(
+                        "This ffmpeg cannot tone-map {kind}, so those files get no previews \
+                         and their seek bars show the time alone."
+                    ),
+                },
+            },
+            DeveloperRequirement {
+                id: "scrub_previews_work",
+                title: "What this server has made",
+                // Counters read from this process, so always answerable.
+                status: RequirementStatus::Met,
+                evidence: format!(
+                    "On disk: {complete} finished set(s) and {partial} unfinished, {}. They \
+                     may use a tenth of the playback cache. Since this process started: {} \
+                     set(s) finished, {} file(s) that could not be decoded, {} sheet(s) \
+                     served. {working}{waiting}",
+                    human_bytes(bytes),
+                    counts.sets_built,
+                    counts.sets_failed,
+                    counts.sheets_served,
                 ),
             },
         ],

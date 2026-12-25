@@ -2561,6 +2561,7 @@ async fn cluster_discovery_queues_a_census_after_a_historical_ready_request() {
         samples: 7,
         differing: 1,
         index_attempts: 0,
+        reader: 0,
     };
     assert!(store
         .merge_file_probe_hevc_parameter_sets(file_id, file.size, file.mtime, &verdict.to_json())
@@ -2588,6 +2589,120 @@ async fn cluster_discovery_queues_a_census_after_a_historical_ready_request() {
             &canonical.video_identity,
             false,
         )
+    );
+}
+
+/// Fresh-file priority lives in the replicated store, not in the scanning
+/// node's memory: a discovery pass on a manager that never saw the scan
+/// still queues a re-published file ahead of a backlog the cursor would walk
+/// first, and settles it once queued.
+#[tokio::test]
+async fn cluster_discovery_puts_a_published_file_ahead_of_its_backlog() {
+    let dir = crate::test_tempdir().expect("work directory");
+    let store = Arc::new(SqliteStore::open(&dir.path().join("catalogue.sqlite")).expect("store"));
+    let library = store
+        .create_library(&NewLibrary {
+            name: "Movies".to_owned(),
+            kind: LibraryKind::Movies,
+            paths: vec![dir.path().to_path_buf()],
+            anime: false,
+        })
+        .await
+        .expect("library");
+    let item = store
+        .insert_item(&NewItem {
+            library_id: library.id,
+            kind: ItemKind::Movie,
+            parent_id: None,
+            title: "Backlog".to_owned(),
+            year: None,
+            season_number: None,
+            episode_number: None,
+        })
+        .await
+        .expect("item");
+    let publish = |name: &'static str, size: i64| {
+        let store = Arc::clone(&store);
+        let path = dir.path().join(name);
+        async move {
+            store
+                .upsert_file(
+                    item,
+                    path.to_str().expect("path"),
+                    size,
+                    1,
+                    &ProbeResult {
+                        video_codec: Some("h264".to_owned()),
+                        raw_json: Some(
+                            r#"{"streams":[{"codec_type":"video","codec_name":"h264"}]}"#
+                                .to_owned(),
+                        ),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("file")
+        }
+    };
+    let mut files = Vec::new();
+    for name in ["a.mkv", "b.mkv", "c.mkv", "d.mkv", "e.mkv", "f.mkv"] {
+        files.push(publish(name, 100).await);
+    }
+    // Examined long ago: nothing is fresh, and the cursor sits on the last
+    // file, so the backlog walks a, b, c, d, e and reaches f last.
+    for row in store.fragment_index_fresh(64).await.expect("fresh") {
+        assert!(store
+            .settle_fragment_index_fresh(row)
+            .await
+            .expect("settle"));
+    }
+    let last = *files.last().expect("files");
+    // The scan republishes f. Nothing tells any JobManager.
+    assert_eq!(publish("f.mkv", 200).await, last);
+
+    let jobs = manager(store.clone(), dir.path());
+    store
+        .put_setting(
+            &jobs.local_job_key(keys::JOB_VOD_INDEX_CURSOR),
+            &last.to_string(),
+        )
+        .await
+        .expect("cursor");
+    let transcode = Arc::new(TranscodeManager::new(
+        store.clone(),
+        dir.path().join("work"),
+        EncoderCaps::default(),
+        Pipeline::Cpu,
+    ));
+    let permit = tokio_util::sync::CancellationToken::new();
+    jobs.discover_cluster_fragment_indexes_with_permit(transcode, &permit)
+        .await;
+
+    let queued: HashSet<i64> = store
+        .analysis_requests(64)
+        .await
+        .expect("requests")
+        .into_iter()
+        .map(|row| row.file_id)
+        .collect();
+    let expected: HashSet<i64> = [last, files[0], files[1], files[2]].into_iter().collect();
+    assert_eq!(
+        queued, expected,
+        "the published file first, then the backlog, four files a pass"
+    );
+    assert!(
+        store
+            .fragment_index_fresh(64)
+            .await
+            .expect("fresh")
+            .is_empty(),
+        "settled once its work is queued"
+    );
+    assert_eq!(
+        jobs.job_stamp(&jobs.local_job_key(keys::JOB_VOD_INDEX_CURSOR))
+            .await,
+        Some(files[2]),
+        "only backlog entries move the cursor"
     );
 }
 
@@ -4173,6 +4288,7 @@ const CLUSTER_SINGLETON_RESOURCES: &[&str] = &[
     "backup:cluster",
     "provider:artwork",
     "provider:genres",
+    "provider:title-logos",
     "scan:library:1",
     "repair:probe",
     "candidate:pretranscode",
@@ -6118,20 +6234,29 @@ async fn analysis_hash_stop_signal_observes_foreground_playback() {
     );
 }
 
-/// Discovery order: the files a scan added or changed come first, in the
-/// order they were noted, then the backlog from its cursor -- each file once,
-/// and only files a library still lists. Only backlog entries are flagged.
+/// Discovery order: the files a scan published come first, in the order the
+/// fresh list gives them, then the backlog from its cursor -- each file once,
+/// and only files a library still lists. A fresh entry carries the row to
+/// settle; a fresh row no library lists comes back apart.
 #[test]
 fn fresh_files_go_before_the_backlog() {
+    use plurx_core::store::fragment_index_fresh::FreshIndexFile;
     let paths = [1, 9, 17, 120, 5910]
         .into_iter()
         .map(|file_id| (file_id, PathBuf::from(format!("/{file_id}.mkv"))))
         .collect();
-    let ordered: Vec<(i64, bool)> =
-        fresh_first(ordered_index_paths(paths, Some(17)), &[9, 404, 1, 9, 5910])
-            .into_iter()
-            .map(|(file_id, _, backlog)| (file_id, backlog))
-            .collect();
+    let row = |file_id| FreshIndexFile {
+        file_id,
+        revision: 1,
+    };
+    let (listed, unlisted) = fresh_first(
+        ordered_index_paths(paths, Some(17)),
+        &[row(9), row(404), row(1), row(5910)],
+    );
+    let ordered: Vec<(i64, bool)> = listed
+        .into_iter()
+        .map(|(file_id, _, fresh)| (file_id, fresh.is_none()))
+        .collect();
     assert_eq!(
         ordered,
         [
@@ -6142,6 +6267,7 @@ fn fresh_files_go_before_the_backlog() {
             (17, true)
         ]
     );
+    assert_eq!(unlisted, [row(404)]);
 }
 
 #[test]
@@ -7365,6 +7491,185 @@ async fn the_artwork_sweep_is_a_no_op_on_a_healthy_library() {
     assert_eq!(jobs.sweep_artwork().await.expect("sweep"), 0);
 }
 
+/// A library enriched before title logos existed gains them from the scheduled
+/// artwork pass alone, and each title is asked about once, whether or not it
+/// has a logo.
+#[tokio::test]
+async fn the_artwork_pass_gives_an_enriched_library_its_title_logos() {
+    use axum::routing::get;
+    let store = Arc::new(SqliteStore::open_in_memory().expect("store"));
+    let artwork = crate::test_tempdir().expect("artwork");
+    let library = store
+        .create_library(&NewLibrary {
+            name: "Movies".into(),
+            kind: LibraryKind::Movies,
+            paths: vec!["/movies".into()],
+            anime: false,
+        })
+        .await
+        .expect("library");
+    let mut movies = Vec::new();
+    for tmdb_id in [7_i64, 8] {
+        let movie = store
+            .insert_item(&NewItem {
+                library_id: library.id,
+                kind: ItemKind::Movie,
+                parent_id: None,
+                title: format!("Movie {tmdb_id}"),
+                year: Some(2026),
+                season_number: None,
+                episode_number: None,
+            })
+            .await
+            .expect("movie");
+        store
+            .apply_metadata(
+                movie,
+                &MetadataPatch {
+                    tmdb_id: Some(tmdb_id),
+                    poster_path: Some(format!("{movie}-poster.jpg")),
+                    backdrop_path: Some(format!("{movie}-backdrop.jpg")),
+                    enriched: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("enriched");
+        movies.push(movie);
+    }
+    let requests = Arc::new(AtomicUsize::new(0));
+    let log = Arc::clone(&requests);
+    let images = |logos: serde_json::Value| {
+        get(move || async move { axum::Json(serde_json::json!({ "logos": logos })) })
+    };
+    let app = axum::Router::new()
+        .route(
+            "/movie/7/images",
+            images(serde_json::json!([{ "file_path": "/seven.png", "iso_639_1": "en" }])),
+        )
+        .route("/movie/8/images", images(serde_json::json!([])))
+        .route(
+            "/original/seven.png",
+            get(|| async { b"\x89PNG\r\n\x1a\nseven".to_vec() }),
+        )
+        .layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                log.fetch_add(1, Ordering::SeqCst);
+                next.run(request)
+            },
+        ));
+    let base = serve(app).await;
+    let jobs = manager_with_tmdb(store.clone(), artwork.path(), &base);
+    store
+        .put_setting(keys::TMDB_API_KEY, "test-key")
+        .await
+        .expect("fixture key");
+
+    Arc::clone(&jobs).artwork_retry_pass().await;
+
+    let logo = store
+        .title_logo(movies[0])
+        .await
+        .expect("read")
+        .expect("logo");
+    assert!(artwork.path().join(&logo).is_file());
+    assert_eq!(store.title_logo(movies[1]).await.expect("read"), None);
+    assert_eq!(requests.load(Ordering::SeqCst), 3);
+
+    Arc::clone(&jobs).title_logo_pass().await;
+    assert_eq!(requests.load(Ordering::SeqCst), 3, "nothing is asked twice");
+}
+
+/// Fix Match and Refresh artwork need the artwork lease, so a logo pass must
+/// not hold it; and a match changed under the pass keeps nothing of the old.
+#[tokio::test]
+async fn a_title_logo_pass_leaves_the_artwork_lease_free_and_yields_to_a_new_match() {
+    use axum::routing::get;
+    let store = Arc::new(SqliteStore::open_in_memory().expect("store"));
+    let artwork = crate::test_tempdir().expect("artwork");
+    let library = store
+        .create_library(&NewLibrary {
+            name: "Movies".into(),
+            kind: LibraryKind::Movies,
+            paths: vec!["/movies".into()],
+            anime: false,
+        })
+        .await
+        .expect("library");
+    let movie = store
+        .insert_item(&NewItem {
+            library_id: library.id,
+            kind: ItemKind::Movie,
+            parent_id: None,
+            title: "Movie".into(),
+            year: Some(2026),
+            season_number: None,
+            episode_number: None,
+        })
+        .await
+        .expect("movie");
+    let matched = |tmdb_id: i64| MetadataPatch {
+        tmdb_id: Some(tmdb_id),
+        enriched: true,
+        ..Default::default()
+    };
+    store
+        .apply_metadata(movie, &matched(7))
+        .await
+        .expect("first match");
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (reached, held) = (Arc::clone(&entered), Arc::clone(&release));
+    let app = axum::Router::new()
+        .route(
+            "/movie/7/images",
+            get(|| async {
+                axum::Json(serde_json::json!({
+                    "logos": [{ "file_path": "/seven.png", "iso_639_1": "en" }]
+                }))
+            }),
+        )
+        .route(
+            "/original/seven.png",
+            get(move || async move {
+                reached.notify_one();
+                held.notified().await;
+                b"\x89PNG\r\n\x1a\nseven".to_vec()
+            }),
+        );
+    let base = serve(app).await;
+    let jobs = manager_with_tmdb(store.clone(), artwork.path(), &base);
+    store
+        .put_setting(keys::TMDB_API_KEY, "test-key")
+        .await
+        .expect("fixture key");
+
+    let pass = tokio::spawn(Arc::clone(&jobs).title_logo_pass());
+    tokio::time::timeout(PROVIDER_LIVENESS, entered.notified())
+        .await
+        .expect("the logo is being downloaded");
+    let lease = jobs
+        .acquire_job("provider:artwork".to_owned())
+        .await
+        .expect("lease store")
+        .expect("Fix Match can take the artwork lease");
+    store
+        .apply_metadata(movie, &matched(8))
+        .await
+        .expect("new match");
+    let _ = lease.release().await;
+    release.notify_one();
+    tokio::time::timeout(PROVIDER_LIVENESS, pass)
+        .await
+        .expect("pass ends")
+        .expect("pass");
+
+    assert_eq!(store.title_logo(movie).await.expect("read"), None);
+    let due = store.title_logo_candidates(now(), 10).await.expect("due");
+    assert_eq!(due.len(), 1, "the new match is asked about next");
+    assert_eq!(due[0].tmdb_id, 8);
+}
+
 /// The daemon owns the bound, not merely the store query. An inherited
 /// backlog larger than one batch advances by exactly that batch and leaves
 /// the tail due for the next scheduler tick.
@@ -8017,6 +8322,7 @@ fn a_pairing_refusal_keeps_the_enhancement_layer_on_disk() {
         video_index: 0,
         probe_revision: 3,
         helper_identity: "helper".into(),
+        fit_version: plurx_core::transcode::dv_refit::FIT_VERSION.into(),
     };
     let paired = refusal(
         &source,

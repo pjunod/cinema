@@ -13,7 +13,12 @@ struct ServerInfo: Codable {
     var name: String?
     var version: String?
     var build: String?
+    /// The cluster id: every committed voter answers with the same one.
     var instanceId: String?
+    var nodeId: String?
+    /// The server's switch for showing individual nodes. Absent on older
+    /// servers, which reads as off.
+    var presentNodes: Bool?
     var playbackDisplayAwareAuto: Bool?
     var playbackAutoAbr: Bool?
     var displayAwareAutoProtocol: String?
@@ -34,10 +39,6 @@ func serverSettingsLabel(name: String?, hostname: String?) -> String? {
     guard let name, !name.isEmpty else { return hostname }
     guard let hostname, !hostname.isEmpty, hostname.caseInsensitiveCompare(name) != .orderedSame else { return name }
     return "\(name) · \(hostname)"
-}
-
-struct ClusterIngress: Codable {
-    var nodeUrls: [String]?
 }
 
 struct User: Codable {
@@ -141,6 +142,8 @@ struct Item: Codable, Identifiable, Hashable {
     var overview: String?
     var poster: String?
     var backdrop: String?
+    /// The title's own artwork logo, on a movie or show's detail response.
+    var logo: String? = nil
     var seasonNumber: Int?
     var episodeNumber: Int?
     var showTitle: String?

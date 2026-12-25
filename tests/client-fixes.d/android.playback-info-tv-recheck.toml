@@ -1,0 +1,48 @@
+# A television recheck of Android Playback info: Diagnostics rows that drew raw or empty values, and a start time that ignored repairs.
+[[fixes]]
+id = "android.playback-info-tv-recheck.surface-ledger-in-words"
+commits = ["a5a487f9b09f5ab45a4921e9929b227489db4d8e"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlayerScreen.kt"
+source_anchor = "internal fun surfaceHistoryLine(rows: List<SurfaceLedgerRow>, epochMs: Long): String? {"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackInfoModelTest.kt"
+test_anchor = "fun surfaceHistoryIsOneLineAFaultInWordsFromThePlayersStart()"
+
+[[fixes]]
+id = "android.playback-info-tv-recheck.prepared-switch-rows-only-when-measured"
+commits = ["e2de828be3a5a597011077b63beae499d8d726e0"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PreparedSwitchMeasurement.kt"
+source_anchor = "val commit = commitAtMs ?: return null"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackInfoModelTest.kt"
+test_anchor = "fun aPlayWithNoSwitchHasNoPreparedSwitchRowsOrAvailability()"
+
+[[fixes]]
+id = "android.playback-info-tv-recheck.started-in-counts-repairs"
+commits = ["22f6b211b85b9e936d228aa580cf0d2c75b7e69a"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/FirstFrameRecord.kt"
+source_anchor = "fun startingElapsedMs(nowMs: Long): Long? ="
+test = "clients/android/app/src/test/java/tv/plurx/app/player/FirstFrameRecordTest.kt"
+test_anchor = "fun aRepairBeforeTheFirstFrameIsStillTheSameStart()"
+
+[[fixes]]
+id = "android.playback-info-tv-recheck.output-route-note"
+commits = ["8f2e42ce3f52afc2c79bd40b9ddcab34604b26bc"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlaybackInfoModel.kt"
+source_anchor = "\"device_audio\" -> details.deviceAudio to details.deviceAudioNote"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackInfoModelTest.kt"
+test_anchor = "fun theOutputRouteQualifierIsANoteNotPartOfTheValue()"
+
+[[fixes]]
+id = "android.playback-info-tv-recheck.start-record-carried-seek"
+commits = ["ff8cf05b73ddc923c2ca377a863537600c04e9a4"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/FirstFrameRecord.kt"
+source_anchor = "fun attempt(atMs: Long, seekPending: Boolean) {"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/FirstFrameRecordTest.kt"
+test_anchor = "fun aPendingSeekCarriedIntoARepairLeavesNoStartTime()"
+
+[[fixes]]
+id = "android.playback-info-tv-recheck.open-switch-window-is-pending"
+commits = ["e6a191c5dcac5dc3e22044a0b32bf8b314aa0db6"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlaybackInfoModel.kt"
+source_anchor = "details.preparedSwitch?.takeIf { it.settled }?.let { switch ->"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackInfoModelTest.kt"
+test_anchor = "fun aSwitchStillBeingMeasuredIsPendingNotMissing()"

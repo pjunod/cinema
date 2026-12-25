@@ -16,9 +16,10 @@ internal object InvitationLogin {
         val saved = runBlocking(Dispatchers.IO) { withTimeout(500) { SettingsStore(context).flow.first() } }
         val token = saved.token ?: return false
         if (saved.instanceId == null || saved.userId == null) return false
-        if (RemoteProfileScope.create(saved.origin, saved.instanceId, saved.userId) != profile || fingerprint(token) != expected) return false
+        if (RemoteProfileScope.create(saved.identityOrigin, saved.instanceId, saved.userId) != profile || fingerprint(token) != expected) return false
         val live = Session.playbackAuthorization()
-        if (live.origin.isNotEmpty() && Session.canonicalOrigin(live.origin) != profile.origin) return false
+        // The account's stable address, not the node serving it now.
+        if (live.origin.isNotEmpty() && Session.canonicalOrigin(Session.identityOrigin) != profile.origin) return false
         if (live.token != null && fingerprint(requireNotNull(live.token)) != expected) return false
         true
     }.getOrDefault(false)

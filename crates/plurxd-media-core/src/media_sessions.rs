@@ -1777,7 +1777,9 @@ pub struct CandidateCatalogContext {
 
 impl CandidateCatalogContext {
     /// Recover the exact discovery scope without treating a transformed
-    /// transport or decoder-only snapshot as the original client claim.
+    /// transport or decoder-only snapshot as the original client claim. The
+    /// query keeps a muxed source copy its request offered: an issued split
+    /// or an encode then drops that authority from the request alone.
     pub fn validated_catalog_query(
         &self,
         request: &SessionRequest,
@@ -1810,7 +1812,8 @@ impl CandidateCatalogContext {
             && query.audio_offset_ms == request.audio_offset_ms
             && query.subtitle_burn == request.subtitle_burn
             && query.presentation == request.presentation
-            && query.audio_claim == request.audio_claim
+            && (query.audio_claim == request.audio_claim
+                || query.offered_muxed_copy_beyond(request))
             && serde_json::to_value(&query.caps).ok()? == serde_json::to_value(&self.caps).ok()?)
         .then_some(query)
     }
@@ -8153,13 +8156,20 @@ pub async fn lease_loop(state: MediaSessionDeps, cluster: crate::cluster::Cluste
 /// three-second owner heartbeat. Session leases self-fence at their exact
 /// expiry, so cleanup can run coarsely without weakening correctness; the
 /// replicated backend also preflights and avoids an idle Raft proposal.
-pub async fn maintenance_loop(store: Arc<dyn Store>) {
+///
+/// `passed` changes after each pass that succeeded.
+pub async fn maintenance_loop(store: Arc<dyn Store>, passed: tokio::sync::watch::Sender<()>) {
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(5 * 60));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         interval.tick().await;
-        if let Err(error) = store.maintain_media_sessions(unix_ms()).await {
-            tracing::debug!(%error, "media-session lifecycle maintenance unavailable");
+        match store.maintain_media_sessions(unix_ms()).await {
+            Ok(()) => {
+                passed.send_replace(());
+            }
+            Err(error) => {
+                tracing::debug!(%error, "media-session lifecycle maintenance unavailable");
+            }
         }
     }
 }

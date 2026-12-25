@@ -308,6 +308,7 @@ async fn overview_eta_is_queued_work_at_the_group_pace() {
         cancelled: 0,
         last: None,
         nodes: Vec::new(),
+        scan: None,
     });
     let summary = summarize_activity(&observation);
     let analysis = summary
@@ -1298,6 +1299,7 @@ async fn group_eta_leaves_out_blocked_work_and_churn_is_per_group() {
         cancelled: 0,
         last: None,
         nodes: Vec::new(),
+        scan: None,
     };
     observation
         .attempts
