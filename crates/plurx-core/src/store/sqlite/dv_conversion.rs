@@ -1886,6 +1886,9 @@ mod tests {
             // v175 adds the history sweep's version 3 rules; the source-tail
             // rewind restores the version-2 trigger and marker.
             "INSERT INTO analysis_history_sweep_schema (singleton, version) VALUES (1, 3)",
+            // v176 adds the reader turn tables and their charge triggers; the
+            // shared history sweep v3 rewind drops them first.
+            "CREATE TABLE reader_turn_wants",
         ];
 
         assert!(

@@ -971,8 +971,10 @@ fn published_statement(migration: &str, opening: &str) -> String {
 // Inventory every lease-owned object (including foreign-named indexes/triggers)
 // and every existing object the rewind replaces. Validate before any DROP can
 // hide hostile drift from the older extensions' own strict validators.
+// The reader turns charge from two triggers on `source_leases` and are
+// rewound on their own.
 pub(crate) const SOURCE_LEASE_REWIND_SHAPE_SQL: &str = "SELECT type,name,sql FROM sqlite_master
- WHERE sql IS NOT NULL AND (
+ WHERE sql IS NOT NULL AND name NOT GLOB 'reader_turn_*' AND (
  name GLOB 'source_lease*' OR tbl_name GLOB 'source_lease*'
  OR name IN (
  'background_job_required_resources','analysis_required_resources',
@@ -2100,9 +2102,29 @@ fn rewind_ai_authority_to_v144(conn: &rusqlite::Connection) {
         .expect("published AI authority rewind");
 }
 
+/// Remove the v176 reader turns. A want lasts a minute and a charge only as
+/// long as wants do, so the rewind discards no durable state.
+fn rewind_reader_turns_to_v175(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("reader turn ordinal");
+    if version != 176 {
+        return;
+    }
+    conn.execute_batch(
+        "DROP TRIGGER reader_turn_charge;
+         DROP TRIGGER reader_turn_start;
+         DROP TABLE reader_turn_wants;
+         DROP TABLE reader_turn_service;
+         PRAGMA user_version=175;",
+    )
+    .expect("rewind the reader turns");
+}
+
 /// Step v175 (terminal history sweep version 3) back to the version-2
 /// trigger and marker. Requests and the cursor stay.
 fn rewind_history_sweep_v3_to_v174(conn: &rusqlite::Connection) {
+    rewind_reader_turns_to_v175(conn);
     let version = conn
         .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
         .expect("history sweep v3 ordinal");
@@ -2280,12 +2302,12 @@ pub(super) fn rewind_empty_native_identity_to_v161(conn: &rusqlite::Connection) 
 /// Restore the published v136 views and managed marker without discarding
 /// queued work or reservations.
 fn rewind_file_root_scope_to_v136(conn: &rusqlite::Connection) {
-    // Rewind appended extensions in reverse order: terminal history sweep
-    // version 3 (v175), binge and watch signals (v174 through v169), the queue
-    // maintenance indexes (v168), unconfirmed bindings (v167), the DV
-    // active-area table (v166), the waiter consumer index (v165), the subtitle
-    // scheduling indexes (v164, v163), native identity (v162), then DVR paging
-    // (v161) and dispatch (v160), the Activity
+    // Rewind appended extensions in reverse order: the reader turns (v176),
+    // terminal history sweep version 3 (v175), binge and watch signals (v174
+    // through v169), the queue maintenance indexes (v168), unconfirmed
+    // bindings (v167), the DV active-area table (v166), the waiter consumer
+    // index (v165), the subtitle scheduling indexes (v164, v163), native
+    // identity (v162), then DVR paging (v161) and dispatch (v160), the Activity
     // later-run indexes (v159), then terminal history sweep version 2 (v158),
     // then provisional subtitle source proofs (v157), then F+ retention by key
     // (v156), then the terminal history sweep (v155), then the apply-path

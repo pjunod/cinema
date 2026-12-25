@@ -264,6 +264,10 @@ const _: () = assert!(migration_is(
     super::background_job_maintenance_indexes::SCHEMA
 ));
 const _: () = assert!(migration_is(
+    super::reader_turns::SQLITE_INTRODUCED_SCHEMA,
+    super::reader_turns::SCHEMA
+));
+const _: () = assert!(migration_is(
     JOB_RESOURCES_VERSION,
     super::source_leases::JOB_RESOURCES_MIGRATION
 ));
@@ -1624,6 +1628,8 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     // history for a removed node is no longer protected. After v160, which
     // recreates the version 2 sweep trigger.
     super::analysis_history_sweep::MIGRATION_V3,
+    // v176: kinds of background work take turns at a full disk's readers.
+    super::reader_turns::SCHEMA,
 ];
 
 /// Highest SQLite schema version this binary can read and migrate.
@@ -2654,6 +2660,7 @@ impl SqliteStore {
         super::dv_m7_attempts::verify_sqlite(conn)?;
         super::dv_m7_outcomes::verify_sqlite(conn)?;
         super::dv_active_area::verify_sqlite(conn)?;
+        super::reader_turns::verify_sqlite(conn)?;
         if !Self::native_authority_schema_exists(conn)? {
             return Err(StoreError::Migration(
                 "missing native storage identity schema".into(),

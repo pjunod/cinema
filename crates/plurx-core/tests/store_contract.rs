@@ -147,6 +147,8 @@ mod planning_capacity;
 mod playback_device_caps;
 #[path = "store_contract/playback_handoffs.rs"]
 mod playback_handoffs;
+#[path = "store_contract/reader_turns.rs"]
+mod reader_turns;
 #[path = "store_contract/remote.rs"]
 mod remote;
 #[path = "store_contract/resource_settings.rs"]
@@ -980,6 +982,11 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     // The verdict alone, for dv_title_scan before it binds (same test file).
     "claim_verdict",
     "scans_behind_subtitles",
+    // Reader turns: tests/store_contract/reader_turns.rs, on both backends.
+    "jobs_waiting_for_reader",
+    "want_reader_for_jobs",
+    "want_reader_for_analysis",
+    "reader_turn_is_over",
     "explain_job_claim",
     "claim_artifact_job",
     "resolve_claim",
@@ -13945,7 +13952,18 @@ async fn replicated_source_lease_rewind(client: &Client) -> Option<Vec<String>> 
             "expanded owner facts cannot be discarded by fixture contract"
         );
     }
-    let mut plan = expanded.map_or_else(Vec::new, |witness| witness.contract.clone());
+    // The reader turns charge from a trigger on the lease table.
+    let mut plan = [
+        "DROP TRIGGER IF EXISTS reader_turn_start;",
+        "DROP TRIGGER IF EXISTS reader_turn_charge;",
+        "DROP TABLE IF EXISTS reader_turn_wants;",
+        "DROP TABLE IF EXISTS reader_turn_service;",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    if let Some(witness) = expanded {
+        plan.extend(witness.contract.iter().cloned());
+    }
     plan.extend(source_lease_rewind_plan());
     Some(
         plan.iter()
@@ -14800,6 +14818,87 @@ async fn replicated_maintenance_indexes_install_and_reopen() {
             assert_eq!(indexes().await, 6);
         }
     }
+}
+
+/// A voter adds the reader turns (standalone v176) to a catalog that predates
+/// them, reopening keeps them, and an incomplete set refuses.
+#[cfg(feature = "hiqlite-contract-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replicated_reader_turns_install_and_reopen() {
+    let _case = HIQLITE_CASE.lock().await;
+    let cluster = ContractCluster::start().await;
+    let client = Client::remote(
+        cluster.addresses.clone(),
+        true,
+        true,
+        CONTRACT_API_SECRET.to_owned(),
+        false,
+        None,
+    )
+    .await
+    .expect("reader turn client");
+    let telemetry = cluster._root.path().join("reader-turns.db");
+    let objects = || async {
+        let rows: Vec<I64Value> = client
+            .query_consistent_map(
+                "SELECT COUNT(*) AS value FROM sqlite_master WHERE name GLOB 'reader_turn_*' AND sql IS NOT NULL",
+                hiqlite::params!(),
+            )
+            .await
+            .expect("read the reader turns");
+        rows[0].value
+    };
+    drop(
+        HiqliteAuthStore::bootstrap(client.clone(), CONTRACT_INSTANCE_ID, &telemetry)
+            .await
+            .expect("bootstrap with the reader turns"),
+    );
+    assert_eq!(
+        objects().await,
+        4,
+        "bootstrap installs both tables and both triggers"
+    );
+
+    let run = |statements: &'static [&'static str]| {
+        let client = client.clone();
+        async move {
+            client
+                .txn(statements.iter().map(|sql| (*sql, hiqlite::params!())))
+                .await
+                .expect("change the catalog")
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()
+                .expect("commit the catalog");
+        }
+    };
+    run(&[
+        "DROP TRIGGER reader_turn_start",
+        "DROP TRIGGER reader_turn_charge",
+        "DROP TABLE reader_turn_wants",
+        "DROP TABLE reader_turn_service",
+    ])
+    .await;
+    assert!(
+        HiqliteAuthStore::open(client.clone(), &telemetry)
+            .await
+            .is_err(),
+        "a learner waits for a voter: its claims read these tables"
+    );
+    for _ in 0..2 {
+        drop(
+            HiqliteAuthStore::open_or_migrate(client.clone(), &telemetry)
+                .await
+                .expect("voter installs the reader turns"),
+        );
+        assert_eq!(objects().await, 4);
+    }
+    run(&["DROP TRIGGER reader_turn_charge"]).await;
+    assert!(
+        HiqliteAuthStore::open_or_migrate(client.clone(), &telemetry)
+            .await
+            .is_err(),
+        "an incomplete set is not repaired in place"
+    );
 }
 
 /// A voter adds the waiter consumer index (standalone v165) to a catalog that
@@ -24228,7 +24327,15 @@ fn contract_inventory_matches_every_store_method() {
     // are named in `MEDIA_METHODS` and covered on both backends by
     // `audio_sample_entry_backfill_writes_are_exactly_fenced`.
     // No new trait or supertrait of `Store`.
-    assert_eq!(declared.len(), 712, "review the Store method count");
+    // 712 -> 716: reader turns (E-FEC6AF02B6): `jobs_waiting_for_reader`,
+    // `want_reader_for_jobs`,
+    // `want_reader_for_analysis` and `reader_turn_is_over` share a full
+    // disk's readers between kinds of background work. Named in
+    // BACKGROUND_JOB_METHODS, covered on both backends by
+    // reader_turns::kinds_of_background_work_take_turns_at_a_full_disk_on_every_backend
+    // and analysis_requests_take_turns_and_a_viewer_does_not_wait_on_every_backend.
+    // No new trait or supertrait of `Store`.
+    assert_eq!(declared.len(), 716, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
