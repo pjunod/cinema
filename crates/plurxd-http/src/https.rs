@@ -151,6 +151,20 @@ impl Identity {
     }
 }
 
+/// The certificate of the identity this node generated for itself, without its
+/// key, for a command that runs on the node and has to trust its own server.
+pub fn managed_certificate_pem(data_dir: &Path) -> Result<Vec<u8>> {
+    let directory = std::fs::canonicalize(data_dir)
+        .context("the data directory is unavailable")?
+        .join("https");
+    validate_managed_directory(&directory)?;
+    let material = read_regular(&directory.join(MANAGED_IDENTITY_FILE), true, true)?;
+    pem_blocks(&material)?
+        .into_iter()
+        .find_map(|(label, pem)| (label == "CERTIFICATE").then_some(pem))
+        .context("the managed HTTPS identity holds no certificate")
+}
+
 /// Strictly split PEM: whitespace is the only permitted surrounding material.
 fn pem_blocks(input: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
     let mut text = std::str::from_utf8(input)

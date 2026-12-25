@@ -36,9 +36,12 @@ fn derivative_encoder() -> String {
     crate::ffmpeg::ffmpeg_bin()
 }
 
-async fn pipeline() -> String {
+/// PNG output is keyed apart: it is written as RGBA since a palette PNG lost
+/// its transparency, and only those variants need deriving again.
+async fn pipeline(format: &str) -> String {
+    let output = if format == "png" { "-rgba" } else { "" };
     format!(
-        "{ARTWORK_PIPELINE}:{}",
+        "{ARTWORK_PIPELINE}{output}:{}",
         crate::ffmpeg::fragment_index_engine_digest().await
     )
 }
@@ -63,7 +66,7 @@ pub(super) async fn spec(
         source_sha256: hex::encode(digest),
         width: size.width()?,
         format: format.into(),
-        pipeline: pipeline().await,
+        pipeline: pipeline(format).await,
     };
     spec.validate().ok()?;
     Some(spec)
@@ -378,7 +381,7 @@ async fn prepare(
         if supplied.is_none() {
             return Err("artwork holders unavailable".into());
         }
-        if spec.pipeline != pipeline().await
+        if spec.pipeline != pipeline(&spec.format).await
             || !crate::ffmpeg::fragment_index_engine_is_current().await
         {
             return Err("artwork pipeline changed".into());
@@ -679,10 +682,20 @@ async fn pass(
     // free the thread under a running encoder.
     let admission = Arc::new(admission);
     let keeper: Arc<dyn OriginalWorkKeeper> = admission.clone();
-    let local_pipeline = with_original_work_keeper(Arc::clone(&keeper), pipeline()).await;
+    let (png_pipeline, other_pipeline) = with_original_work_keeper(Arc::clone(&keeper), async {
+        (pipeline("png").await, pipeline("jpeg").await)
+    })
+    .await;
     for candidate in page.jobs {
         let kind = match candidate.supported_payload() {
-            Ok(JobPayload::ArtworkDerivative { spec, .. }) if spec.pipeline == local_pipeline => {
+            Ok(JobPayload::ArtworkDerivative { spec, .. })
+                if spec.pipeline
+                    == *(if spec.format == "png" {
+                        &png_pipeline
+                    } else {
+                        &other_pipeline
+                    }) =>
+            {
                 if tokio::fs::File::open(state.artwork_dir.join(&spec.source_name))
                     .await
                     .is_err()

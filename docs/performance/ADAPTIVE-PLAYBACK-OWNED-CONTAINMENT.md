@@ -54,6 +54,16 @@ original domain can prove kernel task extinction only from its actual retained
 interfaces; a kill request or a leader's exit supplies no such proof.
 Identity or cleanup uncertainty retains custody instead of returning capacity.
 
+A descendant that outlives the root is handed to the init of the PID
+namespace. When that is the daemon, as in a container, `try_extinction`
+collects it (`containment/orphans.rs`): as a zombie it would count in
+`pids.current` forever. Only an exited child whose `/proc/PID/cgroup` names
+this exact leaf is waited for, through a pidfd, and only after the root's own
+owner has collected the root, the one owned child a leaf ever holds. cgroup v2
+keeps reporting a zombie's cgroup there, though not in `cgroup.procs`
+([Processes](https://docs.kernel.org/admin-guide/cgroup-v2.html#processes)).
+A daemon that is not PID 1 collects nothing; its init does.
+
 The delegated subtree is trusted controller authority. Pinning descriptors
 does not prevent another principal with that authority from raising limits or
 migrating tasks. A production child must have no controller-write, descriptor

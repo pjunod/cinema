@@ -664,7 +664,7 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
           )
           AND (
             (d.terminal=1 AND NOT EXISTS(SELECT 1 FROM background_jobs j WHERE j.kind='dv_title_scan'
-              AND j.state IN ('queued','running','cancelling') AND json_extract(j.payload_json,'$.file_id')=d.file_id))
+              AND j.state IN ('queued','running','cancelling') AND json_extract(j.payload_json,'$.file_id')=+d.file_id))
             -- A viewer joins the sweep's still-queued reopen of this title,
             -- which then serves the viewer's node first (DEMAND_ROWS).
             OR (d.terminal=0 AND json_extract(body,'$.request.consumer_kind')='native_fel_head'
@@ -3485,6 +3485,9 @@ pub struct ArtifactViewerInterest {
 pub struct AnalysisPreparationObservation {
     pub has_live_viewer: bool,
     pub shared_io_eligible: bool,
+    /// Another node is reading this film in full and this queued request
+    /// will reuse its digest. Not meaningful once the request runs.
+    pub film_being_read: bool,
     pub artifact_job_id: Option<String>,
     pub artifact_state: Option<String>,
     pub hydration_job_id: Option<String>,
@@ -5459,11 +5462,15 @@ impl<T: QueueSql> BackgroundJobStore for T {
         let viewer = super::fragment_index_cluster::analysis_live_viewer_clause(
             "json_extract($1, '$.now_ms')",
         );
+        let film_being_read = super::fragment_index_cluster::analysis_film_being_read_sql(
+            "json_extract($1, '$.now_ms')",
+        );
         let statement = format!(
             r#"
 SELECT json_object(
   'has_live_viewer', CASE WHEN {viewer} THEN json('true') ELSE json('false') END,
   'shared_io_eligible', CASE WHEN {capacity} THEN json('true') ELSE json('false') END,
+  'film_being_read', CASE WHEN {film_being_read} THEN json('true') ELSE json('false') END,
   'artifact_job_id', (SELECT waiter.job_id FROM background_job_waiters waiter
       WHERE waiter.request_scope = 'analysis' AND waiter.request_id = analysis_requests.request_id),
   'artifact_state', (SELECT job.state FROM background_jobs job JOIN background_job_waiters waiter
@@ -8125,9 +8132,9 @@ SELECT json_object(
  'versions', json((SELECT json_group_array(json_object(
    'state', j.state, 'updated_at_ms', j.updated_at_ms))
    FROM (SELECT state, updated_at_ms FROM background_jobs WHERE kind = 'transcode_prepare'
-     AND json_extract(payload_json, '$.file_id') = f.id
-     AND json_extract(payload_json, '$.source_size') = f.size
-     AND json_extract(payload_json, '$.source_mtime') = f.mtime
+     AND json_extract(payload_json, '$.file_id') = +f.id
+     AND json_extract(payload_json, '$.source_size') = +f.size
+     AND json_extract(payload_json, '$.source_mtime') = +f.mtime
      ORDER BY updated_at_ms DESC LIMIT 128) j))
 ) AS result_json FROM files f JOIN items i ON i.id = f.item_id
 JOIN libraries l ON l.id = i.library_id
