@@ -78,8 +78,13 @@ mod hiqlite_sharing;
 pub use classification::ClassificationStore;
 mod tmdb_match;
 pub use tmdb_match::TmdbMatchChange;
+mod audio_sample_entry_backfill;
 mod downloaded_subtitles;
 mod dv_conversion;
+pub use audio_sample_entry_backfill::{
+    audio_sample_entry_backfill_page, AudioSampleEntryBackfillCursor, AudioSampleEntryBackfillPage,
+    AudioSampleEntryBackfillPort,
+};
 mod field_order_backfill;
 pub use field_order_backfill::{
     field_order_backfill_page, FieldOrderBackfillPage, FieldOrderBackfillPort,
@@ -1588,6 +1593,22 @@ pub struct DvPacketSampleCandidate {
     pub probe_json: String,
 }
 
+/// One probed row as the audio sample-entry backfill reads it: the stored
+/// probe document and the audio streams the scan that stored it wrote.
+///
+/// The source identity, the probe snapshot and the audio document itself all
+/// fence the update, so a concurrent rescan, a replacement, or any other
+/// writer of the audio column cannot be overwritten from an older read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredAudioStreams {
+    pub id: i64,
+    pub path: String,
+    pub size: i64,
+    pub mtime: i64,
+    pub probe_json: String,
+    pub audio_streams: String,
+}
+
 /// One exact stored-probe snapshot eligible for the field-order backfill.
 ///
 /// The source identity fields fence the update against a concurrent rescan in
@@ -2866,6 +2887,14 @@ pub mod keys {
     pub const JOB_FIELD_ORDER_BACKFILL_DONE: &str = "jobs.field_order_backfilled_v2";
     /// Node-local strictly-after cursor for the field-order backfill.
     pub const JOB_FIELD_ORDER_BACKFILL_CURSOR: &str = "jobs.field_order_backfill_v2_cursor";
+    /// Set after the bounded stored-probe walk has given every probed
+    /// ISO-BMFF audio stream the sample-entry label its retained document
+    /// carries (`AudioStream::sample_entry`). The scanner writes the label
+    /// for new and changed files; this covers an unchanged library.
+    pub const JOB_AUDIO_SAMPLE_ENTRY_BACKFILL_DONE: &str = "jobs.audio_sample_entry_backfilled";
+    /// Node-local strictly-after cursor for the audio sample-entry backfill.
+    pub const JOB_AUDIO_SAMPLE_ENTRY_BACKFILL_CURSOR: &str =
+        "jobs.audio_sample_entry_backfill_cursor";
     pub const JOB_LUMINANCE_BACKFILL_DONE: &str = "jobs.luminance_backfilled";
     pub const JOB_LUMINANCE_BACKFILL_CURSOR: &str = "jobs.luminance_backfill_cursor";
     /// Set after every HDR row the stored-document backfill left `none` has
@@ -4167,6 +4196,23 @@ pub trait MediaStore: Send + Sync + 'static {
         &self,
         candidate: &MissingFieldOrder,
         field_order: &str,
+    ) -> Result<bool, StoreError>;
+    /// Probed ISO-BMFF rows whose stored audio document carries no
+    /// `sample_entry` yet, strictly after `after_id` in ascending id order,
+    /// for the bounded audio sample-entry backfill. A labelled row leaves the
+    /// list, so walking it again is cheap; a row whose saved probe has no
+    /// usable tag stays in it, and the page steps over it by id.
+    async fn files_with_stored_audio_streams(
+        &self,
+        after_id: i64,
+        limit: i64,
+    ) -> Result<Vec<StoredAudioStreams>, StoreError>;
+    /// Replace the audio stream document only while the row is still the
+    /// exact source, probe snapshot and audio document returned above.
+    async fn set_file_audio_streams(
+        &self,
+        candidate: &StoredAudioStreams,
+        audio_streams: &str,
     ) -> Result<bool, StoreError>;
     /// HDR rows whose additive luminance columns have not been classified.
     /// The same identity projection as the codec-tag backfill keeps the

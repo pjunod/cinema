@@ -134,12 +134,11 @@ async fn ordinary_selected_finite_vod_reuses_dormant_s_after_process_restart() {
     // The earlier instance owes nothing more, because the output now being
     // served has moved to a holder of this instance and is charged to it.
     let recovered = runtime.recovery();
-    let holders = recovered.recovered_s_holders.iter();
     let earlier: Vec<_> = recovered
         .obligations
         .iter()
         .map(|record| record.owner_id)
-        .chain(holders.map(|holder| holder.current_owner_id))
+        .chain(runtime.recovered_s_owners_for_test())
         .collect();
     assert!(!earlier.is_empty(), "the retained S came from a restart");
     for instance in earlier {

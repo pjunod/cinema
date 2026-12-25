@@ -453,6 +453,20 @@ pub struct AudioStream {
         skip_serializing_if = "Option::is_none"
     )]
     pub stream_id: Option<String>,
+    /// The ISO-BMFF sample-entry label this track is stored under, exactly as
+    /// the container carries it (`ac-3`, `ec-3`, `mp4a`). It is the
+    /// container's claim about the track, and `codec` is what the probe found
+    /// in the samples; a player that reads the file as it sits configures its
+    /// decoder or its passthrough from this label, so the two disagreeing is a
+    /// delivery fact ([`AudioStream::sample_entry_contradiction`]). Absent for
+    /// every other container and on rows probed before the fact was kept;
+    /// absence is unknown, never agreement.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_audio_sample_entry",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub sample_entry: Option<String>,
     /// The container's `comment` disposition: a commentary track, a different
     /// program from the film's soundtrack whatever its language.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -461,6 +475,47 @@ pub struct AudioStream {
     /// audio-description mix, a different program from the soundtrack.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub descriptions: bool,
+}
+
+/// A sample entry that names a different codec from the one its samples
+/// carry: what the container says, and what the probe found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioSampleEntryContradiction {
+    /// The codec the sample entry names, as a viewer would read it.
+    pub labelled: &'static str,
+    /// The codec the samples carry.
+    pub carried: &'static str,
+}
+
+impl AudioStream {
+    /// Whether this track's sample entry contradicts its essence.
+    ///
+    /// One pair is known, and only that pair answers: an `ac-3` entry over
+    /// E-AC-3 samples. It is how a Blu-ray Dolby Digital Plus 7.1 track
+    /// reaches MP4 from a muxer that labelled it by its AC-3 core. Each
+    /// sample then holds the 5.1 core frame followed by an E-AC-3 dependent
+    /// substream frame, and a player that trusts the entry opens AC-3 and
+    /// meets frames no AC-3 decoder or receiver accepts. A missing label is
+    /// unknown and contradicts nothing; no other pair is inferred.
+    pub fn sample_entry_contradiction(&self) -> Option<AudioSampleEntryContradiction> {
+        (self.sample_entry.as_deref() == Some("ac-3") && self.codec.eq_ignore_ascii_case("eac3"))
+            .then_some(AudioSampleEntryContradiction {
+                labelled: "AC-3",
+                carried: "E-AC-3",
+            })
+    }
+}
+
+impl MediaFile {
+    /// The first audio track whose sample entry contradicts its essence
+    /// ([`AudioStream::sample_entry_contradiction`]). A direct play hands
+    /// over every track, so one such track anywhere in the file is enough to
+    /// refuse it, whichever track is selected.
+    pub fn audio_sample_entry_contradiction(&self) -> Option<AudioSampleEntryContradiction> {
+        self.audio_streams
+            .iter()
+            .find_map(AudioStream::sample_entry_contradiction)
+    }
 }
 
 /// Object audio carried by a source stream, as its probed profile states it.
@@ -518,6 +573,29 @@ pub(crate) fn normalize_source_spelling(value: &str) -> Option<String> {
     } else {
         Some(value.to_owned())
     }
+}
+
+/// Keep an audio sample-entry label only when it is one an ISO-BMFF box type
+/// can be: exactly four printable ASCII bytes, in the container's own case
+/// (`fLaC` and `Opus` are not `flac` and `opus`). ffprobe spells a tag with a
+/// non-printable byte as `[0]`-style escapes, which is longer than four bytes,
+/// and its all-zero sentinel means it has no tag; neither is a label.
+pub(crate) fn normalize_audio_sample_entry(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    (bytes.len() == 4
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b' '))
+        && bytes.iter().any(u8::is_ascii_alphabetic))
+    .then(|| value.to_owned())
+}
+
+fn deserialize_audio_sample_entry<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value.as_str().and_then(normalize_audio_sample_entry))
 }
 
 fn deserialize_source_spelling<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
