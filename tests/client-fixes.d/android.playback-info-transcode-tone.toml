@@ -1,8 +1,0 @@
-# Playback info drew an ordinary transcode as a warning while the player's badge drew it as information; both now draw it as information.
-[[fixes]]
-id = "android.playback-info-transcode-tone"
-commits = ["512ed3049f7b8597dc024044dc6147a9e714a5f4"]
-source = "clients/android/app/src/main/java/tv/plurx/app/player/PlaybackInfoModel.kt"
-source_anchor = "InfoMethod.Transcode -> InfoStatus(method.label, InfoGlyph.Info, InfoTone.Info)"
-test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackInfoModelTest.kt"
-test_anchor = "fun transcodeIsDeliveryInformationNotAWarning()"
