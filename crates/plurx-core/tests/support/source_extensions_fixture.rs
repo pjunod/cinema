@@ -1457,8 +1457,27 @@ pub(super) fn rewind_watch_signals_to_v168(conn: &rusqlite::Connection) {
     .expect("remove watch signals");
 }
 
+/// Drop the v176 nearby-prompt opt-ins, which must be empty.
+fn rewind_device_sign_in_nearby_to_v175(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("nearby ordinal");
+    if version != 176 {
+        return;
+    }
+    let rows: i64 = conn
+        .query_row("SELECT count(*) FROM device_sign_in_nearby", [], |r| {
+            r.get(0)
+        })
+        .expect("nearby inventory");
+    assert_eq!(rows, 0, "nearby opt-ins cannot be discarded");
+    conn.execute_batch("DROP TABLE device_sign_in_nearby; PRAGMA user_version=175;")
+        .expect("remove nearby opt-ins");
+}
+
 /// Drop the v175 device sign-in requests, which must be empty.
 fn rewind_device_sign_ins_to_v174(conn: &rusqlite::Connection) {
+    rewind_device_sign_in_nearby_to_v175(conn);
     let version = conn
         .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
         .expect("device sign-in ordinal");

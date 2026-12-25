@@ -422,6 +422,8 @@ fn http_route_group(path: &str) -> usize {
         // Signing in a new device from a signed-in one.
         | "/api/v1/auth/device-sign-ins"
         | "/api/v1/auth/device-sign-ins/claim"
+        | "/api/v1/auth/device-sign-ins/nearby"
+        | "/api/v1/auth/device-sign-ins/{id}/claim"
         | "/api/v1/auth/device-sign-ins/{id}/poll"
         | "/api/v1/auth/device-sign-ins/{id}/approve"
         | "/api/v1/auth/device-sign-ins/{id}/deny"
@@ -2033,6 +2035,12 @@ pub fn router(state: AppState) -> Router {
             "/auth/device-sign-ins/claim",
             post(device_sign_ins::claim).layer(DefaultBodyLimit::max(auth::MAX_LOGIN_BODY_BYTES)),
         )
+        .route("/auth/device-sign-ins/nearby", get(device_sign_ins::nearby))
+        .route(
+            "/auth/device-sign-ins/{id}/claim",
+            post(device_sign_ins::claim_nearby)
+                .layer(DefaultBodyLimit::max(auth::MAX_LOGIN_BODY_BYTES)),
+        )
         .route(
             "/auth/device-sign-ins/{id}/poll",
             post(device_sign_ins::poll).layer(DefaultBodyLimit::max(auth::MAX_LOGIN_BODY_BYTES)),
@@ -2994,7 +3002,7 @@ fn maintenance_route_eligible(method: &Method, path: &str) -> bool {
     if method == Method::POST && matches!(path, "/api/v1/auth/login" | "/api/v1/auth/logout") {
         return true;
     }
-    if method == Method::POST && device_sign_ins::is_route(path) {
+    if device_sign_ins::is_route(method, path) {
         return true;
     }
     if method == Method::POST && path == internal_auth_revocation::PATH {

@@ -1,7 +1,7 @@
 //! Device sign-in requests on both backends
 //! (`docs/features/DEVICE-SIGN-IN.md`): the caps, one claimant, the claimant's
 //! authority over the decision, single redemption into an ordinary login
-//! token, expiry and pruning.
+//! token, expiry and pruning, and the nearby prompt's opt-in and closing.
 use super::*;
 use plurx_core::store::{
     DeviceSignInDecision, DeviceSignInDecisionOutcome, DeviceSignInRedemption, DeviceSignInStatus,
@@ -31,6 +31,7 @@ fn request(id: &str, address: &str, now: i64) -> NewDeviceSignIn {
         device: Some(DEVICE.to_owned()),
         address: address.parse().expect("address"),
         address_proxied: false,
+        nearby: false,
         created_at: now,
         expires_at: now + DEVICE_SIGN_IN_TTL_SECS,
     }
@@ -483,6 +484,201 @@ async fn device_sign_in_starts_are_capped_per_address_and_overall() {
         // Expired requests hold no place, pruned or not.
         let later = now + DEVICE_SIGN_IN_TTL_SECS;
         assert!(start("next".into(), one.into(), later).await, "{backend}");
+    })
+    .await;
+}
+
+/// Start `id` open to the nearby prompt.
+async fn start_nearby(store: &Arc<dyn Store>, id: &str, now: i64) -> bool {
+    let mut request = request(id, "192.168.1.40", now);
+    request.nearby = true;
+    store.create_device_sign_in(request).await.expect("start")
+}
+
+async fn nearby_ids(store: &Arc<dyn Store>, now: i64) -> Vec<String> {
+    store
+        .nearby_device_sign_ins(now)
+        .await
+        .expect("nearby requests")
+        .into_iter()
+        .map(|request| request.id)
+        .collect()
+}
+
+#[tokio::test]
+async fn device_sign_in_nearby_lists_only_open_unclaimed_requests() {
+    for_each_backend(|store, backend| async move {
+        let now = unix_seconds();
+        let (user_id, token) = signed_in(&store, "approver").await;
+        // The ids do not sort in the order the requests came.
+        assert!(start_nearby(&store, "z-first", now - 1).await);
+        assert!(start_nearby(&store, "y-second", now).await);
+        assert!(start_nearby(&store, "a-third", now).await);
+        assert!(store
+            .create_device_sign_in(request("quiet", "192.168.1.40", now))
+            .await
+            .expect("start"));
+        assert_eq!(
+            nearby_ids(&store, now).await,
+            ["z-first", "y-second", "a-third"],
+            "{backend}"
+        );
+        let one = store
+            .nearby_device_sign_in("y-second", now)
+            .await
+            .expect("lookup")
+            .expect("open request");
+        assert_eq!(one.code_hash, code("y-second"), "{backend}");
+        assert_eq!(one.device.as_deref(), Some(DEVICE), "{backend}");
+        assert_eq!(one.address, "192.168.1.40", "{backend}");
+        assert_eq!(one.expires_at, now + DEVICE_SIGN_IN_TTL_SECS, "{backend}");
+        for id in ["quiet", "no-such-request"] {
+            assert!(
+                store
+                    .nearby_device_sign_in(id, now)
+                    .await
+                    .expect("lookup")
+                    .is_none(),
+                "{backend}: {id}"
+            );
+        }
+        // A request the cap refused opts in to nothing.
+        assert!(start_nearby(&store, "fifth", now).await);
+        assert!(!start_nearby(&store, "over", now).await, "{backend}");
+        assert_eq!(nearby_ids(&store, now).await.len(), 4, "{backend}");
+
+        // Claimed by code, closed, and expired requests are gone from it.
+        store
+            .claim_device_sign_in(&code("y-second"), user_id, &token, now)
+            .await
+            .expect("claim")
+            .expect("live request");
+        store
+            .close_nearby_device_sign_in("fifth", now)
+            .await
+            .expect("close");
+        let first_deadline = now - 1 + DEVICE_SIGN_IN_TTL_SECS;
+        assert_eq!(
+            nearby_ids(&store, first_deadline).await,
+            ["a-third"],
+            "{backend}"
+        );
+        for id in ["y-second", "fifth", "z-first"] {
+            assert!(
+                store
+                    .nearby_device_sign_in(id, first_deadline)
+                    .await
+                    .expect("lookup")
+                    .is_none(),
+                "{backend}: {id}"
+            );
+        }
+        // The opt-ins go with their requests, and the count is of requests.
+        assert_eq!(
+            store
+                .prune_device_sign_ins(now + DEVICE_SIGN_IN_TTL_SECS + 1)
+                .await
+                .expect("prune"),
+            5,
+            "{backend}"
+        );
+        assert!(nearby_ids(&store, now).await.is_empty(), "{backend}");
+        assert!(
+            start_nearby(&store, "a-third", now).await,
+            "{backend}: no opt-in is left behind under a pruned id"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn device_sign_in_nearby_claim_needs_an_open_prompt_and_no_holder() {
+    for_each_backend(|store, backend| async move {
+        let now = unix_seconds();
+        let (user_id, token) = signed_in(&store, "claimant").await;
+        let (rival_id, rival) = signed_in(&store, "rival").await;
+        let pick = |id: &'static str, user_id: i64, token: &str, now: i64| {
+            let (store, token) = (Arc::clone(&store), token.to_owned());
+            async move {
+                store
+                    .claim_nearby_device_sign_in(&code(id), user_id, &token, now)
+                    .await
+                    .expect("nearby claim")
+            }
+        };
+
+        // A request that never opted in is not claimable this way.
+        assert!(store
+            .create_device_sign_in(request("quiet", "192.168.1.40", now))
+            .await
+            .expect("start"));
+        assert!(pick("quiet", user_id, &token, now).await.is_none());
+
+        // Closed: the prompt is over and the code still works.
+        assert!(start_nearby(&store, "closed", now).await);
+        for _ in 0..2 {
+            store
+                .close_nearby_device_sign_in("closed", now)
+                .await
+                .expect("close");
+        }
+        assert!(pick("closed", user_id, &token, now).await.is_none());
+        assert_eq!(
+            status(&store, "closed", now).await,
+            DeviceSignInStatus::Pending,
+            "{backend}"
+        );
+        assert!(
+            store
+                .claim_device_sign_in(&code("closed"), user_id, &token, now)
+                .await
+                .expect("claim by code")
+                .is_some(),
+            "{backend}"
+        );
+
+        assert!(start_nearby(&store, "open", now).await);
+        let deadline = now + DEVICE_SIGN_IN_TTL_SECS;
+        assert!(pick("open", user_id, &token, deadline).await.is_none());
+        assert!(pick("open", rival_id, &token, now).await.is_none());
+        let claimed = pick("open", user_id, &token, now)
+            .await
+            .expect("open request");
+        assert_eq!(claimed.id, "open", "{backend}");
+        assert_eq!(claimed.address, "192.168.1.40", "{backend}");
+        assert_eq!(
+            status(&store, "open", now).await,
+            DeviceSignInStatus::Scanned,
+            "{backend}"
+        );
+        assert!(pick("open", rival_id, &rival, now).await.is_none());
+        // It is the same claim a code makes.
+        assert_eq!(
+            store
+                .decide_device_sign_in("open", user_id, &token, DeviceSignInDecision::Approve, now)
+                .await
+                .expect("approve"),
+            DeviceSignInDecisionOutcome::Recorded,
+            "{backend}"
+        );
+        assert_eq!(
+            store
+                .redeem_device_sign_in(&redemption("open", "nearby", now))
+                .await
+                .expect("redeem")
+                .expect("signed in")
+                .id,
+            user_id,
+            "{backend}"
+        );
+
+        // Two sign-ins pick at once: one holds it.
+        assert!(start_nearby(&store, "raced", now).await);
+        let (mine, theirs) = tokio::join!(
+            pick("raced", user_id, &token, now),
+            pick("raced", rival_id, &rival, now)
+        );
+        assert!(mine.is_some() ^ theirs.is_some(), "{backend}");
     })
     .await;
 }

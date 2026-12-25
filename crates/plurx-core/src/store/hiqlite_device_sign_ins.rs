@@ -4,10 +4,11 @@ use async_trait::async_trait;
 use hiqlite::macros::params;
 
 use super::device_sign_ins as ds;
-use super::hiqlite::{validate_sql, HiqliteAuthStore};
+use super::hiqlite::{database_error, validate_sql, HiqliteAuthStore};
 use super::{
     bounded_device_label, ClaimedDeviceSignIn, DeviceSignInDecision, DeviceSignInDecisionOutcome,
-    DeviceSignInProgress, DeviceSignInRedemption, DeviceSignInStore, NewDeviceSignIn,
+    DeviceSignInProgress, DeviceSignInRedemption, DeviceSignInStore, NearbyDeviceSignIn,
+    NewDeviceSignIn,
 };
 use crate::domain::User;
 use crate::error::StoreError;
@@ -35,6 +36,20 @@ impl From<&mut hiqlite::Row<'_>> for ClaimedRow {
             device: row.get("device"),
             address: row.get("address"),
             address_proxied: row.get::<i64>("address_proxied") != 0,
+            expires_at: row.get("expires_at"),
+        })
+    }
+}
+
+struct NearbyRow(NearbyDeviceSignIn);
+
+impl From<&mut hiqlite::Row<'_>> for NearbyRow {
+    fn from(row: &mut hiqlite::Row<'_>) -> Self {
+        Self(NearbyDeviceSignIn {
+            id: row.get("id"),
+            code_hash: row.get("code_hash"),
+            device: row.get("device"),
+            address: row.get("address"),
             expires_at: row.get("expires_at"),
         })
     }
@@ -75,6 +90,38 @@ impl From<&mut hiqlite::Row<'_>> for RedeemedUserRow {
     }
 }
 
+impl HiqliteAuthStore {
+    /// Run one of the two claim statements, then read who holds the request.
+    async fn claim_sign_in_with(
+        &self,
+        claim: &'static str,
+        code_hash: &str,
+        user_id: i64,
+        token_hash: &str,
+        now: i64,
+    ) -> Result<Option<ClaimedDeviceSignIn>, StoreError> {
+        self.execute(
+            "claim_device_sign_in",
+            claim,
+            params!(user_id, token_hash, now, code_hash),
+        )
+        .await?;
+        validate_sql(ds::CLAIMED_SQL)?;
+        Ok(self
+            .client()
+            // authority: the claim verdict must observe the binding just committed, or a rival claim that won.
+            .query_consistent_map::<ClaimedRow, _>(
+                "claim_device_sign_in",
+                ds::CLAIMED_SQL,
+                params!(code_hash, token_hash, user_id, now),
+            )
+            .await?
+            .into_iter()
+            .next()
+            .map(|row| row.0))
+    }
+}
+
 #[async_trait]
 impl DeviceSignInStore for HiqliteAuthStore {
     async fn create_device_sign_in(&self, request: NewDeviceSignIn) -> Result<bool, StoreError> {
@@ -99,26 +146,34 @@ impl DeviceSignInStore for HiqliteAuthStore {
             return Ok(false);
         }
         let device = bounded_device_label(request.device);
-        Ok(self
-            .execute(
-                "create_device_sign_in",
-                ds::INSERT_SQL,
-                params!(
-                    request.id,
-                    request.secret_hash,
-                    request.code_hash,
-                    device,
-                    address,
-                    address_key,
-                    address_proxied,
-                    request.created_at,
-                    request.expires_at,
-                    address_cap,
-                    ds::DEVICE_SIGN_IN_MAX_LIVE
-                ),
-            )
+        let mut statements = vec![(
+            ds::INSERT_SQL,
+            params!(
+                request.id.clone(),
+                request.secret_hash,
+                request.code_hash,
+                device,
+                address,
+                address_key,
+                address_proxied,
+                request.created_at,
+                request.expires_at,
+                address_cap,
+                ds::DEVICE_SIGN_IN_MAX_LIVE
+            ),
+        )];
+        if request.nearby {
+            statements.push((ds::NEARBY_INSERT_SQL, params!(request.id)));
+        }
+        // One Raft transaction: the request and its opt-in.
+        let changed = self
+            .client()
+            .txn("create_device_sign_in", statements)
             .await?
-            > 0)
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(database_error)?;
+        Ok(changed.first().is_some_and(|rows| *rows > 0))
     }
 
     async fn claim_device_sign_in(
@@ -128,25 +183,65 @@ impl DeviceSignInStore for HiqliteAuthStore {
         token_hash: &str,
         now: i64,
     ) -> Result<Option<ClaimedDeviceSignIn>, StoreError> {
-        self.execute(
-            "claim_device_sign_in",
-            ds::CLAIM_SQL,
-            params!(user_id, token_hash, now, code_hash),
-        )
-        .await?;
-        validate_sql(ds::CLAIMED_SQL)?;
+        self.claim_sign_in_with(ds::CLAIM_SQL, code_hash, user_id, token_hash, now)
+            .await
+    }
+
+    async fn nearby_device_sign_ins(
+        &self,
+        now: i64,
+    ) -> Result<Vec<NearbyDeviceSignIn>, StoreError> {
+        // This replica's own copy: every signed-in client asks every few
+        // seconds, and a request that shows up one poll later is still in time.
+        validate_sql(ds::NEARBY_LIST_SQL)?;
         Ok(self
             .client()
-            // authority: the claim verdict must observe the binding just committed, or a rival claim that won.
-            .query_consistent_map::<ClaimedRow, _>(
-                "claim_device_sign_in",
-                ds::CLAIMED_SQL,
-                params!(code_hash, token_hash, user_id, now),
+            .query_map::<NearbyRow, _>("nearby_device_sign_ins", ds::NEARBY_LIST_SQL, params!(now))
+            .await?
+            .into_iter()
+            .map(|row| row.0)
+            .collect())
+    }
+
+    async fn nearby_device_sign_in(
+        &self,
+        id: &str,
+        now: i64,
+    ) -> Result<Option<NearbyDeviceSignIn>, StoreError> {
+        validate_sql(ds::NEARBY_ONE_SQL)?;
+        Ok(self
+            .client()
+            // authority: a request listed by another node must not read as gone here, nor a closed one as open.
+            .query_consistent_map::<NearbyRow, _>(
+                "nearby_device_sign_in",
+                ds::NEARBY_ONE_SQL,
+                params!(now, id),
             )
             .await?
             .into_iter()
             .next()
             .map(|row| row.0))
+    }
+
+    async fn claim_nearby_device_sign_in(
+        &self,
+        code_hash: &str,
+        user_id: i64,
+        token_hash: &str,
+        now: i64,
+    ) -> Result<Option<ClaimedDeviceSignIn>, StoreError> {
+        self.claim_sign_in_with(ds::NEARBY_CLAIM_SQL, code_hash, user_id, token_hash, now)
+            .await
+    }
+
+    async fn close_nearby_device_sign_in(&self, id: &str, now: i64) -> Result<(), StoreError> {
+        self.execute(
+            "close_nearby_device_sign_in",
+            ds::NEARBY_CLOSE_SQL,
+            params!(now, id),
+        )
+        .await?;
+        Ok(())
     }
 
     async fn decide_device_sign_in(

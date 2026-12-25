@@ -29,7 +29,7 @@ This file is the specification in the meantime, written by reading the routers
 and the handlers on 2026-09-07. Where a plan document and the code disagreed,
 the code won and the disagreement is recorded in §23.
 
-As of 2026-12-25, Cinema has 522 routes declared by the ordinary listener's
+As of 2026-12-25, Cinema has 524 routes declared by the ordinary listener's
 assembled router. The ordinary HTTP listener (`:32400` by default) and optional
 HTTPS listener (`:32443`, off by default) serve the identical five surfaces
 below. HTTPS requires restart and explicit client trust.
@@ -38,7 +38,7 @@ Sharing uses a separate private TLS listener with its own peer credentials
 API is the only one under a version prefix, and §7-§18 state that prefix once
 per section rather than repeating it in every row.
 
-plurx has 522 routes across the registered routers.
+plurx has 524 routes across the registered routers.
 
 A test keeps that number and this inventory honest:
 `tests/operations/test_api_doc_routes.py` parses the router and fails the
@@ -414,6 +414,8 @@ families. No `/api/v1/cluster/*` path matches either.
 | POST | `/api/v1/auth/device-sign-ins` | public | A device that is not signed in starts a request and gets the code to show (§4.8) |
 | POST | `/api/v1/auth/device-sign-ins/{id}/poll` | **none** — the request's `secret` is the credential | Where the request stands; once approved, the token, **once** |
 | POST | `/api/v1/auth/device-sign-ins/claim` | bearer, not a personal access token | Looks a code up and binds the request to this sign-in |
+| GET | `/api/v1/auth/device-sign-ins/nearby` | bearer, not a personal access token | Requests this client may offer to approve without a scan |
+| POST | `/api/v1/auth/device-sign-ins/{id}/claim` | bearer, not a personal access token | Claims a nearby request by the number on its screen |
 | POST | `/api/v1/auth/device-sign-ins/{id}/approve` | the bearer that claimed it | Signs the device in as the caller; 204 |
 | POST | `/api/v1/auth/device-sign-ins/{id}/deny` | the bearer that claimed it | Declines; 204 |
 | GET | `/api/v1/me` | bearer | The caller's own user record |
@@ -635,7 +637,9 @@ at **8 KiB**, and the routes answer on the same nodes as `/auth/login`
 `23456789ABCDEFGHJKLMNPQRSTUVWXYZ`; `secret` is 43 base64url characters and
 stays on the device. 429 `sign_in_requests_busy` while the caller's address (its
 /64 on IPv6) holds 5 live requests, a proxy's address holds 64, or the server
-512.
+512. With `"nearby": true` it also returns `"match"`, a number from 10 to 99 to
+show on the device, when the caller connected directly from an RFC 1918, IPv6
+unique-local or link-local address; otherwise the field is absent.
 
 `POST …/{id}/poll` takes `{"secret"}` and returns 200 with `status`:
 `pending` or `scanned` (both with `expires_in`), `approved` (with `token` and
@@ -661,6 +665,20 @@ the code or another sign-in holds it; 429 `sign_in_code_backoff` with
 `Retry-After` after 5 unknown codes from one account in 10 minutes (counted per
 node); 403 `interactive_sign_in_required` for a personal access token.
 
+`GET …/nearby` returns `{"requests": [{"id", "device", "expires_in",
+"choices"}], "poll_after"}`: at most three unclaimed requests that asked for the
+nearby prompt from the caller's home network and another address, oldest first.
+The home network is a subnet the server itself is on that holds both (private
+addresses only, no wider than /16 or IPv6 /48), or else one /24 (IPv6 /64). `choices` is three numbers, ascending, one of them the
+request's `match`; no address is returned. `poll_after` is 10 seconds, or null
+when the caller came through a proxy or its address can never qualify.
+
+`POST …/{id}/claim` takes `{"number"}` and answers as `…/claim` does. 409
+`sign_in_match_wrong` for a wrong number, which ends the nearby prompt for that
+request (its code still works) and counts with the wrong codes above; 404
+`sign_in_request_gone` when the request is not one the caller may be offered,
+expired, or was claimed or closed.
+
 `POST …/{id}/approve` and `…/deny` take no body and return 204; 404 for any
 bearer but the one that claimed it, 410 `sign_in_request_gone` once the request
 expired or was answered.
@@ -668,7 +686,8 @@ expired or was answered.
 The new token is an ordinary sign-in (§2): listed by `/me/devices` under the
 device's label, revoked by itself, and not ended by the approver signing out.
 Requests live in the `device_sign_ins*` extension (SQLite v175; the same table
-on a cluster) with the code and secret stored as SHA-256.
+on a cluster) with the code and secret stored as SHA-256; the nearby opt-in and
+its closing time are in `device_sign_in_nearby` (v176).
 
 ---
 

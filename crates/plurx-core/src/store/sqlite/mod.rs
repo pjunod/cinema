@@ -1618,6 +1618,8 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     super::watch_signal::SQLITE_V3_MIGRATION,
     // v175: requests to sign in a new device from a signed-in one.
     super::device_sign_ins::SCHEMA,
+    // v176: which of those requests nearby signed-in devices are offered.
+    super::device_sign_ins::NEARBY_SCHEMA,
 ];
 
 /// Highest SQLite schema version this binary can read and migrate.

@@ -223,13 +223,37 @@ device. The right pick opens the same approval step a scanned code opens.
 ### Rules
 
 - The server may prompt only when neither address came through a proxy, neither
-  is loopback, the two differ, and both are IPv4 private addresses in one /24
-  or IPv6 unique-local or link-local addresses in one /64. Carrier-grade NAT
-  (100.64.0.0/10) and global IPv6 never qualify.
+  is loopback, the two differ, and both are IPv4 private addresses, or IPv6
+  unique-local or link-local ones, on one home network. Carrier-grade NAT
+  (100.64.0.0/10) and public addresses never qualify.
+- Two addresses are on one home network when a subnet the server itself is on
+  holds both. Only the server's own private addresses count, with the subnet
+  size they are configured with, and a subnet wider than /16 (IPv6: /48) is
+  ignored as too large to be one home. The interfaces are read at most once a
+  minute.
+- When no such subnet holds both, for example because the server runs in a
+  container and sees only the container network, or its interfaces cannot be
+  read, sharing one /24 (IPv6: one /64) is enough.
+- "Through a proxy" includes a proxy in `trusted_proxies` that names the
+  client in `X-Forwarded-For`. The prompt acts on the address alone, so it only
+  believes the connection itself. Behind any proxy the QR code and the typed
+  code are the way in.
 - The number and its two decoys derive from the stored code hash, so they are
   stable for the request and nothing new is stored but the opt-in and the
   closed time.
+- One guess per request, across the cluster: the claim checks that the prompt
+  is open in the statement that makes it, so of several numbers sent at once
+  the first to commit decides.
 - The listing names the device and never an address.
+- Only a wrong number counts against the throttle. A request that is gone, or
+  was never on offer to the caller, does not.
 - Televisions show the number and never the card. "Not me" hides the card on
   that one device for ten minutes and changes nothing on the server; a setting
   on each device turns the card off.
+
+### Storage
+
+`device_sign_in_nearby (sign_in_id, closed_at)` sits beside `device_sign_ins`
+(SQLite v176 and an idempotent hiqlite install) and its rows go with their
+requests. A row is written with the request, and only when the server can
+prompt for it; `closed_at` is set by the first wrong number.

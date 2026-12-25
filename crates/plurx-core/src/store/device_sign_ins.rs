@@ -16,6 +16,10 @@ pub(crate) const SCHEMA: &str = include_str!("device_sign_ins.sql");
 pub(crate) const SHAPE_SQL: &str = "SELECT name,sql FROM sqlite_master WHERE name GLOB 'device_sign_ins*' AND sql IS NOT NULL ORDER BY name";
 pub(crate) const MARKER_SQL: &str =
     "SELECT count(*) AS count FROM device_sign_ins_schema WHERE singleton=1 AND version=1";
+/// The nearby prompt's own table, added after the extension shipped, so it is
+/// installed and verified by itself.
+pub(crate) const NEARBY_SCHEMA: &str = include_str!("device_sign_in_nearby.sql");
+pub(crate) const NEARBY_SHAPE_SQL: &str = "SELECT name,sql FROM sqlite_master WHERE name GLOB 'device_sign_in_nearby*' AND sql IS NOT NULL ORDER BY name";
 /// The table this extension references.
 const DEPENDENCIES: &str = "CREATE TABLE users(id INTEGER PRIMARY KEY);";
 
@@ -52,6 +56,37 @@ pub(crate) const INSERT_SQL: &str = "INSERT INTO device_sign_ins \
             AND l.denied_at IS NULL AND l.redeemed_at IS NULL) < $10 \
      AND (SELECT COUNT(*) FROM device_sign_ins g WHERE g.expires_at > $8 \
           AND g.denied_at IS NULL AND g.redeemed_at IS NULL) < $11";
+
+/// Opts a request in to the nearby prompt, in the transaction that records it;
+/// a request the caps refused has no row to select. Parameter: id.
+pub(crate) const NEARBY_INSERT_SQL: &str = "INSERT INTO device_sign_in_nearby (sign_in_id) \
+     SELECT r.id FROM device_sign_ins r WHERE r.id = $1";
+/// Unclaimed requests still open to the nearby prompt, oldest first. `rowid`
+/// orders requests of the same second. Parameter: now.
+pub(crate) const NEARBY_LIST_SQL: &str = "SELECT r.id AS id, r.code_hash AS code_hash, \
+     r.device AS device, r.address AS address, r.expires_at AS expires_at \
+     FROM device_sign_in_nearby n JOIN device_sign_ins r ON r.id = n.sign_in_id \
+     WHERE n.closed_at IS NULL AND r.expires_at > $1 AND r.claimed_at IS NULL \
+     ORDER BY r.created_at, r.rowid";
+/// One of them. Parameters: now, id.
+pub(crate) const NEARBY_ONE_SQL: &str = "SELECT r.id AS id, r.code_hash AS code_hash, \
+     r.device AS device, r.address AS address, r.expires_at AS expires_at \
+     FROM device_sign_in_nearby n JOIN device_sign_ins r ON r.id = n.sign_in_id \
+     WHERE n.closed_at IS NULL AND r.expires_at > $1 AND r.claimed_at IS NULL AND r.id = $2";
+/// [`CLAIM_SQL`] for a picked number: only a request nobody holds, and only
+/// while the prompt is open. The check is in the statement so that of several
+/// numbers sent at once, the first to commit decides. Parameters as
+/// [`CLAIM_SQL`].
+pub(crate) const NEARBY_CLAIM_SQL: &str = "UPDATE device_sign_ins \
+     SET claimed_user_id = $1, claimed_token_hash = $2, claimed_at = $3 \
+     WHERE code_hash = $4 AND expires_at > $3 AND claimed_token_hash IS NULL \
+     AND approved_at IS NULL AND denied_at IS NULL AND redeemed_at IS NULL \
+     AND EXISTS (SELECT 1 FROM device_sign_in_nearby n \
+                 WHERE n.sign_in_id = device_sign_ins.id AND n.closed_at IS NULL) \
+     AND EXISTS (SELECT 1 FROM tokens t WHERE t.token_hash = $2 AND t.user_id = $1)";
+/// Ends the nearby prompt for a request. Parameters: now, id.
+pub(crate) const NEARBY_CLOSE_SQL: &str = "UPDATE device_sign_in_nearby SET closed_at = $1 \
+     WHERE sign_in_id = $2 AND closed_at IS NULL";
 
 /// Binds a live, undecided request to one sign-in; the same sign-in may look
 /// it up again. Parameters: user id, claiming token hash, now, code hash.
@@ -133,6 +168,8 @@ pub struct NewDeviceSignIn {
     /// `address` is a proxy's, not the device's, so it says nothing about
     /// where the device is.
     pub address_proxied: bool,
+    /// Signed-in devices near `address` may be offered this request.
+    pub nearby: bool,
     pub created_at: i64,
     pub expires_at: i64,
 }
@@ -171,6 +208,16 @@ pub struct ClaimedDeviceSignIn {
     pub device: Option<String>,
     pub address: String,
     pub address_proxied: bool,
+    pub expires_at: i64,
+}
+
+/// An unclaimed request that is open to the nearby prompt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NearbyDeviceSignIn {
+    pub id: String,
+    pub code_hash: String,
+    pub device: Option<String>,
+    pub address: String,
     pub expires_at: i64,
 }
 
@@ -238,6 +285,27 @@ pub trait DeviceSignInStore: Send + Sync {
         token_hash: &str,
         now: i64,
     ) -> Result<Option<ClaimedDeviceSignIn>, StoreError>;
+    /// Every unclaimed, unexpired request still open to the nearby prompt,
+    /// oldest first. Which caller may see which is the caller's question.
+    async fn nearby_device_sign_ins(&self, now: i64)
+        -> Result<Vec<NearbyDeviceSignIn>, StoreError>;
+    /// One of them, by id.
+    async fn nearby_device_sign_in(
+        &self,
+        id: &str,
+        now: i64,
+    ) -> Result<Option<NearbyDeviceSignIn>, StoreError>;
+    /// [`Self::claim_device_sign_in`] through the nearby prompt: `None` also
+    /// when the prompt has closed or anyone already holds the request.
+    async fn claim_nearby_device_sign_in(
+        &self,
+        code_hash: &str,
+        user_id: i64,
+        token_hash: &str,
+        now: i64,
+    ) -> Result<Option<ClaimedDeviceSignIn>, StoreError>;
+    /// End the nearby prompt for a request; its code keeps working.
+    async fn close_nearby_device_sign_in(&self, id: &str, now: i64) -> Result<(), StoreError>;
     /// Approve or decline, only as the sign-in that claimed it.
     async fn decide_device_sign_in(
         &self,
@@ -304,8 +372,8 @@ pub(crate) fn statements() -> Vec<String> {
         .collect()
 }
 
-fn rows(conn: &rusqlite::Connection) -> Result<Vec<(String, String)>, StoreError> {
-    let mut query = conn.prepare(SHAPE_SQL)?;
+fn rows(conn: &rusqlite::Connection, shape: &str) -> Result<Vec<(String, String)>, StoreError> {
+    let mut query = conn.prepare(shape)?;
     let rows = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
     rows.collect::<Result<Vec<_>, _>>()
         .map_err(StoreError::from)
@@ -316,25 +384,32 @@ static SHAPE: LazyLock<Vec<(String, String)>> = LazyLock::new(|| {
     conn.execute_batch(DEPENDENCIES)
         .expect("device sign-in schema dependencies");
     conn.execute_batch(SCHEMA).expect("device sign-in schema");
-    rows(&conn).expect("device sign-in schema shape")
+    canonical(&rows(&conn, SHAPE_SQL).expect("device sign-in schema shape"))
 });
+
+static NEARBY_SHAPE: LazyLock<Vec<(String, String)>> = LazyLock::new(|| {
+    let conn = rusqlite::Connection::open_in_memory().expect("nearby schema fixture");
+    conn.execute_batch(NEARBY_SCHEMA).expect("nearby schema");
+    canonical(&rows(&conn, NEARBY_SHAPE_SQL).expect("nearby schema shape"))
+});
+
+fn canonical(rows: &[(String, String)]) -> Vec<(String, String)> {
+    rows.iter()
+        .map(|(name, sql)| {
+            (
+                name.clone(),
+                sql.split_whitespace().collect::<Vec<_>>().join(" "),
+            )
+        })
+        .collect()
+}
 
 /// `None` when nothing of the extension exists, `Some(1)` when its exact shape
 /// does; anything in between is refused rather than repaired.
 pub(crate) fn version(shape: &[(String, String)]) -> Result<Option<i64>, StoreError> {
-    let canonical = |rows: &[(String, String)]| {
-        rows.iter()
-            .map(|(name, sql)| {
-                (
-                    name.clone(),
-                    sql.split_whitespace().collect::<Vec<_>>().join(" "),
-                )
-            })
-            .collect::<Vec<_>>()
-    };
     if shape.is_empty() {
         Ok(None)
-    } else if canonical(shape) == canonical(&SHAPE) {
+    } else if canonical(shape) == *SHAPE {
         Ok(Some(1))
     } else {
         Err(StoreError::Migration(
@@ -343,8 +418,27 @@ pub(crate) fn version(shape: &[(String, String)]) -> Result<Option<i64>, StoreEr
     }
 }
 
+/// Whether the nearby table is there; any other shape under its name is
+/// refused rather than repaired.
+pub(crate) fn nearby_installed(shape: &[(String, String)]) -> Result<bool, StoreError> {
+    if shape.is_empty() {
+        Ok(false)
+    } else if canonical(shape) == *NEARBY_SHAPE {
+        Ok(true)
+    } else {
+        Err(StoreError::Migration(
+            "device sign-in nearby schema is incompatible".into(),
+        ))
+    }
+}
+
 pub(crate) fn verify_sqlite(conn: &rusqlite::Connection) -> Result<(), StoreError> {
-    if version(&rows(conn)?)? != Some(1) {
+    if !nearby_installed(&rows(conn, NEARBY_SHAPE_SQL)?)? {
+        return Err(StoreError::Migration(
+            "device sign-in nearby schema missing".into(),
+        ));
+    }
+    if version(&rows(conn, SHAPE_SQL)?)? != Some(1) {
         return Err(StoreError::Migration(
             "device sign-in schema missing".into(),
         ));
@@ -366,16 +460,33 @@ mod tests {
     fn schema_installs_whole_replays_and_refuses_a_partial_shape() {
         let conn = rusqlite::Connection::open_in_memory().expect("fixture");
         conn.execute_batch(DEPENDENCIES).expect("dependencies");
-        assert_eq!(version(&rows(&conn).expect("shape")).expect("absent"), None);
+        assert_eq!(
+            version(&rows(&conn, SHAPE_SQL).expect("shape")).expect("absent"),
+            None
+        );
         conn.execute_batch(SCHEMA).expect("install");
         conn.execute_batch(SCHEMA).expect("replay is idempotent");
+        assert!(verify_sqlite(&conn).is_err(), "no nearby table yet");
+        conn.execute_batch(NEARBY_SCHEMA).expect("install nearby");
+        conn.execute_batch(NEARBY_SCHEMA)
+            .expect("nearby replay is idempotent");
         verify_sqlite(&conn).expect("complete");
         conn.execute_batch("DELETE FROM device_sign_ins_schema")
             .expect("drop marker");
         assert!(verify_sqlite(&conn).is_err());
         conn.execute_batch("DROP INDEX device_sign_ins_expiry")
             .expect("drop index");
-        assert!(version(&rows(&conn).expect("shape")).is_err());
+        assert!(version(&rows(&conn, SHAPE_SQL).expect("shape")).is_err());
+    }
+
+    #[test]
+    fn a_nearby_table_of_another_shape_is_refused() {
+        let conn = rusqlite::Connection::open_in_memory().expect("fixture");
+        let shape = |conn| nearby_installed(&rows(conn, NEARBY_SHAPE_SQL).expect("shape"));
+        assert!(!shape(&conn).expect("absent"));
+        conn.execute_batch("CREATE TABLE device_sign_in_nearby (sign_in_id TEXT)")
+            .expect("foreign table");
+        assert!(shape(&conn).is_err());
     }
 
     #[test]

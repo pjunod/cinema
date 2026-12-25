@@ -1886,6 +1886,9 @@ mod tests {
             // v175 adds the device sign-in requests. The shared watch-signal
             // v3 rewind drops them first.
             "CREATE TABLE IF NOT EXISTS device_sign_ins_schema",
+            // v176 adds the nearby-prompt opt-ins. The shared device sign-in
+            // rewind drops them first.
+            "CREATE TABLE IF NOT EXISTS device_sign_in_nearby",
         ];
 
         assert!(

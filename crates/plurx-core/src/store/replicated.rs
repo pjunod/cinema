@@ -300,6 +300,16 @@ pub const SQLITE_TRANSACTION_SITES: &[SqliteTransactionSite] = &[
         mechanism: TransactionMechanism::RusqliteTransaction,
         shape: TransactionShape::BatchWrite,
     },
+    // Device sign-in start: the request, and its opt-in to the nearby prompt
+    // when it has one. The replicated twin sends the same statements as one
+    // transaction.
+    SqliteTransactionSite {
+        module: "device_sign_ins.rs",
+        method: "create_device_sign_in",
+        is_async: true,
+        mechanism: TransactionMechanism::RusqliteTransaction,
+        shape: TransactionShape::BatchWrite,
+    },
     // Device sign-in redemption: the login token and the request it spends,
     // tied by the new token's digest. The replicated twin sends the same two
     // statements as one transaction.
@@ -1735,8 +1745,9 @@ mod tests {
         // Native Source startup checks the layout before publishing authority.
         // Retiring stranded subtitle requests bumps the repair epoch and
         // cancels the rows in one batch (`retire_stranded_subtitle_requests`).
-        // Device sign-in redemption adds one fixed mint/spend batch.
-        assert_eq!(methods.len(), 127);
+        // Device sign-in redemption adds one fixed mint/spend batch, and the
+        // start one for the request with its nearby-prompt opt-in.
+        assert_eq!(methods.len(), 128);
     }
 
     mod source_inventory {

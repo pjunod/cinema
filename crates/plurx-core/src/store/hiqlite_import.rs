@@ -781,6 +781,15 @@ const TABLES: &[TablePlan] = &[
         parent_first: false,
     },
     TablePlan {
+        name: "device_sign_in_nearby",
+        columns: &["sign_in_id", "closed_at"],
+        order_by: "sign_in_id",
+        minimum_schema: 176,
+        import_filter: None,
+        sealed_columns: &[],
+        parent_first: false,
+    },
+    TablePlan {
         name: "jellyfin_plays",
         columns: &[
             "play_id",

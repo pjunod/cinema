@@ -802,6 +802,7 @@ paths = [
   "crates/plurx-core/src/store/hdr10plus_generated.sql",
   "crates/plurx-core/src/store/playback_handoffs.sql",
   "crates/plurx-core/src/store/device_sign_ins.sql",
+  "crates/plurx-core/src/store/device_sign_in_nearby.sql",
   "crates/plurx-core/src/store/hiqlite_playback_handoffs.rs",
   "crates/plurx-core/src/store/hiqlite_device_sign_ins.rs",
   "crates/plurx-core/src/store/sqlite/playback_handoffs.rs",

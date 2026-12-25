@@ -21738,6 +21738,7 @@ async fn populated_v14_sqlite_import_has_exact_three_voter_parity() {
             "delegation_clients",
             "delegation_codes",
             "delegation_grants",
+            "device_sign_in_nearby",
             "device_sign_ins",
             "dv_active_area",
             "dv_conversions",

@@ -8,38 +8,25 @@ use crate::error::StoreError;
 use crate::store::device_sign_ins as ds;
 use crate::store::{
     bounded_device_label, ClaimedDeviceSignIn, DeviceSignInDecision, DeviceSignInDecisionOutcome,
-    DeviceSignInProgress, DeviceSignInRedemption, DeviceSignInStore, NewDeviceSignIn,
+    DeviceSignInProgress, DeviceSignInRedemption, DeviceSignInStore, NearbyDeviceSignIn,
+    NewDeviceSignIn,
 };
 
-#[async_trait]
-impl DeviceSignInStore for SqliteStore {
-    async fn create_device_sign_in(&self, request: NewDeviceSignIn) -> Result<bool, StoreError> {
-        let (address, address_key) = (request.shown_address(), request.address_key());
-        let address_cap = request.address_cap();
-        let device = bounded_device_label(request.device);
-        self.with_conn(move |conn| {
-            Ok(conn.execute(
-                ds::INSERT_SQL,
-                params![
-                    request.id,
-                    request.secret_hash,
-                    request.code_hash,
-                    device,
-                    address,
-                    address_key,
-                    i64::from(request.address_proxied),
-                    request.created_at,
-                    request.expires_at,
-                    address_cap,
-                    ds::DEVICE_SIGN_IN_MAX_LIVE
-                ],
-            )? > 0)
-        })
-        .await
-    }
+fn nearby_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<NearbyDeviceSignIn> {
+    Ok(NearbyDeviceSignIn {
+        id: row.get(0)?,
+        code_hash: row.get(1)?,
+        device: row.get(2)?,
+        address: row.get(3)?,
+        expires_at: row.get(4)?,
+    })
+}
 
-    async fn claim_device_sign_in(
+impl SqliteStore {
+    /// Run one of the two claim statements, then read who holds the request.
+    async fn claim_sign_in_with(
         &self,
+        claim: &'static str,
         code_hash: &str,
         user_id: i64,
         token_hash: &str,
@@ -48,7 +35,7 @@ impl DeviceSignInStore for SqliteStore {
         let code_hash = code_hash.to_owned();
         let token_hash = token_hash.to_owned();
         self.with_conn(move |conn| {
-            conn.execute(ds::CLAIM_SQL, params![user_id, token_hash, now, code_hash])?;
+            conn.execute(claim, params![user_id, token_hash, now, code_hash])?;
             Ok(conn
                 .query_row(
                     ds::CLAIMED_SQL,
@@ -64,6 +51,98 @@ impl DeviceSignInStore for SqliteStore {
                     },
                 )
                 .optional()?)
+        })
+        .await
+    }
+}
+
+#[async_trait]
+impl DeviceSignInStore for SqliteStore {
+    async fn create_device_sign_in(&self, request: NewDeviceSignIn) -> Result<bool, StoreError> {
+        let (address, address_key) = (request.shown_address(), request.address_key());
+        let address_cap = request.address_cap();
+        let device = bounded_device_label(request.device);
+        self.with_conn(move |conn| {
+            // The request and its opt-in commit together.
+            let tx = conn.unchecked_transaction()?;
+            let created = tx.execute(
+                ds::INSERT_SQL,
+                params![
+                    request.id,
+                    request.secret_hash,
+                    request.code_hash,
+                    device,
+                    address,
+                    address_key,
+                    i64::from(request.address_proxied),
+                    request.created_at,
+                    request.expires_at,
+                    address_cap,
+                    ds::DEVICE_SIGN_IN_MAX_LIVE
+                ],
+            )? > 0;
+            if request.nearby {
+                tx.execute(ds::NEARBY_INSERT_SQL, params![request.id])?;
+            }
+            tx.commit()?;
+            Ok(created)
+        })
+        .await
+    }
+
+    async fn claim_device_sign_in(
+        &self,
+        code_hash: &str,
+        user_id: i64,
+        token_hash: &str,
+        now: i64,
+    ) -> Result<Option<ClaimedDeviceSignIn>, StoreError> {
+        self.claim_sign_in_with(ds::CLAIM_SQL, code_hash, user_id, token_hash, now)
+            .await
+    }
+
+    async fn nearby_device_sign_ins(
+        &self,
+        now: i64,
+    ) -> Result<Vec<NearbyDeviceSignIn>, StoreError> {
+        self.with_read(move |conn| {
+            let mut query = conn.prepare(ds::NEARBY_LIST_SQL)?;
+            let rows = query.query_map(params![now], nearby_from_row)?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+        .await
+    }
+
+    async fn nearby_device_sign_in(
+        &self,
+        id: &str,
+        now: i64,
+    ) -> Result<Option<NearbyDeviceSignIn>, StoreError> {
+        let id = id.to_owned();
+        self.with_read(move |conn| {
+            Ok(conn
+                .query_row(ds::NEARBY_ONE_SQL, params![now, id], nearby_from_row)
+                .optional()?)
+        })
+        .await
+    }
+
+    async fn claim_nearby_device_sign_in(
+        &self,
+        code_hash: &str,
+        user_id: i64,
+        token_hash: &str,
+        now: i64,
+    ) -> Result<Option<ClaimedDeviceSignIn>, StoreError> {
+        self.claim_sign_in_with(ds::NEARBY_CLAIM_SQL, code_hash, user_id, token_hash, now)
+            .await
+    }
+
+    async fn close_nearby_device_sign_in(&self, id: &str, now: i64) -> Result<(), StoreError> {
+        let id = id.to_owned();
+        self.with_conn(move |conn| {
+            conn.execute(ds::NEARBY_CLOSE_SQL, params![now, id])?;
+            Ok(())
         })
         .await
     }

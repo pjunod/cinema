@@ -90,7 +90,8 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     // Title logos check their shape and marker: two more.
     // The queue maintenance indexes check their committed statements.
     // Device sign-ins check their shape and marker: two more.
-    ("hiqlite.rs", 129),
+    // The nearby table of device sign-ins checks its committed shape: one more.
+    ("hiqlite.rs", 130),
     // Dispatch installation and lost-ack reconciliation share one catalog probe.
     ("hiqlite/dispatch_turns.rs", 1),
     // Two rating-cache reads and three person-owned list membership/page reads.
@@ -136,8 +137,9 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     // `authority:` reasons at the sites.
     ("hiqlite_playback_handoffs.rs", 4),
     // Device sign-in: the claim, decision and redemption verdicts and the
-    // device's own poll each read committed authority.
-    ("hiqlite_device_sign_ins.rs", 4),
+    // device's own poll each read committed authority, and so does the request
+    // a picked number is checked against.
+    ("hiqlite_device_sign_ins.rs", 5),
     ("hiqlite_pretranscode.rs", 2),
     ("hiqlite_publication.rs", 7),
     ("hiqlite_reading.rs", 2),
@@ -648,6 +650,7 @@ const NOT_A_STORE_METHOD: &[(&str, &str)] = &[
     ("playback_device_caps_shape", STARTUP),
     ("playback_handoffs_schema_version", STARTUP),
     ("device_sign_ins_schema_version", STARTUP),
+    ("device_sign_in_nearby_schema", STARTUP),
     ("playback_input_keys_shape", STARTUP),
     ("pointer_desired_revision_column_present", STARTUP),
     ("read_lineage_snapshot", STARTUP),

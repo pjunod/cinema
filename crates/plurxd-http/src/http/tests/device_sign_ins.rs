@@ -386,7 +386,7 @@ async fn starts_are_bounded_in_number_label_and_body() {
     setup_admin(&app).await;
     let (status, _) = call(&app, post(ROOT, None, json!({"device": "d".repeat(257)}))).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    for path in ["", "/claim", "/x/poll", "/x/approve", "/x/deny"] {
+    for path in ["", "/claim", "/x/poll", "/x/claim", "/x/approve", "/x/deny"] {
         let (status, _) = call(
             &app,
             post(
@@ -477,4 +477,383 @@ async fn same_network_is_only_claimed_for_addresses_that_show_it() {
         );
         assert_eq!(body["same_network"], same_network, "{device} {approver}");
     }
+}
+
+const TELEVISION: &str = "192.168.1.40:5000";
+const PHONE: &str = "192.168.1.7:6000";
+
+/// Start a request that asks for the nearby prompt, as a caller at `peer`.
+async fn start_nearby(app: &Router, peer: &str) -> Value {
+    let request = post(ROOT, None, json!({"device": DEVICE, "nearby": true}));
+    let (status, body) = call(app, from_peer(request, peer, None)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    body
+}
+
+async fn nearby(app: &Router, bearer: &str, peer: &str, forwarded: Option<&str>) -> Value {
+    let request = get(&format!("{ROOT}/nearby"), Some(bearer));
+    let (status, body) = call(app, from_peer(request, peer, forwarded)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body
+}
+
+async fn pick(
+    app: &Router,
+    bearer: &str,
+    peer: &str,
+    id: &str,
+    number: i64,
+) -> (StatusCode, Value) {
+    let request = post(
+        &format!("{ROOT}/{id}/claim"),
+        Some(bearer),
+        json!({"number": number}),
+    );
+    call(app, from_peer(request, peer, None)).await
+}
+
+fn number(body: &Value) -> i64 {
+    body["match"].as_i64().expect("match number")
+}
+
+fn wrong_number(body: &Value) -> i64 {
+    10 + (number(body) - 10 + 1) % 90
+}
+
+#[tokio::test]
+async fn a_match_number_comes_only_to_a_direct_caller_on_a_home_network() {
+    let app = test_app();
+    setup_admin(&app).await;
+    for (peer, forwarded, eligible) in [
+        ("192.168.1.40:1", None, true),
+        ("[::ffff:10.1.2.3]:1", None, true),
+        ("[fd12:3456:789a:1::40]:1", None, true),
+        ("[fe80::40]:1", None, true),
+        ("127.0.0.1:1", None, false),
+        ("[::1]:1", None, false),
+        ("100.64.0.9:1", None, false),
+        ("169.254.9.9:1", None, false),
+        ("203.0.113.9:1", None, false),
+        ("[2001:db8:1:2::1]:1", None, false),
+        ("172.17.0.1:1", Some("192.168.1.40"), false),
+    ] {
+        let request = post(ROOT, None, json!({"nearby": true}));
+        let (status, body) = call(&app, from_peer(request, peer, forwarded)).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body.get("match").is_some(), eligible, "{peer}: {body}");
+        if eligible {
+            assert!((10..=99).contains(&number(&body)), "{body}");
+        }
+    }
+    // Only when asked for.
+    for asked in [json!({}), json!({"nearby": false})] {
+        let (status, body) = call(&app, from_peer(post(ROOT, None, asked), PHONE, None)).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert!(body.get("match").is_none(), "{body}");
+    }
+}
+
+#[tokio::test]
+async fn nearby_requests_are_listed_only_on_their_own_subnet() {
+    let app = test_app();
+    let admin = setup_admin(&app).await;
+    let started = start_nearby(&app, TELEVISION).await;
+    // Not offered: this one did not ask.
+    let (status, _) = call(
+        &app,
+        from_peer(post(ROOT, None, json!({})), "192.168.1.41:1", None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let body = nearby(&app, &admin, PHONE, None).await;
+    assert_eq!(body["poll_after"], 10);
+    let listed = body["requests"].as_array().expect("requests");
+    assert_eq!(listed.len(), 1, "{body}");
+    let entry = listed[0].as_object().expect("entry");
+    // Exactly these fields: in particular, no address.
+    let mut fields: Vec<_> = entry.keys().map(String::as_str).collect();
+    fields.sort_unstable();
+    assert_eq!(fields, ["choices", "device", "expires_in", "id"]);
+    assert_eq!(entry["id"], started["id"]);
+    assert_eq!(entry["device"], DEVICE);
+    assert!(entry["expires_in"]
+        .as_i64()
+        .is_some_and(|s| (290..=300).contains(&s)));
+    let choices: Vec<i64> = entry["choices"]
+        .as_array()
+        .expect("choices")
+        .iter()
+        .map(|choice| choice.as_i64().expect("number"))
+        .collect();
+    assert_eq!(choices.len(), 3);
+    assert!(choices.windows(2).all(|pair| pair[0] < pair[1]), "{body}");
+    assert!(choices.contains(&number(&started)), "{body}");
+    assert_eq!(
+        nearby(&app, &admin, PHONE, None).await["requests"][0]["choices"],
+        entry["choices"],
+        "the choices do not change between looks"
+    );
+
+    // Promptable callers with nothing to be shown keep asking; the rest stop.
+    let none = |poll_after: Value| json!({"requests": [], "poll_after": poll_after});
+    for peer in [
+        "192.168.1.40:9",
+        "[::ffff:192.168.1.40]:9",
+        "192.168.2.7:1",
+        "10.0.0.7:1",
+        "[fd12::7]:1",
+    ] {
+        assert_eq!(
+            nearby(&app, &admin, peer, None).await,
+            none(json!(10)),
+            "{peer}"
+        );
+    }
+    for (peer, forwarded) in [
+        ("127.0.0.1:1", None),
+        ("100.64.0.9:1", None),
+        ("203.0.113.9:1", None),
+        ("[2001:db8:1:2::1]:1", None),
+        ("192.168.1.2:1", Some("192.168.1.7")),
+    ] {
+        assert_eq!(
+            nearby(&app, &admin, peer, forwarded).await,
+            none(Value::Null),
+            "{peer}"
+        );
+    }
+
+    // Three at most, the oldest first.
+    let mut expected = vec![started["id"].clone()];
+    for host in 42..46 {
+        let body = start_nearby(&app, &format!("192.168.1.{host}:1")).await;
+        expected.push(body["id"].clone());
+    }
+    let body = nearby(&app, &admin, PHONE, None).await;
+    let ids: Vec<_> = body["requests"]
+        .as_array()
+        .expect("requests")
+        .iter()
+        .map(|entry| entry["id"].clone())
+        .collect();
+    assert_eq!(ids, expected[..3]);
+}
+
+#[tokio::test]
+async fn nearby_routes_need_an_interactive_sign_in() {
+    let app = test_app();
+    let admin = setup_admin(&app).await;
+    let started = start_nearby(&app, TELEVISION).await;
+    let id = started["id"].as_str().expect("id");
+    let list = format!("{ROOT}/nearby");
+    let (status, _) = call(&app, from_peer(get(&list, None), PHONE, None)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = pick(&app, "nonsense", PHONE, id, number(&started)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, body) = call(
+        &app,
+        post(
+            "/api/v1/me/access-tokens",
+            Some(&admin),
+            json!({"name": "script", "password": "supersecret"}),
+        ),
+    )
+    .await;
+    assert!(status.is_success(), "{status} {body}");
+    let personal = body
+        .as_object()
+        .expect("object")
+        .values()
+        .filter_map(Value::as_str)
+        .find(|value| value.starts_with("plt_"))
+        .expect("personal access token")
+        .to_owned();
+    let (status, body) = call(&app, from_peer(get(&list, Some(&personal)), PHONE, None)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "interactive_sign_in_required");
+    let (status, body) = pick(&app, &personal, PHONE, id, number(&started)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+}
+
+#[tokio::test]
+async fn the_right_number_claims_like_the_code_does() {
+    let app = test_app();
+    let admin = setup_admin(&app).await;
+    let guest = second_user(&app, &admin).await;
+    let body = start_nearby(&app, TELEVISION).await;
+    let request = started(&body);
+    let right = number(&body);
+
+    let (status, claimed) = pick(&app, &admin, PHONE, &request.id, right).await;
+    assert_eq!(status, StatusCode::OK, "{claimed}");
+    // The same answer a claim by code gives the same sign-in.
+    let by_code = post(
+        &format!("{ROOT}/claim"),
+        Some(&admin),
+        json!({"code": request.code}),
+    );
+    let (status, mut again) = call(&app, from_peer(by_code, PHONE, None)).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    again["expires_in"] = claimed["expires_in"].clone();
+    assert_eq!(claimed, again);
+    assert_eq!(claimed["address"], "192.168.1.40");
+    assert_eq!(claimed["same_network"], true);
+
+    // Claimed: off the list, and not to be picked again.
+    assert_eq!(
+        nearby(&app, &guest, PHONE, None).await["requests"],
+        json!([])
+    );
+    let (status, body) = pick(&app, &guest, PHONE, &request.id, right).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["code"], "sign_in_request_gone");
+
+    let (_, body) = poll(&app, &request.id, &request.secret).await;
+    assert_eq!(body["status"], "scanned");
+    assert_eq!(
+        decide(&app, Some(&admin), &request.id, "approve").await.0,
+        StatusCode::NO_CONTENT
+    );
+    let (_, body) = poll(&app, &request.id, &request.secret).await;
+    assert_eq!(body["status"], "approved");
+}
+
+#[tokio::test]
+async fn a_wrong_number_closes_the_prompt_and_leaves_the_code() {
+    let app = test_app();
+    let admin = setup_admin(&app).await;
+    let guest = second_user(&app, &admin).await;
+    let body = start_nearby(&app, TELEVISION).await;
+    let request = started(&body);
+
+    let (status, refused) = pick(&app, &admin, PHONE, &request.id, wrong_number(&body)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["code"], "sign_in_match_wrong");
+    // For everyone, and for the right number too.
+    for bearer in [&admin, &guest] {
+        assert_eq!(
+            nearby(&app, bearer, PHONE, None).await["requests"],
+            json!([])
+        );
+        let (status, body) = pick(&app, bearer, PHONE, &request.id, number(&body)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["code"], "sign_in_request_gone");
+    }
+    let (_, waiting) = poll(&app, &request.id, &request.secret).await;
+    assert_eq!(waiting["status"], "pending");
+    let (status, body) = claim(&app, Some(&admin), &request.code).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn a_number_is_refused_where_the_request_is_not_offered() {
+    let (app, _state, fixture) = test_app_with_fixture_store();
+    let admin = setup_admin(&app).await;
+    let body = start_nearby(&app, TELEVISION).await;
+    let request = started(&body);
+    // More tries than the throttle allows wrong numbers: these are not counted.
+    for peer in [
+        "192.168.2.7:1",
+        "10.0.0.7:1",
+        "192.168.1.40:9",
+        "127.0.0.1:1",
+        "100.64.0.9:1",
+        "203.0.113.9:1",
+    ] {
+        for number in [number(&body), wrong_number(&body)] {
+            let (status, refused) = pick(&app, &admin, peer, &request.id, number).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{peer}: {refused}");
+            assert_eq!(refused["code"], "sign_in_request_gone");
+        }
+    }
+    let relayed = post(
+        &format!("{ROOT}/{}/claim", request.id),
+        Some(&admin),
+        json!({"number": number(&body)}),
+    );
+    let (status, _) = call(
+        &app,
+        from_peer(relayed, "192.168.1.2:1", Some("192.168.1.7")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = pick(&app, &admin, PHONE, "no-such-request", 47).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // A request that did not opt in has no number to pick.
+    let (_, quiet) = call(
+        &app,
+        from_peer(post(ROOT, None, json!({})), "192.168.1.41:1", None),
+    )
+    .await;
+    let quiet = quiet["id"].as_str().expect("id").to_owned();
+    let (status, _) = pick(&app, &admin, PHONE, &quiet, 47).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // None of that closed it, but its deadline does.
+    let listed = nearby(&app, &admin, PHONE, None).await;
+    assert_eq!(listed["requests"][0]["id"], request.id, "{listed}");
+    fixture
+        .fixture_expire_device_sign_in(&request.id, now_secs() - 1)
+        .await
+        .expect("expire");
+    assert_eq!(
+        nearby(&app, &admin, PHONE, None).await["requests"],
+        json!([])
+    );
+    let (status, refused) = pick(&app, &admin, PHONE, &request.id, number(&body)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{refused}");
+    assert_eq!(refused["code"], "sign_in_request_gone");
+}
+
+#[tokio::test]
+async fn wrong_numbers_and_wrong_codes_share_one_limit() {
+    let app = test_app();
+    let admin = setup_admin(&app).await;
+    let guest = second_user(&app, &admin).await;
+    for host in 50..53 {
+        let body = start_nearby(&app, &format!("192.168.1.{host}:1")).await;
+        let id = body["id"].as_str().expect("id");
+        let (status, body) = pick(&app, &admin, PHONE, id, wrong_number(&body)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    }
+    for code in ["2222-2222", "2222-2223"] {
+        assert_eq!(
+            claim(&app, Some(&admin), code).await.0,
+            StatusCode::NOT_FOUND
+        );
+    }
+    let body = start_nearby(&app, TELEVISION).await;
+    let request = started(&body);
+    let (status, held) = pick(&app, &admin, PHONE, &request.id, number(&body)).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{held}");
+    assert_eq!(held["code"], "sign_in_code_backoff");
+    let (status, held) = claim(&app, Some(&admin), &request.code).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{held}");
+    // The held pick closed nothing: another account may still make it.
+    let (status, body) = pick(&app, &guest, PHONE, &request.id, number(&body)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn a_server_on_a_wider_subnet_prompts_across_it() {
+    let app = test_app();
+    let admin = setup_admin(&app).await;
+    let body = start_nearby(&app, "192.168.20.10:1").await;
+    let id = body["id"].as_str().expect("id");
+    let phone = "192.168.21.20:1";
+    assert_eq!(
+        nearby(&app, &admin, phone, None).await,
+        json!({"requests": [], "poll_after": 10})
+    );
+    let (status, _) = pick(&app, &admin, phone, id, number(&body)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    super::super::device_sign_ins::TEST_NETWORKS
+        .set(vec!["192.168.20.0/23".parse().expect("network")]);
+    let listed = nearby(&app, &admin, phone, None).await;
+    assert_eq!(listed["requests"][0]["id"], id, "{listed}");
+    let (status, claimed) = pick(&app, &admin, phone, id, number(&body)).await;
+    assert_eq!(status, StatusCode::OK, "{claimed}");
 }
