@@ -1710,6 +1710,13 @@ fn learner_route_matrix_admits_only_bounded_reads_and_node_local_media() {
     ] {
         assert!(!learner_route_eligible(&Method::GET, &path), "{path}");
     }
+    let packets = crate::copy_analysis::packet_peers::peer_path(&contract_key);
+    assert!(learner_route_eligible(&Method::GET, &packets));
+    assert!(!learner_route_eligible(&Method::POST, &packets));
+    assert!(!learner_route_eligible(
+        &Method::GET,
+        &format!("{packets}/extra")
+    ));
     // The prefix admits exactly one key and nothing deeper or emptier.
     for path in [
         crate::fragment_index_cluster::PEER_PATH_PREFIX,
@@ -2272,6 +2279,7 @@ fn bounded_catalogue_handler_inventory_keeps_reads_and_mutations_separate() {
             "get_file_probe_json",
             "watch_summary",
             "display_settings",
+            "title_logo",
         ],
     );
     // The cluster-artefact fallback is a catalogue read too (drill F5,
@@ -2459,6 +2467,9 @@ fn bounded_catalogue_handler_inventory_keeps_reads_and_mutations_separate() {
             // holders and in-flight attempt directories during cache GC.
             "sweep_derived_orphans:store.artwork_locations",
             "sweep_derived_orphans:store.background_job",
+            // A logo whose file is gone: compare-and-delete on its exact name,
+            // so the title logo pass fetches it again.
+            "forget_lost_logo:store.forget_title_logo",
             "materialize_once:store.items_with_artwork_page",
         ],
     );
@@ -6806,6 +6817,57 @@ async fn android_display_mode_checkbox_saves_without_live_tv_generation() {
     }
 }
 
+/// `cluster.present_nodes` is off until saved, is reported to every client,
+/// and changes nothing a standalone server presents — even one with a cluster
+/// address configured, which used to present its node id here.
+#[tokio::test]
+async fn present_nodes_saves_is_public_and_leaves_a_standalone_identity_alone() {
+    let mut state = test_state_without_router();
+    state.cluster_advertisement = true;
+    let app = router(state.clone());
+    let admin = setup_admin(&app).await;
+    let instance_id = state.store.instance_id().await.expect("instance id");
+    let machine_identifier = format!("machineIdentifier=\"{instance_id}\"");
+
+    let (_, info) = call(&app, get("/api/v1/server", None)).await;
+    assert_eq!(info["present_nodes"], false, "{info}");
+    for enabled in [true, false] {
+        let (status, saved) = call(
+            &app,
+            put(
+                "/api/v1/settings",
+                Some(&admin),
+                json!({"cluster_present_nodes": enabled}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        assert_eq!(saved["cluster_present_nodes"], json!(enabled));
+        assert_eq!(
+            state
+                .store
+                .get_setting(plurx_core::store::keys::CLUSTER_PRESENT_NODES)
+                .await
+                .expect("setting")
+                .as_deref(),
+            Some(if enabled { "1" } else { "0" })
+        );
+        let (_, info) = call(&app, get("/api/v1/server", None)).await;
+        assert_eq!(info["present_nodes"], json!(enabled), "{info}");
+
+        let response = app
+            .clone()
+            .oneshot(get("/identity", None))
+            .await
+            .expect("response");
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .expect("body");
+        let body = String::from_utf8_lossy(&body);
+        assert!(body.contains(&machine_identifier), "{body}");
+    }
+}
+
 /// Readiness is advisory. Malformed or public addresses still refuse,
 /// and stale generations return 409. But "the tuner did not answer just now" is a thing the operator is
 /// *told*, not a thing they are held to — a feature nobody can switch on
@@ -9251,6 +9313,14 @@ async fn retry_of_an_analysis_build_reuses_its_request_on_a_live_target() {
     let local = crate::ffmpeg::fragment_index_engine_digest().await;
     let (failed, identity) =
         failed_request_build(&app, &admin, &state, &file, &local, &state.node_id).await;
+    // Hold the lane: a retry starts this node's worker, and a request it
+    // claimed before the cancel below would keep the source reserved.
+    let pause = plurx_core::store::background_jobs::job_pause_key(Some("analysis"));
+    state
+        .store
+        .put_setting(&pause, "true")
+        .await
+        .expect("pause");
     let click = uuid::Uuid::new_v4().to_string();
     let retry = |job: &str, click: &str| {
         post(
@@ -9297,6 +9367,7 @@ async fn retry_of_an_analysis_build_reuses_its_request_on_a_live_target() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{cancelled}");
+    state.store.put_setting(&pause, "false").await.expect("run");
     let (orphaned, _) =
         failed_request_build(&app, &admin, &state, &file, &local, "node-removed").await;
     let (status, body) = call(&app, retry(&orphaned, &uuid::Uuid::new_v4().to_string())).await;
@@ -19968,6 +20039,61 @@ async fn a_japanese_dub_respects_the_preferred_audio_on_every_surface() {
         "a live session disagreed with the advertised default about an \
              uppercase tag: session chose {session_audio:?}"
     );
+}
+
+/// The logo is an addition to a movie or show's detail: named like its other
+/// artwork, and no key at all where there is none.
+#[tokio::test]
+async fn item_detail_carries_the_title_logo_when_there_is_one() {
+    use plurx_core::domain::{ItemKind, MetadataPatch};
+    use plurx_core::store::title_logos::{TitleLogoCandidate, TitleLogoOutcome};
+
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    let seeded = seed_content(&state).await;
+    for (item_id, kind, tmdb_id) in [
+        (seeded.movie, ItemKind::Movie, 949),
+        (seeded.show, ItemKind::Show, 1399),
+    ] {
+        state
+            .store
+            .apply_metadata(
+                item_id,
+                &MetadataPatch {
+                    tmdb_id: Some(tmdb_id),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("match");
+        let uri = format!("/api/v1/items/{item_id}");
+        let (status, detail) = call(&app, get(&uri, Some(&admin))).await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert!(detail["item"].get("logo").is_none(), "{detail}");
+
+        let filename = format!("{item_id}-logo-c0123456789abcdef.png");
+        assert!(state
+            .store
+            .put_title_logo(
+                &TitleLogoCandidate {
+                    item_id,
+                    kind,
+                    tmdb_id,
+                },
+                &TitleLogoOutcome::Stored(filename.clone()),
+                1,
+            )
+            .await
+            .expect("logo"));
+        let (status, detail) = call(&app, get(&uri, Some(&admin))).await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        let item = &detail["item"];
+        assert_eq!(
+            item["logo"],
+            format!("/api/v1/images/{filename}?v={}", item["updated_at"]),
+            "{detail}"
+        );
+    }
 }
 
 #[tokio::test]

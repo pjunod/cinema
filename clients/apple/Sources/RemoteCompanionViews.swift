@@ -15,7 +15,7 @@ struct RemotePairingApprovalView: View {
                     Button("Approve") { remote.approve(pending, allow: true) }
                     Button("Decline") { remote.approve(pending, allow: false) }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.accentProminent)
             }
             .padding(40)
             .background(Palette.surfaceHi, in: RoundedRectangle(cornerRadius: 20))
@@ -165,7 +165,7 @@ struct RemoteCompanionView: View {
                 guard code.utf8.count == 8, code.allSatisfy({ $0.isASCII && $0.isNumber }) else { return }
                 remote.pair(device: device, challengeID: UUID(uuidString: challenge), code: code)
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(.accentProminent)
         }
     }
     private func supports(_ action: CinemaRemoteAction.Kind) -> Bool {
@@ -176,7 +176,7 @@ struct RemoteCompanionView: View {
             if !remote.controlling {
                 Text(remote.controlledByOtherPhone ? "\(remote.controllerControl?.controllerName ?? "Another phone") is controlling this screen." : "Tap Use as remote to request or resume control.")
                 Button(remote.controlledByOtherPhone ? "Take over" : "Use as remote") { remote.acquire(takeover: remote.controlledByOtherPhone) }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.accentProminent)
             }
             Text(remote.controllerState?.focusedLabel ?? "Waiting for a safe TV focus target")
             RemoteDirectionPad()
@@ -228,7 +228,7 @@ private struct RemoteDirectionPad: View {
             direction(.up, label: "Up", symbol: "chevron.up")
             HStack(spacing: 18) {
                 direction(.left, label: "Left", symbol: "chevron.left")
-                Button("Select") { remote.send(.init(type: .select)) }.frame(width: 92, height: 72).buttonStyle(.borderedProminent)
+                Button("Select") { remote.send(.init(type: .select)) }.frame(width: 92, height: 72).buttonStyle(.accentProminent)
                 direction(.right, label: "Right", symbol: "chevron.right")
             }
             direction(.down, label: "Down", symbol: "chevron.down")

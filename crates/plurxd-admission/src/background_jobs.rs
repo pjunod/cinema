@@ -2658,7 +2658,8 @@ const COPY_PREPARATION_THREADS: usize = crate::fragment_admission::UNBOUNDED_MAI
 /// stays charged the whole budget. The same claim covers artifact hydrates.
 const FRAGMENT_JOB_THREADS: usize = crate::fragment_admission::UNBOUNDED_MAINTENANCE_THREADS;
 /// A library scan probes one file at a time with single-threaded ffprobe
-/// children (plurx-core `scan::probe_with_outcome`).
+/// children (plurx-core `scan::probe_with_outcome`) and grabs thumbnails with
+/// single-threaded ffmpeg ones (`metadata::local`).
 const LIBRARY_SCAN_THREADS: usize = 1;
 
 /// Physical capacity stays with the worker. Durable jobs hold the original
