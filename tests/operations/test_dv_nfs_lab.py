@@ -353,10 +353,21 @@ class NfsLabTests(unittest.TestCase):
             film = Mock(folder="/f", replacement="new")
             film.check.return_value = {"movie.mkv": {"sha256": "new"}}
             running = Mock(expect=Mock(return_value={"pid": 1}), read=Mock(return_value=None))
-            lab = Mock(clients=(Mock(start=Mock(return_value=running)), Mock()), script="/s.py")
-            lab.server.run.side_effect = times
+            order = []
+            looking = Mock(expect=Mock(side_effect=order.append), go=Mock(side_effect=lambda: order.append("go")))
+            running.resume.side_effect = lambda _: order.append("resume")
+            second = Mock(start=Mock(return_value=looking))
+            lab = Mock(clients=(Mock(start=Mock(return_value=running)), second), script="/s.py")
+            answers = iter(times)
+
+            def server(command, root):
+                order.append("new second" if "--new-second" in command else "times")
+                return next(answers)
+
+            lab.server.run.side_effect = server
             with redirect_stdout(io.StringIO()):
                 LAB.parked_over(lab, lambda _: film)
+            self.assertEqual(order[:6], ["held", "new second", "go", "seen", "resume", "times"])
             return film.finish.call_count
 
         self.assertEqual(run(["1", "2"] + ["1", "1"] * 3), 4)

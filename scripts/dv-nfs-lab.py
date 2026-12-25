@@ -653,12 +653,19 @@ def parked_over(lab, films):
         running = first.start("publish", film.folder, step=2, interrupt="stop", then_kill=4)
         stopped = running.expect("at_step")
         folder = shlex.quote(film.folder)
+        # The library gets its time once the second client's process runs and has
+        # looked, so that the move has nearly all of that second. A client drops
+        # what it knew under an older time, so it looks again: that is quick.
+        looking = second.start("look", film.folder, hold=True, again=True)
+        looking.expect("held")
         before = lab.server.run(f"{times} --new-second {folder}", root=not lab.simulate)
-        second.look(film.folder)
+        looking.go()
+        looking.expect("seen")
         running.resume(stopped["pid"])
         running.expect("killed_after")
         require(running.read() is None, "the first client was not killed")
         running.end()
+        looking.end()
         after = lab.server.run(f"{times} {folder}", root=not lab.simulate)
         files = film.check("a film was linked over a parked one")
         require(files["movie.mkv"]["sha256"] == film.replacement, "the new film is not at the path")
