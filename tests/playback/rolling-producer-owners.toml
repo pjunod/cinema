@@ -5419,7 +5419,9 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # Cancelling the current preparation drops the bounded wait.
 "crates/plurxd-http/src/http/hls/preparation.rs" = 15
 "crates/plurxd-http/src/http/hls/prepared_link.rs" = 2
-"crates/plurxd-http/src/http/hls/processed_upgrade.rs" = 3
+# The fourth shape, a 250 ms sleep, polls for the client an accepted exchange names. It is
+# raced with await_successor_start, whose cancellation and session bounds drop it.
+"crates/plurxd-http/src/http/hls/processed_upgrade.rs" = 4
 "crates/plurxd-http/src/http/hls/processed_upgrade_qualification.rs" = 2
 "crates/plurxd-http/src/http/hls/quality_cancellation_tests.rs" = 10
 "crates/plurxd-http/src/http/hls/quality_control.rs" = 1
@@ -5443,7 +5445,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/hls/tests/chunk_06.rs" = 12
 # Split negotiation bounds the existing quorum capability observation
 # inside the public start deadline.
-"crates/plurxd-http/src/http/hls/tests/processed_upgrade_runs.rs" = 15
+# The sixteenth bounds the wait for a client named after the trial; test-only.
+"crates/plurxd-http/src/http/hls/tests/processed_upgrade_runs.rs" = 16
 "crates/plurxd-http/src/http/hls/tests/route_view.rs" = 1
 "crates/plurxd-http/src/http/images.rs" = 13
 "crates/plurxd-http/src/http/images/tests.rs" = 5
