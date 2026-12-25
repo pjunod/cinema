@@ -59,7 +59,7 @@ class OfficialWorkspaceRustTests(unittest.TestCase):
                 release.workspace.compiled_targets()
             self.assertIn("--no-run", compile_run.call_args.args[0])
             self.assertEqual(compile_run.call_args.kwargs["env"],
-                             {**environment, "RUST_MIN_STACK": "16777216"})
+                             {**environment, "RUST_MIN_STACK": "33554432"})
             self.assertEqual(dict(release.os.environ), environment)
 
     def daemon_cases(self, name):
