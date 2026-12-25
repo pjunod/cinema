@@ -120,6 +120,18 @@ test("a cause made only of requests lists them in place, from the analysis histo
   assert.doesNotMatch(acts, /aria-expanded/);
 });
 
+test("a changed source is explained for every kind of work, not only analysis", () => {
+  const h = load();
+  const info = JSON.parse(h.run("JSON.stringify(analysisErrorInfo('source_changed'))"));
+  assert.equal(info.title, "Source file changed");
+  assert.doesNotMatch(`${info.title} ${info.detail} ${info.next}`, /analysis|index/i);
+  assert.match(info.detail, /replaced or modified while this work was running/);
+  const causes = [{group: "subtitles", kind: "subtitle_extract", code: "source_changed", count: 1, retry_count: 0, request_only: 0, nodes: [], retryable: false, last_ms: Date.now()}];
+  const item = JSON.parse(load({}, {overview: overview({causes})}).run("JSON.stringify(activityAttentionItems(ACTIVITY_DATA.detail)[0])"));
+  assert.match(item.t, /failed: source file changed$/);
+  assert.match(item.s, /Wait for the file copy or replacement to finish/);
+});
+
 test("Retry all counts what it would retry and is absent at zero", () => {
   const causes = [
     {group: "analysis", kind: "fragment_index_build", code: "source_unavailable", count: 9, retry_count: 4, nodes: [], retryable: true, last_ms: Date.now()},
