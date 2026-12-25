@@ -3255,7 +3255,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-app/src/sharing_client.rs" = 4
 "crates/plurxd-app/src/sharing_playback_client.rs" = 3
 "crates/plurxd-app/src/state/store_metrics_tests.rs" = 1
-"crates/plurxd-app/src/state/tests.rs" = 16
+"crates/plurxd-app/src/state/tests.rs" = 17
 # Two awaited blocking owners scan the held spool and materialize verified fragments.
 "crates/plurxd-app/src/subtitle_work.rs" = 4
 # Binge: +1 test-only fake Curator webhook server, ended with the test runtime.
@@ -3346,7 +3346,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 # Level 5 peer parity serves an in-memory connection; the fixture aborts and joins it.
 "crates/plurxd-http/src/http/shared_source_assets.rs" = 1
 # The held-range test spawns its one request and joins it (+1).
-"crates/plurxd-http/src/http/shared_source_direct_tests.rs" = 6
+# +1: the idle tests' one kept H2 client connection driver, joined before each ends.
+"crates/plurxd-http/src/http/shared_source_direct_tests.rs" = 7
 "crates/plurxd-http/src/http/shared_source_forwarding_tests.rs" = 5
 # One statfs per owner locate, off the runtime because a hung network
 # mount can block it; awaited by the connection-monitored locate future.
@@ -3387,6 +3388,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-media-core/src/ai_subtitles/timing/external.rs" = 1
 "crates/plurxd-media-core/src/availability.rs" = 1
 "crates/plurxd-media-core/src/cachekeep.rs" = 4
+"crates/plurxd-media-core/src/copy_analysis/packet_peers.rs" = 1
 "crates/plurxd-media-core/src/copy_analysis/packet_work.rs" = 2
 "crates/plurxd-media-core/src/copy_analysis/truehd_artifact.rs" = 2
 "crates/plurxd-media-core/src/copy_analysis/work.rs" = 4
@@ -5003,6 +5005,8 @@ pattern = "\\.spawn(?:_blocking|_local)?\\s*\\("
 "crates/plurx-core/src/process/contained_launch.rs" = 4
 # Test only: one `sleep` that an ignored cgroup test starts, kills and reaps.
 "crates/plurx-core/src/process/containment/linux.rs" = 1
+# Test children: an owned exited shell and a running sleep, both waited by their test.
+"crates/plurx-core/src/process/containment/orphans.rs" = 2
 "crates/plurx-core/src/process/fixed_probe.rs" = 1
 "crates/plurx-core/src/process/fixed_probe/macos_wasm.rs" = 1
 "crates/plurx-core/src/process/fixed_probe/tests.rs" = 1
@@ -5292,7 +5296,10 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurx-core/src/process/bounded/pause.rs" = 18
 # Native-root PDEATHSIG fix: launch_prepared forks via run_on_owner (OwnerFork::spawn);
 # the delegated linger test adds one launching thread, two timers and a try_wait.
-"crates/plurx-core/src/process/contained_launch.rs" = 9
+# +2 test-only 5 ms polls in the kernel test for an uncollected root's status.
+"crates/plurx-core/src/process/contained_launch.rs" = 11
+# Test-only 5 ms poll until a killed child is a zombie; collection itself has no timer.
+"crates/plurx-core/src/process/containment/orphans.rs" = 1
 "crates/plurx-core/src/process/fixed_planning_engine.rs" = 8
 "crates/plurx-core/src/process/fixed_planning_engine/native.rs" = 4
 "crates/plurx-core/src/process/fixed_planning_engine/native/planner.rs" = 3
@@ -5337,7 +5344,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-app/src/sharing_direct_client.rs" = 5
 "crates/plurxd-app/src/sharing_playback_client.rs" = 11
 "crates/plurxd-app/src/state/fragment_index_validation_tests.rs" = 1
-"crates/plurxd-app/src/state/tests.rs" = 40
+"crates/plurxd-app/src/state/tests.rs" = 42
 # The same fenced heartbeat interval and expiry follow the shared Analysis lease.
 "crates/plurxd-app/src/subtitle_work.rs" = 6
 "crates/plurxd-app/src/watched.rs" = 16
@@ -5473,7 +5480,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/shared_receiver_playback.rs" = 19
 "crates/plurxd-http/src/http/shared_receiver_retirement.rs" = 7
 # The held-range test waits past the peer guard's 3 s default (+1).
-"crates/plurxd-http/src/http/shared_source_direct_tests.rs" = 12
+# +5: the idle tests' bounded waits (four timeouts) and one 5 ms observation poll. Test-only.
+"crates/plurxd-http/src/http/shared_source_direct_tests.rs" = 17
 # The optional refusal-stage probe protects the original Start dispatch reserve.
 "crates/plurxd-http/src/http/shared_source_forwarding.rs" = 19
 # run 9504 follow-up: the_ladder waits for the stopped encode's CPU and every_delivery for the completed copy producer (+4).
@@ -5522,6 +5530,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # The pre-start owner reaps its unclaimed encoder at the rolling candidate cutoff.
 "crates/plurxd-media-core/src/copy_analysis/gap_fill_tests.rs" = 1
 "crates/plurxd-media-core/src/copy_analysis/lease.rs" = 2
+"crates/plurxd-media-core/src/copy_analysis/packet_peers.rs" = 1
 "crates/plurxd-media-core/src/copy_analysis/packet_work.rs" = 4
 "crates/plurxd-media-core/src/copy_analysis/physical.rs" = 3
 "crates/plurxd-media-core/src/copy_analysis/truehd_work.rs" = 1
@@ -8046,6 +8055,8 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 "crates/plurx-core/src/process/bounded/pause.rs" = 1
 # Test only: one `sleep` that an ignored cgroup test starts, kills and reaps.
 "crates/plurx-core/src/process/containment/linux.rs" = 1
+# Test-only: the isolated re-exec, an owned shell, a running sleep and the shell that leaves an orphan.
+"crates/plurx-core/src/process/containment/orphans.rs" = 4
 "crates/plurx-core/src/process/fixed_planning_engine.rs" = 1
 "crates/plurx-core/src/process/fixed_probe.rs" = 5
 "crates/plurx-core/src/process/fixed_probe/fixtures.rs" = 1
@@ -8068,7 +8079,7 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 "crates/plurxd-http/src/background_jobs/daemon_tests.rs" = 1
 "crates/plurxd-http/src/http/chapter_thumbs.rs" = 3
 "crates/plurxd-http/src/http/images.rs" = 1
-"crates/plurxd-http/src/http/images/tests.rs" = 2
+"crates/plurxd-http/src/http/images/tests.rs" = 4
 "crates/plurxd-http/src/http/internal_activity.rs" = 1
 "crates/plurxd-http/src/http/jellyfin/tests.rs" = 2
 "crates/plurxd-http/src/http/offline.rs" = 1
@@ -8205,6 +8216,7 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 "crates/plurxd-media/src/producer_spawn.rs" = 3
 "crates/plurxd-media/src/subtitle_sidecars.rs" = 2
 "crates/plurxd/src/lib.rs" = 2
+"crates/plurxd/src/startup_store.rs" = 1
 "crates/plurxd/src/startup_tests.rs" = 2
 
 [[module_structures]]
@@ -8264,6 +8276,8 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurx-core/src/process/contained_launch.rs" = 4
 # Test only: one `sleep` that an ignored cgroup test starts, kills and reaps.
 "crates/plurx-core/src/process/containment/linux.rs" = 1
+# Test-only: the same four short-lived children, each waited by its test.
+"crates/plurx-core/src/process/containment/orphans.rs" = 4
 "crates/plurx-core/src/process/fixed_probe.rs" = 1
 "crates/plurx-core/src/process/fixed_probe/fixtures.rs" = 1
 "crates/plurx-core/src/process/fixed_probe/macos_wasm.rs" = 1
@@ -8332,7 +8346,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-http/src/http/https_admin.rs" = 1
 "crates/plurxd-http/src/http/images.rs" = 2
 "crates/plurxd-http/src/http/images/jellyfin_artwork_tests.rs" = 3
-"crates/plurxd-http/src/http/images/tests.rs" = 11
+"crates/plurxd-http/src/http/images/tests.rs" = 13
 "crates/plurxd-http/src/http/internal_activity.rs" = 1
 "crates/plurxd-http/src/http/internal_auth_revocation.rs" = 2
 "crates/plurxd-http/src/http/internal_clock.rs" = 5
@@ -8387,7 +8401,8 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 # Includes the fixture-only split HTTP client.
 "crates/plurxd-http/src/http/shared_source_assets.rs" = 29
 # The held-range test spawns its one request; no process (+1).
-"crates/plurxd-http/src/http/shared_source_direct_tests.rs" = 18
+# +1: matches `.status()` by shape on an HTTP response; no process is launched.
+"crates/plurxd-http/src/http/shared_source_direct_tests.rs" = 19
 "crates/plurxd-http/src/http/shared_source_forwarding.rs" = 16
 "crates/plurxd-http/src/http/shared_source_forwarding_tests.rs" = 14
 "crates/plurxd-http/src/http/shared_source_ingress.rs" = 1
@@ -8539,6 +8554,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-telemetry/src/telemetry/tests.rs" = 1
 "crates/plurxd/src/lib.rs" = 5
 "crates/plurxd/src/shared_start_cli.rs" = 1
+"crates/plurxd/src/startup_store.rs" = 1
 "crates/plurxd/src/startup_tests.rs" = 3
 # DV levels pass: the bounded stream copy and its source-lifetime mediation,
 # both awaited inside read_levels.
@@ -9362,9 +9378,12 @@ pattern = "\\.(?:kill|start_kill|wait|try_wait|exec)\\s*\\("
 "crates/plurx-core/src/process/bounded/pause.rs" = 2
 # Native-root PDEATHSIG fix: launch_prepared forks via run_on_owner (OwnerFork::spawn);
 # the delegated linger test adds one launching thread, two timers and a try_wait.
-"crates/plurx-core/src/process/contained_launch.rs" = 8
+# +1 test-only try_wait: the owner still gets an uncollected root's status.
+"crates/plurx-core/src/process/contained_launch.rs" = 9
 # Test only: one `sleep` that an ignored cgroup test starts, kills and reaps.
 "crates/plurx-core/src/process/containment/linux.rs" = 3
+# Test-only: owners kill and wait their own children after orphans were collected.
+"crates/plurx-core/src/process/containment/orphans.rs" = 3
 "crates/plurx-core/src/process/fixed_planning_engine.rs" = 3
 "crates/plurx-core/src/process/fixed_planning_engine/native.rs" = 2
 "crates/plurx-core/src/process/fixed_planning_engine/native/planner.rs" = 1
@@ -9861,7 +9880,10 @@ pattern = "(?:(?:[A-Za-z_]\\w*::)+(?:kill|signal|raise|wait|waitpid|waitid|wait3
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 5
 "crates/plurx-core/src/process/bounded/pause.rs" = 1
-"crates/plurx-core/src/process/contained_launch.rs" = 4
+# +1 test-only waitid with WNOWAIT, which looks at an exited root without collecting it.
+"crates/plurx-core/src/process/contained_launch.rs" = 5
+# One production waitid, which collects a leaf's proven orphans as PID 1; one test-only kill of an orphan.
+"crates/plurx-core/src/process/containment/orphans.rs" = 2
 "crates/plurx-core/src/process/fixed_planning_engine.rs" = 2
 "crates/plurx-core/src/process/fixed_probe.rs" = 4
 "crates/plurx-core/src/process/fixed_probe/tests.rs" = 1

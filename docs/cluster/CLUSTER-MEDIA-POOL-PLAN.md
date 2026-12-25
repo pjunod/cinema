@@ -932,6 +932,7 @@ scheduler ticks produce one scan/provider pass.
 | Full, refresh, startup, manual, and targeted scans | `scan:library:<id>` | Item, file, metadata, root reconciliation, and completion stamps are fenced |
 | Scheduled and manual probe repair | `repair:probe` | Every repaired file upsert is fenced |
 | Artwork retry and manual artwork refresh | `provider:artwork` | Provider metadata is fenced; downloaded/generated image bytes stay local |
+| Title logos | `provider:title-logos` | Each row is fenced to the TMDB id it was asked for; image bytes stay local |
 | Genre backfill | `provider:genres` | Item patches, cursor, and disarm stamp are fenced |
 | Pre-transcode candidate pass | `candidate:pretranscode` | Candidate claim/touch/complete/forget and generation paths are fenced now; P3 replaces the singleton executor with per-worker queue fences |
 

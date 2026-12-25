@@ -20,6 +20,7 @@ SEMANTIC_VERSION = re.compile(
 APPLE_RELEASE_PATHS = (
     "clients/apple/Sources/",
     "clients/apple/Resources/",
+    "clients/apple/TopShelf/",
 )
 APPLE_RELEASE_FILES = frozenset({"clients/apple/project.yml"})
 
@@ -42,6 +43,9 @@ ANDROID_RELEASE_FILES = frozenset(
 # value is never bumped; a change to it would reintroduce the per-pull-request
 # counter whose conflicts the derived number removed.
 APPLE_PLACEHOLDER_BUILD = 1
+# The bundles that ship: the iOS app, the tvOS app, and the Top Shelf extension
+# inside the tvOS app, whose versions the App Store requires to match its app's.
+APPLE_BUNDLES = 3
 # build.gradle.kts assigns versionCode from this value, which it computes by
 # running scripts/build-number (or takes from -PplurxVersionCode).
 ANDROID_DERIVED_VERSION_CODE = "plurxVersionCode"
@@ -193,19 +197,19 @@ def validate_versions(current: MobileVersions) -> tuple[str, ...]:
             f"stay {APPLE_PLACEHOLDER_BUILD}; found {current.apple_build}. The shipped "
             f"build number is derived by {BUILD_NUMBER_SCRIPT}; do not bump it."
         )
-    if current.apple_marketing_references != 2:
+    if current.apple_marketing_references != APPLE_BUNDLES:
         errors.append(
-            "the iOS and tvOS targets must both stamp MARKETING_VERSION "
+            "the iOS, tvOS and Top Shelf targets must all stamp MARKETING_VERSION "
             f"(found {current.apple_marketing_references} references)"
         )
-    if current.apple_build_references != 2:
+    if current.apple_build_references != APPLE_BUNDLES:
         errors.append(
-            "the iOS and tvOS targets must both stamp CURRENT_PROJECT_VERSION "
+            "the iOS, tvOS and Top Shelf targets must all stamp CURRENT_PROJECT_VERSION "
             f"(found {current.apple_build_references} references)"
         )
-    if current.apple_stamp_phases != 2 or current.apple_runs_build_number != 2:
+    if current.apple_stamp_phases != APPLE_BUNDLES or current.apple_runs_build_number != APPLE_BUNDLES:
         errors.append(
-            "the iOS and tvOS targets must each carry one build phase that sets "
+            "the iOS, tvOS and Top Shelf targets must each carry one build phase that sets "
             f"CFBundleVersion from {BUILD_NUMBER_SCRIPT} (found "
             f"{current.apple_stamp_phases} PlistBuddy stamps and "
             f"{current.apple_runs_build_number} {BUILD_NUMBER_SCRIPT} runs)"

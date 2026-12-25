@@ -44,7 +44,9 @@ those tests in full. The main fast lane's own receipts do not read `ci.yml`.
 - An earlier pass still proves the same thing: add
   `--stands-for <DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE>` to the command and
   say why in the commit message. A runner, deadline or limit change may qualify
-  when the job itself verifies its new limit.
+  when the job itself verifies its new limit. This bullet decides, even if
+  commands changed: `ci.yml/apple` now checks receipts first, but runs the same
+  tests when it adopts nothing, and no Rust pass depends on it.
 - The change only moves the CI image: set `CI_IMAGE` and `CURRENT_JOB` in
   `workspace_rust_continuation.py` in the same change and keep `--stands-for`.
   The pin then says the recipe does what the baseline does on that image, and

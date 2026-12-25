@@ -131,6 +131,47 @@ class AppleTVNavigationGateTests(unittest.TestCase):
         self.assertNotEqual(before, block)
         self.assertEqual(hashlib.sha256(before.encode()).hexdigest(), native_receipts.RETENTION90_JOB_SHA256)
 
+    def test_earlier_qualification_jobs_are_accepted_by_their_reviewed_digest(self):
+        """Undo each change to ci.yml's Apple job; every step must be reviewed."""
+        import hashlib
+        from validation import native_receipts
+
+        block = native_receipts.native_block(
+            mirror_guard.read_file(ROOT / ".forgejo/workflows/ci.yml"), job="apple")
+
+        def cut(text, start, end):
+            self.assertEqual(text.count(start), 1, start)
+            at = text.index(start)
+            return text[:at] + text[text.index(end, at):]
+        # Before the job checked receipts.
+        block = cut(block, "          # Earlier passes are compared", "      - name: Verify the pinned Apple toolchain\n")
+        block = cut(block, "      # Only the TV journeys and the server tray",
+                    "      - name: Build and test native macOS server tray\n")
+        block = cut(block, "      - name: Reauthenticate original", "      - name: Require native TV navigation journeys\n")
+        block = cut(block, "          PLURX_TV_NAVIGATION_PLAN:", "        run: make apple-tv-navigation-test\n")
+        block = cut(block, "      # Last, so it holds", "      - name: Delete the run's simulators\n")
+        block = cut(block, "          if [ \"${{ steps.native_receipts", "            make desktop-macos-check")
+        tray = ("            make desktop-macos-check > target/validation/desktop-macos-check.log 2>&1\n"
+                "            echo \"Native macOS server tray build and unit checks passed.\"\n          fi\n")
+        self.assertEqual(block.count(tray), 1)
+        block = block.replace(tray, tray.replace("          fi\n", "").replace("            ", "          "))
+        # Before screenshots were uploaded separately.
+        start = block.index("          # Reuse needs")
+        end = block.index("          retention-days: 3\n", start) + len("          retention-days: 3\n")
+        combined = block[:start] + """          path: ${{ runner.temp }}/tv-navigation-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          # About 300 MB per run. Held 90 days, they reached 29 GB on the forge's
+          # disk and kept growing; 14 is the server default every other evidence
+          # artifact uses. Native receipts adopt journeys from the last 14 days.
+          retention-days: 14
+""" + block[end:]
+        # Before two Apple jobs could share the runner.
+        limit = "    # Full mobile units precede"
+        exclusive = combined.replace(limit, "    concurrency:\n      group: plurx-apple-silicon-heavy\n"
+                                            "      cancel-in-progress: false\n" + limit)
+        self.assertEqual(tuple(hashlib.sha256(text.encode()).hexdigest() for text in (block, combined, exclusive)),
+                         native_receipts.CI_JOB_SHA256)
+
     def test_the_mac_is_taken_only_for_apple_work_that_was_not_adopted(self):
         """Follow one run through the lookup's verdict, the Apple job's condition
         and the promotion gate, all read from the workflow itself."""
