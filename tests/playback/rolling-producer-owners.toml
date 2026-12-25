@@ -3346,7 +3346,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 # Level 5 peer parity serves an in-memory connection; the fixture aborts and joins it.
 "crates/plurxd-http/src/http/shared_source_assets.rs" = 1
 # The held-range test spawns its one request and joins it (+1).
-"crates/plurxd-http/src/http/shared_source_direct_tests.rs" = 6
+# +1: the idle tests' one kept H2 client connection driver, joined before each ends.
+"crates/plurxd-http/src/http/shared_source_direct_tests.rs" = 7
 "crates/plurxd-http/src/http/shared_source_forwarding_tests.rs" = 5
 # One statfs per owner locate, off the runtime because a hung network
 # mount can block it; awaited by the connection-monitored locate future.
@@ -5481,7 +5482,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/shared_receiver_playback.rs" = 19
 "crates/plurxd-http/src/http/shared_receiver_retirement.rs" = 7
 # The held-range test waits past the peer guard's 3 s default (+1).
-"crates/plurxd-http/src/http/shared_source_direct_tests.rs" = 12
+# +5: the idle tests' bounded waits (four timeouts) and one 5 ms observation poll. Test-only.
+"crates/plurxd-http/src/http/shared_source_direct_tests.rs" = 17
 # The optional refusal-stage probe protects the original Start dispatch reserve.
 "crates/plurxd-http/src/http/shared_source_forwarding.rs" = 19
 # run 9504 follow-up: the_ladder waits for the stopped encode's CPU and every_delivery for the completed copy producer (+4).
@@ -8217,6 +8219,7 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 "crates/plurxd-media/src/producer_spawn.rs" = 3
 "crates/plurxd-media/src/subtitle_sidecars.rs" = 2
 "crates/plurxd/src/lib.rs" = 2
+"crates/plurxd/src/startup_store.rs" = 1
 "crates/plurxd/src/startup_tests.rs" = 2
 
 [[module_structures]]
@@ -8401,7 +8404,8 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 # Includes the fixture-only split HTTP client.
 "crates/plurxd-http/src/http/shared_source_assets.rs" = 29
 # The held-range test spawns its one request; no process (+1).
-"crates/plurxd-http/src/http/shared_source_direct_tests.rs" = 18
+# +1: matches `.status()` by shape on an HTTP response; no process is launched.
+"crates/plurxd-http/src/http/shared_source_direct_tests.rs" = 19
 "crates/plurxd-http/src/http/shared_source_forwarding.rs" = 16
 "crates/plurxd-http/src/http/shared_source_forwarding_tests.rs" = 14
 "crates/plurxd-http/src/http/shared_source_ingress.rs" = 1
@@ -8554,6 +8558,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-telemetry/src/telemetry/tests.rs" = 1
 "crates/plurxd/src/lib.rs" = 5
 "crates/plurxd/src/shared_start_cli.rs" = 1
+"crates/plurxd/src/startup_store.rs" = 1
 "crates/plurxd/src/startup_tests.rs" = 3
 # DV levels pass: the bounded stream copy and its source-lifetime mediation,
 # both awaited inside read_levels.
