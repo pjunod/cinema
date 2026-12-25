@@ -9881,7 +9881,10 @@ pub(crate) async fn prepare_source_playback<
         processed_upgrade_ask,
         processed_upgrade_requested,
         processed_upgrade_offered,
-    } = plan_source_playback(state, &principal, file_id, &caps, body).await?;
+    } = Box::pin(plan_source_playback(
+        state, &principal, file_id, &caps, body,
+    ))
+    .await?;
     let SourceDetailsRead::Authorized(current) = read_witness().await? else {
         return Err(refused("final_witness"));
     };
@@ -9961,7 +9964,13 @@ async fn plan_source_playback(
         force: body.overrides.as_ref().and_then(|o| o.force.clone()),
         ..Default::default()
     };
-    let decision = super::super::stream::decision_for_source_file(state, file.clone(), q).await?;
+    // Boxed, as the plan below is: see `decision_for_file`.
+    let decision = Box::pin(super::super::stream::decision_for_source_file(
+        state,
+        file.clone(),
+        q,
+    ))
+    .await?;
     let node = super::super::stream::render_caps_from_snapshot(state, &snapshot);
     let review = review_client_plan(
         caps,
@@ -9980,7 +9989,7 @@ async fn plan_source_playback(
         body.reviewed_copy_scope(Some(&review)),
         dv_hdr_processing(&snapshot),
     );
-    let mut resolved = resolve_plan_for_principal(
+    let mut resolved = Box::pin(resolve_plan_for_principal(
         FilePlanInputs {
             snapshot: Some(&snapshot),
             state,
@@ -9991,7 +10000,7 @@ async fn plan_source_playback(
         principal,
         Some(review),
         body,
-    )
+    ))
     .await?;
     // A shared copy has no Auto candidate context, so its ask is the one any
     // start without a candidate derives — except that a Source's local Auto
