@@ -808,6 +808,16 @@ jobs:
         run: |
           test -x "$PLURX_BOUND_FFPROBE"
           python3 -m validation.workspace_rust_partitions --run "$PARTITION"
+      # One text file per core of a test program a signal killed (docs/ci/TEST-CRASH-EVIDENCE.md).
+      - name: Keep the native backtraces of crashed test programs
+        if: always() && hashFiles('target/crash-evidence/*') != ''
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: crash-evidence-official-rust-${{ matrix.partition || 'workspace' }}
+          path: target/crash-evidence/
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 30
       - name: Keep the official Rust partition receipt
         if: matrix.partition
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4

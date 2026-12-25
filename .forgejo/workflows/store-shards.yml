@@ -232,6 +232,16 @@ jobs:
           --shard-count "$SHARD_COUNT"
           --shard-index ${{ matrix.shard_index }}
           --error "Store test binary build failed"
+      # One text file per core of a test program a signal killed (docs/ci/TEST-CRASH-EVIDENCE.md).
+      - name: Keep the native backtraces of crashed test programs
+        if: always() && hashFiles('target/crash-evidence/*') != ''
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: crash-evidence-store-shard-${{ matrix.shard_index }}
+          path: target/crash-evidence/
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 30
       - name: Retain the Store shard log and receipt
         if: always()
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4

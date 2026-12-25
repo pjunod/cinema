@@ -26,7 +26,7 @@ import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from validation import rust_units
+from validation import crash_evidence, rust_units
 from validation.fanout import aws, queue
 
 STATE = Path("target/rust-units")
@@ -102,9 +102,13 @@ class Runner:
         with open(log_path, "a") as output:
             output.write(f"$ ({mode}) {' '.join(self.command(filters, extra))[:2000]}\n")
             output.flush()
+            crashes = crash_evidence.CrashEvidence()
             returncode = subprocess.call(self.command(filters, extra), stdout=output, stderr=subprocess.STDOUT)
         seconds = time.monotonic() - started
         report = next((r for r in self.reports() if r.is_file()), None)
+        # Printed to the container's log, which the VM uploads (driver.EXECUTOR_SCRIPT).
+        aborted = crash_evidence.aborted_tests(report) if report else []
+        crashes.finish(aborted, ", ".join(aborted[:3]))
         if returncode not in (0, 4, 100) or (report is None and returncode != 4):
             if mode == "reuse":
                 log(f"reusing the extracted build failed (exit {returncode}); re-extracting from now on")

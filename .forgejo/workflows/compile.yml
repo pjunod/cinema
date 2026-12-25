@@ -329,6 +329,16 @@ jobs:
         run: |
           env -u CARGO_TARGET_DIR -u GITHUB_TOKEN -u GITEA_TOKEN -u FORGEJO_TOKEN -u ACTIONS_RUNTIME_TOKEN \
             python3 -m validation.rust_units shard --archive target/rust-units/archive.tar.zst --index 1 --threads 2
+      # One text file per core of a test program a signal killed (docs/ci/TEST-CRASH-EVIDENCE.md).
+      - name: Keep the native backtraces of crashed test programs
+        if: always() && hashFiles('target/crash-evidence/*') != ''
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: crash-evidence-compile-${{ github.run_id }}
+          path: target/crash-evidence/
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 30
       - name: Write the development check's crate receipts
         id: units
         if: ${{ inputs.units != '' && steps.units-run.outcome == 'success' }}

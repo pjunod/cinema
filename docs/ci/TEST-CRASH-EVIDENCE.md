@@ -1,0 +1,43 @@
+# When a test program dies by a signal
+
+**Status:** built · **Updated:** 2026-12-25 · **Code:**
+[`validation/crash_evidence.py`](../../validation/crash_evidence.py)
+
+Companion to [the Rust unit fan-out](RUST-UNIT-FANOUT.md).
+
+A test program that a signal kills (SIGSEGV, SIGABRT, SIGBUS) reports nothing
+itself. Two did in the week before this was written, and their logs held one
+line each: the signal's name.
+
+## Read one
+
+The job's log has a `native backtrace:` group per crashed program. The whole
+text is the job's `crash-evidence-…` artifact, kept 30 days: the thread that
+died, its registers and the instructions at the fault, then every other thread.
+
+Test builds carry no debug information (`profile.test` in `Cargo.toml`), so a
+frame is a function name without a file and line. That includes SQLite's C
+functions. A core of a stack overflow shows the repeating frames.
+
+## How it works
+
+`CrashEvidence` raises the core-dump limit that the test programs inherit.
+After a run in which one died by a signal, it reads each core that the run
+left, takes the program from the core's own notes, and has gdb print it. Then
+it deletes the core. gdb is not in the CI image: the job installs it only when
+it has a crash to read.
+
+| Runner of test programs | Jobs |
+|---|---|
+| `validation.rust_units shard` | requested-lane unit shards, development checks (`compile.yml`) |
+| `validation.workspace_rust_partitions` | official Rust partitions in `ci.yml` |
+| `validation.store_shard run` | replicated Store shards |
+| `validation.fanout.executor` | fan-out VMs; the text is in the container's log in S3 |
+
+Some tests crash a child on purpose. Their cores are deleted too, and are
+reported only when a test program in the same run also died.
+
+It never changes a result. A crash still fails the test, and nothing is run
+again. If there is nothing to show, `no-core.txt` in the artifact says why. The
+usual reason is a host whose `kernel.core_pattern` pipes cores to its own
+handler, which a container cannot read or change.

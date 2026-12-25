@@ -49,7 +49,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 
-from validation import evidence
+from validation import crash_evidence, evidence
 from validation.runner import matches
 
 
@@ -1460,11 +1460,16 @@ def run_shard_tests(plan, archive, index, count, threads, test_tmp, *, checked):
                      ["--run-ignored", "only", "--test-threads", "1"]))
     EXTRACT.mkdir(parents=True, exist_ok=True)
     planned = {t for crate in plan["crates"].values() for t in crate["remaining"] + crate["serial"]}
+    crashes = crash_evidence.CrashEvidence()
     for label, filters, extra in runs:
         command = nextest_command(archive, filters, extra)
         print(f"::group::nextest {label}: shard {index}/{count}")
         started = time.monotonic()
-        returncode, seen = run_nextest(command, planned)
+        try:
+            returncode, seen = run_nextest(command, planned)
+        finally:
+            aborted = crash_evidence.aborted_tests(JUNIT_REPORT)
+            crashes.finish(aborted, ", ".join(aborted[:3]))
         print(f"::endgroup::\nnextest {label} exited {returncode} after "
               f"{time.monotonic() - started:.0f}s")
         merge_outcomes(outcomes, seen)
