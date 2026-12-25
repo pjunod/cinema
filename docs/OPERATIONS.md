@@ -279,11 +279,11 @@ hidden working directory and any staged original alone: the next leased worker
 re-probes the artifacts and either completes the verified publication or
 restores a recoverable source. It never treats staged originals as scratch.
 
-If a retained `.p7.orig` already exists, publication refuses to overwrite it.
-Move or verify that file yourself before retrying. With **Keep original** off,
-the staged Profile 7 file is deleted only after the Profile 8 path has been
-published and re-probed. A verification failure leaves the public source
-untouched and records the mismatch for the retry control.
+Publication never overwrites an existing `.p7.orig`: the row waits, naming the
+reason, until you move that file. With **Keep original** off, the staged
+Profile 7 file is deleted only after the Profile 8 path was re-probed.
+[What holds or ends a finished conversion](API.md#held-and-ended-conversions)
+covers Off, changed films and older builds.
 
 The destructive path also keeps a hard link inside its owned hidden working
 directory: `.<source>.plurx-dv-<file-id>/replacement.p81.public-proof`. Its

@@ -416,6 +416,7 @@ pub struct RefitCurveTable {
     pub title: RefitTitle,
     /// When the file's next table replaced this one; `None` while current.
     pub superseded_at_ms: Option<i64>,
+    pub created_at_ms: i64,
     pub scenes: Vec<RefitCurveScene>,
 }
 
@@ -743,7 +744,7 @@ SELECT json_object('title',json_object('file_id',t.file_id,'source_size',t.sourc
   'source_mtime',t.source_mtime,'video_index',t.video_index,'probe_revision',t.probe_revision,
   'helper_identity',t.helper_identity,'fit_version',t.fit_version,'curve_digest',t.curve_digest,
   'verdict',t.verdict,'reason',t.reason,'gain',t.gain,'scene_count',t.scene_count,'frames',t.frames),
- 'superseded_at_ms',t.superseded_at_ms,
+ 'superseded_at_ms',t.superseded_at_ms,'created_at_ms',t.created_at_ms,
  'scene',CASE WHEN s.scene_index IS NULL THEN NULL ELSE json_object('index',s.scene_index,
   'first_frame',s.first_frame,'frames',s.frames,'first_pts',s.first_pts,'end_pts',s.end_pts,'time_base',s.time_base,
   'coefficients',CASE WHEN t.verdict='fitted' AND s.coefficients IS NOT NULL THEN json(s.coefficients) END) END) AS result_json
@@ -774,6 +775,7 @@ ORDER BY s.scene_index
     struct Row {
         title: RefitTitle,
         superseded_at_ms: Option<i64>,
+        created_at_ms: i64,
         scene: Option<Scene>,
     }
     let mut table: Option<RefitCurveTable> = None;
@@ -782,6 +784,7 @@ ORDER BY s.scene_index
         let table = table.get_or_insert_with(|| RefitCurveTable {
             title: row.title.clone(),
             superseded_at_ms: row.superseded_at_ms,
+            created_at_ms: row.created_at_ms,
             scenes: Vec::new(),
         });
         if let Some(scene) = row.scene {

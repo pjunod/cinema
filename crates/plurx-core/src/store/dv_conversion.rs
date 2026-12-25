@@ -639,12 +639,32 @@ pub trait DvConversionStore: Send + Sync + 'static {
 
     async fn delete_dv_recovery_guard(&self, guard_id: &str) -> Result<bool, StoreError>;
 
+    /// Undo [`Self::begin_dv_recovery_guard`] for a `verified` row whose
+    /// publication has moved nothing yet: unlink its intent and drop it.
+    async fn retire_dv_recovery_guard_intent(
+        &self,
+        file_id: i64,
+        guard_id: &str,
+    ) -> Result<bool, StoreError>;
+
+    /// Say on a row that is not finished why it waits; `None` clears it.
+    async fn note_dv_conversion_held(
+        &self,
+        file_id: i64,
+        reason: Option<&str>,
+    ) -> Result<bool, StoreError>;
+
     async fn mark_dv_conversion_failed(
         &self,
         file_id: i64,
         error: &str,
         finished_at_ms: i64,
     ) -> Result<bool, StoreError>;
+}
+
+/// A held reason as both backends store it, bounded like a failure's.
+pub(crate) fn held_reason(reason: Option<&str>) -> Option<String> {
+    reason.map(|reason| reason.chars().take(4096).collect())
 }
 
 pub(crate) fn validate_recovery_guard_identity(

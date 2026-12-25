@@ -3806,7 +3806,8 @@ Every route here is admin.
 | GET | `/api/v1/dv-conversions` | Fleet progress and recovery guards, or a per-file ledger page |
 
 Mode is exactly three literals: **`off`** (the default — queueing is refused
-with 409 and the message *"library Dolby Vision conversion mode is Off"*),
+with 409 and the message *"library Dolby Vision conversion mode is Off"*, and
+[a finished conversion waits](#held-and-ended-conversions)),
 **`manual`** (only when an operator asks), **`auto`** (the daemon queues
 eligible files itself). Anything else is a 400 naming all three.
 
@@ -3820,6 +3821,67 @@ or `mkvmerge` is a 503.
 Ledger rows carry a state of `queued` · `running` · `verified` · `committed` ·
 `failed`, plus `el_type`, `original_path`, byte counts before and after, the
 error, timestamps, and an optional recovery guard.
+
+### Held and ended conversions
+
+A `queued` or `running` row whose `error` starts with "Not started" waits
+without any work or space spent on it. Before a conversion begins, an empty file
+is moved from the film's folder into a directory and back. If the filesystem
+refuses renames that never replace a file, as the Linux NFS client is expected
+to, the result could not be published, so nothing starts. Each node asks a
+refusing filesystem again after an hour, or after its restart, and the
+conversion starts by itself once the move works. Until then nothing is written
+in the library, and such a film does not take the turn of another. A check that
+failed for another reason also waits, with that reason, and is repeated on every
+pass.
+
+A `verified` row has a finished replacement that is not committed yet. While
+something holds it, its `error` says what, and where the original film is if
+that is not at its own path. A later pass tries again by itself. Until the
+replacement takes the film's place, these are decided again on every pass:
+
+- **The library is `off`:** the row and its working directory stay, and it
+  continues when the mode is `manual` or `auto`. Off does not abandon it.
+- **The filesystem refuses renames that never replace a file:** publishing there
+  is not supported yet. The film stays as it is, and a replacement finished
+  earlier stays in its working directory and uses its space. It is asked again
+  as above, and neither is read.
+- **The replacement could not take the film's place:** the film is put back in
+  the same pass. It is not moved again for an hour, and then only after the
+  replacement alone has made that move to a hidden name and back; a refused
+  trial starts another hour. If the film cannot be put back, it stays in the
+  working directory, the row names the path, and every pass tries. A node whose
+  own mount refuses the move cannot put it back.
+- **The replacement disappeared:** the film is put back if it was moved aside,
+  and the row becomes `failed`.
+- **The film changed** (other bytes, size or modification time, or the file is
+  gone): the row becomes `failed` with the reason and its working directory is
+  removed, but not while no film is at the path. Storage that cannot be read, or
+  a lost lease, only holds the row.
+- **The F+ fit or helper of an FEL film is no longer current:** it also becomes
+  `failed`, because the replacement carries the older fit. Retry it.
+- **Keep original:** the original is kept if the setting was on when the
+  conversion ran or is on now. Turning it off later does not delete the original
+  of an earlier conversion. A conversion finished by a build that did not yet
+  record that it can publish keeps its original whatever the setting says. An
+  older build ignores that record, and removes it if it rewrites the manifest,
+  so a mixed cluster errs towards keeping.
+
+A stop between moving the film aside and publishing its replacement leaves no
+film at the path. The next pass moves it back first, then decides as above.
+
+Once the replacement has taken the film's place, the publication finishes or is
+rolled back under its recorded choice, also while the library is `off`. If the
+published replacement fails its check before the deletion of the original has
+begun, the original is restored, and its catalogue row describes it again before
+the conversion becomes `failed`. If somebody has put another film at the path
+instead, the conversion becomes `failed` and that film and any original stay as
+they are. A film that cannot be read only holds the row.
+
+Where renames are refused, the working directory of an ended conversion cannot
+be removed automatically, but its large files are. Nothing is deleted anywhere
+while the original is in the working directory, its record says that it may be,
+or no film is at the path.
 
 `GET /api/v1/dv-conversions` has two shapes. With `?file_ids=` (comma
 separated, at most **256** ids and 6 KiB of raw input, each malformed token

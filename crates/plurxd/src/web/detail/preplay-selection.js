@@ -616,8 +616,11 @@ function dvConversionStateHtml(file,snapshot){
       ${retry}</div>`;
   }
   const labels={queued:"Queued for on-disk conversion",running:"Converting Profile 7",verified:"Replacement verified; publishing"};
-  const waiting=state==="queued"&&snapshot.waiting_reason?` · ${esc(snapshot.waiting_reason)}`:"";
-  return `<div class="muted" style="margin-top:8px">${esc(labels[state]||state)}${waiting}${bytes}${dvRecoveryGuardStatusHtml(conversion.recovery_guard)}</div>`;
+  // An unfinished row carries an error while something holds it.
+  const reason=conversion.error||(state==="queued"?snapshot.waiting_reason:"");
+  const held=state==="running"&&conversion.error?"queued":state;
+  const waiting=reason?` · ${esc(reason)}`:"";
+  return `<div class="muted" style="margin-top:8px">${esc(labels[held]||held)}${waiting}${bytes}${dvRecoveryGuardStatusHtml(conversion.recovery_guard)}</div>`;
 }
 async function hydrateDvFileActions(files,generation=PAGE_RENDER_GENERATION){
   if(!ME||!ME.is_admin) return false;

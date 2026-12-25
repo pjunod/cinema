@@ -987,8 +987,14 @@ async fn rolling_opening_shares_split_and_hdr10plus_observations() {
             RollingGeneratedHdr10Plus::new(generation, report),
         ));
         let (read, mut write) = tokio::net::UnixStream::pair().expect("fixture picture pipe");
-        writer.picture_clock = Some(CopyPicturePipe::spawn("fixture-source".into(), 12, 3, read));
+        let clock = CopyPicturePipe::spawn("fixture-source".into(), 12, 3, read);
         write.write_all(hashes).await.expect("send opening clock");
+        // A busy host may read them later than the writer waits in production,
+        // which is another test's subject.
+        let video = init.video().expect("video track").id;
+        let pictures = fragment.track(video).expect("video run").sample_count();
+        clock.received(pictures).await;
+        writer.picture_clock = Some(clock);
 
         // The producer keeps its descriptor open for the rest of the film.
         writer

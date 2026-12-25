@@ -423,6 +423,7 @@ fn fitted_table() -> RefitCurveTable {
             frames: 1,
         },
         superseded_at_ms: None,
+        created_at_ms: 0,
         scenes: vec![RefitCurveScene {
             first_frame: 0,
             frames: 1,

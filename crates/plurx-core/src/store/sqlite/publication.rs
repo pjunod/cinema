@@ -10,7 +10,7 @@ use crate::domain::{
     ProbeResult,
 };
 use crate::error::StoreError;
-use crate::store::dv_conversion::validate_recovery_guard_identity;
+use crate::store::dv_conversion::{held_reason, validate_recovery_guard_identity};
 use crate::store::{
     ArtworkRepairFence, DvRecoveryGuardState, FencedPublicationStore, IdentityRepairOutcome,
     IdentityRepairPlan, IdentityRepairSnapshot, ReconcileOutcome, RootFingerprintStatus,
@@ -755,6 +755,34 @@ impl FencedPublicationStore for SqliteStore {
                                     WHERE d.recovery_guard_id = ?1)",
                 [guard_id],
             )? == 1)
+        })
+        .await
+    }
+
+    async fn retire_dv_recovery_guard_intent_fenced(
+        &self,
+        file_id: i64,
+        guard_id: &str,
+        lease: &Lease,
+        replacement: &Lease,
+    ) -> Result<bool, StoreError> {
+        let guard_id = guard_id.to_owned();
+        self.with_fenced_conn(lease, replacement, move |conn| {
+            super::dv_conversion::retire_guard_intent(conn, file_id, &guard_id)
+        })
+        .await
+    }
+
+    async fn note_dv_conversion_held_fenced(
+        &self,
+        file_id: i64,
+        reason: Option<&str>,
+        lease: &Lease,
+        replacement: &Lease,
+    ) -> Result<bool, StoreError> {
+        let reason = held_reason(reason);
+        self.with_fenced_conn(lease, replacement, move |conn| {
+            super::dv_conversion::note_held(conn, file_id, reason.as_deref())
         })
         .await
     }

@@ -140,3 +140,37 @@ pub async fn prepare_test_published_recovery_guard(
         .await?
         .ok_or_else(|| "test destructive publication did not create a guard".to_owned())
 }
+
+/// A Profile 7 source and its Profile 8.1 replacement, as FFprobe sees them:
+/// the tracked synthetic Profile 8.1 clip, and the same clip with its Dolby
+/// Vision configuration changed to 7.6 with an enhancement layer. FFprobe
+/// reads the content, so both may be stored under a Matroska name.
+pub fn test_dv_media() -> (Vec<u8>, Vec<u8>) {
+    let replacement =
+        include_bytes!("../../../plurx-core/tests/fixtures/dv-synthetic/SYNTHETIC-cm4plus-p81.mp4")
+            .to_vec();
+    let mut source = replacement.clone();
+    let configuration = source
+        .windows(4)
+        .position(|window| window == b"dvvC")
+        .expect("Dolby Vision configuration box")
+        + 4;
+    // Profile 7, level 1, RPU, enhancement and base layer, compatibility 6.
+    source[configuration + 2..configuration + 5].copy_from_slice(&[0x0e, 0x0f, 0x60]);
+    source.extend_from_slice(&64_u32.to_be_bytes());
+    source.extend_from_slice(b"free");
+    source.resize(source.len() + 56, 0);
+    (source, replacement)
+}
+
+/// The state `build_and_verify` leaves: the source still in place, nothing
+/// staged, and a verified replacement in owned scratch. Returns its size.
+pub async fn prepare_test_verified_replacement(
+    file: &MediaFile,
+    replacement: &[u8],
+    keep_original: bool,
+) -> Result<i64, String> {
+    let paths = ConversionPaths::for_file(file)?;
+    prepare_fresh_directory(&paths, file).await?;
+    Ok(bind_test_replacement(&paths, file, replacement, keep_original).await)
+}

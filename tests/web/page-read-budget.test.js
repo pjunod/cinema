@@ -1341,6 +1341,27 @@ test("Dolby Vision settings controls have accessible names", () => {
     assert.doesNotMatch(eligibleEnabled, /<button[^>]* disabled>Convert on disk<\/button>/,
       `${mode} enables an eligible file when the required tools are available`);
   }
+  for (const state of ["queued", "running"]) {
+    assert.match(renderFile(
+      { id: 42, library_id: 7 },
+      {
+        conversion: { state, error: "Not started: <reason>" },
+        waiting_reason: "Waiting for complete-title Dolby Vision scan",
+        eligible: true,
+        capabilities: { available: true },
+        library_modes: {},
+      },
+    ), /Queued for on-disk conversion · Not started: &lt;reason&gt;/, `what holds a ${state} row comes first`);
+  }
+  assert.match(renderFile(
+    { id: 42, library_id: 7 },
+    {
+      conversion: { state: "verified", error: "The original is at /media/<film>" },
+      eligible: true,
+      capabilities: { available: true },
+      library_modes: {},
+    },
+  ), /The original is at \/media\/&lt;film&gt;/, "a held publication says why");
   const failedIneligible = renderFile(
     { id: 42, library_id: 7 },
     {

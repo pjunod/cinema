@@ -8,7 +8,7 @@ use hiqlite::Row;
 use serde::Deserialize;
 
 use super::dv_conversion::{
-    eligibility_reason, validate_recovery_guard_identity, DV_CONVERSIONS_QUEUE_INDEX,
+    eligibility_reason, held_reason, validate_recovery_guard_identity, DV_CONVERSIONS_QUEUE_INDEX,
     DV_CONVERSIONS_RECOVERY_GUARD_INDEX, DV_CONVERSIONS_SCHEMA, DV_QUEUE_ADMISSION_TRIGGER,
     DV_RECOVERY_GUARDS_FILE_INDEX, DV_RECOVERY_GUARDS_SCHEMA,
 };
@@ -1582,6 +1582,57 @@ impl DvConversionStore for HiqliteAuthStore {
                     AND NOT EXISTS (SELECT 1 FROM dv_conversions d
                                     WHERE d.recovery_guard_id = $1)",
                 params!(guard_id),
+            )
+            .await?
+            == 1)
+    }
+
+    async fn retire_dv_recovery_guard_intent(
+        &self,
+        file_id: i64,
+        guard_id: &str,
+    ) -> Result<bool, StoreError> {
+        let results = self
+            .client()
+            .txn(
+                "retire_dv_recovery_guard_intent",
+                [
+                    (
+                        "UPDATE dv_conversions SET recovery_guard_id = NULL
+                          WHERE file_id = $1 AND recovery_guard_id = $2 AND state = 'verified'
+                            AND EXISTS (SELECT 1 FROM dv_recovery_guards g
+                              WHERE g.guard_id = $2 AND g.file_id = $1 AND g.state = 'intent')",
+                        params!(file_id, guard_id),
+                    ),
+                    (
+                        "DELETE FROM dv_recovery_guards
+                          WHERE file_id = $1 AND guard_id = $2 AND state = 'intent'
+                            AND NOT EXISTS (SELECT 1 FROM dv_conversions d
+                              WHERE d.recovery_guard_id = $2)",
+                        params!(file_id, guard_id),
+                    ),
+                ],
+            )
+            .await?;
+        let changed = results
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(database_error)?;
+        Ok(changed.first().copied() == Some(1))
+    }
+
+    async fn note_dv_conversion_held(
+        &self,
+        file_id: i64,
+        reason: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        Ok(self
+            .client()
+            .execute(
+                "note_dv_conversion_held",
+                "UPDATE dv_conversions SET error = $1
+                  WHERE file_id = $2 AND state IN ('queued', 'running', 'verified')",
+                params!(held_reason(reason), file_id),
             )
             .await?
             == 1)

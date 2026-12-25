@@ -4,11 +4,13 @@ use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use rusqlite::types::Type;
-use rusqlite::{params, OptionalExtension, Row};
+use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use super::SqliteStore;
 use crate::error::StoreError;
-use crate::store::dv_conversion::{eligibility_reason, validate_recovery_guard_identity};
+use crate::store::dv_conversion::{
+    eligibility_reason, held_reason, validate_recovery_guard_identity,
+};
 use crate::store::{
     keys, DvConversion, DvConversionCandidate, DvConversionMode, DvConversionProgress,
     DvConversionProgressSnapshot, DvConversionQueueBatch, DvConversionState, DvConversionStore,
@@ -153,6 +155,40 @@ fn queue_refusal_outcome(
             }
         }
     })
+}
+
+/// Both statements in the caller's transaction, or neither.
+pub(super) fn retire_guard_intent(
+    conn: &Connection,
+    file_id: i64,
+    guard_id: &str,
+) -> Result<bool, StoreError> {
+    let unlinked = conn.execute(
+        "UPDATE dv_conversions SET recovery_guard_id = NULL
+          WHERE file_id = ?1 AND recovery_guard_id = ?2 AND state = 'verified'
+            AND EXISTS (SELECT 1 FROM dv_recovery_guards g
+                         WHERE g.guard_id = ?2 AND g.file_id = ?1 AND g.state = 'intent')",
+        params![file_id, guard_id],
+    )?;
+    conn.execute(
+        "DELETE FROM dv_recovery_guards
+          WHERE file_id = ?1 AND guard_id = ?2 AND state = 'intent'
+            AND NOT EXISTS (SELECT 1 FROM dv_conversions d WHERE d.recovery_guard_id = ?2)",
+        params![file_id, guard_id],
+    )?;
+    Ok(unlinked == 1)
+}
+
+pub(super) fn note_held(
+    conn: &Connection,
+    file_id: i64,
+    reason: Option<&str>,
+) -> Result<bool, StoreError> {
+    Ok(conn.execute(
+        "UPDATE dv_conversions SET error = ?2
+          WHERE file_id = ?1 AND state IN ('queued', 'running', 'verified')",
+        params![file_id, reason],
+    )? == 1)
 }
 
 #[async_trait]
@@ -935,6 +971,31 @@ impl DvConversionStore for SqliteStore {
             )? == 1)
         })
         .await
+    }
+
+    async fn retire_dv_recovery_guard_intent(
+        &self,
+        file_id: i64,
+        guard_id: &str,
+    ) -> Result<bool, StoreError> {
+        let guard_id = guard_id.to_owned();
+        self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            let retired = retire_guard_intent(&tx, file_id, &guard_id)?;
+            tx.commit()?;
+            Ok(retired)
+        })
+        .await
+    }
+
+    async fn note_dv_conversion_held(
+        &self,
+        file_id: i64,
+        reason: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        let reason = held_reason(reason);
+        self.with_conn(move |conn| note_held(conn, file_id, reason.as_deref()))
+            .await
     }
 
     async fn mark_dv_conversion_failed(
