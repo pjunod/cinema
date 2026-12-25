@@ -1,16 +1,16 @@
 # Cluster identity operations — one server, or each node
 
-**Status:** built — slices 1 and 4 of
-[CLUSTER-IDENTITY-PRESENTATION.md](CLUSTER-IDENTITY-PRESENTATION.md), which
-owns the design and the slices still open. **Written:** 2026-12-24.
+**Status:** built. The design, and what is not proven, are in
+[CLUSTER-IDENTITY-PRESENTATION.md](CLUSTER-IDENTITY-PRESENTATION.md).
+**Written:** 2026-12-24.
 
-A cluster presents itself to Plex-compatible clients as one server, and can
-have one address for the web app. An admin can show its nodes instead, and
+A cluster presents itself to clients as one server, and can have one address
+for the web app. An admin can show its nodes instead, and
 change back at any time.
 
 ## The switch
 
-Settings → Developer → Show individual nodes, or `cluster_present_nodes` in
+Settings → Cluster → Cluster settings → Show individual nodes, or `cluster_present_nodes` in
 `PUT /api/v1/settings` (stored as `cluster.present_nodes`). It is off by
 default, replicated, and applies on every node without a restart. The public
 `GET /api/v1/server` reports it as `present_nodes`.
@@ -21,7 +21,8 @@ default, replicated, and applies on every node without a restart. The public
 |---|---|---|
 | Plex-compatible clients such as Kodi: GDM `Resource-Identifier`, and `machineIdentifier` at `/identity` and `/` | The cluster id on every node: one server | Each node's own id: the nodes, and no cluster row |
 | Jellyfin-compatible clients | The cluster id | The same |
-| Cinema's own apps, through Bonjour | One record per node, all with the cluster id | The same |
+| Cinema for iPhone, iPad, Apple TV and Android | One row for the cluster | The same row, with *Choose a node* |
+| Bonjour | One record per node, all with the cluster id | The same |
 | Web UI | With a public address, that address; without one, each node's own address | Each node's own address |
 
 The cluster id is the replicated `instance.id`, which `GET /api/v1/server`
@@ -45,9 +46,30 @@ positions. It is never a node id. A server is a member here exactly when its
 GDM answer names a node, so a server outside a cluster shows no label, even
 with an `advertise_host`.
 
+## The apps when a node stops
+
+The apps save the cluster, not a node. They also save the node list that
+`GET /api/v1/cluster/ingress` gives a signed-in app: committed voters only,
+each with the address it publishes for clients ([API.md](../API.md)).
+
+- A read that cannot reach its node moves to another node that answers with the
+  same cluster id. A change is never sent twice, so the person may have to
+  repeat it.
+- An open stream keeps its own recovery; the app does not change node under it.
+- A server saved with an `https` address is never recovered over `http`. Give
+  every voter HTTPS, or that app has no other node to go to.
+- An app pinned with *Choose a node* does not fail over, and names that node
+  when it fails. Choosing the server again removes the pin. Turning Show
+  individual nodes off stops the pin from applying.
+
+The sign-in token goes only to the address the person signed in to, or to one
+that answered with the saved cluster id since the app started. A cluster id is
+public, so on an untrusted network enter the address instead of choosing an
+announced server.
+
 ## The public address
 
-Settings → Developer → Public address, or `cluster_public_url` in
+Settings → Cluster → Public address, or `cluster_public_url` in
 `PUT /api/v1/settings` (stored as `cluster.public_url`). It is empty by
 default, replicated, and applies on every node without a restart. The public
 `GET /api/v1/server` reports it as `public_url` while it is set.
@@ -83,7 +105,8 @@ public address, with the same path and query.
 The card then says whether the address answered as this server, and warns when
 its page keeps redirecting to itself because a proxy does not pass the original
 `Host`. That warning needs the redirect to be active, so it cannot appear while
-Show individual nodes is on.
+Show individual nodes is on; the card then says that the address is not
+redirecting. The page asks again on Refresh and after that switch is saved.
 
 The question is asked by the node, not by the browser, so it can differ from
 what people see: a self-signed certificate, or a name that resolves only
@@ -113,7 +136,8 @@ user and with the server's `--config`. It follows the node's own redirect on
 the loopback address and trusts the certificate the node generated, which it
 reads from the data directory. With a certificate you supplied, or where the
 published HTTPS port differs from the one on this machine, pass `--server` an
-`https://` address that this machine can reach and trust.
+`https://` address that this machine can reach and trust. Neither of those two
+cases has been tested.
 
 ### Certificates
 
@@ -138,7 +162,8 @@ the last known name and switch position, and logs one warning until it recovers.
 
 ## A server that never joined a cluster
 
-A public address works there too. The switch changes no identifier it presents;
-it still stops the redirect. Its GDM answer keeps the legacy
+A public address works there too. That server's Cluster page holds its card and
+Show individual nodes, which changes no identifier there but still stops the
+redirect. Its GDM answer keeps the legacy
 single-record format with no `Logical-Identifier` or `Node-Identifier`. `Name:`
 is the current server name, so those bytes change when the server is renamed.
