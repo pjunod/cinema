@@ -1938,9 +1938,6 @@ async fn gdm_responder<S: discovery::StandingSource>(
 async fn gdm_socket(gdm_port: u16) -> anyhow::Result<tokio::net::UdpSocket> {
     use std::net::Ipv4Addr;
 
-    let socket = tokio::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, gdm_port))
-        .await
-        .context("binding GDM port")?;
     // Linux test guests can have only loopback and no default multicast
     // route. Join on the same interface as the test client in that build.
     let interface = if cfg!(all(test, target_os = "linux")) {
@@ -1948,13 +1945,27 @@ async fn gdm_socket(gdm_port: u16) -> anyhow::Result<tokio::net::UdpSocket> {
     } else {
         Ipv4Addr::UNSPECIFIED
     };
-    socket
-        .join_multicast_v4(
-            plurx_compat_plex::gdm::GDM_MULTICAST_ADDR.parse()?,
-            interface,
-        )
-        .context("joining GDM multicast group")?;
-    tracing::info!(port = gdm_port, "GDM discovery responder listening");
+    gdm_socket_on(gdm_port, interface).await
+}
+
+/// A host with no multicast route, such as one with only loopback, refuses the
+/// join. The port is still held, so searches sent straight to it are answered.
+async fn gdm_socket_on(
+    gdm_port: u16,
+    interface: std::net::Ipv4Addr,
+) -> anyhow::Result<tokio::net::UdpSocket> {
+    let group = plurx_compat_plex::gdm::GDM_MULTICAST_ADDR.parse()?;
+    let socket = tokio::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, gdm_port))
+        .await
+        .context("binding GDM port")?;
+    match socket.join_multicast_v4(group, interface) {
+        Ok(()) => tracing::info!(port = gdm_port, "GDM discovery responder listening"),
+        Err(error) => tracing::warn!(
+            %error,
+            port = gdm_port,
+            "GDM search group not joined; only searches sent to this host are answered"
+        ),
+    }
     Ok(socket)
 }
 
