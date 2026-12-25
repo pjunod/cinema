@@ -447,16 +447,19 @@ the demo server (§1) starts mattering.
 Everything in §2 stays true; a public submission adds paperwork. Each of these
 blocks the "Submit for Review" button:
 
-**Privacy nutrition label** (App Store Connect → App Privacy). Cinema collects
-nothing — no analytics, no crash reporting, no third-party SDKs — so this is
-"Data Not Collected" all the way down. Answer it honestly and it takes two
-minutes; the label is separate from, and must agree with, the privacy manifest
-in the binary (§4).
+**Privacy nutrition label** (App Store Connect → App Privacy). Do not choose
+"Data Not Collected". The label is separate from the privacy manifest in the
+binary (§4) and must agree with it. The manifest declares customer support,
+performance data, other diagnostic data, product interaction and user ID. Each
+is linked to the user, used for app functionality, and not used for tracking.
+If the manifest changes, change the label too.
 
-**Privacy policy URL** — required even when you collect nothing. A static page
-saying "Cinema sends data to the server you configure and nowhere else" is a
-valid privacy policy. A **support URL** is required too; a GitHub issues page
-counts.
+**Privacy policy URL** — required, and TestFlight's Test Information page asks
+for one too. The published policy is
+<https://pjunod.github.io/noirr-cinema-privacy/>. Keep it in step with the app:
+besides the server you choose, artwork, push notifications and diagnostic
+reports can go to other hosts that server names. A **support URL** is required
+too; a GitHub issues page counts.
 
 **Age rating** — answer the questionnaire for the app's *own* content, not for
 what a user might load into their server. Cinema ships no content.
@@ -497,7 +500,7 @@ target had nowhere to get an icon from.
 | `NSBonjourServices` (`_plurx._tcp`) | both targets, `project.yml` | Lets the app browse for plurx and trigger the permission prompt before sign-in | Automatic discovery fails and the first login request can race the prompt |
 | `NSAppTransportSecurity` → `NSAllowsArbitraryLoads` | both targets | Plain-HTTP connections to any host | Every `http://` server fails |
 | `ITSAppUsesNonExemptEncryption: false` | both targets | Skips the export-compliance questionnaire on every upload | A manual questionnaire per build, and a build stuck in "Missing Compliance" until you answer it |
-| `Resources/PrivacyInfo.xcprivacy` | both targets | Declares no tracking, no collection, and `UserDefaults` under reason `CA92.1` | App Store Connect **rejects the upload by email** for a missing required-reason declaration |
+| `Resources/PrivacyInfo.xcprivacy` | both targets | Declares no tracking, the collected data types listed in §3, and reasons for `UserDefaults` (`CA92.1`), file timestamps (`C617.1`) and system boot time (`35F9.1`) | App Store Connect **rejects the upload by email** for a missing required-reason declaration |
 | `Resources/tvOS.xcassets/tvOS.brandassets` | tvOS target | Layered app icon (400×240, 1280×768) + Top Shelf (1920×720, 2320×720) | The tvOS archive cannot be uploaded at all |
 
 **On the ATS exception.** `NSAllowsLocalNetworking` is the narrow, no-questions
@@ -657,7 +660,8 @@ same rule as Apple's build number and from the same script
 ### 5.3 The Play paperwork
 
 **Data safety form** — Play's equivalent of the nutrition label, and it is
-audited harder. Same honest answer: no collection, no sharing. **Content
+audited harder. Do not answer "no data collected": check what the Android app
+sends against the Apple label (§3) and the privacy policy first. **Content
 rating** questionnaire, **privacy policy URL** (required), and a **target
 audience** declaration.
 
