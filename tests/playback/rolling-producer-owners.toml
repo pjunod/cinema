@@ -770,10 +770,9 @@ replacement = "every new sleep requires classification; actor-managed producer v
 # attempt_settlement.rs 0 -> 1: process_terminal_is_early_but_task_settlement_joins_the_reader polls the
 # root's terminal latch (try_wait) at 10 ms inside its 5 s bound; the supervisor stays joined to the held
 # diagnostic reader, and the test-only terminal Notify on AttemptChild was removed.
-# local_direct.rs 1 -> 2: the bounded 1 ms retry in settle_returned_local_direct (see namespaced-time-constructor).
 [symbols.occurrences]
 "crates/plurxd-media-core/src/transcode/adaptive_attempts.rs" = 8
-"crates/plurxd-media-core/src/transcode/local_direct.rs" = 2
+"crates/plurxd-media-core/src/transcode/local_direct.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/cache.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/construct.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/create.rs" = 1
@@ -5678,9 +5677,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/transcode/adaptive_attempts/processed.rs" = 1
 "crates/plurxd-media-core/src/transcode/background_static.rs" = 1
 "crates/plurxd-media-core/src/transcode/content_encoding.rs" = 3
-# local_direct.rs 1 -> 2: settle_returned_local_direct sleeps 1 ms between bounded retries (64 at most)
-# while a returned owner task is not yet marked finished; it decides nothing and the tick still frees the slot.
-"crates/plurxd-media-core/src/transcode/local_direct.rs" = 2
+"crates/plurxd-media-core/src/transcode/local_direct.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/cache.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/candidates.rs" = 5
 "crates/plurxd-media-core/src/transcode/manager/construct.rs" = 4

@@ -3,7 +3,6 @@
 //! rich application entry and nonclone memory lease have been destroyed.
 
 use super::TranscodeManager;
-use futures_util::FutureExt;
 use plurx_core::adaptive_resources::runtime::direct_source::{
     DirectSourceApplication, DirectSourceApplicationWorker, DirectSourceBinding, DirectSourceBody,
     DirectSourceError, DirectSourceOwner, DirectSourceRequest, DirectSourceRetirementTicket,
@@ -18,37 +17,59 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::task::JoinHandle;
 
 const MAX_LOCAL_DIRECT_OWNERS: usize = 64;
-type SharedTicket = Arc<SettlingTicket>;
 
-/// The retirement ticket a settling slot finishes, with the flag its settle
-/// task sets on success before it wakes the manager.
+/// The retirement ticket a settling slot finishes.
 struct SettlingTicket {
     ticket: AsyncMutex<DirectSourceRetirementTicket>,
-    returned: AtomicBool,
-    wake: Arc<Notify>,
+    #[cfg(any(test, feature = "test-support"))]
+    fixture_returning: FixtureReturning,
+}
+type SharedTicket = Arc<SettlingTicket>;
+
+/// What a test runs inside an owner task as the last step before the task
+/// returns to Tokio.
+#[cfg(any(test, feature = "test-support"))]
+type FixtureReturning = Arc<std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>>;
+
+/// The waker every owner task's join handle is polled with. Tokio calls it
+/// after it has marked the task finished, so the pass it wakes can always
+/// join that task. A wake sent by the task itself comes before that, and a
+/// pass that ran in between left the slot held until the next tick.
+struct OwnerTaskFinished(Arc<Notify>);
+impl Wake for OwnerTaskFinished {
+    fn wake(self: Arc<Self>) {
+        self.0.notify_one();
+    }
 }
 
 pub(crate) struct LocalDirectOwners {
     // Fixed inline controller slots do not grow or retain refundable heap.
     entries: Mutex<[Option<LocalDirectRecord>; MAX_LOCAL_DIRECT_OWNERS]>,
     last_service_generation: AtomicU64,
-    // Woken when an original worker or settle task returns, so its slot is
+    // Woken when an original worker or settle task finishes, so its slot is
     // reconciled at once instead of on the next maintenance tick. Every
     // range request of a direct play holds a slot until it is reconciled.
-    returned: Arc<Notify>,
+    finished: Arc<Notify>,
+    finished_waker: Waker,
+    #[cfg(any(test, feature = "test-support"))]
+    fixture_returning: FixtureReturning,
 }
 impl Default for LocalDirectOwners {
     fn default() -> Self {
+        let finished = Arc::new(Notify::new());
         Self {
             entries: Mutex::new(std::array::from_fn(|_| None)),
             last_service_generation: AtomicU64::new(0),
-            returned: Arc::new(Notify::new()),
+            finished_waker: Waker::from(Arc::new(OwnerTaskFinished(Arc::clone(&finished)))),
+            finished,
+            #[cfg(any(test, feature = "test-support"))]
+            fixture_returning: Default::default(),
         }
     }
 }
@@ -61,7 +82,8 @@ enum LocalDirectRecord {
     },
     Settling {
         ticket: SharedTicket,
-        worker: JoinHandle<Result<(), DirectSourceError>>,
+        // None once a failed settle has been joined; the tick starts another.
+        worker: Option<JoinHandle<Result<(), DirectSourceError>>>,
         protection: crate::admission::ProtectedPlaybackLane,
     },
 }
@@ -73,11 +95,8 @@ struct LocalDirectPayload {
     changed: Notify,
     service_generation: Option<u64>,
     service: Mutex<DirectDeliveryService>,
-    // Set by the original worker just before it returns its ticket. A woken
-    // reconcile can run before Tokio marks that task finished; the flag says
-    // to look again rather than wait for the next tick.
-    returned: AtomicBool,
-    wake: Arc<Notify>,
+    #[cfg(any(test, feature = "test-support"))]
+    fixture_returning: FixtureReturning,
 }
 
 #[derive(Default)]
@@ -389,8 +408,8 @@ impl TranscodeManager {
                         changed: Notify::new(),
                         service_generation,
                         service: Mutex::new(DirectDeliveryService::default()),
-                        returned: AtomicBool::new(false),
-                        wake: Arc::clone(&self.local_direct_owners.returned),
+                        #[cfg(any(test, feature = "test-support"))]
+                        fixture_returning: Arc::clone(&self.local_direct_owners.fixture_returning),
                     })
                     .expect("one original local direct payload"),
             );
@@ -404,6 +423,8 @@ impl TranscodeManager {
                     protection
                 },
             });
+            // Watch the new worker, so its end wakes the reap loop.
+            self.reconcile_local_direct_slot(slot, false);
             (owner, entry)
         };
         let guard = LocalDirectGuard(entry);
@@ -455,8 +476,10 @@ impl TranscodeManager {
                 .await
             {
                 Ok(ticket) => {
-                    entry.returned.store(true, Ordering::Release);
-                    entry.wake.notify_one();
+                    #[cfg(any(test, feature = "test-support"))]
+                    if let Some(returning) = entry.fixture_returning.get() {
+                        returning();
+                    }
                     return Ok(ticket);
                 }
                 Err(_) => {
@@ -479,38 +502,17 @@ impl TranscodeManager {
             .await
             .finish_retirement(Instant::now() + Duration::from_secs(305))
             .await;
-        // Only a settled ticket wakes the manager: a failed settle is retried
-        // on the maintenance tick, not in a loop of wakeups.
-        if result.is_ok() {
-            cell.returned.store(true, Ordering::Release);
-            cell.wake.notify_one();
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(returning) = cell.fixture_returning.get() {
+            returning();
         }
         result
     }
 
     /// The signal `reap_loop` waits on to reconcile local direct slots as
-    /// soon as one of their tasks returns.
-    pub(super) fn local_direct_returned_signal(&self) -> Arc<Notify> {
-        Arc::clone(&self.local_direct_owners.returned)
-    }
-
-    /// Reconcile after a wakeup until no slot is left whose task has
-    /// returned but is not yet finished. That gap is normally the few
-    /// instructions between a future's return and Tokio completing its task,
-    /// but a preempted worker thread can stretch it, so after a few yields the
-    /// loop waits in 1 ms steps (about 50 ms in all) before leaving any
-    /// remainder to the maintenance tick.
-    pub(super) async fn settle_returned_local_direct(self: &Arc<Self>) {
-        for attempt in 0..64 {
-            if self.reconcile_local_direct_owners(false) == 0 {
-                return;
-            }
-            if attempt < 8 {
-                tokio::task::yield_now().await;
-            } else {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        }
+    /// soon as one of their tasks finishes.
+    pub(super) fn local_direct_finished_signal(&self) -> Arc<Notify> {
+        Arc::clone(&self.local_direct_owners.finished)
     }
 
     /// Sample only active bodies from the existing fixed owner table.
@@ -558,74 +560,58 @@ impl TranscodeManager {
                 .count(),
         )
     }
+    /// Run `returning` inside every owner task as its last step, after its
+    /// work is done and before Tokio can mark the task finished.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fixture_on_local_direct_task_returning(
+        &self,
+        returning: impl Fn() + Send + Sync + 'static,
+    ) {
+        assert!(
+            self.local_direct_owners
+                .fixture_returning
+                .set(Box::new(returning))
+                .is_ok(),
+            "one returning step per manager"
+        );
+    }
     #[cfg(any(test, feature = "test-support"))]
     pub fn fixture_drive_local_direct(self: &Arc<Self>) {
         self.reconcile_local_direct_owners(true);
     }
 
     /// Existing manager maintenance joins only completed original workers.
-    /// Unknown results keep the same owner or ticket for another pass.
-    /// Returns how many slots have a task that has returned but that Tokio
-    /// has not yet marked finished. A failed settle is respawned only on the
-    /// maintenance `tick`, never from a wakeup.
-    pub(super) fn reconcile_local_direct_owners(self: &Arc<Self>, tick: bool) -> usize {
-        enum Transition {
-            None,
-            HoldUnknown,
-            ToSettling(DirectSourceRetirementTicket),
-            RetrySettle,
-            Remove,
-        }
+    /// Unknown results keep the same owner or ticket for another pass. A
+    /// failed settle is respawned only on the maintenance `tick`, never from
+    /// a wakeup.
+    pub(super) fn reconcile_local_direct_owners(&self, tick: bool) {
         let mut entries = self
             .local_direct_owners
             .entries
             .lock()
             .expect("local direct owners");
-        let mut returning = 0;
         for slot in entries.iter_mut() {
-            let transition = match slot.as_mut() {
-                Some(LocalDirectRecord::Active { worker, .. }) if worker.is_finished() => {
-                    match worker.now_or_never() {
-                        Some(Ok(ticket)) => Transition::ToSettling(ticket),
-                        Some(_) => Transition::HoldUnknown,
-                        None => Transition::None,
-                    }
-                }
-                // A finished settle is joined on the maintenance tick, or on a
-                // wakeup only once it has reported success. Joining a failed
-                // settle on a wakeup would consume its output while the spent
-                // handle stays in the slot, and the next poll would panic.
-                Some(LocalDirectRecord::Settling { worker, ticket, .. })
-                    if worker.is_finished()
-                        && (tick || ticket.returned.load(Ordering::Acquire)) =>
-                {
-                    match worker.now_or_never() {
-                        Some(Ok(Ok(()))) => Transition::Remove,
-                        Some(_) => Transition::RetrySettle,
-                        None => Transition::None,
-                    }
-                }
-                Some(LocalDirectRecord::Active { entry, .. }) => {
-                    if entry.returned.load(Ordering::Acquire) {
-                        returning += 1;
-                    }
-                    Transition::None
-                }
-                Some(LocalDirectRecord::Settling { ticket, .. }) => {
-                    if ticket.returned.load(Ordering::Acquire) {
-                        returning += 1;
-                    }
-                    Transition::None
-                }
-                None => Transition::None,
-            };
-            match transition {
-                Transition::None => {}
-                Transition::HoldUnknown => {
-                    // Retain the original failed handle and payload. A new
-                    // worker cannot certify the unknown original's closure.
-                }
-                Transition::ToSettling(ticket) => {
+            self.reconcile_local_direct_slot(slot, tick);
+        }
+    }
+
+    /// Take one slot as far as its finished tasks allow. A task still running
+    /// is left watched: polling its handle registers the finished waker.
+    /// (Should Tokio's cooperative budget refuse the poll, it wakes that
+    /// waker instead, and the woken pass registers it.)
+    fn reconcile_local_direct_slot(&self, slot: &mut Option<LocalDirectRecord>, tick: bool) {
+        let mut cx = Context::from_waker(&self.local_direct_owners.finished_waker);
+        let mut retry_settle = tick;
+        loop {
+            match slot.as_mut() {
+                None => return,
+                Some(LocalDirectRecord::Active { worker, .. }) => {
+                    let ticket = match Pin::new(worker).poll(&mut cx) {
+                        Poll::Ready(Ok(ticket)) => ticket,
+                        // Retain the original failed handle and payload. A new
+                        // worker cannot certify the unknown original's closure.
+                        Poll::Ready(Err(_)) | Poll::Pending => return,
+                    };
                     // Drop the joined task, rich entry and application lease
                     // before the compact ticket may settle/refund the role.
                     let Some(LocalDirectRecord::Active { protection, .. }) = slot.take() else {
@@ -633,32 +619,40 @@ impl TranscodeManager {
                     };
                     let ticket = Arc::new(SettlingTicket {
                         ticket: AsyncMutex::new(ticket),
-                        returned: AtomicBool::new(false),
-                        wake: Arc::clone(&self.local_direct_owners.returned),
+                        #[cfg(any(test, feature = "test-support"))]
+                        fixture_returning: Arc::clone(&self.local_direct_owners.fixture_returning),
                     });
-                    let worker =
-                        tokio::spawn(Self::finish_local_retirement(Some(Arc::clone(&ticket))));
+                    let settle = Self::finish_local_retirement(Some(Arc::clone(&ticket)));
                     *slot = Some(LocalDirectRecord::Settling {
                         ticket,
-                        worker,
+                        worker: Some(tokio::spawn(settle)),
                         protection,
                     });
                 }
-                Transition::RetrySettle => {
-                    if let Some(LocalDirectRecord::Settling { ticket, worker, .. }) = slot {
-                        *worker =
-                            tokio::spawn(Self::finish_local_retirement(Some(Arc::clone(ticket))));
+                Some(LocalDirectRecord::Settling { ticket, worker, .. }) => match worker {
+                    Some(settle) => match Pin::new(settle).poll(&mut cx) {
+                        Poll::Pending => return,
+                        Poll::Ready(Ok(Ok(()))) => {
+                            let Some(LocalDirectRecord::Settling { protection, .. }) = slot.take()
+                            else {
+                                unreachable!(
+                                    "only settled direct readers release original protection"
+                                );
+                            };
+                            protection.known_finished();
+                            return;
+                        }
+                        Poll::Ready(_) => *worker = None,
+                    },
+                    None if retry_settle => {
+                        retry_settle = false;
+                        let settle = Self::finish_local_retirement(Some(Arc::clone(ticket)));
+                        *worker = Some(tokio::spawn(settle));
                     }
-                }
-                Transition::Remove => {
-                    let Some(LocalDirectRecord::Settling { protection, .. }) = slot.take() else {
-                        unreachable!("only settled direct readers release original protection");
-                    };
-                    protection.known_finished();
-                }
+                    None => return,
+                },
             }
         }
-        returning
     }
 }
 

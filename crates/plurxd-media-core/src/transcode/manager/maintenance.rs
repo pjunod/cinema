@@ -866,9 +866,9 @@ impl TranscodeManager {
         // owner slots until it is reconciled. Waiting for the tick let a
         // quick run of ranges hold every slot and refuse the next with 503.
         #[cfg(target_os = "linux")]
-        let local_direct_returned = self.local_direct_returned_signal();
+        let local_direct_finished = self.local_direct_finished_signal();
         #[cfg(not(target_os = "linux"))]
-        let local_direct_returned = Arc::new(tokio::sync::Notify::new());
+        let local_direct_finished = Arc::new(tokio::sync::Notify::new());
         loop {
             tokio::select! {
                 _ = ticker.tick() => {}
@@ -886,9 +886,9 @@ impl TranscodeManager {
                     self.reconcile_adaptive_attempt_tasks().await;
                     continue;
                 }
-                () = local_direct_returned.notified() => {
+                () = local_direct_finished.notified() => {
                     #[cfg(target_os = "linux")]
-                    self.settle_returned_local_direct().await;
+                    self.reconcile_local_direct_owners(false);
                     continue;
                 }
             }
