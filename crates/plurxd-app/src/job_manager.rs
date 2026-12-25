@@ -4518,7 +4518,7 @@ impl JobManager {
         loss: &CancellationToken,
         reason: &str,
     ) -> Result<(), StoreError> {
-        let reason = match crate::dv_disk::held_original(file).await {
+        let reason = match crate::dv_disk::held_original(file).await.ok().flatten() {
             Some(original) => format!("{reason}. {original}"),
             None => reason.to_owned(),
         };
@@ -4554,8 +4554,8 @@ impl JobManager {
     ) {
         let original = crate::dv_disk::held_original(file).await;
         self.dv_disk_visits
-            .original_is_in_place(file.id, original.is_none());
-        let reason = match original {
+            .original_is_in_place(file.id, original == Ok(None));
+        let reason = match original.ok().flatten() {
             Some(original) => format!("{reason}. {original}"),
             None => reason.to_owned(),
         };

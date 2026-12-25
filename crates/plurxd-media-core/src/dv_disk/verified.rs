@@ -466,21 +466,39 @@ impl OriginalPlace {
         file: &MediaFile,
         found: Result<Option<PathBuf>, String>,
     ) -> Option<Self> {
-        let (path, is_certain) = match found {
-            Ok(path) => (path, true),
-            Err(error) => {
-                tracing::debug!(file_id = file.id, %error, "looking for a held original");
-                (original_last_seen(file).await.ok()?, false)
+        Self::known(file, found).await.ok().flatten()
+    }
+
+    /// An error if no place is known and that is not certain either.
+    async fn known(
+        file: &MediaFile,
+        found: Result<Option<PathBuf>, String>,
+    ) -> Result<Option<Self>, String> {
+        let error = match found {
+            Ok(path) => {
+                return Ok(path.map(|path| Self {
+                    path,
+                    is_certain: true,
+                }))
             }
+            Err(error) => error,
         };
-        path.map(|path| Self { path, is_certain })
+        tracing::debug!(file_id = file.id, %error, "looking for a held original");
+        match original_last_seen(file).await {
+            Ok(Some(path)) => Ok(Some(Self {
+                path,
+                is_certain: false,
+            })),
+            Ok(None) | Err(_) => Err(error),
+        }
     }
 }
 
 /// Where the original of an unfinished publication is while it is not at the
-/// film's own path.
-pub async fn held_original(file: &MediaFile) -> Option<OriginalPlace> {
-    OriginalPlace::told(file, find_held_original(file).await).await
+/// film's own path. `Ok(None)` only if it is certain that it is nowhere else;
+/// an error if that could not be asked and no earlier place is known.
+pub async fn held_original(file: &MediaFile) -> Result<Option<OriginalPlace>, String> {
+    OriginalPlace::known(file, find_held_original(file).await).await
 }
 
 pub(super) async fn find_held_original(file: &MediaFile) -> Result<Option<PathBuf>, String> {

@@ -498,7 +498,7 @@ async fn a_quarantined_original_is_restored_when_the_published_film_fails() {
             std::fs::read(&conversion.source).expect("film"),
             conversion.original
         );
-        assert_eq!(held_original(&conversion.file).await, None);
+        assert_eq!(held_original(&conversion.file).await, Ok(None));
         assert!(!conversion.manifest().await.discard_pending);
     }
 }
@@ -525,7 +525,10 @@ async fn an_unproven_quarantined_original_is_held() {
     .await
     .expect_err("held");
     assert_eq!(std::fs::read(&pending).expect("held"), other);
-    let held = held_original(&conversion.file).await.expect("known");
+    let held = held_original(&conversion.file)
+        .await
+        .expect("asked")
+        .expect("known");
     assert_eq!((held.path, held.is_certain), (pending, true));
     assert_eq!(
         std::fs::read(&conversion.source).expect("film"),
@@ -1102,7 +1105,10 @@ async fn a_held_row_names_the_original_in_a_folder_that_cannot_be_asked() {
         by_links
             .filesystem
             .lose_answer("renewal", renewals, libc::EACCES);
-        let held = held_original(&conversion.file).await.expect("known");
+        let held = held_original(&conversion.file)
+            .await
+            .expect("asked")
+            .expect("known");
         // The first name is found by the first listing.
         assert_eq!(held.is_certain, renewals > 0);
         assert_eq!(
@@ -1573,7 +1579,7 @@ async fn a_film_that_its_user_deleted_stays_deleted() {
                 std::fs::read(&known.path).expect("kept"),
                 conversion.original
             );
-            assert_eq!(held_original(&conversion.file).await, Some(known));
+            assert_eq!(held_original(&conversion.file).await, Ok(Some(known)));
         }
     }
     assert!(deleted >= 5, "{deleted}");

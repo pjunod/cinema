@@ -5844,6 +5844,38 @@ async fn a_dv_original_that_is_away_never_waits_for_a_rest() {
     conversion.assert_committed(true).await;
 }
 
+/// Nor does one whose working directory cannot be read: the original may be in
+/// there, whatever film is at the path.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_dv_conversion_that_cannot_be_asked_never_waits_for_a_rest() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let conversion = VerifiedDvConversion::new(true).await;
+    conversion.publish().await;
+    let scratch = conversion.scratch();
+    let allow = |mode| {
+        std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(mode)).expect("mode");
+    };
+    allow(0);
+    if std::fs::read_dir(&scratch).is_ok() {
+        // The superuser reads it all the same.
+        allow(0o700);
+        return;
+    }
+    for _ in 0..12 {
+        conversion.pass().await;
+    }
+    allow(0o700);
+    let row = conversion.row().await;
+    assert_eq!(row.state, DvConversionState::Verified);
+    assert!(conversion.file.path.exists());
+    let error = row.error.expect("reason");
+    assert!(!error.contains("The original"), "{error}");
+    conversion.pass().await;
+    conversion.assert_committed(true).await;
+}
+
 /// A committed film that a node took by mistake must not wait either.
 #[cfg(unix)]
 #[tokio::test]
