@@ -481,7 +481,7 @@ function activityJobActions(j,inDetail=false){
   const id=JSON.stringify(j.id),acts=[],cluster=activityClustered()&&Object.keys(activityNames()).length>1,busy=activityBusy("job:"+j.id);
   const queued=j.state==="queued";
   if(queued&&!j.blocked&&!j.front&&j.position!==1)acts.push(`<button${busy} onclick='activityJobFront(${esc(id)})'>Move to front</button>`);
-  if(queued&&cluster&&!j.targeted&&(j.blocked||inDetail))acts.push(`<button${busy} onclick='activityChooseNode(${esc(JSON.stringify(j.refused_by||""))},node=>activityJobRunOn(${esc(id)},node))'>Run on…</button>`);
+  if(queued&&cluster&&!j.targeted&&!j.node_bound&&(j.blocked||inDetail))acts.push(`<button${busy} onclick='activityChooseNode(${esc(JSON.stringify(j.refused_by||""))},node=>activityJobRunOn(${esc(id)},node))'>Run on…</button>`);
   if(["failed","cancelled"].includes(j.state)&&j.retry_supported&&!activityRetryCovered(j)&&!activityDraining(j.group)){
     acts.push(`<button${busy} onclick='activityJobRetry(${esc(id)})'>Retry</button>`);
     if(inDetail&&cluster)acts.push(`<button${busy} onclick='activityChooseNode(${esc(JSON.stringify(j.owner_node_id||""))},node=>activityJobRetry(${esc(id)},node))'>Retry on another node</button>`);

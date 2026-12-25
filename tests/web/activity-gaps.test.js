@@ -234,6 +234,44 @@ test("a file verdict is shown as settled, in plain tone, and offers no Retry", (
   assert.match(h.run(`activityJobActions(${j(failure)}, false)`), />Retry</);
 });
 
+test("jobs bound to a server that is not serving are one Needs attention line per server", () => {
+  const bound = (id, node) => ({id, kind: "artifact_hydrate", group: "prep", state: "queued", blocked: true, node_bound: true, target_node_id: node, refused_by: node,
+    reason: "It belongs to one server's own copy of the media, so it waits for that server to serve again: source is in maintenance and is not taking new work.", created_at_ms: 1});
+  const pinned = {id: "p1", kind: "library_scan", group: "library", state: "queued", blocked: true, node_bound: false, target_node_id: NODE_B, refused_by: NODE_B, suggested_node: NODE_A,
+    reason: "It is set to run on a node that is not taking work: source is in maintenance and is not taking new work. Run it on another node.", created_at_ms: 1};
+  const blocked = [bound("h1", NODE_B), bound("h2", NODE_B), bound("h3", NODE_B), pinned];
+  const waiting_on_nodes = [{node_id: NODE_B, count: 3, more: false, reason: "source is in maintenance and is not taking new work."}];
+  const h = load({clustered: true, local_node_id: NODE_A, node_hostnames: {[NODE_A]: "nas", [NODE_B]: "source"}},
+    {overview: overview({blocked, blocked_total: 4, waiting_on_nodes}), api: async () => ({jobs: [], total: 0, next_cursor: null})});
+  const items = JSON.parse(h.run("JSON.stringify(activityAttentionItems(ACTIVITY_DATA.detail))"));
+  assert.deepEqual(items.map((i) => i.key), [`attn:waits:${NODE_B}`, "attn:blocked:p1"], "three bound jobs are one line; the movable pin keeps its own");
+  const waits = items[0];
+  assert.equal(waits.t, "3 jobs wait for source to serve again");
+  assert.match(waits.s, /^source is in maintenance and is not taking new work\. They belong to that server’s own copy/);
+  assert.doesNotMatch(waits.t + waits.s + waits.acts, /another node|Run on/);
+  assert.match(items[1].acts, /Run on nas now/, "a job that can move still offers the move");
+  // One job, and a sample the server cut short.
+  const one = (extra) => JSON.parse(load({clustered: true, local_node_id: NODE_A, node_hostnames: {[NODE_A]: "nas", [NODE_B]: "source"}},
+    {overview: overview({blocked: [bound("h1", NODE_B)], waiting_on_nodes: [{...waiting_on_nodes[0], count: 1, ...extra}]})})
+    .run("JSON.stringify(activityAttentionItems(ACTIVITY_DATA.detail))"))[0];
+  assert.equal(one({}).t, "1 job waits for source to serve again");
+  assert.match(one({}).s, /It belongs to that server’s own copy/);
+  assert.equal(one({count: 50, more: true}).t, "50 jobs or more wait for source to serve again");
+  // The rows stay reachable: Show them opens that server's queue in Work.
+  h.run(`activityShowNodeQueue(${j(NODE_B)})`);
+  const query = new URLSearchParams(h.run("activityWorkQuery()"));
+  assert.deepEqual([query.get("state"), query.get("node_id"), query.get("group")], ["queued", NODE_B, null]);
+  // A bound row offers no move anywhere, in the list or opened.
+  for (const inDetail of [false, true]) assert.doesNotMatch(h.run(`activityJobActions(${j(blocked[0])}, ${inDetail})`), /Run on/);
+  assert.equal(h.run(`activityRunOnButtons(${j(blocked[0])})`), "");
+  // A hydration handed back while its holder is down says what it waits for.
+  assert.equal(h.run(`activityAttemptWords(${j({outcome: "yielded", error_code: "artwork_holder_unreachable"})}, ${j(blocked[0])}).reason`), "Waiting for the server that holds the artwork");
+  // A bound row the server did not count (an older server) still shows by itself.
+  const old = JSON.parse(load({clustered: true, local_node_id: NODE_A, node_hostnames: {[NODE_A]: "nas", [NODE_B]: "source"}},
+    {overview: overview({blocked: [bound("h1", NODE_B)]})}).run("JSON.stringify(activityAttentionItems(ACTIVITY_DATA.detail))"));
+  assert.deepEqual(old.map((i) => i.key), ["attn:blocked:h1"]);
+});
+
 // ---- run, drain, pause ----------------------------------------------------------------
 test("Run, Drain and Pause send the server's own switches, and Drain shows only where it can apply", async () => {
   const groups = overview().groups.map((g) => g.id === "dv" ? {...g, drainable: false} : g.id === "analysis" ? {...g, state: "paused", paused: true} : g);

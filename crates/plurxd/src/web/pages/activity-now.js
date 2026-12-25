@@ -275,7 +275,15 @@ function activityAttentionItems(d){
     // causes in Work.
     if(more.length)items.push({key:"attn:causes-more",tone:"bad",t:`And ${actPlural(more.length,"more cause")}`,s:`${actPlural(more.reduce((n,c)=>n+c.count,0),"failed job")}. Work lists every cause by kind of work.`,
       acts:[...new Set(more.map(c=>c.group))].map(g=>`<button onclick='activityShowWork(${esc(JSON.stringify(g))},"failed")'>Show ${esc(activityGroupLabel(g).toLowerCase())}</button>`).join("")});
-    for(const j of (o.blocked||[]))items.push({key:"attn:blocked:"+j.id,node:j.refused_by||undefined,tone:"warn",at:j.created_ms,t:`${j.title||activityKindLabel(j.kind)} is blocked${activityOnNode(j.refused_by)}`,s:j.reason||"It can’t start as things are.",
+    // Jobs that can only run on a server that is not serving are one thing to
+    // know per server, not one per job: nothing can be done with each of them,
+    // and they start when that server serves again. Work lists them one by one.
+    const waits=new Map((o.waiting_on_nodes||[]).map(w=>[w.node_id,w]));
+    for(const w of waits.values())items.push({key:"attn:waits:"+w.node_id,node:w.node_id,tone:"warn",
+      t:`${actPlural(w.count,"job")}${w.more?" or more":""} ${w.count===1&&!w.more?"waits":"wait"} for ${activityNodeName(w.node_id)||"that server"} to serve again`,
+      s:`${w.reason} ${w.count===1&&!w.more?"It belongs":"They belong"} to that server’s own copy of the media and cannot run elsewhere.`,
+      acts:`<button onclick='activityShowNodeQueue(${esc(JSON.stringify(w.node_id))})'>Show them</button>`});
+    for(const j of (o.blocked||[]).filter(j=>!(j.node_bound&&waits.has(j.refused_by))))items.push({key:"attn:blocked:"+j.id,node:j.refused_by||undefined,tone:"warn",at:j.created_ms,t:`${j.title||activityKindLabel(j.kind)} is blocked${activityOnNode(j.refused_by)}`,s:j.reason||"It can’t start as things are.",
       acts:`${j.library_id!=null?'<a class="act-btn" href="#/settings/libraries">Review library locations</a>':""}${activityRunOnButtons(j)}`});
     // The analysis queue's own verdict, when it says the queue is not producing
     // or is struggling; the counts behind it are on Work › Analysis.
@@ -298,7 +306,8 @@ function activityAttentionItems(d){
 }
 function activityRunOnButtons(j){
   const names=activityNames(),others=Object.keys(names).filter(id=>id!==j.refused_by&&id!==j.owner_node_id);
-  if(!activityClustered()||!others.length)return "";
+  // A job bound to one server's own copy of the media runs nowhere else.
+  if(j.node_bound||!activityClustered()||!others.length)return "";
   const best=j.suggested_node&&others.includes(j.suggested_node)?j.suggested_node:null;
   return best?`<button${activityBusy("job:"+j.id)} onclick='activityJobRunOn(${esc(JSON.stringify(j.id))},${esc(JSON.stringify(best))})'>Run on ${esc(nodeLabel(names,best))} now</button>`
     :`<button${activityBusy("job:"+j.id)} onclick='activityChooseNode(${esc(JSON.stringify(j.refused_by||""))},node=>activityJobRunOn(${esc(JSON.stringify(j.id))},node))'>Run on…</button>`;
@@ -308,6 +317,8 @@ function activityOpenRow(key){ACTIVITY_UI.open.add(key);activityRepaint();const 
 // a removable chip, kept through refreshes like any other filter.
 function activityShowCause(group,code){Object.assign(ACTIVITY_UI.work,{group,state:"failed",q:"",cause:{group,code}});ACTIVITY_DATA.workAt=0;activitySetTab("work");}
 function activityShowWork(group,state){Object.assign(ACTIVITY_UI.work,{group,state,q:"",cause:null});ACTIVITY_DATA.workAt=0;activitySetTab("work");}
+// The queued work of one server, in Work: the page's scope moves to that server.
+function activityShowNodeQueue(node){ACTIVITY_UI.scope=node;Object.assign(ACTIVITY_UI.work,{group:"all",state:"queued",q:"",cause:null,node});ACTIVITY_DATA.workAt=0;activitySetTab("work");}
 // Every uncollected lease, each with its job's state, what it reads and how
 // long ago it lapsed, at the store's own observation time.
 function activityLeasesHtml(d,holders){
