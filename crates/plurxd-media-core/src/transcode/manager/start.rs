@@ -286,6 +286,7 @@ fn selected_copy_request(
         .and_then(|n| {
             n.checked_add(plurx_core::fmp4::playlist_header(parser_limits.target_seconds).len())
         })
+        .and_then(|n| n.checked_add(plurx_core::fmp4::MAX_PICTURE_LEAD_LINE_BYTES))
         .and_then(|n| n.checked_add("#EXT-X-ENDLIST\n".len()))
         .ok_or("selected copy playlist bound overflows")?;
     let app_entries = usize::try_from(max_segments)
@@ -2102,6 +2103,7 @@ impl TranscodeManager {
                                 file_id,
                                 start_seconds,
                                 media_origin_seconds: start_seconds,
+                                film_zero_seconds: 0,
                                 codecs: audio_delivery_hls_codecs(
                                     transcoded_hls_codecs_for_plan(&retained_plan),
                                     retained_opts.audio.as_ref(),
@@ -2419,6 +2421,7 @@ impl TranscodeManager {
                 file_id,
                 start_seconds,
                 media_origin_seconds: start_seconds,
+                film_zero_seconds: 0,
                 codecs: hls_codecs.clone(),
                 supplemental_codecs: None,
                 frame_rate: frozen_video_frame_rate(probe_json.as_deref()),
@@ -3651,7 +3654,7 @@ impl TranscodeManager {
             // Completed retained output is always produced at zero. Reconstruct
             // that recipe for lookup even when the new viewer will seek into it.
             let canonical_args = if segmenting {
-                transcode::copy_pipe_args_with_audio_delivery(
+                transcode::rolling_copy_pipe_args(
                     &file,
                     0.0,
                     audio_index,
@@ -3791,11 +3794,18 @@ impl TranscodeManager {
             file_id,
             start_seconds,
             media_origin_seconds: 0.0,
+            film_zero_seconds: 0,
             codecs: hls_codecs.clone(),
             supplemental_codecs: hls_supplemental_codecs.clone(),
             frame_rate: frozen_video_frame_rate(probe_json.as_deref()),
         };
         if let Some(production) = retained_provenance.as_ref().filter(|_| may_attach_retained) {
+            // Retained output was made from the start of the film, wherever
+            // this viewer joins it.
+            context.film_zero_seconds = segmenting
+                .then(|| transcode::rolling_copy_film_zero_seconds(&file, 0.0))
+                .flatten()
+                .unwrap_or(0);
             if let Some(attached) = self
                 .attach_rolling_retained(
                     production,
@@ -3883,10 +3893,13 @@ impl TranscodeManager {
         let picture_clocked = hdr10plus_video_index.is_some();
         #[cfg(not(target_os = "linux"))]
         let picture_clocked = false;
-        let keeps_track_starts = segmenting
-            && !native_split
-            && !picture_clocked
+        let rolling_mux = segmenting && !native_split && !picture_clocked;
+        let keeps_track_starts = rolling_mux
             && transcode::rolling_copy_keeps_track_starts(&file, start_seconds, audio_delivery);
+        // A takeover continues media that another owner's clock already started.
+        let film_zero_seconds = (rolling_mux && takeover.is_none())
+            .then(|| transcode::rolling_copy_film_zero_seconds(&file, start_seconds))
+            .flatten();
         // Freeze the achieved media origin before actor admission. The actor,
         // retry recipe, and response contract must describe one immutable
         // presentation even if the start future is later cancelled.
@@ -3910,6 +3923,7 @@ impl TranscodeManager {
         let media_origin_seconds = origin.seconds;
         // Cues are cut against the media's clock, not the player's.
         context.media_origin_seconds = origin.media_zero;
+        context.film_zero_seconds = film_zero_seconds.unwrap_or(0);
         let frozen_presentation = FrozenHlsPresentation::new(file.clone(), context, &copy_kind);
         let presentation_contract_fingerprint = frozen_presentation.contract_fingerprint.clone();
         // Release the planning settings before selected copy charges R.
@@ -4137,7 +4151,7 @@ impl TranscodeManager {
         };
         #[cfg(target_os = "linux")]
         let mut picture_clock = None;
-        let pipe_args = if keeps_track_starts {
+        let pipe_args = if keeps_track_starts || film_zero_seconds.is_some() {
             transcode::rolling_copy_pipe_args
         } else {
             transcode::copy_pipe_args_with_audio_delivery
@@ -4199,15 +4213,20 @@ impl TranscodeManager {
         let retry = if selected_core_copy || proved_cra_origin.is_some() {
             None
         } else {
+            let mut args = legacy_args(
+                &upload
+                    .as_ref()
+                    .ok_or("legacy copy upload is absent")?
+                    .base_url(1),
+            );
+            // The retry answers for the same captions.
+            if let Some(seconds) = film_zero_seconds {
+                transcode::place_hls_film_zero(&mut args, seconds);
+            }
             build_prepublication_copy_retry(
                 segmenting,
                 video_options,
-                legacy_args(
-                    &upload
-                        .as_ref()
-                        .ok_or("legacy copy upload is absent")?
-                        .base_url(1),
-                ),
+                args,
                 &presentation_contract_fingerprint,
                 self.runtime_cache.clone(),
             )
