@@ -700,6 +700,19 @@ fn upgrade_drain_reports_admission_and_native_cleanup_blockers() {
     assert!(error
         .2
         .contains("a native media subprocess could not be reaped"));
+
+    let error = drain_blocker(
+        LocalMediaSessions::default(),
+        OwnedWorkInventory::Known {
+            counts: crate::serving_fence::OwnedWorkCounts {
+                live_tv_unreaped_processes: 1,
+                ..Default::default()
+            },
+        },
+        drain,
+    );
+    assert!(error.2.contains("1 ended live TV processes still stopping"));
+    assert!(!error.2.contains("live TV streams"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

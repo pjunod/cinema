@@ -1750,6 +1750,61 @@ impl LiveVideoAdmission {
     }
 }
 
+/// What [`LiveTvEncoding::admit_live_tv`] was asked, kept beside its answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LiveAdmissionAsk {
+    source_height: u16,
+    codec: String,
+    hdr: Option<String>,
+    target_height: u16,
+    constrained_baseline: bool,
+}
+
+impl LiveAdmissionAsk {
+    /// `None` when the picture is copied: nothing is encoded, so nothing is
+    /// asked for.
+    fn of(source: &LiveSourceFacts, delivery: &LiveDeliveryPlan) -> Option<Self> {
+        (delivery.video_action == LiveTrackAction::Encode).then(|| Self {
+            source_height: source.height.unwrap_or(delivery.output.height),
+            codec: source
+                .video_codec
+                .clone()
+                .unwrap_or_else(|| "unknown".to_owned()),
+            hdr: source.hdr.clone(),
+            target_height: delivery.output.height,
+            constrained_baseline: delivery.constrained_baseline,
+        })
+    }
+}
+
+/// The encoder admission a disagreeing warm start keeps from its reaped FFmpeg
+/// for the one that replaces it.
+struct CarriedAdmission {
+    asked: LiveAdmissionAsk,
+    admission: LiveVideoAdmission,
+}
+
+impl CarriedAdmission {
+    /// The admission, if it covers `wanted`; otherwise it is given back here,
+    /// before anything else is asked for.
+    ///
+    /// A hardware slot is the same slot whatever the picture, unless the new
+    /// plan needs a constrained-baseline encode, which is software's. Software
+    /// threads were weighed for one ask, and they include a software fallback
+    /// from a full hardware pool and the CPU half of a mixed reservation, so
+    /// those cover only that ask.
+    ///
+    /// Nothing re-reads the encoder preference or the hardware limit here: a
+    /// change to either inside this window does not reach this session.
+    fn covering(self, wanted: Option<&LiveAdmissionAsk>) -> Option<LiveVideoAdmission> {
+        let wanted = wanted?;
+        let hardware = self.admission.software_threads.is_none()
+            && self.admission.encoder != Encoder::Software;
+        (self.asked == *wanted || hardware && !wanted.constrained_baseline)
+            .then_some(self.admission)
+    }
+}
+
 #[async_trait::async_trait]
 pub trait LiveTvEncoding: Send + Sync {
     #[cfg(target_os = "linux")]
@@ -2632,7 +2687,7 @@ impl LiveTvMetrics {
 
     fn orphans_prometheus(&self) -> String {
         format!(
-            "# HELP plurx_live_tv_orphans Ended Live TV sessions whose cleanup the owner is still retrying: process (FFmpeg exit unconfirmed; it keeps its encoder slot) or scratch (only the directory is left).\n\
+            "# HELP plurx_live_tv_orphans Ended Live TV sessions whose cleanup the owner is still retrying: process (FFmpeg exit unconfirmed; it keeps its encoder slot if it had one) or scratch (only the directory is left).\n\
              # TYPE plurx_live_tv_orphans gauge\n\
              plurx_live_tv_orphans{{kind=\"process\"}} {}\n\
              plurx_live_tv_orphans{{kind=\"scratch\"}} {}\n",
@@ -4039,6 +4094,10 @@ pub struct LiveTvManager {
     /// the orphan owner's `try_wait` sees the child as still running.
     #[cfg(test)]
     withhold_reaps: AtomicBool,
+    /// Test seam: while `true`, a session whose cleanup failed waits between
+    /// handing its process to the orphan owner and leaving the registry.
+    #[cfg(test)]
+    hold_orphan_retirement: tokio::sync::watch::Sender<bool>,
     /// Test seam: every scratch inventory scan started from now on hangs, as
     /// a `stat` on a stalled mount does.
     #[cfg(test)]
@@ -4048,6 +4107,12 @@ pub struct LiveTvManager {
     /// fan-out has seen that FFmpeg's feed closed and kept going.
     #[cfg(test)]
     linger_after_warm_reap: AtomicBool,
+    /// Test seam: while `true`, a warm start that disagreed waits, after its
+    /// FFmpeg's reap has settled the encoder admission, before it plans again.
+    #[cfg(test)]
+    hold_warm_restarts: tokio::sync::watch::Sender<bool>,
+    #[cfg(test)]
+    warm_restarts_held: AtomicU64,
     #[cfg(test)]
     scratch_scans_started: AtomicU64,
     /// Test seam: while `true`, every session ledger read started waits for
@@ -4138,9 +4203,15 @@ impl LiveTvManager {
             #[cfg(test)]
             withhold_reaps: AtomicBool::new(false),
             #[cfg(test)]
+            hold_orphan_retirement: tokio::sync::watch::channel(false).0,
+            #[cfg(test)]
             hang_scratch_scans: AtomicBool::new(false),
             #[cfg(test)]
             linger_after_warm_reap: AtomicBool::new(false),
+            #[cfg(test)]
+            hold_warm_restarts: tokio::sync::watch::channel(false).0,
+            #[cfg(test)]
+            warm_restarts_held: AtomicU64::new(0),
             #[cfg(test)]
             scratch_scans_started: AtomicU64::new(0),
             #[cfg(test)]
@@ -5503,6 +5574,21 @@ impl LiveTvManager {
     #[cfg(not(test))]
     fn reap_withheld(&self) -> bool {
         false
+    }
+
+    /// Ended sessions whose FFmpeg exit is still unconfirmed, for a restart
+    /// drain. A copy or audio-only one holds no encoder permit, so this is the
+    /// only place it still shows. An orphan is counted before its session
+    /// leaves the registry: read `activities` first, then this.
+    pub fn unreaped_processes(&self) -> usize {
+        usize::try_from(self.metrics.orphans[0].load(Ordering::Acquire)).unwrap_or(usize::MAX)
+    }
+
+    /// Publish the orphan counts a caller outside this crate wants to see.
+    #[cfg(feature = "test-support")]
+    pub fn test_set_orphans(&self, processes: u64, scratch: u64) {
+        self.metrics.orphans[0].store(processes, Ordering::Release);
+        self.metrics.orphans[1].store(scratch, Ordering::Release);
     }
 
     /// Take over what a session's failed cleanup left: its process, if the
@@ -7613,6 +7699,12 @@ async fn run_live_session(
                 protection.take(),
             )
             .await;
+        #[cfg(test)]
+        let _ = manager
+            .hold_orphan_retirement
+            .subscribe()
+            .wait_for(|held| !held)
+            .await;
     }
     #[cfg(target_os = "linux")]
     if cleanup.is_ok() {
@@ -7826,6 +7918,9 @@ async fn run_live_session_inner(
     let system = Arc::clone(&owner.system);
     drop(owner);
     let mut output_generation = 1;
+    // Set only by a disagreeing warm start, for the next pass. A local, so
+    // every way out of this function in between gives the encoder back.
+    let mut carried: Option<CarriedAdmission> = None;
     loop {
         let owner = manager
             .upgrade()
@@ -7879,9 +7974,29 @@ async fn run_live_session_inner(
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(selected);
         }
-        let admission = if delivery.video_action == LiveTrackAction::Encode {
-            let source_height = source.height.unwrap_or(delivery.output.height);
-            let source_codec = source.video_codec.as_deref().unwrap_or("unknown");
+        let ask = LiveAdmissionAsk::of(&source, &delivery);
+        let kept = carried
+            .take()
+            .and_then(|carried| carried.covering(ask.as_ref()));
+        let admission = if let Some(ask) = &ask {
+            let admitted = async {
+                match kept {
+                    Some(admission) => Ok(admission),
+                    None => {
+                        owner
+                            .encoding
+                            .admit_live_tv(
+                                ask.source_height,
+                                &ask.codec,
+                                ask.hdr.as_deref(),
+                                ask.target_height,
+                                ask.constrained_baseline,
+                                ADMISSION_WAIT,
+                            )
+                            .await
+                    }
+                }
+            };
             Some(tokio::select! {
                 biased;
                 _ = session.cancel.cancelled() => {
@@ -7889,14 +8004,7 @@ async fn run_live_session_inner(
                         "the live-TV start was cancelled before admission".into(),
                     ));
                 }
-                admission = owner.encoding.admit_live_tv(
-                    source_height,
-                    source_codec,
-                    source.hdr.as_deref(),
-                    delivery.output.height,
-                    delivery.constrained_baseline,
-                    ADMISSION_WAIT,
-                ) => admission.map_err(|why| {
+                admission = admitted => admission.map_err(|why| {
                     LiveTvError::EncoderCapacity(format!(
                         "the tuner owner's video encoder could not take this channel: {why}"
                     ))
@@ -8385,7 +8493,10 @@ async fn run_live_session_inner(
                 let _ = pump.await;
                 let _ = child.start_kill();
                 let reaped = tokio::time::timeout(SESSION_DRAIN_TIMEOUT, child.wait()).await;
-                if !matches!(reaped, Ok(Ok(_))) {
+                let withheld = manager
+                    .upgrade()
+                    .is_some_and(|manager| manager.reap_withheld());
+                if withheld || !matches!(reaped, Ok(Ok(_))) {
                     transport.release_seat();
                     *session.process.lock().await = Some(LiveTvProcess {
                         child,
@@ -8407,9 +8518,14 @@ async fn run_live_session_inner(
                     stderr.abort();
                     let _ = stderr.await;
                 }
-                // The job goes with this iteration; the encoder admission is
-                // given back now, before the restart asks for its own.
-                drop(admission);
+                // The job goes with this iteration. The encoder admission does
+                // not: given back here, another start could take it before this
+                // viewer asked again.
+                carried = ask
+                    .zip(admission)
+                    .map(|(asked, admission)| CarriedAdmission { asked, admission });
+                #[cfg(test)]
+                hold_warm_restart(manager).await;
                 session.hold_seat_on(Arc::clone(&transport));
                 transport.detach_viewer(&session.capability);
                 *session.split_projection.lock().await = split::Projection::default();
@@ -10118,6 +10234,21 @@ async fn linger_after_warm_reap(
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     tokio::time::sleep(Duration::from_millis(500)).await;
+}
+
+/// The `hold_warm_restarts` seam.
+#[cfg(test)]
+async fn hold_warm_restart(manager: &Weak<LiveTvManager>) {
+    let Some(mut held) = manager.upgrade().map(|manager| {
+        let held = manager.hold_warm_restarts.subscribe();
+        if *held.borrow() {
+            manager.warm_restarts_held.fetch_add(1, Ordering::AcqRel);
+        }
+        held
+    }) else {
+        return;
+    };
+    let _ = held.wait_for(|held| !held).await;
 }
 
 type SessionFenceTask = tokio::task::JoinHandle<Result<(), LiveTvError>>;

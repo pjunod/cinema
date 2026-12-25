@@ -4596,6 +4596,10 @@ test("busy followers block restart while the serving cluster stays healthy", () 
   assert.doesNotMatch(inventory, /0 metadata planning|future_field/);
   follower.media.owned_work.counts = { legacy_background_active: true, background_heavy_held: true };
   assert.match(ui.clusterMaintenanceCard(cluster, ops), /lab2<\/b> · background work active, heavy-work slot held<\/li>/);
+  follower.media.owned_work.counts = { live_tv_unreaped_processes: 1 };
+  assert.match(ui.clusterMaintenanceCard(cluster, ops), /lab2<\/b> · 1 stopping live TV process<\/li>/);
+  follower.media.owned_work.counts = { live_tv_unreaped_processes: 2 };
+  assert.match(ui.clusterMaintenanceCard(cluster, ops), /lab2<\/b> · 2 stopping live TV processes<\/li>/);
 
   cluster.replication = { ...REPLICATION, health: "degraded" };
   assert.equal(strip().get("cluster").sub, "replication degraded");

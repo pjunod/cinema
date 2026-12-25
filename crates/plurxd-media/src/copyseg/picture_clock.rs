@@ -71,8 +71,8 @@ impl CopyPicturePipe {
     }
 
     /// Wait, without a time limit, until the pipe's reader has `count` records.
-    #[cfg(all(test, target_os = "linux"))]
-    pub(super) async fn received(&self, count: usize) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn received(&self, count: usize) {
         while self.observations.len() < count {
             assert!(!self.observations.is_closed(), "the picture pipe ended");
             tokio::task::yield_now().await;

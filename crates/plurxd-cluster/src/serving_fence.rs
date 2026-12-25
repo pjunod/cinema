@@ -48,6 +48,11 @@ pub struct OwnedWorkCounts {
     pub legacy_reservations: usize,
     pub legacy_background_active: bool,
     pub background_heavy_held: bool,
+    /// Ended Live TV sessions whose FFmpeg exit is not confirmed. They have
+    /// left the public session count, and one that copied its video holds no
+    /// encoder permit, so nothing else here shows it. Absent from older peers.
+    #[serde(default)]
+    pub live_tv_unreaped_processes: usize,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
