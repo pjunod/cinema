@@ -1067,8 +1067,8 @@ def removed_and_replaced(lab, killed_at, steps):
         check_settled(film, before, answer, files, after)
         proven += 1
     print(f"    {proven} times another film at the path")
-    if not proven:
-        raise NotProven("the path was never empty for another film")
+    if proven < 2:
+        raise NotProven("no newer film was both deleted and moved away")
 
 
 def removed_and_deleted(lab, films):
