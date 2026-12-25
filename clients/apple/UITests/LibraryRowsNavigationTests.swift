@@ -20,10 +20,10 @@ final class LibraryRowsNavigationTests: XCTestCase {
         let live = app.viewerTab("Live TV")
         XCTAssertTrue(live.waitForExistence(timeout: 15), app.debugDescription)
         live.tap()
-        let view = app.buttons["Live TV view, On now"]
-        XCTAssertTrue(view.waitForExistence(timeout: 10), app.debugDescription)
-        view.tap()
-        app.buttons["Guide"].tap()
+        // On now, Guide and Recordings are always on show: no menu to open.
+        let guide = app.buttons["Guide"]
+        XCTAssertTrue(guide.waitForExistence(timeout: 10), app.debugDescription)
+        guide.tap()
 
         let grid = app.scrollViews["live-guide-grid"]
         XCTAssertTrue(grid.waitForExistence(timeout: 10), app.debugDescription)
@@ -47,6 +47,80 @@ final class LibraryRowsNavigationTests: XCTestCase {
         news.tap()
         XCTAssertTrue(app.buttons["Watch"].waitForExistence(timeout: 5),
                       "A grid programme must still open its programme actions")
+    }
+
+    /// A phone's tab bar holds five destinations and never a "More" list;
+    /// Downloads, Recordings and Settings sit behind the gear on Home and
+    /// Libraries, and the bar stays to leave them by.
+    func testPhoneTabBarHasNoMoreListAndTheGearOpensSettings() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .phone, "The gear is a phone arrangement")
+        let server = try LibraryRowsServer()
+        let origin = try server.start()
+        defer { server.stop() }
+        XCUIDevice.shared.orientation = .portrait
+        let app = appAtLogin(origin: origin)
+        defer { app.terminate() }
+        signInToFixture(app)
+
+        XCTAssertTrue(app.viewerTab("Home").waitForExistence(timeout: 15), app.debugDescription)
+        let bar = app.tabBars.firstMatch
+        XCTAssertFalse(bar.buttons["More"].exists, "The bar must not overflow into a More list\n\(app.debugDescription)")
+        XCTAssertFalse(bar.buttons["Settings"].exists, "Settings is behind the gear, not in the bar")
+        XCTAssertFalse(bar.buttons["Downloads"].exists, "Downloads is behind the gear, not in the bar")
+        XCTAssertTrue(app.viewerTab("Search").exists, "Search keeps its own place in the bar")
+        XCTAssertLessThanOrEqual(bar.buttons.count, 5)
+        keep(app, "phone-home")
+
+        openSettings(in: app)
+        XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertFalse(bar.buttons["More"].exists, "Opening Settings must not add a More list")
+        XCTAssertLessThanOrEqual(bar.buttons.count, 5, "Settings takes a place in the bar; it does not add one")
+        XCTAssertTrue(app.viewerTab("Search").exists, "Search keeps its place while Settings is open")
+        keep(app, "phone-settings")
+
+        let libraries = app.viewerTab("Libraries")
+        XCTAssertTrue(libraries.isHittable, "The bar stays to leave Settings by\n\(app.debugDescription)")
+        libraries.tap()
+        XCTAssertTrue(app.buttons["phone-gear"].waitForExistence(timeout: 10), "Libraries carries the gear too")
+        keep(app, "phone-libraries")
+
+        let live = app.viewerTab("Live TV")
+        live.tap()
+        XCTAssertTrue(app.buttons["Guide"].waitForExistence(timeout: 10), app.debugDescription)
+        keep(app, "phone-live-on-now")
+        app.buttons["Guide"].tap()
+        XCTAssertTrue(app.scrollViews["live-guide-grid"].waitForExistence(timeout: 10), app.debugDescription)
+        keep(app, "phone-live-guide")
+
+        // Each gear destination in turn takes the fifth place and gives it
+        // back, and the shell survives being torn down from one of them:
+        // leaving the server from Settings is the ordinary way out.
+        app.viewerTab("Home").tap()
+        let gear = app.buttons["phone-gear"]
+        XCTAssertTrue(gear.waitForExistence(timeout: 10), app.debugDescription)
+        gear.tap()
+        let downloads = app.buttons["Downloads"]
+        let ready = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in downloads.exists && downloads.isHittable }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 5), .completed, app.debugDescription)
+        downloads.tap()
+        XCTAssertTrue(app.viewerTab("Downloads").waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertLessThanOrEqual(bar.buttons.count, 5)
+        keep(app, "phone-downloads")
+        app.viewerTab("Home").tap()
+        XCTAssertTrue(gear.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertFalse(bar.buttons["Downloads"].exists, "Leaving a gear destination gives its place back")
+        XCTAssertTrue(app.viewerTab("Channels").exists, "Channels returns to the bar")
+        openSettings(in: app)
+        let change = app.buttons["Change server"]
+        for _ in 0..<12 {
+            if change.exists && change.isHittable { break }
+            app.swipeUp()
+        }
+        XCTAssertTrue(change.isHittable, app.debugDescription)
+        change.tap()
+        XCTAssertTrue(app.buttons["Add server manually"].waitForExistence(timeout: 15),
+                      "Leaving the server from a gear destination returns to setup\n\(app.debugDescription)")
+        XCTAssertEqual(app.state, .runningForeground)
     }
 
     /// A poster cell filled with a wide picture draws only the middle of it.
@@ -186,9 +260,7 @@ final class LibraryRowsNavigationTests: XCTestCase {
             } else {
                 // A fixture from a preceding test may still be reachable at
                 // this port. Leave it through the ordinary Account control.
-                let settings = app.viewerTab("Settings")
-                XCTAssertTrue(settings.waitForExistence(timeout: 10), app.debugDescription)
-                settings.tap()
+                openSettings(in: app)
                 let change = app.buttons["Change server"]
                 for _ in 0..<12 {
                     if change.exists && change.isHittable { break }
@@ -201,6 +273,30 @@ final class LibraryRowsNavigationTests: XCTestCase {
         XCTAssertTrue(manual.waitForExistence(timeout: 5), app.debugDescription)
         connectManually(origin: origin, in: app)
         return app
+    }
+
+    /// Settings is behind the gear on a phone and in the bar or sidebar on a
+    /// tablet; either way this is the route a person takes.
+    private func openSettings(in app: XCUIApplication) {
+        let gear = app.buttons["phone-gear"]
+        if gear.waitForExistence(timeout: 5) {
+            gear.tap()
+            let entry = app.buttons["Settings"]
+            let ready = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in entry.exists && entry.isHittable }, object: nil)
+            XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 5), .completed, app.debugDescription)
+            entry.tap()
+        } else {
+            let settings = app.viewerTab("Settings")
+            XCTAssertTrue(settings.waitForExistence(timeout: 10), app.debugDescription)
+            settings.tap()
+        }
+    }
+
+    private func keep(_ app: XCUIApplication, _ name: String) {
+        let attachment = XCTAttachment(screenshot: app.screenshot())
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
     }
 
     private func connectManually(origin: String, in app: XCUIApplication) {
@@ -225,6 +321,13 @@ final class LibraryRowsNavigationTests: XCTestCase {
         app.secureTextFields["Password"].tap()
         app.secureTextFields["Password"].typeText("fixture")
         app.buttons["Sign in"].tap()
+        // A device with password saving switched on offers to keep the
+        // fixture's password, over the whole app. Decline, as a person would.
+        let system = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        for offer in [app.buttons["Not Now"], system.buttons["Not Now"]] where offer.waitForExistence(timeout: 2) {
+            offer.tap()
+            break
+        }
     }
 
     private func reveal(_ label: String, in index: XCUIElement, forward: Bool) {

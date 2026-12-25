@@ -595,6 +595,10 @@ const MEDIA_METHODS: &[&str] = &[
     "items_with_artwork_page",
     "artwork_filename_is_referenced",
     "referenced_artwork_filenames",
+    "title_logo",
+    "title_logo_candidates",
+    "put_title_logo",
+    "forget_title_logo",
     "items_missing_genres",
     "update_item_fields",
     "set_nfo_seeded",
@@ -24029,18 +24033,199 @@ fn contract_inventory_matches_every_store_method() {
     // the scrub preview sweep (E-DD5EFED2C1). Named in MEDIA_METHODS, covered
     // on both backends by video_files_page_newest_first_with_a_picture_and_a_length.
     // No new trait or supertrait of `Store`.
-    // 706 -> 708: the audio sample-entry backfill on `MediaStore`.
+    // 706 -> 710: title logos on `MediaStore`: `title_logo` reads a title's
+    // logo for its current TMDB id, `title_logo_candidates` pages the titles
+    // TMDB has not been asked about, `put_title_logo` records an answer fenced
+    // to that id, and `forget_title_logo` drops one whose file is gone. Named
+    // in MEDIA_METHODS, covered on both backends by
+    // title_logos_follow_the_current_match_and_are_asked_once. No new trait or
+    // supertrait of `Store`.
+    // 710 -> 712: the audio sample-entry backfill on `MediaStore`.
     // `files_with_stored_audio_streams` pages probed rows with their stored
     // audio document and `set_file_audio_streams` replaces that document
     // fenced to the source, the probe snapshot and the document read. Both
     // are named in `MEDIA_METHODS` and covered on both backends by
     // `audio_sample_entry_backfill_writes_are_exactly_fenced`.
     // No new trait or supertrait of `Store`.
-    assert_eq!(declared.len(), 708, "review the Store method count");
+    assert_eq!(declared.len(), 712, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
     );
+}
+
+#[tokio::test]
+async fn title_logos_follow_the_current_match_and_are_asked_once() {
+    use plurx_core::store::title_logos::{
+        TitleLogoCandidate, TitleLogoOutcome, ABSENT_RETRY_SECS, FAILED_RETRY_SECS,
+    };
+    for_each_backend(|store, backend| async move {
+        let library = store
+            .create_library(&NewLibrary {
+                name: "Logos".into(),
+                kind: LibraryKind::Movies,
+                paths: vec!["/logos".into()],
+                anime: false,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: library: {error}"));
+        let add = |title: &'static str| {
+            let store = Arc::clone(&store);
+            async move {
+                store
+                    .insert_item(&NewItem {
+                        library_id: library.id,
+                        kind: ItemKind::Movie,
+                        parent_id: None,
+                        title: title.into(),
+                        year: Some(2026),
+                        season_number: None,
+                        episode_number: None,
+                    })
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: item: {error}"))
+            }
+        };
+        let matched = |item: i64, tmdb_id: i64| {
+            let store = Arc::clone(&store);
+            async move {
+                store
+                    .apply_metadata(
+                        item,
+                        &MetadataPatch {
+                            tmdb_id: Some(tmdb_id),
+                            enriched: true,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: match: {error}"));
+            }
+        };
+        let due = |now: i64, limit: i64| {
+            let store = Arc::clone(&store);
+            async move {
+                store
+                    .title_logo_candidates(now, limit)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: candidates: {error}"))
+            }
+        };
+        let ids =
+            |rows: &[TitleLogoCandidate]| rows.iter().map(|row| row.item_id).collect::<Vec<_>>();
+        let put = |candidate: TitleLogoCandidate, outcome: TitleLogoOutcome, now: i64| {
+            let store = Arc::clone(&store);
+            async move {
+                store
+                    .put_title_logo(&candidate, &outcome, now)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: put: {error}"))
+            }
+        };
+
+        let older = add("Older").await;
+        let newer = add("Newer").await;
+        add("Never matched").await;
+        matched(older, 10).await;
+        matched(newer, 20).await;
+
+        // Everything already enriched is waiting, newest first and bounded.
+        let candidates = due(0, 10).await;
+        assert_eq!(ids(&candidates), vec![newer, older], "{backend}");
+        assert_eq!(ids(&due(0, 1).await), vec![newer], "{backend}");
+        assert_eq!(candidates[1].tmdb_id, 10, "{backend}");
+        assert_eq!(candidates[1].kind, ItemKind::Movie, "{backend}");
+        assert_eq!(store.title_logo(older).await.expect("read"), None);
+
+        let file = "1-logo-c0123456789abcdef.png";
+        let stored = || TitleLogoOutcome::Stored(file.to_owned());
+        assert!(put(candidates[1].clone(), stored(), 100).await, "{backend}");
+        assert!(
+            put(candidates[0].clone(), TitleLogoOutcome::Absent, 100).await,
+            "{backend}"
+        );
+        assert_eq!(
+            store.title_logo(older).await.expect("read").as_deref(),
+            Some(file),
+            "{backend}"
+        );
+        assert_eq!(store.title_logo(newer).await.expect("read"), None);
+        assert!(due(100, 10).await.is_empty(), "{backend}: both answered");
+        assert_eq!(
+            ids(&due(100 + ABSENT_RETRY_SECS, 10).await),
+            vec![newer],
+            "{backend}: a stored logo is settled, an absent one is asked again"
+        );
+
+        // The artwork cleanup and the cluster copy both see the file, though
+        // the item has no poster.
+        assert!(store
+            .artwork_filename_is_referenced(file)
+            .await
+            .expect("referenced"));
+        assert_eq!(
+            store
+                .referenced_artwork_filenames(&[file.to_owned(), "2-logo-c0.png".to_owned()])
+                .await
+                .expect("batch"),
+            vec![file.to_owned()],
+            "{backend}"
+        );
+        for inventory in [
+            store.items_with_artwork().await.expect("inventory"),
+            store.items_with_artwork_page(0, 10).await.expect("page"),
+        ] {
+            assert_eq!(inventory.len(), 1, "{backend}");
+            assert_eq!(inventory[0].id, older, "{backend}");
+            assert_eq!(inventory[0].logo_path.as_deref(), Some(file), "{backend}");
+        }
+
+        // A failed refresh keeps the logo and comes back a day later.
+        assert!(put(candidates[1].clone(), TitleLogoOutcome::Failed, 200).await);
+        assert_eq!(
+            store.title_logo(older).await.expect("read").as_deref(),
+            Some(file),
+            "{backend}"
+        );
+        assert_eq!(
+            ids(&due(200 + FAILED_RETRY_SECS, 10).await),
+            vec![older],
+            "{backend}"
+        );
+
+        // Rematched, by any node: the old logo is not the new title's, its file
+        // is no longer referenced, a late answer for the old match is refused,
+        // and a failure for the new one does not resurrect the file.
+        matched(older, 11).await;
+        assert_eq!(store.title_logo(older).await.expect("read"), None);
+        assert!(!store
+            .artwork_filename_is_referenced(file)
+            .await
+            .expect("referenced"));
+        assert!(store
+            .items_with_artwork_page(0, 10)
+            .await
+            .expect("page")
+            .is_empty());
+        assert!(
+            !put(candidates[1].clone(), stored(), 300).await,
+            "{backend}: answer for the previous match"
+        );
+        let again = due(300, 10).await;
+        assert_eq!(ids(&again), vec![older], "{backend}");
+        assert!(put(again[0].clone(), TitleLogoOutcome::Failed, 300).await);
+        assert_eq!(store.title_logo(older).await.expect("read"), None);
+
+        // A logo no node holds is forgotten by its exact name, then asked again.
+        assert!(put(again[0].clone(), stored(), 400).await, "{backend}");
+        assert!(!store
+            .forget_title_logo(older, "other.png")
+            .await
+            .expect("cas"));
+        assert!(store.forget_title_logo(older, file).await.expect("forget"));
+        assert_eq!(ids(&due(400, 10).await), vec![older], "{backend}");
+    })
+    .await;
 }
 
 #[tokio::test]

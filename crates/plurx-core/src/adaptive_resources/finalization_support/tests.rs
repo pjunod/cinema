@@ -193,6 +193,29 @@ fn capacity_evidence_expires_just_past_the_freshness_window() {
     drop(held);
 }
 
+/// A held sample admits however long ago it was taken, and the same sample is
+/// refused again as soon as the hold is dropped.
+#[test]
+fn a_held_sample_stays_fresh_only_while_it_is_held() {
+    let ledger = ledger();
+    ledger
+        .observe_capacity(cap(), Instant::now() - FRESH_FOR - Duration::from_millis(1))
+        .expect("a sample the host then stalled on");
+    assert_eq!(
+        ledger.reserve(demand(false)).err(),
+        Some(AdmissionRefusal::InsufficientEvidence)
+    );
+    let held = ledger.hold_sampled_capacity();
+    let (reservation, _) = ledger.reserve(demand(false)).expect("held sample");
+    install(&ledger).expect("support from the held sample");
+    drop(held);
+    assert_eq!(
+        ledger.reserve(demand(false)).err(),
+        Some(AdmissionRefusal::InsufficientEvidence)
+    );
+    drop(reservation);
+}
+
 #[test]
 fn support_installation_checks_process_producers_trial_and_all_preflight_failures() {
     let ledger = ledger();
