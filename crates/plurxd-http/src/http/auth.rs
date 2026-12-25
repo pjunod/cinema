@@ -19,7 +19,7 @@ use super::extract::{AuthUser, CacheOnlyAdminAuthenticationTicket, RawToken};
 use super::internal_auth_revocation::ClusterCacheRevocation;
 use crate::state::AppState;
 
-pub(crate) use plurxd_app::auth_state::{LoginThrottle, PasswordCapacity};
+pub(crate) use plurxd_app::auth_state::{LoginThrottle, PasswordCapacity, SignInCodeThrottle};
 
 /// Human-entered secrets are small. The byte cap keeps every creation and
 /// verification route on one contract and bounds request memory without

@@ -1883,6 +1883,9 @@ mod tests {
             // v174 replaces two watch-signal triggers. The shared binge v3
             // rewind steps it back first.
             "INSERT INTO watch_signal_schema(singleton, version) VALUES (1, 3)",
+            // v175 adds the device sign-in requests. The shared watch-signal
+            // v3 rewind drops them first.
+            "CREATE TABLE IF NOT EXISTS device_sign_ins_schema",
         ];
 
         assert!(

@@ -29,7 +29,7 @@ This file is the specification in the meantime, written by reading the routers
 and the handlers on 2026-09-07. Where a plan document and the code disagreed,
 the code won and the disagreement is recorded in §23.
 
-As of 2026-12-25, Cinema has 516 routes declared by the ordinary listener's
+As of 2026-12-25, Cinema has 521 routes declared by the ordinary listener's
 assembled router. The ordinary HTTP listener (`:32400` by default) and optional
 HTTPS listener (`:32443`, off by default) serve the identical five surfaces
 below. HTTPS requires restart and explicit client trust.
@@ -38,7 +38,7 @@ Sharing uses a separate private TLS listener with its own peer credentials
 API is the only one under a version prefix, and §7-§18 state that prefix once
 per section rather than repeating it in every row.
 
-plurx has 516 routes across the registered routers.
+plurx has 521 routes across the registered routers.
 
 A test keeps that number and this inventory honest:
 `tests/operations/test_api_doc_routes.py` parses the router and fails the
@@ -411,6 +411,11 @@ families. No `/api/v1/cluster/*` path matches either.
 | POST | `/api/v1/setup` | public, only while zero users exist | Creates the first admin and returns a token |
 | POST | `/api/v1/auth/login` | public | Verifies credentials, mints a token |
 | POST | `/api/v1/auth/logout` | bearer | Deletes this token's digest, cluster-wide |
+| POST | `/api/v1/auth/device-sign-ins` | public | A device that is not signed in starts a request and gets the code to show (§4.8) |
+| POST | `/api/v1/auth/device-sign-ins/{id}/poll` | **none** — the request's `secret` is the credential | Where the request stands; once approved, the token, **once** |
+| POST | `/api/v1/auth/device-sign-ins/claim` | bearer, not a personal access token | Looks a code up and binds the request to this sign-in |
+| POST | `/api/v1/auth/device-sign-ins/{id}/approve` | the bearer that claimed it | Signs the device in as the caller; 204 |
+| POST | `/api/v1/auth/device-sign-ins/{id}/deny` | the bearer that claimed it | Declines; 204 |
 | GET | `/api/v1/me` | bearer | The caller's own user record |
 | GET | `/api/v1/features` | bearer | Which optional sections to list in navigation: `live_tv`, `recordings` (the DVR switch), `shared_libraries`, `library_channels`. Presentation only — the routes stay reachable |
 | GET | `/api/v1/me/devices` | bearer | This account's bounded token inventory; eight-hex digest prefixes only, plus `expires_at` (null while sign-ins do not expire) and `expired` |
@@ -614,6 +619,51 @@ tokens:
 | `sign_in_idle_days` | the idle window while sign-ins expire, else `null` |
 
 No secret and no digest beyond an eight-character fingerprint is ever in it.
+
+### 4.8 Device sign-in — signing in a new device from a signed-in one
+
+A device that is not signed in shows a QR code and a short code; a person
+signed in on another device looks the code up, sees which device is asking and
+approves. Design, QR payload and safety rules:
+[features/DEVICE-SIGN-IN.md](features/DEVICE-SIGN-IN.md). Every body is capped
+at **8 KiB**, and the routes answer on the same nodes as `/auth/login`
+(maintenance yes, a non-voting learner no).
+
+`POST /api/v1/auth/device-sign-ins` takes `{"device"?}` (the label rules of
+§4.3) and returns 201 `{"id", "code", "secret", "expires_in": 300,
+"interval": 2}`. `code` is two groups of four from
+`23456789ABCDEFGHJKLMNPQRSTUVWXYZ`; `secret` is 43 base64url characters and
+stays on the device. 429 `sign_in_requests_busy` while the caller's address
+holds 5 live requests or the server 512.
+
+`POST …/{id}/poll` takes `{"secret"}` and returns 200 with `status`:
+`pending` or `scanned` (both with `expires_in`), `approved` (with `token` and
+`user`, as login returns them), `denied`, or `expired`. The token is created by
+the poll that reports `approved`, in the transaction that spends the request,
+so a second poll says `expired`. `expired` also covers an approver whose
+sign-in ended first. An unknown id and a wrong secret are the same 404, and an
+ended request becomes a 404 once it is pruned, 10 minutes or more after its
+deadline.
+
+`POST …/claim` takes `{"code"}` (case, `-` and spaces ignored) and returns
+`{"id", "device", "address", "same_network", "expires_in"}`; `device` is null
+when the device sent no label. `same_network` is true when both callers have
+the same address or both are on private ones, and false when either came
+through a proxy this server is not configured to trust, because the address is
+then the proxy's. The first claim binds the request to that sign-in, which may
+claim it again. 404 `sign_in_code_unknown` when no live, undecided request has
+the code or another sign-in holds it; 429 `sign_in_code_backoff` with
+`Retry-After` after 5 unknown codes from one account in 10 minutes (counted per
+node); 403 `interactive_sign_in_required` for a personal access token.
+
+`POST …/{id}/approve` and `…/deny` take no body and return 204; 404 for any
+bearer but the one that claimed it, 410 `sign_in_request_gone` once the request
+expired or was answered.
+
+The new token is an ordinary sign-in (§2): listed by `/me/devices` under the
+device's label, revoked by itself, and not ended by the approver signing out.
+Requests live in the `device_sign_ins*` extension (SQLite v175; the same table
+on a cluster) with the code and secret stored as SHA-256.
 
 ---
 

@@ -15,6 +15,7 @@ mod cache;
 mod classification;
 mod coordination;
 mod curation;
+mod device_sign_ins;
 mod dv_conversion;
 mod dvr;
 mod file_grants;
@@ -1615,6 +1616,8 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     // v174: watch-signal object set version 3: a `holder` only for a regular
     // episode, never a special Curator refuses.
     super::watch_signal::SQLITE_V3_MIGRATION,
+    // v175: requests to sign in a new device from a signed-in one.
+    super::device_sign_ins::SCHEMA,
 ];
 
 /// Highest SQLite schema version this binary can read and migrate.
@@ -2625,6 +2628,7 @@ impl SqliteStore {
         super::subtitle_text_translation_schema::verify_sqlite(conn)?;
         super::shared_caption_schema::verify_sqlite(conn)?;
         super::playback_handoffs::verify_sqlite(conn)?;
+        super::device_sign_ins::verify_sqlite(conn)?;
         super::access_tokens::verify_sqlite(conn)?;
         super::apply_indexes::verify_sqlite(conn)?;
         super::analysis_history_sweep::verify_sqlite(conn)?;

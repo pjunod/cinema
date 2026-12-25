@@ -121,6 +121,8 @@ mod channel_subject_prune;
 mod claim_selection;
 #[path = "store_contract/delegation.rs"]
 mod delegation;
+#[path = "store_contract/device_sign_ins.rs"]
+mod device_sign_ins;
 #[path = "store_contract/dv_refit_jobs.rs"]
 mod dv_refit_jobs;
 #[path = "store_contract/dv_title_jobs.rs"]
@@ -21614,6 +21616,7 @@ async fn populated_v14_sqlite_import_has_exact_three_voter_parity() {
             "delegation_clients",
             "delegation_codes",
             "delegation_grants",
+            "device_sign_ins",
             "dv_active_area",
             "dv_conversions",
             "dv_recovery_guards",
