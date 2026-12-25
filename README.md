@@ -63,7 +63,7 @@ dark, or system appearance. Themes run from noirr to a proper green-on-black Ter
 | **Home videos and photos** | Your own folders, capture dates, and a full-screen viewer |
 | **Skip intro and credits** | One press, or automatic if you prefer |
 | **Audio and subtitles** | Pick tracks before you press Play, with forced and SDH flags shown |
-| **[Captions on your device](docs/features/DEVICE-CAPTIONS.md)** | When a title has no track, an iPhone, iPad or Apple TV on version 26 can caption the spoken language itself (not yet tried on hardware) |
+| **[Captions on your device](docs/features/DEVICE-CAPTIONS.md)** | When a title has no track, an iPhone, iPad or Apple TV on version 26, or an Android 14 device with an on-device recognizer, can caption the spoken language itself (not yet tried on hardware) |
 | **Trakt and Plex-compatible apps** | Optional history sync and a bounded Plex-compatible API |
 | **Operations** | Live activity, logs, readiness checks, and Prometheus metrics |
 | **One server application** | Linux, macOS, or Windows x64, with no external database |
