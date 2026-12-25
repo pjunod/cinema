@@ -285,6 +285,54 @@ class NfsLabTests(unittest.TestCase):
             self.assertEqual(code, expected, outcome)
             self.assertIn(f"{outcome or 'not run'}: 1: v3 restarts", text)
 
+    def run_with(self, cases, **changes):
+        """A run of both v3 mounts with these cases and a lab that does nothing."""
+        lab = Mock(simulate=False, root="/srv/dv-nfs-lab/run")
+        lab.configure_mock(**changes)
+        arguments = Mock(lab=EXAMPLE, mount=["v3", "v3-long-cache"], only=list(cases), keep=False)
+        with patch.object(LAB, "Lab", return_value=lab), patch.object(LAB, "CASES", cases), \
+                redirect_stdout(io.StringIO()) as said:
+            return LAB.run_lab(arguments), said.getvalue(), lab
+
+    def test_a_failure_does_not_end_the_other_cases_and_mounts(self):
+        def fails(*_):
+            raise AssertionError("wrong")
+
+        cases = {"one": fails, "two": lambda *_: None, "three": lambda *_: None}
+        code, said, lab = self.run_with(cases)
+        self.assertEqual((code, said.count("passed in"), lab.after_failure.call_count), (1, 4, 2))
+        # Its mount stays busy: that is a failure of the rest of this mount only.
+        busy = AssertionError("device is busy")
+        code, said, lab = self.run_with(cases, **{"after_failure.side_effect": [busy, None]})
+        self.assertEqual((code, said.count("passed in")), (1, 2))
+        self.assertIn("  failed: 4: v3 one, v3 two, v3 three, v3-long-cache one", said)
+        code, said, lab = self.run_with(cases, **{"mount.side_effect": [busy, None]})
+        self.assertEqual((code, said.count("passed in")), (1, 2))
+        self.assertIn("  failed: 4: v3 one, v3 two, v3 three, v3-long-cache one", said)
+        passes = {"two": cases["two"]}
+        code, said, lab = self.run_with(passes, **{"remove.side_effect": busy})
+        self.assertEqual(code, 1)
+        self.assertIn("Summary", said)
+
+    def test_a_failed_case_leaves_no_client_running(self):
+        lab = LAB.Lab(LAB.read_lab(EXAMPLE))
+        calls = []
+        with tempfile.TemporaryDirectory() as directory, patch.object(lab, "mount") as mount:
+            driver = Path(directory, "driver")
+            driver.write_text("#!/bin/sh\nexec sleep 600\n")
+            driver.chmod(0o700)
+            lab.clients = [Mock(lab=lab, work="/w", driver=str(driver), script="/w/lab.py",
+                                host=LAB.Host(["sh", "-c"])) for _ in range(2)]
+            for client in lab.clients:
+                client.here = lambda *words: calls.append(words)
+            action = LAB.Action(lab.clients[1], {})
+            self.assertIsNone(action.process.poll())
+            lab.after_failure()
+            self.assertIsNotNone(action.process.poll())
+            mount.assert_called_once()
+        self.assertEqual(lab.running, [])
+        self.assertEqual([words[0] for words in calls], ["stop", "stop"])
+
     def test_a_case_that_never_stopped_its_client_fails(self):
         class Running:
             order = {}

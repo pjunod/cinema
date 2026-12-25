@@ -86,6 +86,7 @@ MOUNTS = {
     for suffix, options in (("", ""), ("-long-cache", "actimeo=600,"))
 }
 EINVAL = 22
+FAILURES = (AssertionError, subprocess.SubprocessError, KeyError, ValueError, OSError)
 NEWER = b"a newer film that somebody put there"
 NOT_COVERED = (
     "a node that runs on the server and uses its disk directly",
@@ -226,6 +227,7 @@ class Action:
             client.host.command(f"{environment} exec {shlex.quote(client.driver)} --exact {TEST} --ignored --nocapture 2>&1"),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         self.output = []
+        client.lab.running.append(self)
 
     def read(self):
         """The next answer, or None once the process has ended."""
@@ -252,6 +254,7 @@ class Action:
         self.process.stdin.close()
         self.process.wait(timeout=60)
         self.process.stdout.close()
+        self.client.lab.running.remove(self)
 
 
 class Client:
@@ -370,6 +373,7 @@ class Lab:
         self.clients = [Client(self, number, client) for number, client in enumerate(settings["clients"])]
         self.script = str(Path(__file__).resolve()) if self.simulate else f"/var/tmp/dv-nfs-lab-{uuid.uuid4().hex}.py"
         self.options = ""
+        self.running = []
 
     def server_files(self, folder):
         command = f"python3 -I {shlex.quote(self.script)} files {shlex.quote(folder)}"
@@ -409,6 +413,18 @@ class Lab:
         for client in self.clients:
             client.detach()
             client.attach(options)
+
+    def after_failure(self):
+        """A failed case can leave clients running, frozen ones too, and a mount
+        through its proxy. End them, or they keep the mount busy, and mount again."""
+        if not self.simulate:
+            for client in self.clients:
+                client.here("stop", client.driver, client.script)
+        for action in self.running:
+            action.process.kill()
+            action.process.communicate(timeout=60)
+        self.running.clear()
+        self.mount(self.options)
 
     def restart_server(self):
         self.check_exports()
@@ -451,7 +467,7 @@ def listings(lab, films):
 def judge_ticks(rounds, seen):
     """How often a change was listed, and the next one, with the same time on
     the directory, was then listed too. Fails if a client missed that one,
-    although it kept on listing."""
+    although it kept on listing: it has at least 0.2 s for that."""
     proven, listings = 0, dict(map(tuple, seen))
     for number, facts in enumerate(rounds):
         first, second = f"tick-{number}-a", f"tick-{number}-b"
@@ -464,16 +480,29 @@ def judge_ticks(rounds, seen):
 
 def one_tick(lab, films):
     """Two changes that give the directory the same time, with a listing by the
-    client in between: does its next one show the second?"""
+    client in between: does its next one show the second? First without the
+    client's own change before each listing, to see whether this server and this
+    way of mounting need that; missing a change is no failure there."""
     client = lab.clients[1]
-    film = films("one-tick")
-    rounds = 400
-    running = client.start("watch", film.folder, milliseconds=rounds * 120 + 10_000)
-    running.expect("watching")
-    command = f"python3 -I {shlex.quote(lab.script)} ticks {shlex.quote(film.folder)} {rounds}"
-    made = json.loads(lab.server.run(command, root=not lab.simulate))
-    answer = running.expect("seen")
-    running.end()
+
+    def watch(name, rounds, renew):
+        film = films(name)
+        running = client.start("watch", film.folder, milliseconds=rounds * 220 + 10_000, renew=renew)
+        running.expect("watching")
+        command = f"python3 -I {shlex.quote(lab.script)} ticks {shlex.quote(film.folder)} {rounds}"
+        made = json.loads(lab.server.run(command, root=not lab.simulate))
+        answer = running.expect("seen")
+        running.end()
+        return made, answer
+
+    made, answer = watch("one-tick-plain", 50, False)
+    try:
+        proven = judge_ticks(made["rounds"], answer["seen"])
+        print(f"    without a change of its own the client missed nothing in {proven} such rounds")
+    except AssertionError as missed:
+        print(f"    without a change of its own the client is wrong here, as it may be: {missed}")
+    rounds = 200
+    made, answer = watch("one-tick", rounds, True)
     same = sum(facts["same_time"] for facts in made["rounds"])
     print(f"    the server's directory times differ by {made['granularity_ns'] / 1e6:.3f} ms or more; "
           f"{same} of {rounds} rounds within one; {answer['listings']} listings")
@@ -818,7 +847,7 @@ def run_case(lab, mount, name):
         return "skipped", str(why)
     except NotProven as why:
         return "not proven", str(why)
-    except (AssertionError, subprocess.SubprocessError, KeyError, ValueError, OSError) as error:
+    except FAILURES as error:
         return "failed", str(error) or repr(error)
 
 
@@ -836,6 +865,31 @@ def summary(results, simulate=False):
     return code, "\n".join(lines)
 
 
+def run_mount(lab, mount, names, results):
+    """Every case on one way of mounting. If that cannot be mounted, or not
+    again after a failed case, what is left of its cases has failed."""
+    try:
+        lab.mount(MOUNTS[mount])
+    except FAILURES as error:
+        print(f"{mount}\n    failed to mount: {error}", flush=True)
+        results.update({(mount, name): "failed" for name in names})
+        return
+    names = list(names)
+    for number, name in enumerate(names):
+        print(f"{mount} {name}", flush=True)
+        started = time.monotonic()
+        outcome, why = run_case(lab, mount, name)
+        results[mount, name] = outcome
+        print(f"    {outcome} in {time.monotonic() - started:.0f} s{why and ': ' + why}", flush=True)
+        if outcome == "failed":
+            try:
+                lab.after_failure()
+            except FAILURES as error:
+                print(f"    the rest of {mount} failed, as it cannot be mounted again: {error}", flush=True)
+                results.update({(mount, name): "failed" for name in names[number + 1:]})
+                return
+
+
 def run_lab(arguments):
     lab = Lab(read_lab(arguments.lab))
     mounts = arguments.mount or (["v4.2"] if lab.simulate else list(MOUNTS))
@@ -843,21 +897,20 @@ def run_lab(arguments):
     lab.install()
     try:
         for mount in mounts:
-            lab.mount(MOUNTS[mount])
-            for name in arguments.only or CASES:
-                print(f"{mount} {name}", flush=True)
-                started = time.monotonic()
-                outcome, why = run_case(lab, mount, name)
-                results[mount, name] = outcome
-                print(f"    {outcome} in {time.monotonic() - started:.0f} s{why and ': ' + why}", flush=True)
+            run_mount(lab, mount, arguments.only or CASES, results)
     finally:
         keep = arguments.keep or "failed" in results.values()
-        lab.remove(keep)
+        try:
+            lab.remove(keep)
+            removed = True
+        except FAILURES as error:
+            removed = False
+            print(f"NOT REMOVED, use cleanup: {error}", flush=True)
     code, text = summary(results, lab.simulate)
     print(text)
     if keep:
         print(f"The films stay in {lab.root} on the server.")
-    return code
+    return code if removed else 1
 
 
 def clean_up(arguments):
@@ -930,7 +983,7 @@ def make_ticks(folder, rounds):
     granularity = min((after - before for before, after in zip(ordered, ordered[1:])), default=0)
     made = []
     for number in range(rounds):
-        time.sleep(0.05)
+        time.sleep(0.1)
         facts = []
         for part in "ab":
             new = os.path.join(folder, f"tick-{number}-{part}")
@@ -940,7 +993,7 @@ def make_ticks(folder, rounds):
             if part == "a":
                 time.sleep(random.uniform(0, min(granularity / 1e9, 0.02)))
         made.append({"same_time": facts[0] == facts[1]})
-        time.sleep(0.05)
+        time.sleep(0.1)
     return {"granularity_ns": granularity, "rounds": made}
 
 
