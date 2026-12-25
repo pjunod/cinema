@@ -11532,6 +11532,17 @@ async fn separate_sqlite_connections_claim_distinct_pretranscode_rows() {
     assert_distinct_pretranscode_claims_from_separate_handles(stores, "sqlite-separate").await;
 }
 
+/// Whether a bootstrap lost its connection with a request in flight.
+///
+/// The client does not replay such a request because it may have committed.
+/// Only bootstrap may be tried again on it: every schema statement and seed it
+/// writes tolerates an already-committed predecessor.
+#[cfg(feature = "hiqlite-contract-tests")]
+fn bootstrap_outcome_unknown(error: &StoreError) -> bool {
+    matches!(error, StoreError::Database(message)
+        if message.ends_with("outcome unknown and request was not replayed"))
+}
+
 #[cfg(feature = "hiqlite-contract-tests")]
 async fn open_contract_hiqlite_store(cluster: &ContractCluster) -> HiqliteAuthStore {
     let client = Client::remote(
@@ -11551,6 +11562,12 @@ async fn open_contract_hiqlite_store(cluster: &ContractCluster) -> HiqliteAuthSt
                 .await,
         ) {
             ReplicatedOutcome::Ready(store) => return store,
+            ReplicatedOutcome::Fault(error)
+                if attempt < REPLICATED_DEADLINE_ATTEMPTS && bootstrap_outcome_unknown(&error) =>
+            {
+                eprintln!("bootstrap contract store: retrying after {error}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
             ReplicatedOutcome::Fault(error) => panic!("bootstrap contract store: {error}"),
             ReplicatedOutcome::Deadline if attempt < REPLICATED_DEADLINE_ATTEMPTS => {
                 // Bootstrap is intentionally idempotent: every schema statement
@@ -11571,8 +11588,8 @@ async fn open_contract_hiqlite_store(cluster: &ContractCluster) -> HiqliteAuthSt
 /// Bootstrap a deterministic-clock contract store without turning the
 /// production operation timeout into a test-runner scheduling limit.
 ///
-/// The complete bootstrap is idempotent, so an exact replicated deadline may
-/// be retried. Every other store error is the contract's answer and remains
+/// The complete bootstrap is idempotent, so an exact replicated deadline, or a
+/// connection lost with a request in flight, may be retried. Every other store error is the contract's answer and remains
 /// terminal.
 #[cfg(feature = "hiqlite-contract-tests")]
 async fn bootstrap_contract_hiqlite_store_at(
@@ -11591,6 +11608,12 @@ async fn bootstrap_contract_hiqlite_store_at(
             .await,
         ) {
             ReplicatedOutcome::Ready(store) => return store,
+            ReplicatedOutcome::Fault(error)
+                if attempt < REPLICATED_DEADLINE_ATTEMPTS && bootstrap_outcome_unknown(&error) =>
+            {
+                eprintln!("bootstrap fixed-clock contract store: retrying after {error}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
             ReplicatedOutcome::Fault(error) => {
                 panic!("bootstrap fixed-clock contract store: {error}")
             }
@@ -35083,12 +35106,7 @@ async fn settings_contract_runs_through_dyn_store() {
 #[tokio::test]
 async fn clustered_page_read_primitives_have_bounded_client_calls() {
     let _case = HIQLITE_CASE.lock().await;
-    let cluster = ContractCluster::start().await;
-    let store = open_contract_hiqlite_store(&cluster).await;
-    store
-        .validation_reset_contract_state()
-        .await
-        .expect("reset replicated contract state");
+    let (_cluster, store) = open_empty_backend_contract_store().await;
     let values: Vec<(String, String)> = (0..64)
         .map(|index| (format!("page.setting.{index}"), format!("value-{index}")))
         .collect();

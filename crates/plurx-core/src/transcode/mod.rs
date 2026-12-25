@@ -2910,7 +2910,11 @@ pub fn push_audio_delivery_args(
             sample_rate,
         } => {
             args.extend(["-c:a".into(), codec.clone()]);
-            let lossless = matches!(codec.as_str(), "flac" | "alac");
+            // PCM (the object render's rendered input, written as `ipcm`) and
+            // the lossless codecs have no target rate; the bitrate is only a
+            // planning budget.
+            let lossless = matches!(codec.as_str(), "flac" | "alac")
+                || codec == crate::playback::audio::OBJECT_RENDER_CODEC;
             if lossless || !legacy_copy_conversion {
                 args.extend(["-ac".into(), channels.to_string()]);
                 if let Some(layout) = layout {
@@ -2919,8 +2923,18 @@ pub fn push_audio_delivery_args(
             }
             // A lossless encoder has no target rate; its bitrate is only a
             // planning budget.
-            if lossless {
+            if codec == crate::playback::audio::OBJECT_RENDER_CODEC {
+                // 24-bit by codec; nothing to choose.
+            } else if lossless {
                 args.extend(["-bits_per_raw_sample:a".into(), "24".into()]);
+                // FLAC otherwise takes its block size from the decoder's
+                // frames: TrueHD's are 40 samples, and Apple's FLAC decoder
+                // refuses such a stream outright (AVFoundation -12848 on the
+                // Bedroom Apple TV, E-292F8E56AD). 4096 is the reference
+                // encoder's block at 48 kHz.
+                if codec == "flac" {
+                    args.extend(["-frame_size:a".into(), "4096".into()]);
+                }
             } else {
                 args.extend(["-b:a".into(), format!("{bitrate_kbps}k")]);
             }
@@ -2958,6 +2972,34 @@ fn copy_input_args(
         audio,
         CopyAudioOffsetMode::LegacySecondInput,
     )
+}
+
+/// The descriptor on which a producer receives the object render's PCM
+/// (`plurx-object-render`): raw s24le, 48 kHz, 7.1.4 in FFmpeg order, whose
+/// first frame is the source instant the producer's input seek names (the
+/// renderer applies the file's A/V offset itself). A producer that plans an
+/// object render without wiring this descriptor fails to open it, so an
+/// unwired path refuses rather than upmixing the bed. Descriptors 6 and 7 are
+/// the copy measurement outputs and 8 is a copy range child's HEVC source
+/// tap, so the render has its own descriptor and never collides with them.
+pub const OBJECT_RENDER_INPUT_FD: i32 = 9;
+
+/// Input options for the object render's PCM on [`OBJECT_RENDER_INPUT_FD`].
+pub fn object_render_input_args() -> Vec<String> {
+    use crate::playback::audio::{
+        OBJECT_RENDER_CHANNELS, OBJECT_RENDER_LAYOUT, OBJECT_RENDER_SAMPLE_RATE,
+    };
+    debug_assert_eq!(OBJECT_RENDER_CHANNELS, 12);
+    vec![
+        "-f".into(),
+        "s24le".into(),
+        "-sample_rate".into(),
+        OBJECT_RENDER_SAMPLE_RATE.to_string(),
+        "-ch_layout".into(),
+        OBJECT_RENDER_LAYOUT.into(),
+        "-i".into(),
+        format!("pipe:{OBJECT_RENDER_INPUT_FD}"),
+    ]
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3006,14 +3048,22 @@ fn copy_input_args_with_offset_mode(
     // correction as a filter on the one input instead: the second demuxer
     // read the whole source again — on NAS media, double the read traffic in
     // exactly the sessions that need the disk most (review §3.4).
-    let has_offset = source.audio_offset_ms != 0 && !source.audio_streams.is_empty();
+    // The object render is its own input: the renderer reads the source's
+    // objects and applies the file's offset, so neither a second source
+    // input nor an offset filter applies to it.
+    let object_render = audio.is_some_and(crate::playback::audio::AudioDelivery::is_object_render);
+    let has_offset =
+        source.audio_offset_ms != 0 && !source.audio_streams.is_empty() && !object_render;
     let copied_packet_offset = offset_mode == CopyAudioOffsetMode::SingleInputPacketTimestamps
         && has_offset
         && !transcode_audio
         && audio.is_none_or(|delivery| {
             !matches!(delivery.action, crate::playback::audio::AudioAction::None)
         });
-    let audio_input = if has_offset
+    let audio_input = if object_render {
+        args.extend(object_render_input_args());
+        1
+    } else if has_offset
         && !transcode_audio
         && offset_mode == CopyAudioOffsetMode::LegacySecondInput
     {
@@ -3051,6 +3101,8 @@ fn copy_input_args_with_offset_mode(
     args.push("0:v:0?".into());
     args.push("-map".into());
     match audio_index {
+        // The render input carries one stream, and it must be there.
+        _ if object_render => args.push(format!("{audio_input}:a:0")),
         Some(i) => args.push(format!("{audio_input}:a:{i}?")),
         None => args.push(format!("{audio_input}:a:0?")),
     }

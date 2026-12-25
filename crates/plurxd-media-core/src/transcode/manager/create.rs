@@ -1866,6 +1866,7 @@ impl TranscodeManager {
                         &req.playback_id,
                         req.automatic,
                         req.audio_delivery.as_ref(),
+                        req.audio_claim.as_ref(),
                         req.retain_output,
                         req.source_telemetry == Some(crate::transcode::SourceTelemetry::FilmV1),
                         allow_native_fel,
