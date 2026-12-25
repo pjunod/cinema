@@ -656,14 +656,15 @@ impl TranscodeManager {
         // Match production after the original P retirement and cache wait:
         // obtain a real current observation without rebinding the finalized
         // request's demand or allocation epoch.
-        runtime
-            .refresh_admission_capacity(deadline)
+        let (_, sample) = runtime
+            .refresh_admission_capacity_held(deadline)
             .await
             .expect("actual current capacity before original copy R");
         let mut original = runtime
             .prepare_copy_vod(request, deadline)
             .await
             .expect("actual original copy R");
+        drop(sample);
         assert!(crate::playback_cache::is_pinned(&path));
         let application = original
             .take_application_lease(application_bytes)
@@ -805,8 +806,8 @@ impl TranscodeManager {
         let deadline = std::time::Instant::now() + Duration::from_secs(90);
         // P and quota waits consume the earlier observation. Reobserve the
         // actual node before testing the post-R constructor boundary.
-        runtime
-            .refresh_admission_capacity(deadline)
+        let (_, sample) = runtime
+            .refresh_admission_capacity_held(deadline)
             .await
             .expect("actual current capacity before the constructor refusal");
         let error = runtime
@@ -814,6 +815,7 @@ impl TranscodeManager {
             .await
             .err()
             .expect("actual generic post-R constructor error");
+        drop(sample);
         assert!(
             !error.definitely_before_reservation(),
             "the real constructor refusal must occur after R: {error:?}"
@@ -971,14 +973,15 @@ impl TranscodeManager {
         // The actual P/journal close can outlive its earlier observation.
         // Production reobserves here while keeping this exact finalized
         // demand and allocation epoch; exercise that same boundary.
-        runtime
-            .refresh_admission_capacity(deadline)
+        let (_, sample) = runtime
+            .refresh_admission_capacity_held(deadline)
             .await
             .expect("actual current capacity after original copy planning close");
         let mut original = runtime
             .prepare_copy_vod(request, deadline)
             .await
             .expect("selected request crosses the actual core pre-R cap validation");
+        drop(sample);
         assert_eq!(
             runtime
                 .accounting()
