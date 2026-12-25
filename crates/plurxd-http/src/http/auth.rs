@@ -299,6 +299,14 @@ async fn login_jellyfin_user_inner(
     Ok(AuthenticatedLogin { token, user })
 }
 
+/// Whether `address` is a listed proxy's. A dual-stack listener reports IPv4
+/// peers as `::ffff:a.b.c.d`, which a list may name in either form.
+pub(super) fn is_trusted_proxy(trusted: &[ipnet::IpNet], address: IpAddr) -> bool {
+    trusted
+        .iter()
+        .any(|network| network.contains(&address) || network.contains(&address.to_canonical()))
+}
+
 pub(super) fn client_ip(
     headers: &HeaderMap,
     peer: Option<SocketAddr>,
@@ -307,7 +315,7 @@ pub(super) fn client_ip(
     let peer = peer
         .map(|address| address.ip())
         .unwrap_or(IpAddr::from([127, 0, 0, 1]));
-    if !trusted.iter().any(|network| network.contains(&peer)) {
+    if !is_trusted_proxy(trusted, peer) {
         return peer;
     }
     // A proxy may append its hop as a header line of its own, below one the
@@ -324,7 +332,7 @@ pub(super) fn client_ip(
             let Some(address) = parse_forwarded_ip(raw.trim()) else {
                 return peer;
             };
-            if !trusted.iter().any(|network| network.contains(&address)) {
+            if !is_trusted_proxy(trusted, address) {
                 return address;
             }
         }
@@ -633,6 +641,24 @@ mod tests {
         assert_eq!(
             client_ip(&headers, Some(trusted_peer), &proxies),
             "198.51.100.4".parse::<IpAddr>().expect("client")
+        );
+        // The same proxy, as a dual-stack listener reports it, whichever way
+        // it is listed.
+        let mapped_peer: SocketAddr = "[::ffff:10.9.8.7]:443".parse().expect("peer");
+        let mapped_proxies = vec!["::ffff:10.0.0.0/104".parse().expect("network")];
+        let mut one_hop = HeaderMap::new();
+        one_hop.insert("x-forwarded-for", "198.51.100.4".parse().expect("header"));
+        for proxies in [&proxies, &mapped_proxies] {
+            assert_eq!(
+                client_ip(&one_hop, Some(mapped_peer), proxies),
+                "198.51.100.4".parse::<IpAddr>().expect("client")
+            );
+        }
+        // An unlisted peer keeps the form it was reported in.
+        let mapped_stranger: SocketAddr = "[::ffff:203.0.113.9]:443".parse().expect("peer");
+        assert_eq!(
+            client_ip(&headers, Some(mapped_stranger), &proxies),
+            mapped_stranger.ip()
         );
     }
 

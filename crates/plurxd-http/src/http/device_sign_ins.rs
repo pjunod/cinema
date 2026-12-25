@@ -16,6 +16,7 @@ use axum::extract::{Path as AxPath, State};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::Json;
 use plurx_core::auth;
+use plurx_core::sharing::is_tailnet_address;
 use plurx_core::store::{
     ClaimedDeviceSignIn, DeviceSignInDecision, DeviceSignInDecisionOutcome, DeviceSignInRedemption,
     DeviceSignInStatus, NewDeviceSignIn, DEVICE_SIGN_IN_TTL_SECS,
@@ -23,7 +24,7 @@ use plurx_core::store::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::auth::{client_ip, ClientPeer};
+use super::auth::{client_ip, is_trusted_proxy, ClientPeer};
 use super::dto::UserDto;
 use super::error::ApiError;
 use super::extract::{AuthUser, RawToken};
@@ -111,7 +112,7 @@ fn caller_address(
     let address = client_ip(headers, peer, trusted);
     let direct = peer.map_or(IpAddr::from([127, 0, 0, 1]), |peer| peer.ip());
     let proxied = address == direct
-        && (trusted.iter().any(|network| network.contains(&direct))
+        && (is_trusted_proxy(trusted, direct)
             || PROXY_HEADERS.iter().any(|name| headers.contains_key(*name)));
     // A dual-stack listener reports IPv4 peers as `::ffff:a.b.c.d`.
     (address.to_canonical(), proxied)
@@ -143,20 +144,21 @@ fn direct_address(
     trusted: &[ipnet::IpNet],
 ) -> Option<IpAddr> {
     let peer = peer?.ip();
-    let relayed = trusted.iter().any(|network| network.contains(&peer))
+    let relayed = is_trusted_proxy(trusted, peer)
         || PROXY_HEADERS.iter().any(|name| headers.contains_key(*name));
     (!relayed).then(|| peer.to_canonical())
 }
 
 /// The home network an address is assumed to be in when none of this server's
 /// own shows better: the /24 of an RFC 1918 address, the /64 of a unique-local
-/// or link-local IPv6 one. Loopback, IPv4 link-local, carrier-grade NAT and
-/// public addresses have none, and are never prompted.
+/// IPv6 one. Tailscale, loopback, carrier-grade NAT and public addresses have
+/// none, and are never prompted. Nor have link-local ones: every link uses the
+/// same prefix, and nothing here says which link an address is on.
 fn home_network(address: IpAddr) -> Option<ipnet::IpNet> {
     let address = address.to_canonical();
     let prefix = match address {
         IpAddr::V4(v4) if v4.is_private() => 24,
-        IpAddr::V6(v6) if v6.is_unique_local() || v6.is_unicast_link_local() => 64,
+        IpAddr::V6(v6) if v6.is_unique_local() && !is_tailnet_address(address) => 64,
         _ => return None,
     };
     ipnet::IpNet::new(address, prefix)
@@ -165,9 +167,13 @@ fn home_network(address: IpAddr) -> Option<ipnet::IpNet> {
 }
 
 /// The home network one of this server's interfaces is on, as configured, or
-/// `None` when its address is not a home one or the prefix is too wide to be
-/// one home: wider than /16 for IPv4, /48 for IPv6.
-fn interface_network(address: IpAddr, prefix: u8) -> Option<ipnet::IpNet> {
+/// `None` when it is a point-to-point link such as a VPN, its address is not
+/// a home one, or the prefix is too wide to be one home: wider than /16 for
+/// IPv4, /48 for IPv6.
+fn interface_network(address: IpAddr, prefix: u8, point_to_point: bool) -> Option<ipnet::IpNet> {
+    if point_to_point {
+        return None;
+    }
     home_network(address)?;
     let widest = if address.is_ipv4() { 16 } else { 48 };
     if prefix < widest {
@@ -226,7 +232,7 @@ fn read_interface_networks() -> std::io::Result<Vec<ipnet::IpNet>> {
                 if_addrs::IfAddr::V4(v4) => v4.prefixlen,
                 if_addrs::IfAddr::V6(v6) => v6.prefixlen,
             };
-            interface_network(interface.ip(), prefix)
+            interface_network(interface.ip(), prefix, interface.is_p2p())
         })
         .collect();
     networks.sort_unstable();
@@ -650,9 +656,10 @@ async fn pick_nearby(
         return Ok(NearbyPick::Gone);
     };
     let networks = own_networks();
+    let token_hash = auth::hash_token(token);
     let Some(request) = state
         .store
-        .nearby_device_sign_in(id, now)
+        .nearby_device_sign_in(id, &token_hash, now)
         .await?
         .filter(|request| {
             request
@@ -669,7 +676,7 @@ async fn pick_nearby(
     }
     let claimed = state
         .store
-        .claim_nearby_device_sign_in(&request.code_hash, user_id, &auth::hash_token(token), now)
+        .claim_nearby_device_sign_in(&request.code_hash, user_id, &token_hash, now)
         .await?;
     // Another sign-in took it, or a wrong pick closed it, in between.
     Ok(claimed.map_or(NearbyPick::Gone, NearbyPick::Claimed))
@@ -789,6 +796,9 @@ mod tests {
         assert_eq!(seen("10.0.0.2:1", &named), own("192.168.1.40"));
         // A trusted proxy that names nobody.
         assert_eq!(seen("10.0.0.2:1", &[]), proxys("10.0.0.2"));
+        // The same proxy on a dual-stack listener.
+        assert_eq!(seen("[::ffff:10.0.0.2]:1", &named), own("192.168.1.40"));
+        assert_eq!(seen("[::ffff:10.0.0.2]:1", &[]), proxys("10.0.0.2"));
         // Any trace of a proxy that is not trusted.
         for name in PROXY_HEADERS {
             assert_eq!(
@@ -812,7 +822,6 @@ mod tests {
             ("172.16.5.1", "172.16.5.2"),
             ("::ffff:192.168.1.40", "192.168.1.7"),
             ("fd12:3456:789a:1::40", "fd12:3456:789a:1::7"),
-            ("fe80::40", "fe80::7"),
         ] {
             assert!(prompts(a, b), "{a} {b}");
         }
@@ -827,6 +836,10 @@ mod tests {
             ("fd12:3456:789a:1::40", "fd12:3456:789a:2::40"),
             ("fd12::1", "fe80::1"),
             ("192.168.1.40", "fe80::1"),
+            // Link-local on two different links would look the same.
+            ("fe80::40", "fe80::7"),
+            // Tailscale's range is unique-local and spans the internet.
+            ("fd7a:115c:a1e0::1", "fd7a:115c:a1e0::2"),
             // Never a home network, even within one prefix.
             ("127.0.0.1", "127.0.0.2"),
             ("::1", "127.0.0.1"),
@@ -845,7 +858,7 @@ mod tests {
         // The interface as configured, through the same filter as a real one.
         let prompts = |interface: &str, a: &str, b: &str| {
             let interface: ipnet::IpNet = interface.parse().expect(interface);
-            let own: Vec<_> = interface_network(interface.addr(), interface.prefix_len())
+            let own: Vec<_> = interface_network(interface.addr(), interface.prefix_len(), false)
                 .into_iter()
                 .collect();
             let (a, b) = (a.parse().expect(a), b.parse().expect(b));
@@ -890,16 +903,32 @@ mod tests {
             ("127.0.0.1/16", "127.0.0.2", "127.0.0.3"),
             ("169.254.0.2/16", "169.254.9.1", "169.254.9.2"),
             ("2001:db8:1:2::2/64", "2001:db8:1:2::9", "2001:db8:1:2::a"),
+            ("fe80::2/64", "fe80::9", "fe80::a"),
+            (
+                "fd7a:115c:a1e0::3/48",
+                "fd7a:115c:a1e0::1",
+                "fd7a:115c:a1e0::2",
+            ),
         ] {
             assert!(!prompts(interface, a, b), "{interface} {a} {b}");
         }
-        for interface in ["203.0.113.2/24", "100.64.0.2/16", "2001:db8:1:2::2/64"] {
+        for interface in [
+            "203.0.113.2/24",
+            "100.64.0.2/16",
+            "2001:db8:1:2::2/64",
+            "fe80::2/64",
+            "fd7a:115c:a1e0::3/48",
+        ] {
             let interface: ipnet::IpNet = interface.parse().expect(interface);
             assert_eq!(
-                interface_network(interface.addr(), interface.prefix_len()),
+                interface_network(interface.addr(), interface.prefix_len(), false),
                 None
             );
         }
+        // A VPN's own link is not the home, whatever its addresses.
+        let address = "192.168.20.2".parse().expect("address");
+        assert!(interface_network(address, 23, false).is_some());
+        assert_eq!(interface_network(address, 23, true), None);
     }
 
     #[test]
@@ -907,7 +936,7 @@ mod tests {
         let networks = read_interface_networks().expect("interfaces");
         for network in &networks {
             assert_eq!(
-                interface_network(network.addr(), network.prefix_len()),
+                interface_network(network.addr(), network.prefix_len(), false),
                 Some(*network)
             );
         }
@@ -934,6 +963,7 @@ mod tests {
             Some("192.168.1.40")
         );
         assert_eq!(direct("10.0.0.2:1", None), None);
+        assert_eq!(direct("[::ffff:10.0.0.2]:1", None), None);
         for name in PROXY_HEADERS {
             assert_eq!(direct("192.168.1.2:1", Some(name)), None, "{name}");
             assert_eq!(direct("10.0.0.2:1", Some(name)), None, "{name}");

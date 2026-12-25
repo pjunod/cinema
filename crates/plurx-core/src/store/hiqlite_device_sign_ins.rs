@@ -206,6 +206,7 @@ impl DeviceSignInStore for HiqliteAuthStore {
     async fn nearby_device_sign_in(
         &self,
         id: &str,
+        token_hash: &str,
         now: i64,
     ) -> Result<Option<NearbyDeviceSignIn>, StoreError> {
         validate_sql(ds::NEARBY_ONE_SQL)?;
@@ -215,7 +216,7 @@ impl DeviceSignInStore for HiqliteAuthStore {
             .query_consistent_map::<NearbyRow, _>(
                 "nearby_device_sign_in",
                 ds::NEARBY_ONE_SQL,
-                params!(now, id),
+                params!(now, id, token_hash),
             )
             .await?
             .into_iter()

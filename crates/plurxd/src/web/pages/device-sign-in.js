@@ -269,7 +269,11 @@ const NEARBY_OFF_KEY="plurx_nearby_offer", NEARBY_MUTE_KEY="plurx_nearby_muted_u
 const NEARBY_MUTE_MS=10*60*1000, NEARBY_REFUSED=new Set();
 let NEARBY=null;
 function deviceSignInNearbyOffered(){ try{ return localStorage.getItem(NEARBY_OFF_KEY)!=="off"; }catch(e){ return true; } }
-function deviceSignInNearbyMuted(){ try{ return Number(localStorage.getItem(NEARBY_MUTE_KEY))>Date.now(); }catch(e){ return false; } }
+// A clock set back must not stretch the mute past its ten minutes.
+function deviceSignInNearbyMuted(){
+  try{ const now=Date.now(),until=Number(localStorage.getItem(NEARBY_MUTE_KEY)); return until>now&&until-now<=NEARBY_MUTE_MS; }
+  catch(e){ return false; }
+}
 // Not on a television, and not in the reader a native app embeds.
 function deviceSignInNearbyWanted(){
   return !!(TOKEN&&ME)&&deviceSignInNearbyOffered()
@@ -285,7 +289,7 @@ function deviceSignInNearbyStop(){
 function deviceSignInNearbyStart(){
   if(!deviceSignInNearbyWanted()){ deviceSignInNearbyStop(); return; }
   if(NEARBY&&NEARBY.generation!==AUTH_GENERATION) deviceSignInNearbyStop();
-  if(!NEARBY) NEARBY={generation:AUTH_GENERATION,timer:null,busy:false,stopped:false,card:null};
+  if(!NEARBY) NEARBY={generation:AUTH_GENERATION,timer:null,busy:false,stopped:false,card:null,requests:[]};
   if(NEARBY.timer===null&&!NEARBY.busy&&!NEARBY.stopped) void deviceSignInNearbyPoll(NEARBY);
 }
 async function deviceSignInNearbyPoll(state){
@@ -315,18 +319,28 @@ async function deviceSignInNearbyPoll(state){
 // One card at a time. The one on screen stays while it is still listed, so a
 // poll never moves a button under the pointer.
 function deviceSignInNearbyOffer(state,requests){
+  state.requests=requests;
   if(deviceSignInNearbyMuted()){ deviceSignInNearbyClose(state); return; }
   const card=state.card;
   if(card){
     if(card.busy||card.message||requests.some(r=>r.id===card.request.id)) return;
     deviceSignInNearbyClose(state);
   }
+  deviceSignInNearbyShow(state);
+}
+function deviceSignInNearbyNext(state){ return state.requests.find(r=>!NEARBY_REFUSED.has(r.id)&&Array.isArray(r.choices)); }
+function deviceSignInNearbyShow(state){
   // A question already open on #/link-device is answered first.
-  if(LINK_DEVICE_CLAIM) return;
-  const request=requests.find(r=>!NEARBY_REFUSED.has(r.id)&&Array.isArray(r.choices));
+  if(deviceSignInNearbyMuted()||LINK_DEVICE_CLAIM) return;
+  const request=deviceSignInNearbyNext(state);
   if(!request) return;
   state.card={request,busy:false,message:"",error:"",timer:null};
   deviceSignInNearbyPaint(state.card);
+}
+// This request is done with; the next one listed takes its place.
+function deviceSignInNearbyAdvance(state){
+  deviceSignInNearbyClose(state);
+  deviceSignInNearbyShow(state);
 }
 function deviceSignInNearbyClose(state){
   if(state.card) clearTimeout(state.card.timer);
@@ -351,13 +365,16 @@ function deviceSignInNearbyPaint(card){
   }
   box.innerHTML=deviceSignInNearbyHtml(card);
 }
-// Hides the card on this browser only; the server is not told.
+// Retires this one request. With no other left to offer, the card stays away
+// from this browser for ten minutes. The server is not told either way.
 function deviceSignInNearbyNotMe(){
-  try{ localStorage.setItem(NEARBY_MUTE_KEY,String(Date.now()+NEARBY_MUTE_MS)); }catch(e){
-    // Without storage, at least this request is not offered again.
-    if(NEARBY?.card) NEARBY_REFUSED.add(NEARBY.card.request.id);
+  const state=NEARBY,card=state?.card;
+  if(!card||card.busy) return;
+  NEARBY_REFUSED.add(card.request.id);
+  if(!deviceSignInNearbyNext(state)){
+    try{ localStorage.setItem(NEARBY_MUTE_KEY,String(Date.now()+NEARBY_MUTE_MS)); }catch(e){ void e; }
   }
-  if(NEARBY) deviceSignInNearbyClose(NEARBY);
+  deviceSignInNearbyAdvance(state);
 }
 async function deviceSignInNearbyPick(number){
   const state=NEARBY,card=state?.card;
@@ -366,7 +383,8 @@ async function deviceSignInNearbyPick(number){
   card.busy=true;card.error="";deviceSignInNearbyPaint(card);
   try{
     const request=await api(`/auth/device-sign-ins/${encodeURIComponent(id)}/claim`,{method:"POST",body:{number}});
-    if(NEARBY!==state) return;
+    // The prompt was turned off or replaced meanwhile: nobody will be asked.
+    if(NEARBY!==state){ linkDeviceDeny(request.id); return; }
     deviceSignInNearbyClose(state);
     linkDeviceOpen(request);
   }catch(e){
@@ -374,11 +392,11 @@ async function deviceSignInNearbyPick(number){
     card.busy=false;
     if(e.code==="sign_in_match_wrong") card.message="That number didn't match. Scan the code on that device instead.";
     else if(e.code==="sign_in_code_backoff"||e.status===429) card.message=linkDeviceProblem(e);
-    else if(e.status===404||e.status===410){ NEARBY_REFUSED.add(id);deviceSignInNearbyClose(state); return; }
+    else if(e.status===404||e.status===410){ NEARBY_REFUSED.add(id);deviceSignInNearbyAdvance(state); return; }
     else card.error=e.message;
     if(card.message){
       NEARBY_REFUSED.add(id);
-      card.timer=setTimeout(()=>{ if(NEARBY===state&&state.card===card) deviceSignInNearbyClose(state); },6000);
+      card.timer=setTimeout(()=>{ if(NEARBY===state&&state.card===card) deviceSignInNearbyAdvance(state); },6000);
     }
     deviceSignInNearbyPaint(card);
   }

@@ -116,12 +116,18 @@ impl DeviceSignInStore for SqliteStore {
     async fn nearby_device_sign_in(
         &self,
         id: &str,
+        token_hash: &str,
         now: i64,
     ) -> Result<Option<NearbyDeviceSignIn>, StoreError> {
         let id = id.to_owned();
+        let token_hash = token_hash.to_owned();
         self.with_read(move |conn| {
             Ok(conn
-                .query_row(ds::NEARBY_ONE_SQL, params![now, id], nearby_from_row)
+                .query_row(
+                    ds::NEARBY_ONE_SQL,
+                    params![now, id, token_hash],
+                    nearby_from_row,
+                )
                 .optional()?)
         })
         .await

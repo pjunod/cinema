@@ -68,18 +68,22 @@ pub(crate) const NEARBY_LIST_SQL: &str = "SELECT r.id AS id, r.code_hash AS code
      FROM device_sign_in_nearby n JOIN device_sign_ins r ON r.id = n.sign_in_id \
      WHERE n.closed_at IS NULL AND r.expires_at > $1 AND r.claimed_at IS NULL \
      ORDER BY r.created_at, r.rowid";
-/// One of them. Parameters: now, id.
+/// One of them, or one this sign-in already holds and has not answered, so
+/// that a pick whose answer was lost can be sent again. Parameters: now, id,
+/// asking token hash.
 pub(crate) const NEARBY_ONE_SQL: &str = "SELECT r.id AS id, r.code_hash AS code_hash, \
      r.device AS device, r.address AS address, r.expires_at AS expires_at \
      FROM device_sign_in_nearby n JOIN device_sign_ins r ON r.id = n.sign_in_id \
-     WHERE n.closed_at IS NULL AND r.expires_at > $1 AND r.claimed_at IS NULL AND r.id = $2";
-/// [`CLAIM_SQL`] for a picked number: only a request nobody holds, and only
-/// while the prompt is open. The check is in the statement so that of several
-/// numbers sent at once, the first to commit decides. Parameters as
-/// [`CLAIM_SQL`].
+     WHERE n.closed_at IS NULL AND r.expires_at > $1 AND r.id = $2 \
+     AND (r.claimed_token_hash IS NULL OR r.claimed_token_hash = $3) \
+     AND r.approved_at IS NULL AND r.denied_at IS NULL AND r.redeemed_at IS NULL";
+/// [`CLAIM_SQL`] for a picked number: only while the prompt is open. The check
+/// is in the statement so that of several numbers sent at once, the first to
+/// commit decides. Parameters as [`CLAIM_SQL`].
 pub(crate) const NEARBY_CLAIM_SQL: &str = "UPDATE device_sign_ins \
-     SET claimed_user_id = $1, claimed_token_hash = $2, claimed_at = $3 \
-     WHERE code_hash = $4 AND expires_at > $3 AND claimed_token_hash IS NULL \
+     SET claimed_user_id = $1, claimed_token_hash = $2, claimed_at = COALESCE(claimed_at, $3) \
+     WHERE code_hash = $4 AND expires_at > $3 \
+     AND (claimed_token_hash IS NULL OR claimed_token_hash = $2) \
      AND approved_at IS NULL AND denied_at IS NULL AND redeemed_at IS NULL \
      AND EXISTS (SELECT 1 FROM device_sign_in_nearby n \
                  WHERE n.sign_in_id = device_sign_ins.id AND n.closed_at IS NULL) \
@@ -289,14 +293,16 @@ pub trait DeviceSignInStore: Send + Sync {
     /// oldest first. Which caller may see which is the caller's question.
     async fn nearby_device_sign_ins(&self, now: i64)
         -> Result<Vec<NearbyDeviceSignIn>, StoreError>;
-    /// One of them, by id.
+    /// One of them by id, or one that the sign-in asking already holds and
+    /// has not answered.
     async fn nearby_device_sign_in(
         &self,
         id: &str,
+        token_hash: &str,
         now: i64,
     ) -> Result<Option<NearbyDeviceSignIn>, StoreError>;
     /// [`Self::claim_device_sign_in`] through the nearby prompt: `None` also
-    /// when the prompt has closed or anyone already holds the request.
+    /// when the prompt has closed.
     async fn claim_nearby_device_sign_in(
         &self,
         code_hash: &str,

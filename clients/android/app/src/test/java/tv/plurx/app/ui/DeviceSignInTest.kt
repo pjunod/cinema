@@ -237,9 +237,30 @@ class DeviceSignInTest {
         var during: NearbySignInState? = null
         nearby.pick(12, { _, _ -> throw refused(409) }, { during = nearby.state.value })
         assertEquals(NearbySignInState.WrongNumber, during)
-        assertEquals(NearbySignInState.Hidden, nearby.state.value)
+        // The next listed request follows the message, without a new listing.
+        assertEquals("b", offeredId(nearby))
         nearby.offer(both)
         assertEquals("b", offeredId(nearby))
+        nearby.pick(12, { _, _ -> throw refused(409) }, {})
+        assertEquals(NearbySignInState.Hidden, nearby.state.value)
+    }
+
+    @Test fun notMeRetiresOneRequestAndMutesOnlyWhenNoneIsLeft() {
+        var clock = 1_000_000L
+        val nearby = NearbySignIn(AuthGeneration()) { clock }
+        val both = listOf(nearbyRequest("a"), nearbyRequest("b"))
+        nearby.offer(both)
+        assertNull(nearby.notMe())
+        assertEquals("b", offeredId(nearby))
+        assertEquals(0L, nearby.mutedForMs())
+        assertEquals(clock + NEARBY_MUTE_MS, nearby.notMe())
+        assertEquals(NearbySignInState.Hidden, nearby.state.value)
+        // After the mute, neither comes back; a new request does.
+        clock += NEARBY_MUTE_MS
+        nearby.offer(both)
+        assertNull(offeredId(nearby))
+        nearby.offer(both + nearbyRequest("c"))
+        assertEquals("c", offeredId(nearby))
     }
 
     @Test fun theRightNumberOpensApprovalAndAListingLeavesItAlone() = runBlocking {

@@ -510,6 +510,7 @@ async fn device_sign_in_nearby_lists_only_open_unclaimed_requests() {
     for_each_backend(|store, backend| async move {
         let now = unix_seconds();
         let (user_id, token) = signed_in(&store, "approver").await;
+        let (_, rival) = signed_in(&store, "rival").await;
         // The ids do not sort in the order the requests came.
         assert!(start_nearby(&store, "z-first", now - 1).await);
         assert!(start_nearby(&store, "y-second", now).await);
@@ -524,7 +525,7 @@ async fn device_sign_in_nearby_lists_only_open_unclaimed_requests() {
             "{backend}"
         );
         let one = store
-            .nearby_device_sign_in("y-second", now)
+            .nearby_device_sign_in("y-second", &rival, now)
             .await
             .expect("lookup")
             .expect("open request");
@@ -535,7 +536,7 @@ async fn device_sign_in_nearby_lists_only_open_unclaimed_requests() {
         for id in ["quiet", "no-such-request"] {
             assert!(
                 store
-                    .nearby_device_sign_in(id, now)
+                    .nearby_device_sign_in(id, &rival, now)
                     .await
                     .expect("lookup")
                     .is_none(),
@@ -566,13 +567,21 @@ async fn device_sign_in_nearby_lists_only_open_unclaimed_requests() {
         for id in ["y-second", "fifth", "z-first"] {
             assert!(
                 store
-                    .nearby_device_sign_in(id, first_deadline)
+                    .nearby_device_sign_in(id, &rival, first_deadline)
                     .await
                     .expect("lookup")
                     .is_none(),
                 "{backend}: {id}"
             );
         }
+        // Its holder can still look it up, until it answers.
+        let held = |now| store.nearby_device_sign_in("y-second", &token, now);
+        assert!(held(now).await.expect("lookup").is_some(), "{backend}");
+        store
+            .decide_device_sign_in("y-second", user_id, &token, DeviceSignInDecision::Deny, now)
+            .await
+            .expect("deny");
+        assert!(held(now).await.expect("lookup").is_none(), "{backend}");
         // The opt-ins go with their requests, and the count is of requests.
         assert_eq!(
             store
@@ -651,7 +660,15 @@ async fn device_sign_in_nearby_claim_needs_an_open_prompt_and_no_holder() {
             DeviceSignInStatus::Scanned,
             "{backend}"
         );
-        assert!(pick("open", rival_id, &rival, now).await.is_none());
+        assert_eq!(
+            pick("open", user_id, &token, now + 1).await,
+            Some(claimed),
+            "{backend}: the holder may pick again"
+        );
+        assert!(
+            pick("open", rival_id, &rival, now).await.is_none(),
+            "{backend}"
+        );
         // It is the same claim a code makes.
         assert_eq!(
             store

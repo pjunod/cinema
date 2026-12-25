@@ -608,9 +608,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** "Not me": quiet on this device for a while. The server is not told. */
+    /** "Not me": never that request again here, and quiet for a while once no
+     *  other is listed. The server is not told. */
     internal fun muteNearbySignIn() {
-        val until = nearby.notMe()
+        val until = nearby.notMe() ?: return
         viewModelScope.launch { settings.saveNearbySignInMutedUntil(until) }
     }
 

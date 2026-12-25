@@ -216,21 +216,23 @@ device. The right pick opens the same approval step a scanned code opens.
   `POST /auth/device-sign-ins/claim` does. A wrong number is `409
   sign_in_match_wrong` and closes the request to the nearby prompt for good
   (its QR code and typed code still work). A request the caller may not be
-  prompted for, or one that is gone, claimed or closed, is `404
-  sign_in_request_gone`. The typed-code throttle (`429 sign_in_code_backoff`)
-  counts wrong numbers too.
+  prompted for, or one that is gone, answered, closed or claimed by another
+  sign-in, is `404 sign_in_request_gone`. The sign-in that claimed it may send
+  the number again and gets the same answer. The typed-code throttle (`429
+  sign_in_code_backoff`) counts wrong numbers too.
 
 ### Rules
 
 - The server may prompt only when neither address came through a proxy, neither
   is loopback, the two differ, and both are IPv4 private addresses, or IPv6
-  unique-local or link-local ones, on one home network. Carrier-grade NAT
-  (100.64.0.0/10) and public addresses never qualify.
+  unique-local ones, on one home network. Carrier-grade NAT (100.64.0.0/10),
+  Tailscale and public addresses never qualify. Nor do link-local ones, which
+  look alike on every link.
 - Two addresses are on one home network when a subnet the server itself is on
   holds both. Only the server's own private addresses count, with the subnet
   size they are configured with, and a subnet wider than /16 (IPv6: /48) is
-  ignored as too large to be one home. The interfaces are read at most once a
-  minute.
+  ignored as too large to be one home. Point-to-point links, such as most VPNs,
+  do not count. The interfaces are read at most once a minute.
 - When no such subnet holds both, for example because the server runs in a
   container and sees only the container network, or its interfaces cannot be
   read, sharing one /24 (IPv6: one /64) is enough.
@@ -250,6 +252,18 @@ device. The right pick opens the same approval step a scanned code opens.
 - Televisions show the number and never the card. "Not me" hides the card on
   that one device for ten minutes and changes nothing on the server; a setting
   on each device turns the card off.
+
+### Accepted risks
+
+- **An address is all the server has to go on.** Someone on a VPN that hands
+  out addresses from the home's own range, or behind a router that rewrites
+  their address to a home one, looks like they are at home and cannot be told
+  apart.
+- **The number can be guessed.** A signed-in member of the household on the
+  same network has a 1 in 3 chance per request without seeing the new device's
+  screen, and could then sign that device in to *their own* account. The first
+  wrong number closes the request to the prompt, wrong numbers are throttled,
+  and the device's account menu or settings show whose account it is using.
 
 ### Storage
 

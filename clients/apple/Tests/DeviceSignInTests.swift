@@ -95,14 +95,17 @@ final class DeviceSignInNearbyWireTests: XCTestCase {
 #if !os(tvOS)
 @MainActor
 final class DeviceSignInNearbyMuteTests: XCTestCase {
-    func testNotMeHidesTheCardForTenMinutes() throws {
+    func testTheQuietLastsTenMinutes() throws {
         let name = "plurx-nearby-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
         defer { defaults.removePersistentDomain(forName: name) }
         var date = Date(timeIntervalSince1970: 1_000_000)
         let controller = DeviceSignInNearbyController(defaults: defaults, now: { date })
         XCTAssertEqual(controller.muteRemaining, 0)
+        // With nothing on the card there is nothing to turn away.
         controller.notMe()
+        XCTAssertEqual(controller.muteRemaining, 0)
+        defaults.set(date.timeIntervalSince1970 + 600, forKey: DeviceSignInNearbyController.mutedUntilKey)
         XCTAssertEqual(controller.muteRemaining, 600)
         date += 599
         XCTAssertEqual(controller.muteRemaining, 1)

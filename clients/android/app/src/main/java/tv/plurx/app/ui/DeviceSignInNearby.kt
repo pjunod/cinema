@@ -60,6 +60,7 @@ internal sealed interface NearbySignInState {
 internal class NearbySignIn(private val signIns: AuthGeneration, private val now: () -> Long) {
     val state = MutableStateFlow<NearbySignInState>(NearbySignInState.Hidden)
     private val closed = mutableSetOf<String>()
+    private var listed = emptyList<DeviceSignInNearby>()
     private var mutedUntilMs = 0L
 
     fun muteUntil(epochMs: Long) {
@@ -70,11 +71,11 @@ internal class NearbySignIn(private val signIns: AuthGeneration, private val now
 
     /** The latest listing. A claim or approval under way is left alone. */
     fun offer(requests: List<DeviceSignInNearby>) {
+        listed = requests
         val current = state.value
         val held = current as? NearbySignInState.Offer
         if (current != NearbySignInState.Hidden && (held == null || held.busy)) return
-        val next = requests.takeIf { mutedForMs() == 0L }
-            ?.firstOrNull { it.id !in closed && it.choices.isNotEmpty() }
+        val next = next()
         state.value = when {
             next == null -> NearbySignInState.Hidden
             next.id == held?.request?.id -> held.copy(request = next)
@@ -82,10 +83,25 @@ internal class NearbySignIn(private val signIns: AuthGeneration, private val now
         }
     }
 
-    /** Returns when the card may be offered again. */
-    fun notMe(): Long {
+    private fun next(): DeviceSignInNearby? =
+        if (mutedForMs() > 0) null
+        else listed.firstOrNull { it.id !in closed && it.choices.isNotEmpty() }
+
+    private fun showNext() {
+        state.value = next()?.let { NearbySignInState.Offer(it) } ?: NearbySignInState.Hidden
+    }
+
+    /**
+     * Retires the offered request and shows the next listed one. With none
+     * left the card goes quiet: returns when it may be offered again, or null
+     * when it did not mute.
+     */
+    fun notMe(): Long? {
+        val offer = state.value as? NearbySignInState.Offer ?: return null
+        closed += offer.request.id
+        showNext()
+        if (state.value != NearbySignInState.Hidden) return null
         mutedUntilMs = now() + NEARBY_MUTE_MS
-        state.value = NearbySignInState.Hidden
         return mutedUntilMs
     }
 
@@ -109,7 +125,7 @@ internal class NearbySignIn(private val signIns: AuthGeneration, private val now
                     closed += id
                     state.value = NearbySignInState.WrongNumber
                     wait(NEARBY_WRONG_MS)
-                    if (state.value == NearbySignInState.WrongNumber) state.value = NearbySignInState.Hidden
+                    if (state.value == NearbySignInState.WrongNumber) showNext()
                 }
                 404 -> {
                     closed += id
@@ -129,6 +145,7 @@ internal class NearbySignIn(private val signIns: AuthGeneration, private val now
     }
 
     fun reset() {
+        listed = emptyList()
         state.value = NearbySignInState.Hidden
     }
 }

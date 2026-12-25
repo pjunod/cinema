@@ -294,7 +294,10 @@ final class DeviceSignInNearbyController: ObservableObject {
     private let now: () -> Date
     private let sleep: (Int) async throws -> Void
     private var owner: UInt64?
-    /// Requests already picked or refused; never offered again.
+    /// The last listing, so the next one can follow without waiting for a poll.
+    private var listed: [DeviceSignInNearbyRequest] = []
+    /// Requests picked, refused or turned away; never offered again while the
+    /// app runs, whoever signs in.
     private var spent: Set<String> = []
 
     init(defaults: UserDefaults = .standard,
@@ -314,29 +317,49 @@ final class DeviceSignInNearbyController: ObservableObject {
         return left > 0 && left <= Self.muteSeconds ? left : 0
     }
 
+    /// Retires this request alone and moves to the next. Only turning away the
+    /// last one hides the card for a while.
     func notMe() {
-        defaults.set(now().timeIntervalSince1970 + Self.muteSeconds, forKey: Self.mutedUntilKey)
+        guard let turnedAway = offer else { return }
+        spent.insert(turnedAway.id)
         offer = nil
+        advance()
+        if offer == nil {
+            defaults.set(now().timeIntervalSince1970 + Self.muteSeconds, forKey: Self.mutedUntilKey)
+        }
     }
 
-    func dismissNotice() { notice = nil }
+    func dismissNotice() {
+        notice = nil
+        advance()
+    }
+
+    private func forget() {
+        offer = nil
+        listed = []
+    }
+
+    private func advance() {
+        guard !busy, claim == nil, notice == nil, muteRemaining == 0 else { return }
+        let open = listed.filter { !spent.contains($0.id) }
+        offer = open.first(where: { $0.id == offer?.id }) ?? open.first
+    }
 
     /// Everything here belongs to one sign-in.
     private func adopt(_ epoch: UInt64) {
         guard owner != epoch else { return }
         owner = epoch
-        offer = nil
+        forget()
         notice = nil
         claim = nil
         busy = false
-        spent = []
     }
 
     /// Polls until the server says to stop, this sign-in ends or the task is
     /// cancelled. The next activation of the scene runs it again.
     func run(model: AppModel, active: Bool) async {
         adopt(model.authenticationEpoch)
-        offer = nil
+        forget()
         if model.phase != .ready {
             claim = nil
             notice = nil
@@ -355,14 +378,14 @@ final class DeviceSignInNearbyController: ObservableObject {
                 guard !Task.isCancelled, model.authenticationEpoch == epoch else { return }
                 show(list.requests)
                 guard let after = list.pollAfter else {
-                    offer = nil
+                    forget()
                     return
                 }
                 interval = max(1, after)
             } catch {
                 guard !Task.isCancelled, model.authenticationEpoch == epoch else { return }
                 if let status = (error as? APIError)?.httpStatus, status == 401 || status == 404 {
-                    offer = nil
+                    forget()
                     return
                 }
             }
@@ -373,9 +396,8 @@ final class DeviceSignInNearbyController: ObservableObject {
     /// One card at a time: the one already up stays while the server still
     /// lists it, and nothing replaces it mid-answer.
     private func show(_ requests: [DeviceSignInNearbyRequest]) {
-        guard !busy, claim == nil, notice == nil, muteRemaining == 0 else { return }
-        let open = requests.filter { !spent.contains($0.id) }
-        offer = open.first(where: { $0.id == offer?.id }) ?? open.first
+        listed = requests
+        advance()
     }
 
     func pick(_ number: Int, model: AppModel) async {

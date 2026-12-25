@@ -638,8 +638,8 @@ at **8 KiB**, and the routes answer on the same nodes as `/auth/login`
 stays on the device. 429 `sign_in_requests_busy` while the caller's address (its
 /64 on IPv6) holds 5 live requests, a proxy's address holds 64, or the server
 512. With `"nearby": true` it also returns `"match"`, a number from 10 to 99 to
-show on the device, when the caller connected directly from an RFC 1918, IPv6
-unique-local or link-local address; otherwise the field is absent.
+show on the device, when the caller connected directly from an RFC 1918 or IPv6
+unique-local address outside Tailscale's range; otherwise the field is absent.
 
 `POST …/{id}/poll` takes `{"secret"}` and returns 200 with `status`:
 `pending` or `scanned` (both with `expires_in`), `approved` (with `token` and
@@ -669,7 +669,8 @@ node); 403 `interactive_sign_in_required` for a personal access token.
 "choices"}], "poll_after"}`: at most three unclaimed requests that asked for the
 nearby prompt from the caller's home network and another address, oldest first.
 The home network is a subnet the server itself is on that holds both (private
-addresses only, no wider than /16 or IPv6 /48), or else one /24 (IPv6 /64). `choices` is three numbers, ascending, one of them the
+addresses only, no wider than /16 or IPv6 /48, no point-to-point link), or else
+one /24 (IPv6 /64). `choices` is three numbers, ascending, one of them the
 request's `match`; no address is returned. `poll_after` is 10 seconds, or null
 when the caller came through a proxy or its address can never qualify.
 
@@ -677,7 +678,8 @@ when the caller came through a proxy or its address can never qualify.
 `sign_in_match_wrong` for a wrong number, which ends the nearby prompt for that
 request (its code still works) and counts with the wrong codes above; 404
 `sign_in_request_gone` when the request is not one the caller may be offered,
-expired, or was claimed or closed.
+expired, was answered or closed, or is claimed by another sign-in. The sign-in
+that claimed it may send the number again.
 
 `POST …/{id}/approve` and `…/deny` take no body and return 204; 404 for any
 bearer but the one that claimed it, 410 `sign_in_request_gone` once the request

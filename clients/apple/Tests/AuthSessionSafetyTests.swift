@@ -642,10 +642,34 @@ final class AuthSessionSafetyTests: XCTestCase {
             XCTAssertEqual(controller.notice, DeviceSignInNearbyController.wrongNumber)
             XCTAssertNil(controller.offer)
             XCTAssertNil(controller.claim)
+            // The next one follows the message, without waiting for a poll.
             controller.dismissNotice()
-            // The server still listing it changes nothing.
+            XCTAssertEqual(controller.offer?.id, "b")
+            XCTAssertEqual(requestCount(nearbyPath), 1)
+            // The server still listing the wrong one changes nothing.
             await controller.run(model: model, active: true)
             XCTAssertEqual(controller.offer?.id, "b")
+        }
+    }
+
+    func testNotMeRetiresOneRequestAndMutesOnlyAfterTheLast() async throws {
+        AuthSessionHTTP.configure([nearbyPath: .http(200, nearbyBoth)])
+        try await withModel { model, _, _, defaults, _ in
+            signedIn(model)
+            let controller = DeviceSignInNearbyController(defaults: defaults, sleep: { _ in throw CancellationError() })
+            await controller.run(model: model, active: true)
+            controller.notMe()
+            XCTAssertEqual(controller.offer?.id, "b")
+            XCTAssertEqual(controller.muteRemaining, 0)
+            await controller.run(model: model, active: true)
+            XCTAssertEqual(controller.offer?.id, "b")
+            controller.notMe()
+            XCTAssertNil(controller.offer)
+            XCTAssertGreaterThan(controller.muteRemaining, 590)
+            // Neither comes back once the quiet is over.
+            defaults.removeObject(forKey: DeviceSignInNearbyController.mutedUntilKey)
+            await controller.run(model: model, active: true)
+            XCTAssertNil(controller.offer)
         }
     }
 

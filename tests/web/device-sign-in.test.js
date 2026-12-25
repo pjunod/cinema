@@ -182,26 +182,67 @@ async function nearby() {
   await settle();
   assert.equal(wrong.card, null);
 
-  // "Not me" hides every card for ten minutes and tells the server nothing.
+  // A wrong number moves on to the next one listed.
+  const moving = approver();
+  moving.answer = () => listing(waiting({ id: "w1" }), waiting({ id: "w2", device: "Second" }));
+  moving.deviceSignInNearbyStart();
+  await settle();
+  moving.answer = () => { throw Object.assign(new Error("no"), { status: 409, code: "sign_in_match_wrong" }); };
+  await moving.deviceSignInNearbyPick(12);
+  moving.timers.at(-1).fn();
+  assert.match(moving.card.innerHTML, /Signing in on Second\?/);
+  assert.equal(moving.stored.has("plurx_nearby_muted_until"), false);
+
+  // "Not me" retires that request only; with none left it mutes for ten
+  // minutes. The server is told nothing.
   const muted = approver();
-  muted.answer = () => listing(waiting({ id: "m1" }), waiting({ id: "m2" }));
+  muted.answer = () => listing(waiting({ id: "m1" }), waiting({ id: "m2", device: "Second" }));
   muted.deviceSignInNearbyStart();
   await settle();
+  muted.deviceSignInNearbyNotMe();
+  assert.match(muted.card.innerHTML, /Signing in on Second\?/);
+  assert.equal(muted.stored.has("plurx_nearby_muted_until"), false);
   muted.deviceSignInNearbyNotMe();
   assert.equal(muted.card, null);
   assert.equal(muted.calls.length, 1);
   const until = Number(muted.stored.get("plurx_nearby_muted_until"));
   assert.ok(until - Date.now() > 590000 && until - Date.now() <= 600000);
+  muted.answer = () => listing(waiting({ id: "m1" }), waiting({ id: "m3", device: "Third" }));
   await muted.tick();
   assert.equal(muted.card, null);
   muted.stored.set("plurx_nearby_muted_until", String(Date.now() - 1));
   await muted.tick();
-  assert.match(muted.card.innerHTML, /Not me/);
+  assert.match(muted.card.innerHTML, /Signing in on Third\?/);
+  // A clock set back leaves a time too far ahead to be a mute.
+  muted.stored.set("plurx_nearby_muted_until", String(Date.now() + 3600000));
+  await muted.tick();
+  assert.match(muted.card.innerHTML, /Third/);
+  muted.stored.set("plurx_nearby_muted_until", String(Date.now() + 500000));
+  await muted.tick();
+  assert.equal(muted.card, null);
+  muted.stored.delete("plurx_nearby_muted_until");
 
   // The card leaves with its request.
+  await muted.tick();
+  assert.notEqual(muted.card, null);
   muted.answer = () => listing();
   await muted.tick();
   assert.equal(muted.card, null);
+
+  // A claim that lands after the prompt was turned off is declined.
+  const gone = approver();
+  gone.answer = () => listing(waiting({ id: "g1" }));
+  gone.deviceSignInNearbyStart();
+  await settle();
+  let claimed;
+  gone.answer = (path) => path.endsWith("/claim") ? new Promise((resolve) => { claimed = resolve; }) : null;
+  const picking = gone.deviceSignInNearbyPick(47);
+  gone.checked = false;
+  gone.saveDeviceSignInNearby();
+  claimed({ id: "g1" });
+  await picking;
+  assert.equal(gone.calls.at(-1).path, "/auth/device-sign-ins/g1/deny");
+  assert.equal(gone.location.hash, "#/");
 
   // Off: no polling. Turning it on starts, turning it off stops.
   const off = approver();

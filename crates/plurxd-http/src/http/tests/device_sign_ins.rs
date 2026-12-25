@@ -528,7 +528,8 @@ async fn a_match_number_comes_only_to_a_direct_caller_on_a_home_network() {
         ("192.168.1.40:1", None, true),
         ("[::ffff:10.1.2.3]:1", None, true),
         ("[fd12:3456:789a:1::40]:1", None, true),
-        ("[fe80::40]:1", None, true),
+        ("[fe80::40]:1", None, false),
+        ("[fd7a:115c:a1e0::1]:1", None, false),
         ("127.0.0.1:1", None, false),
         ("[::1]:1", None, false),
         ("100.64.0.9:1", None, false),
@@ -701,7 +702,13 @@ async fn the_right_number_claims_like_the_code_does() {
     assert_eq!(claimed["address"], "192.168.1.40");
     assert_eq!(claimed["same_network"], true);
 
-    // Claimed: off the list, and not to be picked again.
+    // Its answer may have been lost, so the same sign-in may pick again.
+    let (status, mut again) = pick(&app, &admin, PHONE, &request.id, right).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    again["expires_in"] = claimed["expires_in"].clone();
+    assert_eq!(claimed, again);
+
+    // Claimed: off the list, and not for anyone else to pick.
     assert_eq!(
         nearby(&app, &guest, PHONE, None).await["requests"],
         json!([])
@@ -716,6 +723,8 @@ async fn the_right_number_claims_like_the_code_does() {
         decide(&app, Some(&admin), &request.id, "approve").await.0,
         StatusCode::NO_CONTENT
     );
+    let (status, body) = pick(&app, &admin, PHONE, &request.id, right).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "already answered: {body}");
     let (_, body) = poll(&app, &request.id, &request.secret).await;
     assert_eq!(body["status"], "approved");
 }
