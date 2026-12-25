@@ -106,15 +106,14 @@ fn render_nodes(directory: &Path) -> std::io::Result<Vec<PathBuf>> {
 #[cfg(target_os = "linux")]
 fn confine_vulkan_child(
     command: &mut tokio::process::Command,
+    class: plurx_core::process::ChildClass,
     shader_cache: Option<&Path>,
 ) -> std::io::Result<()> {
-    // Registered here, ahead of the restriction, because afterwards the child
-    // cannot open its own oom_score_adj for writing. The launcher registers it
-    // again; that open is refused with EACCES and skipped without a report,
-    // and its nice and I/O calls repeat these values. This holds while every
-    // recognizer run is background work: a launcher class that differed could
-    // not take effect on nice or oom_score_adj.
-    plurx_core::process::priority::apply(command, plurx_core::process::ChildClass::Background);
+    // Registered here with the launcher's class, ahead of the restriction,
+    // because afterwards the child cannot open its own oom_score_adj for
+    // writing. The launcher registers the same values again; that open is
+    // refused with EACCES and skipped without a report.
+    plurx_core::process::priority::apply(command, class);
     let nodes = render_nodes(Path::new("/dev/dri"))?;
     let mut files = vec![Path::new("/dev/null")];
     files.extend(nodes.iter().map(PathBuf::as_path));
@@ -124,10 +123,12 @@ fn confine_vulkan_child(
 
 /// Close what a GPU child could otherwise write without a file-size limit. On
 /// Linux the Vulkan child's writes are confined by the kernel; where that
-/// cannot be done the command must not run.
+/// cannot be done the command must not run. `class` is the one the command
+/// will be launched with.
 pub(crate) fn seal_gpu_child(
     command: &mut tokio::process::Command,
     device: RecognizerDevice,
+    class: plurx_core::process::ChildClass,
     shader_cache: Option<&Path>,
 ) -> std::io::Result<()> {
     command.current_dir(GPU_CHILD_DIRECTORY);
@@ -148,12 +149,15 @@ pub(crate) fn seal_gpu_child(
         });
     }
     #[cfg(target_os = "linux")]
-    if device == RecognizerDevice::Vulkan {
-        confine_vulkan_child(command, shader_cache)
-            .inspect_err(|error| tracing::warn!(%error, "cannot confine the GPU speech child"))?;
+    match device {
+        RecognizerDevice::Vulkan => confine_vulkan_child(command, class, shader_cache)
+            .inspect_err(|error| tracing::warn!(%error, "cannot confine the GPU speech child"))?,
+        // The CPU child has its file-size limit instead, and there is no
+        // Metal on Linux.
+        RecognizerDevice::Cpu | RecognizerDevice::Metal => {}
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = (device, shader_cache);
+    let _ = (device, class, shader_cache);
     Ok(())
 }
 
@@ -217,7 +221,13 @@ mod tests {
             // when a redirection on one fails.
             "pwd -P; ulimit -c; true 2>/dev/null >created || echo refused",
         ]);
-        seal_gpu_child(&mut command, RecognizerDevice::Metal, None).expect("sealed");
+        seal_gpu_child(
+            &mut command,
+            RecognizerDevice::Metal,
+            plurx_core::process::ChildClass::Background,
+            None,
+        )
+        .expect("sealed");
         let output = command.output().await.expect("child");
         assert_eq!(
             String::from_utf8_lossy(&output.stdout),
@@ -241,9 +251,9 @@ mod tests {
         );
     }
 
-    /// Kernel enforcement: needs Landlock ABI 3 on the machine running it.
     #[cfg(target_os = "linux")]
     #[tokio::test]
+    #[ignore = "requires Landlock ABI3; run explicitly with --ignored"]
     async fn a_sealed_vulkan_child_writes_its_shader_cache_and_nothing_else() {
         let root = crate::test_tempdir().expect("root");
         let cache = root.path().join("cache");
@@ -256,12 +266,19 @@ mod tests {
              true 2>/dev/null > \"$O\" || echo refused\n\
              /bin/cat /proc/self/oom_score_adj",
         ]);
-        seal_gpu_child(&mut command, RecognizerDevice::Vulkan, Some(&cache)).expect("sealed");
+        let work = plurx_core::process::ChildWork::background("sealed child test");
+        seal_gpu_child(
+            &mut command,
+            RecognizerDevice::Vulkan,
+            work.class,
+            Some(&cache),
+        )
+        .expect("sealed");
         let output = plurx_core::process::bounded::output_command_bundle_env(
             &mut command,
             std::time::Duration::from_secs(30),
             4096,
-            plurx_core::process::ChildWork::background("sealed child test"),
+            work,
             &[
                 ("C".into(), cache.into()),
                 ("O".into(), outside.clone().into()),
@@ -277,8 +294,9 @@ mod tests {
         assert!(!outside.exists());
     }
 
-    /// The packaging self-test runs engines as the daemon does; its copy of
-    /// the child contract is this text.
+    /// The packaging self-test runs engines with the daemon's limits and
+    /// environment, without the write allow-list; its copy of that part of the
+    /// child contract is this text.
     #[test]
     fn the_packaging_self_test_uses_the_daemons_child_contract() {
         let script = include_str!("../../../../scripts/subtitle-engine-self-test");

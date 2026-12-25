@@ -685,20 +685,21 @@ mod local {
         };
         let engines = inspect_engines_at(path).await?;
         #[cfg(target_os = "linux")]
-        let engines = confinable_engines(engines);
+        let engines =
+            confinable_engines(engines, plurx_core::process::write_confinement_available());
         Ok(engines)
     }
 
     /// A Vulkan child runs only with its writes confined. A node whose kernel
     /// cannot do that has no GPU engine, and readiness says so.
-    #[cfg(target_os = "linux")]
-    fn confinable_engines(mut engines: Engines) -> Engines {
+    #[cfg(any(target_os = "linux", test))]
+    fn confinable_engines(mut engines: Engines, confinement: std::io::Result<()>) -> Engines {
         let vulkan = engines
             .accelerated
             .as_ref()
             .is_some_and(|engine| engine.device == RecognizerDevice::Vulkan);
         if vulkan {
-            if let Err(error) = plurx_core::process::write_confinement_available() {
+            if let Err(error) = confinement {
                 tracing::debug!(%error, "not using the packaged GPU speech engine");
                 engines.accelerated = None;
                 engines.accelerated_unavailable = Some("gpu_write_confinement_unavailable".into());
@@ -1339,6 +1340,66 @@ mod local {
         async fn inspect_engine_at(path: PathBuf) -> Result<Engine, String> {
             let engines = inspect_engines_at(path).await?;
             Ok(engines.accelerated.unwrap_or(engines.cpu))
+        }
+
+        fn packaged(accelerated: RecognizerDevice) -> Engines {
+            let engine = |device| {
+                let file = std::fs::File::open(std::env::current_exe().expect("test binary"))
+                    .expect("open");
+                let identity = plurx_core::fs_secure::local_file_identity(&file).expect("identity");
+                Engine {
+                    device,
+                    handle: file.try_clone().expect("handle"),
+                    path: PathBuf::from("engine"),
+                    binary_sha256: String::new(),
+                    adapter_contract: String::new(),
+                    platform: String::new(),
+                    identity,
+                    self_test_handle: file,
+                    self_test_identity: identity,
+                    self_test_sha256: String::new(),
+                }
+            };
+            Engines {
+                cpu: engine(RecognizerDevice::Cpu),
+                accelerated: Some(engine(accelerated)),
+                accelerated_unavailable: None,
+            }
+        }
+
+        fn no_confinement() -> std::io::Result<()> {
+            Err(std::io::ErrorKind::Unsupported.into())
+        }
+
+        #[test]
+        fn a_vulkan_engine_is_dropped_where_its_writes_cannot_be_confined() {
+            let engines = confinable_engines(packaged(RecognizerDevice::Vulkan), no_confinement());
+            assert!(engines.accelerated.is_none());
+            assert_eq!(
+                engines.accelerated_unavailable.as_deref(),
+                Some("gpu_write_confinement_unavailable")
+            );
+            assert_eq!(engines.cpu.device, RecognizerDevice::Cpu);
+        }
+
+        #[test]
+        fn a_vulkan_engine_stays_where_its_writes_can_be_confined() {
+            let engines = confinable_engines(packaged(RecognizerDevice::Vulkan), Ok(()));
+            assert_eq!(
+                engines.accelerated.map(|engine| engine.device),
+                Some(RecognizerDevice::Vulkan)
+            );
+            assert_eq!(engines.accelerated_unavailable, None);
+        }
+
+        #[test]
+        fn another_engine_does_not_depend_on_write_confinement() {
+            let engines = confinable_engines(packaged(RecognizerDevice::Metal), no_confinement());
+            assert_eq!(
+                engines.accelerated.map(|engine| engine.device),
+                Some(RecognizerDevice::Metal)
+            );
+            assert_eq!(engines.accelerated_unavailable, None);
         }
 
         #[cfg(target_arch = "x86_64")]

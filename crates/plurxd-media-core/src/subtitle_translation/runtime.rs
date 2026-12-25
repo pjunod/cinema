@@ -416,6 +416,12 @@ async fn phase(
     }
 }
 
+/// What every child [`child_output_on`] launches is, and so what a sealed GPU
+/// child registers before its confinement.
+#[cfg(unix)]
+const CHILD_WORK: plurx_core::process::ChildWork =
+    plurx_core::process::ChildWork::background("progressive subtitle translation");
+
 #[cfg(unix)]
 async fn child_output(
     command: &mut tokio::process::Command,
@@ -441,7 +447,7 @@ async fn child_output_on(
         command,
         wall,
         limit,
-        plurx_core::process::ChildWork::background("progressive subtitle translation"),
+        CHILD_WORK,
         &device.environment(shader_cache),
     )
     .await
@@ -1626,15 +1632,20 @@ pub(crate) async fn detect_spoken_language(
         command.args(engine.device.arguments());
         configure_recognizer(&mut command, &decoded, &model, engine, vad.as_ref())?;
         if engine.device.captions_on_stdout() {
-            recognizer_child::seal_gpu_child(&mut command, engine.device, shader_cache.as_deref())
-                .map_err(|_| {
-                    execution.translation.attempt_error(
-                        engine,
-                        &spec.id,
-                        &job_id,
-                        super::recognizer_stage_error(engine.device, failure("inference_failed")),
-                    )
-                })?;
+            recognizer_child::seal_gpu_child(
+                &mut command,
+                engine.device,
+                CHILD_WORK.class,
+                shader_cache.as_deref(),
+            )
+            .map_err(|_| {
+                execution.translation.attempt_error(
+                    engine,
+                    &spec.id,
+                    &job_id,
+                    super::recognizer_stage_error(engine.device, failure("inference_failed")),
+                )
+            })?;
         }
         let output = language_probe_result(
             child_output_on(
@@ -1827,6 +1838,7 @@ async fn infer_window(
                 recognizer_child::seal_gpu_child(
                     &mut whisper,
                     engine.device,
+                    CHILD_WORK.class,
                     shader_cache.as_deref(),
                 )
                 .map_err(|_| failure("inference_failed"))?;

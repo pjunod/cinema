@@ -1168,15 +1168,21 @@ async fn pipeline(input: Pipeline<'_>) -> Result<String, StoreError> {
     }
     // The recognizer stage: the child and the captions it leaves behind.
     // Whatever goes wrong in here on a GPU engine is that engine's failure.
+    let work = plurx_core::process::ChildWork::background("subtitle transcription whisper.cpp");
     let captions = async {
         if device.captions_on_stdout() {
-            recognizer_child::seal_gpu_child(&mut whisper, device, shader_cache.as_deref())
-                .map_err(|error| {
-                    input.failure(
-                        "inference_failed",
-                        &format!("GPU transcription child cannot be confined: {error}"),
-                    )
-                })?;
+            recognizer_child::seal_gpu_child(
+                &mut whisper,
+                device,
+                work.class,
+                shader_cache.as_deref(),
+            )
+            .map_err(|error| {
+                input.failure(
+                    "inference_failed",
+                    &format!("GPU transcription child cannot be confined: {error}"),
+                )
+            })?;
         }
         let spawned = std::time::Instant::now();
         let output = pipeline_output(
@@ -1189,7 +1195,7 @@ async fn pipeline(input: Pipeline<'_>) -> Result<String, StoreError> {
             },
             // One past the bound: the pipe drops the rest without saying so.
             RECOGNIZER_CAPTION_BYTES + 1,
-            plurx_core::process::ChildWork::background("subtitle transcription whisper.cpp"),
+            work,
             shader_cache.as_deref(),
         )
         .await

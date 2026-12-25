@@ -187,8 +187,8 @@ mod write_tests {
         require_write_abi(3).expect("truncate is handled");
     }
 
-    /// Kernel enforcement: needs Landlock ABI 3 on the machine running it.
     #[test]
+    #[ignore = "requires Landlock ABI3; run explicitly with --ignored"]
     fn a_confined_child_writes_only_what_it_was_granted() {
         let root = crate::test_tempdir().expect("root");
         let granted = root.path().join("granted");
@@ -205,7 +205,8 @@ mod write_tests {
                 "-c",
                 "set -u\n\
                  ok() { \"$@\" >/dev/null 2>&1 || echo \"refused: $*\"; }\n\
-                 no() { \"$@\" >/dev/null 2>&1 && echo \"allowed: $*\"; }\n\
+                 no() { \"$@\" >/dev/null 2>&1; case $? in 0) echo \"allowed: $*\";; \
+                 127) echo \"missing: $*\";; esac; }\n\
                  ok /bin/mkdir \"$G/sub\"\n\
                  ok /bin/sh -c 'echo a > \"$G/sub/tmp\"'\n\
                  ok /bin/mv \"$G/sub/tmp\" \"$G/sub/entry\"\n\
@@ -224,6 +225,20 @@ mod write_tests {
             ]);
         confine_writes(&mut command, &[&granted], &[Path::new("/dev/null")])
             .expect("kernel enforcement");
+        // Every tool above opens for writing first, which `WRITE_FILE` refuses.
+        // `truncate(2)` needs no open, so only the `TRUNCATE` right stops it.
+        let kept = CString::new(outside.join("kept").as_os_str().as_bytes()).expect("path");
+        // SAFETY: raw syscalls on a string built before the fork; no allocation.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::truncate(kept.as_ptr(), 0) == 0
+                    || io::Error::last_os_error().raw_os_error() != Some(libc::EACCES)
+                {
+                    return Err(io::Error::from_raw_os_error(libc::EPERM));
+                }
+                Ok(())
+            });
+        }
         let output = command.output().expect("confined child");
         assert_eq!(String::from_utf8_lossy(&output.stdout), "done\n");
         assert_eq!(
@@ -233,6 +248,7 @@ mod write_tests {
     }
 
     #[test]
+    #[ignore = "requires Landlock ABI3; run explicitly with --ignored"]
     fn a_grant_that_cannot_be_made_fails_the_spawn() {
         let root = crate::test_tempdir().expect("root");
         let mut command = std::process::Command::new("/bin/sh");
