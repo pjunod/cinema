@@ -6095,21 +6095,14 @@ row in place as history, so without that rule the repaired file would still be
 offered tomorrow and every later press would re-force a library that is already
 indexed. "Nothing left to reopen" is the healthy answer, not an error.
 
+**Failures that cannot run again are left out**; see
+[which ones, and what stops a call](features/JOB-SERVICE.md#failures-that-cannot-run-again).
+
 The generic bulk action excludes **forced generations** on purpose:
 a forced request is somebody's deliberate one-off, not a queue fault to repair.
 The revisioned selected-video repair described below has a separate candidate
 model and can report standalone cluster jobs without folding them into this
 generic request-history action.
-
-The response says what stopped it. `skipped_unavailable` counts rows whose
-successor could not be created: the file changed underneath the request, so its
-identity is no longer reachable and discovery owns it now, or another actor
-inserted a successor between this call's read and its write.
-`stopped_at_headroom` means the active-request table was close enough to its
-4,096-row ceiling that continuing would have started refusing *every other*
-producer — discovery, playback's foreground enqueue, your own single-row Retry —
-so the call stopped early; run it again once the queue has drained.
-`scan_truncated` means more is reopenable than one call reads, so run it again.
 
 A reopen into a paused queue is refused (`409`) rather than silently piling up
 work nothing will claim.
