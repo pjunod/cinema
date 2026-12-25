@@ -67,6 +67,45 @@ data class User(
 @Serializable
 data class LoginResp(val token: String, val user: User)
 
+/* Sign in a new device from a signed-in one (docs/features/DEVICE-SIGN-IN.md). */
+
+/** `device` has no default so that it is always encoded. */
+@Serializable
+data class DeviceSignInStartReq(val device: String)
+
+@Serializable
+data class DeviceSignInStart(
+    val id: String,
+    val code: String,
+    val secret: String,
+    val expires_in: Long,
+    val interval: Long = 2,
+)
+
+@Serializable
+data class DeviceSignInPollReq(val secret: String)
+
+/** `token` and `user` arrive once, with `status == "approved"`. */
+@Serializable
+data class DeviceSignInPoll(
+    val status: String,
+    val expires_in: Long? = null,
+    val token: String? = null,
+    val user: User? = null,
+)
+
+@Serializable
+data class DeviceSignInClaimReq(val code: String)
+
+@Serializable
+data class DeviceSignInClaim(
+    val id: String,
+    val device: String = "",
+    val address: String = "",
+    val same_network: Boolean = false,
+    val expires_in: Long = 0,
+)
+
 /**
  * `GET /api/v1/features` — which optional sections the server has switched
  * on, readable by any signed-in user (the switches themselves live in the
