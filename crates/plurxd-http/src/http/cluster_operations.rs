@@ -341,28 +341,28 @@ pub(crate) async fn collect_aggregate(
     )
     .await?;
     let local =
-        crate::media_pool::local_snapshot(&crate::media_pool::MediaPoolDeps::from(state)).await;
+        crate::media_pool::local_placement_refusal(&crate::media_pool::MediaPoolDeps::from(state));
     let peers = state.media_pool.placement_owner_reasons().await;
-    annotate_placement(&mut aggregate, &state.node_id, &local, &peers);
+    annotate_placement(&mut aggregate, &state.node_id, local, &peers);
     Ok(aggregate)
 }
 
 /// Placement eligibility per node, from the ingress's own cache: the local
-/// node from its live snapshot, a peer from its cached advertisement. A peer
+/// node from its live, Store-free refusal, a peer from its cached advertisement. A peer
 /// with no cached snapshot is ineligible, and the reason says whether its
 /// self-reported media protocol differs from ours — the cache only ever
 /// holds exact-protocol snapshots, so a skewed peer is simply absent there.
 fn annotate_placement(
     aggregate: &mut ClusterOperationsAggregate,
     local_node_id: &str,
-    local: &crate::media_pool::MediaNodeSnapshot,
+    local: Option<&'static str>,
     peers: &BTreeMap<String, Option<&'static str>>,
 ) {
     let local_protocol = crate::media_pool::PROTOCOL_VERSION;
     for node in &mut aggregate.nodes {
         let node_id = node.membership.node_id.as_str();
         let reason = if node_id == local_node_id {
-            crate::media_pool::placement_refusal(local).map(str::to_owned)
+            local.map(str::to_owned)
         } else {
             match peers.get(node_id) {
                 Some(reason) => reason.map(str::to_owned),
@@ -1435,9 +1435,11 @@ async fn local_snapshot(state: &AppState) -> ClusterNodeOperationsStatus {
         media: media_drain_status(active_sessions, owned_work, drain),
         workers: state.peer_status_cache.cached_local_workers().map(Box::new),
         admission: crate::cluster_feature_facts::local_admission(state),
-        refusing_features: crate::cluster_features::refusing_features(
-            &crate::cluster_feature_facts::local_features(state).await,
-        ),
+        // From the sampled toggles: reading them here would make this
+        // Store-free answer wait for a quorum.
+        refusing_features: crate::cluster_feature_facts::cached_local_features(state)
+            .map(|local| crate::cluster_features::refusing_features(&local))
+            .unwrap_or_default(),
     }
 }
 
@@ -1758,6 +1760,10 @@ impl MembershipStatusCache {
 pub(crate) struct PeerStatusCache {
     inner: std::sync::Arc<tokio::sync::Mutex<Option<CachedPeerStatuses>>>,
     local_workers: std::sync::Arc<std::sync::RwLock<Option<CachedLocalWorkers>>>,
+    /// This node's last sampled feature toggles; no expiry, see
+    /// `cluster_feature_facts::background_loop`.
+    feature_toggles:
+        std::sync::Arc<std::sync::RwLock<Option<crate::cluster_features::LocalFeatureInputs>>>,
 }
 
 #[derive(Clone)]
@@ -1788,6 +1794,23 @@ impl From<BTreeMap<String, PeerStatusOutcome>> for PeerStatusCacheRead {
 }
 
 impl PeerStatusCache {
+    pub(crate) fn feature_toggles(&self) -> Option<crate::cluster_features::LocalFeatureInputs> {
+        self.feature_toggles
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) fn store_feature_toggles(
+        &self,
+        toggles: crate::cluster_features::LocalFeatureInputs,
+    ) {
+        *self
+            .feature_toggles
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(toggles);
+    }
+
     fn cached_local_workers(&self) -> Option<super::internal_activity::ActivityWorkers> {
         self.local_workers
             .read()

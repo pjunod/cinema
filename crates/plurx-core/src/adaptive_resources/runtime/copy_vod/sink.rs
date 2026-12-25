@@ -42,6 +42,7 @@ pub(in crate::adaptive_resources) struct CopySink {
     received_video: Option<ReceivedVideo>,
     playlist_capacity: usize,
     published_seconds: f64,
+    picture_lead_ms: u32,
     started: bool,
     #[cfg(all(test, feature = "fixtures"))]
     fixture_panic_next_publication: bool,
@@ -91,6 +92,7 @@ impl CopySink {
             .ok()?
             .checked_mul(MAX_PLAYLIST_ENTRY_BYTES)?
             .checked_add(fmp4::playlist_header(limits.target_seconds).len())?
+            .checked_add(fmp4::MAX_PICTURE_LEAD_LINE_BYTES)?
             .checked_add("#EXT-X-ENDLIST\n".len())
     }
     pub(in crate::adaptive_resources::runtime) fn requested_memory_bytes(
@@ -323,6 +325,7 @@ impl CopySink {
 
     fn playlist(&self, end: bool) -> io::Result<String> {
         let mut text = fmp4::playlist_header(self.target_seconds);
+        text.push_str(&fmp4::picture_lead_line(self.picture_lead_ms));
         let end_bytes = if end { "#EXT-X-ENDLIST\n" } else { "" };
         text.try_reserve(self.entries.len() + end_bytes.len())
             .map_err(io::Error::other)?;
@@ -379,6 +382,7 @@ impl PreparedCopySink {
             received_video: None,
             playlist_capacity: self.playlist_capacity,
             published_seconds: 0.0,
+            picture_lead_ms: 0,
             started: false,
             #[cfg(all(test, feature = "fixtures"))]
             fixture_panic_next_publication: false,
@@ -389,6 +393,10 @@ impl PreparedCopySink {
 impl CopyPublicationSink for CopySink {
     fn max_segment_bytes(&self) -> usize {
         self.max_payload_bytes
+    }
+
+    fn set_picture_lead(&mut self, lead_ms: u32) {
+        self.picture_lead_ms = lead_ms;
     }
 
     async fn torn_down(&self) -> bool {

@@ -99,6 +99,13 @@ test = "crates/plurxd-http/src/http/stream/tests.rs"
 test_anchor = "minimal_hvcc_hvc1_only_requires_hls"
 
 [[decisions]]
+id = "server.audio-sample-entry"
+source = "crates/plurx-core/src/domain.rs"
+source_anchor = "pub fn sample_entry_contradiction("
+test = "crates/plurx-core/src/playback/tests.rs"
+test_anchor = "an_ac3_labelled_eac3_track_is_copied_instead_of_direct_played"
+
+[[decisions]]
 id = "server.selected-audio-compatibility"
 source = "crates/plurxd-http/src/http/stream.rs"
 source_anchor = "fn set_selected_audio_default("

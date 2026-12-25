@@ -5246,21 +5246,12 @@ impl MediaSessionCoordinator {
         )
     }
 
-    /// The peer transport for one forwarded request. `session` names the shared
-    /// session whose custody the owner may register the connection under; a
-    /// request that registers none shares the general pool.
-    fn forward_transport(&self, session: Option<&str>) -> PeerTransport {
-        session.map_or_else(
-            || self.transport.clone(),
-            |session| self.transport.for_session(session),
-        )
-    }
-
     /// Shared receiver bytes retain the existing authenticated streaming driver.
+    /// `incarnation` is the assignment that registers the connection.
     pub async fn receiver_forward_stream(
         &self,
         owner_node_id: &str,
-        session: &str,
+        incarnation: uuid::Uuid,
         body: Vec<u8>,
         deadline: tokio::time::Instant,
     ) -> Result<reqwest::Response, PeerTransportError> {
@@ -5268,7 +5259,8 @@ impl MediaSessionCoordinator {
             return Err(PeerTransportError::InvalidResponse);
         }
         let base = self.peer_base(owner_node_id, deadline).await?;
-        self.forward_transport(Some(session))
+        self.transport
+            .for_custody(incarnation)
             .request_stream(
                 owner_node_id,
                 &base,
@@ -5282,10 +5274,11 @@ impl MediaSessionCoordinator {
     }
 
     /// Only the named receiver control/custody operations use signed replies.
+    /// `custody` names the assignment when the owner registers the connection.
     pub async fn receiver_forward_bounded(
         &self,
         owner_node_id: &str,
-        session: Option<&str>,
+        custody: Option<uuid::Uuid>,
         path: &'static str,
         body: Vec<u8>,
         deadline: tokio::time::Instant,
@@ -5301,7 +5294,7 @@ impl MediaSessionCoordinator {
             return Err(PeerTransportError::InvalidResponse);
         }
         let base = self.peer_base(owner_node_id, deadline).await?;
-        self.forward_transport(session)
+        self.transport_for(custody)
             .request(
                 owner_node_id,
                 &base,
@@ -5316,10 +5309,11 @@ impl MediaSessionCoordinator {
     }
 
     /// Source body relay: keep byte backpressure and accepted-writer custody.
+    /// `incarnation` is the assignment that registers the connection.
     pub async fn source_forward_stream(
         &self,
         owner_node_id: &str,
-        session: &str,
+        incarnation: uuid::Uuid,
         body: Vec<u8>,
         deadline: tokio::time::Instant,
     ) -> Result<reqwest::Response, PeerTransportError> {
@@ -5327,7 +5321,8 @@ impl MediaSessionCoordinator {
             return Err(PeerTransportError::InvalidResponse);
         }
         let base = self.peer_base(owner_node_id, deadline).await?;
-        self.forward_transport(Some(session))
+        self.transport
+            .for_custody(incarnation)
             .request_stream(
                 owner_node_id,
                 &base,
@@ -5341,10 +5336,11 @@ impl MediaSessionCoordinator {
     }
 
     /// Bounded Source control and custody answers authenticate status/body too.
+    /// `custody` names the assignment when the owner registers the connection.
     pub async fn source_forward_bounded(
         &self,
         owner_node_id: &str,
-        session: Option<&str>,
+        custody: Option<uuid::Uuid>,
         path: &'static str,
         body: Vec<u8>,
         deadline: tokio::time::Instant,
@@ -5379,7 +5375,7 @@ impl MediaSessionCoordinator {
                 )
                 .await;
         }
-        self.forward_transport(session)
+        self.transport_for(custody)
             .request(
                 owner_node_id,
                 &base,
@@ -5391,6 +5387,13 @@ impl MediaSessionCoordinator {
                 auth,
             )
             .await
+    }
+
+    fn transport_for(&self, custody: Option<uuid::Uuid>) -> PeerTransport {
+        custody.map_or_else(
+            || self.transport.clone(),
+            |incarnation| self.transport.for_custody(incarnation),
+        )
     }
 
     pub async fn start_remote(

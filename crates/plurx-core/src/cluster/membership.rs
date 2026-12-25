@@ -2206,79 +2206,84 @@ const PEER_CONNECT_TIMEOUT: Duration = crate::cluster::timing::membership::PEER_
 /// longer than the server's close, so it is set here, with margin.
 const PEER_POOL_IDLE_TIMEOUT: Duration = crate::cluster::timing::membership::PEER_POOL_IDLE_TIMEOUT;
 
-/// The shared pooled HTTP client for `PeerTransport` requests between this node
-/// and its peers. Requests a peer may hold under one playback session's custody
-/// use that session's own pool instead ([`SessionHttpClients`]). (The
-/// short-lived clients this module builds for the Hiqlite management API are a
-/// different listener and are not pooled here.)
+/// The one pooled HTTP client for `PeerTransport` requests between this node
+/// and its peers. (The short-lived clients this module builds for the Hiqlite
+/// management API are a different listener and are not pooled here.)
 ///
 /// The membership manager owns it because every peer request is made on the
 /// manager's behalf, and every clone of the manager shares it. A client built
 /// per caller is a connection pool per caller: nothing is reused, and each
 /// request pays a fresh TCP and TLS handshake.
+///
+/// Requests that register their connection with a playback assignment are the
+/// one exception, and use [`PeerHttpClient::custody_lane`].
 #[derive(Clone)]
-pub struct PeerHttpClient(Result<reqwest::Client, String>);
+pub struct PeerHttpClient {
+    shared: Result<reqwest::Client, String>,
+    custody: Arc<Mutex<BTreeMap<uuid::Uuid, CustodyLane>>>,
+}
+
+/// The connections of one playback assignment to its owner.
+struct CustodyLane {
+    client: reqwest::Client,
+    used: Instant,
+}
 
 impl PeerHttpClient {
     fn new() -> Self {
-        Self(
-            reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(PEER_CONNECT_TIMEOUT)
-                .pool_idle_timeout(PEER_POOL_IDLE_TIMEOUT)
-                .build()
-                .map_err(|error| error.to_string()),
-        )
-    }
-
-    /// The pooled client, or why it could not be built.
-    pub fn into_result(self) -> Result<reqwest::Client, String> {
-        self.0
-    }
-}
-
-/// How long a session's pool outlives the start of its last request. The pool
-/// itself closes a connection idle for `PEER_POOL_IDLE_TIMEOUT`, so keeping it
-/// holds no socket; the rest is room for requests that take longer than that
-/// to answer, whose connection is worth reusing afterwards.
-const SESSION_HTTP_RETENTION: Duration = PEER_POOL_IDLE_TIMEOUT.saturating_mul(6);
-
-/// One connection pool per shared-playback session this node forwards.
-///
-/// The owner of a shared session registers the connection a forwarded request
-/// arrived on as one of the session's writers, and closes it when the session
-/// retires. On the shared pool that connection would next carry another
-/// session's request, or any other peer call, and retirement would close it
-/// under that request: a healthy peer reported unreachable. Here a session can
-/// only ever close its own connections.
-#[derive(Default)]
-struct SessionHttpClients(std::sync::Mutex<Vec<SessionHttpClient>>);
-
-struct SessionHttpClient {
-    session: String,
-    client: PeerHttpClient,
-    used: std::time::Instant,
-}
-
-impl SessionHttpClients {
-    /// The session's pool, forgotten once no request has started on it for
-    /// [`SESSION_HTTP_RETENTION`]. A request or response still under way owns
-    /// its connection and is not affected.
-    fn client(&self, session: &str) -> PeerHttpClient {
-        let now = std::time::Instant::now();
-        let mut clients = self.0.lock().expect("session peer HTTP pools");
-        clients.retain(|entry| now.duration_since(entry.used) < SESSION_HTTP_RETENTION);
-        if let Some(entry) = clients.iter_mut().find(|entry| entry.session == session) {
-            entry.used = now;
-            return entry.client.clone();
+        Self {
+            shared: Self::pool(),
+            custody: Arc::default(),
         }
-        let client = PeerHttpClient::new();
-        clients.push(SessionHttpClient {
-            session: session.to_owned(),
-            client: client.clone(),
-            used: now,
-        });
-        client
+    }
+
+    fn pool() -> Result<reqwest::Client, String> {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(PEER_CONNECT_TIMEOUT)
+            .pool_idle_timeout(PEER_POOL_IDLE_TIMEOUT)
+            .build()
+            .map_err(|error| error.to_string())
+    }
+
+    /// The shared pool, or why it could not be built.
+    pub fn shared(&self) -> Result<reqwest::Client, String> {
+        self.shared.clone()
+    }
+
+    /// The pool for requests whose connection the owner registers as a writer
+    /// of the assignment `incarnation`.
+    ///
+    /// The owner closes every registered connection when that assignment
+    /// retires, because retirement needs proof that the writers are gone. An
+    /// idle HTTP/1.1 connection closes without notice, so a request already
+    /// written to it is lost. In the shared pool that request could be any
+    /// other viewer's. Here it can only belong to the retired assignment.
+    ///
+    /// A lane unused for the idle timeout holds no idle connection worth
+    /// keeping, so it is dropped on the next lookup. Requests in flight keep
+    /// their own connection.
+    pub fn custody_lane(&self, incarnation: uuid::Uuid) -> Result<reqwest::Client, String> {
+        let now = Instant::now();
+        let mut lanes = self.custody.lock().expect("peer custody lanes");
+        // Refreshed before the sweep: `used` is the last lookup, so a lane whose
+        // last body streamed for longer may still hold a live connection.
+        if let Some(lane) = lanes.get_mut(&incarnation) {
+            lane.used = now;
+        }
+        lanes.retain(|_, lane| now.duration_since(lane.used) < PEER_POOL_IDLE_TIMEOUT);
+        if let Some(lane) = lanes.get(&incarnation) {
+            return Ok(lane.client.clone());
+        }
+        let client = Self::pool()?;
+        lanes.insert(
+            incarnation,
+            CustodyLane {
+                client: client.clone(),
+                used: now,
+            },
+        );
+        Ok(client)
     }
 }
 
@@ -4825,7 +4830,6 @@ pub struct NodeHttpOrigins {
 struct ReplicatedMembership {
     client: FlooredClient,
     peer_http: PeerHttpClient,
-    session_http: SessionHttpClients,
     local_metrics: hiqlite::LocalDbRaftMetrics,
     store: Arc<dyn Store>,
     identity: ClusterIdentity,
@@ -5323,17 +5327,6 @@ impl MembershipManager {
             .map_or_else(PeerHttpClient::new, |inner| inner.peer_http.clone())
     }
 
-    /// The pool for requests a peer may hold under this session's custody.
-    /// Every clone of a replicated manager returns the same pool for a session.
-    #[must_use]
-    pub fn session_http(&self, session: &str) -> PeerHttpClient {
-        self.inner
-            .as_ref()
-            .map_or_else(PeerHttpClient::new, |inner| {
-                inner.session_http.client(session)
-            })
-    }
-
     #[must_use]
     pub fn clock_guard(&self) -> Arc<super::clock::ClusterClockGuard> {
         Arc::clone(&self.clock)
@@ -5754,7 +5747,6 @@ impl MembershipManager {
                     floor: settings_floor,
                 },
                 peer_http: PeerHttpClient::new(),
-                session_http: SessionHttpClients::default(),
                 local_metrics,
                 store,
                 identity,

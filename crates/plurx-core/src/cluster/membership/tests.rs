@@ -1,9 +1,10 @@
-/// Node-to-node HTTP reuses connections only while there is exactly one pool
-/// for what may share one. A client built per call, or per transport, is a
-/// pool per call: the defect the pooled client replaced. So the production
-/// source may build one in four places only: the replicated manager's field,
-/// its per-session pools, and the two fallbacks for a manager with no cluster
-/// and so no peers.
+/// Node-to-node HTTP reuses connections only while there is exactly one pool.
+/// A client built per call, or per transport, is a pool per call: the defect
+/// the pooled client replaced. So the production source may build one in two
+/// places only: the replicated manager's field, and the fallback for a
+/// manager with no cluster and so no peers. That one value also holds the
+/// connections of each playback assignment, one client per assignment, never
+/// per call.
 #[test]
 fn the_peer_http_pool_is_built_once_per_cluster_membership() {
     let source = include_str!("../membership.rs");
@@ -12,10 +13,9 @@ fn the_peer_http_pool_is_built_once_per_cluster_membership() {
         .expect("the test module follows the production code")];
     assert_eq!(
         production.matches("PeerHttpClient::new").count(),
-        4,
-        "PeerHttpClient::new belongs in ReplicatedMembership's initialiser, in \
-         SessionHttpClients::client and in the no-cluster fallbacks of peer_http() \
-         and session_http(), nowhere else: another site is another pool"
+        2,
+        "PeerHttpClient::new belongs in ReplicatedMembership's initialiser and in \
+         peer_http()'s no-cluster fallback, nowhere else: a third site is a second pool"
     );
     assert!(
         production.contains("map_or_else(PeerHttpClient::new, |inner| inner.peer_http.clone())"),
@@ -25,67 +25,94 @@ fn the_peer_http_pool_is_built_once_per_cluster_membership() {
     assert!(production.contains(".connect_timeout(PEER_CONNECT_TIMEOUT)"));
 }
 
-/// A session reuses its own connection and never another session's, so the
-/// peer closing one session's connections cannot reach any other request.
+/// A peer closes an assignment's connections when the assignment retires, and
+/// a request already written to one of them is lost. The peer here loses the
+/// next request on every retired connection, the outcome of that race every
+/// time: only the retired assignment's own lane may be holding one.
 #[tokio::test]
-async fn a_session_pool_reuses_its_own_connection_and_shares_none() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+async fn retiring_one_assignments_connections_loses_no_other_request() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("peer listener");
     let url = format!("http://{}/", listener.local_addr().expect("peer address"));
-    // Each answer names the accepted connection that carried the request.
+    let retired = std::sync::Arc::new(std::sync::Mutex::new(
+        std::collections::BTreeSet::<String>::new(),
+    ));
+    let losing = std::sync::Arc::clone(&retired);
     let peer = tokio::spawn(async move {
-        for connection in 0_u32.. {
-            let (mut stream, _) = listener.accept().await.expect("peer connection");
-            tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
+        for number in 0_u32.. {
+            let (mut stream, _) = listener.accept().await.expect("peer accept");
+            let losing = std::sync::Arc::clone(&losing);
+            connections.spawn(async move {
+                let name = number.to_string();
                 let mut head = Vec::new();
-                while let Ok(byte) = stream.read_u8().await {
-                    head.push(byte);
-                    if head.ends_with(b"\r\n\r\n") {
-                        head.clear();
-                        let body = connection.to_string();
-                        let answer = format!(
-                            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{body}",
-                            body.len()
-                        );
-                        if stream.write_all(answer.as_bytes()).await.is_err() {
-                            return;
-                        }
+                let mut buffer = [0_u8; 1024];
+                while let Ok(read @ 1..) = stream.read(&mut buffer).await {
+                    head.extend_from_slice(&buffer[..read]);
+                    if !head.ends_with(b"\r\n\r\n") {
+                        continue;
+                    }
+                    head.clear();
+                    if losing.lock().expect("retired connections").contains(&name) {
+                        return;
+                    }
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{name}",
+                        name.len()
+                    );
+                    if stream.write_all(reply.as_bytes()).await.is_err() {
+                        return;
                     }
                 }
             });
         }
     });
-    let sessions = super::SessionHttpClients::default();
-    let carried_by = |session: &'static str| {
-        let client = sessions.client(session).into_result().expect("client");
-        let url = url.clone();
-        async move {
-            let answer = client.get(url).send().await.expect("peer answer");
-            answer.text().await.expect("connection number")
-        }
+    // The connection that carried the request, or the transport's error.
+    let call = |client: Result<reqwest::Client, String>| {
+        let request = client.expect("peer client").get(url.as_str());
+        async move { request.send().await?.text().await }
     };
-    let first = carried_by("first").await;
-    let second = carried_by("second").await;
-    assert_ne!(first, second, "two sessions never share a connection");
-    // An HTTP/1.1 connection returns to its pool just after the body is read,
-    // so a request may still miss it: two in a row on one is the reuse.
-    let mut last = first;
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            let next = carried_by("first").await;
-            assert_ne!(next, second, "two sessions never share a connection");
-            if next == last {
-                return;
-            }
-            last = next;
-        }
-    })
-    .await
-    .expect("a session reuses its own connection");
-    assert_ne!(carried_by("second").await, last);
+    let peers = super::PeerHttpClient::new();
+    let (ending, playing) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+
+    let first = call(peers.custody_lane(ending)).await.expect("first call");
+    assert_eq!(
+        call(peers.clone().custody_lane(ending))
+            .await
+            .expect("same assignment"),
+        first,
+        "an assignment reuses its own connection, through any clone"
+    );
+    retired.lock().expect("retired connections").insert(first);
+
+    call(peers.shared()).await.expect("an ordinary peer call");
+    call(peers.custody_lane(playing))
+        .await
+        .expect("another assignment's call");
+    call(peers.custody_lane(ending))
+        .await
+        .expect_err("the retired connection stayed with its own assignment");
     peer.abort();
+}
+
+#[test]
+fn an_unused_custody_lane_is_dropped_on_the_next_lookup() {
+    let peers = super::PeerHttpClient::new();
+    let (idle, used) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    peers.custody_lane(idle).expect("idle lane");
+    peers
+        .custody
+        .lock()
+        .expect("lanes")
+        .get_mut(&idle)
+        .expect("retained lane")
+        .used -= super::PEER_POOL_IDLE_TIMEOUT;
+    peers.custody_lane(used).expect("used lane");
+    let lanes = peers.custody.lock().expect("lanes");
+    assert_eq!(lanes.keys().copied().collect::<Vec<_>>(), [used]);
 }
 
 #[test]

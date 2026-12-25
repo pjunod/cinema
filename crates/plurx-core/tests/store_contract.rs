@@ -616,6 +616,8 @@ const MEDIA_METHODS: &[&str] = &[
     "set_file_video_codec_tag",
     "files_missing_field_order",
     "set_file_field_order",
+    "files_with_stored_audio_streams",
+    "set_file_audio_streams",
     "files_missing_luminance",
     "set_file_luminance",
     "files_without_luminance_facts",
@@ -11530,6 +11532,17 @@ async fn separate_sqlite_connections_claim_distinct_pretranscode_rows() {
     assert_distinct_pretranscode_claims_from_separate_handles(stores, "sqlite-separate").await;
 }
 
+/// Whether a bootstrap lost its connection with a request in flight.
+///
+/// The client does not replay such a request because it may have committed.
+/// Only bootstrap may be tried again on it: every schema statement and seed it
+/// writes tolerates an already-committed predecessor.
+#[cfg(feature = "hiqlite-contract-tests")]
+fn bootstrap_outcome_unknown(error: &StoreError) -> bool {
+    matches!(error, StoreError::Database(message)
+        if message.ends_with("outcome unknown and request was not replayed"))
+}
+
 #[cfg(feature = "hiqlite-contract-tests")]
 async fn open_contract_hiqlite_store(cluster: &ContractCluster) -> HiqliteAuthStore {
     let client = Client::remote(
@@ -11549,6 +11562,12 @@ async fn open_contract_hiqlite_store(cluster: &ContractCluster) -> HiqliteAuthSt
                 .await,
         ) {
             ReplicatedOutcome::Ready(store) => return store,
+            ReplicatedOutcome::Fault(error)
+                if attempt < REPLICATED_DEADLINE_ATTEMPTS && bootstrap_outcome_unknown(&error) =>
+            {
+                eprintln!("bootstrap contract store: retrying after {error}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
             ReplicatedOutcome::Fault(error) => panic!("bootstrap contract store: {error}"),
             ReplicatedOutcome::Deadline if attempt < REPLICATED_DEADLINE_ATTEMPTS => {
                 // Bootstrap is intentionally idempotent: every schema statement
@@ -11569,8 +11588,8 @@ async fn open_contract_hiqlite_store(cluster: &ContractCluster) -> HiqliteAuthSt
 /// Bootstrap a deterministic-clock contract store without turning the
 /// production operation timeout into a test-runner scheduling limit.
 ///
-/// The complete bootstrap is idempotent, so an exact replicated deadline may
-/// be retried. Every other store error is the contract's answer and remains
+/// The complete bootstrap is idempotent, so an exact replicated deadline, or a
+/// connection lost with a request in flight, may be retried. Every other store error is the contract's answer and remains
 /// terminal.
 #[cfg(feature = "hiqlite-contract-tests")]
 async fn bootstrap_contract_hiqlite_store_at(
@@ -11589,6 +11608,12 @@ async fn bootstrap_contract_hiqlite_store_at(
             .await,
         ) {
             ReplicatedOutcome::Ready(store) => return store,
+            ReplicatedOutcome::Fault(error)
+                if attempt < REPLICATED_DEADLINE_ATTEMPTS && bootstrap_outcome_unknown(&error) =>
+            {
+                eprintln!("bootstrap fixed-clock contract store: retrying after {error}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
             ReplicatedOutcome::Fault(error) => {
                 panic!("bootstrap fixed-clock contract store: {error}")
             }
@@ -24135,7 +24160,14 @@ fn contract_inventory_matches_every_store_method() {
     // in MEDIA_METHODS, covered on both backends by
     // title_logos_follow_the_current_match_and_are_asked_once. No new trait or
     // supertrait of `Store`.
-    assert_eq!(declared.len(), 710, "review the Store method count");
+    // 710 -> 712: the audio sample-entry backfill on `MediaStore`.
+    // `files_with_stored_audio_streams` pages probed rows with their stored
+    // audio document and `set_file_audio_streams` replaces that document
+    // fenced to the source, the probe snapshot and the document read. Both
+    // are named in `MEDIA_METHODS` and covered on both backends by
+    // `audio_sample_entry_backfill_writes_are_exactly_fenced`.
+    // No new trait or supertrait of `Store`.
+    assert_eq!(declared.len(), 712, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
@@ -25429,6 +25461,236 @@ async fn video_codec_tag_round_trips_and_backfill_updates_are_exactly_fenced() {
             .await
             .unwrap_or_else(|error| panic!("{backend}: second bounded page: {error}"));
         assert_eq!(second.len(), 1, "{backend}: row 257 remains reachable");
+    })
+    .await;
+}
+
+/// The audio sample-entry backfill's page and its write, through the
+/// production page function: a stored probe labels its row, a rescan between
+/// the read and the write wins, and the pass stamps itself complete.
+#[tokio::test]
+async fn audio_sample_entry_backfill_writes_are_exactly_fenced() {
+    use plurx_core::domain::AudioStream;
+
+    for_each_backend(|store, backend| async move {
+        let library = store
+            .create_library(&NewLibrary {
+                name: "Audio sample entries".into(),
+                kind: LibraryKind::Movies,
+                paths: vec!["/audio-entry".into()],
+                anime: false,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: library: {error}"));
+        let item = store
+            .insert_item(&NewItem {
+                library_id: library.id,
+                kind: ItemKind::Movie,
+                parent_id: None,
+                title: "Mislabelled soundtrack".into(),
+                year: Some(2026),
+                season_number: None,
+                episode_number: None,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: item: {error}"));
+        let probe_as = |format: &str, tag: &str| {
+            format!(
+                r#"{{"format":{{"format_name":"{format}"}},"streams":[{{"codec_type":"audio","codec_name":"eac3","channels":8,"codec_tag_string":"{tag}"}}]}}"#
+            )
+        };
+        let probe = |tag: &str| probe_as("mov,mp4,m4a,3gp,3g2,mj2", tag);
+        let unlabelled = || AudioStream {
+            index: 0,
+            codec: "eac3".into(),
+            channels: Some(8),
+            default: true,
+            ..AudioStream::default()
+        };
+        let legacy_raw = |path: &'static str, raw: String| {
+            let store = Arc::clone(&store);
+            async move {
+                store
+                    .upsert_file(
+                        item,
+                        path,
+                        10,
+                        100,
+                        &ProbeResult {
+                            container: Some("mp4".into()),
+                            audio_streams: vec![unlabelled()],
+                            raw_json: Some(raw),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: {path}: {error}"))
+            }
+        };
+        let legacy = |path: &'static str, tag: &'static str| legacy_raw(path, probe(tag));
+        let first = legacy("/audio-entry/first.mp4", "ac-3").await;
+        let replaced = legacy("/audio-entry/replaced.mp4", "ac-3").await;
+        // Never candidates: another container, and a document that is not one.
+        let matroska = legacy_raw(
+            "/audio-entry/remux.mkv",
+            probe_as("matroska,webm", "[0][0][0][0]"),
+        )
+        .await;
+        let broken = legacy_raw("/audio-entry/broken.mp4", "not JSON".to_owned()).await;
+        // A candidate for ever: ISO-BMFF, and its saved probe has no label.
+        let untagged = legacy("/audio-entry/untagged.mp4", "[0][0][0][0]").await;
+        let silent = store
+            .upsert_file(
+                item,
+                "/audio-entry/silent.mp4",
+                10,
+                100,
+                &ProbeResult {
+                    raw_json: Some(probe("ac-3")),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: silent file: {error}"));
+
+        let pending = store
+            .files_with_stored_audio_streams(0, 16)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: list: {error}"));
+        assert_eq!(
+            pending.iter().map(|row| row.id).collect::<Vec<_>>(),
+            vec![first, replaced, untagged],
+            "{backend}: only unlabelled ISO-BMFF rows with audio are walked, not {silent}, \
+             {matroska} or {broken}"
+        );
+        assert_eq!(
+            store
+                .files_with_stored_audio_streams(first, 16)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: second page: {error}"))
+                .len(),
+            2,
+            "{backend}: strictly after the cursor"
+        );
+
+        // A rescan lands between the read and the write of one row.
+        let stale = pending[1].clone();
+        store
+            .upsert_file(
+                item,
+                "/audio-entry/replaced.mp4",
+                11,
+                101,
+                &ProbeResult {
+                    container: Some("mp4".into()),
+                    audio_streams: vec![AudioStream {
+                        sample_entry: Some("ec-3".into()),
+                        ..unlabelled()
+                    }],
+                    raw_json: Some(probe("ec-3")),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: rescan: {error}"));
+        assert!(
+            !store
+                .set_file_audio_streams(&stale, r#"[{"index":0,"codec":"stale"}]"#)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: stale write: {error}")),
+            "{backend}: a stale snapshot cannot overwrite a newer scan"
+        );
+
+        use plurx_core::store::{audio_sample_entry_backfill_page, AudioSampleEntryBackfillCursor};
+        let start = AudioSampleEntryBackfillCursor::default();
+        let walk = |cursor: AudioSampleEntryBackfillCursor| {
+            let store = Arc::clone(&store);
+            async move {
+                audio_sample_entry_backfill_page(store.as_ref(), cursor, 16)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: page: {error}"))
+            }
+        };
+        let page = walk(start).await;
+        assert_eq!(
+            (page.updated, page.unchanged, page.fenced),
+            (1, 1, 0),
+            "{backend}: the rescanned row carries its label and is no longer listed"
+        );
+        assert_eq!(
+            page.cursor,
+            AudioSampleEntryBackfillCursor {
+                after: untagged,
+                pending: true
+            },
+            "{backend}"
+        );
+        assert_eq!(
+            store
+                .files_with_stored_audio_streams(0, 16)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: relist: {error}"))
+                .iter()
+                .map(|row| row.id)
+                .collect::<Vec<_>>(),
+            vec![untagged],
+            "{backend}: a labelled row leaves the list"
+        );
+        let audio = |id: i64| {
+            let store = Arc::clone(&store);
+            async move {
+                store
+                    .get_file(id)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: read: {error}"))
+                    .unwrap_or_else(|| panic!("{backend}: row {id}"))
+                    .audio_streams
+            }
+        };
+        assert_eq!(
+            audio(first).await,
+            vec![AudioStream {
+                sample_entry: Some("ac-3".into()),
+                ..unlabelled()
+            }],
+            "{backend}: only the label is added"
+        );
+        assert_eq!(
+            audio(replaced).await[0].sample_entry.as_deref(),
+            Some("ec-3"),
+            "{backend}"
+        );
+
+        assert!(
+            store
+                .get_setting(plurx_core::store::keys::JOB_AUDIO_SAMPLE_ENTRY_BACKFILL_DONE)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: stamp read: {error}"))
+                .is_none(),
+            "{backend}"
+        );
+        // The pass met work, so its end starts another instead of stamping;
+        // the second meets only the row nothing can label, and completes.
+        let restarted = walk(page.cursor).await;
+        assert!(!restarted.complete, "{backend}");
+        assert_eq!(restarted.cursor, start, "{backend}");
+        let second = walk(start).await;
+        assert_eq!(
+            (second.updated, second.unchanged, second.cursor.pending),
+            (0, 1, false),
+            "{backend}"
+        );
+        let last = walk(second.cursor).await;
+        assert!(last.complete, "{backend}");
+        assert_eq!(
+            store
+                .get_setting(plurx_core::store::keys::JOB_AUDIO_SAMPLE_ENTRY_BACKFILL_DONE)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: stamp read: {error}"))
+                .as_deref(),
+            Some("1"),
+            "{backend}"
+        );
     })
     .await;
 }
@@ -34844,12 +35106,7 @@ async fn settings_contract_runs_through_dyn_store() {
 #[tokio::test]
 async fn clustered_page_read_primitives_have_bounded_client_calls() {
     let _case = HIQLITE_CASE.lock().await;
-    let cluster = ContractCluster::start().await;
-    let store = open_contract_hiqlite_store(&cluster).await;
-    store
-        .validation_reset_contract_state()
-        .await
-        .expect("reset replicated contract state");
+    let (_cluster, store) = open_empty_backend_contract_store().await;
     let values: Vec<(String, String)> = (0..64)
         .map(|index| (format!("page.setting.{index}"), format!("value-{index}")))
         .collect();

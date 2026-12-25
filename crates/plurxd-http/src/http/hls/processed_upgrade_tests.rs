@@ -763,3 +763,31 @@ fn every_client_that_waits_for_a_runway_starts_rendering_it_early() {
         ));
     }
 }
+
+/// 2026-12-23: an iPhone's first-frame report started its upgrade 6 s before
+/// its first control exchange. Without the lead its successor began 8 s ahead,
+/// and the viewer passed it before the runway was rendered.
+#[test]
+fn an_upgrade_started_before_the_client_is_named_leaves_the_runway_lead() {
+    use super::leaves_private_runway_lead;
+    use crate::playback_control::ClientPlatform;
+    use crate::transcode::Presentation::{Live, Vod};
+
+    assert!(leaves_private_runway_lead(None, Vod, true, false));
+    for platform in [ClientPlatform::Android, ClientPlatform::Apple] {
+        assert!(leaves_private_runway_lead(Some(platform), Vod, true, false));
+    }
+    // A named client that never waits, a native split, a live presentation
+    // and a node that primes nothing keep the ordinary start.
+    for platform in [ClientPlatform::Web, ClientPlatform::Linux] {
+        assert!(!leaves_private_runway_lead(
+            Some(platform),
+            Vod,
+            true,
+            false
+        ));
+    }
+    assert!(!leaves_private_runway_lead(None, Vod, true, true));
+    assert!(!leaves_private_runway_lead(None, Live, true, false));
+    assert!(!leaves_private_runway_lead(None, Vod, false, false));
+}

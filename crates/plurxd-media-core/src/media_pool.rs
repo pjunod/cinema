@@ -67,7 +67,15 @@ pub const OFFERS_PATH: &str = "/internal/v1/media/offers";
 /// Protocol 27 keeps placement and replay on workers that rank measured
 /// JOC ahead of a channel bed for a verified object-capable renderer.
 /// Protocol 28 preserves sub-threshold audio in the last muxed copy segment.
-pub const PROTOCOL_VERSION: i64 = 28;
+/// Protocol 29 offers the lossless FLAC rank only to a sink that declares its
+/// tested `lossless_encode_layouts`. A protocol 28 worker has no such check
+/// and plans FLAC for every claim that decodes FLAC, so rolling back to 28
+/// returns FLAC to untested players (Android, web, iOS).
+/// Protocol 30 ranks the live 7.1.4 object render of TrueHD Atmos above the
+/// lossless bed for a sink that declares `object_render_layouts`. A protocol
+/// 29 worker has neither the rung nor the render stage that feeds its PCM
+/// input, so it must never take a session planned with it.
+pub const PROTOCOL_VERSION: i64 = 30;
 /// The offer contract of every placement except a predicted split copy.
 pub(crate) const OFFER_MUXED: &str = "hls-mpegts-v1";
 /// A predicted split copy: one shared video-only rendition, with every
@@ -4040,12 +4048,42 @@ fn requested_tracks_exist(
 /// still evaluates each request.
 pub fn placement_refusal(snapshot: &MediaNodeSnapshot) -> Option<&'static str> {
     if snapshot.protocol_version != PROTOCOL_VERSION {
-        Some("protocol_mismatch")
-    } else if !admission_permits(snapshot) {
+        return Some("protocol_mismatch");
+    }
+    capability_refusal(
+        admission_permits(snapshot),
+        snapshot.egress_pressure,
+        !snapshot.encoders.is_empty(),
+    )
+}
+
+/// [`placement_refusal`] of this node's own [`local_snapshot`], without
+/// building one. The snapshot also carries the configured encoder limits,
+/// which are Store reads the verdict never looks at, and the cluster status
+/// route has to answer while the Store does not.
+pub fn local_placement_refusal(state: &MediaPoolDeps) -> Option<&'static str> {
+    capability_refusal(
+        local_admission_from(state.resource_runtime.as_deref())
+            .is_none_or(|admission| admission.can_admit),
+        MediaIoPressure::local(state.quality_app()).compatibility_egress_pressure(),
+        !state
+            .transcode
+            .pretranscode_capabilities()
+            .encoder_families
+            .is_empty(),
+    )
+}
+
+fn capability_refusal(
+    can_admit: bool,
+    egress_pressure: PressureBand,
+    has_encoder: bool,
+) -> Option<&'static str> {
+    if !can_admit {
         Some("cannot_admit")
-    } else if snapshot.egress_pressure == PressureBand::Unavailable {
+    } else if egress_pressure == PressureBand::Unavailable {
         Some("egress_unavailable")
-    } else if snapshot.encoders.is_empty() {
+    } else if !has_encoder {
         Some("no_encoder")
     } else {
         None

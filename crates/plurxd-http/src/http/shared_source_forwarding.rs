@@ -828,13 +828,20 @@ fn wire<T: Serialize>(value: &T) -> Result<Vec<u8>, ApiError> {
         .filter(|body| body.len() <= MAX_WIRE_BYTES)
         .ok_or_else(invalid)
 }
-/// `session` is the owner identity the peer may register this connection
-/// under. Its retirement closes the connection, so such a request never
-/// travels on one that other requests share.
+/// A call the owner answers without registering the connection it came on.
 async fn bounded<T: Serialize>(
     state: &AppState,
     owner: &str,
-    session: Option<&str>,
+    path: &'static str,
+    value: &T,
+    deadline: Instant,
+) -> Result<crate::http::peer_transport::PeerResponse, ApiError> {
+    bounded_for(state, owner, None, path, value, deadline).await
+}
+async fn bounded_for<T: Serialize>(
+    state: &AppState,
+    owner: &str,
+    custody: Option<Uuid>,
     path: &'static str,
     value: &T,
     deadline: Instant,
@@ -843,7 +850,7 @@ async fn bounded<T: Serialize>(
         .media_sessions
         .source_forward_bounded(
             owner,
-            session,
+            custody,
             path,
             wire(value)?,
             tokio::time::Instant::from_std(deadline),
@@ -892,7 +899,6 @@ async fn custody(
     let response = bounded(
         state,
         &held.authority.owner_node_id,
-        None,
         path,
         &request,
         deadline,
@@ -1606,7 +1612,6 @@ async fn route(
                 let prepared = bounded(
                     &state,
                     &fresh.candidate_node_id,
-                    None,
                     PREPARE_PATH,
                     &prepare,
                     deadline,
@@ -1698,7 +1703,6 @@ async fn route(
         } else {
             register(&state, &authority, &connection, deadline).await?
         };
-        let registered = ingress.registration_sequence.is_some();
         #[cfg(test)]
         eprintln!("Source forwarding ingress registered; dispatching owner operation");
         trace.at("ingress.owner_dispatch");
@@ -1713,6 +1717,11 @@ async fn route(
             &mut start_refusal_known,
         )
         .await;
+        // The owner registers the connection of every operation but an End or
+        // a cleanup Status, exactly those that carry no registration here.
+        let custody = ingress
+            .registration_sequence
+            .map(|_| authority.incarnation_id);
         let wire = ForwardRequest {
             path: path.clone(),
             canonical_body,
@@ -1728,7 +1737,7 @@ async fn route(
                 .media_sessions
                 .source_forward_stream(
                     &authority.owner_node_id,
-                    authority.owner_identity(),
+                    authority.incarnation_id,
                     self::wire(&wire)?,
                     tokio::time::Instant::from_std(deadline),
                 )
@@ -1736,12 +1745,10 @@ async fn route(
                 .map_err(|_| unavailable())?;
             return stream_response(response, permit, began);
         } else {
-            let response = bounded(
+            let response = bounded_for(
                 &state,
                 &authority.owner_node_id,
-                // The owner registers this connection only for a registered
-                // ingress, and refuses an End that arrives on one it has.
-                registered.then(|| authority.owner_identity()),
+                custody,
                 CONTROL_PATH,
                 &wire,
                 deadline,
@@ -3027,7 +3034,7 @@ pub(super) async fn collect_fresh_location(
             },
         };
         probes.push(async move {
-            let response = bounded(state, &peer.node_id, None, LOCATE_PATH, &wire, deadline)
+            let response = bounded(state, &peer.node_id, LOCATE_PATH, &wire, deadline)
                 .await
                 .ok()?;
             #[cfg(test)]
