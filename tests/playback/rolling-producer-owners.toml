@@ -4794,6 +4794,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 
 [[module_structures]]
 id = "method-spawn"
+# Client ingress origins (2026-12-24): http/cluster.rs +1, the fixture's one joined 8 MiB test thread.
 # No-fork copy root (#2736): deny_process_creation only configures a caller-owned
 # Command (process_group, pre_exec seccomp install); its tests spawn /bin/sh and
 # /bin/sleep, wait them and kill on drop. Nothing detaches or outlives a test.
@@ -5037,6 +5038,7 @@ pattern = "\\.spawn(?:_blocking|_local)?\\s*\\("
 "crates/plurxd-http/src/discovery.rs" = 4
 "crates/plurxd-http/src/http/activity_starts/tests.rs" = 1
 "crates/plurxd-http/src/http/browse.rs" = 1
+"crates/plurxd-http/src/http/cluster.rs" = 1
 "crates/plurxd-http/src/http/cluster_operations.rs" = 1
 "crates/plurxd-http/src/http/cluster_operations/tests.rs" = 1
 "crates/plurxd-http/src/http/hls/preparation.rs" = 1
@@ -7562,6 +7564,7 @@ pattern = "use\\s+tokio::time"
 
 [[module_structures]]
 id = "process-command-construction"
+# Client ingress origins (2026-12-24): http/cluster.rs +1, the test re-runs its own binary once under a fixture node name and waits for it.
 # No-fork copy root (#2736): deny_process_creation only configures a caller-owned
 # Command (process_group, pre_exec seccomp install); its tests spawn /bin/sh and
 # /bin/sleep, wait them and kill on drop. Nothing detaches or outlives a test.
@@ -8116,6 +8119,7 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 "crates/plurxd-app/src/job_manager.rs" = 1
 "crates/plurxd-http/src/background_jobs/daemon_tests.rs" = 1
 "crates/plurxd-http/src/http/chapter_thumbs.rs" = 3
+"crates/plurxd-http/src/http/cluster.rs" = 1
 "crates/plurxd-http/src/http/images.rs" = 1
 "crates/plurxd-http/src/http/images/tests.rs" = 4
 "crates/plurxd-http/src/http/internal_activity.rs" = 1
@@ -8261,6 +8265,7 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 
 [[module_structures]]
 id = "process-capable-launch-method"
+# Client ingress origins (2026-12-24): http/cluster.rs +2, that child's status() wait and the joined thread spawn.
 # No-fork copy root (#2736): deny_process_creation only configures a caller-owned
 # Command (process_group, pre_exec seccomp install); its tests spawn /bin/sh and
 # /bin/sleep, wait them and kill on drop. Nothing detaches or outlives a test.
@@ -8351,6 +8356,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-http/src/http/binge.rs" = 4
 "crates/plurxd-http/src/http/browse.rs" = 2
 "crates/plurxd-http/src/http/chapter_thumbs.rs" = 3
+"crates/plurxd-http/src/http/cluster.rs" = 2
 "crates/plurxd-http/src/http/cluster_operations.rs" = 1
 "crates/plurxd-http/src/http/cluster_operations/tests.rs" = 7
 "crates/plurxd-http/src/http/comingsoon.rs" = 5

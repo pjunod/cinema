@@ -4625,7 +4625,7 @@ Every route is admin unless the row says otherwise. `/cluster/status` and
 | POST/DELETE | `/api/v1/cluster/nodes/{node_id}/maintenance` | admin | Enters and clears the durable maintenance fence on **this** process |
 | POST | `/api/v1/cluster/nodes/{node_id}/intake` | admin | Body `{accepting}`. `false` enters maintenance, `true` leaves it, on the named node: this node runs it itself; another node is asked over the signed `/_internal/v1/activity-intake` exchange and prepares its own fence. Returns that node's roster; refusals keep their code (`maintenance_preflight_unsafe`, `maintenance_resume_unsafe`, …) and sentence. `node_not_found` for a non-member; `409 intake_needs_cluster` on a server that is not a replicated cluster member |
 | POST | `/api/v1/cluster/election` | admin | Forces a leadership change |
-| GET | `/api/v1/cluster/ingress` | bearer | Up to 8 reachable peer **origins** to retry a media capability against |
+| GET | `/api/v1/cluster/ingress` | bearer | Up to 8 client **origins** of this cluster's voters, the answering node first, each with a host name to show |
 | GET | `/api/v1/cluster/media` | admin | Media-pool placement diagnostics |
 | POST | `/api/v1/cluster/media/offers` | admin | Diagnostic placement offers for one file |
 | POST | `/api/v1/cluster/leave` | admin **+ body `node_id` = this backend** | Removes this process from membership, then drains and exits |
@@ -4659,8 +4659,27 @@ pipeline changed so that variant cannot be resolved, it returns conflict; use
 the media detail analysis action to request a new current generation.
 
 `GET /api/v1/cluster/ingress` is the one route here any signed-in user may
-call: it returns reachable peer **origins** a client can retry a media
-capability against, and never node ids, Raft addresses or private ports.
+call. It lists the **origins** a client can reach this cluster through:
+
+```json
+{
+  "node_urls": ["https://media1.lan:32443", "https://media2.lan:32443"],
+  "nodes": [
+    {"url": "https://media1.lan:32443", "label": "lab1"},
+    {"url": "https://media2.lan:32443", "label": "lab2"}
+  ]
+}
+```
+
+`node_urls` and `nodes` are the same list in the same order, at most 8 long.
+The answering node comes first when it is a voter; the rest are the other
+committed voters heard from recently. A learner, a node still joining, and a
+node that publishes no client origin are never listed, and a standalone server
+returns both lists empty. Each `url` is the origin that node publishes for
+clients (`cluster.client_url` in [OPERATIONS.md](OPERATIONS.md)), not the
+address other nodes use. Each `label` is the node's short host name, or the
+origin's host when the node has no name. The answer never carries node ids,
+Raft addresses or private ports.
 
 ### 19.1 Joining
 

@@ -1045,6 +1045,12 @@ const MEMBERSHIP_SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS cluster_node_hostnames (\
          node_id TEXT PRIMARY KEY, \
          hostname TEXT NOT NULL) STRICT",
+    // Where household clients reach this node, unlike `cluster_node_http`,
+    // which peers use. Additive for the same rolling upgrade; a node with
+    // nothing to publish has no row.
+    "CREATE TABLE IF NOT EXISTS cluster_node_client_origin (\
+         node_id TEXT PRIMARY KEY, \
+         origin TEXT NOT NULL) STRICT",
     // Activity HTTP authority is node-specific. Unlike the shared Hiqlite API
     // secret, a removed node's retained private key cannot impersonate a
     // surviving voter. Keys are immutable once published for a node id.
@@ -4759,6 +4765,16 @@ impl FlooredClient {
     }
 }
 
+/// The HTTP origins one node publishes about itself.
+#[derive(Clone, Debug)]
+pub struct NodeHttpOrigins {
+    /// Where other nodes reach it (`cluster.artwork_url`).
+    pub artwork: String,
+    /// Where household clients reach it (`cluster.client_url`); `None`
+    /// publishes nothing, so no client is sent here.
+    pub client: Option<String>,
+}
+
 struct ReplicatedMembership {
     client: FlooredClient,
     peer_http: PeerHttpClient,
@@ -4776,7 +4792,7 @@ struct ReplicatedMembership {
     local: ClusterPeer,
     local_hostname: String,
     bootstrap_http: String,
-    artwork_http: String,
+    http_origins: NodeHttpOrigins,
     secrets: JoinSecrets,
     purpose_master: Mutex<Option<Arc<crate::secrets::CredentialKey>>>,
     source_boot_attempt: Mutex<Option<String>>,
@@ -5391,7 +5407,7 @@ impl MembershipManager {
         identity: ClusterIdentity,
         local: ClusterPeer,
         bootstrap_http: String,
-        artwork_http: String,
+        http_origins: NodeHttpOrigins,
         secrets: JoinSecrets,
         activity_signing_key: ActivitySigningKey,
         activation_marker: ActivationMarker,
@@ -5406,7 +5422,7 @@ impl MembershipManager {
             identity,
             local,
             bootstrap_http,
-            artwork_http,
+            http_origins,
             secrets,
             activity_signing_key,
             activation_marker,
@@ -5431,7 +5447,7 @@ impl MembershipManager {
         identity: ClusterIdentity,
         local: ClusterPeer,
         bootstrap_http: String,
-        artwork_http: String,
+        http_origins: NodeHttpOrigins,
         secrets: JoinSecrets,
         activity_signing_key: ActivitySigningKey,
         activation_marker: ActivationMarker,
@@ -5446,7 +5462,7 @@ impl MembershipManager {
             identity,
             local,
             bootstrap_http,
-            artwork_http,
+            http_origins,
             secrets,
             activity_signing_key,
             activation_marker,
@@ -5605,7 +5621,7 @@ impl MembershipManager {
     ) -> Result<(), MembershipError> {
         let inner = self.replicated_inner()?;
         if inner.role.is_learner() {
-            self.require_membership_schema().await?;
+            self.require_learner_schema().await?;
         } else {
             self.install_membership_schema_only_admitted(Some(original))
                 .await?;
@@ -5624,7 +5640,9 @@ impl MembershipManager {
             .await?;
         self.refresh_activity_public_keys().await?;
         original.revalidate()?;
-        self.publish_http_url_admitted(Some(original)).await
+        self.publish_http_url_admitted(Some(original)).await?;
+        original.revalidate()?;
+        self.publish_client_origin().await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5636,7 +5654,7 @@ impl MembershipManager {
         identity: ClusterIdentity,
         local: ClusterPeer,
         bootstrap_http: String,
-        artwork_http: String,
+        http_origins: NodeHttpOrigins,
         secrets: JoinSecrets,
         activity_signing_key: ActivitySigningKey,
         activation_marker: ActivationMarker,
@@ -5687,7 +5705,7 @@ impl MembershipManager {
                 local,
                 local_hostname,
                 bootstrap_http,
-                artwork_http,
+                http_origins,
                 secrets,
                 purpose_master: Mutex::new(None),
                 source_boot_attempt: Mutex::new(None),
@@ -5755,7 +5773,7 @@ impl MembershipManager {
             // safe. It still has to prove the cluster's membership schema is
             // one it understands, so it takes the read and refuses on a
             // mismatch rather than skipping the question.
-            self.require_membership_schema().await?;
+            self.require_learner_schema().await?;
             self.wait_for_local_membership_schema(
                 inner,
                 tokio::time::Instant::now() + HEARTBEAT_INTERVAL,
@@ -5767,7 +5785,26 @@ impl MembershipManager {
         self.heartbeat().await?;
         self.publish_activity_signing_key().await?;
         self.refresh_activity_public_keys().await?;
-        self.publish_http_url().await
+        self.publish_http_url().await?;
+        self.publish_client_origin().await
+    }
+
+    /// [`Self::require_membership_schema`], and the client-origin table the
+    /// roster reads. Only for a learner: an upgrading voter meets the shared
+    /// check before the point where it installs this table itself.
+    async fn require_learner_schema(&self) -> Result<(), MembershipError> {
+        self.require_membership_schema().await?;
+        let (table, column) = ("cluster_node_client_origin", "origin");
+        if !self.membership_column_exists(table, column).await? {
+            tracing::warn!(
+                table,
+                column,
+                "refusing to start: no voter has installed a membership table this binary \
+                 requires; upgrade a voter first"
+            );
+            return Err(MembershipError::Incompatible);
+        }
+        Ok(())
     }
 
     /// Wait until this replica has applied the membership schema that the
@@ -5841,7 +5878,10 @@ impl MembershipManager {
         // heartbeat as an opaque `no such column: role`, which tells an
         // operator nothing about what to do.
         for column in MEMBERSHIP_ADDITIVE_COLUMNS {
-            if !self.membership_column_exists(column).await? {
+            if !self
+                .membership_column_exists(column.table, column.column)
+                .await?
+            {
                 tracing::warn!(
                     table = column.table,
                     column = column.column,
@@ -5857,7 +5897,8 @@ impl MembershipManager {
     /// Whether one additive membership column is present in replicated SQL.
     async fn membership_column_exists(
         &self,
-        column: &AdditiveColumn,
+        table: &str,
+        column: &str,
     ) -> Result<bool, MembershipError> {
         let inner = self.replicated_inner()?;
         let rows = inner
@@ -5865,7 +5906,7 @@ impl MembershipManager {
             .query_consistent_map::<CountRow, _>(
                 "membership_column_exists",
                 "SELECT COUNT(*) AS count FROM pragma_table_info($1) WHERE name = $2",
-                params!(column.table, column.column),
+                params!(table, column),
             )
             .await?;
         Ok(rows.first().is_some_and(|row| row.count > 0))
@@ -5894,7 +5935,10 @@ impl MembershipManager {
         for _ in 0..3 {
             let mut pending = Vec::new();
             for column in MEMBERSHIP_ADDITIVE_COLUMNS {
-                if !self.membership_column_exists(column).await? {
+                if !self
+                    .membership_column_exists(column.table, column.column)
+                    .await?
+                {
                     pending.push((column.statement.to_owned(), params!()));
                 }
             }
@@ -7673,7 +7717,7 @@ impl MembershipManager {
         &self,
         original: Option<&StartupActivationAdmission>,
     ) -> Result<(), MembershipError> {
-        let artwork_http = self.replicated_inner()?.artwork_http.clone();
+        let artwork_http = self.replicated_inner()?.http_origins.artwork.clone();
         self.publish_http_url_value_admitted(&artwork_http, original)
             .await
     }
@@ -7770,6 +7814,48 @@ impl MembershipManager {
         }
         self.upsert_hostname(&inner.identity.node_id, &inner.local_hostname)
             .await
+    }
+
+    /// Publish where household clients reach this node, or withdraw it. Once
+    /// at startup, like the HTTP URL: every input applies only at a restart.
+    /// A learner publishes too, so a promotion needs no further write; the
+    /// roster rule keeps it from clients until it is a voter.
+    /// Never during pending clock observation, which precedes both this
+    /// node's schema work and its right to be offered to clients.
+    async fn publish_client_origin(&self) -> Result<(), MembershipError> {
+        let inner = self.replicated_inner()?;
+        let node_id = inner.identity.node_id.as_str();
+        match inner.http_origins.client.as_deref() {
+            Some(origin) => {
+                inner
+                    .client
+                    .execute(
+                        "publish_client_origin",
+                        "INSERT INTO cluster_node_client_origin (node_id, origin) \
+                         VALUES ($1, $2) \
+                         ON CONFLICT(node_id) DO UPDATE SET origin = excluded.origin",
+                        params!(node_id, origin),
+                    )
+                    .await?
+            }
+            None => {
+                inner
+                    .client
+                    .execute(
+                        "publish_client_origin",
+                        "DELETE FROM cluster_node_client_origin WHERE node_id = $1",
+                        params!(node_id),
+                    )
+                    .await?
+            }
+        };
+        Ok(())
+    }
+
+    /// The origin this node publishes to household clients, when it has one.
+    #[must_use]
+    pub fn client_origin(&self) -> Option<String> {
+        self.inner.as_deref()?.http_origins.client.clone()
     }
 
     /// Claim the one cluster-wide provider/source repair for an item.
@@ -9161,13 +9247,10 @@ impl MembershipManager {
 
     /// Public HTTP bases for currently reachable peers.
     ///
-    /// Originally node-to-node only, for recovering materialized bytes such as
-    /// artwork. Since the media pool's client failover it is also what
-    /// `GET /api/v1/cluster/ingress` hands to a **signed-in** client, so these
-    /// values are no longer purely internal — an operator's
-    /// `cluster.artwork_url` must name an address a household client can
-    /// actually reach. The ordinary membership status still omits addresses,
-    /// and no unauthenticated route exposes them.
+    /// Node-to-node only, for recovering materialized bytes such as artwork.
+    /// Clients are given `cluster_node_client_origin` instead, through
+    /// `GET /api/v1/cluster/ingress`. The ordinary membership status omits
+    /// addresses, and no unauthenticated route exposes them.
     pub(super) async fn reachable_peer_http_urls(&self) -> Result<Vec<String>, MembershipError> {
         let Some(inner) = self.inner.as_ref() else {
             return Ok(Vec::new());
@@ -14669,6 +14752,7 @@ struct MediaPeerRow {
     raft_id: u64,
     last_seen_at: i64,
     http_base: Option<String>,
+    client_origin: Option<String>,
     bounded_read_ready: bool,
     observed_at: Option<i64>,
 }
@@ -14682,6 +14766,7 @@ impl From<&mut Row<'_>> for MediaPeerRow {
             raft_id: u64::try_from(raft_id).unwrap_or_default(),
             last_seen_at: row.get("last_seen_at"),
             http_base: row.get("public_http_url"),
+            client_origin: row.get("client_origin"),
             bounded_read_ready: row.get("bounded_read_ready"),
             observed_at: row.get("observed_at"),
         }
