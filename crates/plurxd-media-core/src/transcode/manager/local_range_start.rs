@@ -158,14 +158,18 @@ impl TranscodeManager {
         if let Err(reason) = range.physical_fence().await {
             return pending.decline(&reason).await;
         }
-        let media_origin_seconds = media_origin_ms as f64 / 1_000.0;
-        context.media_origin_seconds = media_origin_seconds;
+        // Cues are cut against the media's clock; the session reports the
+        // first picture, as every copy session does.
+        context.media_origin_seconds = media_origin_ms as f64 / 1_000.0;
+        let picture_lead_ms = range.picture_lead_ms();
+        let media_origin_seconds = (media_origin_ms + picture_lead_ms) as f64 / 1_000.0;
         let height = file.height.unwrap_or(0);
         let grade = OutputGrade::Sdr;
         let session = match self
             .build_attached_rolling_session(AttachedRollingSession {
                 backing: RollingBacking::for_local_range(range).await,
                 frozen: FrozenHlsPresentation::new(file.clone(), context, &kind),
+                picture_lead_ms,
                 artifact: None,
                 recovery: Some(recovery),
                 kind,

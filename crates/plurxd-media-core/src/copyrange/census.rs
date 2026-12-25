@@ -159,6 +159,30 @@ pub(crate) fn project_media_origin_ms(
     i64::try_from(millis).map_err(|_| "copy_clock_overflow".into())
 }
 
+/// How long after a playback output's start its first picture is shown, in
+/// milliseconds: the first video sample's presentation time (`av_dts` plus its
+/// composition offset, in `timescale` ticks) past `av_start`, the earliest
+/// decode time over the first fragment's tracks. A native HLS player calls
+/// that picture zero and hls.js that decode time.
+pub(crate) fn picture_lead_ms(
+    av_dts: u64,
+    composition_offset: i64,
+    timescale: u32,
+    av_start: (u64, u32),
+) -> Result<i64, String> {
+    let (start_ticks, start_timescale) = av_start;
+    if timescale == 0 || start_timescale == 0 {
+        return Err("copy_clock_invalid".into());
+    }
+    let (scale, start_scale) = (i128::from(timescale), i128::from(start_timescale));
+    let shown = i128::from(av_dts) + i128::from(composition_offset);
+    let lead = shown * start_scale - i128::from(start_ticks) * scale;
+    let whole = scale * start_scale;
+    // Nearest millisecond; a picture never precedes the output's start.
+    let millis = (lead.max(0) * 1000 + whole / 2) / whole;
+    i64::try_from(millis).map_err(|_| "copy_clock_overflow".into())
+}
+
 fn verify_seek_landing(
     first_dts: SourceTimestamp,
     first_pts: i64,
@@ -616,6 +640,23 @@ mod clock_projection_tests {
                 .expect("head origin"),
             -83
         );
+    }
+    /// Sound from before the picture and the picture's own B-frame delay both
+    /// put the first picture after the output's start.
+    #[test]
+    fn a_ranges_first_picture_is_measured_from_its_earliest_decode_time() {
+        let video = 485_992_500_u64;
+        // Picture alone, shown as it is decoded, then two frames later.
+        assert_eq!(picture_lead_ms(video, 0, 90000, (video, 90000)), Ok(0));
+        assert_eq!(picture_lead_ms(video, 7500, 90000, (video, 90000)), Ok(83));
+        // The audio of the range above, 21 ms before the picture's decode.
+        let audio = (259_194_976, 48000);
+        assert_eq!(picture_lead_ms(video, 0, 90000, audio), Ok(21));
+        assert_eq!(picture_lead_ms(video, 7500, 90000, audio), Ok(105));
+        // A negative offset cannot show the picture before the output.
+        assert_eq!(picture_lead_ms(video, -90, 90000, (video, 90000)), Ok(0));
+        assert!(picture_lead_ms(video, 0, 0, audio).is_err());
+        assert!(picture_lead_ms(video, 0, 90000, (0, 0)).is_err());
     }
     /// A container that starts above zero (an MPEG-TS remux whose first
     /// packet is at 1.4 s, its format start 1.4 s): its head start's output

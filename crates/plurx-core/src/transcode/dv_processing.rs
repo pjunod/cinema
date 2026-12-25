@@ -2317,6 +2317,26 @@ pub fn processed_destination(inputs: &ProcessedDestinationInputs<'_>) -> Process
     }
 }
 
+/// Whether a copy of this source's HDR10 base layer has a processed upgrade to
+/// move to ([`processed_destination`]). Every destination of such a copy needs
+/// the one HDR processing choice, so nothing else about the display matters.
+pub fn base_copy_upgrade_admitted(hdr_processing: bool, catalog: &DolbyVisionFacts) -> bool {
+    matches!(
+        processed_destination(&ProcessedDestinationInputs {
+            preferences: DvPreferences {
+                hdr_processing,
+                ..DvPreferences::default()
+            },
+            display_target_enabled: false,
+            sdr_display: false,
+            copy_preserves_dv: false,
+            copy_converts_dv: false,
+            catalog,
+        }),
+        ProcessedDestination::Admitted(_)
+    )
+}
+
 pub fn resolve_dv_processing(input: &DvResolutionInput) -> Result<DvSelection, DvContractError> {
     resolve_inner(input, false)
 }

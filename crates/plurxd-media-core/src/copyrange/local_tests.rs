@@ -815,7 +815,7 @@ mod engine {
         use plurx_core::transcode::{EncoderCaps, Pipeline};
 
         plurx_core::testfixtures::require_ffmpeg();
-        let fixture = Session::on(&plurx_core::testfixtures::source("clean-cra"), 12_000).await;
+        let fixture = Session::on(&plurx_core::testfixtures::source("closed-gop"), 12_000).await;
         let manager = Arc::new(
             TranscodeManager::new(
                 Arc::clone(&fixture.store),
@@ -855,6 +855,23 @@ mod engine {
             .expect("EVENT playlist");
         assert!(playlist.starts_with(b"#EXTM3U"));
         assert!(!advertised(&playlist).is_empty());
+        // A B-frame head: its first picture is shown after its first decode
+        // time. The session reports that picture and tells hls.js the rest.
+        let lead = String::from_utf8(playlist)
+            .expect("a text playlist")
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("#PLURX-PICTURE-LEAD-MS:")?
+                    .parse::<i64>()
+                    .ok()
+            })
+            .expect("the playlist names the picture lead");
+        assert!((1..=1_000).contains(&lead), "{lead}");
+        assert!(
+            started.media_origin_seconds.abs() <= 0.025,
+            "a head start's first picture is the film's zero: {}",
+            started.media_origin_seconds
+        );
         let payload = fixture
             .work
             .path()

@@ -10,7 +10,8 @@ use super::fragment_index_cluster::{
     new_analysis_request_id_is_valid, valid_subtitle_source_publication,
 };
 use super::fragment_index_cluster::{
-    ANALYSIS_CANONICAL_CTE, ANALYSIS_TERMINAL_IDENTITY_INDEX_SCHEMA, SUBTITLE_BACKFILL_CANDIDATES,
+    ANALYSIS_CANONICAL_CTE, ANALYSIS_HISTORY_COLS, ANALYSIS_HISTORY_PAGE_COLS,
+    ANALYSIS_TERMINAL_IDENTITY_INDEX_SCHEMA, SUBTITLE_BACKFILL_CANDIDATES,
     SUBTITLE_BACKFILL_DIAGNOSTICS, SUBTITLE_BACKFILL_TERMINAL_SETTLE_MS,
 };
 use super::hiqlite::{database_error, validate_sql, HiqliteAuthStore};
@@ -1337,40 +1338,6 @@ impl From<&mut Row<'_>> for LabelRow {
     }
 }
 
-const HISTORY_COLS: &str = "row_key, request_id, job_id, file_id, item_id, title,
-    component, force_rebuild, target_node_id, request_state, job_state, state, disposition,
-    action, owner_node_id, claim_epoch, lease_expires_ms, attempts, not_before_ms, request_error_code,
-    job_error_code, created_at_ms, updated_at_ms, pipeline_version, requested_generation,
-    priority, trigger, cancel_requested, phase, source_size, job_attempt_errors,
-    index_retry_deadline_ms, index_diagnostic_json";
-
-const HISTORY_PAGE_COLS: &str = "COALESCE(page.row_key, '') AS row_key,
-    COALESCE(page.request_id, '') AS request_id, COALESCE(page.job_id, '') AS job_id,
-    COALESCE(page.file_id, 0) AS file_id, COALESCE(page.item_id, 0) AS item_id,
-    COALESCE(page.title, '') AS title, COALESCE(page.component, '') AS component,
-    COALESCE(page.force_rebuild, 0) AS force_rebuild,
-    COALESCE(page.target_node_id, '') AS target_node_id,
-    COALESCE(page.request_state, '') AS request_state,
-    COALESCE(page.job_state, '') AS job_state, COALESCE(page.state, '') AS state,
-    COALESCE(page.disposition, '') AS disposition, COALESCE(page.action, 'none') AS action,
-    COALESCE(page.owner_node_id, '') AS owner_node_id,
-    COALESCE(page.claim_epoch, 0) AS claim_epoch,
-    COALESCE(page.lease_expires_ms, 0) AS lease_expires_ms,
-    COALESCE(page.attempts, 0) AS attempts, COALESCE(page.not_before_ms, 0) AS not_before_ms,
-    COALESCE(page.request_error_code, '') AS request_error_code,
-    COALESCE(page.job_error_code, '') AS job_error_code,
-    COALESCE(page.created_at_ms, 0) AS created_at_ms,
-    COALESCE(page.updated_at_ms, 0) AS updated_at_ms,
-    COALESCE(page.pipeline_version, '') AS pipeline_version,
-    COALESCE(page.requested_generation, '') AS requested_generation,
-    COALESCE(page.priority, '') AS priority, COALESCE(page.trigger, '') AS trigger,
-    COALESCE(page.cancel_requested, 0) AS cancel_requested,
-    COALESCE(page.phase, '') AS phase,
-    COALESCE(page.source_size, 0) AS source_size,
-    COALESCE(page.job_attempt_errors, '') AS job_attempt_errors,
-    COALESCE(page.index_retry_deadline_ms, 0) AS index_retry_deadline_ms,
-    COALESCE(page.index_diagnostic_json, '') AS index_diagnostic_json";
-
 struct HistoryRow(AnalysisHistoryRow, AnalysisHistoryCursor, i64);
 
 impl From<&mut Row<'_>> for HistoryRow {
@@ -1773,6 +1740,26 @@ impl HiqliteAuthStore {
             .first()
             .is_some_and(|row| row.0 != 0);
         if !membership {
+            return Ok(0);
+        }
+        // Every pass asks this, and a removed node almost never has a request
+        // left. Replicating the update regardless would make every node apply
+        // a statement that changes nothing.
+        let owed = self
+            .client()
+            // authority: a removed node's committed request must not be missed through replica lag.
+            .query_consistent_map::<SchemaCountRow, _>(
+                method,
+                "SELECT EXISTS (SELECT 1 FROM analysis_requests
+                   WHERE target_node_id <> '' AND target_node_id IN (
+                     SELECT node_id FROM cluster_nodes WHERE removed_at IS NOT NULL)
+                     AND state IN ('queued', 'running', 'submitted')) AS count",
+                params!(),
+            )
+            .await?
+            .first()
+            .is_some_and(|row| row.0 != 0);
+        if !owed {
             return Ok(0);
         }
         self.retire_analysis_requests_where(
@@ -2234,10 +2221,11 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
                       AND component = $5 AND pipeline_version = $6
                       AND video_identity = $7
                       AND requested_generation = $8 AND target_node_id = $12
-                      -- A coordinator retired as stranded was never worked;
-                      -- it does not use up its generation.
+                      -- A coordinator retired as stranded was never worked, nor
+                      -- was a request replaced under another engine or target;
+                      -- neither uses up its generation.
                       AND NOT (state = 'cancelled'
-                        AND last_error_code = 'coordination_stranded'))
+                        AND last_error_code IN ('coordination_stranded', 'request_reconciled')))
                 ))
              ON CONFLICT DO NOTHING"
                         ),
@@ -2468,6 +2456,7 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
         for _ in 0..8 {
             let capacity =
                 super::fragment_index_cluster::analysis_source_capacity_clause("$3", "$1");
+            let file_turn = super::fragment_index_cluster::analysis_file_turn_clause("$3");
             let viewer = if viewer_only {
                 super::fragment_index_cluster::analysis_live_viewer_clause("$3")
             } else {
@@ -2500,7 +2489,7 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
                             AND state = 'queued' AND not_before_ms <= $3
                             AND ($4 IS NULL OR component <> 'fragment_index' OR pipeline_version = $4)
                             AND pipeline_version NOT LIKE 'coordination-contract:%'
-                            AND {capacity} AND {viewer} AND {exclusion} AND {unpaused}
+                            AND {capacity} AND {file_turn} AND {viewer} AND {exclusion} AND {unpaused}
                           ORDER BY {order} LIMIT 1"
                     ),
                     params!(
@@ -2535,7 +2524,7 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
                         AND {component}
                         AND ($6 IS NULL OR component <> 'fragment_index' OR pipeline_version = $6)
                             AND pipeline_version NOT LIKE 'coordination-contract:%'
-                        AND {capacity} AND {viewer} AND {unpaused}"
+                        AND {capacity} AND {file_turn} AND {viewer} AND {unpaused}"
                             ),
                             params!(
                                 node_id,
@@ -2848,6 +2837,29 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
                 0
             }
         };
+        // Both updates below touch only a submitted request whose job has
+        // finished. They run on every node's serial apply path and visit every
+        // submitted request, so replicate them only when one is due. A job that
+        // finishes after this read is settled by the next pass.
+        let due = self
+            .client()
+            // authority: a committed job completion must not be missed through replica lag.
+            .query_consistent_map::<SchemaCountRow, _>(
+                "settle_analysis_requests",
+                "SELECT EXISTS (SELECT 1 FROM analysis_requests request
+                   JOIN cluster_fragment_index_jobs job
+                     ON job.cache_key = request.result_cache_key
+                    AND job.target_node_id = request.target_node_id
+                  WHERE request.state = 'submitted'
+                    AND job.state IN ('ready', 'failed', 'cancelled')) AS count",
+                params!(),
+            )
+            .await?
+            .first()
+            .is_some_and(|row| row.0 != 0);
+        if !due {
+            return Ok(retired);
+        }
         let results = self
             .client()
             .txn("settle_analysis_requests", vec![
@@ -3048,7 +3060,9 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
         replacement: &NewAnalysisRequest,
         now_ms: i64,
     ) -> Result<bool, StoreError> {
-        use super::fragment_index_cluster::{reconciliation_parameters, ANALYSIS_RECONCILE_SQL};
+        use super::fragment_index_cluster::{
+            reconciliation_applied, reconciliation_parameters, ANALYSIS_RECONCILE_SQL,
+        };
         let (old, new) = reconciliation_parameters(expected, replacement)?;
         let statements: Vec<_> = ANALYSIS_RECONCILE_SQL
             .split("\n-- next\n")
@@ -3061,7 +3075,7 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
             .into_iter()
             .collect::<Result<Vec<_>, _>>()
             .map_err(database_error)?;
-        Ok(counts.last() == Some(&1))
+        Ok(reconciliation_applied(&counts))
     }
 
     async fn retire_stranded_subtitle_requests(
@@ -3782,7 +3796,7 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
                     WHEN state = 'cancelled' THEN 'canceled'
                     ELSE state END || ',') > 0)
              ), page AS (
-               SELECT {HISTORY_COLS}, sort_rank FROM matching
+               SELECT {ANALYSIS_HISTORY_COLS}, sort_rank FROM matching
                 WHERE $5 < 0 OR sort_rank > $5
                    OR (sort_rank = $5 AND updated_at_ms < $6)
                    OR (sort_rank = $5 AND updated_at_ms = $6 AND row_key > $7)
@@ -3791,7 +3805,7 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
              ), totals AS (
                SELECT COUNT(*) AS filtered_total FROM matching
              )
-             SELECT {HISTORY_PAGE_COLS}, COALESCE(page.sort_rank, -1) AS sort_rank,
+             SELECT {ANALYSIS_HISTORY_PAGE_COLS}, COALESCE(page.sort_rank, -1) AS sort_rank,
                     totals.filtered_total
                FROM totals LEFT JOIN page ON 1 = 1
               ORDER BY page.sort_rank, page.updated_at_ms DESC, page.row_key"
@@ -3984,6 +3998,34 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
             .into_iter()
             .next()
             .map(|row| row.0))
+    }
+
+    async fn fragment_index_peer_sources(
+        &self,
+        node_id: &str,
+        file_id: i64,
+    ) -> Result<Vec<FragmentIndexSourceObservation>, StoreError> {
+        Ok(self
+            .client()
+            .query_map::<SourceRow, _>(
+                "fragment_index_peer_sources",
+                "SELECT node_id, file_id, object_version, source_size, source_mtime,
+                        source_sha256, observed_at_ms
+                   FROM cluster_fragment_index_sources
+                  WHERE file_id = $1 AND node_id != $2
+                    AND object_version LIKE 'hevc-full-v1:%'
+                  ORDER BY observed_at_ms DESC, node_id
+                  LIMIT $3",
+                params!(
+                    file_id,
+                    node_id,
+                    crate::store::fragment_index_cluster::FRAGMENT_INDEX_PEER_SOURCE_LIMIT
+                ),
+            )
+            .await?
+            .into_iter()
+            .map(|row| row.0)
+            .collect())
     }
 
     async fn cluster_fragment_index_artifact(
@@ -4221,6 +4263,13 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
             .into_iter()
             .map(|row| row.0)
             .collect::<Vec<_>>();
+        // Every row the terminal delete can match has its key among the
+        // candidates, whose conditions are a subset of the delete's. With no
+        // candidate the delete would only make every node read the whole
+        // retained history again on its serial apply path.
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut statements = Vec::with_capacity(candidates.len() * 2 + 1);
         for cache_key in &candidates {
             statements.push((

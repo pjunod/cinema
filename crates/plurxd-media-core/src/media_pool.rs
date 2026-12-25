@@ -343,6 +343,17 @@ impl QualityCatalogRequest {
         Some(bytes)
     }
 
+    /// Whether this query differs from `request`'s audio claim only by the
+    /// muxed source copy it also offered.
+    pub(crate) fn offered_muxed_copy_beyond(
+        &self,
+        request: &crate::transcode::SessionRequest,
+    ) -> bool {
+        self.audio_claim.as_ref().is_some_and(|claim| {
+            claim.muxed_copy.is_some() && claim.clone().without_muxed_copy() == request.audio_claim
+        })
+    }
+
     pub fn validate(&self) -> Result<(), CatalogValidationError> {
         let failure = |clause: &str, observed, limit| CatalogValidationError {
             clause: clause.to_owned(),
@@ -446,6 +457,210 @@ pub enum CatalogCause {
     AuthorityRefused,
     SnapshotUnavailable,
     PeerProtocol,
+}
+
+/// Why the local resolver offered no Encode candidate for one rung. Explains a
+/// catalog; never classifies it, so it stays out of `causes` (which drive
+/// aggregation and retry) and off the media-pool wire: a peer's omissions are
+/// in that peer's own log, named by the ingress's discovery line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CatalogOmissionStage {
+    // Failed: the rung was wanted and a step refused it.
+    EncoderAndGrade,
+    SubtitleBurn,
+    AudioOptions,
+    SourceFacts,
+    MoviePlan,
+    OutputContract,
+    RecipeDigest,
+    /// Whole catalog: the stored probe could not be read.
+    SourceProbe,
+    /// Whole catalog: the device's audio claim was refused.
+    AudioClaim,
+    /// Whole catalog: no playback planning snapshot could be read.
+    PlanningSnapshot,
+    /// Whole catalog: the file changed since its planning snapshot.
+    SourceChanged,
+    // Excluded: policy left the rung out, as intended for this source/device.
+    HdrGradeUnavailable,
+    HevcNotNegotiated,
+    VideoToolboxHevc,
+    Collapsed1440,
+    UnnormalizedUncached,
+    /// An unnormalized variant, when the source's legacy geometry is unknown.
+    LegacyGeometryUnknown,
+    /// The Constrained Baseline fallback, which this device cannot decode either.
+    BaselineNotDecodable,
+}
+
+impl CatalogOmissionStage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::EncoderAndGrade => "encoder_and_grade",
+            Self::SubtitleBurn => "subtitle_burn",
+            Self::AudioOptions => "audio_options",
+            Self::SourceFacts => "source_facts",
+            Self::MoviePlan => "movie_plan",
+            Self::OutputContract => "output_contract",
+            Self::RecipeDigest => "recipe_digest",
+            Self::SourceProbe => "source_probe",
+            Self::AudioClaim => "audio_claim",
+            Self::PlanningSnapshot => "planning_snapshot",
+            Self::SourceChanged => "source_changed",
+            Self::HdrGradeUnavailable => "hdr_grade_unavailable",
+            Self::HevcNotNegotiated => "hevc_not_negotiated",
+            Self::VideoToolboxHevc => "videotoolbox_hevc",
+            Self::Collapsed1440 => "collapsed_1440",
+            Self::UnnormalizedUncached => "unnormalized_uncached",
+            Self::LegacyGeometryUnknown => "legacy_geometry_unknown",
+            Self::BaselineNotDecodable => "baseline_not_decodable",
+        }
+    }
+
+    pub fn failed(self) -> bool {
+        matches!(
+            self,
+            Self::EncoderAndGrade
+                | Self::SubtitleBurn
+                | Self::AudioOptions
+                | Self::SourceFacts
+                | Self::MoviePlan
+                | Self::OutputContract
+                | Self::RecipeDigest
+                | Self::SourceProbe
+                | Self::AudioClaim
+                | Self::PlanningSnapshot
+                | Self::SourceChanged
+        )
+    }
+}
+
+/// One rung the local resolver left out, and the stage that left it out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CatalogOmission {
+    pub height: i64,
+    pub hdr: bool,
+    pub stage: CatalogOmissionStage,
+}
+
+impl std::fmt::Display for CatalogOmission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}p{} {} {}",
+            self.height,
+            if self.hdr { " hdr" } else { "" },
+            if self.stage.failed() {
+                "failed"
+            } else {
+                "excluded"
+            },
+            self.stage.as_str()
+        )
+    }
+}
+
+/// Bounded, de-duplicated by rung and stage. `omissions` is the closed part;
+/// the free-text detail of a failed stage is for this node's log only.
+#[derive(Default)]
+pub struct CatalogOmissions {
+    pub omissions: Vec<CatalogOmission>,
+    pub details: Vec<String>,
+}
+
+impl CatalogOmissions {
+    /// Per kind, so routine exclusions can never crowd out a failure.
+    const LIMIT_PER_KIND: usize = 32;
+
+    pub fn note(
+        &mut self,
+        height: i64,
+        hdr: bool,
+        stage: CatalogOmissionStage,
+        detail: Option<&str>,
+    ) {
+        let omission = CatalogOmission { height, hdr, stage };
+        let same_kind = self
+            .omissions
+            .iter()
+            .filter(|kept| kept.stage.failed() == stage.failed())
+            .count();
+        if same_kind >= Self::LIMIT_PER_KIND || self.omissions.contains(&omission) {
+            return;
+        }
+        self.omissions.push(omission);
+        if let Some(detail) = detail {
+            let detail: String = detail.chars().take(240).collect();
+            self.details.push(format!("{omission}: {detail}"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod catalog_omission_tests {
+    use super::{catalog_omission_summary, CatalogOmissionStage as Stage, CatalogOmissions};
+
+    #[test]
+    fn omissions_name_each_rung_once_and_keep_failures_past_a_flood_of_exclusions() {
+        let mut record = CatalogOmissions::default();
+        record.note(2160, true, Stage::HdrGradeUnavailable, None);
+        record.note(2160, true, Stage::HdrGradeUnavailable, None);
+        for height in 0..100 {
+            record.note(height, false, Stage::UnnormalizedUncached, None);
+        }
+        record.note(
+            2160,
+            false,
+            Stage::MoviePlan,
+            Some("CANARY detail stays local"),
+        );
+        assert_eq!(
+            record
+                .omissions
+                .iter()
+                .filter(|o| !o.stage.failed())
+                .count(),
+            32
+        );
+        assert!(record
+            .omissions
+            .iter()
+            .any(|o| o.stage == Stage::MoviePlan && o.height == 2160));
+        let summary = catalog_omission_summary(&record.omissions);
+        assert!(summary.starts_with("2160p hdr excluded hdr_grade_unavailable, "));
+        assert!(summary.ends_with("2160p failed movie_plan"));
+        assert!(
+            !summary.contains("CANARY"),
+            "free text never joins the closed summary"
+        );
+        assert_eq!(
+            record.details,
+            ["2160p failed movie_plan: CANARY detail stays local"]
+        );
+    }
+
+    #[test]
+    fn a_catalog_that_never_reached_its_rungs_names_a_failed_stage() {
+        for stage in [Stage::PlanningSnapshot, Stage::SourceChanged] {
+            assert!(stage.failed(), "{}", stage.as_str());
+        }
+        assert!(!Stage::LegacyGeometryUnknown.failed());
+        let mut record = CatalogOmissions::default();
+        record.note(0, false, Stage::SourceChanged, Some("mtime moved"));
+        assert_eq!(
+            catalog_omission_summary(&record.omissions),
+            "0p failed source_changed"
+        );
+    }
+}
+
+/// The ingress log's rendering of a local catalog's omissions.
+pub fn catalog_omission_summary(omissions: &[CatalogOmission]) -> String {
+    omissions
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1054,7 +1269,10 @@ pub enum RemotePlacementOutcome {
     /// The peer's resource admission refused the attempt (a known ceiling
     /// was full, or a ceiling it could not measure).
     AdmissionRefused,
-    /// Any other refused or uncertain remote attempt ("Worker failed").
+    /// Any other refused or uncertain remote attempt ("Worker failed"). That
+    /// includes a worker that is draining for a planned restart or
+    /// maintenance, whether it says so before Claim or at Register; the
+    /// recorded detail tells them apart.
     Failed,
 }
 
@@ -1134,7 +1352,7 @@ pub fn remote_placement_count(outcome: RemotePlacementOutcome) -> u64 {
 
 pub fn prometheus_remote_placements() -> String {
     let mut out = String::from(
-        "# HELP plurx_adaptive_remote_placements_total Adaptive creates this coordinator offered to a peer worker, by outcome.\n\
+        "# HELP plurx_adaptive_remote_placements_total Adaptive creates this coordinator offered to a peer worker, by outcome; failed includes a worker in planned maintenance or restart.\n\
          # TYPE plurx_adaptive_remote_placements_total counter\n",
     );
     for outcome in RemotePlacementOutcome::ALL {
@@ -1354,6 +1572,8 @@ pub struct QualityCatalogResult {
 #[derive(Clone, Debug)]
 pub struct LocalCatalogMeasurements {
     pub binding: PlanningBinding,
+    /// Why this node's resolver left rungs out; see [`CatalogOmission`].
+    pub omissions: Vec<CatalogOmission>,
     pub outputs: Vec<crate::vodserve::retained::MeasuredCandidateOutput>,
     pub create_receipts: Option<CreateReceiptMeasurements>,
 }
@@ -2854,6 +3074,14 @@ impl MediaPool {
             results
         };
         let (mut result, remote) = tokio::join!(local, remote);
+        // Where the rows came from, so `candidate_count=0` points at the log
+        // that explains it: this node's omissions are below, a peer's in its own.
+        let local_candidates = result.candidates.len();
+        let peer_catalogs = remote.len();
+        let local_omissions = result
+            .local_measurements
+            .as_ref()
+            .map(|local| catalog_omission_summary(&local.omissions));
         for mut outcome in remote {
             result.complete &= outcome.complete;
             result.authority_refused |= outcome.authority_refused;
@@ -2875,6 +3103,8 @@ impl MediaPool {
         }
         tracing::info!(file_id = request.file_id, video_entries = request.caps.video.len(),
             candidate_count = result.candidates.len(), complete = result.complete, causes = ?result.causes,
+            local_candidates, peer_catalogs,
+            local_omissions = local_omissions.as_deref().unwrap_or("not resolved here"),
             elapsed_ms = started.elapsed().as_millis(), "quality catalog discovery finished");
         result
     }
@@ -3537,6 +3767,7 @@ pub async fn local_quality_catalog(
         local_measurements: binding.zip(outputs).map(|(binding, resolved)| {
             LocalCatalogMeasurements {
                 binding,
+                omissions: resolved.omissions,
                 outputs: resolved.measured_candidate_outputs,
                 create_receipts: resolved.create_receipts,
             }
@@ -4622,6 +4853,61 @@ mod tests {
         drop(snapshots);
         assert!(!pool.retained_output_receiver("worker").await);
         assert!(!pool.remote_processed_upgrade_receiver("worker").await);
+    }
+
+    /// Peers in a mixed-version cluster advertise staged FEL and its retry
+    /// separately. Only a fresh peer that can admit and has the asked
+    /// capability is quoted.
+    #[tokio::test]
+    async fn staged_fel_quote_requires_a_fresh_admitting_peer_with_that_capability() {
+        let pool = MediaPool::new(
+            crate::cluster::test_calls(MembershipManager::unavailable()),
+            crate::cluster::Directory::new(MembershipManager::unavailable()),
+        );
+        let quoted = async |retry: bool, edit: fn(&mut CachedSnapshot)| {
+            let mut peer = snapshot("worker", &["hevc"], 2160);
+            peer.adaptive_worker_quote = Some(AdaptiveWorkerQuote {
+                version: 1,
+                owner_id: uuid::Uuid::from_u128(1),
+                serving_generation: 7,
+            });
+            peer.adaptive_fel_stage = true;
+            peer.adaptive_fel_stage_retry = true;
+            let mut cached = CachedSnapshot {
+                snapshot: peer,
+                expires_at: tokio::time::Instant::now() + Duration::from_secs(15),
+            };
+            edit(&mut cached);
+            pool.snapshots
+                .write()
+                .await
+                .insert("worker".to_owned(), cached);
+            pool.adaptive_fel_stage_quote("worker", retry)
+                .await
+                .is_some()
+        };
+        assert!(quoted(false, |_| {}).await);
+        assert!(quoted(true, |_| {}).await);
+        // An older build that stages FEL but cannot repeat it.
+        assert!(quoted(false, |peer| peer.snapshot.adaptive_fel_stage_retry = false).await);
+        assert!(!quoted(true, |peer| peer.snapshot.adaptive_fel_stage_retry = false).await);
+        for refused in [
+            (|peer: &mut CachedSnapshot| peer.snapshot.adaptive_fel_stage = false)
+                as fn(&mut CachedSnapshot),
+            |peer| peer.snapshot.adaptive_worker_quote = None,
+            |peer| peer.snapshot.protocol_version = PROTOCOL_VERSION - 1,
+            |peer| peer.snapshot.egress_pressure = PressureBand::Unavailable,
+            |peer| peer.snapshot.encoders.clear(),
+            |peer| {
+                peer.snapshot.admission = Some(crate::cluster_features::NodeAdmission {
+                    can_admit: false,
+                    ..Default::default()
+                })
+            },
+            |peer| peer.expires_at = tokio::time::Instant::now() - Duration::from_secs(1),
+        ] {
+            assert!(!quoted(false, refused).await);
+        }
     }
 
     #[test]

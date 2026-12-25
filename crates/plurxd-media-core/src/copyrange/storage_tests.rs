@@ -563,6 +563,7 @@ mod engine {
                     av_dts,
                     timescale,
                     av_start,
+                    ..
                 } => {
                     census.verify_seek_landing(first_packet, 0)?;
                     files.set_origin(census.range_origin_ms(

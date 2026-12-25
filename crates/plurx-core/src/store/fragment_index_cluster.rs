@@ -22,6 +22,11 @@ pub(crate) fn analysis_live_viewer_clause(now: &str) -> String {
     )
 }
 
+/// How many peers' digests one [`ClusterFragmentIndexStore::fragment_index_peer_sources`]
+/// read returns. The table holds one row per node and file, so this only
+/// bounds a cluster far larger than any supported one.
+pub const FRAGMENT_INDEX_PEER_SOURCE_LIMIT: i64 = 16;
+
 pub const CLUSTER_FRAGMENT_INDEX_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS cluster_fragment_index_sources (
     node_id          TEXT NOT NULL,
@@ -150,6 +155,45 @@ pub(crate) fn analysis_source_capacity_clause(now: &str, node: &str) -> String {
         OR {readers}
         OR {background}))"
     )
+}
+
+/// Whether a request leaves its film to a node that is already reading it.
+///
+/// Every node has its own request for a file, created together and claimed in
+/// the same order, so several nodes could hash one HEVC film side by side.
+/// The later ones take other work and reuse the digest the first one records.
+/// Nothing waits once any node has recorded a whole-file digest of this size
+/// and mtime, nor for a file whose digest is only a sample (each node reads
+/// its own). A viewer never waits, and an expired lease holds nobody back.
+/// Coordination requests keep their own receipts and are not counted.
+///
+/// Meaningful for a queued request; a running one may name its own reading.
+pub(crate) fn analysis_film_being_read_sql(now: &str) -> String {
+    let viewer = analysis_live_viewer_clause(now);
+    // `+reading.component`: without statistics SQLite would pick the
+    // component index and walk every finished request to find the few running.
+    format!(
+        "(analysis_requests.component = 'fragment_index' AND NOT {viewer}
+        AND analysis_requests.file_id IN (
+          SELECT reading.file_id FROM analysis_requests reading
+           WHERE reading.state = 'running' AND +reading.component = 'fragment_index'
+             AND reading.lease_expires_ms > {now}
+             AND reading.pipeline_version NOT LIKE 'coordination-contract:%')
+        AND EXISTS (SELECT 1 FROM files film WHERE film.id = analysis_requests.file_id
+          AND film.video_codec IN ('hevc', 'h265'))
+        AND NOT EXISTS (SELECT 1 FROM cluster_fragment_index_sources known
+          WHERE known.file_id = analysis_requests.file_id
+            AND known.source_size = analysis_requests.source_size
+            AND known.source_mtime = analysis_requests.source_mtime
+            AND known.object_version LIKE 'hevc-full-v1:%'))"
+    )
+}
+
+/// The claim's half of [`analysis_film_being_read_sql`]. Both Store backends
+/// place it in candidate selection and in the fenced claim mutation, where it
+/// settles two nodes claiming one film at once.
+pub(crate) fn analysis_file_turn_clause(now: &str) -> String {
+    format!("NOT {}", analysis_film_being_read_sql(now))
 }
 
 /// The cross-node arm of the analysis claim (`cross_node`): a fragment-index
@@ -1272,25 +1316,10 @@ pub(super) const ANALYSIS_CANONICAL_CTE: &str = r#"WITH request_ranked AS (
               THEN job.not_before_ms ELSE request.not_before_ms END AS not_before_ms,
          COALESCE(request.last_error_code, '') AS request_error_code,
          CASE WHEN request.cache_rank = 1 THEN COALESCE(job.last_error_code, '') ELSE '' END AS job_error_code,
-         -- The attached job's history, or for a request without one (one that
-         -- failed before it resolved to a worker row, or an older generation)
-         -- its own charged attempts, oldest first and bounded to the last 32.
-         -- An uncharged retry gives its attempt number back, so the last claim
-         -- at each attempt number is the one that spent it.
+         -- NULL means no attached job: the page reads the request's own
+         -- attempts (ANALYSIS_HISTORY_PAGE_COLS).
          CASE WHEN request.cache_rank = 1 AND job.cache_key IS NOT NULL
               THEN COALESCE(job.attempt_errors, '')
-              ELSE COALESCE((SELECT group_concat(code, ',') FROM (
-                     SELECT code FROM (
-                       SELECT terminal_code AS code, claim_epoch AS epoch FROM (
-                         SELECT attempt.terminal_code, attempt.claim_epoch,
-                                ROW_NUMBER() OVER (PARTITION BY attempt.attempt
-                                  ORDER BY attempt.claim_epoch DESC) AS spent
-                           FROM analysis_attempts attempt
-                          WHERE attempt.request_id = request.request_id)
-                        WHERE spent = 1
-                          AND COALESCE(terminal_code, '') NOT IN ('', 'attempt_limit')
-                        ORDER BY claim_epoch DESC LIMIT 32)
-                      ORDER BY epoch)), '')
          END AS job_attempt_errors,
          CASE WHEN request.cache_rank = 1 THEN COALESCE(job.index_retry_deadline_ms, 0) ELSE 0 END AS index_retry_deadline_ms,
          CASE WHEN request.cache_rank = 1 THEN COALESCE(job.index_diagnostic_json, '') ELSE '' END AS index_diagnostic_json,
@@ -1306,9 +1335,8 @@ pub(super) const ANALYSIS_CANONICAL_CTE: &str = r#"WITH request_ranked AS (
          CASE WHEN request.cache_rank = 1 AND job.cache_key IS NOT NULL
               THEN job.trigger ELSE request.trigger END AS trigger,
          request.cancel_requested AS cancel_requested,
-         COALESCE((SELECT attempt.phase FROM analysis_attempts attempt
-                    WHERE attempt.request_id = request.request_id
-                    ORDER BY attempt.claim_epoch DESC LIMIT 1), '') AS phase,
+         -- Resolved per page row (ANALYSIS_HISTORY_PAGE_COLS).
+         NULL AS phase,
          CASE WHEN request.cache_rank = 1 AND job.cache_key IS NOT NULL
               THEN job.source_size ELSE request.source_size END AS source_size
     FROM request_ranked request
@@ -1377,6 +1405,60 @@ pub(super) const ANALYSIS_CANONICAL_CTE: &str = r#"WITH request_ranked AS (
          END AS action
     FROM classified_base
 )"#;
+
+pub(super) const ANALYSIS_HISTORY_COLS: &str = "row_key, request_id, job_id, file_id, item_id, title,
+    component, force_rebuild, target_node_id, request_state, job_state, state, disposition,
+    action, owner_node_id, claim_epoch, lease_expires_ms, attempts, not_before_ms, request_error_code,
+    job_error_code, created_at_ms, updated_at_ms, pipeline_version, requested_generation,
+    priority, trigger, cancel_requested, phase, source_size, job_attempt_errors,
+    index_retry_deadline_ms, index_diagnostic_json";
+
+/// The returned page. Per-request attempt lookups live here because the
+/// canonical relation covers every retained request, not just the page.
+/// `phase` is a request's newest attempt's. `job_attempt_errors` is the attached
+/// job's history, or for a request without one (one that failed before it
+/// resolved to a worker row, or an older generation) its own charged attempts,
+/// oldest first and bounded to the last 32. An uncharged retry gives its attempt
+/// number back, so the last claim at each attempt number is the one that spent it.
+pub(super) const ANALYSIS_HISTORY_PAGE_COLS: &str = "COALESCE(page.row_key, '') AS row_key,
+    COALESCE(page.request_id, '') AS request_id, COALESCE(page.job_id, '') AS job_id,
+    COALESCE(page.file_id, 0) AS file_id, COALESCE(page.item_id, 0) AS item_id,
+    COALESCE(page.title, '') AS title, COALESCE(page.component, '') AS component,
+    COALESCE(page.force_rebuild, 0) AS force_rebuild,
+    COALESCE(page.target_node_id, '') AS target_node_id,
+    COALESCE(page.request_state, '') AS request_state,
+    COALESCE(page.job_state, '') AS job_state, COALESCE(page.state, '') AS state,
+    COALESCE(page.disposition, '') AS disposition, COALESCE(page.action, 'none') AS action,
+    COALESCE(page.owner_node_id, '') AS owner_node_id,
+    COALESCE(page.claim_epoch, 0) AS claim_epoch,
+    COALESCE(page.lease_expires_ms, 0) AS lease_expires_ms,
+    COALESCE(page.attempts, 0) AS attempts, COALESCE(page.not_before_ms, 0) AS not_before_ms,
+    COALESCE(page.request_error_code, '') AS request_error_code,
+    COALESCE(page.job_error_code, '') AS job_error_code,
+    COALESCE(page.created_at_ms, 0) AS created_at_ms,
+    COALESCE(page.updated_at_ms, 0) AS updated_at_ms,
+    COALESCE(page.pipeline_version, '') AS pipeline_version,
+    COALESCE(page.requested_generation, '') AS requested_generation,
+    COALESCE(page.priority, '') AS priority, COALESCE(page.trigger, '') AS trigger,
+    COALESCE(page.cancel_requested, 0) AS cancel_requested,
+    COALESCE(page.phase, (SELECT attempt.phase FROM analysis_attempts attempt
+        WHERE attempt.request_id = page.request_id
+        ORDER BY attempt.claim_epoch DESC LIMIT 1), '') AS phase,
+    COALESCE(page.source_size, 0) AS source_size,
+    COALESCE(page.job_attempt_errors, (SELECT group_concat(code, ',') FROM (
+        SELECT code FROM (
+          SELECT terminal_code AS code, claim_epoch AS epoch FROM (
+            SELECT attempt.terminal_code, attempt.claim_epoch,
+                   ROW_NUMBER() OVER (PARTITION BY attempt.attempt
+                     ORDER BY attempt.claim_epoch DESC) AS spent
+              FROM analysis_attempts attempt
+             WHERE attempt.request_id = page.request_id)
+           WHERE spent = 1
+             AND COALESCE(terminal_code, '') NOT IN ('', 'attempt_limit')
+           ORDER BY claim_epoch DESC LIMIT 32)
+         ORDER BY epoch)), '') AS job_attempt_errors,
+    COALESCE(page.index_retry_deadline_ms, 0) AS index_retry_deadline_ms,
+    COALESCE(page.index_diagnostic_json, '') AS index_diagnostic_json";
 
 /// Compact projection for the frequently polled status cards.
 pub(super) const ANALYSIS_SUMMARY_CTE: &str = r#"WITH summary_job_keys AS (
@@ -1644,6 +1726,12 @@ pub(super) fn new_analysis_request_id_is_valid(request_id: &str) -> bool {
 }
 
 pub(super) const ANALYSIS_RECONCILE_SQL: &str = include_str!("analysis_reconcile.sql");
+
+/// Whether the reconcile statements replaced the request: the second of them
+/// is the one that retires it.
+pub(super) fn reconciliation_applied(changed: &[usize]) -> bool {
+    changed.get(1) == Some(&1)
+}
 
 pub(super) fn reconciliation_parameters(
     old: &AnalysisRequest,
@@ -2071,6 +2159,12 @@ pub(crate) const REMOVED_TARGET_FENCE_PREFIX: &str = "internal.cluster_job_owner
 /// ([`analysis_request_stranded_sql`] in SQL, [`Self::is_stranded`] for a row
 /// in hand). Which remedy applies depends on the target ([`Self::remedy`]).
 ///
+/// The same holds for a `submitted` request while its build waits unclaimed:
+/// the build's pipeline digest covers the engine the request names, and a
+/// worker skips a build whose digest its own engine does not yield. A build
+/// some worker already owns is never stranded. Whether one is owned is a
+/// Store fact, so the SQL half and the reconcile statements check it.
+///
 /// A subtitle-source request names no target: any member running its engine
 /// may claim it, so it is stranded exactly when no live worker's engine
 /// yields its pipeline version ([`subtitle_source_pipeline_version`]). The SQL
@@ -2123,11 +2217,17 @@ impl LiveAnalysisEngines {
     }
 
     /// The row-in-hand half of [`analysis_request_stranded_sql`], short of
-    /// the removed-target fence (a Store fact; the reconcile statements
-    /// refuse a fenced target themselves).
+    /// the removed-target fence and, for a submitted request, whether its
+    /// build is still unclaimed (Store facts; the reconcile statements check
+    /// both themselves).
     #[must_use]
     pub fn is_stranded(&self, request: &AnalysisRequest) -> bool {
-        if request.state != "queued" || !request.result_cache_key.is_empty() {
+        let unclaimed = match request.state.as_str() {
+            "queued" => request.result_cache_key.is_empty(),
+            "submitted" => request.component == "fragment_index",
+            _ => false,
+        };
+        if !unclaimed {
             return false;
         }
         match request.component.as_str() {
@@ -2187,11 +2287,15 @@ impl LiveAnalysisEngines {
 /// `analysis_requests` row. `live` is the placeholder bound to the JSON array
 /// of [`LiveAnalysisEngines::digests`], or NULL when the inventory is
 /// unknown — then nothing is stranded, every row counts as before.
+/// The build check is last: it reads every pending waiter, and an enqueue runs
+/// this over the whole active queue, so only a row whose engine is gone pays.
 pub(crate) fn analysis_request_stranded_sql(live: &str) -> String {
     let coordinator = super::analysis_coordination::PIPELINE_PREFIX;
     let subtitle = subtitle_source_pipeline_version("");
     format!(
-        "({live} IS NOT NULL AND state = 'queued' AND COALESCE(result_cache_key, '') = '' \
+        "({live} IS NOT NULL \
+          AND ((state = 'queued' AND COALESCE(result_cache_key, '') = '') \
+            OR (state = 'submitted' AND component = 'fragment_index')) \
           AND ((component = 'fragment_index' \
               AND pipeline_version NOT GLOB '{coordinator}*' \
               AND (pipeline_version NOT IN (SELECT value FROM json_each({live})) \
@@ -2201,7 +2305,12 @@ pub(crate) fn analysis_request_stranded_sql(live: &str) -> String {
               AND request_id NOT IN \
                 (SELECT request_id FROM background_predictions WHERE state = 'pending') \
               AND pipeline_version NOT IN \
-                (SELECT '{subtitle}' || value FROM json_each({live})))))"
+                (SELECT '{subtitle}' || value FROM json_each({live})))) \
+          AND (state = 'queued' OR request_id IN \
+            (SELECT waiter.request_id FROM background_job_waiters waiter \
+              JOIN background_jobs build ON build.id = waiter.job_id \
+              WHERE waiter.request_scope = 'analysis' AND waiter.state = 'pending' \
+                AND build.state = 'queued')))"
     )
 }
 
@@ -2919,6 +3028,18 @@ pub trait ClusterFragmentIndexStore: Send + Sync + 'static {
         file_id: i64,
         object_version: &str,
     ) -> Result<Option<FragmentIndexSourceObservation>, StoreError>;
+
+    /// Whole-file (`hevc-full-v1:`) source digests other nodes recorded for a
+    /// file, newest first, at most [`FRAGMENT_INDEX_PEER_SOURCE_LIMIT`].
+    ///
+    /// A hint, answered from the replica at hand: a missing or stale row only
+    /// costs the read it would have saved. The caller decides whether a row
+    /// names the object it holds.
+    async fn fragment_index_peer_sources(
+        &self,
+        node_id: &str,
+        file_id: i64,
+    ) -> Result<Vec<FragmentIndexSourceObservation>, StoreError>;
 
     async fn cluster_fragment_index_artifact(
         &self,

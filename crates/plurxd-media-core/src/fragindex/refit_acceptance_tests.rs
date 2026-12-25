@@ -355,6 +355,7 @@ async fn publish(
         landing_clock,
         encoded_audio_anchor: None,
         source_audio: None,
+        copied_audio: None,
         encoded_frame_ticks: None,
         encoded_video_origin: None,
         identity,
@@ -444,6 +445,7 @@ async fn real_fitted_index_and_seek_publish_stored_curves() {
         source_mtime: 1,
         video_index: i64::from(stream),
         probe_revision: 1,
+        fit_version: plurx_core::transcode::dv_refit::FIT_VERSION.into(),
         helper_identity: hex::encode(Sha256::digest(
             std::fs::read(&helper).expect("helper identity"),
         )),
@@ -560,6 +562,7 @@ async fn real_fitted_index_and_seek_publish_stored_curves() {
         ),
         None,
         DolbyVisionPass::Rewrite(Box::new(record)),
+        false,
         None,
         Some(Arc::clone(&table)),
         Some(origin),
@@ -1104,7 +1107,7 @@ async fn missing_dts_probe_refuses_retention_lost_by_the_mp4_muxer() {
         .with_parameter_set_retention(true)
         .with_dolby_vision_refit(Some([1; 32]));
     assert!(
-        fitted_parameter_set_refusal(fitted_retaining).is_some(),
+        retained_parameter_set_refusal(fitted_retaining).is_some(),
         "a matching stripped payload cannot bypass the fitted retention refusal"
     );
 }
@@ -1182,14 +1185,18 @@ fn fitted_output_refuses_unproved_parameter_set_retention_for_every_clock() {
         .with_dolby_vision_conversion(true)
         .with_parameter_set_retention(true);
     assert!(
-        fitted_parameter_set_refusal(v1).is_none(),
+        retained_parameter_set_refusal(v1.with_parameter_set_promotion(true)).is_some(),
+        "a promoting copy cannot claim retention either"
+    );
+    assert!(
+        retained_parameter_set_refusal(v1).is_none(),
         "v1 behavior is unchanged"
     );
     assert!(
-        fitted_parameter_set_refusal(v1.with_dolby_vision_refit(Some([1; 32]))).is_some(),
+        retained_parameter_set_refusal(v1.with_dolby_vision_refit(Some([1; 32]))).is_some(),
         "known DTS cannot bypass the fitted retention refusal"
     );
-    assert!(fitted_parameter_set_refusal(
+    assert!(retained_parameter_set_refusal(
         v1.with_parameter_set_retention(false)
             .with_dolby_vision_refit(Some([1; 32]))
     )

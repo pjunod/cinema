@@ -373,8 +373,26 @@ recomputed on every decision, because unplugging HDMI changes the answer.
   committed owner node, compatible fleet, FFmpeg, scratch space and session
   budget as advisory readiness beside the switch. [The Live TV plan](../../docs/features/HDHOMERUN-LIVE-TV-PLAN.md)
   records limits and acceptance; source tests are not physical playback proof.
-- **Connect & sign in** to any plurx server by address (`http://10.42.1.10:32400`); the
-  session is remembered so the app reconnects silently on next launch.
+- **Connect & sign in** to a server found on the network or by address
+  (`http://10.42.1.10:32400`); the session is remembered so the app reconnects
+  silently on next launch. A cluster is one server: discovery groups its nodes
+  into one row, and any of them can serve the sign-in.
+  - The last node that worked and the cluster's node list are saved. When a read
+    cannot reach its node, the app moves to the next node that answers with the
+    same cluster id. Changes are never sent twice, and an open player keeps the
+    API on its node while media fails over by itself.
+  - The account token goes to the address you signed in to, and to another
+    address only after it has answered, in this run of the app, with the saved
+    cluster id. An address that answers with a different id gets nothing.
+  - A password goes only to the chosen address or a node on the cluster's own
+    list, never to one that was merely discovered.
+  - A server saved with an HTTPS address is not found again through discovery,
+    because Android's discovery yields plain HTTP addresses. It recovers through
+    its saved node list.
+  - When the server presents its nodes, *Choose a node* lists them. Choosing one
+    pins the app to it with no failover; choosing the server again unpins it. If
+    the pinned node is down and another node says nodes are no longer presented,
+    the app uses the whole cluster again.
 - **Adaptive home** with Continue Watching, Next Up, and Recently Added hubs,
   category- or library-grouped rails, poster-size controls, and layouts tuned
   for portrait phones, open foldables/tablets, and 10-foot TV screens.
@@ -386,6 +404,16 @@ recomputed on every decision, because unplugging HDMI changes the answer.
   not have.
 - **Detail** pages with backdrop, overview, tags, file/probe status, rich media
   metadata, Resume / Start over, and Mark watched / unwatched.
+- **Binge plans** — a show's page carries the binge strip (start a plan, ask
+  to join, accept or decline an invitation, take one back, pick up, leave or
+  end), episode rows show what the plan holds for each episode, and an active
+  member can Skip an episode from its page. Home gains a *Binging* rail. At an
+  episode's end the player's *Up next* card names what comes next — for every
+  show, with a 10 s countdown when autoplay is on — and, inside a plan, says
+  whether that episode is ready, still downloading, not available yet or
+  waiting on the group. Strings and derivations are pinned to the shared
+  fixtures in `tests/contracts/binge/` (`BingeTest`); the copy is provisional
+  until the owner's mockup pass.
 - **Three web-matched themes** — Classic, Terminal, and noirr — each with
   system, light, and dark appearance modes.
 - **Player** built on ExoPlayer:
@@ -628,7 +656,8 @@ This is why the Android app transcodes so rarely compared to a browser: MKV/HEVC
 
 ```
 app/src/main/java/tv/plurx/app/
-  data/        Session, wire Models, Retrofit PlurxApi, shared OkHttp (Net),
+  data/        Session, ClusterIdentity (node trust and failover), wire
+               Models, Retrofit PlurxApi, shared OkHttp (Net), ServerDiscovery,
                runtime Caps prober, DataStore SettingsStore + ViewerPreferences
   ui/          AppViewModel (session + loaders), Compose screens
                (Auth, Home, Search, Library, Detail, Photo, Settings),
@@ -641,7 +670,8 @@ app/src/main/java/tv/plurx/app/
 ```
 
 One authenticated `OkHttpClient` (`data/Net.kt`) backs **API calls, Coil image loading, and
-Media3 playback**, so posters and video streams carry the same bearer token as the API.
+Media3 playback**, so posters and video streams from the signed-in cluster carry the same bearer token as the API.
+Requests to any other host carry none.
 
 ## Verification
 

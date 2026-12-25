@@ -813,6 +813,7 @@ pub async fn physical_title_job_qualifies_a_p7_fel_title_and_stores_its_verdict(
         active,
         CancellationToken::new(),
         Default::default(),
+        false,
     )
     .await;
     assert!(published, "the title job published");
@@ -908,6 +909,107 @@ fn prepared_dispatch_uses_ordinary_admission_and_skips_viewer_demand() {
     assert!(!arm.contains("queue_missing_native_fel_head"));
 }
 
+/// A sweep's reopen names no recipe, so it measures the one this node runs
+/// when it is claimed; a viewer's head keeps the exact recipe it asked for.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_reopen_measures_the_recipe_its_node_runs_now() {
+    use super::super::fel_qualification::MaintenanceRecipe;
+    let reopen = TitleDemand {
+        fel_head_target: Some("node-a".into()),
+        ..stored_title()
+    };
+    assert!(matches!(
+        maintenance_recipe(&reopen, false),
+        MaintenanceRecipe::Native(None)
+    ));
+    let viewer = TitleDemand {
+        fel_head_recipe: Some("recipe".into()),
+        ..reopen
+    };
+    assert!(matches!(
+        maintenance_recipe(&viewer, false),
+        MaintenanceRecipe::Native(Some("recipe"))
+    ));
+    assert!(matches!(
+        maintenance_recipe(&stored_title(), true),
+        MaintenanceRecipe::Native(None)
+    ));
+    assert!(matches!(
+        maintenance_recipe(&stored_title(), false),
+        MaintenanceRecipe::PendingOrNative
+    ));
+}
+
+/// A Requalify turn claims its own reopen, or a queued job for no node in
+/// particular that needs no whole-title read; never another node's, a
+/// viewer's, or a job that is not queued.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_requalify_turn_takes_its_reopen_or_an_untargeted_queued_job() {
+    let queued = TitleDemand {
+        queued_job_id: Some("m7".into()),
+        ..stored_title()
+    };
+    assert!(requalify_turn_may_take(&queued, "node-a"));
+    assert!(!requalify_turn_may_take(&stored_title(), "node-a"));
+    for refused in [
+        TitleDemand {
+            aggregate_current: false,
+            ..queued.clone()
+        },
+        TitleDemand {
+            playback_requested: true,
+            ..queued.clone()
+        },
+        TitleDemand {
+            fel_head_target: Some("node-b".into()),
+            ..queued.clone()
+        },
+    ] {
+        assert!(!requalify_turn_may_take(&refused, "node-a"));
+    }
+    let own = TitleDemand {
+        fel_head_target: Some("node-a".into()),
+        ..stored_title()
+    };
+    assert!(requalify_turn_may_take(&own, "node-a"));
+}
+
+/// A Requalify turn that borrowed an M7 job goes back to the queue with its
+/// aggregate once the verdict is measured; it never runs the M7 evaluation.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_borrowed_job_is_handed_back_after_its_verdict() {
+    let demand = stored_title();
+    let stats = plurx_core::scan::dv_title::DvTitleStats::from_probe_json(&demand.probe_json)
+        .expect("aggregate");
+    let output = TitleOutput {
+        file_id: demand.file_id,
+        probe_revision: demand.probe_revision,
+        source_size: demand.source_size,
+        source_mtime: demand.source_mtime,
+        scanner_digest: "a".repeat(64),
+        stats,
+    };
+    let JobSettlement::Yield {
+        not_before_ms,
+        checkpoint: Some(checkpoint),
+        ..
+    } = verdict_only_yield(&output, 5)
+    else {
+        panic!("a borrowed job is not settled");
+    };
+    assert_eq!(not_before_ms, 1_005);
+    assert_eq!(checkpoint["fel_title_aggregate"]["file_id"], 9);
+    let source = include_str!("title_work.rs");
+    assert!(source.contains("let verdict_only = requalify && demand.fel_head_target.is_none();"));
+    let back = source
+        .find("if handed_back.is_some() {")
+        .expect("hands back");
+    assert!(back < source.find("super::m7_title::evaluate(").expect("M7"));
+}
+
 /// A stale-FEL title is requested and claimed in the same turn: the arm asks
 /// for the measurement (never the prewarm's rendered head) and takes only the
 /// demand reopened for this node. A reopen already queued here is claimed
@@ -928,8 +1030,8 @@ fn requalify_dispatch_requests_and_claims_its_own_reopen_in_one_turn() {
         .find("dv_title_demand_for_file")
         .expect("the turn reads its title first");
     let guard = arm
-        .find("if !ours_now(&open) {")
-        .expect("requests only when nothing is reopened here");
+        .find("if open.is_none() {")
+        .expect("requests only for a settled title");
     let request = arm
         .find("request_native_fel_measurement")
         .expect("the turn requests the measurement");
@@ -949,14 +1051,17 @@ fn requalify_dispatch_requests_and_claims_its_own_reopen_in_one_turn() {
         call.ends_with("now_ms(),false,)"),
         "measurement only, no rendered head: {call}"
     );
-    assert!(arm.contains("fel_head_target.as_deref() == Some(state.node_id.as_str())"));
+    assert!(arm.contains("requalify_turn_may_take(demand, &state.node_id)"));
     assert!(!arm.contains("queue_missing_native_fel_head"));
-    // Nothing reopened for this node: the long retry, not the turn backoff.
+    // Still settled after its request: the long retry. A title open for other
+    // work only waits the turn backoff, or the node that lost the race for a
+    // shared job would leave its own verdict stale for hours.
     let unrequestable = arm
         .find("fel_requalification_unrequestable(file_id)")
         .expect("an unrequestable title waits the long retry");
     assert!(lookup < unrequestable);
-    assert!(arm[lookup..unrequestable].contains("ours.is_none()"));
+    assert!(arm[lookup..unrequestable].contains("if open.is_none() {"));
+    assert!(unrequestable < arm.find("let ours = open.filter").expect("claims last"));
     // The sweep's reopen (render_admitted false) is this node's maintenance
     // work; only the play target's is a viewer's, and lapses with it.
     let native = include_str!("../transcode/manager/native_fel.rs");
@@ -978,6 +1083,14 @@ fn requalify_dispatch_requests_and_claims_its_own_reopen_in_one_turn() {
         .and_then(|rest| rest.split("\n}\n").next())
         .expect("stale FEL pass");
     assert!(pass.contains("list_stale_fel_titles"));
+    // A failed VA-API proof is retried beside the loop, not in a turn that
+    // holds the background admission a viewer may be waiting for.
+    assert!(!source.contains("recheck_hdr10_passthrough_vaapi"));
+    let runner = include_str!("../source_probe.rs");
+    let recheck = runner
+        .find("transcode.recheck_hdr10_passthrough_vaapi().await")
+        .expect("retries a failed device proof");
+    assert!(runner[..recheck].ends_with("drop(tokio::spawn(async move {\n                "));
     assert!(!pass.contains("request_native_fel_measurement"));
     let retire = pass
         .find("retire_dv_fel_requalification(&state.node_id")
@@ -1021,6 +1134,33 @@ fn requalify_turns_wait_for_the_probe_boundary_and_resume_after_a_yield() {
     assert!(turn.contains("prefer_requalify = work.is_none();"));
     assert!(source[boundary..requalify]
         .contains("if !prefer_requalify {\n                    prefer_requalify = true;"));
+    // The pass that fills the listing runs before the turn is chosen, never
+    // inside a maintenance turn that goes on to claim another title: a
+    // restarted node's first turn would otherwise go to that title.
+    let refresh = source
+        .find("title_work::refresh_stale_fel_titles(&state)")
+        .expect("stale listing refresh");
+    let next = source
+        .find("state.transcode.next_fel_requalification()")
+        .expect("requalify listing read");
+    assert!(boundary < refresh && refresh < next && next < requalify);
+    // A refused title gives way to the next listed one before maintenance.
+    assert!(source[refresh..next].contains("for _ in 0..REQUALIFY_TRIES_PER_TURN"));
+    let work = include_str!("title_work.rs");
+    assert_eq!(work.matches("stale_fel_pass(state, &tools").count(), 1);
+    let pass = work
+        .split("async fn refresh_stale_fel_titles(")
+        .nth(1)
+        .and_then(|rest| rest.split("\n}\n").next())
+        .expect("stale listing refresh body");
+    let started = pass
+        .find("fel_stale_pass_started()")
+        .expect("spends the interval");
+    assert!(pass.contains("stale_fel_pass(state, &tools"));
+    assert!(
+        !pass[started..].contains("return"),
+        "only a started pass spends it"
+    );
     let yielded = source
         .find("fel_requalification_yielded(file_id)")
         .expect("a yielded Requalify keeps its reopen");
@@ -1028,6 +1168,30 @@ fn requalify_turns_wait_for_the_probe_boundary_and_resume_after_a_yield() {
         .find("work.should_yield(&state)")
         .expect("title yield");
     assert!(should_yield < yielded && yielded < probes);
+}
+
+/// Titles refused in one turn do not end it: each backs off and the next
+/// listed one is offered, until one can start.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_requalify_turn_passes_over_titles_whose_disk_is_busy() {
+    use crate::transcode::fel_requalification::FelRequalification;
+    let now = std::time::Instant::now();
+    let mut listed = FelRequalification::default();
+    listed.replace(vec![6781, 8018, 9], now);
+    let mut offered = Vec::new();
+    for _ in 0..super::super::REQUALIFY_TRIES_PER_TURN {
+        let Some(file_id) = listed.next(now) else {
+            break;
+        };
+        offered.push(file_id);
+        if file_id == 9 {
+            listed.attempted(file_id, now);
+            break;
+        }
+        listed.defer(file_id, now);
+    }
+    assert_eq!(offered, [6781, 8018, 9]);
 }
 
 /// The dispatcher's read finds a standing request and backs off a title this

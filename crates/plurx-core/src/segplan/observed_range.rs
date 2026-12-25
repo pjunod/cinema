@@ -272,6 +272,22 @@ impl ObservedRangeAssembler {
                         .finish()
                         .map_err(media_error)?;
                     self.held_media_bytes = 0;
+                    // A fragment with a metadata track arrives whole: it is
+                    // not the init's single track. Join it, then trim it.
+                    let fragment = if self.media.joins_metadata() {
+                        let whole = fragment.into_whole().ok_or(ObservationError::Media)?;
+                        let Some(joined) = self.media.join_metadata(whole).map_err(media_error)?
+                        else {
+                            if self.media.buffered() > self.max_media {
+                                return Err(ObservationError::Limit);
+                            }
+                            continue;
+                        };
+                        let init = self.init.as_ref().ok_or(ObservationError::Media)?;
+                        TrimmedFragment::trim(joined, init).map_err(media_error)?
+                    } else {
+                        fragment
+                    };
                     if fragment.wire_len() > self.max_media as u64 {
                         return Err(ObservationError::Limit);
                     }

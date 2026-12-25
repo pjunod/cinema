@@ -14,6 +14,8 @@ failures.
 
 | File | Answers | |
 |---|---|---|
+| [CLUSTER-IDENTITY-PRESENTATION.md](CLUSTER-IDENTITY-PRESENTATION.md) | How a cluster presents one server to clients and the web UI, with nodes shown by a reversible switch; current behaviour per surface and the slice plan. | open |
+| [CLUSTER-IDENTITY-OPERATIONS.md](CLUSTER-IDENTITY-OPERATIONS.md) | How to show a cluster as one server or as its nodes, what each client sees in each position, how to give the web app one public address and recover from a wrong one, and what follows a rename. | built |
 | [STANDALONE-SQLITE-PORT.md](STANDALONE-SQLITE-PORT.md) | How standalone becomes native SQLite with no Raft through a Local facade backend, and the slice and file-ownership plan. | built |
 | [CLUSTER-TIMING-BOUNDED-FIXES.md](CLUSTER-TIMING-BOUNDED-FIXES.md) | How delayed activation consumes one lease and optional reconciliation cannot starve renewal. | built |
 | [VOTER-TIMING-OBSERVATION-BUILD.md](VOTER-TIMING-OBSERVATION-BUILD.md) | Passive voter timing instrumentation, bounded collection and limits. | open |

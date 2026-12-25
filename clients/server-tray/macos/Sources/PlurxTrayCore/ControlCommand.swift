@@ -59,14 +59,17 @@ public enum ControlCommand: Equatable, Sendable {
     }
 
     /// Wall-clock bound for one invocation. Stop/restart wait for the daemon's
-    /// committed drain and clean-exit receipt; prepare downloads and verifies
-    /// a release. Apply only hands the transaction to the detached worker.
+    /// committed drain and clean-exit receipt; a restart then follows the new
+    /// server for as long as the controller does, ten minutes when it is slow
+    /// to start; prepare downloads and verifies a release. Apply only hands
+    /// the transaction to the detached worker.
     public var timeoutSeconds: Int {
         switch self {
         case .status, .startupGet, .updatesStatus, .logs: return 15
         case .startupSetServer, .updatesCancel: return 60
         case .start, .updatesCheck, .updatesApply: return 120
-        case .stop, .restart: return 300
+        case .stop: return 300
+        case .restart: return 930
         case .updatesPrepare: return 900
         }
     }

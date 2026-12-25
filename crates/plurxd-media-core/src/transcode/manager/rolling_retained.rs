@@ -4,6 +4,8 @@ use super::*;
 pub(super) struct AttachedRollingSession<'a> {
     pub(super) backing: RollingBacking,
     pub(super) frozen: FrozenHlsPresentation,
+    /// How long after the media's start its first picture is shown.
+    pub(super) picture_lead_ms: i64,
     pub(super) artifact: Option<Arc<crate::vodserve::retained::RollingArtifact>>,
     pub(super) recovery: Option<&'a SessionRecoveryIdentity>,
     pub(super) kind: SessionKind,
@@ -116,6 +118,7 @@ impl TranscodeManager {
                     _reader: None,
                 },
                 frozen,
+                picture_lead_ms: 0,
                 artifact: Some(Arc::clone(&artifact)),
                 recovery: None,
                 kind,
@@ -176,6 +179,7 @@ impl TranscodeManager {
         let AttachedRollingSession {
             backing,
             frozen,
+            picture_lead_ms,
             artifact,
             recovery,
             kind,
@@ -193,7 +197,8 @@ impl TranscodeManager {
             already_published,
         } = start;
         let start_seconds = frozen.context.start_seconds;
-        let media_origin_seconds = frozen.context.media_origin_seconds;
+        let media_origin_seconds =
+            frozen.context.media_origin_seconds + picture_lead_ms as f64 / 1_000.0;
         let file_id = frozen.file.id;
         let item_id = frozen.file.item_id;
         let control = crate::playback_control::RollingControlHandle::spawn(control_kind);
@@ -278,6 +283,7 @@ impl TranscodeManager {
             source_audio_index: None,
             speaker_atmos_source: std::sync::OnceLock::new(),
             media_origin_exact: true,
+            picture_lead_ms,
             method,
             start_seconds,
             media_origin_seconds,

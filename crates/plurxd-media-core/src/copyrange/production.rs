@@ -445,6 +445,8 @@ pub(crate) struct CopyRangeProduction {
     /// fragment's earliest decode time, as ticks and timescale), set with the
     /// origin. A player places captions against this clock.
     output_zero: std::sync::OnceLock<(u64, u32)>,
+    /// How long after that start the first picture is shown, set with it.
+    picture_lead_ms: std::sync::OnceLock<i64>,
     /// The most this copy was charged. The mux owns the charge and the
     /// local generation retains it through physical settlement. The
     /// production itself only reads the peak.
@@ -524,6 +526,7 @@ impl CopyRangeProduction {
             seek_bootstrap,
             wanted_ms: initial_anchor_ms,
             output_zero: std::sync::OnceLock::new(),
+            picture_lead_ms: std::sync::OnceLock::new(),
             bank: AsyncMutex::new(ReadBank {
                 rule,
                 startup_protected: false,
@@ -689,6 +692,10 @@ impl CopyRangeProduction {
         let scaled = u128::from(ticks) * 90_000 / u128::from(timescale);
         u64::try_from(scaled).ok()
     }
+    /// [`Self::picture_lead_ms`]; zero until the origin is known.
+    pub(crate) fn picture_lead_ms(&self) -> i64 {
+        self.picture_lead_ms.get().copied().unwrap_or(0)
+    }
     pub(crate) fn is_live(&self) -> bool {
         !self.stop.is_cancelled() && self.failed().is_none()
     }
@@ -853,6 +860,7 @@ impl CopyRangeProduction {
                     av_dts,
                     timescale,
                     av_start,
+                    picture_lead_ms,
                 } => {
                     census.verify_seek_landing(first_packet, self.wanted_ms)?;
                     files.set_origin(census.range_origin_ms(
@@ -862,7 +870,9 @@ impl CopyRangeProduction {
                         timescale,
                         av_start,
                     )?)?;
-                    if self.output_zero.set(av_start).is_err() {
+                    if self.output_zero.set(av_start).is_err()
+                        || self.picture_lead_ms.set(picture_lead_ms).is_err()
+                    {
                         return Err("copy_init_contract_changed".into());
                     }
                     self.seek_bootstrap.verified_landing();

@@ -49,6 +49,14 @@ pub struct ServerInfo {
     pub node_id: String,
     /// True when discovery publishes one record per configured cluster node.
     pub cluster_advertisement: bool,
+    /// The `cluster.present_nodes` switch: whether Plex-family clients are
+    /// shown each cluster node rather than the one server they form. It has
+    /// no effect on a server outside a cluster.
+    pub present_nodes: bool,
+    /// The one address people use for the web app (`cluster.public_url`).
+    /// Absent when none is set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub public_url: Option<String>,
     /// Explicit cluster configuration or a persisted network member.
     pub cluster_enabled: bool,
     pub uptime_seconds: u64,
@@ -90,11 +98,17 @@ pub async fn server_info(State(state): State<AppState>) -> Result<Json<ServerInf
     let name = configured_server_name(&state).await?;
     let setup_required = state.store.count_users().await? == 0;
     let android_app = super::web::android_apk_path(&state.system.data_dir).is_some();
-    let display_mode_match = state
+    let settings = state
         .applied
-        .setting(keys::PLAYBACK_DISPLAY_MODE_MATCH)
-        .await?
-        .is_some_and(|value| value.trim() == "1");
+        .setting_values(&[
+            keys::PLAYBACK_DISPLAY_MODE_MATCH,
+            keys::CLUSTER_PRESENT_NODES,
+            keys::CLUSTER_PUBLIC_URL,
+        ])
+        .await?;
+    let setting = |key: &str| settings.get(key).map(String::as_str);
+    let display_mode_match =
+        setting(keys::PLAYBACK_DISPLAY_MODE_MATCH).is_some_and(|value| value.trim() == "1");
     Ok(Json(ServerInfo {
         capability_features: plurx_core::playback::CAPABILITY_FEATURES,
         decoder_compaction_contract: plurx_core::playback::DECODER_COMPACTION_CONTRACT,
@@ -106,6 +120,11 @@ pub async fn server_info(State(state): State<AppState>) -> Result<Json<ServerInf
         instance_id,
         node_id: state.node_id.clone(),
         cluster_advertisement: state.cluster_advertisement,
+        present_nodes: plurx_core::store::stored_switch(
+            setting(keys::CLUSTER_PRESENT_NODES),
+            false,
+        ),
+        public_url: super::public_url::stored(setting(keys::CLUSTER_PUBLIC_URL)),
         cluster_enabled: state
             .cluster
             .deployment_enabled(state.cluster_advertisement),
@@ -139,6 +158,10 @@ pub struct ServerNodeDto {
     /// otherwise the hostname — the LAN picker's rule — and the configured
     /// name only when neither exists. Clients show this as is.
     pub display_name: String,
+    /// Whether this node is a member of a cluster, by the rule that decides
+    /// whether Plex-family clients may be shown it. The web app names the node
+    /// in its header only then.
+    pub cluster_member: bool,
 }
 
 /// GET /api/v1/server/node — any signed-in user.
@@ -156,6 +179,14 @@ pub async fn server_node(
     Ok(Json(ServerNodeDto {
         display_name: plurx_core::config::server_display_name(&name, hostname.as_deref()),
         hostname,
+        cluster_member: crate::discovery::member_node_id(
+            state
+                .cluster
+                .deployment_enabled(state.cluster_advertisement),
+            state.cluster.role().standing,
+            &state.node_id,
+        )
+        .is_some(),
     }))
 }
 
@@ -344,6 +375,8 @@ pub struct ResourceOwnershipDto {
     pub state: &'static str,
     pub scope: &'static str,
     pub unreconciled_custody: Option<bool>,
+    /// Rows of ended work, which `unreconciled_custody` leaves out.
+    pub ended_custody: Option<plurx_core::adaptive_resources::runtime::EndedCustodyDiagnostics>,
     pub accounting: Option<plurx_core::adaptive_resources::LedgerSnapshot>,
     pub history: Option<plurx_core::resource_history::HistoryDiagnostics>,
     pub planning: Option<plurx_core::adaptive_resources::runtime::PlanningOwnershipDiagnostics>,
@@ -360,6 +393,7 @@ impl ResourceOwnershipDto {
                 state: "not_installed",
                 scope,
                 unreconciled_custody: None,
+                ended_custody: None,
                 accounting: None,
                 history: None,
                 planning: None,
@@ -368,6 +402,7 @@ impl ResourceOwnershipDto {
             };
         };
         let unreconciled_custody = Some(runtime.has_unreconciled_custody());
+        let ended_custody = Some(runtime.ended_custody());
         #[cfg(target_os = "linux")]
         let local_direct_service = state.transcode.local_direct_service(Instant::now());
         #[cfg(not(target_os = "linux"))]
@@ -377,6 +412,7 @@ impl ResourceOwnershipDto {
                 state: "available",
                 scope,
                 unreconciled_custody,
+                ended_custody,
                 accounting: Some(accounting),
                 history: runtime.history_diagnostics(),
                 planning: runtime.planning_ownership_diagnostics(),
@@ -387,6 +423,7 @@ impl ResourceOwnershipDto {
                 state: "accounting_unavailable",
                 scope,
                 unreconciled_custody,
+                ended_custody,
                 accounting: None,
                 history: runtime.history_diagnostics(),
                 planning: runtime.planning_ownership_diagnostics(),
@@ -672,6 +709,8 @@ pub async fn system_info(
         info: {
             let mut info = (*state.system).clone();
             info.tone_map.census = Some(tone_map_census_view(&state).await);
+            // Proved after boot when the startup probe failed.
+            info.hdr10_passthrough_vaapi = state.transcode.hdr10_passthrough_vaapi();
             info
         },
     }))
@@ -735,11 +774,11 @@ pub async fn optimize_transcoder(
         ));
     }
     crate::transcoder_optimization::start(
-        state.store,
-        state.node_id,
-        state.runtime_cache_dir,
-        state.system,
-        state.transcode,
+        state.store.clone(),
+        state.node_id.clone(),
+        state.runtime_cache_dir.clone(),
+        state.system.clone(),
+        state.transcode.clone(),
     )
     .await
     .map_err(ApiError::Conflict)?;
@@ -2720,6 +2759,9 @@ pub struct SettingsDto {
     /// On by default; off answers the thumbnail route 404 and runs no
     /// ffmpeg. The Developer tab's readiness rows are advisory.
     pub chapter_thumbnails: bool,
+    /// Make scrub preview sets while this server is idle, for the picture
+    /// shown while a viewer drags the seek bar. On by default.
+    pub scrub_previews: bool,
     /// What the subtitle-source store occupies on this node and what its
     /// producer is doing: the footprint its last sweep measured, its cap, the
     /// ride-alongs running now and the verdicts since this process started.
@@ -2738,6 +2780,10 @@ pub struct SettingsDto {
     /// Off by default: the guard then only measures and reports. The
     /// Developer readiness rows are advisory and never block this switch.
     pub cluster_clock_guard_enforced: bool,
+    /// Show Plex-family clients each cluster node (`cluster.present_nodes`).
+    pub cluster_present_nodes: bool,
+    /// The one address for the web app (`cluster.public_url`); empty for none.
+    pub cluster_public_url: String,
     /// Developer switch: which complete-output preparation a VOD start may
     /// queue — `off` (the default), `copy`, or `copy_and_encoded`.
     pub vod_output_preparation: &'static str,
@@ -3251,6 +3297,10 @@ async fn settings_dto(
             setting(keys::CHAPTER_THUMBNAILS).as_deref(),
             true,
         ),
+        scrub_previews: plurx_core::store::stored_switch(
+            setting(keys::SCRUB_PREVIEWS).as_deref(),
+            true,
+        ),
         subtitle_store: subtitle_store_diagnostics(
             state,
             plurx_core::store::stored_switch(
@@ -3263,6 +3313,12 @@ async fn settings_dto(
         cluster_media_pool_ready,
         cluster_session_takeover_enabled,
         cluster_clock_guard_enforced,
+        cluster_present_nodes: plurx_core::store::stored_switch(
+            setting(keys::CLUSTER_PRESENT_NODES).as_deref(),
+            false,
+        ),
+        cluster_public_url: super::public_url::stored(setting(keys::CLUSTER_PUBLIC_URL).as_deref())
+            .unwrap_or_default(),
         vod_output_preparation,
         vod_rolling_retention: true,
         probe_retry_mins,
@@ -3558,6 +3614,7 @@ pub struct UpdateSettings {
     pub subtitle_cluster_sources: Option<bool>,
     pub subtitle_backfill: Option<bool>,
     pub chapter_thumbnails: Option<bool>,
+    pub scrub_previews: Option<bool>,
     /// Playback language defaults. ISO 639 codes ("eng"); mode is
     /// "auto" | "always" | "off".
     pub default_audio_lang: Option<String>,
@@ -3597,6 +3654,9 @@ pub struct UpdateSettings {
     /// Turn the cluster clock guard's refusals on or off cluster-wide. Never
     /// refused: readiness prerequisites are advisory only.
     pub cluster_clock_guard_enforced: Option<bool>,
+    pub cluster_present_nodes: Option<bool>,
+    /// An http(s) origin, or empty to clear it. Only its form is checked.
+    pub cluster_public_url: Option<String>,
     /// `off`, `copy` or `copy_and_encoded`. Never refused by readiness;
     /// turning it off cancels queued rows of the kinds it no longer admits.
     pub vod_output_preparation: Option<String>,
@@ -3736,6 +3796,7 @@ impl UpdateSettings {
             || self.subtitle_cluster_sources.is_some()
             || self.subtitle_backfill.is_some()
             || self.chapter_thumbnails.is_some()
+            || self.scrub_previews.is_some()
             || self.live_tv_deinterlace_output.is_some()
             || self.default_audio_lang.is_some()
             || self.default_sub_lang.is_some()
@@ -3753,6 +3814,8 @@ impl UpdateSettings {
             || self.cluster_media_pool_enabled.is_some()
             || self.cluster_session_takeover_enabled.is_some()
             || self.cluster_clock_guard_enforced.is_some()
+            || self.cluster_present_nodes.is_some()
+            || self.cluster_public_url.is_some()
             || self.vod_output_preparation.is_some()
             || self.probe_retry_mins.is_some()
             || self.artwork_retry_mins.is_some()
@@ -3825,6 +3888,11 @@ pub async fn update_settings(
             )));
         }
     }
+    let cluster_public_url = req
+        .cluster_public_url
+        .as_deref()
+        .map(super::public_url::parse)
+        .transpose()?;
     // `live_tv_owner_node_id` and `live_tv_fenced_owner` are legacy fields of
     // the single-owner model #537 replaced; both are accepted and ignored: the
     // owner is always this node's id and the attestation is never read.
@@ -4531,6 +4599,12 @@ pub async fn update_settings(
             .put_setting(keys::CHAPTER_THUMBNAILS, if on { "1" } else { "0" })
             .await?;
     }
+    if let Some(on) = req.scrub_previews {
+        state
+            .store
+            .put_setting(keys::SCRUB_PREVIEWS, if on { "1" } else { "0" })
+            .await?;
+    }
     if let Some(name) = server_name {
         state.store.put_setting(keys::SERVER_NAME, name).await?;
     }
@@ -4568,10 +4642,9 @@ pub async fn update_settings(
         state.watched.settings_changed();
     }
     if let Some(on) = req.monarr_watched_sync {
-        state
-            .store
-            .put_setting(keys::MONARR_WATCHED_SYNC, if on { "1" } else { "0" })
-            .await?;
+        // A change also rotates every binge holder ref (the setting epoch is
+        // in each one), in the same write.
+        plurxd_app::binge::put_watch_sync(state.store.as_ref(), on).await?;
     }
     if let Some(on) = req.dv_disk_keep_original {
         state
@@ -4939,6 +5012,18 @@ pub async fn update_settings(
             .put_setting(keys::VOD_OUTPUT_PREPARATION, mode)
             .await?;
     }
+    if let Some(enabled) = req.cluster_present_nodes {
+        state
+            .store
+            .put_setting(keys::CLUSTER_PRESENT_NODES, if enabled { "1" } else { "0" })
+            .await?;
+    }
+    if let Some(url) = &cluster_public_url {
+        state
+            .store
+            .put_setting(keys::CLUSTER_PUBLIC_URL, url)
+            .await?;
+    }
     if let Some(enabled) = req.cluster_clock_guard_enforced {
         state
             .store
@@ -5173,6 +5258,10 @@ pub struct Activity {
     pub detail: Option<String>,
     /// 0–100 when a meaningful percentage exists.
     pub percent: Option<u8>,
+    /// How many viewers or jobs a summary row stands for, so a client can add
+    /// rows up without reading its label. Absent on rows about one thing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub count: Option<usize>,
 }
 
 /// Result of the optional clustered half of an activity read. Ordinary
@@ -6003,10 +6092,7 @@ pub async fn activity(
             .sum::<usize>(),
         PeerActivityRead::LocalOnly | PeerActivityRead::DirectoryUnavailable => 0,
     };
-    let local = state.transcode.active_sessions().await
-        + state.streams.list().len()
-        + state.direct_plays.list().len();
-    let streams = local.saturating_add(remote);
+    let streams = local_streams(&state).await.saturating_add(remote);
     let live_tv = clustered_live_tv(state.live_tv.activities(), &peers);
     activities.retain(|activity| activity.kind != "live_tv");
     if !live_tv.is_empty() {
@@ -6019,12 +6105,12 @@ pub async fn activity(
             ),
             detail: None,
             percent: None,
+            count: Some(live_tv.len()),
         });
     }
 
-    // The historical local HLS-only summary would double count clustered
-    // streams. Replace it with the complete direct/remux/HLS total while
-    // retaining the established scan -> stream -> background-work ordering.
+    // The local row counts this node only. Replace it with the cluster total
+    // while retaining the established scan -> stream -> background-work order.
     activities.retain(|activity| activity.kind != "stream");
     if streams > 0 {
         let channel_context = crate::http::library_channels::active_contexts(
@@ -6052,6 +6138,7 @@ pub async fn activity(
                 },
                 detail: stream_detail,
                 percent: None,
+                count: Some(streams),
             },
         );
     }
@@ -6063,6 +6150,7 @@ pub async fn activity(
                 label: "Activity incomplete".to_owned(),
                 detail: Some(detail),
                 percent: None,
+                count: None,
             },
         );
     }
@@ -6072,14 +6160,21 @@ pub async fn activity(
 
 /// The header pill's count of durable background jobs running anywhere in
 /// the cluster: one grouped count over the shared queue, the same read the
-/// Background jobs page makes. `None` when nothing runs or the queue cannot
-/// be read; the pill is a hint and must not fail the indicator.
+/// Background jobs page makes. `None` when nothing runs. A queue that cannot
+/// be read must not fail the indicator, but it is not an idle one either, so
+/// it says the picture is incomplete.
 async fn background_jobs_activity(state: &AppState) -> Option<Activity> {
     let counts = match state.store.job_counts(crate::state::clock_ms()).await {
         Ok(counts) => counts,
         Err(error) => {
             tracing::debug!(%error, "background job counts unavailable for the activity pill");
-            return None;
+            return Some(Activity {
+                kind: "cluster_degraded",
+                label: "Activity incomplete".to_owned(),
+                detail: Some("Background jobs could not be counted".to_owned()),
+                percent: None,
+                count: None,
+            });
         }
     };
     running_jobs_activity(&counts)
@@ -6102,6 +6197,7 @@ fn running_jobs_activity(
         },
         detail: None,
         percent: None,
+        count: usize::try_from(running).ok(),
     })
 }
 
@@ -6123,6 +6219,14 @@ fn dvr_activity_detail(recording: &crate::live_tv::dvr::DvrActivity) -> String {
     format!("{} · {minutes} min left", channel.trim())
 }
 
+/// Every stream this node is delivering: HLS sessions, remuxes and direct
+/// plays, the same rows Activity lists as deliveries.
+async fn local_streams(state: &AppState) -> usize {
+    state.transcode.active_sessions().await
+        + state.streams.list().len()
+        + state.direct_plays.list().len()
+}
+
 async fn local_activity(state: &AppState) -> Result<Vec<Activity>, ApiError> {
     let mut activities = Vec::new();
 
@@ -6135,6 +6239,7 @@ async fn local_activity(state: &AppState) -> Result<Vec<Activity>, ApiError> {
             label: format!("Recording {}", recording.title),
             detail: Some(dvr_activity_detail(&recording)),
             percent: recording.percent,
+            count: None,
         });
     }
 
@@ -6149,6 +6254,7 @@ async fn local_activity(state: &AppState) -> Result<Vec<Activity>, ApiError> {
             },
             detail: None,
             percent: None,
+            count: Some(live_tv.len()),
         });
     }
 
@@ -6197,10 +6303,11 @@ async fn local_activity(state: &AppState) -> Result<Vec<Activity>, ApiError> {
             label,
             detail,
             percent,
+            count: None,
         });
     }
 
-    let streams = state.transcode.active_sessions().await;
+    let streams = local_streams(state).await;
     if streams > 0 {
         let channel_context = crate::http::library_channels::active_contexts(
             &state.transcode.active_session_ids().await,
@@ -6225,6 +6332,7 @@ async fn local_activity(state: &AppState) -> Result<Vec<Activity>, ApiError> {
             },
             detail,
             percent: None,
+            count: Some(streams),
         });
     }
 
@@ -6241,6 +6349,7 @@ async fn local_activity(state: &AppState) -> Result<Vec<Activity>, ApiError> {
             // report a percentage and inventing one would be a lie that reads
             // like a measurement.
             percent: None,
+            count: None,
         });
     }
 
@@ -6273,6 +6382,7 @@ async fn local_activity(state: &AppState) -> Result<Vec<Activity>, ApiError> {
                 ))
             },
             percent: (!sending).then_some(work.percent).flatten(),
+            count: None,
         });
     }
 
@@ -6282,6 +6392,7 @@ async fn local_activity(state: &AppState) -> Result<Vec<Activity>, ApiError> {
             label,
             detail,
             percent: None,
+            count: None,
         });
     }
 
@@ -7682,7 +7793,7 @@ pub(crate) async fn metrics(
         super::prometheus_http_request_metrics(),
         crate::panics::prometheus_panics(),
         crate::state::fragment_index_validation_prometheus() + &super::browse::detail_projection_prometheus(),
-        crate::subtitle_source::prometheus() + &crate::copy_analysis::ride_prometheus() + &crate::subtitle_translation::ttfc::prometheus() + &crate::background_jobs::prometheus() + &crate::background_jobs::analysis_reconcile::prometheus() + &crate::state::analysis_completed_prometheus(&state.node_id) + &state.clock.prometheus() + &crate::source_custody::launch_prometheus(),
+        crate::subtitle_source::prometheus() + &crate::copy_analysis::ride_prometheus() + &crate::subtitle_translation::ttfc::prometheus() + &crate::background_jobs::prometheus() + &crate::background_jobs::analysis_reconcile::prometheus() + &plurxd_media_core::peer_attestation::prometheus() + &crate::state::analysis_completed_prometheus(&state.node_id) + &state.clock.prometheus() + &crate::source_custody::launch_prometheus(),
     );
     let process_metrics =
         process_metrics + &super::shared_source_playback::source_start_refusals_prometheus();

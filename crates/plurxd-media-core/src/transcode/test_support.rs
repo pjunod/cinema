@@ -828,6 +828,17 @@ impl<S: HlsDeliveryFixtureHost> HlsDeliveryFixture<S> {
             .await
             .expect("fixture file lookup")
             .expect("fixture file");
+        self.edit_frozen_presentation(session_id, |frozen, _| *frozen = file)
+            .await;
+    }
+
+    /// Replace the frozen file and codec context a session was published with.
+    #[cfg(feature = "test-support")]
+    pub async fn edit_frozen_presentation(
+        &mut self,
+        session_id: &str,
+        edit: impl FnOnce(&mut plurx_core::domain::MediaFile, &mut HlsContext),
+    ) {
         let registered = self
             .state
             .transcode()
@@ -841,12 +852,12 @@ impl<S: HlsDeliveryFixtureHost> HlsDeliveryFixture<S> {
 
         let session = Arc::get_mut(&mut self.session)
             .expect("fixture owns the only session reference while rebuilding presentation");
-        let context = session
+        let frozen = session
             .frozen_presentation
             .as_ref()
-            .expect("frozen fixture presentation")
-            .context
-            .clone();
+            .expect("frozen fixture presentation");
+        let (mut file, mut context) = (frozen.file.clone(), frozen.context.clone());
+        edit(&mut file, &mut context);
         session.frozen_presentation =
             Some(FrozenHlsPresentation::new(file, context, &session.kind));
         self.state
@@ -1070,6 +1081,7 @@ fn test_session_with_optional_child(
         source_audio_index: None,
         speaker_atmos_source: std::sync::OnceLock::new(),
         media_origin_exact: true,
+        picture_lead_ms: 0,
         backing: RollingBacking::Writer { directory: dir },
         recovery: None,
         response_incarnation: uuid::Uuid::new_v4(),

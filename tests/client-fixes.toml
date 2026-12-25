@@ -1,6 +1,306 @@
 version = 1
 enforce_after = "e8a910f"
 
+# A film's raw preview sheets stayed on disk, and in memory, after it ended.
+[[fixes]]
+id = "linux-player.scrub-sheets-removed-at-close"
+commits = ["aee65707429fe5962ba5c8cf621159b718b918e3"]
+source = "clients/linux-player/plurx_player/scrub.py"
+source_anchor = "self.job[-1].add_done_callback(lambda made: discard(made.result()))"
+test = "clients/linux-player/tests/test_scrub.py"
+test_anchor = "def test_closing_removes_every_file_even_one_still_being_made(self):"
+
+# The Android binge screens' adversarial review: a landed read is drawn
+# before its names are fetched, so an older read never overwrites a newer
+# one; dialog writes outlive their dialog and re-read after an inline
+# refusal that asks for it; an Up next poll never undoes a Skip; and the
+# Binging rail draws every invitation and plan card, keyed as on the web.
+[[fixes]]
+id = "android.binge-review-fixes"
+commits = ["1a4553776129b174bbcad0c52705359091f56652"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/BingeSection.kt"
+source_anchor = "internal suspend fun reread(read: suspend () -> BingeStatus?, names: suspend () -> List<BingePerson>)"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/BingeWriteOrderTest.kt"
+test_anchor = "fun anOlderReadWaitingOnNamesNeverDrawsOverANewerRead()"
+
+[[fixes]]
+id = "android.binge-review-fixes.dialog-reread"
+supplements = "android.binge-review-fixes"
+commits = []
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/BingeDialogs.kt"
+source_anchor = "internal fun bingeDismissed(refusedReread: Boolean): BingeDialogResult?"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/BingeWriteOrderTest.kt"
+test_anchor = "fun aDialogClosedAfterARefusalThatAskedForARereadStillRereads()"
+
+[[fixes]]
+id = "android.binge-review-fixes.up-next-skip"
+supplements = "android.binge-review-fixes"
+commits = []
+source = "clients/android/app/src/main/java/tv/plurx/app/player/UpNextCard.kt"
+source_anchor = "internal fun upNextAfterRefresh(current: UpNextTarget, readFor: Long, refreshed: UpNextTarget): UpNextTarget"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/UpNextCardTest.kt"
+test_anchor = "fun aPollThatReadTheEpisodeBeforeASkipDoesNotUndoTheSkip()"
+
+[[fixes]]
+id = "android.binge-review-fixes.rail-cards"
+supplements = "android.binge-review-fixes"
+commits = []
+source = "clients/android/app/src/main/java/tv/plurx/app/data/Binge.kt"
+source_anchor = "internal fun bingeRailCards(overview: BingeOverview?): List<BingeRailCard>"
+test = "clients/android/app/src/test/java/tv/plurx/app/data/BingeTest.kt"
+test_anchor = "fun aShowWithAnInvitationAndAPlanGetsBothCardsKeyedApartAsOnTheWeb()"
+
+# Android showed every cluster node as a separate server, signed in to one
+# node's address only, and sent the sign-in token to any host it fetched from.
+[[fixes]]
+id = "android.cluster-identity"
+commits = ["4bafbe41c99dddf8b304891c5f32a67cb03f5451", "01208aa259faeb105c40a46d200e4a2464a23cb9"]
+source = "clients/android/app/src/main/java/tv/plurx/app/data/Session.kt"
+source_anchor = "fun mayReceiveToken(origin: String)"
+test = "clients/android/app/src/test/java/tv/plurx/app/data/ClusterIdentityTest.kt"
+test_anchor = "@Test fun onlyAnOriginThatNamedTheClusterMayReceiveTheToken() {"
+
+# Shared screens faded text and drew white on gold, below 4.5:1 under Marquee.
+[[fixes]]
+id = "android.marquee-downgraded-facts-read"
+commits = ["db7fa36d2a2a529132a76ddb8e132dd0aa2aa482"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/theme/Theme.kt"
+source_anchor = "val accentBadgeInk"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/TrackListContrastTest.kt"
+test_anchor = "fun marqueesDowngradedFactsStillRead() {"
+
+# Playback info drew an ordinary transcode as a warning while the player's badge drew it as information; both now draw it as information.
+[[fixes]]
+id = "android.playback-info-transcode-tone"
+commits = ["512ed3049f7b8597dc024044dc6147a9e714a5f4"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlaybackInfoModel.kt"
+source_anchor = "InfoMethod.Transcode -> InfoStatus(method.label, InfoGlyph.Info, InfoTone.Info)"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackInfoModelTest.kt"
+test_anchor = "fun transcodeIsDeliveryInformationNotAWarning()"
+
+# A television recheck of Android Playback info: Diagnostics rows that drew raw or empty values, and a start time that ignored repairs.
+[[fixes]]
+id = "android.playback-info-tv-recheck.surface-ledger-in-words"
+commits = ["a5a487f9b09f5ab45a4921e9929b227489db4d8e"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlayerScreen.kt"
+source_anchor = "internal fun surfaceHistoryLine(rows: List<SurfaceLedgerRow>, epochMs: Long): String? {"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackInfoModelTest.kt"
+test_anchor = "fun surfaceHistoryIsOneLineAFaultInWordsFromThePlayersStart()"
+
+[[fixes]]
+id = "android.playback-info-tv-recheck.prepared-switch-rows-only-when-measured"
+commits = ["e2de828be3a5a597011077b63beae499d8d726e0"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PreparedSwitchMeasurement.kt"
+source_anchor = "val commit = commitAtMs ?: return null"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackInfoModelTest.kt"
+test_anchor = "fun aPlayWithNoSwitchHasNoPreparedSwitchRowsOrAvailability()"
+
+[[fixes]]
+id = "android.playback-info-tv-recheck.started-in-counts-repairs"
+commits = ["22f6b211b85b9e936d228aa580cf0d2c75b7e69a"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/FirstFrameRecord.kt"
+source_anchor = "fun startingElapsedMs(nowMs: Long): Long? ="
+test = "clients/android/app/src/test/java/tv/plurx/app/player/FirstFrameRecordTest.kt"
+test_anchor = "fun aRepairBeforeTheFirstFrameIsStillTheSameStart()"
+
+[[fixes]]
+id = "android.playback-info-tv-recheck.output-route-note"
+commits = ["8f2e42ce3f52afc2c79bd40b9ddcab34604b26bc"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlaybackInfoModel.kt"
+source_anchor = "\"device_audio\" -> details.deviceAudio to details.deviceAudioNote"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackInfoModelTest.kt"
+test_anchor = "fun theOutputRouteQualifierIsANoteNotPartOfTheValue()"
+
+[[fixes]]
+id = "android.playback-info-tv-recheck.start-record-carried-seek"
+commits = ["ff8cf05b73ddc923c2ca377a863537600c04e9a4"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/FirstFrameRecord.kt"
+source_anchor = "fun attempt(atMs: Long, seekPending: Boolean) {"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/FirstFrameRecordTest.kt"
+test_anchor = "fun aPendingSeekCarriedIntoARepairLeavesNoStartTime()"
+
+[[fixes]]
+id = "android.playback-info-tv-recheck.open-switch-window-is-pending"
+commits = ["e6a191c5dcac5dc3e22044a0b32bf8b314aa0db6"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlaybackInfoModel.kt"
+source_anchor = "details.preparedSwitch?.takeIf { it.settled }?.let { switch ->"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackInfoModelTest.kt"
+test_anchor = "fun aSwitchStillBeingMeasuredIsPendingNotMissing()"
+
+# A refused create left the stream that was still playing marked as never started, so Auto stopped deciding.
+[[fixes]]
+id = "android.refused-create-keeps-incumbent-established"
+commits = ["ef9e7d3b3ea878fce61fb6db252638626ec93490", "5e87e04d488ffc5f6390b2640a3f76cfd4fff92c"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt"
+source_anchor = "private fun settleUnattachedAttempt(attempt: PlaybackAttempt?) {"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/RefusedCreateIncumbentTest.kt"
+test_anchor = "@Test fun aRefusedChangeLeavesThePlayingStreamEstablished() {"
+
+# A refused reopen left the session it had kept without its encoder, VOD flag or status poll.
+[[fixes]]
+id = "android.refused-reopen-restores-kept-session"
+commits = ["96ca04e09093c5d798f0f23552d5c0d4eede67dd"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt"
+source_anchor = "private fun restoreKeptIncumbent(requestVersion: Long) {"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/RefusedCreateIncumbentTest.kt"
+test_anchor = "@Test fun aRefusedAutoRecoveryLeavesThePlayingSessionDescribed() {"
+
+# Themes without an information colour used their accent, so Transcode drew in red under Noirr and amber under Meridian; every theme now names a blue.
+[[fixes]]
+id = "android.theme-information-colour"
+commits = ["dbcae92c2907a44a3b51e060411ad1b4871c0180"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/theme/Theme.kt"
+source_anchor = "    val info: Color,"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/theme/MarqueeContrastTest.kt"
+test_anchor = "fun informationIsBlueInEveryPalette()"
+
+# A tunnelled start that hung the device's audio output was never remembered, so every later play of that sound failed the same way; it is now remembered the first time.
+[[fixes]]
+id = "android.tunnelled-start-broke-output"
+commits = ["b570530c01bc959d610660b9937ffe24d82f2bd7", "3d72573d37520d6a7c38baee7c852e2a7e3d84b9"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/TunnelingRecovery.kt"
+source_anchor = "fun outputStayedDown(positionMs: Long, bufferedPositionMs: Long): Pair<AudioPathKind, String>? {"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/TunnelingRecoveryTest.kt"
+test_anchor = "fun aStalledTunnelledStartWhoseUntunnelledRetryCannotOpenIsRememberedAtOnce()"
+
+[[fixes]]
+id = "apple.binge-dialog-write-outlives-dialog"
+commits = ["335bc98c9cb00d95fa8d5a1a5b2862dc816b8ee7"]
+source = "clients/apple/Sources/BingeViews.swift"
+source_anchor = 'if self.request?.id == request.id { close() }'
+test = "clients/apple/Tests/BingeModelTests.swift"
+test_anchor = "func testADialogsWriteOutlivesItsDialogAndIsSaidWhereItWasOpened() async throws {"
+
+[[fixes]]
+id = "apple.binge-pip-autoplay-and-late-skip"
+commits = ["268b4b34e803edbd49218f1bbe6cf7e1a06dd287"]
+source = "clients/apple/Sources/PlayerView.swift"
+source_anchor = "pictureInPicture && autoplay && playable ? .playNow : .showCard"
+test = "clients/apple/Tests/AppleClientTests.swift"
+test_anchor = "func testAnEpisodeEndingInPictureInPictureWithAutoplayPlaysTheNextOneThere() {"
+
+# Apple showed every cluster node as a separate server, signed in to one node's
+# address only, and sent the sign-in token to any host it fetched from. The
+# second commit closes the gaps an independent review found; the third keeps a
+# failure that was abandoned while a node was being verified off the screen;
+# the fourth releases the token before the recovery screen appears, so the end
+# of its network search no longer dismisses a report opened from that screen.
+[[fixes]]
+id = "apple.cluster-identity"
+commits = [
+    "c7226f66628044f6e2ec4d80500d252c8564c95e",
+    "c5c98e279f64aebc935acf0830bdd103ffbd85e6",
+    "1af076e3fec0a81892ae028346de179df101cdb4",
+    "3808011533e2e9d66ca5d6436a74a309e54cc51b",
+]
+source = "clients/apple/Sources/Session.swift"
+source_anchor = "func mayReceiveToken(_ origin: String) -> Bool {"
+test = "clients/apple/Tests/ClusterIdentityTests.swift"
+test_anchor = "func testTheTokenGoesOnlyToTheSignedInOrVerifiedOrigin() async {"
+
+[[fixes]]
+id = "apple.growing-start-matches-display"
+commits = ["0a9977672fe34a4b285bb3e2ca33dcf5cdcde5ac"]
+source = "clients/apple/Sources/PlayerController.swift"
+source_anchor = "self.applyDisplayCriteria(for: item, generation: self.openGeneration)"
+test = "clients/apple/Tests/PlayerOperationOwnershipTests.swift"
+test_anchor = "func testGrowingStartMatchesTheDisplayOnceItsItemIsReady()"
+
+# Shared screens faded text and drew white on gold, below 4.5:1 under Marquee.
+[[fixes]]
+id = "apple.marquee-controls-read-as-drawn"
+commits = ["c50fe5219d9acbfbd11f72da1208964d159c36dc"]
+source = "clients/apple/Sources/Theme.swift"
+source_anchor = "struct AccentProminentButtonStyle: PrimitiveButtonStyle {"
+test = "clients/apple/Tests/MarqueeTests.swift"
+test_anchor = "func testMarqueeControlsReadAsDrawn() throws {"
+
+[[fixes]]
+id = "apple.paused-match-outlasts-switch"
+commits = ["8e06cb4586de0c19792190cd247ac4835945a0f1"]
+source = "clients/apple/Sources/PlayerController.swift"
+source_anchor = "guard !self.isChangingStream || !self.isSuperseded(self.surfaceAttachedGeneration)"
+test = "clients/apple/Tests/PlayerOperationOwnershipTests.swift"
+test_anchor = "func testDisplayCriteriaLoadCannotOutlastItsBound()"
+
+[[fixes]]
+id = "apple.paused-reopen-matches-display"
+commits = ["a026a65f6cd230dde045f797e88aec16518e97ce"]
+source = "clients/apple/Sources/PlayerController.swift"
+source_anchor = "await itemPreparation.display(item)"
+test = "clients/apple/Tests/PlayerOperationOwnershipTests.swift"
+test_anchor = "func testPausedReopenMatchesTheDisplayBeforeItsItemAttaches()"
+
+# A picture-subtitle cue that already played shows again after a seek back.
+[[fixes]]
+id = "apple.pgs-overlay-cue-returns-after-seek-back"
+commits = ["22218512f2a246b03dcfcd734cb28d308595b9f0"]
+source = "clients/apple/Sources/PlayerSurface.swift"
+source_anchor = "// A seek back revisits the interval, so the animation stays for"
+test = "clients/apple/Tests/AppleClientTests.swift"
+test_anchor = "func testPGSOverlayCueStaysScheduledAfterItsIntervalForASeekBack() throws {"
+
+# A wide picture in a tall poster took taps meant for the cards beside it. The
+# second commit applies the same limit to the Home banner; the test covers the cards.
+[[fixes]]
+id = "apple.wide-poster-tap-area"
+commits = [
+    "0ec31c6b8b793ef26f4a6243b429e5a71cf4bb38",
+    "d082f8bec34544e7667c3b41285f51ce1bc42542",
+]
+source = "clients/apple/Sources/Components.swift"
+source_anchor = "// rest but leaves it tappable, over the cards on either side."
+test = "clients/apple/UITests/LibraryRowsNavigationTests.swift"
+test_anchor = "func testTappingAPosterWithWideArtworkOpensThatFilm() throws {"
+
+# The controller now follows a server that is slow to start for up to ten
+# minutes, but both trays reported a restart as timed out after five or six.
+[[fixes]]
+id = "desktop.macos-restart-starting-wait"
+commits = ["7057268d572995685551711416223a88a26a655b"]
+source = "clients/server-tray/macos/Sources/PlurxTrayCore/ControlCommand.swift"
+source_anchor = "case .restart: return 930"
+test = "clients/server-tray/macos/Tests/PlurxTrayCoreTests/ProtocolTests.swift"
+test_anchor = "func testRestartIsAllowedTheControllersStartingWait()"
+
+[[fixes]]
+id = "desktop.tray-core-restart-starting-wait"
+commits = []
+supplements = "desktop.macos-restart-starting-wait"
+source = "crates/plurx-tray/src/command.rs"
+source_anchor = "Self::Restart => 990,"
+test = "crates/plurx-tray/src/tests.rs"
+test_anchor = "fn restart_is_allowed_the_controllers_starting_wait()"
+
+# A restart that ended was replaced by a later transaction, but both trays kept
+# polling the old ID and held their controls until relaunch.
+[[fixes]]
+id = "desktop.macos-superseded-transaction"
+commits = ["6bb2049eafbc0d139f986bbf1227ed55cfdd0b9a"]
+source = "clients/server-tray/macos/Sources/PlurxTrayCore/TrayController.swift"
+source_anchor = "snapshot.update?.transactionId == transaction {"
+test = "clients/server-tray/macos/Tests/PlurxTrayCoreTests/TrayControllerTests.swift"
+test_anchor = "func testSupersededTransactionReleasesTheControls()"
+
+[[fixes]]
+id = "desktop.tray-core-superseded-transaction"
+commits = []
+supplements = "desktop.macos-superseded-transaction"
+source = "crates/plurx-tray/src/core.rs"
+source_anchor = "if superseded && still_shown {"
+test = "crates/plurx-tray/src/tests.rs"
+test_anchor = "fn superseded_transaction_releases_the_controls()"
+
+# An invitation for four serving nodes is past the medium-correction capacity, so
+# no client drew its QR code.
+[[fixes]]
+id = "sharing.invitation-qr-four-nodes"
+commits = ["92eb694b0c49ac3f4aae201dc5722e88d5d75237"]
+source = "crates/plurxd/src/web/pages/sharing-qr.js"
+source_anchor = "bytes.length>2331?LOW:MEDIUM"
+test = "tests/web/sharing-management.test.js"
+test_anchor = "for(const length of [120,1300,2331,2332,2953]){"
+
 # Media3 renames every format of a merged item, so the id configured on a
 # sidecar never matches on its own while a file plays directly.
 [[fixes]]
@@ -880,7 +1180,7 @@ test_anchor = "fun liveTvServerStateReadsTheServersFourPhasesAndNothingElse()"
 id = "android.playback-info-review-20261213"
 commits = ["3406d74875b01e5e1ca7790ab435c2b7b4185dc2"]
 source = "clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt"
-source_anchor = "firstFrame.rendered(playbackTelemetry.firstFrame(monotonicNowMs())?.elapsedMs)"
+source_anchor = "firstFrame.rendered(renderedAtMs)"
 test = "clients/android/app/src/test/java/tv/plurx/app/player/FirstFrameRecordTest.kt"
 test_anchor = "fun aSeekAfterTheFirstFrameStaysPlayingAndKeepsStartedIn()"
 
@@ -2108,7 +2408,7 @@ id = "apple.self-signed-http-upgrade-before-credentials"
 commits = []
 supplements = "apple.self-signed-server-identity"
 source = "clients/apple/Sources/PlurxAPI.swift"
-source_anchor = "func connectionOrigin() async throws -> String"
+source_anchor = "func connectionOrigin(using transport: URLSession? = nil) async throws -> String"
 test = "clients/apple/Tests/AuthSessionSafetyTests.swift"
 test_anchor = "func testConnectPromotesHTTPBeforeLoginAndNoRedirectAPIReads"
 
@@ -3197,7 +3497,7 @@ test_anchor = "hlsSessionOriginDrivesTheControllerTimeline"
 id = "android.perf2-n0-telemetry-wiring"
 commits = ["995fde9"]
 source = "clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt"
-source_anchor = "playbackTelemetry.firstFrame(monotonicNowMs())"
+source_anchor = "playbackTelemetry.firstFrame(renderedAtMs)"
 test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackTelemetryTest.kt"
 test_anchor = "controllerWiringPostsResumeTtffFromStartThroughFirstFrame"
 
@@ -9157,7 +9457,7 @@ id = "apple.growing-preparation-retains-ingress-recovery"
 commits = []
 supplements = "apple.growing-master-waits-for-media-child"
 source = "clients/apple/Sources/PlayerController.swift"
-source_anchor = "let successor = Session.shared.nextMediaFailoverURL(path,"
+source_anchor = "let successor = await ClusterFailover.nextMediaURL(path,"
 test = "clients/apple/Tests/PlayerOperationOwnershipTests.swift"
 test_anchor = "func testGrowingPreparationRecoversIngressAndCannotAttachAfterStop()"
 
@@ -9629,7 +9929,7 @@ test_anchor = "func testTabMovementDefersContentFocusWhileSameTabBackRestoresBoo
 id = "apple.tv-recovery-visible-during-discovery"
 commits = ["b1067e120b2b24ee56ab277f6468d66f35ed70b1"]
 source = "clients/apple/Sources/AppModel.swift"
-source_anchor = "guard generation == authenticationGeneration, phase == .reconnectFailed else { return }"
+source_anchor = "generation == authenticationGeneration && phase == .reconnectFailed && !Task.isCancelled"
 test = "clients/apple/UITests/TVConnectionNavigationTests.swift"
 test_anchor = "func testSavedConnectionRecoveryReportAndRetryKeepCredentials()"
 

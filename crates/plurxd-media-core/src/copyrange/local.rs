@@ -605,6 +605,12 @@ impl LocalCopyRange {
             .await
     }
 
+    /// How long after the range's media origin its first picture is shown:
+    /// a native player calls that picture zero, hls.js the origin.
+    pub fn picture_lead_ms(&self) -> i64 {
+        self.production.picture_lead_ms()
+    }
+
     /// The session's accepted rendered report.
     pub async fn mark_rendered(
         &self,

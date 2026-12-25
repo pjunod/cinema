@@ -1278,9 +1278,10 @@ def independent_command_coverage(api, artifacts, jobs, logs, source, root):
     daemon = native.clean(logs['cluster_daemon'].decode('utf-8', 'strict'))
     receipts.require('--test cluster_activation -- --nocapture' in daemon
                      and '--test cluster_activity -- --nocapture --test-threads=1' in daemon
-                     and len(re.findall(r'^test result: ok\. [1-9]\d* passed; 0 failed;', daemon, re.M)) == 2,
-                     'Missing one of the two actual daemon integration suites')
-    evidence['cluster_daemon'] = {'suites': ['cluster_activation', 'cluster_activity']}
+                     and '--test adaptive_two_node -- --nocapture --test-threads=1' in daemon
+                     and len(re.findall(r'^test result: ok\. [1-9]\d* passed; 0 failed;', daemon, re.M)) == 3,
+                     'Missing one of the three actual daemon integration suites')
+    evidence['cluster_daemon'] = {'suites': ['cluster_activation', 'cluster_activity', 'adaptive_two_node']}
 
     web = native.clean(logs['web_layout'].decode('utf-8', 'strict'))
     receipts.require('PASS no account token on capability requests; no VOD or account write from any Live TV path' in web

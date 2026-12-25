@@ -45,6 +45,16 @@ offline metadata alone cannot readmit a reader, and resuming a paused reader
 recomputes its current root keys and applies the maintenance limit. There is
 no physical-stop proof barrier.
 
+**Idle readers.** The scrub preview sweep ([SCRUB-PREVIEWS.md](SCRUB-PREVIEWS.md))
+reads under a class of its own, shown as `idle_read`. It takes no slot and is
+in no limit or byte quota above, so no reader ever waits for it. It is refused, and a running
+one stops within about 2 s, while other readers hold every maintenance slot of
+the root or its domain, or while playback, viewer preparation or a job a viewer
+waits for wants the source. Queued maintenance does not refuse it. Only one exists per root. For a
+video a viewer opened, the sweep reads as viewer preparation instead (resource
+`scrub-read:<node>:0`): maintenance yields to it, it yields to every other
+viewer read, and other preparations are admitted as if it were not there.
+
 The expanded lease catalog is forward-only. The origin/main binary at
 32fa rejects its rewritten pause/resume SQL during the exact
 source_arbitration_shape check; its managed-v6 and dispatch validators also

@@ -165,6 +165,13 @@ class TVNavigationTestCase: XCTestCase {
                        "Back must close the system keyboard: \(app.debugDescription)")
     }
 
+    func waitUntil(_ context: String, app: XCUIApplication, timeout: TimeInterval,
+                           condition: @escaping () -> Bool) {
+        let expectation = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in condition() }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [expectation], timeout: timeout), .completed,
+                       "\(context): \(app.debugDescription)")
+    }
+
     /// Bounded setup steering only; never used to prove the measured journey.
     func reachForSetup(_ target: XCUIElement, in app: XCUIApplication, limit: Int) {
         guard target.exists || target.waitForExistence(timeout: 5) else {

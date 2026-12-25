@@ -403,6 +403,7 @@
             source_audio_index: None,
             speaker_atmos_source: std::sync::OnceLock::new(),
             media_origin_exact: true,
+            picture_lead_ms: 0,
             backing: if cached {
                 RollingBacking::Cached {
                     directory: dir.to_path_buf(),
@@ -723,6 +724,16 @@
         assert_eq!(session.measure_scratch_bytes().await, ScratchMeasurement::NotScratch);
         gc_expired_segments(&session).await;
         assert!(path.exists(), "an absent typed selector grants no raw unlink authority");
+        tokio::fs::write(dir.path().join("index.m3u8"), b"#EXTM3U\n#EXT-X-ENDLIST\n")
+            .await
+            .expect("stray raw playlist");
+        assert_eq!(
+            session
+                .produced_playlist(Instant::now() + Duration::from_secs(1))
+                .await,
+            None,
+            "a raw path never proves a selected copy's completion"
+        );
     }
 
     fn reserve_test_admissions(session: &Session, admissions: &Admissions) {

@@ -2577,7 +2577,13 @@ async fn source_actual_actor(
     let response = actor
         .wait_ready(Instant::now() + Duration::from_secs(15))
         .await
-        .expect("actual published actor");
+        .unwrap_or_else(|error| {
+            panic!(
+                "actual published actor: {error:?} at {:?}: {:?}",
+                actor.startup_failure_stage(),
+                actor.startup_failure_reason()
+            )
+        });
     assert!(response.control.is_some());
     if mode == 28 {
         // A node with no copy slot left at all (three threads, a copy needs

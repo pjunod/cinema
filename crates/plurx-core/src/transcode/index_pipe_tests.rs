@@ -669,6 +669,355 @@ fn a_converting_copy_drops_the_enhancement_layer_on_the_promotion_branch_too() {
     );
 }
 
+/// A separate enhancement track reaches only a converting copy, after its
+/// picture, and never the outputs that observe the picture's packets.
+#[test]
+fn only_a_converting_copy_carries_a_separate_enhancement_track() {
+    let mut file = hevc_dv();
+    file.dolby_vision.profile = Some(7);
+    let copy = CopyVideoOptions::new(true, false).with_enhancement_track(Some(1));
+    let run = ["-map", "0:1", "-bsf:v:1", "filter_units=pass_types=62"].map(str::to_owned);
+    for plain in [
+        copy,
+        CopyVideoOptions::new(true, true).with_enhancement_track(Some(1)),
+    ] {
+        assert_eq!(
+            copy_video_args(&file, plain),
+            copy_video_args(&file, plain.with_enhancement_track(None))
+        );
+    }
+    let convert = copy.with_dolby_vision_conversion(true);
+    assert!(contains_run(&copy_video_args(&file, convert), &run));
+    assert_ne!(
+        crate::segplan::argv_fingerprint(&copy_video_args(&file, convert)),
+        crate::segplan::argv_fingerprint(&copy_video_args(
+            &file,
+            convert.with_enhancement_track(None)
+        )),
+    );
+    let args = copy_pipe_args_with_index_and_packet_clock(
+        &file,
+        0.0,
+        None,
+        false,
+        Pacing::unpaced(),
+        convert,
+        None,
+        "pipe:6",
+        "pipe:7",
+    )
+    .expect("clocked copy");
+    let clock = args.iter().rposition(|arg| arg == "pipe:6").expect("index");
+    assert!(contains_run(&args[..clock], &run));
+    assert!(!contains_run(&args[clock..], &run));
+}
+
+/// The production converting copy of a real split source: every picture gets
+/// its own RPU, converts to Profile 8.1, and the served init is one picture
+/// track with the record Cinema writes.
+#[test]
+#[ignore = "copies the file named by PLURX_TWO_TRACK_SOURCE with ffmpeg"]
+fn a_real_split_source_converts_as_one_stream() {
+    use crate::fmp4::{self, FragmentReader, Unit};
+    let path = std::env::var("PLURX_TWO_TRACK_SOURCE").expect("PLURX_TWO_TRACK_SOURCE");
+    let start = std::env::var("PLURX_TWO_TRACK_START").map_or(0.0, |at| at.parse().expect("start"));
+    let probe = std::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-of",
+            "json",
+            "-show_format",
+            "-show_streams",
+            &path,
+        ])
+        .output()
+        .expect("ffprobe");
+    let result =
+        crate::scan::probe::parse_probe_json(&serde_json::from_slice(&probe.stdout).expect("JSON"));
+    let mut file = hevc_dv();
+    file.path = path.into();
+    file.hdr = result.hdr;
+    file.hdr_format = result.hdr_format;
+    file.dolby_vision = result.dolby_vision;
+    assert!(crate::playback::dolby_vision_layers_are_split(&file));
+    let video = CopyVideoOptions::from_probe(&file, result.raw_json.as_deref(), true, true)
+        .with_dolby_vision_conversion(true);
+    let mut args = copy_video_only_pipe_args(&file, start, Pacing::unpaced(), video);
+    let output = args.len() - 1;
+    args.splice(output..output, ["-t".to_owned(), "20".to_owned()]);
+    let copy = std::process::Command::new("ffmpeg")
+        .args(&args)
+        .output()
+        .expect("ffmpeg");
+    assert!(
+        copy.status.success(),
+        "{}",
+        String::from_utf8_lossy(&copy.stderr)
+    );
+
+    let mut reader = FragmentReader::new();
+    reader.push(&copy.stdout);
+    let Some(Unit::Init(mut init)) = reader.next_unit().expect("init") else {
+        panic!("no init");
+    };
+    assert_eq!(init.tracks.len(), 1);
+    let track = init.tracks[0].clone();
+    let record = fmp4::DolbyVisionRecord::new(8, 6, false, true, true, 1).expect("record");
+    assert!(fmp4::set_dolby_vision_record(&mut init, &record).expect("record"));
+    fmp4::validate_hevc_decoder_configuration(&init).expect("decoder configuration");
+    let (mut pictures, mut fragments, mut layers) = (0, 0, Vec::new());
+    while let Some(unit) = reader.next_unit().expect("fragment") {
+        let Unit::Fragment(mut fragment) = unit else {
+            continue;
+        };
+        fragments += 1;
+        fmp4::rewrite_video_samples(&mut fragment, &init.tracks, track.id, |sample| {
+            let mut out = Vec::new();
+            let converted =
+                dvconvert::convert_length_prefixed(sample, track.nal_length_size, None, &mut out)
+                    .expect("conversion");
+            assert_eq!((converted.rpus, converted.source_profile), (1, Some(7)));
+            layers.push(format!("{:?}", converted.enhancement_layer));
+            pictures += 1;
+            Ok(out)
+        })
+        .expect("rewrite");
+    }
+    layers.dedup();
+    println!("{pictures} pictures converted in {fragments} fragments, {layers:?}");
+    assert!(pictures > 0);
+}
+
+/// Seeking a real split source with sound: the joined copy has the fragments,
+/// times and audio of the same copy taken without the enhancement track.
+#[test]
+#[ignore = "copies the file named by PLURX_TWO_TRACK_SOURCE with ffmpeg"]
+fn a_real_split_source_seeks_like_its_base_picture() {
+    use crate::fmp4::{FragmentReader, Unit};
+    type Shape = Vec<Vec<(u32, u64, Vec<(u32, i64, u32)>, Vec<Vec<u8>>)>>;
+    let path = std::env::var("PLURX_TWO_TRACK_SOURCE").expect("PLURX_TWO_TRACK_SOURCE");
+    let starts = std::env::var("PLURX_TWO_TRACK_STARTS").unwrap_or_else(|_| "0".into());
+    let mut file = hevc_dv();
+    file.path = path.into();
+    let shape = |start: f64, encode_audio: bool, enhancement: Option<u8>| -> Shape {
+        let video = CopyVideoOptions::new(true, true)
+            .with_dolby_vision_conversion(true)
+            .with_enhancement_track(enhancement);
+        let mut args = copy_pipe_args_with_dolby_vision(
+            &file,
+            start,
+            Some(0),
+            encode_audio,
+            Pacing::unpaced(),
+            video,
+        );
+        let output = args.len() - 1;
+        args.splice(output..output, ["-t".to_owned(), "6".to_owned()]);
+        let copy = std::process::Command::new("ffmpeg")
+            .args(&args)
+            .output()
+            .expect("ffmpeg");
+        assert!(
+            copy.status.success(),
+            "{}",
+            String::from_utf8_lossy(&copy.stderr)
+        );
+        let mut reader = FragmentReader::new();
+        reader.push(&copy.stdout);
+        let (mut shape, mut video) = (Vec::new(), 0);
+        while let Some(unit) = reader.next_unit().expect("unit") {
+            match unit {
+                Unit::Init(init) => {
+                    assert_eq!(init.tracks.len(), 2);
+                    video = init.tracks[0].id;
+                }
+                Unit::Fragment(fragment) => shape.push(
+                    fragment
+                        .tracks
+                        .iter()
+                        .map(|track| {
+                            let (mut times, mut sound) = (Vec::new(), Vec::new());
+                            for (sample, bytes) in fragment.samples_with_bytes(track.track_id) {
+                                times.push((sample.duration, sample.cto, sample.flags));
+                                if track.track_id != video {
+                                    sound.push(bytes.expect("bytes").to_vec());
+                                }
+                            }
+                            (track.track_id, track.base_decode_time, times, sound)
+                        })
+                        .collect(),
+                ),
+                _ => {}
+            }
+        }
+        shape
+    };
+    let mut different = Vec::new();
+    let starts = starts
+        .split(',')
+        .map(|at| at.parse::<f64>().expect("start"));
+    for (start, encode) in starts.flat_map(|at| [(at, false), (at, true)]) {
+        let plain = shape(start, encode, None);
+        let joined = shape(start, encode, Some(1));
+        assert!(plain.len() > 2);
+        // The last fragments end wherever `-t` cut each copy.
+        let whole = plain.len().min(joined.len()) - 1;
+        for at in 0..whole {
+            if plain[at] != joined[at] {
+                let brief = |shape: &Shape| {
+                    shape[at]
+                        .iter()
+                        .map(|(id, base, times, _)| {
+                            (*id, *base, times.len(), times.first().copied())
+                        })
+                        .collect::<Vec<_>>()
+                };
+                println!(
+                    "{start} fragment {at}: {:?} / {:?}",
+                    brief(&plain),
+                    brief(&joined)
+                );
+                different.push((start, encode));
+                break;
+            }
+        }
+        println!("{start} (encoded audio: {encode}): {whole} fragments compared");
+    }
+    assert!(different.is_empty(), "{different:?}");
+}
+
+/// A range copy of a real split source: its measured picture and its served
+/// twin both carry the RPUs, agree in size and time, and keep the clock the
+/// same copy has without the enhancement track.
+#[test]
+#[ignore = "copies the file named by PLURX_TWO_TRACK_SOURCE with ffmpeg"]
+fn a_real_split_source_measures_as_its_served_copy() {
+    use crate::fmp4::{FragmentReader, Unit, VideoOnlyFragment};
+    use crate::segplan::observed_range::{ObservedRangeAssembler, ObservedUnit};
+    use crate::segplan::{packet_clock::PacketClockParser, ranges::SourceTimestamp};
+    type Row = (u64, u64, Vec<(u64, u32, i64)>);
+    let path = std::env::var("PLURX_TWO_TRACK_SOURCE").expect("PLURX_TWO_TRACK_SOURCE");
+    let starts = std::env::var("PLURX_TWO_TRACK_STARTS").unwrap_or_else(|_| "0".into());
+    let mut file = hevc_dv();
+    file.path = path.into();
+    let directory = tempfile::tempdir().expect("scratch");
+    let measured = |start: f64, enhancement: Option<u8>| -> Vec<Row> {
+        let video = CopyVideoOptions::new(true, true)
+            .with_dolby_vision_conversion(true)
+            .with_enhancement_track(enhancement);
+        let mut args = copy_pipe_args_with_index_and_packet_clock(
+            &file,
+            start,
+            Some(0),
+            false,
+            Pacing::unpaced(),
+            video,
+            None,
+            "pipe:6",
+            "pipe:7",
+        )
+        .expect("range recipe");
+        let output = |name: &str| directory.path().join(name).to_string_lossy().into_owned();
+        for pipe in ["pipe:1", "pipe:6", "pipe:7"] {
+            let at = args.iter().position(|arg| arg == pipe).expect("output");
+            args[at] = output(&pipe[5..]);
+            // `-copyts` counts the limit from the title's start.
+            args.splice(at..at, ["-t".to_owned(), (start + 6.0).to_string()]);
+        }
+        args.insert(0, "-y".to_owned());
+        let copy = std::process::Command::new("ffmpeg")
+            .args(&args)
+            .output()
+            .expect("ffmpeg");
+        let errors = String::from_utf8_lossy(&copy.stderr).into_owned();
+        assert!(copy.status.success(), "{errors}");
+        let read = |name: &str| std::fs::read(output(name)).expect("output");
+        let (av, canonical, clock) = (read("1"), read("6"), read("7"));
+
+        let mut lines = PacketClockParser::new();
+        let first = std::str::from_utf8(&clock)
+            .expect("text")
+            .lines()
+            .find_map(|line| lines.push_line(line).expect("clock line"))
+            .expect("a packet");
+        let origin = SourceTimestamp {
+            dts: first.dts,
+            time_base_num: first.time_base_num,
+            time_base_den: first.time_base_den,
+        };
+        let mut reader = FragmentReader::new();
+        reader.push(&av);
+        let mut served = Vec::new();
+        while let Some(unit) = reader.next_unit().expect("served") {
+            if let Unit::Fragment(fragment) = unit {
+                served.push(fragment);
+            }
+        }
+        let mut assembler =
+            ObservedRangeAssembler::new(origin, 0, 4096, 1 << 30).expect("assembler");
+        let (mut media, mut packets, mut rows, mut id) = (0, 0, Vec::new(), 0);
+        while media < canonical.len() || packets < clock.len() {
+            let fed = [
+                assembler.feed_media(&canonical[media..(media + 65_536).min(canonical.len())]),
+                assembler.feed_clock(&clock[packets..(packets + 512).min(clock.len())]),
+            ];
+            for (at, fed) in fed.into_iter().enumerate() {
+                let fed =
+                    fed.unwrap_or_else(|error| panic!("{start} row {}: {error:?}", rows.len()));
+                *[&mut media, &mut packets][at] += fed.consumed;
+                match fed.event {
+                    Some(ObservedUnit::Init(init)) => id = init.tracks[0].id,
+                    Some(ObservedUnit::Fragment { fragment, clock }) => {
+                        let twin = &served[rows.len()];
+                        let view = VideoOnlyFragment::from(&fragment);
+                        let samples: Vec<_> = view
+                            .fragment()
+                            .samples_with_bytes(id)
+                            .into_iter()
+                            .enumerate()
+                            .map(|(at, (sample, _))| {
+                                (
+                                    view.sample_size(at, sample.size),
+                                    sample.duration,
+                                    sample.cto,
+                                )
+                            })
+                            .collect();
+                        let theirs: Vec<_> = twin
+                            .samples_with_bytes(id)
+                            .into_iter()
+                            .map(|(s, _)| (u64::from(s.size), s.duration, s.cto))
+                            .collect();
+                        assert_eq!(samples, theirs, "{start} row {}", rows.len());
+                        rows.push((clock.canonical_dts, clock.duration, samples));
+                    }
+                    None => {}
+                }
+            }
+        }
+        assembler.mark_media_eof().expect("media end");
+        assembler.mark_clock_eof().expect("clock end");
+        rows
+    };
+    for start in starts
+        .split(',')
+        .map(|at| at.parse::<f64>().expect("start"))
+    {
+        let (plain, joined) = (measured(start, None), measured(start, Some(1)));
+        let whole = plain.len().min(joined.len()) - 1;
+        assert!(whole > 2);
+        for (at, (plain, joined)) in plain.iter().zip(&joined).take(whole).enumerate() {
+            assert_eq!((plain.0, plain.1), (joined.0, joined.1), "{start} row {at}");
+            assert_eq!(plain.2.len(), joined.2.len(), "{start} row {at}");
+            for (plain, joined) in plain.2.iter().zip(&joined.2) {
+                assert!(joined.0 > plain.0 && (joined.1, joined.2) == (plain.1, plain.2));
+            }
+        }
+        println!("{start}: {whole} measured rows equal");
+    }
+}
+
 /// A converted stream gets its own fragment index.
 ///
 /// Its bytes differ from both the stripped and the preserved copy, so its

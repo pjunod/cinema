@@ -143,6 +143,7 @@ pub(crate) async fn rehearse_start_window(
                         av_dts,
                         timescale,
                         av_start,
+                        ..
                     } => {
                         census.verify_seek_landing(first_packet, wanted_ms)?;
                         let projected = census.range_origin_ms(
