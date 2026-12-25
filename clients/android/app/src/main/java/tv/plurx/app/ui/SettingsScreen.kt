@@ -276,6 +276,7 @@ fun SettingsScreen(
                 // Approving from a television is out of scope, like scanning there.
                 if (formFactor != FormFactor.Television) {
                     PreferenceAction("Sign in another device", onClick = { approvingDevice = true })
+                    PreferenceSwitch("Offer to sign in nearby devices", preferences.nearbySignIn, vm::setNearbySignIn)
                 }
                 PreferenceAction("Change server", onClick = vm::changeServer)
                 PreferenceAction(

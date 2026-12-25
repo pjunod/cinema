@@ -165,6 +165,13 @@ interface PlurxApi {
     @POST("auth/device-sign-ins/claim")
     suspend fun claimDeviceSignIn(@Body body: DeviceSignInClaimReq): DeviceSignInClaim
 
+    @GET("auth/device-sign-ins/nearby")
+    suspend fun nearbyDeviceSignIns(): DeviceSignInNearbyList
+
+    /** A claim by the number picked on the nearby card. */
+    @POST("auth/device-sign-ins/{id}/claim")
+    suspend fun claimNearbyDeviceSignIn(@Path("id") id: String, @Body body: DeviceSignInNumberReq): DeviceSignInClaim
+
     @POST("auth/device-sign-ins/{id}/approve")
     suspend fun approveDeviceSignIn(@Path("id") id: String): Response<Unit>
 

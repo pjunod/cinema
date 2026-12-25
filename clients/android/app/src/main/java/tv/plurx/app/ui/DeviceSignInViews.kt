@@ -25,10 +25,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
@@ -54,7 +59,8 @@ internal fun DeviceSignInPanel(state: DeviceSignInState) {
                     Image(
                         qr,
                         contentDescription = "Sign-in QR code",
-                        modifier = Modifier.size(if (television) 240.dp else 200.dp),
+                        // The number below needs the room on a television.
+                        modifier = Modifier.size(if (television && state.match == null) 240.dp else 200.dp),
                         filterQuality = FilterQuality.None,
                     )
                 }
@@ -63,6 +69,19 @@ internal fun DeviceSignInPanel(state: DeviceSignInState) {
                     style = if (television) MaterialTheme.typography.headlineLarge
                     else MaterialTheme.typography.headlineMedium,
                 )
+                state.match?.let { number ->
+                    Text(
+                        buildAnnotatedString {
+                            append("If another device asks, choose ")
+                            withStyle(SpanStyle(fontSize = if (television) 48.sp else 32.sp, fontWeight = FontWeight.Bold)) {
+                                append(number.toString())
+                            }
+                        },
+                        style = if (television) MaterialTheme.typography.titleMedium
+                        else MaterialTheme.typography.bodyLarge,
+                        textAlign = TextAlign.Center,
+                    )
+                }
                 Text(
                     if (state.scanned) "Confirm on your other device"
                     else "Open Cinema on a device that's signed in, go to Settings > Account > " +
@@ -95,13 +114,14 @@ private sealed interface ApproverStep {
     data class Done(val message: String) : ApproverStep
 }
 
-/** Settings > Account > Sign in another device: scan or type, look, decide. */
+/** Settings > Account > Sign in another device: scan or type, look, decide.
+ *  The nearby card opens it at [offered], already claimed. */
 @Composable
-internal fun DeviceSignInApprover(vm: AppViewModel, onClose: () -> Unit) {
+internal fun DeviceSignInApprover(vm: AppViewModel, onClose: () -> Unit, offered: DeviceSignInClaim? = null) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var step by rememberEntryPresentation("settings:deviceSignInStep") {
-        mutableStateOf<ApproverStep>(ApproverStep.Enter())
+    var step by rememberEntryPresentation("settings:deviceSignInStep", offered?.id) {
+        mutableStateOf<ApproverStep>(offered?.let { ApproverStep.Confirm(it) } ?: ApproverStep.Enter())
     }
     var typed by rememberEntryPresentation("settings:deviceSignInCode") { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }

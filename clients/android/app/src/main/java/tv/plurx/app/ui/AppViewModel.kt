@@ -59,6 +59,7 @@ import tv.plurx.app.data.LoginReq
 import tv.plurx.app.data.LoginResp
 import tv.plurx.app.data.DeviceSignInClaim
 import tv.plurx.app.data.DeviceSignInClaimReq
+import tv.plurx.app.data.DeviceSignInNumberReq
 import tv.plurx.app.data.DeviceSignInPollReq
 import tv.plurx.app.data.DeviceSignInStartReq
 import tv.plurx.app.player.isTelevision
@@ -579,6 +580,43 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private val signIns = AuthGeneration()
+    private val nearby = NearbySignIn(signIns, System::currentTimeMillis)
+    internal val nearbySignIn: StateFlow<NearbySignInState> = nearby.state.asStateFlow()
+
+    /** Ask for nearby sign-ins for as long as the caller stays active. */
+    suspend fun runNearbySignIn() {
+        if (_phase.value != Phase.Ready || isTelevision(getApplication())) return
+        nearby.muteUntil(settings.nearbySignInMutedUntil.first())
+        pollNearbySignIns(
+            list = {
+                signIns.fence { api().nearbyDeviceSignIns() }
+                    ?: throw CancellationException("Sign-in superseded")
+            },
+            mutedForMs = nearby::mutedForMs,
+            show = nearby::offer,
+            wait = { delay(it) },
+        )
+    }
+
+    internal fun pickNearbyNumber(number: Int) {
+        viewModelScope.launch {
+            nearby.pick(
+                number,
+                claim = { id, picked -> api().claimNearbyDeviceSignIn(id, DeviceSignInNumberReq(picked)) },
+                wait = { delay(it) },
+            )
+        }
+    }
+
+    /** "Not me": quiet on this device for a while. The server is not told. */
+    internal fun muteNearbySignIn() {
+        val until = nearby.notMe()
+        viewModelScope.launch { settings.saveNearbySignInMutedUntil(until) }
+    }
+
+    internal fun hideNearbyOffer() = nearby.hideOffer()
+
+    internal fun closeNearbySignIn() = nearby.reset()
 
     private fun unreachableMessage(): String {
         val pin = Session.pinnedNode()
@@ -622,6 +660,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private fun forgetDeviceSignIn() {
         pendingDeviceSignIn = null
         _deviceSignIn.value = DeviceSignInState.Hidden
+        nearby.reset()
     }
 
     /** Offer QR sign-in for as long as the caller stays active. The login
@@ -667,7 +706,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         // cluster's own list may hold the secret.
         if (!reachChosenCluster()) throw IOException("No node answered")
         val device = if (isTelevision(getApplication())) "Android TV" else "Android"
-        val started = api().startDeviceSignIn(DeviceSignInStartReq(device))
+        val started = api().startDeviceSignIn(DeviceSignInStartReq(device, nearby = true))
         val instance = serverInstanceId
             ?: catchingUnlessCancelled { api().server().instance_id }.getOrNull()
         return PendingDeviceSignIn(
@@ -679,6 +718,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             intervalMs = started.interval.coerceIn(1, 30) * 1_000,
             qr = instance?.takeIf { it.isNotBlank() }
                 ?.let { DeviceSignInLink.payload(origin, started.code, it) },
+            match = started.match,
         )
     }
 
@@ -787,6 +827,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private suspend fun endExpiredSession(message: String) {
         tv.plurx.app.diagnostics.DiagnosticRuntime.signOut()
         if (Session.token == null) return
+        signIns.advance()
+        nearby.reset()
         settings.clearToken()
         invalidateLibraryPager()
         Session.token = null
@@ -845,6 +887,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 // server. The captured client above likewise never borrows it.
                 if (Session.origin == capturedOrigin && Session.token == capturedToken) {
                     tv.plurx.app.diagnostics.DiagnosticRuntime.signOut()
+                    signIns.advance()
+                    nearby.reset()
                     settings.clearToken()
                     Session.token = null
                     currentUser = null
@@ -934,6 +978,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun setAutoplayNext(enabled: Boolean) = updatePreferences { copy(autoplayNext = enabled) }
 
     fun setPlaybackInfoMode(mode: String) = updatePreferences { copy(playbackInfoMode = mode) }
+    fun setNearbySignIn(offered: Boolean) = updatePreferences { copy(nearbySignIn = offered) }
     fun setPlayerCompanion(shown: Boolean) = updatePreferences { copy(playerCompanion = shown) }
     fun setPlayerTouchpad(on: Boolean) = updatePreferences { copy(playerTouchpad = on) }
     fun setCloseBehaviour(behaviour: tv.plurx.app.data.CloseBehaviour) = updatePreferences { copy(closeBehaviour = behaviour) }

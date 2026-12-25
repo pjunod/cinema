@@ -20,12 +20,19 @@ internal data class PendingDeviceSignIn(
     val expiresAtMs: Long,
     val intervalMs: Long,
     val qr: String?,
+    val match: Int? = null,
 )
 
 internal sealed interface DeviceSignInState {
     /** Nothing to offer; the password form stands alone. */
     data object Hidden : DeviceSignInState
-    data class Waiting(val code: String, val qr: String?, val scanned: Boolean) : DeviceSignInState
+    data class Waiting(
+        val code: String,
+        val qr: String?,
+        val scanned: Boolean,
+        /** Shown for the nearby prompt on another device; null when there is none. */
+        val match: Int? = null,
+    ) : DeviceSignInState
     /** No code could be had just now; another attempt is coming. */
     data object Retrying : DeviceSignInState
     data object Denied : DeviceSignInState
@@ -120,7 +127,7 @@ internal suspend fun awaitDeviceSignIn(
         held = null
         backoffMs = FIRST_RETRY_MS
         var scanned = false
-        show(DeviceSignInState.Waiting(pending.code, pending.qr, scanned))
+        show(DeviceSignInState.Waiting(pending.code, pending.qr, scanned, pending.match))
         while (true) {
             wait(pending.intervalMs)
             val answer = try {
@@ -136,7 +143,7 @@ internal suspend fun awaitDeviceSignIn(
             when (answer?.status) {
                 "pending", "scanned" -> {
                     scanned = answer.status == "scanned"
-                    show(DeviceSignInState.Waiting(pending.code, pending.qr, scanned))
+                    show(DeviceSignInState.Waiting(pending.code, pending.qr, scanned, pending.match))
                 }
                 "approved" -> {
                     keep(null)

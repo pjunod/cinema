@@ -69,9 +69,10 @@ data class LoginResp(val token: String, val user: User)
 
 /* Sign in a new device from a signed-in one (docs/features/DEVICE-SIGN-IN.md). */
 
-/** `device` has no default so that it is always encoded. */
+/** Neither field has a default, so that both are always encoded. `nearby`
+ *  asks for the number signed-in devices on this network can be prompted with. */
 @Serializable
-data class DeviceSignInStartReq(val device: String)
+data class DeviceSignInStartReq(val device: String, val nearby: Boolean)
 
 @Serializable
 data class DeviceSignInStart(
@@ -80,6 +81,8 @@ data class DeviceSignInStart(
     val secret: String,
     val expires_in: Long,
     val interval: Long = 2,
+    /** The number to show; absent when the server cannot prompt for this request. */
+    val match: Int? = null,
 )
 
 @Serializable
@@ -96,6 +99,25 @@ data class DeviceSignInPoll(
 
 @Serializable
 data class DeviceSignInClaimReq(val code: String)
+
+/** A request a signed-in device on the same network may be prompted for. */
+@Serializable
+data class DeviceSignInNearby(
+    val id: String,
+    val device: String? = null,
+    val expires_in: Long = 0,
+    val choices: List<Int> = emptyList(),
+)
+
+/** A null `poll_after` means: stop asking until the next time in front. */
+@Serializable
+data class DeviceSignInNearbyList(
+    val requests: List<DeviceSignInNearby> = emptyList(),
+    val poll_after: Long? = null,
+)
+
+@Serializable
+data class DeviceSignInNumberReq(val number: Int)
 
 @Serializable
 data class DeviceSignInClaim(

@@ -12,11 +12,16 @@ import kotlinx.coroutines.withTimeout
 import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import retrofit2.HttpException
 import retrofit2.Response
 import tv.plurx.app.data.DeviceSignInClaim
+import tv.plurx.app.data.DeviceSignInNearby
+import tv.plurx.app.data.DeviceSignInNearbyList
 import tv.plurx.app.data.DeviceSignInPoll
+import tv.plurx.app.data.DeviceSignInStart
+import tv.plurx.app.data.DeviceSignInStartReq
 import tv.plurx.app.data.Net
 import tv.plurx.app.data.User
 
@@ -178,5 +183,116 @@ class DeviceSignInTest {
         assertEquals(true, deviceSignInError(refused(429)).startsWith("Too many wrong codes"))
         assertEquals(true, deviceSignInError(refused(410)).contains("expired"))
         assertEquals(true, deviceSignInError(IOException("x")).startsWith("Couldn't reach"))
+    }
+
+    @Test fun aStartAsksForTheNearbyPromptAndTheNumberIsOptional() {
+        assertEquals(
+            """{"device":"Android","nearby":true}""",
+            Net.json.encodeToString(DeviceSignInStartReq.serializer(), DeviceSignInStartReq("Android", nearby = true)),
+        )
+        val body = """{"id":"a","code":"K7QM-2XRD","secret":"s","expires_in":300,"interval":2"""
+        assertEquals(47, Net.json.decodeFromString<DeviceSignInStart>("$body,\"match\":47}").match)
+        assertNull(Net.json.decodeFromString<DeviceSignInStart>("$body}").match)
+    }
+
+    @Test fun theShownNumberFollowsTheRequest() {
+        val run = Run(DeviceSignInPoll("scanned"), DeviceSignInPoll("denied"))
+        run.await(resume = run.pending("HELD").copy(match = 47))
+        assertEquals(listOf(47, 47), run.shown.filterIsInstance<DeviceSignInState.Waiting>().map { it.match })
+    }
+
+    @Test fun theNearbyListingDecodes() {
+        val listing = Net.json.decodeFromString<DeviceSignInNearbyList>(
+            """{"requests":[{"id":"a","device":"Apple TV","expires_in":200,"choices":[12,47,83]}],"poll_after":10}""",
+        )
+        assertEquals(10L, listing.poll_after)
+        assertEquals(listOf(12, 47, 83), listing.requests.single().choices)
+        assertEquals("Apple TV", listing.requests.single().device)
+        assertNull(Net.json.decodeFromString<DeviceSignInNearbyList>("""{"requests":[],"poll_after":null}""").poll_after)
+    }
+
+    private fun nearbyRequest(id: String) = DeviceSignInNearby(id, "Apple TV", 200, listOf(12, 47, 83))
+
+    private fun offeredId(nearby: NearbySignIn) = (nearby.state.value as? NearbySignInState.Offer)?.request?.id
+
+    @Test fun notMeMutesForTenMinutesAndNoLonger() {
+        var clock = 1_000_000L
+        val nearby = NearbySignIn(AuthGeneration()) { clock }
+        nearby.offer(listOf(nearbyRequest("a")))
+        assertEquals(clock + NEARBY_MUTE_MS, nearby.notMe())
+        clock += NEARBY_MUTE_MS - 1
+        nearby.offer(listOf(nearbyRequest("b")))
+        assertNull(offeredId(nearby))
+        clock += 1
+        nearby.offer(listOf(nearbyRequest("b")))
+        assertEquals("b", offeredId(nearby))
+        // A stored time further out than one mute is a clock that moved.
+        assertEquals(0L, nearbyMuteRemaining(clock + NEARBY_MUTE_MS + 1, clock))
+    }
+
+    @Test fun aWrongNumberIsSaidAndThatRequestIsNotOfferedAgain() = runBlocking {
+        val nearby = NearbySignIn(AuthGeneration()) { 0L }
+        val both = listOf(nearbyRequest("a"), nearbyRequest("b"))
+        nearby.offer(both)
+        var during: NearbySignInState? = null
+        nearby.pick(12, { _, _ -> throw refused(409) }, { during = nearby.state.value })
+        assertEquals(NearbySignInState.WrongNumber, during)
+        assertEquals(NearbySignInState.Hidden, nearby.state.value)
+        nearby.offer(both)
+        assertEquals("b", offeredId(nearby))
+    }
+
+    @Test fun theRightNumberOpensApprovalAndAListingLeavesItAlone() = runBlocking {
+        val nearby = NearbySignIn(AuthGeneration()) { 0L }
+        nearby.offer(listOf(nearbyRequest("a")))
+        nearby.pick(47, { id, _ -> DeviceSignInClaim(id = id) }, {})
+        nearby.offer(listOf(nearbyRequest("b")))
+        assertEquals("a", (nearby.state.value as NearbySignInState.Approve).claim.id)
+    }
+
+    @Test fun aNearbyClaimOvertakenBySignOutIsDropped() = runBlocking {
+        val signIns = AuthGeneration()
+        val nearby = NearbySignIn(signIns) { 0L }
+        nearby.offer(listOf(nearbyRequest("a")))
+        nearby.pick(47, { id, _ -> signIns.advance(); nearby.reset(); DeviceSignInClaim(id = id) }, {})
+        assertEquals(NearbySignInState.Hidden, nearby.state.value)
+    }
+
+    @Test fun nearbyPollingStopsWhenToldToAndKeepsGoingThroughABlip() = runBlocking {
+        for (last in listOf<Any>(DeviceSignInNearbyList(), refused(401), refused(404))) {
+            val answers = ArrayDeque(listOf<Any>(
+                IOException("blip"),
+                DeviceSignInNearbyList(listOf(nearbyRequest("a")), poll_after = 10),
+                last,
+            ))
+            val waits = mutableListOf<Long>()
+            var shown = emptyList<DeviceSignInNearby>()
+            pollNearbySignIns(
+                list = {
+                    when (val next = answers.removeFirst()) {
+                        is Exception -> throw next
+                        else -> next as DeviceSignInNearbyList
+                    }
+                },
+                mutedForMs = { 0L },
+                show = { shown = it },
+                wait = { waits += it },
+            )
+            assertEquals(listOf(30_000L, 10_000L), waits)
+            assertTrue(answers.isEmpty())
+            assertTrue(shown.isEmpty())
+        }
+    }
+
+    @Test fun nothingIsAskedWhileMuted() = runBlocking {
+        var muted = 5_000L
+        val order = mutableListOf<String>()
+        pollNearbySignIns(
+            list = { order += "list"; DeviceSignInNearbyList() },
+            mutedForMs = { muted },
+            show = {},
+            wait = { order += "wait $it"; muted = 0 },
+        )
+        assertEquals(listOf("wait 5000", "list"), order)
     }
 }
