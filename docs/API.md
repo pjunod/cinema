@@ -3808,9 +3808,20 @@ conversion starts.
 
 A `verified` row has a finished replacement that is not committed yet. While
 something holds it, its `error` says what, and where the original film is if
-that is not at its own path. Each node looks again by itself: in the next passes,
-then after a pause that grows from two minutes to an hour, or at once when the
-film, the row, the library's mode or the setting changes. Until the
+that is not at its own path. Each node looks again by itself. While the film or
+the original is not in its place, or may not be, it does so in every pass.
+Otherwise it looks three times and then after pauses that grow from two minutes
+to an hour. These end a pause, at the next pass:
+
+- a plain look at the film's path finds nothing, or another file, size or time.
+  Over NFS an old answer can hide that; the pause then runs on
+- the row's state, queue time or converted size changes, also by a retry
+- the film's path, size or time in the catalogue changes
+- the library's mode changes between `off` and another one
+- the setting to keep originals changes
+- the server restarts
+
+A new F+ fit or a repair of the working directory does not end it. Until the
 replacement takes the film's place, these are decided again:
 
 - **The library is `off`:** the row and its working directory stay, and it
@@ -3869,9 +3880,11 @@ instead, the conversion becomes `failed` and that film and any original stay as
 they are. A film that cannot be read only holds the row.
 
 After the commit, each node looks at the folder until nothing of the conversion
-is left there, and then not again before its restart. What cannot be removed, as
-with a recovery guard whose row is gone, it tries again after growing pauses of
-up to a day.
+is left there, and then not again before its restart, unless the film's path or
+the row's times change. What cannot be removed it tries again after growing pauses
+of up to a day. A missing film whose working directory is still there ends the
+pause, or a change of the row's path or times. A recovery guard whose row is gone
+pauses in the same way, until its own state changes.
 
 Where renames are refused, the working directory of an ended conversion cannot
 be removed automatically, but its large files are. Nothing is deleted anywhere

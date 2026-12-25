@@ -1,7 +1,7 @@
 //! What this process remembers of the Dolby Vision rows that it looks at
 //! again and again. A look at a film's folder can change the folder, and keeps
 //! its disk awake, so a row that a look left as it was is given a rest.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 const LOOKS_WITHOUT_REST: u32 = 3;
 const FIRST_REST: Duration = Duration::from_secs(2 * 60);
 
-/// The longest rest of a conversion that has not ended. Its film may be away
-/// from its place.
+/// The longest rest of a conversion that has not ended. Its film is in place:
+/// one that is not is tried in every pass.
 pub(super) const CONVERSION_REST: Duration = Duration::from_secs(60 * 60);
 /// The longest rest where only files that nobody needs are left.
 pub(super) const LEFTOVER_REST: Duration = Duration::from_secs(24 * 60 * 60);
@@ -34,11 +34,16 @@ struct Visits {
 /// Losing this costs one look at each row, and a few until one that cannot
 /// get on rests again.
 #[derive(Default)]
-pub(super) struct DvVisits(Mutex<HashMap<DvRow, Visits>>);
+pub(super) struct DvVisits {
+    rows: Mutex<HashMap<DvRow, Visits>>,
+    /// The conversions whose look, which is still going on, found that no
+    /// original is away from its place.
+    in_place: Mutex<HashSet<i64>>,
+}
 
 impl DvVisits {
     fn with<T>(&self, look: impl FnOnce(&mut HashMap<DvRow, Visits>) -> T) -> T {
-        look(&mut self.0.lock().expect("Dolby Vision rows"))
+        look(&mut self.rows.lock().expect("Dolby Vision rows"))
     }
 
     pub(super) fn knows(&self, row: &DvRow) -> bool {
@@ -52,6 +57,14 @@ impl DvVisits {
                 visits.revision == revision
                     && visits.until.is_none_or(|until| Instant::now() < until)
             })
+        })
+    }
+
+    /// Whether nothing is left to be done for this revision of a row.
+    pub(super) fn is_over(&self, row: &DvRow, revision: &str) -> bool {
+        self.with(|rows| {
+            rows.get(row)
+                .is_some_and(|visits| visits.revision == revision && visits.until.is_none())
         })
     }
 
@@ -95,6 +108,35 @@ impl DvVisits {
 
     pub(super) fn forget(&self, row: &DvRow) {
         self.with(|rows| rows.remove(row));
+    }
+
+    /// The database was asked for the rows of a kind. Of those that `asked`
+    /// says it was asked for, only `listed` are still there.
+    pub(super) fn keep_listed(&self, asked: impl Fn(&DvRow) -> bool, listed: &HashSet<DvRow>) {
+        self.with(|rows| rows.retain(|row, _| !asked(row) || listed.contains(row)));
+    }
+
+    /// What the current look at a conversion found of its original.
+    pub(super) fn original_is_in_place(&self, file_id: i64, is_in_place: bool) {
+        let mut in_place = self.in_place.lock().expect("Dolby Vision originals");
+        if is_in_place {
+            in_place.insert(file_id);
+        } else {
+            in_place.remove(&file_id);
+        }
+    }
+
+    /// The answer of the look that ends now. `false` if it gave none.
+    pub(super) fn take_original_is_in_place(&self, file_id: i64) -> bool {
+        self.in_place
+            .lock()
+            .expect("Dolby Vision originals")
+            .remove(&file_id)
+    }
+
+    #[cfg(test)]
+    pub(super) fn count(&self) -> usize {
+        self.with(|rows| rows.len())
     }
 
     /// Every rest is over.

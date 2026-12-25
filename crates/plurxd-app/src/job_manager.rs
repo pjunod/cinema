@@ -501,9 +501,9 @@ pub struct JobManager {
     /// The filesystems, as this node mounts them, that refused an exclusive
     /// rename, and when. Losing this costs one new check for each.
     dv_disk_refusing: std::sync::Mutex<HashMap<u64, Instant>>,
-    /// The folders, and the filesystem of each, in which an empty file made the
-    /// moves of a film for one that is still waiting.
-    dv_disk_moving: std::sync::Mutex<HashMap<PathBuf, u64>>,
+    /// By file, the folder and its filesystem in which an empty file made the
+    /// moves of a film that is still waiting.
+    dv_disk_moving: std::sync::Mutex<HashMap<i64, (PathBuf, u64)>>,
     dv_disk_visits: dv_visits::DvVisits,
     #[cfg(test)]
     dv_disk_tick_finished: tokio::sync::Notify,
@@ -2952,6 +2952,9 @@ impl JobManager {
                 return;
             }
         };
+        let full = candidates.len() as i64 == CANDIDATES_PER_TICK;
+        let last = candidates.last().filter(|_| full).map(|last| last.file_id);
+        self.forget_ended_dv_conversions(cursor, last, &candidates);
         if candidates.is_empty() {
             if cursor != 0 {
                 // Best-effort cursor reset: repeating the exhausted scan is
@@ -3146,16 +3149,25 @@ impl JobManager {
             };
             let full = rows.len() as i64 == ROWS_PER_TICK;
             next = rows.last().filter(|_| full).map_or(0, |row| row.file_id);
-            due = rows
-                .into_iter()
-                .map(|row| {
-                    (
-                        DvRow::Committed(row.file_id),
-                        format!("{row:?}"),
-                        row.file_id,
-                    )
-                })
-                .find(|(row, revision, _)| !self.dv_disk_visits.rests(row, revision));
+            let listed = rows
+                .iter()
+                .map(|row| DvRow::Committed(row.file_id))
+                .collect();
+            let asked = |row: &DvRow| matches!(row, DvRow::Committed(id) if *id > after && (!full || *id <= next));
+            self.dv_disk_visits.keep_listed(asked, &listed);
+            for cleanup in rows {
+                let row = DvRow::Committed(cleanup.file_id);
+                let revision = format!("{cleanup:?}");
+                // Nothing can hold a film once the working directory is gone.
+                if self.dv_disk_visits.is_over(&row, &revision)
+                    || self.dv_disk_visits.rests(&row, &revision)
+                        && !committed_dv_film_is_away(&cleanup).await
+                {
+                    continue;
+                }
+                due = Some((row, revision, cleanup.file_id));
+                break;
+            }
             if due.is_some() || full || after == 0 {
                 break;
             }
@@ -3297,6 +3309,13 @@ impl JobManager {
             let full = guards.len() as i64 == GUARDS_PER_TICK;
             let last = guards.last().filter(|_| full);
             next = last.map_or_else(String::new, |guard| guard.guard_id.clone());
+            let listed = guards
+                .iter()
+                .map(|guard| DvRow::Guard(guard.guard_id.clone()))
+                .collect();
+            let asked = |row: &DvRow| matches!(row, DvRow::Guard(id) if id.as_str() > after && (!full || *id <= next));
+            self.dv_disk_visits.keep_listed(asked, &listed);
+            // A rest keeps no film away: this never puts one back.
             due = guards.into_iter().find(|guard| {
                 let row = DvRow::Guard(guard.guard_id.clone());
                 !self.dv_disk_visits.rests(&row, &format!("{guard:?}"))
@@ -4161,7 +4180,7 @@ impl JobManager {
         let folder = file.path.parent().unwrap_or(&file.path).to_owned();
         if !starts_now {
             let moving = self.dv_disk_moving.lock().expect("moving folders");
-            if moving.get(&folder) == Some(&filesystem) {
+            if moving.get(&file.id) == Some(&(folder.clone(), filesystem)) {
                 return Ok(true);
             }
         }
@@ -4171,15 +4190,37 @@ impl JobManager {
             .is_ok_and(|moves| *moves != FilmMoves::Refused);
         let mut moving = self.dv_disk_moving.lock().expect("moving folders");
         if can_move && !starts_now {
-            moving.insert(folder, filesystem);
+            moving.insert(file.id, (folder, filesystem));
         } else {
-            moving.remove(&folder);
+            moving.remove(&file.id);
         }
         moves.map(|_| can_move)
     }
 
-    /// All that a held conversion depends on and that the database knows. Not
-    /// what an earlier look wrote there, which may differ each time.
+    /// Drop what is remembered of conversions that are not open any more, of
+    /// those that the last question to the database was about.
+    fn forget_ended_dv_conversions(
+        &self,
+        after: i64,
+        last: Option<i64>,
+        open: &[DvConversionCandidate],
+    ) {
+        let asked = |id: i64| id > after && last.is_none_or(|last| id <= last);
+        let open: HashSet<i64> = open.iter().map(|open| open.file_id).collect();
+        let listed = open.iter().map(|id| DvRow::Conversion(*id)).collect();
+        self.dv_disk_visits.keep_listed(
+            |row| matches!(row, DvRow::Conversion(id) if asked(*id)),
+            &listed,
+        );
+        self.dv_disk_moving
+            .lock()
+            .expect("moving folders")
+            .retain(|id, _| !asked(*id) || open.contains(id));
+    }
+
+    /// All that a held conversion depends on: what the database knows, but not
+    /// what an earlier look wrote there, which may differ each time, and the
+    /// film as a plain look at its path has it. `None` if no film is there.
     async fn dv_conversion_revision(
         &self,
         candidate: &DvConversionCandidate,
@@ -4188,7 +4229,12 @@ impl JobManager {
         let row = self.store.dv_conversion(candidate.file_id).await.ok()??;
         let file = self.store.get_file(candidate.file_id).await.ok()??;
         let off = self.dv_disk_mode_is_off(candidate.library_id).await.ok()?;
-        let film = (&file.path, file.size, file.mtime);
+        let film = (
+            &file.path,
+            file.size,
+            file.mtime,
+            seen_dv_film(&file.path).await?,
+        );
         let attempt = (row.state, row.queued_at_ms, row.bytes_after);
         let revision = format!("{attempt:?} {film:?} {off} {keep_original}");
         Some((row, revision))
@@ -4210,7 +4256,9 @@ impl JobManager {
     }
 
     /// Remember a look at a conversion that is still held after it. One that
-    /// waits without its folder being looked at needs no rest.
+    /// waits without its folder being looked at needs no rest. One whose film or
+    /// original is not in its place, or may not be, gets none: it is tried in
+    /// every pass, by every node.
     async fn note_dv_conversion_visit(
         &self,
         candidate: &DvConversionCandidate,
@@ -4222,6 +4270,9 @@ impl JobManager {
             DV_HELD_BEGUN_ELSEWHERE,
         ];
         let row = DvRow::Conversion(candidate.file_id);
+        let original_is_in_place = self
+            .dv_disk_visits
+            .take_original_is_in_place(candidate.file_id);
         let held = self
             .dv_conversion_revision(candidate, keep_original)
             .await
@@ -4235,7 +4286,8 @@ impl JobManager {
                 let why = ledger.error.filter(|_| open)?;
                 let waits =
                     why == DV_HELD_WHILE_OFF || REFUSED.iter().any(|said| why.starts_with(said));
-                (!waits).then_some((revision, why))
+                let moved = ledger.state == DvConversionState::Verified && !original_is_in_place;
+                (!waits && !moved).then_some((revision, why))
             });
         match held {
             Some((revision, why)) => {
@@ -4500,7 +4552,10 @@ impl JobManager {
         reason: &str,
         loss: &CancellationToken,
     ) {
-        let reason = match crate::dv_disk::held_original(file).await {
+        let original = crate::dv_disk::held_original(file).await;
+        self.dv_disk_visits
+            .original_is_in_place(file.id, original.is_none());
+        let reason = match original {
             Some(original) => format!("{reason}. {original}"),
             None => reason.to_owned(),
         };
@@ -4545,7 +4600,8 @@ impl JobManager {
                 clock_ms(),
             )
             .await?;
-        if let Err(error) = crate::dv_disk::cleanup_after_commit(file, loss).await {
+        let cleaned = crate::dv_disk::cleanup_after_commit(file, loss).await;
+        if let Some(error) = removed_dv_film_trouble(cleaned) {
             tracing::warn!(file_id = file.id, %error, "cleaning up after a Dolby Vision conversion whose film was removed");
         }
         tracing::info!(
@@ -14016,6 +14072,47 @@ fn refit_keeps_el(title: &plurx_core::store::dv_refit_jobs::RefitTitle) -> bool 
             .as_deref()
             .and_then(plurx_core::transcode::dv_processing::el_pairing_refusal_message)
             .is_some()
+}
+
+/// The film at a path as a plain look has it: device and inode, size and time.
+/// This writes nothing. Over NFS a client can answer it from its cache, but a
+/// wrong answer here only lets a rest run on, for an hour at most, or for a day
+/// if the conversion is committed; every step that moves a film asks for itself.
+async fn seen_dv_film(path: &Path) -> Option<String> {
+    let film = tokio::fs::metadata(path).await.ok()?;
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::MetadataExt;
+        (film.dev(), film.ino())
+    };
+    #[cfg(not(unix))]
+    let file = ();
+    Some(format!(
+        "{file:?} {} {:?}",
+        film.len(),
+        film.modified().ok()
+    ))
+}
+
+/// Whether a committed film is not at its path, and may be in the working
+/// directory that is still there. Without one there is nothing to put back.
+async fn committed_dv_film_is_away(cleanup: &plurx_core::store::DvCommittedCleanup) -> bool {
+    let film = Path::new(&cleanup.path);
+    if seen_dv_film(film).await.is_some() {
+        return false;
+    }
+    let name = film.file_name().unwrap_or_default().to_string_lossy();
+    let scratch = film.with_file_name(format!(".{name}.plurx-dv-{}", cleanup.file_id));
+    !matches!(tokio::fs::metadata(scratch).await,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// What the cleanup of a removed film's conversion could not do. That the film
+/// is gone as well is expected: the cleanup says that only once it has worked.
+fn removed_dv_film_trouble(cleaned: Result<bool, String>) -> Option<String> {
+    cleaned
+        .err()
+        .filter(|error| error != "the film is not in its folder")
 }
 
 /// Why a verified conversion waits while its library's mode is Off.

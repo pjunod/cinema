@@ -5734,8 +5734,8 @@ async fn a_dv_guard_that_cannot_be_retired_lets_its_folder_rest() {
     assert!(conversion.scratch().join("source.p7.original").exists());
 }
 
-/// A film that cannot be put back is tried ever more rarely, but at once when
-/// something about its row changes.
+/// A held conversion with its film in place rests, until its row or its film
+/// changes.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_dv_conversion_that_cannot_go_on_lets_its_folder_rest() {
@@ -5743,27 +5743,180 @@ async fn a_dv_conversion_that_cannot_go_on_lets_its_folder_rest() {
     let folder = conversion.media.path();
     let links = crate::dv_disk::LinkingFilesystem::below(folder);
     let _refused = crate::dv_disk::RefusedExclusiveRenames::below(folder);
-    links.refuse_link(&conversion.file.path);
+    conversion.change_manifest(|manifest| {
+        let refusal = serde_json::json!({"reason": "not yet", "at_ms": clock_ms()});
+        manifest.insert("publication_refused".into(), refusal);
+    });
     let ticks = dv_renewals_per_tick(&conversion, &links).await;
-    assert_eq!(conversion.row().await.state, DvConversionState::Verified);
-    assert!(!conversion.file.path.exists());
-    assert_eq!(ticks[8..], [(0, 0); 4], "{ticks:?}");
-    conversion.mode(DvConversionMode::Off).await;
-    let ticks = dv_renewals_per_tick(&conversion, &links).await;
+    assert_eq!(conversion.row().await.error.as_deref(), Some("not yet"));
     assert!(
-        ticks.iter().all(|tick| tick.0 == 0 && tick.1 <= 6),
+        ticks.iter().all(|tick| tick.0 <= 1 && tick.1 <= 6),
         "{ticks:?}"
     );
     assert!(ticks[..2].iter().any(|tick| *tick != (0, 0)), "{ticks:?}");
     assert_eq!(ticks[8..], [(0, 0); 4], "{ticks:?}");
-    conversion.mode(DvConversionMode::Manual).await;
-    links.forget();
-    conversion.change_manifest(|manifest| {
-        manifest.remove("publication_refused");
-    });
+
+    // A setting that the row depends on ends the rest.
+    conversion
+        .store
+        .put_setting(keys::LIBRARY_DV_DISK_KEEP_ORIGINAL, "false")
+        .await
+        .expect("retention setting");
+    let ticks = dv_renewals_per_tick(&conversion, &links).await;
+    assert!(ticks[..2].iter().any(|tick| *tick != (0, 0)), "{ticks:?}");
+    assert_eq!(ticks[8..], [(0, 0); 4], "{ticks:?}");
+
+    // Another node moves the film aside, and dies.
+    let staged = conversion.scratch().join("source.p7.original");
+    std::fs::rename(&conversion.file.path, &staged).expect("moved by another node");
     conversion.pass().await;
+    assert_eq!(
+        std::fs::read(&conversion.file.path).expect("back at once"),
+        conversion.original
+    );
+}
+
+/// Another file at the path is seen at once, before any scan has told the
+/// catalogue.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_changed_dv_film_ends_the_rest_of_its_conversion() {
+    let conversion = VerifiedDvConversion::new(true).await;
+    let folder = conversion.media.path();
+    let links = crate::dv_disk::LinkingFilesystem::below(folder);
+    let _refused = crate::dv_disk::RefusedExclusiveRenames::below(folder);
+    conversion.change_manifest(|manifest| {
+        let refusal = serde_json::json!({"reason": "not yet", "at_ms": clock_ms()});
+        manifest.insert("publication_refused".into(), refusal);
+    });
+    let ticks = dv_renewals_per_tick(&conversion, &links).await;
+    assert_eq!(ticks[8..], [(0, 0); 4], "{ticks:?}");
+    let other = folder.join("other.mkv");
+    std::fs::write(&other, "another film").expect("other film");
+    std::fs::rename(&other, &conversion.file.path).expect("replaced");
+    let ticks = dv_renewals_per_tick(&conversion, &links).await;
+    assert!(ticks[..2].iter().any(|tick| *tick != (0, 0)), "{ticks:?}");
+}
+
+/// A film that is not at its path is tried in every pass, however often that
+/// failed, and is back in the first one that can.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_dv_film_that_is_away_never_waits_for_a_rest() {
+    let conversion = VerifiedDvConversion::new(true).await;
+    let folder = conversion.media.path();
+    let links = crate::dv_disk::LinkingFilesystem::below(folder);
+    let _refused = crate::dv_disk::RefusedExclusiveRenames::below(folder);
+    links.refuse_link(&conversion.file.path);
+    conversion.pass().await;
+    assert!(!conversion.file.path.exists());
+    links.renewals();
+    for pass in 0..12 {
+        conversion.pass().await;
+        assert!(!links.renewals().is_empty(), "pass {pass}");
+        assert!(!conversion.file.path.exists());
+    }
+    links.forget();
+    conversion.pass().await;
+    assert!(conversion.file.path.exists());
+}
+
+/// The same with the converted film at the path and the original elsewhere.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_dv_original_that_is_away_never_waits_for_a_rest() {
+    let conversion = VerifiedDvConversion::new(true).await;
+    let folder = conversion.media.path();
+    let links = crate::dv_disk::LinkingFilesystem::below(folder);
+    let _refused = crate::dv_disk::RefusedExclusiveRenames::below(folder);
+    conversion.publish().await;
+    let unlisted = conversion.scratch().join(".plurx-move.unreadable");
+    std::fs::write(&unlisted, "no record").expect("broken record");
+    for pass in 0..12 {
+        conversion.pass().await;
+        assert_eq!(conversion.row().await.state, DvConversionState::Verified);
+        assert!(!links.renewals().is_empty(), "pass {pass}");
+    }
+    let error = conversion.row().await.error.expect("reason");
+    assert!(error.contains("The original is at"), "{error}");
+    std::fs::remove_file(&unlisted).expect("repaired");
     conversion.pass().await;
     conversion.assert_committed(true).await;
+}
+
+/// A committed film that a node took by mistake must not wait either.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_committed_dv_film_that_is_away_never_waits_for_a_rest() {
+    let conversion = VerifiedDvConversion::new(true).await;
+    let folder = conversion.media.path();
+    let links = crate::dv_disk::LinkingFilesystem::below(folder);
+    let _refused = crate::dv_disk::RefusedExclusiveRenames::below(folder);
+    std::fs::write(conversion.scratch().join("notes.txt"), "mine").expect("foreign file");
+    conversion.tick().await;
+    assert_eq!(conversion.row().await.state, DvConversionState::Committed);
+    let ticks = dv_renewals_per_tick(&conversion, &links).await;
+    assert_eq!(ticks[3..], [(0, 0); 9], "{ticks:?}");
+    let taken = conversion.scratch().join("taken.mkv");
+    std::fs::rename(&conversion.file.path, &taken).expect("taken");
+    for tick in dv_renewals_per_tick(&conversion, &links).await {
+        assert_ne!(tick, (0, 0));
+    }
+    std::fs::rename(&taken, &conversion.file.path).expect("back");
+    let ticks = dv_renewals_per_tick(&conversion, &links).await;
+    assert_eq!(ticks[3..], [(0, 0); 9], "{ticks:?}");
+    // Without a working directory there is nothing to put back.
+    std::fs::remove_dir_all(conversion.scratch()).expect("removed by hand");
+    std::fs::remove_file(&conversion.file.path).expect("deleted by the user");
+    let ticks = dv_renewals_per_tick(&conversion, &links).await;
+    assert_eq!(ticks[3..], [(0, 0); 9], "{ticks:?}");
+}
+
+/// What is remembered of a row goes with it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_dv_row_that_is_gone_is_not_remembered() {
+    for case in ["committed", "held", "waiting"] {
+        let conversion = VerifiedDvConversion::new(true).await;
+        match case {
+            "held" => conversion.change_manifest(|manifest| {
+                let refusal = serde_json::json!({"reason": "not yet", "at_ms": clock_ms()});
+                manifest.insert("publication_refused".into(), refusal);
+            }),
+            "waiting" => conversion.requeue().await,
+            _ => {}
+        }
+        conversion.pass().await;
+        conversion.pass().await;
+        let remembered = || {
+            let waiting = conversion.jobs.dv_disk_moving.lock().expect("waiting");
+            conversion.jobs.dv_disk_visits.count() + waiting.len()
+        };
+        assert_eq!(remembered(), 1, "{case}");
+        assert!(conversion
+            .store
+            .delete_library(conversion.library)
+            .await
+            .expect("library removed"));
+        conversion.pass().await;
+        assert_eq!(remembered(), 0, "{case}");
+    }
+}
+
+/// The user deleted the film while it was converted, and its entry is gone.
+#[tokio::test]
+async fn a_removed_dv_film_that_was_cleaned_up_is_no_trouble() {
+    let conversion = VerifiedDvConversion::new(true).await;
+    std::fs::remove_file(&conversion.file.path).expect("deleted");
+    std::fs::remove_dir_all(conversion.scratch()).expect("cleaned up");
+    let loss = CancellationToken::new();
+    let cleaned = crate::dv_disk::cleanup_after_commit(&conversion.file, &loss).await;
+    assert!(cleaned.is_err());
+    assert_eq!(removed_dv_film_trouble(cleaned), None);
+    std::fs::create_dir(conversion.scratch()).expect("not ours");
+    let cleaned = crate::dv_disk::cleanup_after_commit(&conversion.file, &loss).await;
+    let trouble = removed_dv_film_trouble(cleaned).expect("told");
+    assert!(trouble.contains("unowned"), "{trouble}");
 }
 
 /// A film can wait for its F+ fit for ever. Its folder is asked once how films
