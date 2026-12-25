@@ -162,6 +162,12 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
 /// time to return its own bounded failure instead of severing the harness
 /// response stream first; ordinary requests retain [`REQUEST_TIMEOUT`].
 const WRITE_WITHOUT_QUORUM_RESPONSE_TIMEOUT: Duration = Duration::from_secs(17);
+/// Bootstrap installs the whole schema: dozens of replicated writes in a row,
+/// each synced to disk and each with its own store timeout. A disk another
+/// job keeps busy (26 ms per sync measured) takes that past
+/// [`REQUEST_TIMEOUT`] with nothing wrong. This leaves the voter room to
+/// finish, or to report which write failed.
+const BOOTSTRAP_RESPONSE_TIMEOUT: Duration = Duration::from_secs(90);
 const COMPACTION_RESPONSE_TIMEOUT: Duration = Duration::from_secs(75);
 /// The stop-time handoff waits at most 10 s on its own; leave the voter room
 /// to report that outcome before the protocol stream gives up.
@@ -8709,6 +8715,7 @@ impl Request {
     fn response_timeout(&self) -> Duration {
         match self {
             Self::SeedRecoveryImage { .. } => Duration::from_secs(900),
+            Self::Bootstrap => BOOTSTRAP_RESPONSE_TIMEOUT,
             Self::ForceCompaction { .. } => COMPACTION_RESPONSE_TIMEOUT,
             Self::WriteWithoutQuorum => WRITE_WITHOUT_QUORUM_RESPONSE_TIMEOUT,
             Self::ShutdownHandoff => SHUTDOWN_HANDOFF_RESPONSE_TIMEOUT,
