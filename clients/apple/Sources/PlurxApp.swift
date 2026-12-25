@@ -251,7 +251,9 @@ struct RootView: View {
                     Button("Review screen invitation") { invitationRecoveryPresented = true }.buttonStyle(.accentProminent)
                 }
                 if !invitationForegroundPresented { RemoteSuggestionCard() }
-                if model.phase == .ready, nearbySignInOffers { DeviceSignInNearbyCard(controller: nearbySignIn) }
+                if model.phase == .ready, nearbySignInOffers { DeviceSignInNearbyCard(controller: nearbySignIn)
+                    // Clear of the phone's floating tab bar, which this overlay draws over.
+                    .padding(.bottom, UIDevice.current.userInterfaceIdiom == .phone ? 72 : 0) }
             }.padding()
         }
         .task(id: "\(model.phase)|\(model.authenticationEpoch)|\(scenePhase == .active)|\(nearbySignInOffers)") {
