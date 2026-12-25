@@ -2059,6 +2059,123 @@ async fn settle_all(store: &dyn Store, status: &str) -> Vec<serde_json::Value> {
     }
 }
 
+/// A start counts as answered for its own sender and show once Curator took
+/// it, not while a plan is open there, and never for a new account that got
+/// a deleted sender's user id.
+#[tokio::test]
+async fn a_start_curator_took_is_answered_for_its_sender_alone() {
+    for_each_backend(|store, backend| async move {
+        let store = store.as_ref();
+        let bo = store.create_user("bo", "hash", false).await.expect("bo").id;
+        let ada = store
+            .create_user("ada", "hash", false)
+            .await
+            .expect("ada")
+            .id;
+        let ada_wire = wire(store, ada).await;
+        assert_ne!(ada_wire, wire(store, bo).await);
+        let (show_id, _) = show(store, "Asked", Some(95_396)).await;
+        let answered = |user, tmdb, imdb| async move {
+            store
+                .binge_start_answered(user, tmdb, imdb)
+                .await
+                .expect("read")
+        };
+        store
+            .binge_start(&start_of("s_ada", ada, show_id, &[], 100))
+            .await
+            .expect("start");
+        assert!(
+            !answered(ada, Some(95_396), None).await,
+            "{backend}: not sent yet"
+        );
+        settle_all(store, "ok").await;
+        assert!(answered(ada, Some(95_396), None).await, "{backend}");
+        assert!(
+            !answered(bo, Some(95_396), None).await,
+            "{backend}: someone else"
+        );
+        assert!(
+            !answered(ada, Some(7), Some("tt7")).await,
+            "{backend}: another show"
+        );
+        assert!(!answered(ada, None, None).await, "{backend}: no show");
+
+        store
+            .replace_plan_shows(&[plan(41, Some(95_396), None)], 200)
+            .await
+            .expect("open");
+        assert!(
+            !answered(ada, Some(95_396), None).await,
+            "{backend}: a plan is open"
+        );
+        store.replace_plan_shows(&[], 300).await.expect("gone");
+        assert!(answered(ada, Some(95_396), None).await, "{backend}");
+
+        store
+            .replace_plan_shows(&[plan(42, Some(95_396), None)], 400)
+            .await
+            .expect("theirs");
+        assert!(store
+            .binge_member_activate(
+                42,
+                ada,
+                BingeEpisode {
+                    season: 1,
+                    episode: 1
+                },
+                410
+            )
+            .await
+            .expect("in"));
+        store.binge_leave(ada, show_id, 420).await.expect("leave");
+        store.replace_plan_shows(&[], 500).await.expect("gone");
+        assert!(
+            !answered(ada, Some(95_396), None).await,
+            "{backend}: they left"
+        );
+        settle_all(store, "ok").await;
+        assert!(
+            !answered(ada, Some(95_396), None).await,
+            "{backend}: they left"
+        );
+        // The poller finishes the first start, whose plan is over.
+        let over = store.binge_starts_unplanned().await.expect("unplanned");
+        assert_eq!(
+            over.iter()
+                .map(|start| (start.start_id.as_str(), start.tmdb))
+                .collect::<Vec<_>>(),
+            vec![("s_ada", Some(95_396))],
+            "{backend}"
+        );
+        assert!(store.binge_start_over("s_ada").await.expect("over"));
+        assert!(!store.binge_start_over("s_ada").await.expect("once"));
+        assert_eq!(
+            store
+                .binge_start(&start_of("s_ada3", ada, show_id, &[], 600))
+                .await
+                .expect("asked again"),
+            BingeStartOutcome::Started { invitations: 0 },
+            "{backend}"
+        );
+        settle_all(store, "ok").await;
+        assert!(
+            answered(ada, Some(95_396), None).await,
+            "{backend}: asked again since"
+        );
+
+        assert!(store.delete_user(ada).await.expect("delete"), "{backend}");
+        let next = store.create_user("cy", "hash", false).await.expect("cy").id;
+        wire(store, next).await;
+        assert_eq!(next, ada, "{backend}: the id is reused");
+        assert!(
+            !answered(next, Some(95_396), None).await,
+            "{backend}: not their request"
+        );
+    })
+    .await;
+}
+
 /// A start queues the intent, the invitations it made (not the starter, not
 /// someone missing, not a repeated id) and one `binge_start` counting
 /// exactly those; once delivered and named by Curator as the plan's

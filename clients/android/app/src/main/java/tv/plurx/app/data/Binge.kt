@@ -104,6 +104,8 @@ data class BingeStatus(
     val waiting_for: List<Long?> = emptyList(),
     val plan_id: Long? = null,
     val approver: String? = null,
+    /** Why the owner declined, sent only to the person who asked. */
+    val declined_reason: String? = null,
     val lookahead: Int? = null,
     val keep_after: Int? = null,
     val pause_days: Int? = null,
@@ -178,6 +180,8 @@ internal object BingeCopy {
         "state.complete" to "Finished · everyone has watched the last episode",
         "state.ended" to "This binge has ended",
         "state.declined" to "{approver} declined this binge",
+        "state.declined_unnamed" to "This binge was declined",
+        "state.declined_reason" to "Reason: {reason}",
         "waiting.space" to "Waiting for space",
         "waiting.floor" to "Waiting for space on the server",
         "waiting.approval" to "Waiting for approval",
@@ -385,6 +389,9 @@ internal fun bingeRole(status: BingeStatus?, viewer: BingeViewer): BingeRole {
     // A start the person withdrew, or a plan they are leaving, is pending:
     // nothing else may be offered until Curator has taken it back.
     if (local.leaving.isNotEmpty() || local.starting.any { it.leaving }) return BingeRole.Leaving
+    // Declined: the poller may not have cleared the membership or the accepted
+    // start yet. A start still on its way is a newer request.
+    if (status.state == "declined" && local.starting.none { !it.accepted }) return BingeRole.NoPlan
     if (local.joined.isNotEmpty()) return BingeRole.Member
     if (local.asked.isNotEmpty()) return BingeRole.Asked
     // A start that is not yet a membership: unanswered, or accepted by Curator
@@ -447,7 +454,10 @@ internal fun bingePersonName(id: Long?, people: List<BingePerson>): String =
 
 internal data class BingeStatusLine(val state: String?, val waiting: String?)
 
-/** The plan's state line and waiting line for the strip and the Home rail. */
+/**
+ * The plan's state line and waiting line for the strip and the Home rail. A
+ * declined plan waits for nothing; its second line is the owner's reason.
+ */
 internal fun bingeStatusLine(status: BingeStatus?, people: List<BingePerson> = emptyList()): BingeStatusLine {
     if (status == null || !status.supported) return BingeStatusLine(null, null)
     val approver = status.approver?.takeIf { it.isNotEmpty() } ?: "the approver"
@@ -456,10 +466,12 @@ internal fun bingeStatusLine(status: BingeStatus?, people: List<BingePerson> = e
         "active" -> BingeCopy.text("state.active", "lookahead" to bingeCount(status.lookahead ?: 0, "episode", "episodes"))
         "dormant" -> BingeCopy.text(if (status.open) "state.open" else "state.dormant")
         "caught_up", "complete", "ended" -> BingeCopy.text("state.${status.state}")
-        "declined" -> BingeCopy.text("state.declined", "approver" to approver)
+        "declined" ->
+            if (status.approver.isNullOrEmpty()) BingeCopy.text("state.declined_unnamed") else BingeCopy.text("state.declined", "approver" to approver)
         else -> null
     }
     val waiting = when {
+        status.state == "declined" -> status.declined_reason?.takeIf { it.isNotEmpty() }?.let { BingeCopy.text("state.declined_reason", "reason" to it) }
         status.waiting == "group" -> {
             val who = bingeNameText(bingeNames(status, status.waiting_for, people))
             if (who != null) BingeCopy.text("waiting.group", "names" to who) else BingeCopy.text("waiting.group_unknown")
