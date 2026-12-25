@@ -68,6 +68,10 @@ pub(crate) struct SourceProducerAuthority {
     /// Renewal ticks begun, for a test that waits on the tick itself.
     #[cfg(any(test, feature = "test-support"))]
     ticks: tokio::sync::watch::Sender<u64>,
+    /// Taken by each direct renewal tick while it runs, so a test can hold
+    /// them off.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) direct_tick: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// What a renewal tick does after re-proving its source.
@@ -178,6 +182,8 @@ impl SourceProducerAuthority {
             lease: LeaseBound::from(crate::fragment_index_cluster::unix_ms()),
             #[cfg(any(test, feature = "test-support"))]
             ticks: tokio::sync::watch::Sender::new(0),
+            #[cfg(any(test, feature = "test-support"))]
+            direct_tick: Arc::default(),
         }
     }
     #[cfg(any(test, feature = "test-support"))]
@@ -1380,6 +1386,33 @@ impl SourceViewerActor {
             .lock()
             .expect("Source worker state")
             .retirement_requested
+    }
+    /// Wait until every response this owner sent has ended and its connection has
+    /// closed, so no response still watches the source file.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn responses_closed_for_test(&self) {
+        loop {
+            let changed = self.0.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if self
+                .0
+                .state
+                .lock()
+                .expect("Source worker state")
+                .responses_closed()
+            {
+                return;
+            }
+            changed.await;
+        }
+    }
+    /// Hold off a direct owner's renewal ticks until the guard drops, once any
+    /// tick already running has ended: what the test does next to the source
+    /// file is then seen by the request it makes, never by a tick first.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn hold_direct_ticks_for_test(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        Arc::clone(&self.0.gate.direct_tick).lock_owned().await
     }
     #[cfg(any(test, feature = "test-support"))]
     pub fn retirement_requested_for_test(&self) -> bool {
