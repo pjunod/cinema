@@ -851,13 +851,13 @@ mod tests {
             raster: (64, 64),
             target,
         };
-        assert!(super::super::completed_target_policy(export(raw)).is_err());
+        assert!(super::super::completed_target_policy(export(raw), false).is_err());
         let source = raw
             .resolve_sdr_floor(Some(17))
             .expect("trusted source minimum");
         let fallback = raw.resolve_sdr_floor(None).expect("fixed unknown fallback");
-        let policy =
-            super::super::completed_target_policy(export(source)).expect("resolved SDR policy");
+        let policy = super::super::completed_target_policy(export(source), false)
+            .expect("resolved SDR policy");
         assert_eq!(policy.black_1e4_nits, Some(17));
         assert_eq!(policy.peak_millinit, 100_000);
         assert_eq!(source.endpoint_args(), ["17", "4000"]);

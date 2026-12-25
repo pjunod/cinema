@@ -1664,13 +1664,42 @@ final class AppModel: ObservableObject {
     }
 
     /// As `upNextTarget(after:)`, but a failed read throws instead of
-    /// looking like the end of the series.
+    /// looking like the end of the series. The library's next episode, or one
+    /// before it (or after its last) that the show's binge plan is still
+    /// fetching (`bingeUpNextMissing`).
     func findUpNext(after itemId: Int) async throws -> UpNextTarget? {
+        let found = try await libraryNext(after: itemId)
+        guard let after = found.after else { return nil }
+        var status: BingeStatus?
+        if let showId = after.showId {
+            // With an episode to show, the card reads the plan itself: it
+            // never waits. With none there is nothing else to draw, so this
+            // one read is worth a short wait.
+            status = found.target == nil ? await upNextStatus(showId: showId)
+                : BingeShowStore.cached(show: showId, user: userId)
+        }
+        return UpNextTarget.place(status, BingeViewer(id: userId), after: after, library: found.target)
+    }
+
+    /// The show's plan, or nil when it takes longer than the card may wait.
+    private func upNextStatus(showId: Int) async -> BingeStatus? {
+        let api = requireAPI(), user = userId
+        let read = Task { @MainActor in try? await BingeShowStore.read(api, show: showId, user: user) }
+        let limit = Task { try? await Task.sleep(for: .seconds(3)); read.cancel() }
+        defer { limit.cancel() }
+        return await withTaskCancellationHandler { await read.value } onCancel: { read.cancel() }
+    }
+
+    /// The episode after `itemId` in the library, and where `itemId` sits.
+    func libraryNext(after itemId: Int) async throws -> (after: UpNextTarget.After?, target: UpNextTarget?) {
         let current = try await itemDetail(itemId)
-        guard current.item.kind == "episode" else { return nil }
+        guard current.item.kind == "episode" else { return (nil, nil) }
         let ancestors = current.ancestors ?? []
-        guard let season = ancestors.last else { return nil }
+        guard let season = ancestors.last else { return (nil, nil) }
         let show = ancestors.dropLast().last
+        let after = UpNextTarget.After(itemId: itemId, showId: show?.id,
+                                       episode: BingeEpisodeRef(season: current.item.seasonNumber ?? 0,
+                                                                episode: current.item.episodeNumber ?? 0))
         var next: Item?
 
         do {
@@ -1692,11 +1721,12 @@ final class AppModel: ObservableObject {
             }
         }
 
-        guard let next else { return nil }
-        guard let target = await upNextTarget(item: next.id, showId: show?.id) else {
+        guard let next else { return (after, nil) }
+        guard var target = await upNextTarget(item: next.id, showId: show?.id) else {
             throw APIError.transport("The next episode could not be read.")
         }
-        return target
+        target.after = after
+        return (after, target)
     }
 
     /// The episode `id` as the Up next card needs it, read fresh.
@@ -1876,7 +1906,8 @@ final class AppModel: ObservableObject {
     /// A fresh authorized Shared plan from fresh B details. `fileId` nil takes
     /// the first deliverable file of those details (the next episode, which
     /// inherits nothing from the episode that ended).
-    func prepareSharedPlayback(reference: SharedPlaybackReference, fileId requested: String?, current: (@MainActor () -> Bool)? = nil) async throws -> SharedPlaybackPlan {
+    /// `fromStart` ignores this server's saved position, for Start over.
+    func prepareSharedPlayback(reference: SharedPlaybackReference, fileId requested: String?, fromStart: Bool = false, current: (@MainActor () -> Bool)? = nil) async throws -> SharedPlaybackPlan {
         do {
             guard current?() ?? true else { throw CancellationError() }
             let catalogue = try SharedLibraryClient()
@@ -1893,7 +1924,7 @@ final class AppModel: ObservableObject {
             let client = try SharedDecisionClient()
             let result = try await client.decision(context: context, quality: playbackQuality, displayPeak: hdrDisplayPeak)
             guard !Task.isCancelled, current?() ?? true else { throw CancellationError() }
-            let position = detail.watch.map { $0.watched ? 0 : $0.positionMs } ?? 0
+            let position = fromStart ? 0 : (detail.watch.map { $0.watched ? 0 : $0.positionMs } ?? 0)
             let subject = SharedPlaybackSubject(context: context, title: detail.item.title, resumeMs: position, watchSequence: detail.watch?.sequence ?? 0)
             return try SharedPlaybackPlan.make(subject: subject, decision: result.decision, caps: result.caps, quality: playbackQuality)
         } catch { noteAuthFailure(error); throw error }

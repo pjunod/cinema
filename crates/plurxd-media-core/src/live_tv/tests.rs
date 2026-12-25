@@ -7856,13 +7856,22 @@ async fn a_persisted_guide_survives_a_restart_at_its_real_age() {
         GuideFreshness::Stale,
         "an hour-old copy is served, and says so"
     );
-    assert_eq!(served.age_seconds, age.as_secs(), "the real age, not zero");
+    // The age is measured on the wall clock, which the paused runtime does not
+    // hold still: it may pass a second between the rewrite and the adoption.
+    let oldest = (unix_seconds() - fetched_at).unsigned_abs();
+    assert!(
+        (age.as_secs()..=oldest).contains(&served.age_seconds),
+        "the real age, not zero: {} is outside {}..={oldest}",
+        served.age_seconds,
+        age.as_secs()
+    );
     assert_eq!(served.fetched_at, Some(fetched_at));
     assert_eq!(served.channels.len(), 2);
 
     // It expires at the stale window measured from the fetch, not from the
     // adoption: five more hours, not six.
-    tokio::time::advance(guide::GUIDE_STALE_TTL - age - Duration::from_secs(1)).await;
+    let adopted_age = Duration::from_secs(served.age_seconds);
+    tokio::time::advance(guide::GUIDE_STALE_TTL - adopted_age - Duration::from_secs(1)).await;
     assert_eq!(
         restarted.read(&config, whole_window()).await.freshness,
         GuideFreshness::Stale,

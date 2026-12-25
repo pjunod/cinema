@@ -10,6 +10,13 @@
     <!-- Keep the screen awake / audio focus during playback. -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- On-device captions: Android's documentation requires this of
+         SpeechRecognizer callers. The app always supplies the film's audio and
+         never asks for the microphone as a source; a recognizer that ignored
+         the supplied audio could listen through it, which the app detects and
+         refuses (docs/features/DEVICE-CAPTIONS.md). Requested only when
+         captions are chosen. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
@@ -33,6 +40,14 @@
          makes Play imply a required android.hardware.screen.portrait. Google TVs
          advertise only landscape, so without this Play reports them incompatible. -->
     <uses-feature android:name="android.hardware.screen.portrait" android:required="false" />
+    <!-- Implied by RECORD_AUDIO, and televisions have none. -->
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
+
+    <queries>
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
+    </queries>
 
     <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />

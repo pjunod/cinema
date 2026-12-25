@@ -1117,6 +1117,30 @@ struct CaptionServiceError: LocalizedError {
 }
 
 extension PlurxAPI {
+    /// One bounded window of a soundtrack as 16 kHz mono WAV, for captions
+    /// recognized on this device.
+    func audioWindow(fileId: Int, audioIndex: Int, window: DeviceCaptionWindow) async throws -> Data {
+        guard let url = makeURL("files/\(fileId)/audio-window", query: [
+            URLQueryItem(name: "audio", value: String(audioIndex)),
+            URLQueryItem(name: "from_ms", value: String(window.fromMs)),
+            URLQueryItem(name: "duration_ms", value: String(window.durationMs)),
+        ]) else { throw APIError.badURL }
+        var request = URLRequest(url: url)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.timeoutInterval = 90
+        Session.shared.authorize(&request)
+        let (data, response) = try await preparationSession.data(for: request)
+        guard let http = response as? HTTPURLResponse else { throw DeviceCaptionFetchError.failed(status: 0) }
+        switch http.statusCode {
+        case 200 where data.count <= window.durationMs * 32 + 4_096: return data
+        case 401, 403: throw DeviceCaptionFetchError.unauthorized
+        case 503:
+            throw DeviceCaptionFetchError.busy(
+                seconds: http.value(forHTTPHeaderField: "Retry-After").flatMap(Int.init) ?? 5)
+        default: throw DeviceCaptionFetchError.failed(status: http.statusCode)
+        }
+    }
+
     func captionOwner(generation: UInt64) -> PlurxAPI {
         var copy = self
         copy.captionAuthorizationGeneration = generation

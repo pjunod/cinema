@@ -688,12 +688,19 @@ async fn wait_for_remote_file(
     }
 }
 
-fn analysis_history_has_ready_index(history: &Value, file_id: &str) -> bool {
+fn analysis_request_has_local_index(job: &Value) -> bool {
+    // The cache-keyed worker can be cancelled after the targeted analysis
+    // request published its local artifact. Follow the durable request.
+    job["request_state"] == "ready" && job["preparation"]["local_available"] == true
+}
+
+fn analysis_history_has_ready_index(history: &Value, file_id: &str, request_id: &str) -> bool {
     history["rows"].as_array().is_some_and(|rows| {
         rows.iter().any(|row| {
             row["file_id"] == file_id
+                && row["request_id"] == request_id
                 && row["component"] == "fragment_index"
-                && row["state"] == "ready"
+                && row["request_state"] == "ready"
         })
     })
 }
@@ -800,7 +807,7 @@ async fn prepare_fragment_index_on_voter(
             .json::<Value>()
             .await
             .expect("analysis job JSON");
-        if job["state"] == "published" && job["preparation"]["local_available"] == true {
+        if analysis_request_has_local_index(&job) {
             let item = client
                 .get(format!("{base}/api/v1/items/{item_id}"))
                 .bearer_auth(token)
@@ -895,13 +902,22 @@ fn strip_ansi_csi(input: &str) -> String {
 #[test]
 fn fragment_index_readiness_requires_the_exact_published_file() {
     let mut history = json!({"rows": [
-        {"file_id":"11", "component":"fragment_index", "state":"ready"},
-        {"file_id":"1", "component":"skip_markers", "state":"ready"},
-        {"file_id":"1", "component":"fragment_index", "state":"running"},
+        {"file_id":"11", "request_id":"target", "component":"fragment_index", "request_state":"ready"},
+        {"file_id":"1", "request_id":"other", "component":"fragment_index", "request_state":"ready"},
+        {"file_id":"1", "request_id":"target", "component":"skip_markers", "request_state":"ready"},
+        {"file_id":"1", "request_id":"target", "component":"fragment_index",
+         "request_state":"running", "state":"ready"},
     ]});
-    assert!(!analysis_history_has_ready_index(&history, "1"));
-    history["rows"][2]["state"] = json!("ready");
-    assert!(analysis_history_has_ready_index(&history, "1"));
+    assert!(!analysis_history_has_ready_index(&history, "1", "target"));
+    history["rows"][3]["request_state"] = json!("ready");
+    history["rows"][3]["state"] = json!("cancelled");
+    assert!(analysis_history_has_ready_index(&history, "1", "target"));
+
+    let mut detail = json!({"request_state":"ready", "state":"canceled",
+                            "preparation":{"local_available":false}});
+    assert!(!analysis_request_has_local_index(&detail));
+    detail["preparation"]["local_available"] = json!(true);
+    assert!(analysis_request_has_local_index(&detail));
 }
 
 #[test]
@@ -3673,36 +3689,49 @@ async fn release_measured_session(
     // cleanup can still hold a charge. Observe that charge outside the POST
     // being measured before admitting the next independent shape.
     if cfg!(target_os = "linux") {
-        let deadline = Instant::now() + Duration::from_secs(20);
+        // The diagnostic route also awaits cluster and transcode state.
+        // Bound each read separately from the wait for ownership to settle.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut last_accounting = Value::Null;
+        let mut timed_out_reads = 0;
         loop {
             daemon.assert_running("waiting for measured playback resources to drain");
-            let system = client
-                .get(format!("{base}/api/v1/system"))
-                .bearer_auth(token)
-                .timeout(deadline.saturating_duration_since(Instant::now()))
-                .send()
-                .await
-                .expect("read measured worker capacity")
-                .error_for_status()
-                .expect("worker capacity status")
-                .json::<Value>()
-                .await
-                .expect("worker capacity JSON");
-            let accounting = &system["resource_ownership"]["accounting"];
-            let drained = [
-                "unknown_peak_producers",
-                "unknown_task_peak_producers",
-                "active_bounded_producers",
-            ]
-            .iter()
-            .all(|name| accounting[*name].as_u64() == Some(0));
-            if drained {
-                return;
-            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
             assert!(
-                Instant::now() < deadline,
-                "measured session resources did not drain: {accounting}"
+                !remaining.is_zero(),
+                "measured session resources did not drain: last accounting {last_accounting}, \
+                 {timed_out_reads} capacity reads timed out\n{}",
+                daemon.diagnostics()
             );
+            let sample = async {
+                client
+                    .get(format!("{base}/api/v1/system"))
+                    .bearer_auth(token)
+                    .timeout(remaining.min(Duration::from_secs(20)))
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json::<Value>()
+                    .await
+            }
+            .await;
+            match sample {
+                Ok(mut system) => {
+                    last_accounting = system["resource_ownership"]["accounting"].take();
+                    if [
+                        "unknown_peak_producers",
+                        "unknown_task_peak_producers",
+                        "active_bounded_producers",
+                    ]
+                    .iter()
+                    .all(|name| last_accounting[*name].as_u64() == Some(0))
+                    {
+                        return;
+                    }
+                }
+                Err(error) if error.is_timeout() => timed_out_reads += 1,
+                Err(error) => panic!("read measured worker capacity: {error:?}"),
+            }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
@@ -3898,7 +3927,8 @@ async fn measure_create_shapes() -> Result<(), String> {
             .json::<Value>()
             .await
             .expect("analysis job JSON");
-        if job["state"] == "published" && job["preparation"]["local_available"] == true {
+        let request_state = job["request_state"].as_str();
+        if analysis_request_has_local_index(&job) {
             let item = client
                 .get(&item_url)
                 .bearer_auth(&token)
@@ -3919,7 +3949,7 @@ async fn measure_create_shapes() -> Result<(), String> {
             let history = client
                 .get(&history_url)
                 .bearer_auth(&token)
-                .query(&[("q", indexed_file_id.as_str()), ("state", "published")])
+                .query(&[("q", request_id)])
                 .send()
                 .await
                 .expect("read the follower's durable analysis history")
@@ -3928,13 +3958,12 @@ async fn measure_create_shapes() -> Result<(), String> {
                 .json::<Value>()
                 .await
                 .expect("analysis history JSON");
-            if indexed && analysis_history_has_ready_index(&history, &indexed_file_id) {
+            if indexed && analysis_history_has_ready_index(&history, &indexed_file_id, request_id) {
                 break;
             }
         }
         assert!(
-            Instant::now() < deadline
-                && !matches!(job["state"].as_str(), Some("failed" | "canceled" | "stale")),
+            Instant::now() < deadline && !matches!(request_state, Some("failed" | "cancelled")),
             "the follower did not receive the indexed fixture: {job}\n{}",
             node_b.diagnostics(),
         );

@@ -8,6 +8,7 @@
 mod analysis;
 mod analysis_reconcile;
 pub(crate) mod annotations;
+mod audio_window;
 mod auth;
 pub(crate) mod background_jobs;
 mod backup;
@@ -625,6 +626,7 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/subtitle-translation/assets/{id}/coverage"
         | "/api/v1/subtitle-translation/assets/{id}/segments/{segment}"
         | "/api/v1/files/{id}/audio-offset"
+        | "/api/v1/files/{id}/audio-window"
         | "/api/v1/files/{id}/offline-options"
         | "/api/v1/files/{id}/offline-packages"
         | "/api/v1/files/{id}/publication"
@@ -2421,6 +2423,8 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/files/{id}/download", get(stream::download))
         .route("/files/{id}/content", get(stream::book_content))
+        // A bounded PCM window of one soundtrack for on-device captions.
+        .route("/files/{id}/audio-window", get(audio_window::window))
         .route("/grants/{token}/content", get(file_grants::content))
         .route("/publication/{session}", delete(publication::close))
         .route(
