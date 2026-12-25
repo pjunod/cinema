@@ -68,8 +68,13 @@ target node was removed from the cluster, its source revision is no longer in
 the catalog, or it ended as `pipeline_superseded`, `source_superseded`,
 `source_changed` or `source_deleted`. A retry copies the request, so it would
 only fail the same way. A failed copy-index coordinator (`coordination-contract`
-pipeline) is skipped too once a readable copy index serves its source: another
-generation published it. The rows stay in the analysis history as expected, and
+pipeline) is skipped too when the copy index that readers are served (healthy,
+published, its artifact recorded) was published at the very generation that
+coordinator was for, for the same file revision, origin node, object version,
+contract and video identity. A readable index of any other generation does not
+settle it: the coordinator of a repair generation that failed before it could
+quarantine a contradicted index stays in Needs attention, and Retry releases
+it. The rows stay in the analysis history as expected, and
 `plurx_analysis_queue_failed_by_code` still counts them, so that metric can
 exceed Needs attention. An idle node running the named engine may take the
 request, so any such node keeps the failure here. A target that is offline or
@@ -87,12 +92,17 @@ Retry, **Retry all** and `analysis/reopen` do not copy a failed coordinator.
 They release it: the request ends as canceled with `coordination_stranded` and
 no attempts, which frees its generation, and the worker makes a new coordinator
 with a full attempt limit the next time the title is played as a copy. The
-source's other failed coordinators, the same work under earlier generations,
-are released with it. Nothing is queued until then, the failure leaves Needs attention at once, the response
-returns the request itself, and `analysis/reopen` reports its `successor_id` as
-`null`. A coordinator that was already released, or that joined another
+release advances the request's fence, as every other retirement of a
+coordinator does. The source's other failed coordinators that a retry could
+help, the same work under earlier generations, are released with it. Nothing
+is queued until then, so a release needs no queue headroom and uses none. The
+failure leaves Needs attention at once, the single Retry returns the request
+itself, `analysis/reopen` counts it in `released` and reports its
+`successor_id` as `null`, and **Retry all** counts it in `released` and says
+that it is rebuilt when the title is next played as a copy, not that it was
+retried. A coordinator that was already released, or that joined another
 coordinator for the same source, is history: it is listed as expected and
-offered no retry.
+offered no retry, and the single Retry answers `409`.
 
 A failed or refused copy step (`copy_quarantine_retry`, `copy_gap_fill_retry`,
 `copy_publication_retry`, `copy_observation_refused`) is charged an attempt and

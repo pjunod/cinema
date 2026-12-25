@@ -193,7 +193,9 @@ async function activityLoadJob(id,generation){
 // place. The key is the one the cause opens under, on Now (attn:cause:…) or in
 // Work's "Failed, by cause" (cause-requests:…); only analysis has such causes.
 function activityCauseRequestsCode(key){const m=/^(?:attn:cause|cause-requests):analysis:(.+)$/.exec(key);return m?m[1]:null;}
-// One page of the analysis history's rows that need attention and failed with
+// One page of the failed requests the overview counts under its request-only
+// causes (the analysis history's `counted` filter: the same rule, so the list
+// holds what the cause counts and no failure a later request superseded) with
 // this code. The history's search also matches titles and node names, so the
 // rows are narrowed to the code itself here.
 async function activityLoadCauseRequests(code,generation,force=false){
@@ -202,7 +204,7 @@ async function activityLoadCauseRequests(code,generation,force=false){
   ACTIVITY_DATA.causeRequests.set(code,{...(cached||{rows:[]}),busy:true,at:cached?cached.at:0});
   const epoch=ACTIVITY_EPOCH;
   try{
-    const page=await api(`/analysis/jobs?filter=attention&state=failed&limit=100&q=${encodeURIComponent(code)}`);
+    const page=await api(`/analysis/jobs?filter=counted&limit=100&q=${encodeURIComponent(code)}`);
     if(epoch!==ACTIVITY_EPOCH)return;
     if(!activityCurrent(generation)){const c=ACTIVITY_DATA.causeRequests.get(code);if(c)c.busy=false;return;}
     const rows=(page.rows||[]).filter(r=>(r.job_error_code||r.request_error_code)===code);
@@ -306,16 +308,19 @@ function activitySetGroupState(group,target){
 function activityRetryCause(group,code,node=null){
   const epoch=ACTIVITY_EPOCH;
   return activityAct(`cause:${group}:${code}`,"Retry requested",async()=>{
-    let retried=0,existing=0,skipped=0,last=null,calls=0,cursor=null;
+    let retried=0,released=0,existing=0,skipped=0,last=null,calls=0,cursor=null;
     for(;calls<40&&epoch===ACTIVITY_EPOCH;calls++){
       last=await api("/cluster/jobs/retry-cause",{method:"POST",body:{group,code,...(node?{node_id:node}:{}),...(cursor?{cursor}:{})}});
-      retried+=Number(last&&last.retried)||0;existing+=Number(last&&last.existing)||0;skipped+=Number(last&&last.skipped)||0;
+      retried+=Number(last&&last.retried)||0;released+=Number(last&&last.released)||0;existing+=Number(last&&last.existing)||0;skipped+=Number(last&&last.skipped)||0;
       cursor=last&&last.cursor||null;
       if(!last||!last.more||!cursor){calls++;break;}
     }
     // One answer carries the server's own note; several are summed.
     if(!last||calls<=1)return last;
-    return {note:`Retried ${actPlural(retried,"failed job")}${existing?`; ${existing} already had a retry`:""}${skipped?`; ${skipped} skipped`:""}${last.more?"; more remain":""}.`};
+    // A released copy index request is not running again: nothing is queued
+    // for it until its title is next played as a copy.
+    const did=[retried||!released?`Retried ${actPlural(retried,"failed job")}`:"",released?`${retried?"released":"Released"} ${actPlural(released,"failed copy index request")}, rebuilt when the title is next played as a copy`:""].filter(Boolean).join("; ");
+    return {note:`${did}${existing?`; ${existing} already had a retry`:""}${skipped?`; ${skipped} skipped`:""}${last.more?"; more remain":""}.`};
   });
 }
 function activityNodeIntake(node,accepting){

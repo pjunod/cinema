@@ -10154,13 +10154,18 @@ async fn retries_release_a_failed_copy_coordinator_and_queue_no_copy() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["reopened"], 1, "{body}");
+    assert_eq!(
+        (&body["reopened"], &body["released"]),
+        (&json!(1), &json!(1)),
+        "{body}"
+    );
     assert_eq!(
         (
             &body["rows"][0]["request_id"],
-            &body["rows"][0]["successor_id"]
+            &body["rows"][0]["successor_id"],
+            &body["rows"][0]["released"]
         ),
-        (&json!("reopened"), &json!(null)),
+        (&json!("reopened"), &json!(null), &json!(true)),
         "{body}"
     );
     let (status, body) = call(
@@ -10174,8 +10179,13 @@ async fn retries_release_a_failed_copy_coordinator_and_queue_no_copy() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
-        (&body["retried"], &body["skipped"]),
-        (&json!(1), &json!(0)),
+        (&body["retried"], &body["released"], &body["skipped"]),
+        (&json!(0), &json!(1), &json!(0)),
+        "a release is not a retry: {body}"
+    );
+    assert_eq!(
+        body["note"],
+        "Released 1 failed copy index request, rebuilt when the title is next played as a copy.",
         "{body}"
     );
 
@@ -10210,6 +10220,152 @@ async fn retries_release_a_failed_copy_coordinator_and_queue_no_copy() {
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let said = body.to_string();
+    assert!(said.contains("nothing to release"), "{body}");
+    assert!(!said.contains("indexing engine"), "{body}");
+}
+
+/// A release queues nothing, so a full analysis queue does not hold it back:
+/// with no headroom left, "Retry all" and the bulk reopen still release a
+/// failed copy coordinator, while a failure that would be queued again waits
+/// for room. A coordinator released along with another of its source counts
+/// as released too, not as skipped.
+#[tokio::test]
+async fn a_full_analysis_queue_still_releases_a_failed_copy_coordinator() {
+    const CODE: &str = "copy_publication_retry";
+    const OTHER: &str = "copy_gap_fill_retry";
+    const QUEUED_AGAIN: &str = "index_source_io";
+    let dir = crate::test_tempdir().expect("database directory");
+    let db = dir.path().join("plurx.db");
+    let store = Arc::new(SqliteStore::open(&db).expect("store"));
+    let state = test_state_with_store(store, "test-node".into());
+    let app = router(state.clone());
+    let admin = setup_admin(&app).await;
+    let seeded = seed_content(&state).await;
+    let file = state
+        .store
+        .get_file(seeded.file)
+        .await
+        .expect("read file")
+        .expect("file");
+    let start_ms = crate::state::clock_ms() - 10_000;
+    // Two coordinators of one source under two generations, the second made
+    // before the first failed, so neither stands for the other in Needs
+    // attention: releasing the first releases the second with it.
+    fail_copy_coordinator(&state, &file, "sibling", &"1".repeat(16), OTHER, start_ms).await;
+    fail_copy_coordinator(&state, &file, "all", &"1".repeat(16), OTHER, start_ms + 1).await;
+    fail_copy_coordinator(
+        &state,
+        &file,
+        "reopened",
+        &"2".repeat(16),
+        CODE,
+        start_ms + 2_000,
+    )
+    .await;
+    // A node that reports nothing retires nothing: this one could be queued
+    // again, were there room.
+    fail_index_request(
+        &state,
+        &file,
+        "queued-again",
+        "node-silent",
+        &"e".repeat(64),
+        QUEUED_AGAIN,
+        start_ms + 3_000,
+    )
+    .await;
+    rusqlite::Connection::open(&db)
+        .expect("seed connection")
+        .execute_batch(&format!(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {ceiling})
+             INSERT INTO analysis_requests (request_id, file_id, source_size, source_mtime,
+                 component, pipeline_version, video_identity, requested_generation, priority,
+                 trigger, force_rebuild, target_node_id, state, not_before_ms, created_at_ms,
+                 updated_at_ms)
+             SELECT 'filler-' || i, {file}, 100, 1, 'skip_markers', 'filler', '',
+                    'filler-' || i, 'normal', 'background', 0, '', 'queued', 0, 0, 0
+               FROM n",
+            ceiling = plurx_core::store::MAX_ACTIVE_ANALYSIS_REQUESTS,
+            file = file.id,
+        ))
+        .expect("fill the active ceiling");
+
+    let retry_cause = |code: &'static str| {
+        let (app, admin) = (app.clone(), admin.clone());
+        async move {
+            let (status, body) = call(
+                &app,
+                post(
+                    "/api/v1/cluster/jobs/retry-cause",
+                    Some(&admin),
+                    json!({"group": "analysis", "code": code}),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{code}: {body}");
+            body
+        }
+    };
+    let body = retry_cause(QUEUED_AGAIN).await;
+    assert_eq!(
+        (&body["retried"], &body["released"], &body["more"]),
+        (&json!(0), &json!(0), &json!(true)),
+        "the queue has no room for a retry: {body}"
+    );
+    let body = retry_cause(OTHER).await;
+    assert_eq!(
+        (
+            &body["retried"],
+            &body["released"],
+            &body["skipped"],
+            &body["more"]
+        ),
+        (&json!(0), &json!(2), &json!(0), &json!(false)),
+        "a release needs no room, and takes its sibling with it: {body}"
+    );
+    let (status, body) = call(
+        &app,
+        post(
+            "/api/v1/analysis/reopen",
+            Some(&admin),
+            json!({"dry_run": false, "last_error_code": CODE}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        (
+            &body["reopened"],
+            &body["released"],
+            &body["stopped_at_headroom"]
+        ),
+        (&json!(1), &json!(1), &json!(false)),
+        "{body}"
+    );
+    for id in ["sibling", "all", "reopened"] {
+        let request = state
+            .store
+            .analysis_request(id)
+            .await
+            .expect("request")
+            .expect("row");
+        assert_eq!(
+            (request.state.as_str(), request.last_error_code.as_str()),
+            (
+                "cancelled",
+                plurx_core::store::analysis_coordination::STRANDED_CODE
+            ),
+            "{id}"
+        );
+    }
+    let waiting = state
+        .store
+        .analysis_request("queued-again")
+        .await
+        .expect("request")
+        .expect("row");
+    assert_eq!(waiting.state, "failed");
 }
 
 /// A node that is offline reports no engine, which says nothing about its

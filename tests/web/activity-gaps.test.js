@@ -83,7 +83,8 @@ test("a cause made only of requests lists them in place, from the analysis histo
   const h = load({}, {hash: "#/activity", overview: overview({causes: [cause]}), api: async (url) => {
     calls.push(url);
     // The history's search matches more than the code: a title can contain it.
-    return {rows: [row("a", "copy_publication_retry"), row("b", "copy_publication_retry", {item_id: null}), row("c", "index_source_io", {title: "copy_publication_retry the movie"})], next_cursor: null};
+    return {rows: [row("a", "copy_publication_retry"), row("b", "copy_publication_retry", {item_id: null}), row("c", "index_source_io", {title: "copy_publication_retry the movie"}),
+      row("d", "copy_publication_retry", {component: "skip_markers", title: "Another kind of work"})], next_cursor: null};
   }});
   const item = () => JSON.parse(h.run("JSON.stringify(activityAttentionItems(ACTIVITY_DATA.detail).map(a => ({key: a.key, acts: a.acts, det: a.det ? a.det() : null})))"))
     .find((i) => i.key === "attn:cause:analysis:copy_publication_retry");
@@ -95,12 +96,13 @@ test("a cause made only of requests lists them in place, from the analysis histo
 
   h.run("activityToggle('attn:cause:analysis:copy_publication_retry')");
   await new Promise((done) => setTimeout(done, 0));
-  assert.deepEqual(calls, ["/analysis/jobs?filter=attention&state=failed&limit=100&q=copy_publication_retry"]);
+  assert.deepEqual(calls, ["/analysis/jobs?filter=counted&limit=100&q=copy_publication_retry"], "the list reads the requests the cause counts");
   const open = item();
   assert.match(open.acts, /aria-expanded="true"[^>]*>Hide them</);
   assert.match(open.det, /<a href="#\/item\/70">Title a<\/a>/);
   assert.match(text(open.det), /Title b/);
   assert.doesNotMatch(open.det, /the movie/, "another cause's request is not listed");
+  assert.doesNotMatch(open.det, /Another kind of work/, "nor the same code under another kind of work");
   assert.match(text(open.det), /2 requests/);
   assert.match(text(open.det), /fragment index/);
   assert.match(text(open.det), /never reached a worker/);
@@ -186,6 +188,24 @@ test("Retry all keeps asking from the server's cursor while it says there is mor
   assert.equal(bodies[1].cursor, "c1");
   assert.equal(bodies[2].cursor, "c2");
   assert.ok(h.toasts.some((t) => /Retried 512 failed jobs; 1 already had a retry; 500 skipped/.test(t)), `toasts: ${h.toasts}`);
+});
+
+test("Retry all says a released copy index request is rebuilt at the next play, not that it was retried", async () => {
+  const answers = [{retried: 0, released: 3, existing: 0, skipped: 0, more: true, cursor: "c1"}, {retried: 2, released: 1, existing: 0, skipped: 0, more: false, cursor: null}];
+  const h = load({}, {api: async (url) => url === "/cluster/jobs/retry-cause" ? answers.shift() : {}});
+  await h.run("activityRetryCause('analysis', 'copy_publication_retry')");
+  assert.ok(h.toasts.some((t) => /^Retried 2 failed jobs; released 4 failed copy index requests, rebuilt when the title is next played as a copy\.$/.test(t)), `toasts: ${h.toasts}`);
+
+  const only = [{retried: 0, released: 500, existing: 0, skipped: 0, more: true, cursor: "c1"}, {retried: 0, released: 1, existing: 0, skipped: 0, more: false, cursor: null}];
+  const g = load({}, {api: async (url) => url === "/cluster/jobs/retry-cause" ? only.shift() : {}});
+  await g.run("activityRetryCause('analysis', 'copy_publication_retry')");
+  assert.ok(g.toasts.some((t) => /^Released 501 failed copy index requests, rebuilt/.test(t)), `toasts: ${g.toasts}`);
+  assert.ok(!g.toasts.some((t) => /Retried/.test(t)), "nothing was retried");
+
+  // One answer carries the server's own note.
+  const one = load({}, {api: async (url) => url === "/cluster/jobs/retry-cause" ? {retried: 0, released: 1, existing: 0, skipped: 0, more: false, cursor: null, note: "Released 1 failed copy index request, rebuilt when the title is next played as a copy."} : {}});
+  await one.run("activityRetryCause('analysis', 'copy_publication_retry')");
+  assert.ok(one.toasts.some((t) => /^Released 1 failed copy index request, rebuilt/.test(t)), `toasts: ${one.toasts}`);
 });
 
 test("a failed job with a retry says Retrying or Fixed by retry, and offers no second Retry", () => {

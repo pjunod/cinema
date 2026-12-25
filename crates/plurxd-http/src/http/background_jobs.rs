@@ -1502,6 +1502,31 @@ pub async fn retry_cause(
         .map(Json)
 }
 
+/// What a cause retry says it did. A released copy index coordinator is not
+/// running again: it is rebuilt when its title is next played as a copy.
+fn retry_cause_note(retried: usize, released: usize, skipped: usize) -> String {
+    let mut said = Vec::new();
+    if retried > 0 {
+        said.push(format!("Retried {retried} failed job{}", plural(retried)));
+    }
+    if released > 0 {
+        said.push(format!(
+            "{} {released} failed copy index request{}, rebuilt when the title is next played as a copy",
+            if retried > 0 { "released" } else { "Released" },
+            plural(released)
+        ));
+    }
+    match (said.is_empty(), skipped) {
+        (true, 0) => "No failed jobs match this cause any more.".to_owned(),
+        (true, skipped) => format!(
+            "None of the {skipped} failed job{} could be retried: their source changed, or they must run on their own node.",
+            plural(skipped)
+        ),
+        (false, 0) => format!("{}.", said.join("; ")),
+        (false, skipped) => format!("{}; {skipped} could not be retried.", said.join("; ")),
+    }
+}
+
 /// [`retry_cause`] acting on at most `limit` failures.
 pub(crate) async fn retry_cause_up_to(
     state: &AppState,
@@ -1518,6 +1543,9 @@ pub(crate) async fn retry_cause_up_to(
     refuse_while_draining(state, &body.group).await?;
     let now_ms = crate::state::clock_ms();
     let (mut retried, mut existing, mut skipped) = (0_usize, 0_usize, 0_usize);
+    // Copy index coordinators released rather than queued again; only the
+    // request failures of the analysis group hold any.
+    let mut released = 0_usize;
     let acted = |retried: usize, existing: usize, skipped: usize| retried + existing + skipped;
     // Where the next call goes on, set only when a next row exists.
     let mut next: Option<CauseCursor> = None;
@@ -1585,29 +1613,20 @@ pub(crate) async fn retry_cause_up_to(
                 now_ms,
             )
             .await?;
-            retried += requests.0;
-            skipped += requests.1;
+            retried += requests.retried;
+            released += requests.released;
+            skipped += requests.skipped;
             next = request_next.map(CauseCursor::Requests);
         }
     }
-    let note = match (retried + existing, skipped) {
-        (0, 0) => "No failed jobs match this cause any more.".to_owned(),
-        (retried, 0) => format!("Retried {retried} failed job{}.", plural(retried)),
-        (0, skipped) => format!(
-            "None of the {skipped} failed job{} could be retried: their source changed, or they must run on their own node.",
-            plural(skipped)
-        ),
-        (retried, skipped) => format!(
-            "Retried {retried} failed job{}; {skipped} could not be retried.",
-            plural(retried)
-        ),
-    };
+    let note = retry_cause_note(retried + existing, released, skipped);
     let more = next.is_some();
     tracing::info!(
         user_id,
         group = body.group,
         code = body.code,
         retried,
+        released,
         existing,
         skipped,
         more,
@@ -1615,6 +1634,7 @@ pub(crate) async fn retry_cause_up_to(
     );
     Ok(json!({
         "retried": retried,
+        "released": released,
         "existing": existing,
         "skipped": skipped,
         "more": more,
@@ -1627,9 +1647,10 @@ pub(crate) async fn retry_cause_up_to(
 /// job (with `node_id`, only those for that target node), oldest first after
 /// `after`, as the bulk reopen does: each gets a forced successor, and the
 /// calls stop short of the active-request headroom the reopen leaves to
-/// discovery, playback and single retries. Answers `(retried, skipped)` and,
-/// when a next failure exists that this call did not reach, the keyset to go
-/// on from (`None` inside means from the start).
+/// discovery, playback and single retries. A copy coordinator is released
+/// instead, which queues nothing and so is not held to that headroom.
+/// Answers what it did and, when a next failure exists that this call did
+/// not reach, the keyset to go on from (`None` inside means from the start).
 async fn retry_request_failures(
     state: &AppState,
     code: &str,
@@ -1637,7 +1658,7 @@ async fn retry_request_failures(
     mut after: Option<RequestFailure>,
     limit: usize,
     now_ms: i64,
-) -> Result<((usize, usize), Option<Option<RequestFailure>>), ApiError> {
+) -> Result<(RequestRetries, Option<Option<RequestFailure>>), ApiError> {
     let live = crate::background_jobs::analysis_reconcile::live_engines_snapshot();
     let summary = state.store.analysis_status_summary(live.as_deref()).await?;
     let headroom = usize::try_from(
@@ -1647,7 +1668,7 @@ async fn retry_request_failures(
             .max(0),
     )
     .unwrap_or(0);
-    let (mut retried, mut skipped) = (0_usize, 0_usize);
+    let mut done = RequestRetries::default();
     let mut next = None;
     'pages: loop {
         let page = state
@@ -1655,7 +1676,19 @@ async fn retry_request_failures(
             .analysis_request_failures(code, node_id, after.clone(), 100, live.as_deref())
             .await?;
         for failure in &page {
-            if retried + skipped >= limit || retried >= headroom {
+            if done.acted() >= limit {
+                next = Some(after);
+                break 'pages;
+            }
+            // Only what this call queues has to fit under the ceiling: a
+            // copy coordinator is released, which queues nothing.
+            if done.retried >= headroom
+                && !state
+                    .store
+                    .analysis_request(&failure.request_id)
+                    .await?
+                    .is_some_and(|request| super::analysis::is_copy_coordinator(&request))
+            {
                 next = Some(after);
                 break 'pages;
             }
@@ -1670,10 +1703,22 @@ async fn retry_request_failures(
                 )
                 .await?
             {
-                Some(_) => retried += 1,
+                Some(retried) if retried.request_id == failure.request_id => done.released += 1,
+                Some(_) => done.retried += 1,
+                // Released already, by this call's retry of another
+                // coordinator of its source.
+                None if super::analysis::released_with_a_sibling(
+                    state,
+                    &failure.request_id,
+                    now_ms,
+                )
+                .await? =>
+                {
+                    done.released += 1
+                }
                 // It stopped being runnable, or a successor appeared, since
                 // the read.
-                None => skipped += 1,
+                None => done.skipped += 1,
             }
             after = Some(failure.clone());
         }
@@ -1681,10 +1726,26 @@ async fn retry_request_failures(
             break;
         }
     }
-    if retried > 0 {
+    if done.retried > 0 {
         super::analysis::kick_analysis_queue(state);
     }
-    Ok(((retried, skipped), next))
+    Ok((done, next))
+}
+
+/// What [`retry_request_failures`] did: requests queued again, copy
+/// coordinators released (nothing is queued for them), and requests it could
+/// do neither for.
+#[derive(Default)]
+struct RequestRetries {
+    retried: usize,
+    released: usize,
+    skipped: usize,
+}
+
+impl RequestRetries {
+    fn acted(&self) -> usize {
+        self.retried + self.released + self.skipped
+    }
 }
 
 fn plural(count: usize) -> &'static str {

@@ -3869,8 +3869,8 @@ The preparation status read and the enhancement Prepare request require an authe
 | GET | `/api/v1/analysis/jobs` | Keyset history page with server-side filter and search |
 | GET | `/api/v1/analysis/jobs/{id}` | One job's exact durable state and attempt history |
 | DELETE | `/api/v1/analysis/jobs/{id}` | Cooperative cancellation |
-| POST | `/api/v1/analysis/jobs/{id}/retry` | Creates a successor for one terminal job. A failed copy-index coordinator is released for its origin node to coordinate again instead, and is itself returned ([JOB-SERVICE](features/JOB-SERVICE.md#retrying-a-copy-index-coordinator)) |
-| POST | `/api/v1/analysis/reopen` | Bulk reopen; **dry-run by default**; optional `last_error_code` (one of the bounded `plurx_analysis_queue_failed_by_code` codes) selects one cause |
+| POST | `/api/v1/analysis/jobs/{id}/retry` | Creates a successor for one terminal job. A failed copy-index coordinator is released for its origin node to coordinate again instead, and is itself returned; `409` when it has nothing to release ([JOB-SERVICE](features/JOB-SERVICE.md#retrying-a-copy-index-coordinator)) |
+| POST | `/api/v1/analysis/reopen` | Bulk reopen; **dry-run by default**; optional `last_error_code` (one of the bounded `plurx_analysis_queue_failed_by_code` codes) selects one cause; `released` counts the `reopened` rows that are copy-index coordinators released rather than queued again (row `released: true`, `successor_id: null`), which are not held to the headroom |
 | POST | `/api/v1/analysis/reconcile` | Preview and replace obsolete unfinished requests; **dry-run by default** |
 | PUT | `/api/v1/files/{id}/timeline-annotations/{kind}` | Writes a durable manual boundary |
 | DELETE | `/api/v1/files/{id}/timeline-annotations/{kind}` | Discards it, with explicit confirmation |
@@ -3959,7 +3959,9 @@ storage word will mislead you:
 `GET /analysis/jobs` accepts a comma-separated `state=` subset and normalizes
 the aliases (`running`→`claimed`, `ready`→`published`,
 `cancelled`→`canceled`); an unrecognized value is a 400. `filter=` is `all` ·
-`working` · `attention` · `ready` · `expected`; `q=` is capped at 120
+`working` · `attention` · `ready` · `expected` · `counted` (exactly the
+failed requests the job overview counts under its `request_only` causes: no
+job, a retry could help, not superseded by a later request); `q=` is capped at 120
 characters; `limit=` defaults to 25 and is echoed back clamped to `10..=100`;
 `cursor=` is the opaque triple from `next_cursor` and is validated on the way
 in.
@@ -4016,7 +4018,10 @@ in four ways:
 Candidates are counted only while no request for the same source, component
 pipeline version, video identity, and target is already live, which is what
 makes it safe to press twice — a
-file repaired on Monday is not re-forced on Friday. Watch
+file repaired on Monday is not re-forced on Friday. One exception: a ready
+copy-index coordinator of another generation, made before the failure, does
+not stand for a failed coordinator, because it published the index the failed
+one was to repair. Watch
 `stopped_at_headroom` and `scan_truncated` on the response: either means more
 work is waiting and the call must be repeated.
 
@@ -4630,7 +4635,7 @@ Every route is admin unless the row says otherwise. `/cluster/status` and
 | POST | `/api/v1/cluster/jobs/{id}/run-on` | admin | JSON `{node_id}` (a committed member). A queued job is pinned so only that node claims it (`{id, outcome: "pinned", node_id}`); `{"node_id": null}` clears a queued job's pin (`{id, outcome: "unpinned"}`). A failed or cancelled one is retried pinned there: the retry response, with `node_id` only when the retry created a job now pinned there (an `existing` outcome joined queued work and pinned nothing). 409 with a plain message when the node is not a member, is in maintenance, is a learner that is not serving or cannot run that kind, the job's payload names its own node, or the job is running or succeeded |
 | POST | `/api/v1/cluster/jobs/pause` | admin | JSON `{group, paused}`; `group` is a job group or `null` for all background work. Replicated: claims of a paused group stop on every node (the analysis lane follows `analysis`); running work finishes. Playback and recordings never pause. Returns `{group, paused}` |
 | POST | `/api/v1/cluster/jobs/drain` | admin | JSON `{group, draining}`; `group` is a job group or `null` for all background work. Replicated: while draining, admission of new work of that group is declined (`409 group_draining` on the routes that ask for it; automatic producers skip), queued and running work continues, and a request a viewer waits on is still accepted. Draining ends a pause of the same scope and pausing ends a drain. Returns `{group, draining}` |
-| POST | `/api/v1/cluster/jobs/retry-cause` | admin | JSON `{group, code, node_id?, cursor?}`: retries every retained failure of that overview cause that its `retry_count` counts, at most 500 per call, optionally pinned to a member: failed jobs whose kind takes a retry and that have no live later run, newest first by `(updated_at_ms, id)`, then for `analysis` failed analysis requests that never had a job (with `node_id`, only those for that target node; a reopen keeps its request's node), oldest first, within the bulk reopen's headroom. A second call right after acts on none. `409 group_draining` while the group or all work is draining. Returns `{retried, existing, skipped, more, cursor, note}`: `existing` counts retries that joined queued work; `more` is true only when a next failure exists that this call did not reach (the cap or the headroom stopped it), and then `cursor` (an opaque string, otherwise `null`) is sent back as `cursor` to go on past the failures already acted on, so failures that cannot be retried never hold back the ones behind them; `400` for a cursor the server did not issue |
+| POST | `/api/v1/cluster/jobs/retry-cause` | admin | JSON `{group, code, node_id?, cursor?}`: retries every retained failure of that overview cause that its `retry_count` counts, at most 500 per call, optionally pinned to a member: failed jobs whose kind takes a retry and that have no live later run, newest first by `(updated_at_ms, id)`, then for `analysis` failed analysis requests that never had a job (with `node_id`, only those for that target node; a reopen keeps its request's node), oldest first, within the bulk reopen's headroom. A failed copy-index coordinator among those requests is released instead of queued again, which needs no headroom, and is counted in `released`, not `retried`: it is rebuilt when its title is next played as a copy, and `note` says so. A second call right after acts on none. `409 group_draining` while the group or all work is draining. Returns `{retried, released, existing, skipped, more, cursor, note}`: `existing` counts retries that joined queued work; `more` is true only when a next failure exists that this call did not reach (the cap or the headroom stopped it), and then `cursor` (an opaque string, otherwise `null`) is sent back as `cursor` to go on past the failures already acted on, so failures that cannot be retried never hold back the ones behind them; `400` for a cursor the server did not issue |
 | GET | `/api/v1/cluster/nodes` | admin | Live roster, capacity, protocol range, per-node readiness |
 | GET | `/api/v1/cluster/status` | admin (cache-only ok) | The aggregate: roster + own snapshot + cached peer observations |
 | GET | `/api/v1/cluster/features` | admin | Every cluster feature per node: setting, `state` (`cannot_admit`, `working`, `idle`, `refusing_some`, `falling_back`, `off`, `not_applicable`, `not_reporting`), counters since start and over the last hour, last success/refusal and up to 32 recent refusals; plus each node's `admission {can_admit, unknown_dimensions}`. Fans out to peers through `/internal/v1/cluster/features/local` (2 s); a peer that does not answer is `reachable: false` with no cells. Shape: [CLUSTER-FEATURE-VISIBILITY.md](cluster/CLUSTER-FEATURE-VISIBILITY.md) |

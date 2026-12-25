@@ -306,7 +306,7 @@ function activityCauseShowButton(c,label,key){
 function activityCauseRequestsHtml(c){
   const held=ACTIVITY_DATA.causeRequests.get(c.code);
   if(!held||!held.at)return actBox(actSection("Failed requests","",[],[],"Loading…"));
-  const rows=held.rows.map(r=>[r.item_id?`<a href="#/item/${esc(r.item_id)}">${esc(r.title||`File ${r.file_id}`)}</a>`:esc(r.title||`File ${r.file_id}`),
+  const rows=held.rows.filter(r=>!c.kind||r.component===c.kind).map(r=>[r.item_id?`<a href="#/item/${esc(r.item_id)}">${esc(r.title||`File ${r.file_id}`)}</a>`:esc(r.title||`File ${r.file_id}`),
     esc(String(r.component||"").replace(/_/g," ")),esc(activityNodeName(r.target_node_id)||"—"),esc(actNum(Number(r.attempts)||0)),esc(actAgo(Number(r.updated_at_ms)))]);
   const columns=[["Title","40%"],["Work","18%"],["Node","18%"],["Tries","8%","mono"],["Failed","16%","mono"]];
   const [head,cells]=activityClustered()?[columns,rows]:actOmitColumn(columns,rows,2);
