@@ -2324,12 +2324,29 @@ const SUPERSEDED_ANALYSIS_CODES_SQL: &str =
 /// `IndexRefusal::Unsupported`). Running the request again gives the same
 /// answer; a changed file is another source revision and is requested anew.
 /// The history shows these as their own `unsupported` disposition.
+///
+/// Only an index build's request carries that verdict. A copy coordinator
+/// (its pipeline version is not an engine digest) reads no file and no step
+/// of it ends this way, so the code on one is not a verdict and does not
+/// retire it: [`analysis_file_verdict_sql`].
 const FILE_VERDICT_ANALYSIS_CODES_SQL: &str = "'unsupported'";
+
+/// A terminal request, over the `analysis_requests` row aliased `row`, whose
+/// last error is a verdict about the file: the code on anything but a copy
+/// coordinator.
+fn analysis_file_verdict_sql(row: &str) -> String {
+    let coordinator = super::analysis_coordination::PIPELINE_PREFIX;
+    format!(
+        "(COALESCE({row}.last_error_code, '') IN ({FILE_VERDICT_ANALYSIS_CODES_SQL}) \
+          AND NOT ({row}.component = 'fragment_index' \
+            AND {row}.pipeline_version GLOB '{coordinator}*'))"
+    )
+}
 
 /// Whether running a failed (or cancelled) analysis request again could
 /// succeed, over the `analysis_requests` row aliased `row`. It cannot when
 /// its last error is a supersession or a verdict about the file
-/// ([`FILE_VERDICT_ANALYSIS_CODES_SQL`]), when its engine is retired, when its
+/// ([`analysis_file_verdict_sql`]), when its engine is retired, when its
 /// target is fenced as removed, when it is a copy coordinator with nothing
 /// left to run ([`copy_coordinator_settled_sql`]), or when the catalog no
 /// longer holds the source revision it names. The one rule for what Needs attention counts, what a
@@ -2356,9 +2373,10 @@ pub(crate) fn analysis_failure_actionable_sql(row: &str, live: &str) -> String {
         ),
     );
     let settled = copy_coordinator_settled_sql(row);
+    let verdict = analysis_file_verdict_sql(row);
     format!(
-        "(COALESCE({row}.last_error_code, '') NOT IN \
-            ({SUPERSEDED_ANALYSIS_CODES_SQL}, {FILE_VERDICT_ANALYSIS_CODES_SQL}) \
+        "(COALESCE({row}.last_error_code, '') NOT IN ({SUPERSEDED_ANALYSIS_CODES_SQL}) \
+          AND NOT {verdict} \
           AND NOT {unclaimable} \
           AND NOT {settled} \
           AND EXISTS (SELECT 1 FROM files source WHERE source.id = {row}.file_id \
