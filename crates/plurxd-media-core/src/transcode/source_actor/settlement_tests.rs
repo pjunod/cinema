@@ -89,7 +89,6 @@ pub(super) async fn exercise(
     // Install these manager-local observers before the actual worker can
     // launch. A first spawned_pid() read after startup would install empty
     // test hooks after the original after_spawn event already used Noop.
-    assert_eq!(manager.source_index_hooks_for_test().spawned_pid(), 0);
     assert_eq!(manager.source_probe_hooks_for_test().spawned_pid(), 0);
     assert_eq!(manager.source_native_hooks_for_test().spawned_pid(), 0);
     let actor = Box::pin(manager.start_source_worker(
@@ -119,7 +118,6 @@ pub(super) async fn exercise(
             .expect("FAILURE watchdog: no-work factory owner failed to retire");
         assert_eq!(settled, Err(SourceWorkerError::Unresolved));
         wait_finished(&actor).await;
-        assert_eq!(manager.source_index_hooks_for_test().spawned_pid(), 0);
         assert_eq!(manager.source_probe_hooks_for_test().spawned_pid(), 0);
         assert_eq!(manager.source_native_hooks_for_test().spawned_pid(), 0);
         if let Some(session) = existing.as_ref() {
@@ -157,7 +155,7 @@ pub(super) async fn exercise(
     )
     .await
     .expect("FAILURE watchdog: actual native Source startup did not finish")
-    .expect("actual Source copy/native-caption producer ready");
+    .expect("actual Source encode/native-caption producer ready");
     // Start publishes native subtitle facts without extraction; a requested
     // caption window is what runs the native child under Source custody.
     let caption = actor
@@ -168,7 +166,6 @@ pub(super) async fn exercise(
         .await
         .expect("actual requested native caption window");
     drop(caption);
-    assert!(manager.source_index_hooks_for_test().spawned_pid() > 0);
     assert!(manager.source_native_hooks_for_test().spawned_pid() > 0);
     actor.fixture_arm_settlement_sql(if mode == 82 {
         SourceSettlementSqlFault::Transient

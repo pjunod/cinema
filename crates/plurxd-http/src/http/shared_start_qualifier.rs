@@ -301,65 +301,46 @@ async fn qualify(
     } else {
         first
     };
-    // The observed copy engine is Unix-only, as the Source start is.
-    #[cfg(not(unix))]
-    {
-        let _ = (admission, stop);
-        return Ok(line(
-            Some(prepared.file()),
-            file_id,
-            client,
-            position,
-            serde_json::json!({
-                "verdict": "not_applicable",
-                "stage": "qualifier.plan",
-                "reason": "source_platform_unsupported",
-            }),
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use crate::transcode::source_actor::StartRehearsalVerdict;
-        // The web prepare owner has 20 seconds (web/player/measurements.js). The Receiver preserves already-owned
-        // work through the normal re-post grace.
-        let viewer_budget = client.transport.map(|_| std::time::Duration::from_secs(20));
-        let window = viewer_budget.map(|budget| {
-            let clock = crate::media_pool::CreateStartupBudget::new(
-                budget.saturating_sub(client_started.elapsed()).as_millis() as u64,
-            );
-            let owner_end = clock.owner_window(
-                tokio::time::Instant::from_std(
-                    client_started + budget + super::hls::OWNED_CREATE_REPOST_GRACE,
-                ),
-                super::hls::OWNED_CREATE_REPOST_GRACE,
-            );
-            (client_started + budget, owner_end.into_std())
-        });
-        let report = state
-            .transcode
-            .rehearse_source_growing_start(
-                &prepared,
-                Arc::clone(admission),
-                stop,
-                client_started,
-                window,
-            )
-            .await;
-        let ended = matches!(
-            report.verdict,
-            StartRehearsalVerdict::Yielded
-                | StartRehearsalVerdict::Stopped
-                | StartRehearsalVerdict::RigLimited
+    use crate::transcode::source_actor::StartRehearsalVerdict;
+    // The web prepare owner has 20 seconds (web/player/measurements.js). The Receiver preserves already-owned
+    // work through the normal re-post grace.
+    let viewer_budget = client.transport.map(|_| std::time::Duration::from_secs(20));
+    let window = viewer_budget.map(|budget| {
+        let clock = crate::media_pool::CreateStartupBudget::new(
+            budget.saturating_sub(client_started.elapsed()).as_millis() as u64,
         );
-        let mut fields = serde_json::to_value(&report).expect("a rehearsal report serializes");
-        fields["delivered_dynamic_range"] = decision.delivered_dynamic_range.into();
-        fields["case_wall_ms"] = (client_started.elapsed().as_millis() as u64).into();
-        let line = line(Some(prepared.file()), file_id, client, position, fields);
-        if ended {
-            Err(line)
-        } else {
-            Ok(line)
-        }
+        let owner_end = clock.owner_window(
+            tokio::time::Instant::from_std(
+                client_started + budget + super::hls::OWNED_CREATE_REPOST_GRACE,
+            ),
+            super::hls::OWNED_CREATE_REPOST_GRACE,
+        );
+        (client_started + budget, owner_end.into_std())
+    });
+    let report = state
+        .transcode
+        .rehearse_source_growing_start(
+            &prepared,
+            Arc::clone(admission),
+            stop,
+            client_started,
+            window,
+        )
+        .await;
+    let ended = matches!(
+        report.verdict,
+        StartRehearsalVerdict::Yielded
+            | StartRehearsalVerdict::Stopped
+            | StartRehearsalVerdict::RigLimited
+    );
+    let mut fields = serde_json::to_value(&report).expect("a rehearsal report serializes");
+    fields["delivered_dynamic_range"] = decision.delivered_dynamic_range.into();
+    fields["case_wall_ms"] = (client_started.elapsed().as_millis() as u64).into();
+    let line = line(Some(prepared.file()), file_id, client, position, fields);
+    if ended {
+        Err(line)
+    } else {
+        Ok(line)
     }
 }
 

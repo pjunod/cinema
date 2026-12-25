@@ -2446,7 +2446,12 @@ impl TranscodeManager {
             && self.pretranscode_publication_yield_reason().is_none()
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        test,
+        feature = "test-support"
+    ))]
     pub fn pause_background_for_upgrade(&self) -> crate::admission::BackgroundPause {
         self.admissions.pause_background_for_upgrade()
     }

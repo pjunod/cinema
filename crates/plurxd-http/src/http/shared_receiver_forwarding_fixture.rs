@@ -97,7 +97,7 @@ async fn actual_nonowner_b(
     let worker_address = worker_listener.local_addr().expect("worker address");
     let fixture = real_receiver_fixture_at(
         address,
-        SourceFixtureMode::Copy,
+        SourceFixtureMode::RangeCopy,
         worker_listener,
         fixture_body_budget,
     )

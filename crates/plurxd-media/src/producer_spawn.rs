@@ -130,20 +130,6 @@ impl Descriptors {
         )
     }
 
-    /// One-input copy observation outputs. The caller retains these handles
-    /// through spawn and concurrently drains both read ends until joined.
-    #[cfg(unix)]
-    pub fn with_copy_measurements(
-        mut self,
-        canonical: &std::fs::File,
-        clock: &std::fs::File,
-    ) -> Self {
-        use std::os::fd::AsRawFd as _;
-        self.inherited.push((canonical.as_raw_fd(), 6));
-        self.inherited.push((clock.as_raw_fd(), 7));
-        self
-    }
-
     /// The object render's PCM pipe, read by the producer as
     /// `pipe:OBJECT_RENDER_INPUT_FD`. The caller drops its read end once the
     /// producer is spawned.
@@ -154,14 +140,6 @@ impl Descriptors {
             pcm.as_raw_fd(),
             plurx_core::transcode::OBJECT_RENDER_INPUT_FD,
         ));
-        self
-    }
-
-    /// The HEVC source tap of a copy's range child, on descriptor 8.
-    #[cfg(unix)]
-    pub fn with_copy_source_tap(mut self, tap: &std::fs::File) -> Self {
-        use std::os::fd::AsRawFd as _;
-        self.inherited.push((tap.as_raw_fd(), 8));
         self
     }
 
@@ -607,12 +585,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_object_render_input_has_its_own_descriptor() {
-        let file = || tempfile::tempfile().expect("temporary file");
-        let (canonical, clock, tap) = (file(), file(), file());
+        let outputs = [6, 7, 8].map(|target| ExtraOutput::create(target).expect("copy output"));
         let (pcm, _pcm_write) = std::io::pipe().expect("render pipe");
-        let descriptors = Descriptors::from_files(None, None, None, false)
-            .with_copy_measurements(&canonical, &clock)
-            .with_copy_source_tap(&tap)
+        let descriptors = outputs
+            .iter()
+            .fold(
+                Descriptors::from_files(None, None, None, false),
+                Descriptors::with_extra_output,
+            )
             .with_object_render_input(&pcm);
         let mut targets: Vec<i32> = descriptors.inherited.iter().map(|&(_, t)| t).collect();
         targets.sort_unstable();

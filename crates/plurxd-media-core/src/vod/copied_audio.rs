@@ -6,10 +6,7 @@
 //! ([`plurx_core::fmp4::CopiedAudioClock`]). Like a missing fragment index,
 //! missing evidence refuses the rendition as `vod_index_pending` and queues
 //! the one source read that prepares it; the caller keeps its rolling first
-//! play. A Source start has no such first play and waits for the read
-//! instead, as it does for a cold index
-//! ([`VodServe::prepare_source_copied_audio`]). The refusal is made wherever
-//! a rendition is built, so a rendition resurrected from disk or built for a
+//! play. The refusal is made wherever a rendition is built, so a rendition resurrected from disk or built for a
 //! successor is held to it too, and a
 //! built rendition holds its evidence open for its whole life.
 //!
@@ -204,11 +201,11 @@ impl Preparations {
     }
 
     /// Why `path` is not prepared now, if it failed recently or for good.
-    fn refusal(&self, path: &Path) -> Option<(bool, &str)> {
+    fn refusal(&self, path: &Path) -> Option<&str> {
         self.failed
             .get(path)
             .filter(|failed| failed.permanent || failed.at.elapsed() < RETRY_AFTER)
-            .map(|failed| (failed.permanent, failed.why.as_str()))
+            .map(|failed| failed.why.as_str())
     }
 }
 
@@ -273,6 +270,7 @@ impl Drop for Running {
                 preparations.fail(self.path.clone(), failure);
             }
         }
+        #[cfg(any(test, feature = "test-support"))]
         PASS_ENDED.notify_waiters();
     }
 }
@@ -281,7 +279,8 @@ static PREPARATIONS: LazyLock<StdMutex<Preparations>> = LazyLock::new(StdMutex::
 /// One evidence pass reads a whole source; a second at once would compete
 /// with it for the same disks.
 static PASSES: Semaphore = Semaphore::const_new(1);
-/// Wakes the starts that wait for a pass, whichever stream it read.
+/// Wakes the fixtures that wait for a pass, whichever stream it read.
+#[cfg(any(test, feature = "test-support"))]
 static PASS_ENDED: Notify = Notify::const_new();
 
 /// One stream's evidence now.
@@ -291,20 +290,8 @@ enum Prepared {
     Running,
     /// Its last pass failed, and is not retried now.
     Failed {
-        permanent: bool,
         why: String,
     },
-}
-
-/// Why a start that waits for its evidence cannot have it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum EvidenceWait {
-    /// The pass outlasts the start. It goes on for the next one.
-    Deadline,
-    /// The source's audio cannot be verified, whoever asks.
-    Source(String),
-    /// The pass could not read the source this time.
-    Unavailable(String),
 }
 
 impl Shared {
@@ -331,7 +318,7 @@ impl Shared {
         let reason = match self.find_or_prepare(&recipe.file, &demand).await? {
             Prepared::Ready(evidence) => return Ok(Some(evidence)),
             Prepared::Running => "copied audio evidence preparation is running".to_owned(),
-            Prepared::Failed { why, .. } => {
+            Prepared::Failed { why } => {
                 format!("copied audio evidence preparation failed: {why}")
             }
         };
@@ -358,10 +345,7 @@ impl Shared {
             .filter(|failed| failed.permanent)
             .map(|failed| failed.why.clone());
         if let Some(why) = lasting {
-            return Ok(Prepared::Failed {
-                permanent: true,
-                why,
-            });
+            return Ok(Prepared::Failed { why });
         }
         if let Some(evidence) = open_evidence(&self.runtime_cache, demand).await? {
             return Ok(Prepared::Ready(evidence));
@@ -386,9 +370,9 @@ impl Shared {
             return Ok(Prepared::Ready(evidence));
         }
         let mut preparations = PREPARATIONS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((permanent, why)) = preparations.refusal(&path) {
+        if let Some(why) = preparations.refusal(&path) {
             let why = why.to_owned();
-            return Ok(Prepared::Failed { permanent, why });
+            return Ok(Prepared::Failed { why });
         }
         preparations.failed.remove(&path);
         if preparations.running.insert(path.clone()) {
@@ -414,61 +398,31 @@ impl Shared {
     }
 
     /// `demand`'s evidence, waiting for its pass until `deadline`.
+    #[cfg(any(test, feature = "test-support"))]
     async fn await_evidence(
         &self,
         file: &MediaFile,
         demand: &CopiedAudioDemand,
         deadline: Instant,
-    ) -> Result<(), EvidenceWait> {
+    ) -> Result<(), String> {
         loop {
             // Registered before the look, so a pass that ends between the
             // look and the wait still wakes it.
             let mut ended = std::pin::pin!(PASS_ENDED.notified());
             ended.as_mut().enable();
-            match self
-                .find_or_prepare(file, demand)
-                .await
-                .map_err(EvidenceWait::Unavailable)?
-            {
+            match self.find_or_prepare(file, demand).await? {
                 Prepared::Ready(_) => return Ok(()),
-                Prepared::Failed {
-                    permanent: true,
-                    why,
-                } => return Err(EvidenceWait::Source(why)),
-                Prepared::Failed { why, .. } => return Err(EvidenceWait::Unavailable(why)),
+                Prepared::Failed { why } => return Err(why),
                 Prepared::Running => {}
             }
             tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), ended)
                 .await
-                .map_err(|_| EvidenceWait::Deadline)?;
+                .map_err(|_| "the evidence pass outlasted its deadline".to_owned())?;
         }
     }
 }
 
 impl VodServe {
-    /// Prepare the evidence a Source's muxed copy of `file` needs. A Source
-    /// start has no rolling first play to fall back to, so like its cold
-    /// index it waits here, before it holds any producer capacity.
-    pub(crate) async fn prepare_source_copied_audio(
-        &self,
-        request: &SessionRequest,
-        file: &MediaFile,
-        deadline: Instant,
-    ) -> Result<(), EvidenceWait> {
-        let SessionKind::Copy { aac, .. } = request.kind else {
-            return Ok(());
-        };
-        let Some(demand) = muxed_copy_demand(
-            file,
-            aac,
-            request.audio_index,
-            request.audio_delivery.as_ref(),
-        ) else {
-            return Ok(());
-        };
-        self.shared.await_evidence(file, &demand, deadline).await
-    }
-
     /// The evidence every copy of `file`'s audio needs, as its earlier plays
     /// left it: a fixture that stores a fragment index stores this too.
     #[cfg(any(test, feature = "test-support"))]

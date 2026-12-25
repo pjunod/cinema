@@ -126,7 +126,7 @@ Old B never sees the offer; old Source never makes one.
 | S8b Start acceptance no longer requires `vod && origin == 0` | no (processed is a whole-title VOD plan at origin 0) | the cited predicate is gone; origin is fixed at 0 | `http/shared_receiver_playback.rs:1793-1811`; `http/sharing_start_decode.rs:167-177` |
 | S8c playlist validator admits EVENT and ENDLIST | no | **yes** | `crates/plurx-core/src/sharing_resources.rs:511-516` |
 | S9 receiver carries a start position | no (F11) | **no** — forced to 0 and refused otherwise | `http/shared_receiver_ingress.rs:214` on main; `http/shared_receiver_playback.rs:719` |
-| A1 one copy engine (S1–S3) | no — the processed rendition is an encode through the one encode preparation (F4); the first frame is M1's copy | **no** — `prepare_source_cold_index` and the separate growing backing still exist | `transcode/source_actor.rs:1303`; `transcode/source_actor/growing.rs:1-40` |
+| A1 one copy engine (S1–S3) | no — the processed rendition is an encode through the one encode preparation (F4); the first frame is M1's copy | **partly** — `prepare_source_cold_index` was deleted 2026-12-25; the separate growing backing still exists | `transcode/source_actor.rs:1303`; `transcode/source_actor/growing.rs:1-40` |
 
 So the plan's "Depends on A1/S8–S9" is stale. M4's real prerequisites are inside this
 effort: M1 (first-frame delivery), T2.1 (the affirmation header), and T3.1's custody

@@ -2874,7 +2874,7 @@ exec /bin/sleep 60
 }
 
 #[test]
-fn source_index_accepts_a_dolby_vision_converting_pass() {
+fn a_converting_pass_rewrites_the_dolby_vision_record() {
     let mut profile7 = hevc_file(
         Some("dolby_vision"),
         Some("Dolby Vision · Profile 7 (HDR10-compatible)"),
@@ -2884,20 +2884,7 @@ fn source_index_accepts_a_dolby_vision_converting_pass() {
     profile7.dolby_vision.bl_compat_id = Some(6);
     profile7.dolby_vision.el_present = Some(true);
     profile7.dolby_vision.rpu_present = Some(true);
-    let mut profile8 = hevc_file(
-        Some("dolby_vision"),
-        Some("Dolby Vision · Profile 8.1 (HDR10-compatible)"),
-    );
-    profile8.dolby_vision.profile = Some(8);
-    profile8.dolby_vision.bl_compat_id = Some(1);
-    for file in [&profile7, &profile8] {
-        assert!(
-            source_index_admits(file),
-            "a Source may index a Dolby Vision copy: {:?}",
-            file.hdr_format
-        );
-    }
-    // The Source's own pass over its held descriptor: the converting
+    // A pass over a held descriptor: the converting
     // identity indexes the rewritten bytes and declares the 8.1 record.
     let converting =
         transcode::CopyVideoOptions::new(true, true).with_dolby_vision_conversion(true);
@@ -2914,7 +2901,7 @@ fn source_index_accepts_a_dolby_vision_converting_pass() {
         },
         None,
     )
-    .expect("a converting Source pass");
+    .expect("a converting pass");
     assert!(pass.args.iter().any(|arg| arg == "/dev/fd/3"));
     let [output] = pass.outputs.as_slice() else {
         panic!("one converting output");

@@ -433,7 +433,6 @@ impl SourceViewerActor {
             )
             .unwrap_or(i64::MAX),
         );
-        #[cfg(unix)]
         let result = if let Some(backing) = self.growing_backing() {
             backing
                 .control_current(&mut authority, control, deadline_unix_ms)
@@ -445,12 +444,6 @@ impl SourceViewerActor {
                 .await
                 .ok_or(SourceWorkerError::Unavailable)?
         };
-        #[cfg(not(unix))]
-        let result = manager
-            .vod
-            .control_source(&mut authority, control, deadline_unix_ms)
-            .await
-            .ok_or(SourceWorkerError::Unavailable)?;
         drop(authority);
         // This HTTP control already runs in its detached owned factory. A
         // selected native demand uses that same counted guard while its actual
@@ -543,7 +536,6 @@ impl SourceViewerActor {
 }
 
 /// One immutable physical producer; a replacement creates a fresh backing/state.
-#[cfg(unix)]
 #[derive(Default)]
 pub(crate) struct GrowingControlState {
     pub(super) snapshot: Option<PlaybackDemandSnapshot>,
@@ -552,7 +544,6 @@ pub(crate) struct GrowingControlState {
     lease_expires_at_unix_ms: i64,
 }
 
-#[cfg(unix)]
 impl SourceGrowingBacking {
     /// Called only by authenticated media acceptance, never readiness polling.
     pub(crate) async fn note_media_served(&self) {
@@ -680,13 +671,12 @@ impl SourceGrowingBacking {
 
 /// The growing copy's control refusals all answer `Unavailable`; the Source
 /// log names which step and, for a stopped producer, its own failure code.
-#[cfg(unix)]
 fn growing_refused(stage: &'static str, reason: Option<String>) -> ControlStateError {
     tracing::warn!(target: "plurxd::transcode", stage, reason = reason.as_deref().unwrap_or(""), "Source growing control refused");
     ControlStateError::Unavailable
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod growing_control_tests {
     use super::*;
     #[test]

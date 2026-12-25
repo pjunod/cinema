@@ -139,7 +139,7 @@ async fn shared_session_is_listed_and_stops(mode: SourceFixtureMode, method: &st
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_shared_vod_is_one_named_row_that_stops() {
-    shared_session_is_listed_and_stops(SourceFixtureMode::Copy, "hls-copy").await;
+    shared_session_is_listed_and_stops(SourceFixtureMode::Encoded, "transcode").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

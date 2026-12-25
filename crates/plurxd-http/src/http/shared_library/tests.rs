@@ -3799,7 +3799,7 @@ async fn shared_auto_preserves_unindexed_hdr10_hevc_before_source_start() {
     assert_eq!(auto.decision.delivered_dynamic_range, "hdr10");
     assert!(
         !auto.vod_indexed,
-        "Source Start owns cold index preparation"
+        "a Source Start copies without a whole-film index"
     );
     assert!(matches!(
         auto.delivery,

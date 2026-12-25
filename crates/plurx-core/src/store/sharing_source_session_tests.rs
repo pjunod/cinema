@@ -3402,7 +3402,7 @@ async fn sharing_source_index_permission_and_bounded_evidence_preserve_lineage()
             panic!("current authority")
         };
         assert!(store
-            .authorize_source_index_preparation(&authority)
+            .authorize_source_media_preparation(&authority)
             .await
             .expect("current preactivation permission"));
         assert_eq!(
@@ -3427,7 +3427,7 @@ async fn sharing_source_index_permission_and_bounded_evidence_preserve_lineage()
             None
         );
         assert!(!store
-            .authorize_source_index_preparation(&authority)
+            .authorize_source_media_preparation(&authority)
             .await
             .expect("changed witness refusal"));
         store
@@ -3438,21 +3438,21 @@ async fn sharing_source_index_permission_and_bounded_evidence_preserve_lineage()
             .await
             .expect("restore exact file evidence");
         assert!(store
-            .authorize_source_index_preparation(&authority)
+            .authorize_source_media_preparation(&authority)
             .await
             .expect("exact witness"));
         let resource = format!("session:{}", binding.incarnation_id);
         store.sharing_txn(vec![("INSERT INTO job_leases(resource,owner_node_id,fence,revision,expires_at_ms,updated_at_ms) VALUES($1,'foreign-node',7,9,1,1)".into(),vec![resource.clone().into()])])
             .await.expect("foreign retained physical lineage");
         assert!(!store
-            .authorize_source_index_preparation(&authority)
+            .authorize_source_media_preparation(&authority)
             .await
             .expect("foreign lease refuses preparation"));
         assert_eq!(count(&store, "job_leases").await, 1);
         store.sharing_txn(vec![("DELETE FROM job_leases WHERE resource=$1".into(),vec![resource.into()]),("UPDATE media_session_requests SET request_fingerprint=$1 WHERE incarnation_id=$2".into(),vec!["e".repeat(64).into(),binding.incarnation_id.into()])])
             .await.expect("request lineage corruption");
         assert!(!store
-            .authorize_source_index_preparation(&authority)
+            .authorize_source_media_preparation(&authority)
             .await
             .expect("foreign fingerprint refuses"));
         assert_eq!(count(&store, "media_sessions").await, 0);
@@ -3466,7 +3466,7 @@ async fn sharing_source_index_permission_and_bounded_evidence_preserve_lineage()
             .expect("actual schema fault");
         assert!(
             store
-                .authorize_source_index_preparation(&authority)
+                .authorize_source_media_preparation(&authority)
                 .await
                 .is_err(),
             "genuine database failure must not become an authority refusal"

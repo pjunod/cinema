@@ -64,7 +64,9 @@ cut with `filter_units` only, leaving a stale `dvcC`
 (`mod.rs:410-417`), where local strips with `dovi_rpu=strip=1`. In addition
 `prepare_source_cold_index` skips DV (`source_actor.rs:1288-1292`) and
 `start_source_index` refuses it (`fragindex.rs:2045-2051`), so a DV title with
-no index always ends `vod_index_pending` on `FullVod` (RCA §2.1).
+no index always ends `vod_index_pending` on `FullVod` (RCA §2.1). (Both
+functions, and `FullVod` copies, were deleted 2026-12-25: a shared copy is
+always the growing copy.)
 
 ### 1.3 Copy-head validation refuses a DV range
 

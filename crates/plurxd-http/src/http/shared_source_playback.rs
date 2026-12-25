@@ -845,7 +845,6 @@ impl SourceStartRegistry {
             .count()
     }
     /// Observe the idle lease of the copy serving this request.
-    #[cfg(unix)]
     pub(crate) fn growing_fixture(
         &self,
         request_id: Uuid,
@@ -2392,9 +2391,8 @@ async fn start(
 /// create's answer rule: an answer by `CreateStartupBudget::deadline`, and a
 /// typed `startup_timeout` if the entry is still working then. The clock
 /// bounds answers only. The entry's owned work keeps the fixed bound below,
-/// which the worker caps with its own `source_start_budget_for_request`, so
-/// a cold index outlives the viewer that asked for it and persists for the
-/// next play. A Start without the header (an older receiver) keeps today's
+/// which the worker caps with its own `source_start_budget_for_request`.
+/// A Start without the header (an older receiver) keeps today's
 /// refusals as well.
 #[derive(Clone)]
 pub(super) struct SourceStartClock {
@@ -2606,6 +2604,13 @@ async fn own_start(
         relays_enhancement,
     ))
     .await?;
+    // A copy is only ever a bounded presentation, which this Start did not ask
+    // for. Refused before the claim, so no durable row is owed a release.
+    if source_presentation == super::hls::SourceCopyPresentation::FullVod && prepared.is_hls_copy()
+    {
+        tracing::warn!(target: "plurx::sharing", stage = "source_start.presentation", "Source copy refused: the receiver asked for no bounded presentation");
+        return Err(SourceStartFailure::Unsupported);
+    }
     #[cfg(test)]
     state
         .source_http_starts
@@ -3204,6 +3209,37 @@ pub(crate) struct RealSourceStartFixture {
 }
 #[cfg(test)]
 impl RealSourceStartFixture {
+    /// The receiver's affirmation header lines, for a hand-written request.
+    pub(crate) fn receiver_lines(&self) -> String {
+        self.headers
+            .iter()
+            .filter(|(name, _)| {
+                !matches!(
+                    name.as_str(),
+                    "authorization" | "cinemashare-viewer" | "content-type"
+                )
+            })
+            .map(|(name, value)| {
+                format!(
+                    "{name}: {}\r\n",
+                    value.to_str().expect("fixture header text")
+                )
+            })
+            .collect()
+    }
+    /// `bytes` as the ingress reads them from this fixture's receiver, which
+    /// is the recipe the Source registers the Start under.
+    pub(crate) fn received(&self, bytes: &[u8]) -> Vec<u8> {
+        let headers: SourceHeaders = self.headers.clone().into();
+        receiver_presentation::normalize_wire_for_receiver(
+            bytes,
+            receiver_presentation::authenticated_receiver_ready(&headers),
+            receiver_presentation::authenticated_receiver_dolby_vision(&self.headers),
+            receiver_presentation::authenticated_receiver_processed_upgrade(&self.headers),
+            receiver_presentation::authenticated_receiver_split(&self.headers),
+        )
+        .expect("the ingress reads the fixture recipe")
+    }
     /// Diagnostic count of Source media sessions still holding a slot. Row
     /// presence is not physical evidence; the B End receipt is.
     pub(crate) async fn active_source_sessions(&self) -> i64 {
@@ -3377,22 +3413,15 @@ fn source_fixture_pgs(start_ms: u32, end_ms: u32) -> Vec<u8> {
 #[cfg(test)]
 pub(crate) fn real_source_start_fixture(
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = RealSourceStartFixture> + Send>> {
-    real_source_start_fixture_with(SourceFixtureMode::Copy, None)
+    real_source_start_fixture_with(SourceFixtureMode::RangeCopy, None)
 }
 #[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum SourceFixtureMode {
-    Copy,
-    /// The Copy fixture with no pre-built fragment index (its scan facts and
-    /// stored probe evidence are kept), so a Start runs the Source's cold
-    /// index scan, where a test can park it.
-    ColdCopy,
     Encoded,
-    SplitCopy,
     SplitEncoded,
-    NativeCopy,
     NativeEncoded,
-    /// The Copy fixture's MP4 started as direct play.
+    /// The Encoded fixture's MP4 started as direct play.
     Direct,
     /// A Matroska with one embedded SubRip track, started as a copy that
     /// burns it (a burn always encodes).
@@ -3465,6 +3494,12 @@ impl SourceFixtureMode {
     /// Direct play and encoded recipes run through resource custody.
     fn needs_custody(self) -> bool {
         matches!(self, Self::Direct) || self.encoded()
+    }
+
+    /// The modes whose Start copies its video: the Source's growing copy
+    /// owner, through a receiver that affirms bounded ranges.
+    pub(crate) fn copies(self) -> bool {
+        !self.encoded() && !matches!(self, Self::Direct)
     }
 
     /// The modes whose Start resolves an encoded recipe.
@@ -3826,35 +3861,20 @@ async fn build_real_source_start_fixture_with_custody(
         .expect("item");
     let native = matches!(
         mode,
-        SourceFixtureMode::NativeCopy
+        SourceFixtureMode::RangeNativeCopy
             | SourceFixtureMode::NativeEncoded
             | SourceFixtureMode::NativeHdr10Copy
-            | SourceFixtureMode::RangeNativeCopy
             | SourceFixtureMode::RangeWebNativeAudioCopy
     );
-    // The modes a range-affirming receiver starts: a growing H.264 copy.
-    let range_copy = matches!(
-        mode,
-        SourceFixtureMode::RangeCopy
-            | SourceFixtureMode::RangeSplitCopy
-            | SourceFixtureMode::RangeNativeCopy
-            | SourceFixtureMode::RangeAudioCopy
-            | SourceFixtureMode::RangeDolbyVisionConverted
-            | SourceFixtureMode::RangeDolbyVisionScanned4k
-            | SourceFixtureMode::RangeWebNativeAudioCopy
-    );
+    let range_copy = mode.copies();
     // The scanned remux modes' audio: the codec FFmpeg encodes, its scanned
     // name and channel count.
     let split = matches!(
         mode,
-        SourceFixtureMode::SplitCopy
-            | SourceFixtureMode::SplitEncoded
-            | SourceFixtureMode::RangeSplitCopy
+        SourceFixtureMode::RangeSplitCopy | SourceFixtureMode::SplitEncoded
     );
     let audio = match mode {
-        SourceFixtureMode::SplitCopy
-        | SourceFixtureMode::SplitEncoded
-        | SourceFixtureMode::RangeSplitCopy => Some(("aac", 2)),
+        SourceFixtureMode::RangeSplitCopy | SourceFixtureMode::SplitEncoded => Some(("aac", 2)),
         SourceFixtureMode::RangeAudioCopy | SourceFixtureMode::RangeWebNativeAudioCopy => {
             Some(("eac3", 6))
         }
@@ -4325,7 +4345,7 @@ async fn build_real_source_start_fixture_with_custody(
             .await
             .expect("Dolby Vision scan facts");
     }
-    if range_copy && dolby_vision.is_none() {
+    if range_copy && !hdr {
         // The scan's profile for the generated H.264 source.
         client
             .execute(
@@ -4417,33 +4437,12 @@ async fn build_real_source_start_fixture_with_custody(
         file_id: SourceId::parse("1").expect("file"),
         revision: key.file_revision(&witness).expect("actual revision"),
     };
-    // A Dolby Vision copy has no pre-built index: the Source indexes it.
-    if !native && !encoded && dolby_vision.is_none() && !matches!(mode, SourceFixtureMode::ColdCopy)
-    {
-        let media = store.get_file(1).await.expect("file read").expect("file");
-        let crate::fragindex::IndexOutcome::Built(index) = Box::pin(crate::fragindex::build(
-            &media,
-            plurx_core::transcode::CopyVideoOptions::new(false, false),
-            directory.path(),
-            std::time::Duration::from_secs(30),
-        ))
-        .await
-        else {
-            panic!("actual fragment scan")
-        };
-        store
-            .put_fragment_index(1, &index)
-            .await
-            .expect("actual fragment scan committed");
-    }
     let manager = crate::transcode::TranscodeManager::new(
         Arc::clone(&store),
         directory.path().join("workers"),
         plurx_core::transcode::EncoderCaps::default(),
         plurx_core::transcode::Pipeline::Cpu,
     );
-    // An HEVC copy binds the cold index's original-header proof to this
-    // node, which the VOD side reads from its own cluster node identity.
     // The base strip needs this node's measured `dovi_rpu`, as a real
     // node's boot probe would report it.
     let strips = matches!(mode, SourceFixtureMode::DolbyVisionStripped);
@@ -4479,16 +4478,15 @@ async fn build_real_source_start_fixture_with_custody(
         ),
         None => manager,
     };
-    let manager =
-        if matches!(mode, SourceFixtureMode::NativeHdr10Copy) || dolby_vision_copy || range_copy {
-            manager.with_cache(
-                directory.path().join("cache"),
-                "fixture".into(),
-                state.node_id.clone(),
-            )
-        } else {
-            manager
-        };
+    let manager = if range_copy {
+        manager.with_cache(
+            directory.path().join("cache"),
+            "fixture".into(),
+            state.node_id.clone(),
+        )
+    } else {
+        manager
+    };
     let manager = Arc::new(
         manager
             .with_source_identity(
@@ -4591,7 +4589,27 @@ async fn build_real_source_start_fixture_with_custody(
         }
         _ => {}
     }
-    if range_copy {
+    let own_caps = matches!(
+        mode,
+        SourceFixtureMode::NativeHdr10Copy
+            | SourceFixtureMode::DolbyVisionStripped
+            | SourceFixtureMode::DolbyVisionPreserved
+            | SourceFixtureMode::DolbyVisionConverted
+            | SourceFixtureMode::DolbyVisionUnaffirmed
+    );
+    if own_caps {
+        // The player's caps above, with the public range transport.
+        recipe["session"]["caps"]["transports"]
+            .as_array_mut()
+            .expect("fixture transports")
+            .push(serde_json::json!("hls-bounded-range-v1"));
+        headers.insert(
+            receiver_presentation::RECEIVER_HEADER,
+            receiver_presentation::RECEIVER_HEADER_VALUE
+                .parse()
+                .expect("receiver affirmation"),
+        );
+    } else if range_copy {
         // What the web player and a current receiver send: the public range
         // transport beside HLS, Dolby Vision claims on HEVC, and all three
         // receiver affirmations on every operation.

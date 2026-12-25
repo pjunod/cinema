@@ -116,8 +116,8 @@ impl CopyRecipe {
             plurx_core::transcode::Pacing::unpaced(),
             self.video,
             self.audio_delivery.as_ref(),
-            "pipe:6",
-            "pipe:7",
+            crate::copyrange::CANONICAL_URL,
+            crate::copyrange::CLOCK_URL,
             crate::copyrange::SOURCE_TAP_URL,
         )
     }

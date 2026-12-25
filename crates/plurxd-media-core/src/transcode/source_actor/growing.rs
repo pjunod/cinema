@@ -585,7 +585,7 @@ impl SourceViewerActor {
                                 .and_then(|name| name.strip_suffix(".vtt"))
                                 .and_then(|name| name.parse::<u64>().ok())
                                 .ok_or(unsupported)?;
-                            // The same windowed sparse read the full-VOD
+                            // The same windowed sparse read an encoded
                             // Source uses; no separate whole-track extraction.
                             let bytes = tracks
                                 .segment(
@@ -825,6 +825,8 @@ impl TranscodeManager {
         );
         *stage = "growing.copy_admission";
         let permit = self.admit_source_copy(deadline).await?;
+        #[cfg(any(test, feature = "test-support"))]
+        self.source_workers.copy_admitted.hold().await;
         *stage = "growing.rendition_owner";
         let owners = Arc::new(SourceRenditionOwners::default());
         let source_owner = owners

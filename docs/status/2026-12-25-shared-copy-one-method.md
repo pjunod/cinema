@@ -1,0 +1,1 @@
+- **2026-12-25 · One method for shared video copies:** Claude, E-45279CB676. The bounded copy builds for Windows and the whole-film copy is deleted. Next: a first real Windows playback run ([Windows port status](../features/WINDOWS-PORT-STATUS.md)).

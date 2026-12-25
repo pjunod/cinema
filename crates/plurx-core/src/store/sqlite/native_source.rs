@@ -254,7 +254,7 @@ mod tests {
             panic!("native Source activation authority missing");
         };
         assert!(store
-            .authorize_source_index_preparation(&authority)
+            .authorize_source_media_preparation(&authority)
             .await
             .expect("native preparation assertion"));
 
@@ -304,7 +304,7 @@ mod tests {
                 .await
                 .expect("replace persisted proof component");
             assert!(!store
-                .authorize_source_index_preparation(&authority)
+                .authorize_source_media_preparation(&authority)
                 .await
                 .expect("stale preparation refused"));
             assert!(store

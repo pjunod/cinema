@@ -15,7 +15,7 @@ async fn actual_actor_adapters(encoded: bool) {
         if encoded {
             SourceFixtureMode::Encoded
         } else {
-            SourceFixtureMode::Copy
+            SourceFixtureMode::RangeCopy
         },
         None,
     )
@@ -59,7 +59,7 @@ async fn actual_actor_adapters(encoded: bool) {
         .control_epoch;
     body["control_epoch"] = json!(epoch);
     let input = parse_operation_request(
-        &serde_json::to_vec(&body).expect("actual adapter fixture observation"),
+        &fixture.received(&serde_json::to_vec(&body).expect("actual adapter fixture observation")),
         fixture.reference.item_id.as_str(),
         fixture.reference.file_id.as_str(),
         &request,

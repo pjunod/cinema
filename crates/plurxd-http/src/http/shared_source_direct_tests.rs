@@ -300,7 +300,7 @@ async fn sharing_source_direct_counts_grant_and_source_slots() {
         .with_env_filter("plurx::sharing=warn")
         .with_test_writer()
         .try_init();
-    let fixture = stable_direct_fixture().await;
+    let mut fixture = stable_direct_fixture().await;
     let recipe: Value = serde_json::from_slice(&fixture.request).expect("recipe");
     for n in 0..4 {
         let mut next = recipe.clone();
@@ -323,6 +323,15 @@ async fn sharing_source_direct_counts_grant_and_source_slots() {
     vod["session"]["quality_auto"] = json!(false);
     vod["session"]["request_id"] = json!(Uuid::new_v4());
     vod["session"]["playback_id"] = json!("vod-player");
+    // A copy is a bounded view, asked for by the client and its receiver.
+    vod["session"]["caps"]["transports"]
+        .as_array_mut()
+        .expect("fixture transports")
+        .push(json!("hls-bounded-range-v1"));
+    fixture.headers.insert(
+        receiver_presentation::RECEIVER_HEADER,
+        HeaderValue::from_static(receiver_presentation::RECEIVER_HEADER_VALUE),
+    );
     let (status, _) = status_code(direct_start(&fixture, &vod).await).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     fixture.shutdown().await;

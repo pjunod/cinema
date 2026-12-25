@@ -337,7 +337,7 @@ fn a_second_disagreement_fails_the_source_revision() {
     assert!(preparations.failed[&path].permanent);
     assert!(preparations
         .refusal(&path)
-        .is_some_and(|(_, why)| why.contains("second")));
+        .is_some_and(|why| why.contains("second")));
 }
 
 /// Remembered failures and re-preparations forget the oldest when full.

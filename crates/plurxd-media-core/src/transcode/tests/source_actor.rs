@@ -13,7 +13,6 @@ mod settlement_tests;
 mod fixed_native;
 
 use super::*;
-use crate::http::hls::PreparedSourcePlaybackResponse as _;
 use crate::http::shared_source_playback::source_voter_fixture;
 #[cfg(target_os = "linux")]
 use plurx_core::domain::MEDIA_SESSION_PUBLICATION_BLOCKED;
@@ -30,51 +29,18 @@ use std::time::{Duration, Instant};
 /// This fixture boots the production one-voter selector. Candidate installation
 /// and explicit capability seeding are test setup, not rolling-upgrade proof.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn source_copy_preadmission_owns_real_capacity_before_activation_and_queue() {
-    Box::pin(source_copy_preadmission_fixture(0)).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn source_copy_attachment_registers_current_producer_and_reaps_owned_permit() {
-    Box::pin(source_copy_preadmission_fixture(1)).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn source_copy_actor_survives_waiter_cancellation_and_holds_capacity_through_body_retirement()
-{
+async fn source_actor_survives_waiter_cancellation_and_holds_capacity_through_body_retirement() {
     Box::pin(source_copy_preadmission_fixture(2)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn source_copy_actor_failed_physical_admission_releases_only_owned_no_spawn_assignment() {
+async fn source_actor_failed_physical_admission_releases_only_owned_no_spawn_assignment() {
     Box::pin(source_copy_preadmission_fixture(3)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn source_copy_actor_stops_owned_renewal_after_actual_viewer_idle_reap() {
+async fn source_actor_stops_owned_renewal_after_actual_viewer_idle_reap() {
     Box::pin(source_copy_preadmission_fixture(4)).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn source_copy_actor_builds_cold_index_under_actual_owned_admission() {
-    Box::pin(source_copy_preadmission_fixture(5)).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn source_copy_cold_index_owned_child_survives_cancelled_waiter_and_revoke() {
-    Box::pin(source_copy_preadmission_fixture(6)).await;
-}
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn source_copy_cold_index_refuses_sharing_off_before_actual_child() {
-    Box::pin(source_copy_preadmission_fixture(7)).await;
-}
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn source_copy_cold_index_retains_actual_permit_after_injected_wait_failure() {
-    Box::pin(source_copy_preadmission_fixture(8)).await;
-}
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn source_copy_cold_index_refuses_expired_original_observation_before_child() {
-    Box::pin(source_copy_preadmission_fixture(9)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -237,18 +203,9 @@ async fn source_copy_preadmission_fixture_with_restart(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn source_copy_actor_builds_cold_hdr10_hevc_index_and_serves_hdr10_bytes() {
+async fn source_copy_actor_serves_a_cold_hdr10_hevc_title_as_hdr10_bytes() {
     Box::pin(source_copy_preadmission_fixture_with_hdr10(
-        5,
-        SourceFixtureVideo::Hdr10,
-    ))
-    .await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn source_copy_cold_hdr10_index_survives_cancelled_waiter_and_settles_on_revoke() {
-    Box::pin(source_copy_preadmission_fixture_with_hdr10(
-        6,
+        SOURCE_FIXTURE_COPY,
         SourceFixtureVideo::Hdr10,
     ))
     .await;
@@ -276,6 +233,9 @@ enum SourceFixtureVideo {
     DolbyVisionProfile5,
 }
 
+/// The one mode that copies its video, as a bounded presentation. Every other
+/// mode's recipe is an encode: a Source copy never becomes a VOD rendition.
+const SOURCE_FIXTURE_COPY: u8 = 5;
 /// The actor mode that pauses a Source's own Profile 5 pixel-proof child.
 const SOURCE_FIXTURE_PROFILE5_PROOF: u8 = 66;
 const SOURCE_FIXTURE_PROCESSED_SETTLEMENT: u8 = 67;
@@ -330,9 +290,44 @@ fn source_fixture_native(mode: u8) -> bool {
         )
 }
 
+/// Empty an MP4's HEVC configuration record in place, leaving the 23-byte
+/// `hvcC` some web downloads carry: their parameter sets are only in band.
+fn empty_hevc_configuration(path: &std::path::Path) {
+    let mut bytes = std::fs::read(path).expect("fixture media");
+    let at = bytes
+        .windows(4)
+        .position(|kind| kind == b"hvcC")
+        .expect("HEVC configuration record")
+        - 4;
+    let size = u32::from_be_bytes(bytes[at..at + 4].try_into().expect("box size")) as usize;
+    let rest = size - 31;
+    assert!(rest >= 8, "the removed sets leave room for a free box");
+    bytes[at..at + 4].copy_from_slice(&31u32.to_be_bytes());
+    // The record's last fixed byte is its parameter-set array count.
+    bytes[at + 30] = 0;
+    bytes[at + 31..at + 35].copy_from_slice(&(rest as u32).to_be_bytes());
+    bytes[at + 35..at + 39].copy_from_slice(b"free");
+    bytes[at + 39..at + size].fill(0);
+    std::fs::write(path, bytes).expect("emptied configuration record");
+}
+
 /// Modes whose prepared recipe is an encode.
 fn source_fixture_encoded(mode: u8) -> bool {
-    (12..=20).contains(&mode) || matches!(mode, 29 | 31 | 58 | SOURCE_FIXTURE_PROFILE5_PROOF)
+    !matches!(
+        mode,
+        SOURCE_FIXTURE_COPY | SOURCE_FIXTURE_PROCESSED_ADMIN_STOP
+    )
+}
+
+/// The presentation this mode's receiver asks for.
+fn source_fixture_presentation(
+    mode: u8,
+) -> crate::transcode::source_playback::SourceCopyPresentation {
+    if mode == SOURCE_FIXTURE_COPY {
+        crate::transcode::source_playback::SourceCopyPresentation::BoundedRange
+    } else {
+        crate::transcode::source_playback::SourceCopyPresentation::FullVod
+    }
 }
 
 /// The Source runs a Profile 5 encode's pixel proof as its own child, under
@@ -351,47 +346,45 @@ async fn source_profile5_proof_runs_under_source_custody_and_settles_on_revoke()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn source_copy_actor_builds_cold_dolby_vision_strip_index_and_serves_hdr10_bytes() {
+async fn source_copy_actor_strips_a_cold_dolby_vision_title_and_serves_hdr10_bytes() {
     if !crate::ffmpeg::has_dovi_rpu().await {
         eprintln!("SKIP: this ffmpeg has no dovi_rpu bitstream filter to strip with");
         return;
     }
     Box::pin(source_copy_preadmission_fixture_with_hdr10(
-        5,
+        SOURCE_FIXTURE_COPY,
         SourceFixtureVideo::DolbyVisionStrip,
     ))
     .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn source_copy_cold_hdr10_index_matches_probe_selected_promotion_recipe() {
+async fn source_copy_of_a_cold_hdr10_title_uses_the_probe_selected_promotion_recipe() {
     Box::pin(source_copy_preadmission_fixture_with_hdr10(
-        5,
+        SOURCE_FIXTURE_COPY,
         SourceFixtureVideo::Hdr10Promotion,
     ))
     .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn source_copy_cold_hdr10_index_matches_probe_selected_retention_recipe() {
+async fn source_copy_of_a_cold_hdr10_title_uses_the_probe_selected_retention_recipe() {
     Box::pin(source_copy_preadmission_fixture_with_hdr10(
-        5,
+        SOURCE_FIXTURE_COPY,
         SourceFixtureVideo::Hdr10Retention,
     ))
     .await;
 }
 
 /// A Source-first copy of a title that redefines its parameter sets measures
-/// the census under the Source's own owner and keeps them. Before, the Source
-/// read the stored probe as it stood, so with no census its copy deleted the
-/// in-band VPS/SPS/PPS: the cold index refused the configuration change and
-/// the title could not be copied from the Source at all until some local play
-/// or index pass measured it. Recording the census here also leaves the
-/// grant's witnessed revision standing, which the later activation checks.
+/// the census under the Source's own owner and records it without moving the
+/// grant's witnessed revision. The change falls inside the window playback
+/// needs, so the copy then ends as `hevc_configuration_unsupported`, which the
+/// receiver answers with "Convert it to play".
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn source_first_copy_of_an_uncensused_varying_hevc_title_keeps_its_parameter_sets() {
+async fn source_first_copy_of_an_uncensused_varying_hevc_title_is_measured_then_refused() {
     Box::pin(source_copy_preadmission_fixture_with_hdr10(
-        5,
+        SOURCE_FIXTURE_COPY,
         SourceFixtureVideo::Hdr10UncensusedVarying,
     ))
     .await;
@@ -506,6 +499,10 @@ async fn source_copy_preadmission_fixture_with_video(
     let mut state = source_fixture_state();
     let state_mut = Arc::get_mut(&mut state).expect("sole fixture state");
     eprintln!("Source fixture: state constructed without Router");
+    // A growing copy records its range under the node's data directory, as
+    // `AppState::new_configured` does for a daemon.
+    state_mut.copy_observation_dir =
+        Some(directory.path().join("copy-ranges").join("observations"));
     let dolby_vision = matches!(video, SourceFixtureVideo::DolbyVisionStrip);
     if dolby_vision {
         state_mut.system = Arc::new(crate::system_info::SystemInfo {
@@ -684,6 +681,9 @@ async fn source_copy_preadmission_fixture_with_video(
         );
         std::fs::rename(muxed, &file).expect("actual captioned source");
     }
+    if matches!(video, SourceFixtureVideo::Hdr10Promotion) {
+        empty_hevc_configuration(&file);
+    }
     let metadata = std::fs::metadata(&file).expect("actual Source facts");
     let mtime = metadata
         .modified()
@@ -707,8 +707,9 @@ async fn source_copy_preadmission_fixture_with_video(
         assert_eq!(video["color_primaries"], "bt2020");
         assert_eq!(video["color_transfer"], "smpte2084");
     }
-    // Exercise stored recipe selection independently of the tiny constant-
-    // configuration media. Both Source indexing and VOD must use these same
+    // Retention is exercised through its stored verdict, independently of the
+    // tiny constant-configuration media; promotion through media whose own
+    // record is empty. Both Source indexing and VOD must use these same
     // persisted promotion/retention facts, not a plain-copy index identity.
     if matches!(
         video,
@@ -716,7 +717,10 @@ async fn source_copy_preadmission_fixture_with_video(
     ) {
         let mut document: serde_json::Value = serde_json::from_str(&probe).expect("scan document");
         if matches!(video, SourceFixtureVideo::Hdr10Promotion) {
-            document["streams"][0]["extradata_size"] = serde_json::json!(23);
+            assert_eq!(
+                document["streams"][0]["extradata_size"], 23,
+                "the media itself has an empty configuration record"
+            );
         } else {
             document[plurx_core::transcode::hevc_census::PROBE_KEY] = serde_json::json!({
                 "revision":plurx_core::transcode::hevc_census::REVISION,
@@ -729,6 +733,14 @@ async fn source_copy_preadmission_fixture_with_video(
     if hdr10 {
         client.execute("UPDATE files SET video_codec='hevc',bit_depth=10,hdr='hdr10',audio_streams='[{\"index\":0,\"codec\":\"eac3\",\"channels\":6,\"default\":true}]' WHERE id=1", hiqlite::params!()).await.expect("actual HDR10 scan facts");
     }
+    // The copy head is held to the profile the scan recorded.
+    client
+        .execute(
+            "UPDATE files SET video_profile=$1 WHERE id=1",
+            hiqlite::params!(if hdr10 { "Main 10" } else { "High" }),
+        )
+        .await
+        .expect("actual scanned profile");
     if matches!(video, SourceFixtureVideo::DolbyVisionProfile5) {
         client.execute("UPDATE files SET hdr='dolby_vision',hdr_format='Dolby Vision · Profile 5',dv_profile=5,dv_bl_compat_id=0,dv_rpu_present=1 WHERE id=1", hiqlite::params!()).await.expect("Dolby Vision Profile 5 scan facts");
     }
@@ -883,7 +895,11 @@ async fn source_copy_preadmission_fixture_with_video(
     }
     if source_fixture_encoded(mode) {
         body.copy = Some(false);
-        body.height = Some(if mode == 31 { 144 } else { 36 });
+        body.height = Some(if matches!(mode, 31..=35 | 46 | 47) {
+            144
+        } else {
+            36
+        });
     }
     if source_fixture_native(mode) {
         body.native_subtitles = Some(true);
@@ -1015,10 +1031,7 @@ async fn source_copy_preadmission_fixture_with_video(
     };
     if mode != 49 {
         prepared
-            .bind_source_invocation(
-                &binding,
-                crate::transcode::source_playback::SourceCopyPresentation::FullVod,
-            )
+            .bind_source_invocation(&binding, source_fixture_presentation(mode))
             .expect("bind actual fresh fixture invocation before factory admission");
     }
     let assignment = store
@@ -1134,35 +1147,6 @@ async fn source_copy_preadmission_fixture_with_video(
             .expect("actual voter shutdown after original P cleanup");
         return;
     }
-    let media = store.get_file(1).await.expect("file read").expect("file");
-    if mode < 5 {
-        let crate::fragindex::IndexOutcome::Built(index) = Box::pin(crate::fragindex::build(
-            &media,
-            plurx_core::transcode::CopyVideoOptions::new(false, false),
-            directory.path(),
-            Duration::from_secs(30),
-        ))
-        .await
-        else {
-            panic!("actual scan index")
-        };
-        store
-            .put_fragment_index(1, &index)
-            .await
-            .expect("actual scan index retained");
-    } else {
-        assert!(store
-            .fragment_index(
-                1,
-                &crate::fragindex::identity_for(
-                    &media,
-                    plurx_core::transcode::CopyVideoOptions::new(false, false)
-                )
-            )
-            .await
-            .expect("actual cold index read")
-            .is_none());
-    }
     let manager = TranscodeManager::new(
         Arc::clone(store),
         directory.path().join("workers"),
@@ -1205,6 +1189,22 @@ async fn source_copy_preadmission_fixture_with_video(
     } else {
         manager
     };
+    // A growing copy reads its source under the node's own registered request
+    // and holds its payload against the node's playback cache.
+    let manager = if source_fixture_encoded(mode) {
+        manager
+    } else {
+        manager
+            .with_cache(
+                directory.path().join("cache"),
+                "fixture".into(),
+                state.node_id.clone(),
+            )
+            .with_source_identity(
+                state.node_id.clone(),
+                state.sharing.accepted_drivers.boot_id(),
+            )
+    };
     let manager = Arc::new(manager);
     // The global playback budget the daemon's state registers over the
     // configured regenerable namespaces, with this manager as an owner;
@@ -1226,43 +1226,10 @@ async fn source_copy_preadmission_fixture_with_video(
         budget
     });
     if matches!(video, SourceFixtureVideo::Hdr10Promotion) {
+        let media = store.get_file(1).await.expect("file read").expect("file");
         let options =
             manager.source_copy_options_for_test(&media, planning_probe.as_deref(), false, false);
         assert!(options.promotes_parameter_sets());
-        let mut stale = plurx_core::segplan::FragmentIndex::new(
-            24,
-            vec![plurx_core::segplan::IndexRow {
-                dts: 0,
-                first_cto: None,
-                duration: 12,
-                bytes: 100,
-                video_bytes: 80,
-                class: plurx_core::fmp4::CutClass::CleanIdr,
-            }],
-            "a".repeat(64),
-            crate::fragindex::identity_for(&media, options),
-        );
-        stale.promotion.hevc_configuration = Some(plurx_core::hevc_configuration::Proof {
-            revision: plurx_core::hevc_configuration::REVISION,
-            source_node_id: state.node_id.clone(),
-            source_object_version: crate::fragment_index_cluster::inspect_source(&media)
-                .await
-                .expect("actual source identity"),
-            source_sha256: None,
-            stream_index: 0,
-            slices: 0,
-            refusal: Some("source extradata lacks a complete decoder configuration".into()),
-            parser: 0,
-        });
-        store
-            .put_fragment_index(media.id, &stale)
-            .await
-            .expect("old refusal stored under the current copy recipe");
-        assert!(store
-            .fragment_index(media.id, &stale.source)
-            .await
-            .expect("read stale fixture")
-            .is_some());
     }
     if let Some(mut second_prepared) = second_prepared {
         let now = crate::fragment_index_cluster::unix_ms();
@@ -1302,10 +1269,7 @@ async fn source_copy_preadmission_fixture_with_video(
             panic!("second claim");
         };
         second_prepared
-            .bind_source_invocation(
-                &second_binding,
-                crate::transcode::source_playback::SourceCopyPresentation::FullVod,
-            )
+            .bind_source_invocation(&second_binding, source_fixture_presentation(mode))
             .expect("bind actual second invocation");
         let second_assignment = store
             .assign_source_dispatch(&second_binding, &master, &fresh_members)
@@ -1336,258 +1300,17 @@ async fn source_copy_preadmission_fixture_with_video(
         selected.shutdown().await.expect("actual voter shutdown");
         return;
     }
-    if mode >= 5 {
-        source_actual_actor_boxed(
-            state,
-            manager,
-            prepared,
-            assignment,
-            mode,
-            (video, restart_case),
-            client.clone(),
-        )
-        .await;
-        selected.shutdown().await.expect("actual voter shutdown");
-        return;
-    }
-    let settings = manager
-        .source_vod_settings_for_test(prepared.request())
-        .await
-        .expect("settings")
-        .expect("enabled VOD");
-    let admissions = manager.admissions();
-    let admission = Box::pin(manager.source_vod_for_test().prepare_admitted_source_copy(
-        &prepared,
-        &assignment,
-        &settings,
-        &admissions,
-        store.as_ref(),
-        Instant::now() + Duration::from_secs(10),
-        manager.dv_strippable(),
-    ));
-    let bytes = std::mem::size_of_val(admission.as_ref().get_ref());
-    eprintln!("Source copy admission future: {bytes} bytes");
-    assert!(
-        bytes <= 32 * 1024,
-        "owned Source preadmission future must stay bounded"
-    );
-    let admitted = admission.await.expect("actual preadmission");
-    admitted.assert_no_demand_or_child().await;
-    assert_eq!(manager.admissions().software_in_use(), 4);
-    assert!(manager.source_vod_for_test().session_ids().await.is_empty());
-    assert!(store
-        .media_session_route_by_incarnation(&binding.incarnation_id().to_string())
-        .await
-        .expect("route read")
-        .is_none());
-    if mode == 1 {
-        source_actual_copy_attachment_boxed(&state, &manager, admitted, &prepared, &assignment)
-            .await;
-        selected.shutdown().await.expect("actual voter shutdown");
-        return;
-    }
-    drop(admitted);
-    assert_eq!(manager.admissions().software_in_use(), 0);
-    if (2..=4).contains(&mode) {
-        source_actual_actor_boxed(
-            state,
-            manager,
-            prepared,
-            assignment,
-            mode,
-            (video, restart_case),
-            client.clone(),
-        )
-        .await;
-        selected.shutdown().await.expect("actual voter shutdown");
-        return;
-    }
-    let seal = store
-        .seal_source_ingress_custody(&assignment)
-        .await
-        .expect("exact empty fixture custody seal");
-    assert!(matches!(
-        seal,
-        plurx_core::store::sharing_source_ingress_custody::SourceCustodyWrite::Applied
-            | plurx_core::store::sharing_source_ingress_custody::SourceCustodyWrite::ExactReplay
-    ));
-    assert_eq!(
-        store
-            .settle_source_assigned_without_activation(&assignment)
-            .await
-            .expect("owned actual no-activation fixture cleanup"),
-        SourceReleaseOutcome::Released
-    );
-    selected.shutdown().await.expect("actual voter shutdown");
-}
-
-fn source_actual_copy_attachment_boxed<'a>(
-    state: &'a crate::state::AppState,
-    manager: &'a TranscodeManager,
-    admitted: AdmittedSourceVodRendition,
-    prepared: &'a crate::transcode::source_playback::PreparedSourcePlayback,
-    assignment: &'a plurx_core::sharing_source_sessions::SourceDispatchAssignment,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
-    let future = source_actual_copy_attachment(state, manager, admitted, prepared, assignment);
-    eprintln!(
-        "Source attachment future bytes: {}",
-        std::mem::size_of_val(&future)
-    );
-    Box::pin(future)
-}
-
-async fn source_actual_copy_attachment(
-    state: &crate::state::AppState,
-    manager: &TranscodeManager,
-    admitted: AdmittedSourceVodRendition,
-    prepared: &crate::transcode::source_playback::PreparedSourcePlayback,
-    assignment: &plurx_core::sharing_source_sessions::SourceDispatchAssignment,
-) {
-    let store = &state.store;
-    let membership = &state.cluster.test_membership();
-    let master = &state.sharing.key;
-    let binding = assignment.binding();
-    use plurx_core::{
-        domain::{MediaSessionActivation, MediaSessionEnd, MEDIA_SESSION_PUBLICATION_BLOCKED},
-        sharing_source_sessions::{
-            SourcePublicationAuthorityRead, SourceReleaseOutcome, SourceWriteAuthorityRead,
-        },
-    };
-    let mut reserved = manager
-        .source_vod_for_test()
-        .reserve_source_vod(admitted)
-        .expect("owned preactivation association");
-    let session_id = uuid::Uuid::new_v4().to_string();
-    let facts = reserved
-        .start_info(&session_id)
-        .expect("actual admitted facts");
-    let info = facts.start_info();
-    assert_eq!(info.target_height, 72);
-    assert_eq!(info.media_origin_seconds, 0.0);
-    assert_eq!(info.encoder, "vod");
-    let members = membership
-        .observe_source_authority()
-        .await
-        .expect("fresh first observation")
-        .expect("current floor");
-    let SourceWriteAuthorityRead::Ready(authority) = store
-        .prepare_source_activation_authority(assignment, master, &members)
-        .await
-        .expect("fresh activation")
-    else {
-        panic!("activation authority")
-    };
-    let response =
-        Box::pin(prepared.start_response(state, info, &binding.incarnation_id().to_string(), 1))
-            .await
-            .expect("complete actual Source start response");
-    let now = crate::fragment_index_cluster::unix_ms();
-    let activation = MediaSessionActivation {
-        incarnation_id: binding.incarnation_id().to_string(),
-        session_id: session_id.clone(),
-        principal: binding.principal().clone(),
-        playback_id: prepared.request().playback_id.clone(),
-        recovery_epoch: String::new(),
-        expected_predecessor_incarnation_id: None,
-        fence_predecessor: true,
-        request_id: Some(binding.request_id().into()),
-        request_fingerprint: prepared.fingerprint().into(),
-        owner_node_id: assignment.owner_node_id().into(),
-        recipe_json: serde_json::to_string(prepared.request()).expect("actual recipe"),
-        response_json: serde_json::to_string(&response).expect("complete Source response"),
-        publication_ready_at_ms: MEDIA_SESSION_PUBLICATION_BLOCKED,
-        media_origin_ms: 0,
-        now_ms: now,
-        lease_expires_at_ms: now + 60000,
-        expected_desired_revision: None,
-    };
-    let outcome = store
-        .activate_source_media_session(&authority, &activation)
-        .await
-        .expect("blocked activation")
-        .expect("actual active route");
-    assert_eq!(
-        outcome.route.publication_ready_at_ms,
-        MEDIA_SESSION_PUBLICATION_BLOCKED
-    );
-    assert!(manager.source_vod_for_test().session_ids().await.is_empty());
-    let ingress_fixture = Box::pin(SourceFactoryIngressFixture::new(
-        Arc::new(state.clone()),
+    source_actual_actor_boxed(
+        state,
+        manager,
+        prepared,
         assignment,
-    ))
+        mode,
+        (video, restart_case),
+        client.clone(),
+    )
     .await;
-    let gate = FixtureSourceProducerAuthority::new(
-        Arc::clone(store),
-        state.cluster.source_members(),
-        Arc::clone(master),
-        state.sharing.accepted_drivers.boot_id(),
-        ingress_fixture.permission().await,
-        authority.preparation_scope(),
-    );
-    authority
-        .validate_observation_freshness(crate::fragment_index_cluster::unix_ms())
-        .expect("original postcommit clock");
-    let start = Box::pin(gate.commit(
-        manager.source_vod_for_test(),
-        &mut reserved,
-        &session_id,
-        &manager.admissions(),
-    ))
-    .await
-    .expect("actual admitted attachment");
-    assert_eq!(start.session_id, session_id);
-    let physical = Box::pin(reserved.wait_ready(
-        manager.source_vod_for_test(),
-        Instant::now() + Duration::from_secs(10),
-    ))
-    .await
-    .expect("actual registered init readiness");
-    assert!(physical.matches(assignment));
-    let members = membership
-        .observe_source_authority()
-        .await
-        .expect("fresh publication observation")
-        .expect("current publication floor");
-    let SourcePublicationAuthorityRead::Ready(publication) = store
-        .prepare_source_publication_authority(assignment, master, &members)
-        .await
-        .expect("current publication")
-    else {
-        panic!("publication authority")
-    };
-    let ready = store
-        .complete_source_media_session_publication(&publication)
-        .await
-        .expect("coupled readiness")
-        .expect("published Source route");
-    assert_eq!(ready.publication_ready_at_ms, 0);
-    let ended = store
-        .end_media_session_if_owner(&MediaSessionEnd {
-            incarnation_id: ready.incarnation_id.clone(),
-            session_id: ready.session_id.clone(),
-            expected_owner_node_id: ready.owner_node_id.clone(),
-            expected_owner_epoch: ready.owner_epoch,
-            expected_lease_expires_at_ms: ready.lease_expires_at_ms,
-            terminal_reason: "deleted".into(),
-            now_ms: crate::fragment_index_cluster::unix_ms(),
-        })
-        .await
-        .expect("exact terminal Store")
-        .expect("ended Source route");
-    ingress_fixture.close().await;
-    let settled =
-        Box::pin(reserved.retire_for_assignment_test(manager.source_vod_for_test(), assignment))
-            .await
-            .expect("actual producer and writers barrier");
-    assert!(settled);
-    assert_eq!(manager.admissions().software_in_use(), 0);
-    assert_eq!(
-        store
-            .settle_source_terminal_worker(assignment, &ended)
-            .await
-            .expect("postreap SQL permission"),
-        SourceReleaseOutcome::Released
-    );
+    selected.shutdown().await.expect("actual voter shutdown");
 }
 
 #[tokio::test]
@@ -1918,14 +1641,7 @@ async fn source_actual_actor(
         .await;
         return;
     }
-    let mut index_pause = match mode {
-        6 => Some(manager.source_index_hooks_for_test().pause_after_spawn()),
-        7 | 9 | 10 | 11 => Some(manager.source_index_hooks_for_test().pause_before_spawn()),
-        8 => Some(
-            manager
-                .source_index_hooks_for_test()
-                .pause_after_wait_failure(),
-        ),
+    let mut stage_pause = match mode {
         13 => {
             #[cfg(target_os = "linux")]
             {
@@ -2274,7 +1990,7 @@ async fn source_actual_actor(
                 .await
                 .expect("native subtitle work cannot gate publication");
             assert_eq!(manager.source_native_hooks_for_test().spawned_pid(), 0);
-            let pause = index_pause.take().expect("native operation hook");
+            let pause = stage_pause.take().expect("native operation hook");
             let owned = actor.clone();
             let call = tokio::spawn(Box::pin(async move {
                 owned
@@ -2374,7 +2090,7 @@ async fn source_actual_actor(
         .await;
         return;
     }
-    if let Some(pause) = index_pause {
+    if let Some(pause) = stage_pause {
         Box::pin(async {
             let held = tokio::time::timeout(Duration::from_secs(30), pause.reached())
                 .await
@@ -2409,16 +2125,11 @@ async fn source_actual_actor(
                 .is_none());
             let pid = if source_fixture_native(mode) {
                 manager.source_native_hooks_for_test().spawned_pid()
-            } else if source_fixture_encoded(mode) {
-                manager.source_probe_hooks_for_test().spawned_pid()
             } else {
-                manager.source_index_hooks_for_test().spawned_pid()
+                manager.source_probe_hooks_for_test().spawned_pid()
             };
             if !fixed {
-                if matches!(
-                    mode,
-                    6 | 8 | 13 | 15 | 20 | 22 | 24 | SOURCE_FIXTURE_PROFILE5_PROOF
-                ) {
+                if matches!(mode, 13 | 15 | 20 | 22 | 24 | SOURCE_FIXTURE_PROFILE5_PROOF) {
                     assert!(pid > 0, "actual legacy Source child started");
                 } else {
                     assert_eq!(pid, 0, "legacy refusal point precedes its child");
@@ -2442,10 +2153,7 @@ async fn source_actual_actor(
                 #[cfg(target_os = "linux")]
                 assert!(row.stoppable, "Activity can stop the proof child");
             }
-            if matches!(
-                mode,
-                6 | 7 | 13 | 14 | 22 | 23 | SOURCE_FIXTURE_PROFILE5_PROOF
-            ) {
+            if matches!(mode, 13 | 14 | 22 | 23 | SOURCE_FIXTURE_PROFILE5_PROOF) {
                 state
                     .store
                     .put_setting(keys::SHARING_ENABLED, "false")
@@ -2459,7 +2167,7 @@ async fn source_actual_actor(
                     .await
                     .expect("actual encoder capacity removed after confirmed probe settlement");
             }
-            if matches!(mode, 10 | 17 | 26) {
+            if matches!(mode, 17 | 26) {
                 let file = state
                     .store
                     .get_file(1)
@@ -2469,7 +2177,7 @@ async fn source_actual_actor(
                 std::fs::write(&file.path, b"changed physical Source before scan")
                     .expect("actual held Source object drift");
             }
-            if matches!(mode, 11 | 18 | 27) {
+            if matches!(mode, 18 | 27) {
                 client
                     .execute(
                         "DELETE FROM cluster_node_capabilities WHERE capability=$1",
@@ -2480,7 +2188,7 @@ async fn source_actual_actor(
                     .await
                     .expect("actual purpose capability disappearance after observation");
             }
-            if matches!(mode, 9 | 16 | 25) {
+            if matches!(mode, 16 | 25) {
                 tokio::time::sleep(Duration::from_millis(5100)).await;
             }
             assert_eq!(
@@ -2496,7 +2204,7 @@ async fn source_actual_actor(
                 .is_err());
             tokio::time::timeout(Duration::from_secs(10), actor.retire_for_test())
                 .await
-                .expect("actual index retirement budget")
+                .expect("actual stage retirement budget")
                 .expect("confirmed scan/no-media-producer cleanup");
             assert_eq!(manager.admissions().software_in_use(), 0);
             if mode == SOURCE_FIXTURE_PROFILE5_PROOF {
@@ -2514,24 +2222,6 @@ async fn source_actual_actor(
                 );
             }
             assert!(manager.source_lookup_for_test(&assignment).is_none());
-            let file = state
-                .store
-                .get_file(1)
-                .await
-                .expect("retained file")
-                .expect("actual file");
-            assert!(state
-                .store
-                .fragment_index(
-                    1,
-                    &crate::fragindex::identity_for(
-                        &file,
-                        plurx_core::transcode::CopyVideoOptions::new(false, false)
-                    )
-                )
-                .await
-                .expect("refused index publication")
-                .is_none());
             assert_eq!(
                 state
                     .store
@@ -2611,6 +2301,41 @@ async fn source_actual_actor(
         actor.wait_ready(Instant::now()).await,
         Err(SourceWorkerError::Deadline)
     ));
+    if matches!(video, SourceFixtureVideo::Hdr10UncensusedVarying) {
+        assert!(matches!(
+            actor
+                .wait_ready(Instant::now() + Duration::from_secs(15))
+                .await,
+            Err(SourceWorkerError::HevcConfigurationUnsupported)
+        ));
+        assert_eq!(
+            actor.startup_failure_stage(),
+            Some("growing.eligible_window")
+        );
+        let file = state
+            .store
+            .get_file(1)
+            .await
+            .expect("actual file")
+            .expect("retained file");
+        let probe = state
+            .store
+            .get_file_probe_json(1)
+            .await
+            .expect("retained recipe facts");
+        assert_eq!(
+            plurx_core::transcode::hevc_census::stored(&file, probe.as_deref())
+                .expect("census recorded by the Source start")
+                .verdict,
+            plurx_core::transcode::hevc_census::Verdict::Varying
+        );
+        actor
+            .retire_for_test()
+            .await
+            .expect("actual refused copy settlement");
+        ingress_monitor.join().await;
+        return;
+    }
     let response = actor
         .wait_ready(Instant::now() + Duration::from_secs(15))
         .await
@@ -2688,38 +2413,32 @@ async fn source_actual_actor(
     }
 
     #[cfg(unix)]
-    match mode {
-        5 => manager
-            .source_index_hooks_for_test()
-            .assert_closed_parent_settlements(),
-        12 => {
-            #[cfg(target_os = "linux")]
-            if let Some(runtime) = manager.source_runtime_for_test() {
-                let counts = runtime
-                    .planning_ownership_diagnostics()
-                    .expect("actual selected P/M inventory");
-                assert_eq!(
-                    counts.native_roles_held, 0,
-                    "the actor finished the original P native closer"
-                );
-                assert_eq!(
-                    counts.metadata_owners, 1,
-                    "actual serving Encoding aliases retain M"
-                );
-            } else {
-                manager
-                    .source_probe_hooks_for_test()
-                    .assert_closed_parent_settlements();
-            }
-            #[cfg(not(target_os = "linux"))]
+    if mode == 12 {
+        #[cfg(target_os = "linux")]
+        if let Some(runtime) = manager.source_runtime_for_test() {
+            let counts = runtime
+                .planning_ownership_diagnostics()
+                .expect("actual selected P/M inventory");
+            assert_eq!(
+                counts.native_roles_held, 0,
+                "the actor finished the original P native closer"
+            );
+            assert_eq!(
+                counts.metadata_owners, 1,
+                "actual serving Encoding aliases retain M"
+            );
+        } else {
             manager
                 .source_probe_hooks_for_test()
                 .assert_closed_parent_settlements();
         }
-        _ => {}
+        #[cfg(not(target_os = "linux"))]
+        manager
+            .source_probe_hooks_for_test()
+            .assert_closed_parent_settlements();
     }
 
-    if mode == 5 {
+    if mode == SOURCE_FIXTURE_COPY {
         let file = state
             .store
             .get_file(1)
@@ -2740,44 +2459,15 @@ async fn source_actual_actor(
                 copy_video_pipeline_for_test(&file, probe.as_deref(), true, false, false)
             );
         }
-        let index = state
-            .store
-            .fragment_index(1, &crate::fragindex::identity_for(&file, options))
-            .await
-            .expect("actual Source scan result")
-            .expect("complete cold index retained");
-        assert!(!index.rows.is_empty());
-        if hdr10 {
-            let object = crate::fragment_index_cluster::inspect_source(&file)
+        assert!(
+            state
+                .store
+                .fragment_index(1, &crate::fragindex::identity_for(&file, options))
                 .await
-                .expect("actual source identity");
-            let proof = index
-                .promotion
-                .hevc_configuration
-                .as_ref()
-                .expect("original HEVC header proof");
-            if matches!(video, SourceFixtureVideo::Hdr10UncensusedVarying) {
-                // The Source measured the census itself, found the
-                // redefinition, and cut the retaining copy: its index is the
-                // retaining identity, and the header proof records the
-                // change a deleting copy could not have delivered.
-                let census = plurx_core::transcode::hevc_census::stored(&file, probe.as_deref())
-                    .expect("census recorded by the Source start");
-                assert_eq!(
-                    census.verdict,
-                    plurx_core::transcode::hevc_census::Verdict::Varying
-                );
-                assert!(options.retains_hevc_parameter_sets());
-                assert!(proof.current_on_node(&object, &state.node_id));
-                assert!(proof.refusal.is_some(), "{proof:?}");
-            } else {
-                assert!(proof.permits_on_node(&object, &state.node_id));
-                assert!(!proof.permits_on_node(&object, "another-node"));
-                assert!(!proof.permits_on_node("another-object", &state.node_id));
-            }
-            assert!(index.promotion.indexed_hdr10_metadata);
-            assert!(!index.promotion.hdr10_sei.is_empty());
-        }
+                .expect("whole-film index read")
+                .is_none(),
+            "a Source copy starts without reading the whole film"
+        );
     }
     let incarnation = assignment.binding().incarnation_id().to_string();
     let route = state
@@ -3404,18 +3094,14 @@ async fn source_actual_actor(
         .await;
         return;
     }
-    if (30..=35).contains(&mode) || matches!(mode, 46 | 47) {
+    if (31..=35).contains(&mode) || matches!(mode, 46 | 47) {
         Box::pin(async {
         use crate::playback_control::*;
         let bootstrap = response
             .control
             .as_ref()
             .expect("actual Source control tuple");
-        let quality = if mode == 31 {
-            serde_json::json!({"mode":"manual","height":144})
-        } else {
-            serde_json::json!({"mode":"original"})
-        };
+        let quality = serde_json::json!({"mode":"manual","height":144});
         let request:ControlRequestV1 = serde_json::from_value(serde_json::json!({
             "protocol":PROTOCOL_V1,"generation":bootstrap.generation,"control_epoch":bootstrap.control_epoch,
             "client_instance_id":uuid::Uuid::new_v4().to_string(),"sequence":1,"demand":"active",
@@ -3548,7 +3234,7 @@ async fn source_actual_actor(
             directed.sequence = 2;
             directed.render_state = RenderState::Rendering;
             directed.seek_target_ms = None;
-            directed.selection.quality = QualitySelection::Manual { height: 144 };
+            directed.selection.quality = QualitySelection::Manual { height: 240 };
             directed.supported_actions = Some(vec![PREPARE_REPLACEMENT_ACTION.to_owned()]);
             let (answer, guard) = loop {
                 let (answer, guard) = actor
@@ -3569,7 +3255,7 @@ async fn source_actual_actor(
             assert_eq!(answer.delivery.preparation.as_deref(), Some("none"));
             assert_eq!(answer.action, ControlAction::None);
             assert_ne!(
-                answer.effective_selection.height, 144,
+                answer.effective_selection.height, 240,
                 "the current rendition is not replaced in place"
             );
             drop(guard);
@@ -4081,16 +3767,6 @@ async fn source_actual_actor(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn source_copy_cold_index_refuses_changed_actual_file_before_child() {
-    source_copy_preadmission_fixture(10).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn source_copy_cold_index_refuses_purpose_floor_loss_before_child() {
-    source_copy_preadmission_fixture(11).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn source_encoded_actor_real_probe_recipe_media_and_body_retirement() {
     Box::pin(source_copy_preadmission_fixture(12)).await;
 }
@@ -4191,10 +3867,6 @@ async fn source_preparation_closes_actual_parent_descriptors_before_settlement()
     Box::pin(source_copy_preadmission_fixture(21)).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn source_control_legacy_copy_seek_replay_pause_and_counted_body() {
-    Box::pin(source_copy_preadmission_fixture(30)).await;
-}
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn source_control_legacy_encoded_seek_replay_pause_and_counted_body() {
     Box::pin(source_copy_preadmission_fixture(31)).await;
@@ -4943,7 +4615,7 @@ async fn source_assigned_owner_cached_caption_revision_reads_retained_bytes_and_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn source_native_copy_start_does_not_wait_for_requested_caption_work() {
+async fn source_native_start_does_not_wait_for_requested_caption_work() {
     Box::pin(source_copy_preadmission_fixture(57)).await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

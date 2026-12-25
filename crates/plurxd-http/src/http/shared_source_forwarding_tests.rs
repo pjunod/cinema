@@ -179,6 +179,11 @@ enum ForwardingScenario {
     ActivationAnswerLost,
 }
 
+/// The production shape across the Source cluster: a web player's range
+/// caps through a receiver that affirms bounded ranges, Dolby Vision relay
+/// and processed upgrades, arriving at an ingress that is not the owner. The
+/// owner runs its growing copy; the receiver's Status after Start, the
+/// playlist and the End all answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sharing_source_nonowner_http_cold_probe_and_same_driver_end_require_actual_closure() {
     let fixture_body_budget =
@@ -188,7 +193,7 @@ async fn sharing_source_nonowner_http_cold_probe_and_same_driver_end_require_act
         actual_nonowner_forwarding(
             fixture_body_budget,
             ForwardingScenario::Ordinary,
-            SourceFixtureMode::Copy,
+            SourceFixtureMode::RangeCopy,
         ),
     ))
     .await
@@ -204,7 +209,7 @@ async fn sharing_source_nonowner_end_and_cleanup_status_survive_owner_restart() 
         actual_nonowner_forwarding(
             fixture_body_budget,
             ForwardingScenario::OwnerRestart,
-            SourceFixtureMode::Copy,
+            SourceFixtureMode::RangeCopy,
         ),
     ))
     .await
@@ -272,7 +277,7 @@ async fn sharing_source_nonowner_start_resolves_a_lost_activation_answer() {
         actual_nonowner_forwarding(
             fixture_body_budget,
             ForwardingScenario::ActivationAnswerLost,
-            SourceFixtureMode::Copy,
+            SourceFixtureMode::Encoded,
         ),
     ))
     .await
@@ -309,33 +314,13 @@ async fn sharing_source_nonowner_clocked_start_answers_not_yet_and_rejoins_the_o
         actual_nonowner_forwarding(
             fixture_body_budget,
             ForwardingScenario::Clocked,
-            SourceFixtureMode::Copy,
+            SourceFixtureMode::RangeCopy,
         ),
     ))
     .await
     .expect("finite real-member forwarding fixture");
 }
-/// The production shape across the Source cluster: a web player's range
-/// caps through a receiver that affirms bounded ranges, Dolby Vision relay
-/// and processed upgrades, arriving at an ingress that is not the owner. The
-/// owner runs its growing copy; the receiver's Status after Start, the
-/// playlist and the End all answer.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn sharing_source_nonowner_range_copy_start_status_playlist_and_end() {
-    let fixture_body_budget =
-        crate::transcode::TranscodeManager::source_fixture_body_budget().await;
-    Box::pin(tokio::time::timeout(
-        Duration::from_secs(120),
-        actual_nonowner_forwarding(
-            fixture_body_budget,
-            ForwardingScenario::Ordinary,
-            SourceFixtureMode::RangeCopy,
-        ),
-    ))
-    .await
-    .expect("finite real-member range forwarding fixture");
-}
-/// The same with a title that carries text subtitles, started with native
+/// The ordinary forwarded Start with a title that carries text subtitles, started with native
 /// subtitles and a selected track, as the web player starts every such title.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sharing_source_nonowner_range_native_copy_start_status_playlist_and_end() {
@@ -385,7 +370,7 @@ async fn a_forwarded_refusal_names_its_stage_only_through_a_capable_owner() {
         actual_nonowner_forwarding(
             fixture_body_budget,
             ForwardingScenario::RefusedStage,
-            SourceFixtureMode::Copy,
+            SourceFixtureMode::RangeCopy,
         ),
     ))
     .await
@@ -474,10 +459,7 @@ async fn actual_nonowner_forwarding(
 ) {
     let clocked = scenario == ForwardingScenario::Clocked;
     let refused_stage = scenario == ForwardingScenario::RefusedStage;
-    let range = matches!(
-        mode,
-        SourceFixtureMode::RangeCopy | SourceFixtureMode::RangeNativeCopy
-    );
+    let range = mode.copies();
     use plurx_core::{
         cluster::{membership::ClusterRole, migration::select_daemon_store_observing},
         config::Config,

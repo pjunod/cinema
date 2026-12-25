@@ -1,7 +1,7 @@
 # Windows port — live implementation status
 
 **Status:** merged; native proof open · **Effort:** `effort/windows-port` ·
-**Updated:** 2026-09-14
+**Updated:** 2026-12-25
 
 Companion to [WINDOWS-PORT-PLAN.md](WINDOWS-PORT-PLAN.md) (the original
 decisions and milestone acceptance checks) and
@@ -29,6 +29,13 @@ do not need Windows-specific builds.
 | M3 · service and package | built · clean-VM proof open | SCM install/run/uninstall with truthful pending/running states, owner-and-SYSTEM service-data ACLs, ProgramData defaulting, long-path manifest, Windows ZIP packaging, firewall runbook, and CI artifact retention are implemented. | Clean-VM install, reboot, discovery, and uninstall transcript. |
 | M4 · NVENC and Quick Sync | code-ready · hardware proof open | Existing probe-gated NVENC/QSV paths are portable and Windows readiness is visible without becoming a feature gate. | Boot probes and two-second segments on real NVIDIA and Intel hardware. |
 | M5 · AMD AMF | deferred | Implement only after M4 exposes the real validation cost. | Separately recorded AMD hardware receipt. |
+
+**Shared copies, 2026-12-25.** The growing copy, and the finished-range
+analysis that shares its engine, now build for Windows: the copy child hands
+its extra outputs (two, and a third for HEVC) over named pipes instead of inherited descriptors.
+A shared video copy therefore works the same way on every platform, and the
+older whole-film method Windows used is deleted. Open: playback on a real
+Windows host. TrueHD artifact work stays Unix-only.
 
 ## 3. Decisions — changes from the 2026-08-29 plan are explicit
 

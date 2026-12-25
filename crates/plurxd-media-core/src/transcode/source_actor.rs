@@ -4,7 +4,6 @@ use crate::fragment_index_cluster::HeldSource as _;
 #[path = "source_actor/activity.rs"]
 mod activity;
 pub use activity::{SourceSharedActivity, SourceSharedKind};
-#[cfg(unix)]
 #[path = "source_actor/growing.rs"]
 mod growing;
 
@@ -20,18 +19,15 @@ fn refused_because<E: std::fmt::Display>(
     }
 }
 
-#[cfg(unix)]
 #[path = "source_actor/start_rehearsal.rs"]
 mod start_rehearsal;
-#[cfg(all(unix, any(test, feature = "test-support")))]
+#[cfg(any(test, feature = "test-support"))]
 pub use growing::{SourceCopyProductionFixture, SourceGrowingFixture};
-#[cfg(unix)]
 pub(crate) use growing::{
     SourceGrowingBacking, SourceGrowingPreparation, GROWING_LEASE_TIMEOUT_MS,
 };
-#[cfg(unix)]
 pub use start_rehearsal::{RehearsalCensus, StartRehearsalReport, StartRehearsalVerdict};
-#[cfg(all(unix, any(test, feature = "test-support")))]
+#[cfg(any(test, feature = "test-support"))]
 pub const GROWING_LEASE_TIMEOUT_MS_FOR_TEST: u32 = GROWING_LEASE_TIMEOUT_MS;
 
 /// A selected-caption window's own answer: still preparing (`Deadline`) or
@@ -51,9 +47,7 @@ fn subtitle_refusal(error: SourceWorkerError) -> LiveRefusal {
 #[derive(Clone)]
 enum SourceBacking {
     ImmutableVod,
-    #[cfg(unix)]
     Growing(Arc<SourceGrowingBacking>),
-    #[cfg(unix)]
     PreparingRange(Arc<SourceGrowingPreparation>),
 }
 
@@ -790,8 +784,11 @@ pub(super) struct SourceWorkerRegistry {
     entries: std::sync::Mutex<Vec<Arc<SourceViewerInner>>>,
     #[cfg(target_os = "linux")]
     direct_tasks: std::sync::Mutex<[Option<direct::SourceDirectRecord>; 8]>,
-    index_hooks: Arc<crate::fragindex::SourceIndexHookOwner>,
     probe_hooks: Arc<super::source_preparation::SourceProbeHookOwner>,
+    /// Reached by a growing copy that holds its copy permit and has spawned
+    /// nothing yet.
+    #[cfg(any(test, feature = "test-support"))]
+    copy_admitted: crate::seam_hooks::PauseSlot,
     pub(super) native_hooks: Arc<super::source_preparation::SourceProbeHookOwner>,
     #[cfg(any(test, feature = "test-support"))]
     processed_activity_hook: std::sync::Mutex<Option<SourceProcessedActivityHook>>,
@@ -858,19 +855,14 @@ struct SourceViewerPayload {
 }
 #[derive(Default)]
 struct SourcePreparationSettlements {
-    index: Option<crate::fragindex::SourceIndexSettlement>,
     probe: Option<super::source_preparation::SourceProbeSettlement>,
     processed: Option<super::source_preparation::SourceProcessedSettlement>,
 }
 impl SourcePreparationSettlements {
     fn matches(&self, assignment: &SourceDispatchAssignment) -> bool {
-        self.index
+        self.probe
             .as_ref()
             .is_none_or(|receipt| receipt.matches(assignment))
-            && self
-                .probe
-                .as_ref()
-                .is_none_or(|receipt| receipt.matches(assignment))
             && self
                 .processed
                 .as_ref()
@@ -1207,13 +1199,15 @@ mod unless_retired_tests {
 
 #[cfg(any(test, feature = "test-support"))]
 impl TranscodeManager {
-    /// Hold the Source's cold-index scan after its child spawns, so a test can
-    /// act while a start is mid-preparation.
-    pub fn pause_source_index_after_spawn(
+    /// Hold a Source copy once it is admitted, before its first producer, so
+    /// a test can act while a start is mid-preparation.
+    pub fn pause_source_copy_after_admission(
         &self,
         bound: Duration,
     ) -> Arc<crate::seam_hooks::AsyncPause> {
-        self.source_workers.index_hooks.pause_after_spawn_for(bound)
+        self.source_workers
+            .copy_admitted
+            .arm_for("source_copy_admitted", bound)
     }
     /// Source owners still holding a worker registry slot.
     pub fn source_worker_count(&self) -> usize {
@@ -1308,7 +1302,6 @@ impl SourceViewerActor {
             }
             current.backing.clone()
         };
-        #[cfg(unix)]
         match backing {
             SourceBacking::Growing(backing) => backing.retire(),
             SourceBacking::PreparingRange(preparing) => preparing.retire(),
@@ -1318,14 +1311,13 @@ impl SourceViewerActor {
     }
     /// Metadata retries have a real Body obligation but do not represent
     /// viewer media activity and therefore never touch the VOD idle clock.
-    #[cfg(unix)]
     pub(crate) fn growing_backing(&self) -> Option<Arc<SourceGrowingBacking>> {
         match &self.0.state.lock().expect("Source worker state").backing {
             SourceBacking::ImmutableVod | SourceBacking::PreparingRange(_) => None,
             SourceBacking::Growing(backing) => Some(Arc::clone(backing)),
         }
     }
-    #[cfg(all(unix, any(test, feature = "test-support")))]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn growing_fixture(&self) -> Option<SourceGrowingFixture> {
         self.growing_backing().map(SourceGrowingFixture)
     }
@@ -1363,13 +1355,9 @@ impl SourceViewerActor {
     /// unreadable without changing it.
     #[cfg(any(test, feature = "test-support"))]
     pub fn source_path_for_test(&self) -> std::path::PathBuf {
-        // A growing backing exists only on Unix.
-        #[cfg(unix)]
         let growing = self
             .growing_backing()
             .map(|backing| backing.file.path.clone());
-        #[cfg(not(unix))]
-        let growing = None;
         match (self.0.direct_file(), growing) {
             (Some(direct), _) => direct.path_for_test().to_path_buf(),
             (None, Some(path)) => path,
@@ -1469,7 +1457,7 @@ impl SourceViewerActor {
         answered
     }
     /// The growing deadline judgement, on this real owner.
-    #[cfg(all(unix, any(test, feature = "test-support")))]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn deadline_refusal_for_test(&self, stalled: bool) -> LiveRefusal {
         self.deadline_refusal(stalled)
     }
@@ -1584,7 +1572,6 @@ impl SourceViewerActor {
                 tracing::warn!(target: "plurxd::transcode", incarnation = %incarnation, check, error_class = ?refusal.error, transient = refusal.is_transient(), "Source start response refused");
             }
         };
-        #[cfg(unix)]
         if let Some(backing) = self.growing_backing() {
             guard.source = Some(
                 backing
@@ -1732,7 +1719,6 @@ impl SourceViewerActor {
         // production advanced. Any other resource waits on no production,
         // and its deadline says nothing about the producer.
         let segment = resource.kind().media_object();
-        #[cfg(unix)]
         let growing = match self.growing_backing().filter(|_| segment) {
             Some(backing) => {
                 let waited = backing.production.mark();
@@ -1741,12 +1727,8 @@ impl SourceViewerActor {
             None => None,
         };
         // A frozen VOD's segment wait has no progress signal here; its
-        // deadline ends the request as it always has. Only Unix has growing
-        // backings, so every other platform's Source is frozen.
-        #[cfg(unix)]
+        // deadline ends the request as it always has.
         let frozen = self.growing_backing().is_none();
-        #[cfg(not(unix))]
-        let frozen = true;
         let vod_segment = segment && !self.0.direct && frozen;
         let split_object = matches!(
             resource.kind(),
@@ -1761,7 +1743,6 @@ impl SourceViewerActor {
             Ok(joined) => {
                 joined.map_err(|_| LiveRefusal::terminal(SourceWorkerError::Unresolved))?
             }
-            #[cfg(unix)]
             Err(_) if growing.is_some() => {
                 let (backing, waited) = growing.expect("growing wait");
                 // Lock-free: the timed-out read may still hold the range.
@@ -1787,7 +1768,6 @@ impl SourceViewerActor {
         if self.0.direct {
             return Err(unsupported);
         }
-        #[cfg(unix)]
         if let Some(backing) = self.growing_backing() {
             return self
                 .open_growing_resource_owned(backing, resource, deadline)
@@ -1992,13 +1972,6 @@ impl SourceViewerActor {
                 if kind != SharingHlsResourceKind::Master && tracks.is_none() {
                     return Err(unsupported);
                 }
-                let probe = self
-                    .0
-                    .state
-                    .lock()
-                    .expect("Source copy presentation")
-                    .presentation_probe
-                    .clone();
                 let publication = if kind == SharingHlsResourceKind::Master {
                     manager.vod.playlist(&session_id).await
                 } else {
@@ -2018,7 +1991,7 @@ impl SourceViewerActor {
                 if tracks.is_some_and(|tracks| !tracks.matches(&self.0.assignment, &facts.file)) {
                     return Err(ended);
                 }
-                let (file, context) = source_native_presentation(facts, probe.as_deref());
+                let (file, context) = source_encoded_presentation(facts).ok_or(ended)?;
                 let payload = match (kind, tracks) {
                     (SharingHlsResourceKind::Master, tracks) => SourceResourcePayload::Playlist(
                         crate::transcode::playlist_text::source_native_master(
@@ -2593,210 +2566,6 @@ impl TranscodeManager {
         }
     }
 
-    /// Index cache bytes are inert evidence. Actual Source permission and the
-    /// held file fence surround the scan; first activation remains the atomic
-    /// authority gate. No ordinary index queue or anonymous demand is used.
-    async fn prepare_source_cold_index(
-        &self,
-        owner: &Arc<SourceViewerInner>,
-        prepared: &crate::transcode::source_playback::PreparedSourcePlayback,
-        source_node_id: &str,
-        deadline: Instant,
-        work: &mut Option<crate::fragindex::SourceIndexOperation>,
-    ) -> Result<(), SourceWorkerError> {
-        let file = prepared.file();
-        if !matches!(file.video_codec.as_deref(), Some("h264" | "hevc" | "h265")) {
-            // Existing warm indexes retain their established support policy.
-            return Ok(());
-        }
-        // A Dolby Vision copy (strip, preserve or the Profile 7 conversion)
-        // is indexed exactly as local indexes it: `index_pass` takes the
-        // Dolby Vision passes from the same options the copy is cut with.
-        let SessionKind::Copy {
-            preserve_dolby_vision,
-            convert_dolby_vision,
-            ..
-        } = prepared.request().kind
-        else {
-            return Err(SourceWorkerError::Unsupported);
-        };
-        let authority = owner.gate.current_preparation(&owner.assignment).await?;
-        // The index identity carries the census's retention decision, so it
-        // is measured first ([`crate::hevc_census::ensure_source_census`]).
-        Box::pin(crate::hevc_census::ensure_source_census(
-            self.store.as_ref(),
-            file,
-            // Unchanged here: this full-film preparation has no foreground
-            // request of its own before its index scan.
-            crate::hevc_census::CensusRead::Background,
-        ))
-        .await
-        .map_err(|_| SourceWorkerError::Unresolved)?;
-        let stored_probe = self
-            .store
-            .source_index_probe_evidence(&authority)
-            .await
-            .map_err(|_| SourceWorkerError::Unresolved)?;
-        if stored_probe
-            .as_ref()
-            .is_some_and(|probe| probe.len() > 1024 * 1024)
-        {
-            return Err(SourceWorkerError::Unsupported);
-        }
-        owner
-            .state
-            .lock()
-            .expect("Source copy presentation")
-            .presentation_probe
-            .clone_from(&stored_probe);
-        // Match Source VOD's exact recipe, including parameter-set promotion
-        // and retention. A plain-copy identity cannot stand in for either.
-        let video = self.source_copy_video_options(
-            file,
-            stored_probe.as_deref(),
-            preserve_dolby_vision,
-            convert_dolby_vision,
-        );
-        let identity = crate::fragindex::identity_for(file, video);
-        if self
-            .store
-            .fragment_index(file.id, &identity)
-            .await
-            .map_err(|_| SourceWorkerError::Unresolved)?
-            .is_some_and(|index| {
-                video.retains_hevc_parameter_sets()
-                    || index
-                        .promotion
-                        .hevc_configuration
-                        .as_ref()
-                        .is_none_or(|proof| !proof.refusal_needs_reanalysis())
-            })
-        {
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            return Err(SourceWorkerError::Deadline);
-        }
-        let permit = self.admit_source_copy(deadline).await?;
-        let source = crate::fragment_index_cluster::open_source_playback_fence(file, None)
-            .await
-            .map_err(|_| SourceWorkerError::Unavailable)?;
-        let object_version = source.object_version().to_owned();
-        let authority = owner.gate.current_preparation(&owner.assignment).await?;
-        let stored_probe = stored_probe.ok_or(SourceWorkerError::Unsupported)?;
-        authority
-            .validate_observation_freshness(crate::fragment_index_cluster::unix_ms())
-            .map_err(|_| SourceWorkerError::Unavailable)?;
-        *work = Some(
-            crate::fragindex::start_source_index(
-                file.clone(),
-                source,
-                stored_probe,
-                video,
-                self.runtime_cache.clone(),
-                deadline,
-                permit,
-                authority,
-                Arc::clone(&self.store),
-                Arc::clone(&self.source_workers.index_hooks),
-            )
-            .map_err(|_| SourceWorkerError::Unsupported)?,
-        );
-        let built = work
-            .as_ref()
-            .expect("Source index owner")
-            .outcome()
-            .await
-            .map_err(|_| SourceWorkerError::Unresolved)?;
-        if !built.source_unchanged {
-            return Err(SourceWorkerError::Unavailable);
-        }
-        let crate::fragindex::IndexOutcome::Built(mut index) = built.outcome else {
-            return Err(SourceWorkerError::Unavailable);
-        };
-        let fence =
-            crate::fragment_index_cluster::open_source_playback_fence(file, Some(&object_version))
-                .await
-                .map_err(|_| SourceWorkerError::Unavailable)?;
-        owner.gate.current_preparation(&owner.assignment).await?;
-        let refused_copy = if matches!(file.video_codec.as_deref(), Some("hevc" | "h265")) {
-            // This scan read the held local source, not a peer's index. Bind
-            // its original-header proof to the actual assigned physical node
-            // before VOD copy admission can rely on it.
-            if source_node_id.is_empty() || source_node_id != owner.assignment.owner_node_id() {
-                return Err(SourceWorkerError::Unavailable);
-            }
-            let proof = index
-                .promotion
-                .hevc_configuration
-                .as_mut()
-                .ok_or(SourceWorkerError::Unsupported)?;
-            proof.source_node_id = source_node_id.to_owned();
-            if !proof.current_on_node(&object_version, source_node_id) {
-                return Err(SourceWorkerError::Unsupported);
-            }
-            !video.retains_hevc_parameter_sets()
-                && !proof.permits_on_node(&object_version, source_node_id)
-        } else {
-            false
-        };
-        self.store
-            .put_fragment_index(file.id, &index)
-            .await
-            .map_err(|_| SourceWorkerError::Unresolved)?;
-        if !fence.unchanged().await {
-            return Err(SourceWorkerError::Unavailable);
-        }
-        owner.gate.current_preparation(&owner.assignment).await?;
-        if refused_copy {
-            return Err(SourceWorkerError::Unsupported);
-        }
-        Ok(())
-    }
-
-    /// The second prerequisite of a copy: evidence for the audio it copies
-    /// beside its video. It is inert node-local evidence like the index, so
-    /// the same Source permission surrounds its read. The pass belongs to no
-    /// start: one this start cannot wait out, or whose viewer leaves, completes
-    /// for the next one.
-    async fn prepare_source_copied_audio(
-        &self,
-        owner: &Arc<SourceViewerInner>,
-        prepared: &crate::transcode::source_playback::PreparedSourcePlayback,
-        deadline: Instant,
-    ) -> Result<(), (SourceWorkerError, Option<String>)> {
-        use crate::vodserve::copied_audio::EvidenceWait;
-        owner
-            .gate
-            .current_preparation(&owner.assignment)
-            .await
-            .map_err(|error| (error, None))?;
-        let retired = || {
-            owner
-                .state
-                .lock()
-                .expect("Source worker state")
-                .retirement_requested
-        };
-        let evidence =
-            self.vod
-                .prepare_source_copied_audio(prepared.request(), prepared.file(), deadline);
-        unless_retired(&owner.changed, retired, evidence)
-            .await
-            .ok_or((SourceWorkerError::Unavailable, None))?
-            .map_err(|refused| match refused {
-                EvidenceWait::Deadline => (SourceWorkerError::Deadline, None),
-                EvidenceWait::Source(why) => (SourceWorkerError::Unsupported, Some(why)),
-                EvidenceWait::Unavailable(why) => (SourceWorkerError::Unavailable, Some(why)),
-            })?;
-        owner
-            .gate
-            .current_preparation(&owner.assignment)
-            .await
-            .map(drop)
-            .map_err(|error| (error, None))
-    }
-
     /// The local VOD sessions that serve a sharing source viewer, each with
     /// the node that accepted the share when this node's start registry
     /// still records it. Without that node the Activity page claims no path.
@@ -3273,7 +3042,6 @@ impl TranscodeManager {
         prepared: crate::transcode::source_playback::PreparedSourcePlayback,
         deadline: Instant,
     ) {
-        #[cfg(unix)]
         if prepared.source_presentation()
             == Some(crate::transcode::source_playback::SourceCopyPresentation::BoundedRange)
             && !source_recipe_is_encoded(prepared.request())
@@ -3307,7 +3075,6 @@ impl TranscodeManager {
             None => None,
         };
         let mut reserved: Option<crate::vodserve::ReservedSourceVodRendition> = None;
-        let mut index_work = None;
         let mut probe_work = None;
         let mut processed_work = None;
         let mut processed_root = None;
@@ -3318,11 +3085,10 @@ impl TranscodeManager {
         // has not published at its next stage boundary: after the route
         // proof, after native tracks, after recipe preparation, and after
         // reservation. Each stage runs to its own end under the start's
-        // bounded budget, so a cold index the viewer left still completes
-        // and persists for the next play, and nothing is dropped mid-await:
-        // no custody registration, index write or file fence is abandoned
-        // half-done. The registry slot and copy permit are freed when the
-        // boundary is reached, by the ordinary settlement below.
+        // bounded budget, so nothing is dropped mid-await: no custody
+        // registration or file fence is abandoned half-done. The registry slot
+        // is freed when the boundary is reached, by the ordinary settlement
+        // below.
         let retirement_requested = || {
             owner
                 .state
@@ -3371,8 +3137,11 @@ impl TranscodeManager {
                     // The HTTP preparation refused these with typed reasons before
                     // factory admission; this owner rechecks the same prepared facts
                     // before admitting physical producer work.
+                    // Every copy is the growing owner's: this one only encodes.
                     startup_stage = "delivery_policy";
-                    if (!prepared.native_subtitles().0 && prepared.native_subtitles().1.is_some())
+                    if !source_recipe_is_encoded(prepared.request())
+                        || (!prepared.native_subtitles().0
+                            && prepared.native_subtitles().1.is_some())
                         || prepared.request().previous_session_id.is_some()
                         || prepared.request().reopen_reason.is_some()
                         || source_delivery_refusal(
@@ -3411,40 +3180,16 @@ impl TranscodeManager {
                         return Err(SourceWorkerError::Unavailable);
                     }
                     startup_stage = "recipe_preparation";
-                    let encoding = if source_recipe_is_encoded(prepared.request()) {
-                        Some(
-                            Box::pin(self.prepare_source_encoded_recipe(
-                                &owner,
-                                &prepared,
-                                deadline,
-                                &mut probe_work,
-                                &mut processed_work,
-                                &mut processed_root,
-                            ))
-                            .await?,
-                        )
-                    } else {
-                        Box::pin(self.prepare_source_cold_index(
-                            &owner,
-                            &prepared,
-                            &deps.node_id,
-                            deadline,
-                            &mut index_work,
-                        ))
-                        .await?;
-                        if retirement_requested() {
-                            return Err(SourceWorkerError::Unavailable);
-                        }
-                        startup_stage = "copied_audio_preparation";
-                        Box::pin(self.prepare_source_copied_audio(&owner, &prepared, deadline))
-                            .await
-                            .map_err(|(error, reason)| {
-                                startup_reason = reason;
-                                error
-                            })?;
-                        None
-                    };
-                    // The prepared recipe (and a cold index, persisted) is done;
+                    let encoding = Box::pin(self.prepare_source_encoded_recipe(
+                        &owner,
+                        &prepared,
+                        deadline,
+                        &mut probe_work,
+                        &mut processed_work,
+                        &mut processed_root,
+                    ))
+                    .await?;
+                    // The prepared recipe is done;
                     // a viewer who left during it is acted on before admission.
                     if retirement_requested() {
                         return Err(SourceWorkerError::Unavailable);
@@ -3455,8 +3200,6 @@ impl TranscodeManager {
                             &prepared,
                             &owner.assignment,
                             &settings,
-                            &self.admissions,
-                            self.store.as_ref(),
                             deadline,
                             encoding,
                             self.dv_strippable(),
@@ -3698,9 +3441,6 @@ impl TranscodeManager {
             // Readiness helpers have returned; join their independent owners
             // before dropping this preparation-only source charge. Materializer
             // generations have separate exact reaper-owned ledger tokens.
-            if let Some(work) = index_work.as_ref() {
-                let _ = work.settle().await;
-            }
             if let Some(work) = probe_work.as_ref() {
                 let _ = work.settle().await;
             }
@@ -3761,10 +3501,6 @@ impl TranscodeManager {
         // Deadline/cancellation never releases an admitted scan. The detached
         // scan owner settles its actual child/readers before Source SQL release.
         let mut preparations = SourcePreparationSettlements::default();
-        if let Some(work) = index_work.as_ref() {
-            work.cancel();
-            preparations.index = Some(work.settle().await);
-        }
         if let Some(work) = probe_work.as_ref() {
             work.cancel();
             preparations.probe = Some(work.settle().await);
@@ -3938,7 +3674,6 @@ impl TranscodeManager {
         preparations: &mut SourcePreparationSettlements,
     ) -> Result<(), SourceSettlementFault> {
         if physical.is_none() {
-            #[cfg(unix)]
             {
                 let backing = owner
                     .state
@@ -4054,7 +3789,6 @@ impl TranscodeManager {
             None
         };
         Self::wait_source_bodies(owner).await;
-        #[cfg(unix)]
         {
             let backing = owner
                 .state
@@ -4141,72 +3875,34 @@ pub fn source_delivery_refusal(
     None
 }
 
-fn source_native_presentation(
+/// What an encoded session's master and subtitle timelines declare. `None` for
+/// a session that is not an encode: a copy publishes its own (`growing`).
+fn source_encoded_presentation(
     facts: crate::vodserve::VodHlsFacts,
-    probe: Option<&str>,
-) -> (plurx_core::domain::MediaFile, HlsContext) {
-    if let Some(encoding) = facts.encoding.as_ref() {
-        let file = encoded_vod_presentation_file(
-            facts.file,
-            encoding.options.target_height,
-            encoding.delivered_output_grade(),
-            Some(encoding.plan.output_contract()),
-        );
-        let mut codecs = super::ladder::transcoded_hls_codecs_for_plan(&encoding.plan);
-        if file.audio_streams.is_empty() {
-            codecs.truncate(codecs.find(',').unwrap_or(codecs.len()));
-        }
-        let context = HlsContext {
-            codec_facts: Some(super::response::FrozenHlsCodecFacts::encoded(
-                &encoding.plan,
-            )),
-            bandwidth: encoding.plan.output_contract().output_bandwidth(),
-            file_id: file.id,
-            start_seconds: 0.0,
-            media_origin_seconds: 0.0,
-            film_zero_seconds: 0,
-            codecs,
-            supplemental_codecs: encoding.processed_dv_supplemental(),
-            frame_rate: Some(
-                f64::from(encoding.grid.numerator) / f64::from(encoding.grid.denominator),
-            ),
-        };
-        (file, context)
-    } else {
-        let (codecs, supplemental_codecs) = copied_hls_codecs(
-            &facts.file,
-            facts.audio_index,
-            CopySessionOptions {
-                transcode_audio: facts.aac,
-                preserve_dolby_vision: facts.preserve_dolby_vision,
-                convert_dolby_vision: facts.convert_dolby_vision,
-                dual_layer_as_copied: false,
-                hdr10plus_generated: false,
-            },
-            probe,
-        );
-        let codecs = super::ladder::audio_delivery_hls_codecs(
-            codecs,
-            facts
-                .audio_delivery
-                .as_ref()
-                .filter(|audio| audio.muxed_fmp4_copy_codec().is_some()),
-        );
-        let context = HlsContext {
-            codec_facts: Some(super::response::FrozenHlsCodecFacts::audio(
-                facts.audio_delivery.as_ref(),
-                !facts.file.audio_streams.is_empty(),
-                facts.aac,
-            )),
-            bandwidth: None,
-            file_id: facts.file.id,
-            start_seconds: 0.0,
-            media_origin_seconds: 0.0,
-            film_zero_seconds: 0,
-            codecs,
-            supplemental_codecs,
-            frame_rate: frozen_video_frame_rate(probe),
-        };
-        (facts.file, context)
+) -> Option<(plurx_core::domain::MediaFile, HlsContext)> {
+    let encoding = facts.encoding.as_ref()?;
+    let file = encoded_vod_presentation_file(
+        facts.file,
+        encoding.options.target_height,
+        encoding.delivered_output_grade(),
+        Some(encoding.plan.output_contract()),
+    );
+    let mut codecs = super::ladder::transcoded_hls_codecs_for_plan(&encoding.plan);
+    if file.audio_streams.is_empty() {
+        codecs.truncate(codecs.find(',').unwrap_or(codecs.len()));
     }
+    let context = HlsContext {
+        codec_facts: Some(super::response::FrozenHlsCodecFacts::encoded(
+            &encoding.plan,
+        )),
+        bandwidth: encoding.plan.output_contract().output_bandwidth(),
+        file_id: file.id,
+        start_seconds: 0.0,
+        media_origin_seconds: 0.0,
+        film_zero_seconds: 0,
+        codecs,
+        supplemental_codecs: encoding.processed_dv_supplemental(),
+        frame_rate: Some(f64::from(encoding.grid.numerator) / f64::from(encoding.grid.denominator)),
+    };
+    Some((file, context))
 }
