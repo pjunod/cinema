@@ -11,6 +11,11 @@ stage's select, shard, verdict and gate jobs, and the same kind of job in
 `ci.yml`, `effort-ci.yml` and the smaller workflows. For any agent (Claude,
 GPT, OpenRouter) or person.
 
+Most of these jobs now run in one-job VMs of the `ci-fleet-plurx-light-v1`
+label class, in the same image, without the swap option. A VM cannot reach
+npm or PyPI, so TypeScript and NumPy come from the image, and the preflights
+take the formal toolchain from the forge's package cache.
+
 The pinned digest was published from the current `ci` stage by `ci-image.yml`
 run 19525 on 2026-12-23, and its probe passed.
 
