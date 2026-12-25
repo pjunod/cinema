@@ -19,9 +19,10 @@ What it needs
               the server.
   Disk        Below 100 MB on the export, and the test binary (some hundred MB)
               on each client.
-  Time        About four hours for all six ways of mounting; the restarts take
+  Time        About five hours for all six ways of mounting; the restarts take
               most of it, because an NFSv4 server waits after each. One way of
-              mounting takes about 40 minutes. These are estimates.
+              mounting takes about 50 minutes, and its case library-removed
+              alone about 7. These are estimates.
 
 How to run it
   1. On Linux, for the clients' architecture:
@@ -42,6 +43,8 @@ How to run it
        /srv/dv-nfs-lab CLIENT(rw,sync,insecure,no_subtree_check,mountpoint)
      `mountpoint` exports nothing if that mount is missing. Create the marker
      after mounting; `lost+found` may stay. mkfs warns about dates after 2038.
+     The case library-removed is about films whose rows were deleted in the
+     middle of a publication, and needs nothing special.
   5. If this script was killed: scripts/dv-nfs-lab.py cleanup --lab LAB.json
      Not while another run uses the same lab. It ends the processes of this
      test on the clients, frozen ones too, unmounts our export from the
@@ -324,12 +327,12 @@ class Client:
 class Films:
     """One conversion in a folder of its own, read on the server."""
 
-    def __init__(self, lab, name):
+    def __init__(self, lab, name, **create):
         self.lab, self.name = lab, name
         self.base = f"{lab.root}/{name}"
         self.folder = f"{self.base}/library"
         lab.clients[0].host.run(f"mkdir -p {shlex.quote(lab.clients[0].path(self.folder))}")
-        lab.clients[0].do("create", self.folder)
+        lab.clients[0].do("create", self.folder, **create)
         files = self.files()
         self.original = files["movie.mkv"]["sha256"]
         self.replacement = next(facts["sha256"] for name, facts in files.items() if name.endswith("/replacement.mkv"))
@@ -337,6 +340,11 @@ class Films:
 
     def files(self):
         return self.lab.server_files(self.folder)
+
+    def folders(self):
+        """The folders in the library, which can be left without a file."""
+        command = f"find {shlex.quote(self.folder)} -mindepth 1 -type d"
+        return self.lab.server.run(command, root=not self.lab.simulate).split()
 
     def check(self, after):
         files = self.files()
@@ -875,18 +883,221 @@ def restarts(lab, films):
         film.finish(second, f"a restart at step {step}")
 
 
+def film_at_path(files):
+    return files.get("movie.mkv", {}).get("sha256")
+
+
+def found_after_stop(film, files):
+    """What the server has of a stopped publication, as far as it decides what
+    happens once the film's rows are gone."""
+    plain = [facts["inode"] for name, facts in files.items() if not Path(name).name.startswith(".plurx-")]
+    has_record = any(Path(name).name.startswith(".plurx-move.") for name in files)
+    found = set()
+    if film_at_path(files) is None:
+        found.add("away")
+    elif film_at_path(files) == film.replacement:
+        found.add("converted")
+    if has_record:
+        found.add("half moved" if len(set(plain)) < len(plain) else "recorded")
+    return found
+
+
+def settle(film, client, after):
+    """The passes for the record of a deleted film. It ends with the first
+    that settles it: nobody looks at the folder any more after that."""
+    for _ in range(3):
+        answer = client.do("settle", film.folder)
+        files = film.check(f"{after}, settled")
+        # A film that is in the way stays there, so another pass says the same.
+        if answer["settled"] or "a film is at its path already" in answer["why"]:
+            break
+    return answer, files
+
+
+def check_settled(film, before, answer, files, after, unaware=False):
+    """The film that was at the path, or the original if there was none. A node
+    that does not know yet that it lost its lease may still end its publication
+    or roll it back: then either film is there, and with the converted one the
+    original is in plain sight beside it or where it is reported."""
+    said = f"{film.name}: {after}: {answer}: left {json.dumps(files, indent=1)}"
+    expected = film_at_path(before) or film.original
+    if unaware and film_at_path(files) in (film.original, film.replacement):
+        expected = film_at_path(files)
+    require(film_at_path(files) == expected, f"WRONG FILM AT THE PATH: {said}")
+    if not answer["settled"]:
+        require(expected != film.original, f"not settled: {said}")
+        require("a film is at its path already" in answer["why"], f"another reason: {said}")
+        hidden = [facts["sha256"] for name, facts in files.items() if "/source.p7." in name]
+        require(film.original in hidden, f"the original is not where it was reported: {said}")
+        return
+    names = {"movie.mkv"} | ({"movie.mkv.p7.orig"} if expected != film.original else set())
+    require(set(files) == names, f"something is left: {said}")
+    require(not film.folders(), f"a folder is left: {said}: {film.folders()}")
+    if expected != film.original:
+        require(files["movie.mkv.p7.orig"]["sha256"] == film.original, f"wrong original: {said}")
+
+
+def library_removed(lab, films):
+    """The library is removed while the first client publishes, so only a record
+    of the lost conversion is left. The second client, whose cache is from
+    before, settles that: the film goes back to its path."""
+    first, second = lab.clients
+    seen, steps, moving = {}, [], []
+
+    def killed_at(step, keep, name="removed"):
+        film = films(f"{name}-{'kept' if keep else 'discarded'}-{step}", keep=keep)
+        second.look(film.folder)
+        answer = first.do("publish", film.folder, step=step, interrupt="kill")
+        return film, film.check(f"a kill at step {step}"), "at_step" in answer
+
+    def run(step, keep=True):
+        film, before, reached = killed_at(step, keep)
+        found = found_after_stop(film, before)
+        answer, files = settle(film, second, f"a kill at step {step}")
+        check_settled(film, before, answer, files, f"a kill at step {step}")
+        for what in found | ({"settled"} if answer["settled"] else {"reported"}):
+            seen[what, keep] = seen.get((what, keep), 0) + 1
+        if keep and found & {"away", "recorded", "half moved"}:
+            steps.append(step)
+            if found & {"away", "half moved"}:
+                moving.append(step)
+        return reached
+
+    every_step(run)
+    # Asked to delete it, a worker keeps it all the same where it moves by
+    # links. So this only repeats the steps where a film is under way.
+    for step in moving:
+        run(step, keep=False)
+    for keep, setting in ((True, "kept"), (False, "discarded")):
+        counts = [f"{what} {count}" for (what, kept), count in sorted(seen.items()) if kept == keep]
+        print(f"    original {setting}: {', '.join(counts)}")
+    missed = never_stopped_so(seen)
+    if missed:
+        raise NotProven(f"no publication was stopped so: {'; '.join(missed)}")
+
+    removed_and_thawed(lab, films, steps)
+    removed_and_replaced(lab, killed_at, steps)
+    removed_and_deleted(lab, films)
+
+
+def never_stopped_so(seen):
+    """What no stop has shown. `away`: no film at the path. `recorded`: a move
+    of which nothing was done, which is called off. `half moved`: a film with
+    its old name and its new one."""
+    wanted = [(what, True) for what in ("away", "recorded", "half moved", "converted", "settled", "reported")]
+    wanted += [(what, False) for what in ("away", "half moved")]
+    return [f"{what}, original {'kept' if keep else 'discarded'}" for what, keep in wanted if not seen.get((what, keep))]
+
+
+def removed_and_thawed(lab, films, steps):
+    """The first client goes on after its film was settled, or while it is: the
+    second one then stands still at one of its own steps. The first knows that
+    it has lost its lease, or does not know it yet."""
+    first, second = lab.clients
+    overlaps = {True: 0, False: 0}
+    for number, step in enumerate(steps):
+        # Every step both ways, and each way by turns with one and both at work.
+        for lost in (True, False):
+            overlap = lost == bool(number % 2)
+            after = f"a freeze at step {step}, {'lost' if lost else 'unaware'}, {'both' if overlap else 'one'} at work"
+            film = films(f"thawed-{step}-{lost}-{overlap}")
+            second.look(film.folder)
+            running = first.start("publish", film.folder, step=step, interrupt="stop", lost=lost)
+            pid = running.expect("at_step")["pid"]
+            before = film.check(after)
+
+            def go_on():
+                running.resume(pid)
+                while running.read() is not None:
+                    pass
+                running.end()
+                film.check(f"{after}, went on")
+
+            if overlap:
+                reached, answer = interrupted(film, second, number % 3, go_on, action="settle", may_end=True)
+                overlaps[lost] += reached
+                if not reached:
+                    go_on()
+                files = film.files()
+                if not answer["settled"]:
+                    answer, files = settle(film, second, after)
+            else:
+                answer, files = settle(film, second, after)
+                go_on()
+                if answer["settled"]:
+                    require(film.files() == files, f"{film.name}: {after}: changed after it was settled")
+                answer, files = (answer, files) if answer["settled"] else settle(film, second, after)
+            check_settled(film, before, answer, files, after, unaware=overlap and not lost)
+    print(f"    both at work: {overlaps[False]} times unaware, {overlaps[True]} times without its lease")
+    if not all(overlaps.values()):
+        raise NotProven("the two clients were never at work at once")
+
+
+def removed_and_replaced(lab, killed_at, steps):
+    """The second client has seen that the path is empty. Then the first one's
+    user puts another film there. It is never replaced, and once it is gone the
+    old one goes back."""
+    first, second = lab.clients
+    digest, proven = hashlib.sha256(NEWER).hexdigest(), 0
+    for step in steps:
+        film, before, _ = killed_at(step, False, "replaced")
+        if film_at_path(before) is not None:
+            continue
+        second.look(film.folder)
+        path = shlex.quote(first.path(film.folder) + "/movie.mkv")
+        first.host.run(f"printf %s {shlex.quote(NEWER.decode())} > {path}")
+        after = f"another film at the path after a kill at step {step}"
+        answer, files = settle(film, second, after)
+        require(film_at_path(files) == digest, f"{film.name}: THE NEWER FILM WAS REPLACED: {answer}")
+        require(not answer["settled"] and "a film is at its path already" in answer["why"], f"not reported: {answer}")
+        first.host.run(f"rm {path}")
+        answer, files = settle(film, second, f"{after}, and gone")
+        check_settled(film, before, answer, files, after)
+        proven += 1
+    print(f"    {proven} times another film at the path")
+    if not proven:
+        raise NotProven("the path was never empty for another film")
+
+
+def removed_and_deleted(lab, films):
+    """The user has deleted the film, before its move or after it. It stays
+    deleted. Hidden names of a film that had been moved are kept, as after a
+    commit, and nothing else."""
+    first, second = lab.clients
+    both = ["movie.mkv", "movie.mkv.p7.orig"]
+    for publishes, names in ((False, both[:1]), (True, both[:1]), (True, both)):
+        film = films(f"user-deleted-{publishes}-{len(names)}")
+        if publishes:
+            first.do("publish", film.folder)
+        second.look(film.folder)
+        gone = {film.files()[name]["sha256"] for name in names}
+        for name in names:
+            remove_name(lab, film, name, cleaning=False)
+        answer, files = settle(film, second, "the user deleted the film")
+        said = f"{film.name}: {answer}: left {json.dumps(files, indent=1)}"
+        require(answer["settled"], f"not settled: {said}")
+        require(not set(names) & set(files), f"A DELETED FILM CAME BACK: {said}")
+        require(all(name in files for name in both if publishes and name not in names), f"A FILM IS GONE: {said}")
+        kept = [facts["sha256"] for name, facts in files.items() if Path(name).name.startswith(".plurx-settled-")]
+        require(set(kept) <= gone, f"hidden names of another film are left: {said}")
+        others = {name for name in files if "/" in name and not Path(name).name.startswith(".plurx-settled-")}
+        require(all(name.endswith("/.plurx-dv-owner.json") for name in others) and bool(others) == bool(kept),
+                f"something is left: {said}")
+        require(kept or not film.folders(), f"a folder is left: {said}")
+
+
 CASES = {
     "refusal": refusal, "listings": listings, "one-tick": one_tick, "link-held": link_held,
     "link-counts": link_counts, "records": records, "killed": killed, "frozen": frozen, "parked-over": parked_over,
     "cleanup": cleanup, "library-name-removed": library_name_removed, "deleted": deleted,
     "lost-replies": lost_replies, "silly-renames": silly_renames, "other-owner": other_owner,
-    "restarts": restarts,
+    "library-removed": library_removed, "restarts": restarts,
 }
 
 
 def run_case(lab, mount, name):
     try:
-        CASES[name](lab, lambda film: Films(lab, f"{mount}-{film}"))
+        CASES[name](lab, lambda film, **create: Films(lab, f"{mount}-{film}", **create))
         return "passed", ""
     except Skipped as why:
         return "skipped", str(why)

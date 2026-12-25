@@ -3866,7 +3866,7 @@ file `.plurx-renewal-…` in it, also in the film's own. If a node stops in
 between, the file stays until this code next lists that folder, which may never
 happen; it can be deleted by hand. Upgrade every node first: an older one deletes
 the names kept aside. `scripts/dv-nfs-lab.py` tests this by hand on a real server
-and clients.
+and clients, also for a film whose library is removed in between.
 
 A stop between moving the film aside and publishing its replacement leaves no
 film at the path. The next pass moves it back first, then decides as above.
