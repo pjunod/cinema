@@ -299,7 +299,7 @@
         "anchor": "if tx.is_closed()",
         "scope": "item",
         "item": "fn spawn_walker_with_entry_hook",
-        "item_sha256": "5722585093d096fd0f1ce4129c0a698e08ba48dd762ad4d7486520ae3fb27ee7"
+        "item_sha256": "40ad3063176a636c16ac7a89cae5bcda5971bc9c17dcaa585e461b1ab80aca8c"
       },
       {
         "table": "36 blocking page send",
@@ -307,7 +307,7 @@
         "anchor": ".blocking_send(std::mem::replace(&mut page, next))",
         "scope": "item",
         "item": "fn spawn_walker_with_entry_hook",
-        "item_sha256": "5722585093d096fd0f1ce4129c0a698e08ba48dd762ad4d7486520ae3fb27ee7"
+        "item_sha256": "40ad3063176a636c16ac7a89cae5bcda5971bc9c17dcaa585e461b1ab80aca8c"
       },
       {
         "table": "37 scanner joins walker",

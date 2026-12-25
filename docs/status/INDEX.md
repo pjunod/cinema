@@ -1,9 +1,12 @@
 ## Older efforts — where each one now lives
 
-Sections older than those above moved verbatim on 2026-09-24, 2026-09-25, 2026-09-26, 2026-09-27, 2026-09-28, 2026-10-04, 2026-10-17, 2026-10-19, 2026-10-26, 2026-11-07, 2026-11-15, 2026-11-18, 2026-11-19, 2026-12-23 and 2026-12-24 into the status history of their subject folder. One row per section, newest first.
+Sections older than those above moved verbatim on 2026-09-24, 2026-09-25, 2026-09-26, 2026-09-27, 2026-09-28, 2026-10-04, 2026-10-17, 2026-10-19, 2026-10-26, 2026-11-07, 2026-11-15, 2026-11-18, 2026-11-19, 2026-12-23, 2026-12-24 and 2026-12-25 into the status history of their subject folder. One row per section, newest first.
 
 | First recorded | Effort | Now in |
 |---|---|---|
+| 2026-11-03 | Enhanced playback preparation and web recovery | [docs/streaming/STATUS-HISTORY.md](../streaming/STATUS-HISTORY.md) |
+| 2026-11-02 | Playback startup, Resume and native callbacks | [docs/streaming/STATUS-HISTORY.md](../streaming/STATUS-HISTORY.md) |
+| 2026-10-26 | CM29 analytic gamut reconstruction | [docs/streaming/STATUS-HISTORY.md](../streaming/STATUS-HISTORY.md) |
 | 2026-11-17 | Web prepared-switch ownership | [docs/clients/STATUS-HISTORY.md](../clients/STATUS-HISTORY.md) |
 | 2026-11-09 | Cinema uses the system renderer | [docs/clients/STATUS-HISTORY.md](../clients/STATUS-HISTORY.md) |
 | 2026-10-21 | Avatar Dolby Vision | [docs/clients/STATUS-HISTORY.md](../clients/STATUS-HISTORY.md) |
