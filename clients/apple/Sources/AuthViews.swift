@@ -35,10 +35,18 @@ struct PrimaryButton: View {
     var disabled: Bool = false
     let action: () -> Void
 
+    private var busyInk: Color {
+        #if os(tvOS)
+        return .white
+        #else
+        return Palette.accentInk
+        #endif
+    }
+
     var body: some View {
         Button(action: action) {
             ZStack {
-                if busy { ProgressView().tint(.white) }
+                if busy { ProgressView().tint(busyInk) }
                 Text(title).fontWeight(.semibold).opacity(busy ? 0 : 1)
             }
         }
@@ -108,6 +116,7 @@ struct ConnectView: View {
     @State private var url = ""
     @State private var showManual = false
     @State private var resolving: String?
+    @State private var expanded: Set<String> = []
     #if os(iOS)
     @State private var showQRScanner = false
     @State private var qrError: String?
@@ -125,31 +134,12 @@ struct ConnectView: View {
                 .padding(.vertical, 8)
             } else {
                 VStack(spacing: 10) {
-                    ForEach(discovery.servers) { server in
-                        Button { choose(server) } label: {
-                            HStack(spacing: 12) {
-                                Image(systemName: "externaldrive.connected.to.line.below")
-                                    .foregroundColor(Palette.accent)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(server.name).fontWeight(.semibold)
-                                    Text("Cinema server")
-                                        .font(.caption)
-                                        .foregroundColor(Palette.muted)
-                                }
-                                Spacer()
-                                if resolving == server.id {
-                                    ProgressView().tint(Palette.accent)
-                                } else {
-                                    Image(systemName: "chevron.right")
-                                        .foregroundColor(Palette.muted)
-                                }
-                            }
-                            .font(.system(.body, design: .monospaced))
-                            .padding(14)
-                            .background(Palette.surface, in: RoundedRectangle(cornerRadius: 10))
+                    ForEach(discovery.clusters) { cluster in
+                        serverRow(discovery.title(of: cluster), detail: "Cinema server",
+                                  icon: "externaldrive.connected.to.line.below", id: cluster.id) {
+                            choose(cluster)
                         }
-                        .buttonStyle(.plain)
-                        .disabled(model.busy || resolving != nil)
+                        if discovery.presentsNodes(cluster) { nodeRows(cluster) }
                     }
                 }
             }
@@ -221,6 +211,12 @@ struct ConnectView: View {
                 .buttonStyle(.plain)
                 .foregroundColor(Palette.muted)
         }
+        .task(id: discovery.clusters.map { "\($0.id)#\($0.nodes.count)" }) {
+            for cluster in discovery.clusters {
+                guard !Task.isCancelled else { return }
+                await model.describe(cluster)
+            }
+        }
         .onAppear {
             discovery.start()
             if url.isEmpty { url = model.origin }
@@ -245,18 +241,68 @@ struct ConnectView: View {
 
     private func connect() { Task { await model.connect(url) } }
 
-    private func choose(_ server: DiscoveredServer) {
-        resolving = server.id
-        Task {
-            do {
-                let origin = try await discovery.resolve(server)
-                resolving = nil
-                url = origin
-                await model.connect(origin)
-            } catch {
-                resolving = nil
-                model.authError = error.localizedDescription
+    /// One column of full-width buttons, so remote focus only moves up and down
+    /// whether or not a server's nodes are showing.
+    @ViewBuilder
+    private func nodeRows(_ cluster: DiscoveredCluster) -> some View {
+        let open = expanded.contains(cluster.id)
+        Button {
+            withAnimation {
+                if open { expanded.remove(cluster.id) } else { expanded.insert(cluster.id) }
             }
+            if !open { Task { await model.labelNodes(of: cluster) } }
+        } label: {
+            Label(open ? "Hide nodes" : "Choose a node", systemImage: open ? "chevron.up" : "chevron.down")
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 14)
+        }
+        .font(.system(.callout, design: .monospaced))
+        .buttonStyle(.plain)
+        .foregroundColor(Palette.muted)
+        .disabled(model.busy || resolving != nil)
+        if open {
+            ForEach(cluster.nodes) { node in
+                serverRow(discovery.label(of: node), detail: "Use only this node", icon: "pin", id: node.id) {
+                    choose(cluster, node: node)
+                }
+                .padding(.leading, 24)
+            }
+        }
+    }
+
+    private func serverRow(_ title: String, detail: String, icon: String, id: String,
+                           action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                Image(systemName: icon)
+                    .foregroundColor(Palette.accent)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).fontWeight(.semibold)
+                    Text(detail)
+                        .font(.caption)
+                        .foregroundColor(Palette.muted)
+                }
+                Spacer()
+                if resolving == id {
+                    ProgressView().tint(Palette.accent)
+                } else {
+                    Image(systemName: "chevron.right")
+                        .foregroundColor(Palette.muted)
+                }
+            }
+            .font(.system(.body, design: .monospaced))
+            .padding(14)
+            .background(Palette.surface, in: RoundedRectangle(cornerRadius: 10))
+        }
+        .buttonStyle(.plain)
+        .disabled(model.busy || resolving != nil)
+    }
+
+    private func choose(_ cluster: DiscoveredCluster, node: DiscoveredServer? = nil) {
+        resolving = node?.id ?? cluster.id
+        Task {
+            if let address = await model.connect(to: cluster, node: node) { url = address }
+            resolving = nil
         }
     }
 }

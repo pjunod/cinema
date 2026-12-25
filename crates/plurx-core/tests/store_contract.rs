@@ -595,6 +595,10 @@ const MEDIA_METHODS: &[&str] = &[
     "items_with_artwork_page",
     "artwork_filename_is_referenced",
     "referenced_artwork_filenames",
+    "title_logo",
+    "title_logo_candidates",
+    "put_title_logo",
+    "forget_title_logo",
     "items_missing_genres",
     "update_item_fields",
     "set_nfo_seeded",
@@ -24027,11 +24031,192 @@ fn contract_inventory_matches_every_store_method() {
     // the scrub preview sweep (E-DD5EFED2C1). Named in MEDIA_METHODS, covered
     // on both backends by video_files_page_newest_first_with_a_picture_and_a_length.
     // No new trait or supertrait of `Store`.
-    assert_eq!(declared.len(), 706, "review the Store method count");
+    // 706 -> 710: title logos on `MediaStore`: `title_logo` reads a title's
+    // logo for its current TMDB id, `title_logo_candidates` pages the titles
+    // TMDB has not been asked about, `put_title_logo` records an answer fenced
+    // to that id, and `forget_title_logo` drops one whose file is gone. Named
+    // in MEDIA_METHODS, covered on both backends by
+    // title_logos_follow_the_current_match_and_are_asked_once. No new trait or
+    // supertrait of `Store`.
+    assert_eq!(declared.len(), 710, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
     );
+}
+
+#[tokio::test]
+async fn title_logos_follow_the_current_match_and_are_asked_once() {
+    use plurx_core::store::title_logos::{
+        TitleLogoCandidate, TitleLogoOutcome, ABSENT_RETRY_SECS, FAILED_RETRY_SECS,
+    };
+    for_each_backend(|store, backend| async move {
+        let library = store
+            .create_library(&NewLibrary {
+                name: "Logos".into(),
+                kind: LibraryKind::Movies,
+                paths: vec!["/logos".into()],
+                anime: false,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: library: {error}"));
+        let add = |title: &'static str| {
+            let store = Arc::clone(&store);
+            async move {
+                store
+                    .insert_item(&NewItem {
+                        library_id: library.id,
+                        kind: ItemKind::Movie,
+                        parent_id: None,
+                        title: title.into(),
+                        year: Some(2026),
+                        season_number: None,
+                        episode_number: None,
+                    })
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: item: {error}"))
+            }
+        };
+        let matched = |item: i64, tmdb_id: i64| {
+            let store = Arc::clone(&store);
+            async move {
+                store
+                    .apply_metadata(
+                        item,
+                        &MetadataPatch {
+                            tmdb_id: Some(tmdb_id),
+                            enriched: true,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: match: {error}"));
+            }
+        };
+        let due = |now: i64, limit: i64| {
+            let store = Arc::clone(&store);
+            async move {
+                store
+                    .title_logo_candidates(now, limit)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: candidates: {error}"))
+            }
+        };
+        let ids =
+            |rows: &[TitleLogoCandidate]| rows.iter().map(|row| row.item_id).collect::<Vec<_>>();
+        let put = |candidate: TitleLogoCandidate, outcome: TitleLogoOutcome, now: i64| {
+            let store = Arc::clone(&store);
+            async move {
+                store
+                    .put_title_logo(&candidate, &outcome, now)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: put: {error}"))
+            }
+        };
+
+        let older = add("Older").await;
+        let newer = add("Newer").await;
+        add("Never matched").await;
+        matched(older, 10).await;
+        matched(newer, 20).await;
+
+        // Everything already enriched is waiting, newest first and bounded.
+        let candidates = due(0, 10).await;
+        assert_eq!(ids(&candidates), vec![newer, older], "{backend}");
+        assert_eq!(ids(&due(0, 1).await), vec![newer], "{backend}");
+        assert_eq!(candidates[1].tmdb_id, 10, "{backend}");
+        assert_eq!(candidates[1].kind, ItemKind::Movie, "{backend}");
+        assert_eq!(store.title_logo(older).await.expect("read"), None);
+
+        let file = "1-logo-c0123456789abcdef.png";
+        let stored = || TitleLogoOutcome::Stored(file.to_owned());
+        assert!(put(candidates[1].clone(), stored(), 100).await, "{backend}");
+        assert!(
+            put(candidates[0].clone(), TitleLogoOutcome::Absent, 100).await,
+            "{backend}"
+        );
+        assert_eq!(
+            store.title_logo(older).await.expect("read").as_deref(),
+            Some(file),
+            "{backend}"
+        );
+        assert_eq!(store.title_logo(newer).await.expect("read"), None);
+        assert!(due(100, 10).await.is_empty(), "{backend}: both answered");
+        assert_eq!(
+            ids(&due(100 + ABSENT_RETRY_SECS, 10).await),
+            vec![newer],
+            "{backend}: a stored logo is settled, an absent one is asked again"
+        );
+
+        // The artwork cleanup and the cluster copy both see the file, though
+        // the item has no poster.
+        assert!(store
+            .artwork_filename_is_referenced(file)
+            .await
+            .expect("referenced"));
+        assert_eq!(
+            store
+                .referenced_artwork_filenames(&[file.to_owned(), "2-logo-c0.png".to_owned()])
+                .await
+                .expect("batch"),
+            vec![file.to_owned()],
+            "{backend}"
+        );
+        for inventory in [
+            store.items_with_artwork().await.expect("inventory"),
+            store.items_with_artwork_page(0, 10).await.expect("page"),
+        ] {
+            assert_eq!(inventory.len(), 1, "{backend}");
+            assert_eq!(inventory[0].id, older, "{backend}");
+            assert_eq!(inventory[0].logo_path.as_deref(), Some(file), "{backend}");
+        }
+
+        // A failed refresh keeps the logo and comes back a day later.
+        assert!(put(candidates[1].clone(), TitleLogoOutcome::Failed, 200).await);
+        assert_eq!(
+            store.title_logo(older).await.expect("read").as_deref(),
+            Some(file),
+            "{backend}"
+        );
+        assert_eq!(
+            ids(&due(200 + FAILED_RETRY_SECS, 10).await),
+            vec![older],
+            "{backend}"
+        );
+
+        // Rematched, by any node: the old logo is not the new title's, its file
+        // is no longer referenced, a late answer for the old match is refused,
+        // and a failure for the new one does not resurrect the file.
+        matched(older, 11).await;
+        assert_eq!(store.title_logo(older).await.expect("read"), None);
+        assert!(!store
+            .artwork_filename_is_referenced(file)
+            .await
+            .expect("referenced"));
+        assert!(store
+            .items_with_artwork_page(0, 10)
+            .await
+            .expect("page")
+            .is_empty());
+        assert!(
+            !put(candidates[1].clone(), stored(), 300).await,
+            "{backend}: answer for the previous match"
+        );
+        let again = due(300, 10).await;
+        assert_eq!(ids(&again), vec![older], "{backend}");
+        assert!(put(again[0].clone(), TitleLogoOutcome::Failed, 300).await);
+        assert_eq!(store.title_logo(older).await.expect("read"), None);
+
+        // A logo no node holds is forgotten by its exact name, then asked again.
+        assert!(put(again[0].clone(), stored(), 400).await, "{backend}");
+        assert!(!store
+            .forget_title_logo(older, "other.png")
+            .await
+            .expect("cas"));
+        assert!(store.forget_title_logo(older, file).await.expect("forget"));
+        assert_eq!(ids(&due(400, 10).await), vec![older], "{backend}");
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -47731,6 +47916,302 @@ async fn hevc_full_attestation_survives_sampled_memos_on_every_backend() {
             .await
             .expect(backend)
             .is_some());
+    })
+    .await;
+}
+
+/// One node at a time reads a film for its fragment-index requests: a second
+/// node takes its next film, a viewer is not held, and the film is free once
+/// the readings end.
+#[tokio::test]
+async fn one_node_at_a_time_reads_a_film_for_analysis_on_every_backend() {
+    for_each_backend(|store, backend| async move {
+        // Two libraries, so the storage readers never decide these claims.
+        let (_, shared) = seed_file(&store, "turn-shared").await;
+        let (_, other) = seed_file(&store, "turn-other").await;
+        let (_, sampled) = seed_file(&store, "turn-sampled").await;
+        let (_, raced) = seed_file(&store, "turn-raced").await;
+        let request = |node: &str, file_id: i64, at: i64| NewAnalysisRequest {
+            request_id: format!("turn-{node}-{file_id}"),
+            file_id,
+            source_size: 10_000,
+            source_mtime: 1,
+            component: "fragment_index".into(),
+            pipeline_version: "b".repeat(64),
+            video_identity: String::new(),
+            requested_generation: format!("turn-{node}-{file_id}"),
+            priority: "normal".into(),
+            trigger: "background".into(),
+            force_rebuild: false,
+            target_node_id: node.into(),
+            not_before_ms: at,
+            created_at_ms: at,
+        };
+        for (name, file_id, codec) in [
+            ("turn-shared", shared, "hevc"),
+            ("turn-other", other, "hevc"),
+            ("turn-sampled", sampled, "h264"),
+            ("turn-raced", raced, "hevc"),
+        ] {
+            let item = store
+                .get_file(file_id)
+                .await
+                .expect(backend)
+                .expect("file")
+                .item_id;
+            let again = store
+                .upsert_file(
+                    item,
+                    &format!("/{name}/movie.mkv"),
+                    10_000,
+                    1,
+                    &ProbeResult {
+                        duration_ms: Some(7_200_000),
+                        container: Some("mkv".into()),
+                        video_codec: Some(codec.into()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect(backend);
+            assert_eq!(again, file_id, "{backend}");
+        }
+        let mut waiting = None;
+        for (node, file_id, at) in [
+            ("node-a", shared, 1),
+            ("node-b", shared, 2),
+            ("node-b", other, 3),
+            ("node-c", shared, 4),
+        ] {
+            let row = store
+                .enqueue_analysis_request(&request(node, file_id, at))
+                .await
+                .expect(backend);
+            if node == "node-c" {
+                waiting = Some(row);
+            }
+        }
+        let waiting = waiting.expect("node-c request");
+        let first = store
+            .claim_analysis_request("node-a", 10, 30_010)
+            .await
+            .expect(backend)
+            .expect("the first reader");
+        assert_eq!(first.file_id, shared, "{backend}");
+        let next = store
+            .claim_analysis_request("node-b", 11, 30_011)
+            .await
+            .expect(backend)
+            .expect("another film");
+        assert_eq!(next.file_id, other, "{backend}: skips the film being read");
+        assert!(
+            store
+                .claim_analysis_request("node-c", 12, 30_012)
+                .await
+                .expect(backend)
+                .is_none(),
+            "{backend}: node-c has only the film being read"
+        );
+        let held = store
+            .analysis_preparation_observation(&waiting.request_id, 12)
+            .await
+            .expect(backend)
+            .expect("observation");
+        assert!(held.film_being_read, "{backend}: the wait names its cause");
+        assert!(store
+            .join_analysis_viewer(AnalysisViewerInterest {
+                analysis_request_id: waiting.request_id.clone(),
+                requested_generation: waiting.requested_generation.clone(),
+                pipeline_version: waiting.pipeline_version.clone(),
+                video_identity: waiting.video_identity.clone(),
+                target_node_id: waiting.target_node_id.clone(),
+                principal: plurx_core::playback_principal::PlaybackPrincipal::LocalUser {
+                    user_id: 1,
+                },
+                playback_id: "turn-viewer".into(),
+                now_ms: 13,
+            })
+            .await
+            .expect(backend));
+        let viewed = store
+            .claim_analysis_request("node-c", 14, 30_014)
+            .await
+            .expect(backend)
+            .expect("a viewer does not wait for another node's reading");
+        assert_eq!(viewed.request_id, waiting.request_id, "{backend}");
+
+        // node-b's turn at the shared film comes when both readings end.
+        assert!(store
+            .retry_analysis_request(&viewed, "foreground_preempted", 15, 500_000, false)
+            .await
+            .expect(backend));
+        assert!(
+            store
+                .claim_analysis_request("node-b", 16, 30_016)
+                .await
+                .expect(backend)
+                .is_none(),
+            "{backend}: node-a still reads"
+        );
+        assert!(store
+            .retry_analysis_request(&first, "foreground_preempted", 17, 500_000, false)
+            .await
+            .expect(backend));
+        let turn = store
+            .claim_analysis_request("node-b", 18, 400_000)
+            .await
+            .expect(backend)
+            .expect("the film is free");
+        assert_eq!(turn.file_id, shared, "{backend}");
+
+        // From here the returned readings' source slots have run out too, so
+        // only the turn can refuse node-d.
+        let later = store
+            .enqueue_analysis_request(&request("node-d", shared, 5))
+            .await
+            .expect(backend);
+        assert!(store
+            .claim_analysis_request("node-d", 100_000, 130_000)
+            .await
+            .expect(backend)
+            .is_none());
+        assert!(
+            !store
+                .analysis_preparation_observation(&later.request_id, 400_000)
+                .await
+                .expect(backend)
+                .expect("observation")
+                .film_being_read,
+            "{backend}: node-b's lease has run out"
+        );
+        // Once a whole-file digest is on record there is nothing to wait for.
+        store
+            .record_fragment_index_source(&plurx_core::store::FragmentIndexSourceObservation {
+                node_id: "node-a".into(),
+                file_id: shared,
+                object_version: "hevc-full-v1:s1:1:2:3:4:5:6:7".into(),
+                source_size: 10_000,
+                source_mtime: 1,
+                source_sha256: "a".repeat(64),
+                observed_at_ms: 100_001,
+            })
+            .await
+            .expect(backend);
+        let known = store
+            .claim_analysis_request("node-d", 100_002, 130_002)
+            .await
+            .expect(backend)
+            .expect("a recorded digest ends the wait");
+        assert_eq!(known.file_id, shared, "{backend}");
+
+        // A sampled file is each node's own short read.
+        for (node, at) in [("node-e", 40), ("node-f", 41)] {
+            store
+                .enqueue_analysis_request(&request(node, sampled, at))
+                .await
+                .expect(backend);
+            assert!(
+                store
+                    .claim_analysis_request(node, 100_042, 130_042)
+                    .await
+                    .expect(backend)
+                    .is_some(),
+                "{backend}: {node} reads its own sample"
+            );
+        }
+
+        // Two nodes claiming one film together: the fenced claim settles it.
+        for node in ["node-g", "node-h"] {
+            store
+                .enqueue_analysis_request(&request(node, raced, 50))
+                .await
+                .expect(backend);
+        }
+        let (left, right) = tokio::join!(
+            store.claim_analysis_request("node-g", 100_051, 130_051),
+            store.claim_analysis_request("node-h", 100_051, 130_051),
+        );
+        assert_eq!(
+            usize::from(left.expect(backend).is_some())
+                + usize::from(right.expect(backend).is_some()),
+            1,
+            "{backend}: one reader"
+        );
+    })
+    .await;
+}
+
+/// Peers' whole-file digests: other nodes only, this file only, the full
+/// regime only, newest first. The replicated answer is a local read, so the
+/// expected rows are waited for.
+#[tokio::test]
+async fn peer_source_digests_list_other_nodes_full_reads_on_every_backend() {
+    for_each_backend(|store, backend| async move {
+        let row = |node: &str, file_id: i64, version: &str, at: i64| {
+            plurx_core::store::FragmentIndexSourceObservation {
+                node_id: node.into(),
+                file_id,
+                object_version: version.into(),
+                source_size: 100,
+                source_mtime: 1,
+                source_sha256: "a".repeat(64),
+                observed_at_ms: at,
+            }
+        };
+        let expected = [
+            row("peer-c", 41, "hevc-full-v1:s1:c", 30),
+            row("peer-a", 41, "hevc-full-v1:s1:a", 20),
+            row("peer-b", 41, "hevc-full-v1:s1:b", 20),
+        ];
+        for observation in [
+            row("asker", 41, "hevc-full-v1:s1:own", 90),
+            row("peer-sampled", 41, "s1:d", 80),
+            row("peer-other-file", 42, "hevc-full-v1:s1:e", 70),
+        ]
+        .iter()
+        .chain(&expected)
+        {
+            store
+                .record_fragment_index_source(observation)
+                .await
+                .expect(backend);
+        }
+        let mut found = Vec::new();
+        for _ in 0..200 {
+            found = store
+                .fragment_index_peer_sources("asker", 41)
+                .await
+                .expect(backend);
+            if found.len() >= expected.len() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(found, expected, "{backend}");
+        for index in 0..20 {
+            store
+                .record_fragment_index_source(&row(
+                    &format!("many-{index:02}"),
+                    43,
+                    "hevc-full-v1:s1:m",
+                    index,
+                ))
+                .await
+                .expect(backend);
+        }
+        let mut newest = Vec::new();
+        for _ in 0..200 {
+            newest = store
+                .fragment_index_peer_sources("asker", 43)
+                .await
+                .expect(backend);
+            if newest.first().is_some_and(|row| row.node_id == "many-19") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(newest.len(), 16, "{backend}");
+        assert_eq!(newest[15].node_id, "many-04", "{backend}");
     })
     .await;
 }

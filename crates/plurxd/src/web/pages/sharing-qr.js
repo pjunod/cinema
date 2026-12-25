@@ -31,8 +31,11 @@ function sharingQRFinish(job,text,error=""){
 function sharingQRMatrix(text){
   sharingInvitation(text);
   const bytes=new TextEncoder().encode(text);
-  if(bytes.length>2331)throw new Error("This invitation is too large for one QR code. Expand Invitation text and copy it instead.");
-  return qrcodegen.QrCode.encodeBinary(Array.from(bytes),qrcodegen.QrCode.Ecc.MEDIUM);
+  // Version 40 holds 2331 bytes at M correction and 2953 at L. An invitation
+  // for four serving nodes needs the extra room; smaller ones keep M.
+  if(bytes.length>2953)throw new Error("This invitation is too large for one QR code. Copy the invitation text and send it to the other owner instead.");
+  const {LOW,MEDIUM}=qrcodegen.QrCode.Ecc;
+  return qrcodegen.QrCode.encodeBinary(Array.from(bytes),bytes.length>2331?LOW:MEDIUM);
 }
 function sharingQRCanvas(text){
   const qr=sharingQRMatrix(text),scale=Math.max(4,Math.floor(1024/(qr.size+8))),canvas=document.createElement("canvas");
@@ -51,7 +54,7 @@ function sharingQRImage(invitation){
 }
 function sharingQRResultHTML(s){
   const invitation=s.invitation,image=sharingQRImage(invitation);
-  return `<section id="sharing-invitation-result" class="sharing-invitation" tabindex="-1"><h4>Invitation created</h4><p role="status">Your invitation is ready.</p><p>Send this QR code to the other owner. On their Cinema they open Settings → Sharing → Accept invitation and scan or upload it.</p>${image?`<img class="sharing-qr-image" src="${image}" alt="Cinema sharing invitation QR code"><p>${sharingButton("Save QR code","sharingQRExport(false)",s.busy)} ${typeof navigator!=="undefined"&&navigator.share?sharingButton("Share QR code","sharingQRExport(true)",s.busy):""}</p>`:`<p role="status">${esc(invitation.qrError)}</p>`}<p>This QR code contains a secret invitation. Share it only with the intended Cinema owner. The secret is cleared here when you leave Sharing; saved copies remain on your device.</p><details id="sharing-invitation-details"${!image||s.invitationTextOpen?" open":""}><summary>Invitation text</summary><textarea id="sharing-invitation-text" aria-label="Invitation to copy" readonly autocomplete="off" spellcheck="false" onfocus="this.select()">${esc(invitation.invitation)}</textarea>${sharingButton("Copy invitation","sharingCopyInvitation()",s.busy)}</details><p role="status" aria-live="polite">${esc(s.invitationCopyNotice||"")}</p><div class="sx-panelfoot">${sharingButton("Done","sharingClearInvitation()",s.busy)}${sharingButton("Revoke invitation","sharingCancelInvitation()",s.busy,"danger sm")}</div></section>`;
+  return `<section id="sharing-invitation-result" class="sharing-invitation" tabindex="-1"><h4>Invitation created</h4><p role="status">Your invitation is ready.</p>${image?`<p>Send this QR code to the other owner. On their Cinema they open Settings → Sharing → Accept invitation and scan or upload it.</p><img class="sharing-qr-image${invitation.invitation.length>1300?" dense":""}" src="${image}" alt="Cinema sharing invitation QR code"><p>${sharingButton("Save QR code","sharingQRExport(false)",s.busy)} ${typeof navigator!=="undefined"&&navigator.share?sharingButton("Share QR code","sharingQRExport(true)",s.busy):""}</p>`:`<p role="status">${esc(invitation.qrError)}</p>`}<p>${image?"This QR code":"This text"} contains a secret invitation. Share it only with the intended Cinema owner. The secret is cleared here when you leave Sharing; saved copies remain on your device.</p><details id="sharing-invitation-details"${!image||s.invitationTextOpen?" open":""}><summary>Invitation text</summary><textarea id="sharing-invitation-text" aria-label="Invitation to copy" readonly autocomplete="off" spellcheck="false" onfocus="this.select()">${esc(invitation.invitation)}</textarea>${sharingButton("Copy invitation","sharingCopyInvitation()",s.busy)}</details><p role="status" aria-live="polite">${esc(s.invitationCopyNotice||"")}</p><div class="sx-panelfoot">${sharingButton("Done","sharingClearInvitation()",s.busy)}${sharingButton("Revoke invitation","sharingCancelInvitation()",s.busy,"danger sm")}</div></section>`;
 }
 async function sharingQRExport(share){
   const s=SHARING_MANAGEMENT,invitation=s?.invitation;if(!invitation||s.busy||!sharingCurrent(s.capture))return;

@@ -7596,7 +7596,8 @@ fn split_preference_keeps_muxed_source_audio_a_split_cannot_carry() {
         // No split rendition carries DTS.
         ("h264", "dts", NoDolbyVision, true, false),
         // The prepared TrueHD rendition carries the same source bytes, for a
-        // client that admits it.
+        // client that admits it. Only the media owner knows whether it is
+        // ready, so the request offers the split and the muxed copy.
         ("h264", "truehd", NoDolbyVision, true, true),
         ("h264", "truehd", NoDolbyVision, false, false),
         // The split copy of a Dolby Vision base layer can have its picture
@@ -7687,7 +7688,9 @@ fn split_preference_keeps_muxed_source_audio_a_split_cannot_carry() {
             "{case}"
         );
         assert_eq!(split.split_audio, stays_split, "{case}");
-        if stays_split {
+        if stays_split && video == "h264" {
+            assert_offers_split_and_muxed_copy(&source, &muxed, split, &case);
+        } else if stays_split {
             assert!(split
                 .audio_claim
                 .as_ref()
@@ -7701,6 +7704,68 @@ fn split_preference_keeps_muxed_source_audio_a_split_cannot_carry() {
             assert_eq!(split.vod_copy_layout, None, "{case}");
         }
     }
+}
+
+/// A request that offers both presentations never resolves an encode, and the
+/// owner's answer leaves exactly the recipe of a request for that one alone.
+fn assert_offers_split_and_muxed_copy(
+    source: &MediaFile,
+    muxed: &crate::transcode::SessionRequest,
+    both: crate::transcode::SessionRequest,
+    case: &str,
+) {
+    use crate::transcode::{VodCopyLayout, VodSoundtrackIdentity, VodSplitVideoIdentity};
+    use plurx_core::playback::audio::AudioClaim;
+
+    assert_eq!(both.vod_copy_layout, Some(VodCopyLayout::PendingV1));
+    assert_eq!(both.audio_claim, muxed.audio_claim, "{case}");
+    assert_eq!(both.audio_delivery, muxed.audio_delivery, "{case}");
+    assert_eq!(both.kind, muxed.kind, "{case}");
+
+    // The owner fell back: an ordinary muxed session.
+    let mut fallback = both.clone();
+    assert!(fallback.seal_vod_copy_layout(Some(VodCopyLayout::Muxed), true));
+    settle_issued_split_audio(Some(source), &mut fallback);
+    assert!(!fallback.split_audio, "{case}");
+    assert_eq!(fallback.audio_claim, muxed.audio_claim, "{case}");
+    assert_eq!(fallback.audio_delivery, muxed.audio_delivery, "{case}");
+
+    // The owner issued the split: the recipe a split-only request leaves.
+    let mut issued = both.clone();
+    assert!(issued.seal_vod_copy_layout(
+        Some(VodCopyLayout::SplitV1 {
+            video: VodSplitVideoIdentity {
+                rendition_id: "a".repeat(64),
+                index_key: None,
+            },
+            soundtracks: vec![VodSoundtrackIdentity {
+                source_index: 1,
+                rendition_id: "b".repeat(64),
+                init_id: "c".repeat(64),
+                source_copy: true,
+                prepared_truehd: Some(format!("thd1:{}:{}", "d".repeat(64), "e".repeat(64))),
+            }],
+        }),
+        true,
+    ));
+    settle_issued_split_audio(Some(source), &mut issued);
+    let mut split_only = both.clone();
+    split_only.audio_claim = split_only
+        .audio_claim
+        .and_then(AudioClaim::without_muxed_copy);
+    reconcile_request_audio(Some(source), &mut split_only);
+    assert!(issued.split_audio, "{case}");
+    assert!(issued.audio_claim.is_some(), "{case}");
+    assert_eq!(issued.audio_claim, split_only.audio_claim, "{case}");
+    assert_eq!(issued.audio_delivery, split_only.audio_delivery, "{case}");
+    assert_eq!(issued.kind, split_only.kind, "{case}");
+
+    // Without a private split attempt nothing could fall back to the copy.
+    let mut unnegotiated = both;
+    unnegotiated.vod_copy_layout = None;
+    unnegotiated.retire_split_without_muxed_fallback();
+    assert!(!unnegotiated.split_audio, "{case}");
+    assert_eq!(unnegotiated.audio_delivery, muxed.audio_delivery, "{case}");
 }
 
 /// The create path takes the saved choice from the planning snapshot it

@@ -14,6 +14,8 @@ final class TVNavigationServer: @unchecked Sendable {
     private let homeTitles: Bool
     private let activeDvrRecording: Bool
     private let guideChannelCount: Int
+    private let titleBackdrop: Bool
+    private let titleLogo: Bool
     private var failHome = false
     private var failConnection = false
     func setHomeFailure(_ value: Bool) { queue.sync { failHome = value } }
@@ -30,7 +32,7 @@ final class TVNavigationServer: @unchecked Sendable {
 
     func requestCount(_ path: String) -> Int { queue.sync { requestCounts[path, default: 0] } }
 
-    init(itemCount: Int = 416, includeShows: Bool = false, failSearch: Bool = false, playableTitles: Bool = false, playableShared: Bool = false, homeTitles: Bool = false, guideChannelCount: Int = 2, activeDvrRecording: Bool = false) throws {
+    init(itemCount: Int = 416, includeShows: Bool = false, failSearch: Bool = false, playableTitles: Bool = false, playableShared: Bool = false, homeTitles: Bool = false, guideChannelCount: Int = 2, activeDvrRecording: Bool = false, titleBackdrop: Bool = false, titleLogo: Bool = false) throws {
         self.itemCount = itemCount
         self.includeShows = includeShows
         self.failSearch = failSearch
@@ -38,6 +40,8 @@ final class TVNavigationServer: @unchecked Sendable {
         self.playableShared = playableShared
         self.homeTitles = homeTitles
         self.guideChannelCount = guideChannelCount
+        self.titleBackdrop = titleBackdrop
+        self.titleLogo = titleLogo
         self.activeDvrRecording = activeDvrRecording
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
@@ -94,6 +98,15 @@ final class TVNavigationServer: @unchecked Sendable {
             self.requestCounts[String(request.prefix(while: { $0 != " " })) + " " + plainPath, default: 0] += 1
             if plainPath == "/fixture.mp4" || plainPath == sharedBase + "/direct" {
                 self.serveVideo(connection, headers: headers)
+                return
+            }
+            if plainPath == "/api/v1/images/title-logo.png" || plainPath == "/api/v1/images/title-backdrop.png" {
+                let name = String(plainPath.split(separator: "/").last!.dropLast(4))
+                let asset = Bundle(for: TVNavigationServer.self).url(forResource: name, withExtension: "png")!
+                let body = try! Data(contentsOf: asset)
+                var response = Data("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n".utf8)
+                response.append(body)
+                connection.send(content: response, completion: .contentProcessed { _ in connection.cancel() })
                 return
             }
             if plainPath == "/api/v1/live-tv/sessions/fixture-live/master.m3u8" || (plainPath.hasPrefix("/api/v1/live-tv/sessions/fixture-live/navigation-live") && plainPath.hasSuffix(".ts")) {
@@ -324,7 +337,15 @@ final class TVNavigationServer: @unchecked Sendable {
             value = ["items": Array(items.dropFirst(offset).prefix(limit)), "total": items.count]
         default: value = [:]
         }
-        return try! JSONSerialization.data(withJSONObject: value)
+        return try! JSONSerialization.data(withJSONObject: path == "/api/v1/items/1" ? withTitleArtwork(value) : value)
+    }
+
+    private func withTitleArtwork(_ value: Any) -> Any {
+        guard var page = value as? [String: Any], var item = page["item"] as? [String: Any] else { return value }
+        if titleBackdrop { item["backdrop"] = "/api/v1/images/title-backdrop.png?v=1" }
+        if titleLogo { item["logo"] = "/api/v1/images/title-logo.png?v=1" }
+        page["item"] = item
+        return page
     }
 }
 #endif

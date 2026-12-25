@@ -4,6 +4,7 @@ import copy
 import json
 from pathlib import Path
 import tempfile
+import tomllib
 import unittest
 
 from validation.store_shard import (
@@ -172,6 +173,14 @@ class StoreShardCase(unittest.TestCase):
         )
         makefile = (Path(__file__).resolve().parents[2] / "Makefile").read_text(encoding="utf-8")
         self.assertIn(f"RUST_MIN_STACK={TEST_THREAD_STACK_BYTES} $(CARGO) test", makefile)
+
+    def test_a_hand_typed_cargo_test_gets_the_ci_test_stack(self):
+        # Without it a debug daemon-crate test overflows Rust's 2 MiB default and
+        # aborts its binary. A plain string, not `force`: the archive builds'
+        # larger compiler stack must still win.
+        root = Path(__file__).resolve().parents[2]
+        config = tomllib.loads((root / ".cargo/config.toml").read_text(encoding="utf-8"))
+        self.assertEqual(config["env"]["RUST_MIN_STACK"], str(TEST_THREAD_STACK_BYTES))
 
     def test_validator_rejects_wrong_tree_binary_overlap_and_missing_completion(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -800,7 +800,8 @@ async fn run_copy_pipe_with<R: AsyncRead + Unpin, S: CopyPublicationSink>(
                                 .retaining_hevc_parameter_sets(
                                     retain_hevc_parameter_sets && !guard_dvh1,
                                 )
-                                .placing_film_zero(film_zero_seconds),
+                                .placing_film_zero(film_zero_seconds)
+                                .leading_with_soundtrack(true),
                         );
                     }
                     if let Some(init) = guarded_dvh1_init.as_ref() {

@@ -7,7 +7,7 @@ a document to this folder.
 
 | File | Answers | |
 |---|---|---|
-| [CARGO-SOURCE-TIMES.md](CARGO-SOURCE-TIMES.md) | Why a warm Cargo target rebuilt every plurx crate, and what stops it | open |
+| [CARGO-SOURCE-TIMES.md](CARGO-SOURCE-TIMES.md) | Why a warm Cargo target rebuilt every plurx crate, and what stops it | built |
 | [BUILD-STATUS.md](BUILD-STATUS.md) | Whether `main` is currently passing CI and lint, and what its unit coverage is. | live |
 | [GUARDED-RUNNER-ADMISSION.md](GUARDED-RUNNER-ADMISSION.md) | UUID/generation-pinned VM admission, shared target-host mutation lock and accepted isolated manual qualification; automatic supervision remains separately qualified in ci-fleet. | built |
 | [PLURXD-SPLIT-TOOLS.md](PLURXD-SPLIT-TOOLS.md) | What `scripts/plurxd-split` measures for the plurxd crate split: edge-level census, move proofs, static test count, path-keyed registries and cfg(test) helper inventory, and what each slice PR attaches. | built |

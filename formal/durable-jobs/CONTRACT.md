@@ -1151,6 +1151,7 @@ compaction/removal/cancellation interference.
 | Worker scan/enrichment and targeted scan, `plurxd/state.rs` passed publisher | Bound only when reached from that worker |
 | Direct artwork repair/retry, `state.rs` `provider:artwork` | Domain-only, outside S2's bound-route claim |
 | Genre backfill, `state.rs` `provider:genres` | Domain-only |
+| Title logos, `job_manager.rs` `provider:title-logos` | Domain-only; each row also fenced to its TMDB id |
 | Transcode `manager/produce.rs` with publication_fence | Domain-only example, not a bindable library job kind |
 | `scan/mod.rs`, `metadata/mod.rs`, `metadata/{book,local,genres}.rs` convenience wrappers | Explicitly unfenced; outside the selected model |
 | `plurxd/background_jobs.rs::JobFence::publish_dv_title` → `store/dv_title_jobs.rs::publish` | Queue-fenced title JSON publication; outside the selected `insert_item_fenced` model |

@@ -229,6 +229,7 @@ Path(option('--output')).write_bytes(b'offline pinned archive fixture')
                       PREFLIGHT_RESULT="success", RUST_UNITS_REQUIRED="true", RUST_UNITS_RESULT="success",
                       RUST_REQUIRED="false", RUST_REUSE_RESULT="skipped", RUST_REUSED="",
                       RUST_RESULT="skipped", WEB_RESULT="skipped", APPLE_RESULT="skipped",
+                      APPLE_REQUIRED="false", DESKTOP_MACOS_REQUIRED="false",
                       ANDROID_RESULT="skipped", **outputs)
         environment = {key: value for key, value in os.environ.items()
                        if key not in {"WORKER_CONTROL_REQUIRED", "WORKER_CONTROL_RESULT"}}
