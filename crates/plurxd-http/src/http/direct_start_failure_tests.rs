@@ -715,11 +715,14 @@ async fn finished_direct_ranges_free_their_owner_slots_without_waiting_for_the_t
         Some(Arc::clone(&runtime)),
     );
     let manager = Arc::clone(&state.transcode);
-    let reaper =
-        tokio::spawn(Arc::clone(&manager).fixture_reap_loop_without_ticks(Box::new(|| {})));
-    // Let the loop take its immediate first tick, so every slot freed below
-    // is freed by a wakeup and not by a tick.
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // The loop's immediate first tick calls back after it has reconciled the
+    // slots, so every slot freed below is freed by a wakeup and not by a tick.
+    let ticked = Arc::new(tokio::sync::Notify::new());
+    let reaper = tokio::spawn(Arc::clone(&manager).fixture_reap_loop_without_ticks({
+        let ticked = Arc::clone(&ticked);
+        Box::new(move || ticked.notify_one())
+    }));
+    ticked.notified().await;
 
     let open = || {
         manager.open_local_direct(

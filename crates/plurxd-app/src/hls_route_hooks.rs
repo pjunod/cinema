@@ -1,7 +1,6 @@
 //! App-owned HLS route hooks and their per-state test fixtures.
 
 use std::sync::Arc;
-#[cfg(any(test, feature = "test-support"))]
 use std::time::Duration;
 
 #[cfg(any(test, feature = "test-support"))]
@@ -35,6 +34,15 @@ pub trait HlsRouteHooks: std::any::Any + Send + Sync {
     /// A preparation settlement for `incarnation_id` has its executor and
     /// retry deadline, before it settles anything.
     fn before_preparation_settlement(&self, incarnation_id: &str) -> HookFuture<'_>;
+    /// How long the settlement for `incarnation_id` may retry, given what
+    /// production allows. Asked before `before_preparation_settlement`.
+    fn preparation_settlement_budget(
+        &self,
+        _incarnation_id: &str,
+        production: Duration,
+    ) -> Duration {
+        production
+    }
     /// Whether the next commit attempt of the settlement for
     /// `incarnation_id` fails transiently, so it backs off and retries.
     fn preparation_settlement_fault(&self, incarnation_id: &str) -> bool;
@@ -261,6 +269,18 @@ impl HlsRouteHooks for HlsRouteTestHooks {
         })
     }
 
+    fn preparation_settlement_budget(
+        &self,
+        incarnation_id: &str,
+        production: Duration,
+    ) -> Duration {
+        if locked(&self.preparation_settlement_pauses).contains_key(incarnation_id) {
+            production + PREPARATION_SETTLEMENT_PAUSE_BOUND
+        } else {
+            production
+        }
+    }
+
     fn preparation_settlement_fault(&self, incarnation_id: &str) -> bool {
         let mut faults = locked(&self.preparation_settlement_faults);
         let Some(remaining) = faults.get_mut(incarnation_id) else {
@@ -423,6 +443,11 @@ pub fn delay_next_preparation_settlement(
         .insert(incarnation_id.to_owned(), delay);
 }
 
+/// How long a test may hold a settlement. A hang guard: the settlement's own
+/// retry budget is extended by as much, so the hold never spends it.
+#[cfg(any(test, feature = "test-support"))]
+const PREPARATION_SETTLEMENT_PAUSE_BOUND: Duration = Duration::from_secs(60);
+
 /// Hold the next settlement for `incarnation_id` after it is admitted and
 /// before it takes the staged preparation or writes anything.
 #[cfg(any(test, feature = "test-support"))]
@@ -430,7 +455,10 @@ pub fn pause_next_preparation_settlement(
     slot: &HlsRouteHookSlot,
     incarnation_id: &str,
 ) -> Arc<AsyncPause> {
-    let pause = AsyncPause::new("preparation settlement before its durable write");
+    let pause = AsyncPause::with_bound(
+        "preparation settlement before its durable write",
+        PREPARATION_SETTLEMENT_PAUSE_BOUND,
+    );
     locked(&hls_route_test_hooks(slot).preparation_settlement_pauses)
         .insert(incarnation_id.to_owned(), Arc::clone(&pause));
     pause
