@@ -3375,8 +3375,10 @@ pub fn rolling_copy_film_zero_seconds(source: &MediaFile, start_seconds: f64) ->
 /// instead. The muxer gives it the time up to the second. Nor does anything
 /// drop the sound a correction moved ahead of the film, so the command does.
 pub fn place_hls_film_zero(args: &mut Vec<String>, seconds: u32) {
-    const HOLD: &str =
-        "setts=pts='if(eq(N,0),min(PTS,0),PTS)':dts='if(eq(N,0),DTS-max(PTS,0),DTS)'";
+    // Held no longer than a segment has room for beside a ten-second group of
+    // pictures: a session ends on a segment over sixteen seconds.
+    const HOLD: &str = "setts=pts='if(eq(N,0)*lte(PTS*TB,6),min(PTS,0),PTS)':\
+                        dts='if(eq(N,0)*lte(PTS*TB,6),DTS-max(PTS,0),DTS)'";
     const DROP: &str = "noise=drop='lt(pts*tb,-0.1)'";
     const TIMELINE: &str =
         "avoid_negative_ts=make_non_negative:movflags=+frag_discont:use_editlist=0";
@@ -3407,26 +3409,44 @@ fn append_bitstream_filter(args: &mut Vec<String>, option: &str, filter: &str) {
     }
 }
 
-/// Start no packet of a copy that seeks to `seconds` before film zero, in an
+/// Keep a progressive copy that starts at `seconds` inside the film, in an
 /// FFmpeg command whose last argument is its output.
 ///
-/// A seek into the film's first group of pictures lands on its first picture.
-/// B-frames decode before it, AAC primes before it, and a correction can move
-/// sound before it. `make_zero` would then make a moment before the film the
-/// output's zero, and an origin cannot be negative. The pictures keep their
-/// times; only decode times move, a tick apart. Any other seek is unchanged.
-pub fn start_seek_within_film(args: &mut Vec<String>, seconds: f64) {
+/// B-frames decode before the film's first picture, AAC primes before it, and
+/// a correction can move sound before it. Players disagree about such packets,
+/// and an origin before the film cannot be named. So decode times are packed a
+/// tick apart from film zero, and sound that ends before it is not sent. The
+/// pictures keep their times. A seek to a later group of pictures is unchanged.
+///
+/// From the start, a first picture that comes well after the first sound is
+/// held from zero, as copied HLS holds it: AVPlayer honours that gap only in an
+/// edit list, and Media3 only outside one. A lead under a quarter second may be
+/// an open group's leading pictures and is left alone.
+///
+/// A source whose clock has no room for the packed ticks, down to one tick a
+/// frame, keeps its decode times.
+pub fn keep_progressive_within_film(args: &mut Vec<String>, seconds: f64) {
+    let start = seconds.max(0.0);
+    let late = if start > 0.0 {
+        "0"
+    } else {
+        "eq(N,0)*gt(PTS*TB,0.25)"
+    };
     append_bitstream_filter(
         args,
         "-bsf:v",
-        &format!("setts=pts=PTS:dts='if(eq(DTS,NOPTS),DTS,max(DTS,N-{seconds}/TB))'"),
+        &format!(
+            "setts=pts='if({late},0,PTS)':\
+             dts='if(gt(TB,0.001)+eq(DTS,NOPTS),DTS-if({late},PTS,0),\
+             if({late},0,max(DTS,N-{start}/TB)))'"
+        ),
     );
     append_bitstream_filter(
         args,
         "-bsf:a",
         &format!(
-            "noise=drop='lte((pts+duration)*tb,-{seconds})',\
-             setts=ts='if(eq(TS,NOPTS),TS,max(TS,-{seconds}/TB))'"
+            "noise=drop='lte((pts+duration)*tb,-{start})',\
+             setts=ts='if(eq(TS,NOPTS),TS,max(TS,-{start}/TB))'"
         ),
     );
 }

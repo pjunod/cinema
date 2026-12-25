@@ -5464,6 +5464,22 @@ async fn a_retry_playlist_names_the_lead_its_first_segment_shows() {
     let named = b"#EXTM3U\n#PLURX-PICTURE-LEAD-MS:83\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:2.0,\nseg00000.m4s\n";
     assert_eq!(retry.served_picture_lead_ms(named).await, 0);
     assert_eq!(retry.served_picture_lead_ms(playlist).await, expected);
+    // And a viewer's playlist carries it.
+    let ended = [&playlist[..], b"#EXT-X-ENDLIST\n"].concat();
+    let ended = String::from_utf8(ended).expect("playlist").replace(
+        "#EXTM3U\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:16\n#EXT-X-PLAYLIST-TYPE:EVENT\n",
+    );
+    std::fs::write(dir.path().join("index.m3u8"), ended).expect("writer playlist");
+    retry
+        .publication_cycle("retry-lead")
+        .await
+        .expect("publication");
+    let clock = retry.publication.lock().await;
+    let served = clock.served.as_ref().expect("a finished film is served");
+    let tag = plurx_core::fmp4::picture_lead_line(u32::try_from(expected).expect("lead"));
+    assert_eq!(String::from_utf8_lossy(&served.raw).matches(&tag).count(), 1);
+    drop(clock);
     // Remembered after the window has moved past the first segment.
     std::fs::remove_file(dir.path().join("seg00000.m4s")).expect("prune");
     assert_eq!(retry.served_picture_lead_ms(playlist).await, expected);

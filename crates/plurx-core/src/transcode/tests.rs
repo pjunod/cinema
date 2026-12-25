@@ -2598,6 +2598,40 @@ fn the_hls_retry_holds_a_late_first_picture_and_its_lead_is_readable() {
     }
 }
 
+/// Holding a picture makes the first segment that much longer, and a session
+/// ends on a segment over sixteen seconds. A very late picture is not held.
+#[test]
+fn the_hls_retry_never_holds_a_picture_past_what_a_segment_may_last() {
+    let dir = tempfile::tempdir().expect("work dir");
+    let media = film_with_late_picture(dir.path(), 16);
+    let zero = rolling_copy_film_zero_seconds(&media, 0.0).expect("film zero");
+    let out = dir.path().join("out");
+    std::fs::create_dir(&out).expect("output");
+    let mut args = hls_copy_args(
+        &media,
+        0.0,
+        None,
+        false,
+        Pacing::unpaced(),
+        false,
+        &out.to_string_lossy(),
+    );
+    place_hls_film_zero(&mut args, zero);
+    crate::testfixtures::run(std::process::Command::new(ffmpeg()).args(&args));
+    let playlist = std::fs::read_to_string(out.join("index.m3u8")).expect("playlist");
+    let longest = playlist
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix("#EXTINF:")?
+                .split(',')
+                .next()?
+                .parse()
+                .ok()
+        })
+        .fold(0.0_f64, f64::max);
+    assert!(longest > 0.0 && longest <= 16.0, "{playlist}");
+}
+
 /// Pacing flags are *input* options: they must land before their own `-i`,
 /// and a second input (the A/V-offset case) needs its own copy or the muxer
 /// interleave drags the whole pipeline back to flat-out.

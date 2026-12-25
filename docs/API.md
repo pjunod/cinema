@@ -2309,8 +2309,9 @@ the requested `start` is used and a warning is logged.
 
 The remux is `-c:v copy` with
 `-movflags frag_keyframe+empty_moov+default_base_moof+delay_moov` and
-`-avoid_negative_ts disabled` from the start of the film, whose edit lists then
-keep film time, or `make_zero` after a seek. Ordinary HEVC copies are tagged `hvc1`,
+`-avoid_negative_ts disabled` from the start of the film, which keeps film time,
+or `make_zero` after a seek. No packet is from before the film, and from the
+start a late first picture is held from zero. Ordinary HEVC copies are tagged `hvc1`,
 because an `hev1`-tagged MKV copy plays audio-only or black in Safari. A
 preserved native-DV copy instead derives `dvh1`/`dvhe` from the structured
 source facts used by admission and passes `-strict unofficial`, retaining the
@@ -2503,8 +2504,8 @@ The response carries `session_id`, `playlist_url`, `duration_ms`,
 - A copy session from 0:00 puts film time zero some whole seconds into its
   media timestamps, so decode times do not start at 0. Players rebase on the
   first segment, and WebVTT segments carry the same offset in
-  `X-TIMESTAMP-MAP`. A film whose first picture comes after its first sound
-  shows that picture from zero. Sound that `audio_offset_ms` moves ahead of the
+  `X-TIMESTAMP-MAP`. A film whose first picture comes up to six seconds after
+  its first sound shows that picture from zero. Sound that `audio_offset_ms` moves ahead of the
   film is not sent.
 - `vod` means the whole stream already exists on disk (a pre-transcode cache
   hit), so the player treats it like direct play and does not arm the stall
