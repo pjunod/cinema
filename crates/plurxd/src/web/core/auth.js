@@ -160,6 +160,20 @@ function authShell(title, sub, fields, btn, onsubmit, showReport=true){
     try{ await onsubmit(); }catch(err){ document.getElementById("aerr").textContent=err.message; b.disabled=false; }
   });
 }
+// A link that needed a sign-in first is where the sign-in lands.
+function postLoginHash(hash){
+  return hash.startsWith("#/curator-consent?")||linkDeviceRoute(hash)?hash:"#/";
+}
+// Every way in (setup, password, another device) finishes here, on the answer
+// shape `{token, user}`.
+async function completeSignIn(r){
+  deviceSignInStop();
+  if(typeof sharedArtworkRetire==="function")sharedArtworkRetire();
+  if(typeof sharedDecisionRetire==="function")sharedDecisionRetire();
+  if(typeof bingeRetire==="function")bingeRetire();
+  TOKEN=r.token; AUTH_GENERATION++; AUTH_NOTICE=""; localStorage.setItem("plurx_token",TOKEN); ME=r.user;
+  refreshClientErrorReporterAuth(); await Promise.all([loadFeatures(),loadServerNode()]); location.hash=postLoginHash(location.hash); render();
+}
 // The first account, and the one place a typo is unrecoverable from inside the
 // product: there is no other admin to reset it and no email to recover to. A
 // mistyped password here locks the owner out of their own server; the legacy
@@ -178,11 +192,7 @@ function renderSetup(){
       if(p.value.length<8) throw new Error("Password must be at least 8 characters.");
       if(p.value!==p2.value){ p2.value=""; p2.focus(); throw new Error("Those two passwords don't match. Try again."); }
       const r=await api("/setup",{method:"POST",body:{username:u.value.trim(),password:p.value}});
-      if(typeof sharedArtworkRetire==="function")sharedArtworkRetire();
-      if(typeof sharedDecisionRetire==="function")sharedDecisionRetire();
-      if(typeof bingeRetire==="function")bingeRetire();
-      TOKEN=r.token; AUTH_GENERATION++; AUTH_NOTICE=""; localStorage.setItem("plurx_token",TOKEN); ME=r.user;
-      refreshClientErrorReporterAuth(); await Promise.all([loadFeatures(),loadServerNode()]); location.hash=location.hash.startsWith("#/curator-consent?")?location.hash:"#/"; render();
+      await completeSignIn(r);
     });
   markBootReady();
 }
@@ -201,11 +211,8 @@ function renderLogin(){
      </details>`,
     "Sign in", async()=>{
       const r=await api("/auth/login",{method:"POST",body:{username:u.value.trim(),password:p.value,device:"Web"}});
-      if(typeof sharedArtworkRetire==="function")sharedArtworkRetire();
-      if(typeof sharedDecisionRetire==="function")sharedDecisionRetire();
-      if(typeof bingeRetire==="function")bingeRetire();
-      TOKEN=r.token; AUTH_GENERATION++; AUTH_NOTICE=""; localStorage.setItem("plurx_token",TOKEN); ME=r.user;
-      refreshClientErrorReporterAuth(); await Promise.all([loadFeatures(),loadServerNode()]); location.hash=location.hash.startsWith("#/curator-consent?")?location.hash:"#/"; render();
+      await completeSignIn(r);
     },false);
+  deviceSignInShow();
   markBootReady();
 }

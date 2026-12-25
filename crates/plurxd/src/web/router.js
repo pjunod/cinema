@@ -101,6 +101,7 @@ async function render(){
   dvrRouteChanged(h);
   try{
     if(h.startsWith("#/curator-consent?")) await viewCuratorConsent(generation);
+    else if(linkDeviceRoute(h)) await viewLinkDevice(generation);
     else if(h==="#/curator-connections") await viewCuratorConnections(generation);
     else if(h.startsWith("#/read/")) await viewReader(h.split("/")[2],h.split("/")[3]);
     else if(h==="#/shared"||h.startsWith("#/shared/")) await viewSharedCatalogue(generation);
