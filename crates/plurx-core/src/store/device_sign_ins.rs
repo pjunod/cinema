@@ -6,6 +6,7 @@
 //! independently recognized extension schema, installed like
 //! [`super::playback_handoffs`].
 use async_trait::async_trait;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::LazyLock;
 
 use crate::domain::User;
@@ -20,32 +21,37 @@ const DEPENDENCIES: &str = "CREATE TABLE users(id INTEGER PRIMARY KEY);";
 
 /// How long a request lives; an approval must be redeemed inside it too.
 pub const DEVICE_SIGN_IN_TTL_SECS: i64 = 300;
-/// Live requests one address may hold.
+/// Live requests one address (one /64 on IPv6) may hold.
 pub const DEVICE_SIGN_IN_MAX_PER_ADDRESS: i64 = 5;
+/// The same for an address that is only a proxy's, which many people share.
+pub const DEVICE_SIGN_IN_MAX_PER_PROXY: i64 = 64;
 /// Live requests the server (the whole cluster) may hold.
 pub const DEVICE_SIGN_IN_MAX_LIVE: i64 = 512;
 
 // Shared statements: both backends bind `$n` by first appearance, so each
 // statement numbers its parameters in the order they first occur.
 
-/// Live requests of one address, and of everyone. Parameters: address, now.
+/// Live requests of one address, and of everyone. Parameters: address key,
+/// proxied, now.
 #[cfg(feature = "hiqlite-store")]
 pub(crate) const LIVE_SQL: &str = "SELECT \
-     COALESCE(SUM(CASE WHEN address = $1 THEN 1 ELSE 0 END), 0) AS address_live, \
+     COALESCE(SUM(CASE WHEN address_key = $1 AND address_proxied = $2 THEN 1 ELSE 0 END), 0) AS address_live, \
      COUNT(*) AS all_live FROM device_sign_ins \
-     WHERE expires_at > $2 AND denied_at IS NULL AND redeemed_at IS NULL";
+     WHERE expires_at > $3 AND denied_at IS NULL AND redeemed_at IS NULL";
 
 /// Records a request only while both caps have room. The caps are inside the
 /// statement so they hold across the cluster, not per node. Parameters: id,
-/// secret hash, code hash, device, address, proxied, now, expiry, address
-/// cap, global cap.
+/// secret hash, code hash, device, address, address key, proxied, now, expiry,
+/// address cap, global cap.
 pub(crate) const INSERT_SQL: &str = "INSERT INTO device_sign_ins \
-     (id, secret_hash, code_hash, device, address, address_proxied, created_at, expires_at) \
-     SELECT $1, $2, $3, $4, $5, $6, $7, $8 \
-     WHERE (SELECT COUNT(*) FROM device_sign_ins l WHERE l.address = $5 AND l.expires_at > $7 \
-            AND l.denied_at IS NULL AND l.redeemed_at IS NULL) < $9 \
-     AND (SELECT COUNT(*) FROM device_sign_ins g WHERE g.expires_at > $7 \
-          AND g.denied_at IS NULL AND g.redeemed_at IS NULL) < $10";
+     (id, secret_hash, code_hash, device, address, address_key, address_proxied, created_at, \
+      expires_at) \
+     SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9 \
+     WHERE (SELECT COUNT(*) FROM device_sign_ins l WHERE l.address_key = $6 \
+            AND l.address_proxied = $7 AND l.expires_at > $8 \
+            AND l.denied_at IS NULL AND l.redeemed_at IS NULL) < $10 \
+     AND (SELECT COUNT(*) FROM device_sign_ins g WHERE g.expires_at > $8 \
+          AND g.denied_at IS NULL AND g.redeemed_at IS NULL) < $11";
 
 /// Binds a live, undecided request to one sign-in; the same sign-in may look
 /// it up again. Parameters: user id, claiming token hash, now, code hash.
@@ -123,13 +129,39 @@ pub struct NewDeviceSignIn {
     pub code_hash: String,
     /// The label the new device gave; it becomes the token's device label.
     pub device: Option<String>,
-    pub address: String,
-    /// `address` is a proxy's, because the request carried a forwarding
-    /// header this server is not configured to trust. It says nothing about
+    pub address: IpAddr,
+    /// `address` is a proxy's, not the device's, so it says nothing about
     /// where the device is.
     pub address_proxied: bool,
     pub created_at: i64,
     pub expires_at: i64,
+}
+
+impl NewDeviceSignIn {
+    /// The whole address, as the approver is shown it.
+    pub(crate) fn shown_address(&self) -> String {
+        self.address.to_canonical().to_string()
+    }
+
+    /// What the per-address cap counts by. One IPv6 host picks freely among
+    /// the addresses of its /64, so the /64 is the caller.
+    pub(crate) fn address_key(&self) -> String {
+        match self.address.to_canonical() {
+            IpAddr::V4(v4) => v4.to_string(),
+            IpAddr::V6(v6) => {
+                let [a, b, c, d, ..] = v6.segments();
+                format!("{}/64", Ipv6Addr::new(a, b, c, d, 0, 0, 0, 0))
+            }
+        }
+    }
+
+    pub(crate) fn address_cap(&self) -> i64 {
+        if self.address_proxied {
+            DEVICE_SIGN_IN_MAX_PER_PROXY
+        } else {
+            DEVICE_SIGN_IN_MAX_PER_ADDRESS
+        }
+    }
 }
 
 /// What the approver is shown.

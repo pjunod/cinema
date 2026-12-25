@@ -5,6 +5,10 @@ defaults
     mode http
     log global
     option httplog
+    # Names the real client to each node. Also list this proxy's address in
+    # PLURX_TRUSTED_PROXIES on every node: until then the nodes only know that
+    # a proxy is in the way, and treat all of its clients as one address.
+    option forwardfor
     timeout connect 2s
     timeout client 75s
     timeout server 75s

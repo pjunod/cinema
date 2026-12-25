@@ -15,6 +15,7 @@ CREATE TABLE IF NOT EXISTS device_sign_ins (
     code_hash TEXT NOT NULL UNIQUE,
     device TEXT,
     address TEXT NOT NULL,
+    address_key TEXT NOT NULL,
     address_proxied INTEGER NOT NULL CHECK (address_proxied IN (0, 1)),
     created_at INTEGER NOT NULL,
     expires_at INTEGER NOT NULL,

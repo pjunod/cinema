@@ -633,25 +633,30 @@ at **8 KiB**, and the routes answer on the same nodes as `/auth/login`
 §4.3) and returns 201 `{"id", "code", "secret", "expires_in": 300,
 "interval": 2}`. `code` is two groups of four from
 `23456789ABCDEFGHJKLMNPQRSTUVWXYZ`; `secret` is 43 base64url characters and
-stays on the device. 429 `sign_in_requests_busy` while the caller's address
-holds 5 live requests or the server 512.
+stays on the device. 429 `sign_in_requests_busy` while the caller's address (its
+/64 on IPv6) holds 5 live requests, a proxy's address holds 64, or the server
+512.
 
 `POST …/{id}/poll` takes `{"secret"}` and returns 200 with `status`:
 `pending` or `scanned` (both with `expires_in`), `approved` (with `token` and
 `user`, as login returns them), `denied`, or `expired`. The token is created by
 the poll that reports `approved`, in the transaction that spends the request,
-so a second poll says `expired`. `expired` also covers an approver whose
-sign-in ended first. An unknown id and a wrong secret are the same 404, and an
-ended request becomes a 404 once it is pruned, 10 minutes or more after its
-deadline.
+so a second poll says `expired` even if the first response was lost; the unused
+session then stays in `/me/devices` until revoked or idle-expired. `expired`
+also covers an approver whose sign-in ended first. An unknown id and a wrong
+secret are the same 404, and an ended request becomes a 404 once it is pruned,
+10 minutes or more after its deadline.
 
 `POST …/claim` takes `{"code"}` (case, `-` and spaces ignored) and returns
 `{"id", "device", "address", "same_network", "expires_in"}`; `device` is null
 when the device sent no label. `same_network` is true when both callers have
-the same address or both are on private ones, and false when either came
-through a proxy this server is not configured to trust, because the address is
-then the proxy's. The first claim binds the request to that sign-in, which may
-claim it again. 404 `sign_in_code_unknown` when no live, undecided request has
+the same address or both are on private ones (loopback only with loopback), and
+false when the address seen for either is a proxy's: a proxy in
+`trusted_proxies` that named no client, or any `X-Forwarded-For`, `Forwarded`,
+`X-Real-IP` or `Via` from one that is not listed. A proxy that is neither listed
+nor adds a header cannot be detected, and can make it true for a device
+anywhere. The first claim binds the request to that sign-in, which may claim it
+again. 404 `sign_in_code_unknown` when no live, undecided request has
 the code or another sign-in holds it; 429 `sign_in_code_backoff` with
 `Retry-After` after 5 unknown codes from one account in 10 minutes (counted per
 node); 403 `interactive_sign_in_required` for a personal access token.

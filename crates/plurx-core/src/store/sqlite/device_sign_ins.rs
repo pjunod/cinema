@@ -14,6 +14,8 @@ use crate::store::{
 #[async_trait]
 impl DeviceSignInStore for SqliteStore {
     async fn create_device_sign_in(&self, request: NewDeviceSignIn) -> Result<bool, StoreError> {
+        let (address, address_key) = (request.shown_address(), request.address_key());
+        let address_cap = request.address_cap();
         let device = bounded_device_label(request.device);
         self.with_conn(move |conn| {
             Ok(conn.execute(
@@ -23,11 +25,12 @@ impl DeviceSignInStore for SqliteStore {
                     request.secret_hash,
                     request.code_hash,
                     device,
-                    request.address,
+                    address,
+                    address_key,
                     i64::from(request.address_proxied),
                     request.created_at,
                     request.expires_at,
-                    ds::DEVICE_SIGN_IN_MAX_PER_ADDRESS,
+                    address_cap,
                     ds::DEVICE_SIGN_IN_MAX_LIVE
                 ],
             )? > 0)

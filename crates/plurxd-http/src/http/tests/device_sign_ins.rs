@@ -416,6 +416,20 @@ async fn starts_are_bounded_in_number_label_and_body() {
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     let (status, _) = call(&app, from("192.168.1.41:5000")).await;
     assert_eq!(status, StatusCode::CREATED);
+    // One IPv6 host has a whole /64 to call from.
+    for index in 0..5 {
+        let (status, _) = call(&app, from(&format!("[2001:db8:1:2::{index}]:5000"))).await;
+        assert_eq!(status, StatusCode::CREATED);
+    }
+    let (status, _) = call(&app, from("[2001:db8:1:2:9::1]:5000")).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    // Everyone behind an unlisted proxy shares its address.
+    for _ in 0..64 {
+        let request = from_peer(post(ROOT, None, json!({})), "172.17.0.1:1", Some("8.8.8.8"));
+        assert_eq!(call(&app, request).await.0, StatusCode::CREATED);
+    }
+    let request = from_peer(post(ROOT, None, json!({})), "172.17.0.1:1", Some("8.8.4.4"));
+    assert_eq!(call(&app, request).await.0, StatusCode::TOO_MANY_REQUESTS);
 }
 
 #[tokio::test]
@@ -427,6 +441,9 @@ async fn same_network_is_only_claimed_for_addresses_that_show_it() {
         ("203.0.113.9:1", None, "203.0.113.9:2", true),
         ("203.0.113.9:1", None, "192.168.1.7:1", false),
         ("192.168.1.40:1", None, "203.0.113.9:1", false),
+        // A proxy on this machine that adds no header.
+        ("127.0.0.1:1", None, "192.168.1.7:1", false),
+        ("127.0.0.1:1", None, "127.0.0.1:2", true),
         // Through a proxy this server does not trust: 172.17.0.1 is the
         // proxy, and the device could be anywhere.
         ("172.17.0.1:1", Some("203.0.113.9"), "192.168.1.7:1", false),

@@ -310,18 +310,23 @@ pub(super) fn client_ip(
     if !trusted.iter().any(|network| network.contains(&peer)) {
         return peer;
     }
-    let Some(forwarded) = headers
-        .get("x-forwarded-for")
-        .and_then(|value| value.to_str().ok())
-    else {
-        return peer;
-    };
-    for raw in forwarded.split(',').rev() {
-        let Some(address) = parse_forwarded_ip(raw.trim()) else {
+    // A proxy may append its hop as a header line of its own, below one the
+    // client sent, so the lines are one list and the last line is nearest.
+    let lines = headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .collect::<Vec<_>>();
+    for line in lines.into_iter().rev() {
+        let Ok(line) = line.to_str() else {
             return peer;
         };
-        if !trusted.iter().any(|network| network.contains(&address)) {
-            return address;
+        for raw in line.split(',').rev() {
+            let Some(address) = parse_forwarded_ip(raw.trim()) else {
+                return peer;
+            };
+            if !trusted.iter().any(|network| network.contains(&address)) {
+                return address;
+            }
         }
     }
     peer
@@ -629,6 +634,33 @@ mod tests {
             client_ip(&headers, Some(trusted_peer), &proxies),
             "198.51.100.4".parse::<IpAddr>().expect("client")
         );
+    }
+
+    #[test]
+    fn forwarded_for_reads_every_header_line_nearest_hop_first() {
+        let proxies = vec!["10.0.0.0/8".parse().expect("network")];
+        let peer: SocketAddr = "10.9.8.7:443".parse().expect("peer");
+        let client = |lines: &[&[u8]]| {
+            let mut headers = HeaderMap::new();
+            for line in lines {
+                headers.append(
+                    "x-forwarded-for",
+                    axum::http::HeaderValue::from_bytes(line).expect("header"),
+                );
+            }
+            client_ip(&headers, Some(peer), &proxies).to_string()
+        };
+        // The client's own line is above the one the trusted proxy added.
+        assert_eq!(client(&[b"192.168.1.7", b"198.51.100.4"]), "198.51.100.4");
+        // The trusted hops continue across lines.
+        assert_eq!(
+            client(&[b"192.168.1.7, 198.51.100.4", b"10.1.2.3", b"10.1.2.4"]),
+            "198.51.100.4"
+        );
+        // Nothing beyond an unreadable hop is believed.
+        assert_eq!(client(&[b"198.51.100.4", b"garbage"]), "10.9.8.7");
+        assert_eq!(client(&[b"198.51.100.4", b"\xff"]), "10.9.8.7");
+        assert_eq!(client(&[b"10.1.2.3", b"10.1.2.4"]), "10.9.8.7");
     }
 
     #[test]

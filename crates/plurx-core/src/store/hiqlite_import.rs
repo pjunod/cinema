@@ -763,6 +763,7 @@ const TABLES: &[TablePlan] = &[
             "code_hash",
             "device",
             "address",
+            "address_key",
             "address_proxied",
             "created_at",
             "expires_at",

@@ -1,1 +1,1 @@
-- **2026-12-24 · Sign in a new device from a signed-in one:** Claude (effort E-9ACACE1524), building on `claude/qr-device-sign-in`; no pull request yet. A signed-out app shows a QR code that a signed-in Cinema app scans and approves. Next: review, affected tests, pull request. [Design](../features/DEVICE-SIGN-IN.md).
+- **2026-12-24 · Sign in a new device from a signed-in one:** Claude (effort E-9ACACE1524), pull request 3000, in review. A signed-out app shows a QR code that a signed-in Cinema app scans and approves. Next: lane, merge. [Design](../features/DEVICE-SIGN-IN.md).

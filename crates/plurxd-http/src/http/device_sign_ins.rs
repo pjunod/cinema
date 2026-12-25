@@ -7,7 +7,7 @@
 //! token is made by the poll that reports the approval, in the transaction
 //! that spends the request, and is an ordinary sign-in from then on.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -85,17 +85,32 @@ fn now_unix() -> i64 {
         .as_secs() as i64
 }
 
-/// The caller's address, and whether it is only a proxy's: the request came
-/// with a forwarding header, but no client address could be taken from it
-/// because the proxy is not in this server's trusted list.
-fn caller_address(state: &AppState, peer: &ClientPeer, headers: &HeaderMap) -> (IpAddr, bool) {
-    let address = client_ip(headers, peer.0, &state.trusted_proxies);
-    let direct = peer
-        .0
-        .map_or(IpAddr::from([127, 0, 0, 1]), |peer| peer.ip());
-    let proxied = headers.contains_key("x-forwarded-for") && address == direct;
+/// Headers a reverse proxy leaves on a request it passes along.
+const PROXY_HEADERS: [&str; 4] = ["x-forwarded-for", "forwarded", "x-real-ip", "via"];
+
+/// The caller's address, and whether it is only a proxy's. It is the caller's
+/// own when a trusted proxy named it, or when the peer is no known proxy and
+/// the request carries no trace of one. A proxy that is not listed and adds no
+/// header looks like any other caller and cannot be told apart here.
+fn caller_address(
+    headers: &HeaderMap,
+    peer: Option<SocketAddr>,
+    trusted: &[ipnet::IpNet],
+) -> (IpAddr, bool) {
+    let address = client_ip(headers, peer, trusted);
+    let direct = peer.map_or(IpAddr::from([127, 0, 0, 1]), |peer| peer.ip());
+    let proxied = address == direct
+        && (trusted.iter().any(|network| network.contains(&direct))
+            || PROXY_HEADERS.iter().any(|name| headers.contains_key(*name)));
     // A dual-stack listener reports IPv4 peers as `::ffff:a.b.c.d`.
     (address.to_canonical(), proxied)
+}
+
+/// Whether two callers' own addresses show they are near each other. Loopback
+/// is this server's machine, so it is near nothing but itself: a proxy there
+/// that adds no header must not make the internet look like the living room.
+fn on_same_network(a: IpAddr, b: IpAddr) -> bool {
+    a == b || (is_private(a) && is_private(b) && a.is_loopback() == b.is_loopback())
 }
 
 /// RFC 1918, link-local, unique-local and loopback addresses.
@@ -135,7 +150,7 @@ pub async fn start(
     Json(request): Json<StartRequest>,
 ) -> Result<(StatusCode, Json<StartResponse>), ApiError> {
     super::auth::validate_device_label(request.device.as_deref())?;
-    let (address, address_proxied) = caller_address(&state, &peer, &headers);
+    let (address, address_proxied) = caller_address(&headers, peer.0, &state.trusted_proxies);
     let internal = |error: plurx_core::error::AuthError| ApiError::Internal(error.to_string());
     let code = auth::generate_sign_in_code().map_err(internal)?;
     let secret = auth::generate_handoff_code().map_err(internal)?;
@@ -148,7 +163,7 @@ pub async fn start(
             secret_hash: auth::hash_token(&secret),
             code_hash: auth::hash_token(&code),
             device: request.device,
-            address: address.to_string(),
+            address,
             address_proxied,
             created_at: now,
             expires_at: now + DEVICE_SIGN_IN_TTL_SECS,
@@ -316,14 +331,15 @@ pub async fn claim(
             "No device is waiting with that code. Check the code on its screen; it changes every few minutes.",
         ));
     };
-    let (own_address, own_proxied) = caller_address(&state, &peer, &headers);
+    let (own_address, own_proxied) = caller_address(&headers, peer.0, &state.trusted_proxies);
     // An address that is only a proxy's proves nothing, and the approver's
     // warning is the defence against a forwarded code, so it stays on.
     let same_network = !claimed.address_proxied
         && !own_proxied
-        && claimed.address.parse::<IpAddr>().is_ok_and(|address| {
-            address == own_address || (is_private(address) && is_private(own_address))
-        });
+        && claimed
+            .address
+            .parse::<IpAddr>()
+            .is_ok_and(|address| on_same_network(address, own_address));
     Ok(Json(ClaimResponse {
         id: claimed.id,
         device: claimed.device,
@@ -408,6 +424,52 @@ mod tests {
         }
         for public in ["8.8.8.8", "172.32.0.1", "100.64.0.1", "2001:4860::1"] {
             assert!(!is_private(public.parse().expect(public)), "{public}");
+        }
+    }
+
+    #[test]
+    fn loopback_is_near_only_itself() {
+        let near = |a: &str, b: &str| on_same_network(a.parse().expect(a), b.parse().expect(b));
+        assert!(near("192.168.1.40", "10.0.0.7"));
+        assert!(near("127.0.0.1", "::1"));
+        assert!(near("203.0.113.9", "203.0.113.9"));
+        assert!(!near("127.0.0.1", "192.168.1.40"));
+        assert!(!near("fd12::1", "::1"));
+        assert!(!near("192.168.1.40", "203.0.113.9"));
+    }
+
+    #[test]
+    fn an_address_is_a_proxys_unless_a_trusted_proxy_named_the_caller() {
+        let trusted = ["10.0.0.0/8".parse().expect("network")];
+        let seen = |peer: &str, headers: &[(&'static str, &str)]| {
+            let mut map = HeaderMap::new();
+            for (name, value) in headers {
+                map.append(*name, value.parse().expect("header"));
+            }
+            let (address, proxied) =
+                caller_address(&map, Some(peer.parse().expect("peer")), &trusted);
+            (address.to_string(), proxied)
+        };
+        let own = |address: &str| (address.to_owned(), false);
+        let proxys = |address: &str| (address.to_owned(), true);
+        assert_eq!(seen("192.168.1.40:1", &[]), own("192.168.1.40"));
+        assert_eq!(seen("[::ffff:192.168.1.40]:1", &[]), own("192.168.1.40"));
+        // A trusted proxy that names the caller, with the usual extras.
+        let named = [
+            ("x-forwarded-for", "192.168.1.40"),
+            ("x-real-ip", "192.168.1.40"),
+            ("via", "1.1 edge"),
+        ];
+        assert_eq!(seen("10.0.0.2:1", &named), own("192.168.1.40"));
+        // A trusted proxy that names nobody.
+        assert_eq!(seen("10.0.0.2:1", &[]), proxys("10.0.0.2"));
+        // Any trace of a proxy that is not trusted.
+        for name in PROXY_HEADERS {
+            assert_eq!(
+                seen("172.17.0.1:1", &[(name, "192.168.1.40")]),
+                proxys("172.17.0.1"),
+                "{name}"
+            );
         }
     }
 

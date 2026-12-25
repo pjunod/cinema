@@ -6,7 +6,7 @@ use super::*;
 use plurx_core::store::{
     DeviceSignInDecision, DeviceSignInDecisionOutcome, DeviceSignInRedemption, DeviceSignInStatus,
     NewDeviceSignIn, TokenAudience, TokenAuthentication, DEVICE_SIGN_IN_MAX_LIVE,
-    DEVICE_SIGN_IN_MAX_PER_ADDRESS, DEVICE_SIGN_IN_TTL_SECS,
+    DEVICE_SIGN_IN_MAX_PER_ADDRESS, DEVICE_SIGN_IN_MAX_PER_PROXY, DEVICE_SIGN_IN_TTL_SECS,
 };
 
 const DEVICE: &str = "Apple TV";
@@ -29,7 +29,7 @@ fn request(id: &str, address: &str, now: i64) -> NewDeviceSignIn {
         secret_hash: secret(id),
         code_hash: code(id),
         device: Some(DEVICE.to_owned()),
-        address: address.to_owned(),
+        address: address.parse().expect("address"),
         address_proxied: false,
         created_at: now,
         expires_at: now + DEVICE_SIGN_IN_TTL_SECS,
@@ -81,7 +81,7 @@ async fn authenticates(store: &Arc<dyn Store>, token: &str) -> bool {
 /// Start, claim and approve `id` as the given sign-in.
 async fn approved(store: &Arc<dyn Store>, id: &str, user_id: i64, token: &str, now: i64) {
     assert!(store
-        .create_device_sign_in(request(id, id, now))
+        .create_device_sign_in(request(id, "192.168.1.40", now))
         .await
         .expect("start"));
     store
@@ -231,7 +231,7 @@ async fn device_sign_in_belongs_to_the_first_sign_in_that_claims_it() {
             .await
             .expect("second sign-in");
         assert!(store
-            .create_device_sign_in(request("r1", "a", now))
+            .create_device_sign_in(request("r1", "192.168.1.40", now))
             .await
             .expect("start"));
         // A bearer that no longer exists, or is not this user's, cannot claim.
@@ -313,7 +313,7 @@ async fn device_sign_in_dies_with_its_deadline_and_its_approver() {
         let deadline = now + DEVICE_SIGN_IN_TTL_SECS;
         let (user_id, token) = signed_in(&store, "approver").await;
         assert!(store
-            .create_device_sign_in(request("unclaimed", "a", now))
+            .create_device_sign_in(request("unclaimed", "192.168.1.40", now))
             .await
             .expect("start"));
         assert!(store
@@ -415,10 +415,15 @@ async fn device_sign_in_starts_are_capped_per_address_and_overall() {
                     .expect("start")
             }
         };
+        let one = "192.168.1.40";
         for index in 0..DEVICE_SIGN_IN_MAX_PER_ADDRESS {
-            assert!(start(format!("a{index}"), "a".into(), now).await);
+            assert!(start(format!("a{index}"), one.into(), now).await);
         }
-        assert!(!start("a-over".into(), "a".into(), now).await, "{backend}");
+        assert!(!start("a-over".into(), one.into(), now).await, "{backend}");
+        assert!(
+            !start("a-mapped".into(), format!("::ffff:{one}"), now).await,
+            "{backend}: the same host on a dual-stack listener"
+        );
         // A declined request frees its place.
         let (user_id, token) = signed_in(&store, "decliner").await;
         store
@@ -430,19 +435,54 @@ async fn device_sign_in_starts_are_capped_per_address_and_overall() {
             .decide_device_sign_in("a0", user_id, &token, DeviceSignInDecision::Deny, now)
             .await
             .expect("deny");
-        assert!(start("a-freed".into(), "a".into(), now).await, "{backend}");
-        assert!(!start("a-over".into(), "a".into(), now).await, "{backend}");
+        assert!(start("a-freed".into(), one.into(), now).await, "{backend}");
+        assert!(!start("a-over".into(), one.into(), now).await, "{backend}");
 
-        for index in DEVICE_SIGN_IN_MAX_PER_ADDRESS..DEVICE_SIGN_IN_MAX_LIVE {
-            assert!(start(format!("b{index}"), format!("b{index}"), now).await);
+        // An IPv6 caller is its /64, but is shown whole.
+        for index in 0..DEVICE_SIGN_IN_MAX_PER_ADDRESS {
+            assert!(start(format!("v6-{index}"), format!("2001:db8:1:2::{index}"), now).await);
         }
         assert!(
-            !start("full".into(), "fresh".into(), now).await,
+            !start("v6-over".into(), "2001:db8:1:2:ffff::1".into(), now).await,
+            "{backend}"
+        );
+        assert!(
+            start("v6-next".into(), "2001:db8:1:3::1".into(), now).await,
+            "{backend}"
+        );
+        let shown = store
+            .claim_device_sign_in(&code("v6-4"), user_id, &token, now)
+            .await
+            .expect("claim")
+            .expect("live request");
+        assert_eq!(shown.address, "2001:db8:1:2::4", "{backend}");
+
+        // People behind one proxy share its address, and its larger cap.
+        let proxied = |id: String| {
+            let store = Arc::clone(&store);
+            async move {
+                let mut request = request(&id, one, now);
+                request.address_proxied = true;
+                store.create_device_sign_in(request).await.expect("start")
+            }
+        };
+        for index in 0..DEVICE_SIGN_IN_MAX_PER_PROXY {
+            assert!(proxied(format!("p{index}")).await, "{backend}: {index}");
+        }
+        assert!(!proxied("p-over".into()).await, "{backend}");
+
+        let used = 2 * DEVICE_SIGN_IN_MAX_PER_ADDRESS + 1 + DEVICE_SIGN_IN_MAX_PER_PROXY;
+        for index in used..DEVICE_SIGN_IN_MAX_LIVE {
+            let address = format!("10.0.{}.{}", index / 256, index % 256);
+            assert!(start(format!("b{index}"), address, now).await);
+        }
+        assert!(
+            !start("full".into(), "10.9.9.9".into(), now).await,
             "{backend}"
         );
         // Expired requests hold no place, pruned or not.
         let later = now + DEVICE_SIGN_IN_TTL_SECS;
-        assert!(start("next".into(), "a".into(), later).await, "{backend}");
+        assert!(start("next".into(), one.into(), later).await, "{backend}");
     })
     .await;
 }

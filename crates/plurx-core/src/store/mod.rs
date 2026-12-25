@@ -126,7 +126,8 @@ pub use delegation::DelegationStore;
 pub use device_sign_ins::{
     ClaimedDeviceSignIn, DeviceSignInDecision, DeviceSignInDecisionOutcome, DeviceSignInProgress,
     DeviceSignInRedemption, DeviceSignInStatus, DeviceSignInStore, NewDeviceSignIn,
-    DEVICE_SIGN_IN_MAX_LIVE, DEVICE_SIGN_IN_MAX_PER_ADDRESS, DEVICE_SIGN_IN_TTL_SECS,
+    DEVICE_SIGN_IN_MAX_LIVE, DEVICE_SIGN_IN_MAX_PER_ADDRESS, DEVICE_SIGN_IN_MAX_PER_PROXY,
+    DEVICE_SIGN_IN_TTL_SECS,
 };
 pub use playback_handoffs::{
     NewPlaybackHandoff, PlaybackHandoff, PlaybackHandoffRedeemOutcome, PlaybackHandoffRedemption,

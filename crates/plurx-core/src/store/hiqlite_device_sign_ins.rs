@@ -81,18 +81,20 @@ impl DeviceSignInStore for HiqliteAuthStore {
         // Starting needs no sign-in, so a caller already at a cap is turned
         // away on this replica's own copy instead of buying a Raft entry per
         // attempt. The insert below still decides the caps.
+        let (address, address_key) = (request.shown_address(), request.address_key());
+        let address_cap = request.address_cap();
+        let address_proxied = i64::from(request.address_proxied);
         validate_sql(ds::LIVE_SQL)?;
         let live = self
             .client()
             .query_map::<LiveRow, _>(
                 "create_device_sign_in",
                 ds::LIVE_SQL,
-                params!(request.address.clone(), request.created_at),
+                params!(address_key.clone(), address_proxied, request.created_at),
             )
             .await?;
         if live.first().is_some_and(|live| {
-            live.address >= ds::DEVICE_SIGN_IN_MAX_PER_ADDRESS
-                || live.all >= ds::DEVICE_SIGN_IN_MAX_LIVE
+            live.address >= address_cap || live.all >= ds::DEVICE_SIGN_IN_MAX_LIVE
         }) {
             return Ok(false);
         }
@@ -106,11 +108,12 @@ impl DeviceSignInStore for HiqliteAuthStore {
                     request.secret_hash,
                     request.code_hash,
                     device,
-                    request.address,
-                    i64::from(request.address_proxied),
+                    address,
+                    address_key,
+                    address_proxied,
                     request.created_at,
                     request.expires_at,
-                    ds::DEVICE_SIGN_IN_MAX_PER_ADDRESS,
+                    address_cap,
                     ds::DEVICE_SIGN_IN_MAX_LIVE
                 ),
             )

@@ -67,7 +67,9 @@ Request `{ "device": "Apple TV" }` (optional, the same label rules as
   person can type. Input is normalized: case-insensitive, `-` and spaces ignored.
 - `secret` never leaves the new device. It alone redeems the approval.
 - Refused with `429 sign_in_requests_busy` when the caller's address already
-  has 5 live requests or the server holds 512.
+  has 5 live requests or the server holds 512. An IPv6 caller counts as its
+  /64. Callers seen only through a proxy's address (see `claim`) share a cap
+  of 64 instead of 5.
 
 ### `POST /auth/device-sign-ins/{id}/poll` — the new device waits (no bearer)
 
@@ -86,7 +88,10 @@ expired (rows are kept at least 10 minutes past expiry); clients treat that
 like `expired`. Polling faster than `interval` is allowed but pointless. A
 waiting poll only reads; nothing is written until the request is approved. The token is created by the poll that reports `approved`, in
 the same transaction that marks the request redeemed, so it exists at most
-once and only for the holder of `secret`.
+once and only for the holder of `secret`. If that response is lost in transit
+the request is spent all the same: the device has to start again, and the
+session it never received stays listed under the account's devices until it is
+revoked there or, when sign-ins expire, idles out.
 
 ### `POST /auth/device-sign-ins/claim` — the approver looks it up (bearer)
 
@@ -101,10 +106,17 @@ The claim binds the request to the calling sign-in: only that bearer can
 approve or decline it, and a second account's claim is refused. `device` and
 `address` are what the new device sent and where it connected from;
 `same_network` is true when both callers have the same address or both are on
-private (RFC 1918, link-local, unique-local, loopback) addresses. It is false
-whenever either caller arrived through a reverse proxy that is not in
-`trusted_proxies`, because the address seen is then the proxy's and says
-nothing about where the device is.
+private (RFC 1918, link-local, unique-local) addresses. Loopback is near only
+loopback. It is false whenever the address seen for either caller is a reverse
+proxy's, which says nothing about where the device is: the request came from a
+proxy in `trusted_proxies` that named no client in `X-Forwarded-For`, or it
+carries `X-Forwarded-For`, `Forwarded`, `X-Real-IP` or `Via` from a proxy that
+is not listed there.
+
+A proxy that is neither listed nor adds any of those headers cannot be
+detected. Everyone behind it appears to come from its own address, so
+`same_network` can then be true for a device anywhere. Have the proxy add
+`X-Forwarded-For` and list it in `trusted_proxies`.
 
 Errors: `404 sign_in_code_unknown` (no live request has this code, or another
 account holds it), `429 sign_in_code_backoff` after 5 failed claims by one
