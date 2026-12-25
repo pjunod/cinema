@@ -972,7 +972,7 @@ documented discontinuity behavior.
 | Executable local proxy fixture | met — two real local HTTP backends and a proxy prove sticky HLS/segments, backend ejection, one discontinuity, and no replay of a failing `POST` |
 | Three voters and three voters plus learner | met — the same separate-process harness records the three-voter quorum and admitted non-voting replica |
 | Follower loss preserves writes | met — one fixed-cadence 64-write workload continues through process loss, records every attempt/error/latency, and verifies every acknowledged key on equal surviving replicas |
-| Leader loss meets the accepted election budget | met — the first post-loss write continues without a readiness pause, its acknowledgement defines recovery, and the artifact is rejected above 10 seconds |
+| Leader loss meets the accepted election budget | met — the first post-loss write continues without a readiness pause, its acknowledgement defines recovery, and the artifact is rejected above 10 seconds; if that one write's outcome is unknown it is written once more and recorded in `unknown_outcome_replays` |
 | Lagged learner leaves rotation | met — the real learner apply path pauses, commits fall beyond it, `ready_read_workers` reaches zero, and catch-up restores eligibility |
 | HLS survives backend loss | met — a response longer than the connect budget drains during bounded shutdown, the sticky session then moves from the stopped backend to the ready survivor, and its replacement playlist carries exactly one discontinuity |
 | Retained evidence | met — CI uploads `cluster-failure-drills.json`, validated by a closed Draft 2020-12 schema; it makes no named-hardware performance claim |

@@ -984,7 +984,7 @@ struct PlayerView: View {
                 surfaceChanged: { surface, attached in controller.attachPlaybackSurface(surface, attached: attached) },
                 pictureInPicture: pictureInPicture,
                 pgsOverlay: controller.pgsOverlayWindow,
-                captionWindow: controller.progressiveCaptions.window,
+                captionWindow: controller.deviceCaptions.window ?? controller.progressiveCaptions.window,
                 captionHint: controller.captionHintSource,
                 captionPlacementChanged: { controller.noteCaptionPlacement($0) },
                 allowsAutomaticPictureInPicture: !controller.progressiveCaptionOutputSelected,
@@ -2866,6 +2866,38 @@ struct PlayerView: View {
         return choices
     }
 
+    /// "Caption on this device", for both subtitle menus.
+    fileprivate static func deviceCaptionChoices(_ controller: PlayerController) -> [RemoteChoice] {
+        guard controller.offersDeviceCaptions else { return [] }
+        let session = controller.deviceCaptions
+        var choices = [RemoteChoice(
+            id: "device-captions",
+            label: session.selected ? "Stop device captions" : "Caption on this device",
+            selected: session.selected,
+            detail: deviceCaptionDetail(session.support, language: session.language)
+        ) {
+            controller.selectDeviceCaptions()
+        }]
+        if session.choosingLanguage {
+            choices += session.languages.map { language in
+                RemoteChoice(id: "device-captions-\(language)",
+                             label: "Spoken language: \(languageName(language) ?? language)", selected: false) {
+                    controller.selectDeviceCaptions(language: language)
+                }
+            }
+        }
+        return choices
+    }
+
+    private static func deviceCaptionDetail(_ support: DeviceSpeechSupport?, language: String?) -> String {
+        switch support {
+        case .unavailable(let reason): return reason
+        case .downloadable: return "Downloads a language model from Apple first"
+        case .installed: return "Spoken language \u{00B7} this device"
+        case nil: return language == nil ? "Choose the spoken language" : "Spoken language \u{00B7} this device"
+        }
+    }
+
     private var aiSubtitleRemoteLanguageChoices: [RemoteChoice] {
         guard controller.progressiveCaptions.selected, controller.progressiveCaptions.aiRoute != "text" else { return [] }
         let change = RemoteChoice(id: "ai-language", label: "Wrong language?", selected: false) {
@@ -2895,6 +2927,7 @@ struct PlayerView: View {
                     controller.selectAISubtitles()
                 }
             ] : []) + Self.aiSubtitleRemoteOptions(controller) + aiSubtitleRemoteLanguageChoices
+                + Self.deviceCaptionChoices(controller)
         case .quality:
             return [RemoteChoice(id: "auto", label: "Auto", selected: controller.selectedHeight == nil && !controller.selectedQualityIsOriginal) { controller.selectQuality(nil) },
                     RemoteChoice(id: "original", label: "Original", selected: controller.selectedQualityIsOriginal) { controller.selectOriginalQuality() }] + controller.qualityRungs.map { rung in
@@ -4327,6 +4360,16 @@ private struct PlayerOptionMenuControl: View {
                 VStack(alignment: .leading) {
                     Text(controller.progressiveCaptions.selected ? "Stop AI subtitles" : "AI subtitles")
                     if let detail = controller.progressiveCaptions.aiOptions?.label {
+                        Text(detail).font(.caption)
+                    }
+                }
+            }
+        }
+        ForEach(PlayerView.deviceCaptionChoices(controller)) { choice in
+            Button(action: choice.choose) {
+                VStack(alignment: .leading) {
+                    Text(choice.label)
+                    if let detail = choice.detail {
                         Text(detail).font(.caption)
                     }
                 }

@@ -25,7 +25,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::topology::{resolve_build_sha, unix_ms};
 
-pub const FAILURE_DRILL_ARTIFACT_SCHEMA_VERSION: u32 = 1;
+pub const FAILURE_DRILL_ARTIFACT_SCHEMA_VERSION: u32 = 2;
 pub const FAILURE_DRILL_WRITE_OPERATIONS: u64 = 64;
 pub const LEADER_ELECTION_BUDGET_MILLIS: u64 = 10_000;
 pub const PROXY_CONNECT_TIMEOUT_MILLIS: u64 = 2_000;
@@ -89,6 +89,9 @@ pub struct FailureDrillObservation {
     pub write_operations: u64,
     pub request_attempts: u64,
     pub request_errors: u64,
+    /// Writes repeated because the client could not say whether the first
+    /// attempt was committed. See [`write_outcome_is_unknown`].
+    pub unknown_outcome_replays: u64,
     pub raw_write_latency_millis: Vec<u64>,
     pub recovery_millis: u64,
     pub writes_preserved: bool,
@@ -185,7 +188,7 @@ pub fn validate_failure_drill_artifact(artifact: &ClusterFailureDrillArtifact) -
     if artifact.schema_version != FAILURE_DRILL_ARTIFACT_SCHEMA_VERSION
         || artifact.evidence_scope != EVIDENCE_SCOPE
     {
-        bail!("failure-drill artifact identity is not semantic schema v1");
+        bail!("failure-drill artifact identity is not semantic schema v2");
     }
     if artifact.build_sha.len() != 40
         || !artifact
@@ -247,10 +250,24 @@ pub fn validate_failure_drill_artifact(artifact: &ClusterFailureDrillArtifact) -
     Ok(())
 }
 
+/// Whether the drill may write this value once more.
+///
+/// Only the first write after the leader dies can be handed to a stream that
+/// is already dead. Every other error, write or lost node is a failed request.
+pub(crate) fn write_outcome_is_unknown(target: &str, ordinal: u64, error: &str) -> bool {
+    target == "leader"
+        && ordinal == FAILURE_DRILL_WRITE_OPERATIONS / 2
+        && error.ends_with(
+            "API connection ended after dispatch; outcome unknown and request was not replayed",
+        )
+}
+
 fn validate_loss(observation: &FailureDrillObservation, expected: &str) -> Result<()> {
     if observation.target != expected
         || observation.write_operations != FAILURE_DRILL_WRITE_OPERATIONS
-        || observation.request_attempts != FAILURE_DRILL_WRITE_OPERATIONS
+        || observation.unknown_outcome_replays > u64::from(expected == "leader")
+        || observation.request_attempts
+            != FAILURE_DRILL_WRITE_OPERATIONS + observation.unknown_outcome_replays
         || observation.request_errors != 0
         || observation.raw_write_latency_millis.len() != FAILURE_DRILL_WRITE_OPERATIONS as usize
         || !observation.writes_preserved
@@ -700,7 +717,7 @@ mod tests {
 
     fn fixture() -> ClusterFailureDrillArtifact {
         ClusterFailureDrillArtifact {
-            schema_version: 1,
+            schema_version: 2,
             evidence_scope: EVIDENCE_SCOPE.to_owned(),
             build_sha: "a".repeat(40),
             started_at_unix_ms: 1_000,
@@ -733,6 +750,7 @@ mod tests {
                 write_operations: 64,
                 request_attempts: 64,
                 request_errors: 0,
+                unknown_outcome_replays: 0,
                 raw_write_latency_millis: vec![1; 64],
                 recovery_millis: 100,
                 writes_preserved: true,
@@ -745,6 +763,7 @@ mod tests {
                 write_operations: 64,
                 request_attempts: 64,
                 request_errors: 0,
+                unknown_outcome_replays: 0,
                 raw_write_latency_millis: vec![1; 64],
                 recovery_millis: 1_000,
                 writes_preserved: true,
@@ -770,6 +789,53 @@ mod tests {
                 unsafe_mutation_retries: 0,
             },
         }
+    }
+
+    #[test]
+    fn only_the_first_write_after_leader_loss_may_have_an_unknown_outcome() {
+        let unknown = "database error: Connect: API connection ended after dispatch; \
+                       outcome unknown and request was not replayed";
+        assert!(write_outcome_is_unknown("leader", 32, unknown));
+        for (target, ordinal, error) in [
+            ("follower", 32, unknown),
+            ("leader", 31, unknown),
+            ("leader", 33, unknown),
+            (
+                "leader",
+                32,
+                "database error: Connect: Connection to proxy endpoint lost",
+            ),
+            ("leader", 32, "database error: Timeout"),
+        ] {
+            assert!(
+                !write_outcome_is_unknown(target, ordinal, error),
+                "{target} {ordinal} {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn one_recorded_replay_is_accepted_after_leader_loss_only() {
+        let replayed = |attempts, replays| {
+            let mut artifact = fixture();
+            artifact.leader_loss.request_attempts = attempts;
+            artifact.leader_loss.unknown_outcome_replays = replays;
+            validate_failure_drill_artifact(&artifact)
+        };
+        replayed(65, 1).expect("one replay, counted as an attempt");
+        for (attempts, replays) in [(64, 1), (65, 0), (66, 2)] {
+            assert!(
+                replayed(attempts, replays).is_err(),
+                "{attempts} attempts, {replays} replays"
+            );
+        }
+        let mut follower = fixture();
+        follower.follower_loss.request_attempts = 65;
+        follower.follower_loss.unknown_outcome_replays = 1;
+        assert!(validate_failure_drill_artifact(&follower).is_err());
+        let mut failed = fixture();
+        failed.leader_loss.request_errors = 1;
+        assert!(validate_failure_drill_artifact(&failed).is_err());
     }
 
     #[test]
@@ -817,7 +883,7 @@ mod tests {
         assert!(validator.is_valid(&value));
         assert_eq!(
             schema.get("$id").and_then(serde_json::Value::as_str),
-            Some("https://plurx.tv/schemas/cluster-failure-drills-v1.json")
+            Some("https://plurx.tv/schemas/cluster-failure-drills-v2.json")
         );
         let mut extra = value;
         extra

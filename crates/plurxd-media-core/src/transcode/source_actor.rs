@@ -920,7 +920,8 @@ struct SourceViewerState {
     /// A direct owner's published session, in place of `start`.
     direct_start:
         Option<Result<crate::transcode::start_response::SourceDirectStart, SourceWorkerError>>,
-    /// The last admitted direct byte open; status never moves it.
+    /// The last admitted direct byte open or end of a direct byte body,
+    /// whichever is later; status never moves it.
     direct_activity: Option<Instant>,
     processed_cancel: Option<tokio_util::sync::CancellationToken>,
     processed_activity: Option<SourceProcessedActivity>,
@@ -991,6 +992,24 @@ impl SourceViewerState {
     fn responses_closed(&self) -> bool {
         self.bodies == 0 && self.writers.is_empty()
     }
+    /// Whether a published direct session has gone unused for
+    /// `SOURCE_DIRECT_IDLE`: by its own bodies only. A pooled connection
+    /// stays open after a play, so `writers` holds settlement
+    /// ([`Self::responses_closed`]) but says nothing about this play's use.
+    fn direct_idle(&self) -> bool {
+        self.bodies == 0
+            && self
+                .direct_activity
+                .is_none_or(|at| at.elapsed() >= direct::SOURCE_DIRECT_IDLE)
+    }
+    /// One counted body has ended. A direct play was in use until its byte
+    /// body did, however long ago that was opened.
+    fn body_ended(&mut self, direct_bytes: bool) {
+        self.bodies -= 1;
+        if direct_bytes {
+            self.direct_activity = Some(Instant::now());
+        }
+    }
 }
 pub struct SourceResponseGuard {
     owner: Arc<SourceViewerInner>,
@@ -999,6 +1018,9 @@ pub struct SourceResponseGuard {
     /// Set once the body has ended and this guard stands for its connection's
     /// writer instead ([`Self::hold_writer`]).
     writer: std::sync::OnceLock<ConnectionKey>,
+    /// This response carries a direct play's file bytes. A direct Status is
+    /// guarded too, but is never viewer activity.
+    direct_bytes: bool,
 }
 impl Drop for SourceResponseGuard {
     fn drop(&mut self) {
@@ -1008,7 +1030,7 @@ impl Drop for SourceResponseGuard {
             Some(key) => state
                 .writers
                 .retain(|held| !std::sync::Weak::ptr_eq(held, key)),
-            None => state.bodies -= 1,
+            None => state.body_ended(self.direct_bytes),
         }
         drop(state);
         self.owner.changed.notify_waiters();
@@ -1033,7 +1055,7 @@ impl SourceResponseGuard {
             return false;
         }
         state.writers.push(connection.clone());
-        state.bodies -= 1;
+        state.body_ended(self.direct_bytes);
         drop(state);
         self.owner.changed.notify_waiters();
         true
@@ -1514,6 +1536,7 @@ impl SourceViewerActor {
             source: None,
             source_request: None,
             writer: std::sync::OnceLock::new(),
+            direct_bytes: false,
         };
         let traced = |check: &'static str| {
             let incarnation = &incarnation;
@@ -1788,6 +1811,7 @@ impl SourceViewerActor {
             source: None,
             source_request: None,
             writer: std::sync::OnceLock::new(),
+            direct_bytes: false,
         };
         let initial = self.0.gate.current_owned(&self.0.assignment).await?;
         // An observation older than its bound is refreshed by the next read.
@@ -4106,6 +4130,7 @@ fn source_native_presentation(
             file_id: file.id,
             start_seconds: 0.0,
             media_origin_seconds: 0.0,
+            film_zero_seconds: 0,
             codecs,
             supplemental_codecs: encoding.processed_dv_supplemental(),
             frame_rate: Some(
@@ -4143,6 +4168,7 @@ fn source_native_presentation(
             file_id: facts.file.id,
             start_seconds: 0.0,
             media_origin_seconds: 0.0,
+            film_zero_seconds: 0,
             codecs,
             supplemental_codecs,
             frame_rate: frozen_video_frame_rate(probe),

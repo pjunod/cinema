@@ -564,6 +564,15 @@ impl CopyOutput {
             write!(&mut selected,
             "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:{}\n#EXT-X-MEDIA-SEQUENCE:{first}\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXT-X-START:TIME-OFFSET=0\n",
             self.target_seconds).map_err(|_| invalid())?;
+            // The writer names its lead once, in the header this one replaces.
+            if let Some(lead) = produced
+                .lines()
+                .take_while(|line| !line.starts_with("#EXTINF:"))
+                .find(|line| line.starts_with(crate::fmp4::PICTURE_LEAD_TAG))
+            {
+                selected.push_str(lead);
+                selected.push('\n');
+            }
             let mut lines = produced.lines();
             let mut next = first;
             let mut produced_last = None;

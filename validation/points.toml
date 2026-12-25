@@ -1339,6 +1339,9 @@ paths = [
   "crates/plurxd-base/src/{cli_exit,redact,schedule}.rs",
   "crates/plurxd-http/src/https/**",
   "crates/plurxd-http/src/http/subtitle_models.rs",
+  # The bounded soundtrack window on-device captions read.
+  "crates/plurxd-http/src/http/{audio_window,audio_window_tests}.rs",
+  "crates/plurxd-media-core/src/audio_window.rs",
   "crates/plurxd-media-core/src/subtitle_models/*.rs",
   "crates/plurxd-media-core/src/subtitle_models/admitted_work/**",
   "crates/plurxd-base/src/admitted_work.rs",
@@ -1418,6 +1421,9 @@ paths = [
   # S-08's stored-probe field-order backfill page: catalogue maintenance that
   # gives probed rows the token the scanner writes for the same document.
   "crates/plurx-core/src/store/field_order_backfill.rs",
+  # The stored-probe audio sample-entry backfill page: the same catalogue
+  # maintenance for the label the scanner records on ISO-BMFF audio streams.
+  "crates/plurx-core/src/store/audio_sample_entry_backfill.rs",
   "crates/plurxd-app/src/state/backfill_tests.rs",
   "crates/plurxd-app/src/state/fragment_index_validation_tests.rs",
   "crates/plurx-core/src/store/sqlite/library.rs",
@@ -1650,7 +1656,7 @@ paths = [
   "crates/plurxd-telemetry/src/playstart.rs",
   "crates/plurxd-base/src/{delivery,produce,scratch_ledger}.rs",
   "crates/plurxd-admission/src/{admission,waitpool}.rs",
-  "crates/plurxd-media-core/src/{copyseg,decode_facts,dv_segment,ffmpeg,fontenv,fontenv_tests,fragindex,fragment_index_cluster,hevc_census,meter,pgs_overlay,playback_cache,process_control,prodrun,producer_spawn,progressive,renditiondir,rolling_provenance,scratch_put,source_fence,subtitle_ride_along,subtitle_ranges,subtitle_source,subtitles,transcode,vodencode,vodencode_manager_tests,vodencode_tests,vodgen,vodserve}.rs",
+  "crates/plurxd-media-core/src/{copyseg,decode_facts,dv_segment,ffmpeg,fontenv,fontenv_tests,fragindex,fragment_index_cluster,hevc_census,meter,object_render_stage,pgs_overlay,playback_cache,process_control,prodrun,producer_spawn,progressive,renditiondir,rolling_provenance,scratch_put,source_fence,subtitle_ride_along,subtitle_ranges,subtitle_source,subtitles,transcode,vodencode,vodencode_manager_tests,vodencode_tests,vodgen,vodserve}.rs",
   "crates/plurxd-media-core/src/vodgen/tests/merged_landing.rs",
   "crates/plurxd-base/src/{dvpipe,prodexec,prodsched,rolling_output,titlestore}.rs",
   "crates/plurxd-base/src/seam_hooks.rs",
@@ -2006,6 +2012,7 @@ contract = "Every file of the shipped web app — a shell of markup and tags plu
 paths = [
   "clients/desktop-remote/**",
   "docs/brand/tokens.css",
+  "crates/plurxd-http/src/http/public_url.rs",
   "crates/plurxd-http/src/http/web.rs",
   "crates/plurxd/src/web/**",
   "docs/features/SETTINGS-NAVIGATION-AND-DEVELOPER-STATUS.md",
@@ -2499,7 +2506,7 @@ timeout_seconds = 600
 id = "diagnostics.reports"
 title = "Bounded private incident reports"
 contract = "Diagnostic reports use a closed schema and bounded archives without playback authority or secret fields."
-paths = ["crates/plurx-core/src/diagnostics.rs", "crates/plurx-core/examples/diagnostic-inspect.rs", "crates/plurx-core/tests/fixtures/diagnostics-v1.json", "crates/plurx-core/tests/fixtures/diagnostics-events-v1.json", "crates/plurx-core/tests/fixtures/diagnostics-events-codes-v1.json", "crates/plurx-core/tests/fixtures/diagnostics-codes-v1.json", "scripts/diagnostics-codes", "tests/web/diagnostics-requests.test.js", "tests/web/diagnostics-support-browser.cjs", "crates/plurxd/src/web/core/diagnostics-wire.js", "tests/web/diagnostics-wire.test.js", "tests/web/diagnostics-recorder.test.js", "crates/plurxd/src/web/core/diagnostics-*.js", "crates/plurxd/src/web/pages/diagnostics.js", "scripts/remote-diagnostics-status", "crates/plurxd-telemetry/src/diagnostics.rs", "crates/plurxd-http/src/http/diagnostics.rs", "crates/plurxd-telemetry/src/session_correlation.rs", "crates/plurxd-media-core/src/diagnostics/mod.rs", "crates/plurxd-http/src/diagnostics/snapshot_lifecycle_tests.rs", "crates/plurxd-telemetry/src/diagnostics_delivery.rs", "crates/plurxd-http/src/http/diagnostics_delivery.rs", "crates/plurx-support/**", "clients/apple/Sources/Diagnostic*.swift", "clients/apple/Tests/Diagnostic*.swift", "clients/android/app/src/main/java/tv/plurx/app/diagnostics/Diagnostic*.kt", "clients/android/app/src/test/java/tv/plurx/app/diagnostics/Diagnostic*.kt"]
+paths = ["crates/plurx-core/src/diagnostics.rs", "crates/plurx-core/examples/diagnostic-inspect.rs", "crates/plurx-core/tests/fixtures/diagnostics-v1.json", "crates/plurx-core/tests/fixtures/diagnostics-events-v1.json", "crates/plurx-core/tests/fixtures/diagnostics-codes-v1.json", "scripts/diagnostics-codes", "tests/operations/test_diagnostics_codes.py", "tests/web/diagnostics-requests.test.js", "tests/web/diagnostics-support-browser.cjs", "crates/plurxd/src/web/core/diagnostics-wire.js", "tests/web/diagnostics-wire.test.js", "tests/web/diagnostics-recorder.test.js", "crates/plurxd/src/web/core/diagnostics-*.js", "crates/plurxd/src/web/pages/diagnostics.js", "scripts/remote-diagnostics-status", "crates/plurxd-telemetry/src/diagnostics.rs", "crates/plurxd-http/src/http/diagnostics.rs", "crates/plurxd-telemetry/src/session_correlation.rs", "crates/plurxd-media-core/src/diagnostics/mod.rs", "crates/plurxd-http/src/diagnostics/snapshot_lifecycle_tests.rs", "crates/plurxd-telemetry/src/diagnostics_delivery.rs", "crates/plurxd-http/src/http/diagnostics_delivery.rs", "crates/plurx-support/**", "clients/apple/Sources/Diagnostic*.swift", "clients/apple/Tests/Diagnostic*.swift", "clients/android/app/src/main/java/tv/plurx/app/diagnostics/Diagnostic*.kt", "clients/android/app/src/test/java/tv/plurx/app/diagnostics/Diagnostic*.kt"]
 checks = ["diagnostics-contract", "rust-gate"]
 
 [[points]]

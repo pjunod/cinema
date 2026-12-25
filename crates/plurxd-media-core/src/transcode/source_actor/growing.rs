@@ -269,6 +269,7 @@ impl SourceViewerActor {
             source: None,
             source_request: None,
             writer: std::sync::OnceLock::new(),
+            direct_bytes: false,
         };
         let initial = self.0.gate.current_owned(&self.0.assignment).await?;
         // An observation older than its bound is refreshed by the next read.
@@ -526,6 +527,7 @@ impl SourceViewerActor {
                             file_id: backing.file.id,
                             start_seconds: backing.request.start_seconds,
                             media_origin_seconds: origin,
+                            film_zero_seconds: 0,
                             codecs,
                             supplemental_codecs,
                             frame_rate: frozen_video_frame_rate(probe.as_deref()),

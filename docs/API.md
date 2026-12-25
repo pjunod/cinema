@@ -29,7 +29,7 @@ This file is the specification in the meantime, written by reading the routers
 and the handlers on 2026-09-07. Where a plan document and the code disagreed,
 the code won and the disagreement is recorded in §23.
 
-As of 2026-12-24, Cinema has 515 routes declared by the ordinary listener's
+As of 2026-12-25, Cinema has 517 routes declared by the ordinary listener's
 assembled router. The ordinary HTTP listener (`:32400` by default) and optional
 HTTPS listener (`:32443`, off by default) serve the identical five surfaces
 below. HTTPS requires restart and explicit client trust.
@@ -38,7 +38,7 @@ Sharing uses a separate private TLS listener with its own peer credentials
 API is the only one under a version prefix, and §7-§18 state that prefix once
 per section rather than repeating it in every row.
 
-plurx has 515 routes across the registered routers.
+plurx has 517 routes across the registered routers.
 
 A test keeps that number and this inventory honest:
 `tests/operations/test_api_doc_routes.py` parses the router and fails the
@@ -407,7 +407,7 @@ families. No `/api/v1/cluster/*` path matches either.
 |---|---|---|---|
 | GET | `/api/v1/server` | public | Identity, version, and whether first-run setup is required |
 | GET | `/api/v1/server/discovery` | public | Store-free `{ "advertise": bool }`: standalone/voter true, learner/absent false; available through learner, maintenance and fenced admission, with `Cache-Control: no-store` |
-| GET | `/api/v1/server/node` | bearer | The answering node's `hostname` and the `display_name` clients show for this server |
+| GET | `/api/v1/server/node` | bearer | The answering node's `hostname`, the `display_name` clients show for this server, and `cluster_member` |
 | POST | `/api/v1/setup` | public, only while zero users exist | Creates the first admin and returns a token |
 | POST | `/api/v1/auth/login` | public | Verifies credentials, mints a token |
 | POST | `/api/v1/auth/logout` | bearer | Deletes this token's digest, cluster-wide |
@@ -447,7 +447,8 @@ Fields: `name`, `version` (bare semver, which is what clients compare), `build`
 `cluster_advertisement`, `present_nodes` (the replicated
 `cluster.present_nodes` switch, default `false`: whether Plex clients are
 shown each cluster node instead of one server; it has no effect on a server
-outside a cluster), `uptime_seconds`, `setup_required`, `android_app`,
+outside a cluster), `public_url` (the replicated `cluster.public_url`, the one
+address for the web app; absent when none is set), `uptime_seconds`, `setup_required`, `android_app`,
 `playback_auto_abr` (always `true`: adaptive Auto is always on),
 `display_mode_match` (the replicated Android-TV cadence switch; missing storage
 is `false`). Also `decoder_compaction_contract`, `display_aware_auto_protocol`
@@ -461,7 +462,9 @@ ships under a new token.
 `GET /api/v1/server/node` (signed in) names the machine: `hostname` (the
 answering node's short hostname, the name the cluster roster shows; absent
 when it has none) and `display_name` — the operator's chosen name, else the
-hostname, else `name`. It is a separate route because a hostname is not for
+hostname, else `name`. `cluster_member` is true while the node is a member of a
+cluster, by the rule that decides whether Plex-compatible clients may be shown
+it; the web app names the node in its header only then. It is a separate route because a hostname is not for
 an unauthenticated caller. `GET /api/v1/system` (admin) carries both too.
 
 ### 4.2 `POST /api/v1/setup`
@@ -620,6 +623,7 @@ No secret and no digest beyond an eight-character fingerprint is ever in it.
 |---|---|---|---|
 | GET | `/api/v1/settings` | admin | Full settings snapshot; capacity provenance includes a separate atomic revision snapshot |
 | PUT | `/api/v1/settings` | admin | Partial update; returns the new full snapshot |
+| GET | `/api/v1/settings/public-url` | admin | Asks the saved public address, from this node and for at most 5 s, whether it answers as this server; advisory |
 | GET | `/api/v1/maintenance` | admin | This node's id, hostname and platform, and each Maintenance job's last run (`probe_retry`, `artwork_retry`, `transcode_cleanup` (this node), `scan_on_startup`, `cache_produce`): `started_at`, `finished_at` (null while running), `trigger`, `node_id`, a per-job `result` or an `error` |
 | POST | `/api/v1/maintenance/jobs/{job}/run` | admin | Run now for `probe_retry`, `artwork_retry` or `transcode_cleanup`: 202 with the started run; 409 when it is already running or this node may not take the cluster-wide lease; 404 for any other job |
 | PUT | `/api/v1/settings/transcode-capacity` | admin | Explicit Automatic/limit choices in one revision-CAS transaction; returns settings, or 409 on stale form/unavailable schema |
@@ -752,6 +756,19 @@ These observations never reject a saved choice.
 as `cluster.present_nodes` and reported to every client as `present_nodes` on
 `GET /api/v1/server` (§4). On, each cluster member presents its node id to Plex
 clients instead of the cluster id. Saving it never depends on readiness.
+
+`cluster_public_url` is an admin-writable string (default `""`), stored as
+`cluster.public_url` and reported to every client as `public_url` on
+`GET /api/v1/server` (§4). It must be an absolute `http` or `https` origin with
+no path, query, fragment or user information, else 400; it is stored in
+canonical form, and an empty value clears it. While it is set and
+`cluster_present_nodes` is off, a browser page load of the web app on any other
+host name answers 302 to the same path there. No API route is redirected.
+`GET /api/v1/settings/public-url` answers `{"url", "answer"}` for the saved
+address: `this_server`, `redirect_loop` (this server, but its page is redirected
+back to the same address, because a proxy does not pass the original `Host`),
+`another_server` or `no_answer`, and both null when none is set. It follows
+redirects only to the same host name. It is advice only and no save depends on it.
 
 `hevc_unverified_copy` is an admin-writable boolean (default `false`). It
 allows new HEVC copy starts without configuration proof, including rolling and
@@ -1355,7 +1372,8 @@ its detail screen from:
 "audio_streams": [
   { "index": 1,          // index among AUDIO streams (ffmpeg a:{n}), not global
     "codec": "truehd", "channels": 8,
-    "language": "eng", "title": "Atmos", "default": true }
+    "language": "eng", "title": "Atmos", "default": true,
+    "sample_entry": "mlpa" }           // ISO-BMFF files only; absent otherwise
 ],
 "subtitle_streams": [
   { "index": 2, "codec": "subrip", "language": "eng", "title": "English",
@@ -1369,6 +1387,16 @@ its detail screen from:
                 "preferred_language_status": "selected" }
 }
 ```
+
+`audio_streams[].sample_entry` is the four-character sample-entry label an
+MP4/MOV track is stored under, exactly as the container spells it (`mp4a`,
+`ac-3`, `ec-3`, `fLaC`). It is the container's claim; `codec` is what the
+probe found in the samples. The key is absent for every other container and
+for rows whose label was never recorded, and absent means unknown, never
+"matches". The two can disagree: `"codec": "eac3"` with `"sample_entry":
+"ac-3"` is a Dolby Digital Plus track labelled by its AC-3 core, and the server
+never direct plays a file that holds one ([PLAYBACK.md](PLAYBACK.md)). A client may show the
+label beside the codec; it must not derive a codec from it.
 
 `preferred_language_status` is `selected` · `available` · `missing` ·
 `unknown` · `no_tracks`. `available` is deliberately distinct from `selected`,
@@ -2225,6 +2253,7 @@ qualification; the design is
 | GET | `/hls/{session}/speaker-atmos/{track}` | session capability | Return the version of the speaker render for this HLS session: the source generation its create pinned, rebased to the session's achieved origin. `{track}` must be the session's selected zero-based source soundtrack. Return 404 for another track, a split soundtrack, a replaced source, an origin not measured exactly or a missing render. Served only by the node that owns the session: a session owned by another node gets 404 (never relayed), and the player keeps ordinary audio until renders are placed with their sessions. |
 | GET, HEAD | `/hls/{session}/speaker-atmos/{track}/{version}` | session capability | Seekable 48 kHz stereo float WAVE (a synthesized 44-byte header, then the render from the session's first sample), with HTTP range support. The version is re-derived on every request; a stale one returns 404. Owner-only, like discovery. |
 | GET | `/files/{id}/download` | bearer or query token | Original file attachment, full HTTP range support; does not register playback |
+| GET | `/files/{id}/audio-window` | bearer or query token | One soundtrack window as 16 kHz mono 16-bit PCM WAV, for [captions recognized on the viewer's device](features/DEVICE-CAPTIONS.md). Query: `audio` (track ordinal, required), `from_ms` (required, inside the file), `duration_ms` (default 30000, at most 60000; clamped to the file's end). Sample 0 is film time `from_ms`. Touches no playback session; `Cache-Control: private, no-store`. `400` for a bad parameter, `404` for an unknown file or missing source, `422 audio_window_undecodable`, `503 audio_window_busy` with `Retry-After` when no CPU thread is free. |
 | GET | `/files/{id}/stream.mp4` | bearer | Progressive fragmented-MP4 remux from a live ffmpeg pipe |
 | GET | `/stream/{id}/status` | bearer, owner-checked | Progress of one progressive remux |
 
@@ -2468,8 +2497,12 @@ The response carries `session_id`, `playlist_url`, `duration_ms`,
   from just before the first picture. The media playlist then carries the
   difference as a comment, `#PLURX-PICTURE-LEAD-MS:<ms>`, and a client built
   on hls.js subtracts it from `media_origin_ms`. The comment is absent when
-  there is no difference, and on a session from 0:00, where it is not
-  measured. Other players ignore the line.
+  there is no difference. Other players ignore the line.
+- A copy session from 0:00 puts film time zero some whole seconds into its
+  media timestamps, so decode times do not start at 0. Players rebase on the
+  first segment, and WebVTT segments carry the same offset in
+  `X-TIMESTAMP-MAP`. A film whose first picture comes after its first sound
+  shows that picture from zero.
 - `vod` means the whole stream already exists on disk (a pre-transcode cache
   hit), so the player treats it like direct play and does not arm the stall
   watchdog's restart.
@@ -3580,7 +3613,7 @@ valid URL, the only way forward is to release and start over.
 | POST | `/api/v1/binge/shows/{id}/join` | bearer | Ask to join (or resume in) the show's open plan with the lowest id; body `{from?}`. 200 `{asked, plan_id}`; 409 `no_open_plan`, or `already_starting` while a start the caller withdrew on the show is still being taken back |
 | POST | `/api/v1/binge/shows/{id}/leave` | bearer | Leave the show's plan, or withdraw a start. 200 `{left}`; 403 `not_a_member` |
 | POST | `/api/v1/binge/shows/{id}/end` | bearer | End the show's plan: its requester, or an admin (sent with `admin: true`). 200 `{ending, plan_id}`; 403 `not_requester`; 409 `no_open_plan` |
-| POST, DELETE | `/api/v1/binge/episodes/{id}/skip` | bearer | *Skip this episode* for an active member (sent once; 200 `{skipped, new}`; 400 for a special; 403 `not_a_member`), or take it back locally (200 `{cleared}`, nothing sent) |
+| POST, DELETE | `/api/v1/binge/episodes/{id}/skip` | bearer | *Skip this episode* for an active member (sent once; 200 `{skipped, new}`; 400 for a special; 403 `not_a_member`), or take it back (200 `{cleared}`; Curator is sent one `unwatched` with `skip_undone`, unless the caller has watched the episode since) |
 | GET | `/api/v1/binge/invitations` | bearer | `{received, sent}`: invitations to the caller and the pending ones they sent (invitees shown to their inviter only) |
 | POST | `/api/v1/binge/invitations/{id}/accept` | bearer | Join the invitation's plan; body `{from?}`. 200 `{done, plan_id}`; 404; 409 `no_open_plan` / `not_pending` |
 | POST | `/api/v1/binge/invitations/{id}/decline` | bearer | Turn it down (nothing sent). 200; 404; 409 `not_pending` |
@@ -4608,7 +4641,7 @@ Every route is admin unless the row says otherwise. `/cluster/status` and
 | POST/DELETE | `/api/v1/cluster/nodes/{node_id}/maintenance` | admin | Enters and clears the durable maintenance fence on **this** process |
 | POST | `/api/v1/cluster/nodes/{node_id}/intake` | admin | Body `{accepting}`. `false` enters maintenance, `true` leaves it, on the named node: this node runs it itself; another node is asked over the signed `/_internal/v1/activity-intake` exchange and prepares its own fence. Returns that node's roster; refusals keep their code (`maintenance_preflight_unsafe`, `maintenance_resume_unsafe`, …) and sentence. `node_not_found` for a non-member; `409 intake_needs_cluster` on a server that is not a replicated cluster member |
 | POST | `/api/v1/cluster/election` | admin | Forces a leadership change |
-| GET | `/api/v1/cluster/ingress` | bearer | Up to 8 reachable peer **origins** to retry a media capability against |
+| GET | `/api/v1/cluster/ingress` | bearer | Up to 8 client **origins** of this cluster's voters, the answering node first, each with a host name to show |
 | GET | `/api/v1/cluster/media` | admin | Media-pool placement diagnostics |
 | POST | `/api/v1/cluster/media/offers` | admin | Diagnostic placement offers for one file |
 | POST | `/api/v1/cluster/leave` | admin **+ body `node_id` = this backend** | Removes this process from membership, then drains and exits |
@@ -4642,8 +4675,27 @@ pipeline changed so that variant cannot be resolved, it returns conflict; use
 the media detail analysis action to request a new current generation.
 
 `GET /api/v1/cluster/ingress` is the one route here any signed-in user may
-call: it returns reachable peer **origins** a client can retry a media
-capability against, and never node ids, Raft addresses or private ports.
+call. It lists the **origins** a client can reach this cluster through:
+
+```json
+{
+  "node_urls": ["https://media1.lan:32443", "https://media2.lan:32443"],
+  "nodes": [
+    {"url": "https://media1.lan:32443", "label": "lab1"},
+    {"url": "https://media2.lan:32443", "label": "lab2"}
+  ]
+}
+```
+
+`node_urls` and `nodes` are the same list in the same order, at most 8 long.
+The answering node comes first when it is a voter; the rest are the other
+committed voters heard from recently. A learner, a node still joining, and a
+node that publishes no client origin are never listed, and a standalone server
+returns both lists empty. Each `url` is the origin that node publishes for
+clients (`cluster.client_url` in [OPERATIONS.md](OPERATIONS.md)), not the
+address other nodes use. Each `label` is the node's short host name, or the
+origin's host when the node has no name. The answer never carries node ids,
+Raft addresses or private ports.
 
 ### 19.1 Joining
 

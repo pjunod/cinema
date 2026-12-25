@@ -2200,7 +2200,7 @@ assert.equal(context.ACT_TIMER, null);
         vod_web = workflow.split("\n  vod_web:", 1)[1].split(
             "\n  web_layout:", 1
         )[0]
-        # A capacity edge: both Chromium gates pin the same four cores.
+        # A capacity edge: both Chromium gates can land on one physical host.
         self.assertIn("needs: [scope, structure, web_layout]", vod_web)
         self.assertIn("--cpuset-cpus 0-3", vod_web)
         self.assertIn("--cpuset-cpus 0-3", web_layout)
@@ -3094,7 +3094,7 @@ assert.equal(context.ACT_TIMER, null);
         )
         gate = makefile.split("\nfast-rust-gate:", 1)[1].split("\n\n", 1)[0]
         self.assertIn("$(CARGO) clippy --locked -p plurxd --all-targets -- -D warnings", gate)
-        self.assertIn("$(CARGO) clippy --workspace --locked --all-targets --features plurxd/cluster -- -D warnings", gate)
+        self.assertIn("$(CARGO) clippy --workspace --locked --all-targets --features plurxd/cluster-integration-tests -- -D warnings", gate)
         self.assertIn("standalone-graph-check", gate)
         self.assertIn("$(MAKE) hiqlite-vendor-clippy", gate)
         self.assertNotIn("check --workspace", gate)
@@ -3760,6 +3760,36 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("""read -r magic filesystem < <(stat -f -c '%t %T' -- "$scratch")""", commands)
         self.assertIn("  ef53|58465342|9123683e|2fc12fc1) ;;", commands)
         self.assertEqual(commands[-1], 'TMPDIR="$scratch" make cluster-daemon-check')
+
+    def test_cluster_databases_stay_in_job_owned_scratch(self):
+        # A cancel kills these jobs outright, so whatever they had put in the
+        # host's /tmp stayed there: 2.7 GB on a host whose /tmp is memory.
+        scratch = "python3 -m validation.job_scratch run -- "
+        ci = workflow_job_blocks(".forgejo/workflows/ci.yml")
+        store = workflow_job_blocks(".forgejo/workflows/store-shards.yml")
+        backstop = workflow_job_blocks(".forgejo/workflows/cluster-store-backstop.yml")
+        for job, name, command in (
+            (ci["cluster_transport_recovery_voter"], "Run 20 voter snapshot recovery cycles",
+             "make cluster-transport-recovery-voter-check"),
+            (ci["cluster_transport_recovery_learner"], "Run 20 learner snapshot recovery cycles",
+             "make cluster-transport-recovery-learner-check"),
+            (store["lineage"], "Verify the full schema-lineage bridge",
+             "scripts/require-test-count cargo test"),
+            (store["lineage"], "Verify the full schema-lineage bridge and record its profiles",
+             "scripts/require-test-count python3 -m validation.coverage_profiles capture"),
+            (backstop["cluster-store-backstop"], "Run the complete Store inventory without sharding",
+             "make cluster-store-check"),
+        ):
+            with self.subTest(step=name):
+                step = workflow_step_blocks(job)[name]
+                lines = [line.strip() for line in workflow_step_literal(step, "run")
+                         if not line.lstrip().startswith("#")]
+                commands = " ".join(lines).replace("\\ ", "")
+                self.assertEqual(commands.count(command), 1)
+                self.assertIn(scratch + command, commands)
+                # A pipe to tee must still report the command's own failure.
+                self.assertIn("set -euo pipefail", lines)
+                self.assertNotIn("TMPDIR", step)
 
     def test_debug_fixture_checks_use_the_rust_test_stack(self):
         jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
@@ -4777,7 +4807,7 @@ assert.equal(context.ACT_TIMER, null);
 
         self.assertEqual(len(contract_commands), 7)
         self.assertEqual(contract_commands[0], 'test "$(uname -s)" = Linux')
-        self.assertIn("PLURX_EXPECT_TEST_COUNT=85", contract_commands[1])
+        self.assertIn("PLURX_EXPECT_TEST_COUNT=86", contract_commands[1])
         self.assertIn("PLURX_EXPECT_TEST_NAMES=", contract_commands[1])
         self.assertIn("scripts/require-test-count", contract_commands[1])
         self.assertIn("transport_recovery --lib", contract_commands[1])
@@ -5458,13 +5488,7 @@ assert.equal(context.ACT_TIMER, null);
         general = local("Linux", "X64", "lab", "general")
         # Container jobs that ran on `general` run in a one-job CI Fleet VM of
         # the light label class (FIRECRACKER_LABEL_CLASSES.md in noirr/ci-fleet);
-        # host-mode jobs stay on `general` until the host class exists. So do
-        # the jobs that download from a package registry, which a guest's
-        # egress proxy refuses (test_web_types.py names them).
-        registry_jobs = {
-            (".forgejo/workflows/main-fast-lane.yml", "web_compile"),
-            (".forgejo/workflows/effort-ci.yml", "web_static"),
-        }
+        # host-mode jobs stay on `general` until the host class exists.
         light = "    runs-on: [ci-fleet-plurx-light-v1]"
         # Container-bounded heavy and compile jobs run in a one-job VM of the
         # heavy label class.
@@ -5500,8 +5524,7 @@ assert.equal(context.ACT_TIMER, null);
                 if runs_on is None:
                     self.assertIn("\n    uses:", block, f"{path}:{name} has no runner")
                     continue
-                in_class = "\n    container:" in block and (path, name) not in registry_jobs
-                expected = light if in_class else general
+                expected = light if "\n    container:" in block else general
                 if (
                     path == ".forgejo/workflows/ci.yml" and name == "apple"
                 ) or (
@@ -5509,24 +5532,16 @@ assert.equal(context.ACT_TIMER, null);
                     and name == "apple_compile"
                 ):
                     expected = apple
-                elif path in (
-                    ".forgejo/workflows/ci.yml", ".forgejo/workflows/effort-ci.yml"
-                ) and name == "preflight":
-                    # They can stage NumPy from PyPI, so they stay off the class too.
-                    expected = release_high_cpu
                 elif path == ".forgejo/workflows/ci.yml" and name in {
-                    "check", "cluster_daemon"
+                    "check", "cluster_daemon", "web_layout"
                 }:
                     # Container-bounded heavy jobs run in a one-job CI Fleet VM
                     # of the heavy label class. The daemon suite's pinned image
                     # retains shipped FFmpeg 8.
                     expected = heavy
-                elif path == ".forgejo/workflows/ci.yml" and name in {
-                    "web_layout", "vod_web"
-                }:
-                    # web_layout's first run on the class is still to be
-                    # proven; vod_web's Cargo cache demands 45 GB
-                    # free, more than the class's 40 GiB guest disk.
+                elif path == ".forgejo/workflows/ci.yml" and name == "vod_web":
+                    # Its Cargo cache demands 45 GB free, more than the
+                    # class's 40 GiB guest disk.
                     expected = "    runs-on: [ci-nonvoter-heavy-amd64]"
                 elif path == ".forgejo/workflows/ci.yml" and name == "rust_coverage":
                     expected = "    runs-on: [ci-nonvoter-heavy-amd64]"
@@ -6178,7 +6193,7 @@ assert.equal(context.ACT_TIMER, null);
                 if light in selected:
                     expected_labels = light
                 else:
-                    expected_labels = (*general, "high-cpu") if (relative, name) in bounded_preflights else general
+                    expected_labels = general
                     if not any(set(labels) == set(expected_labels) for labels in selected):
                         continue
                 header = block.split("    steps:\n", 1)[0]

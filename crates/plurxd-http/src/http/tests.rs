@@ -1189,6 +1189,7 @@ async fn metrics_route_attribution_renders_fixed_labels_and_scoped_store_counts(
         ("/api/v1/files/{id}/direct", 5),
         ("/api/v1/files/{id}/download", 5),
         ("/api/v1/files/{id}/content", 5),
+        ("/api/v1/files/{id}/audio-window", 5),
         ("/api/v1/files/{id}/subs/{subtitle}", 5),
         ("/library/parts/{file_id}/{mtime}/{name}", 5),
         ("/api/v1/system/search-index/rebuild", 6),
@@ -6868,6 +6869,305 @@ async fn present_nodes_saves_is_public_and_leaves_a_standalone_identity_alone() 
     }
 }
 
+/// A browser's page load at `host`: its status and where it was sent.
+async fn page_load(app: &Router, uri: &str, host: &str) -> (StatusCode, Option<String>) {
+    let request = Request::builder()
+        .uri(uri)
+        .header("host", host)
+        .header("accept", "text/html,application/xhtml+xml,*/*;q=0.8")
+        .body(Body::empty())
+        .expect("request");
+    let response = app.clone().oneshot(request).await.expect("response");
+    let location = response
+        .headers()
+        .get("location")
+        .map(|value| value.to_str().expect("location").to_owned());
+    if location.is_some() {
+        assert_eq!(response.headers()["cache-control"], "no-store", "{uri}");
+    }
+    (response.status(), location)
+}
+
+/// `cluster.public_url` is stored canonically, refused only when it is not an
+/// address, cleared by an empty value, and public only while it is set.
+#[tokio::test]
+async fn public_url_is_validated_canonical_public_and_clearable() {
+    let (app, state) = test_app_with_state();
+    let admin = setup_admin(&app).await;
+    let save = |value: &str| {
+        put(
+            "/api/v1/settings",
+            Some(&admin),
+            json!({"cluster_public_url": value, "server_name": format!("at {value}")}),
+        )
+    };
+    let (_, info) = call(&app, get("/api/v1/server", None)).await;
+    assert!(info.get("public_url").is_none(), "{info}");
+
+    let (status, saved) = call(&app, save(" HTTPS://Cinema.Example:443/ ")).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["cluster_public_url"], "https://cinema.example");
+    let (_, info) = call(&app, get("/api/v1/server", None)).await;
+    assert_eq!(info["public_url"], "https://cinema.example", "{info}");
+
+    for refused in ["cinema.example", "https://cinema.example/web"] {
+        let (status, body) = call(&app, save(refused)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}: {body}");
+        // Refused before the first write, so no other field was saved.
+        let (_, info) = call(&app, get("/api/v1/server", None)).await;
+        assert_eq!(info["public_url"], "https://cinema.example");
+        assert_eq!(info["name"], "at  HTTPS://Cinema.Example:443/");
+    }
+
+    let (status, saved) = call(&app, save("")).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["cluster_public_url"], "");
+    let (_, info) = call(&app, get("/api/v1/server", None)).await;
+    assert!(info.get("public_url").is_none(), "{info}");
+    // What a save would refuse is not shown as an address either.
+    state
+        .store
+        .put_setting(
+            plurx_core::store::keys::CLUSTER_PUBLIC_URL,
+            "cinema.example",
+        )
+        .await
+        .expect("invalid value");
+    let (_, settings) = call(&app, get("/api/v1/settings", Some(&admin))).await;
+    assert_eq!(settings["cluster_public_url"], "");
+    let (status, _) = call(&app, save("")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        state
+            .store
+            .get_setting(plurx_core::store::keys::CLUSTER_PUBLIC_URL)
+            .await
+            .expect("setting")
+            .as_deref(),
+        Some("")
+    );
+}
+
+#[tokio::test]
+async fn page_loads_follow_the_public_url_until_nodes_are_shown() {
+    use plurx_core::store::keys;
+    let (app, state) = test_app_with_state();
+    let node = "10.42.0.3:32400";
+    let served = (StatusCode::OK, None);
+    let sent = |path: &str| {
+        (
+            StatusCode::FOUND,
+            Some(format!("https://cinema.example{path}")),
+        )
+    };
+    assert_eq!(page_load(&app, "/", node).await, served);
+
+    state
+        .store
+        .put_setting(keys::CLUSTER_PUBLIC_URL, "https://cinema.example")
+        .await
+        .expect("public address");
+    assert_eq!(page_load(&app, "/", node).await, sent("/"));
+    assert_eq!(
+        page_load(&app, "/library/7/list?sort=added&x=a%20b", node).await,
+        sent("/library/7/list?sort=added&x=a%20b")
+    );
+    // On this port `/web/index.html` is the web app too, not a Jellyfin answer.
+    assert_eq!(
+        page_load(&app, "/web/index.html", node).await,
+        sent("/web/index.html")
+    );
+    for path in ["/", "/web/index.html"] {
+        let head = Request::builder()
+            .method("HEAD")
+            .uri(path)
+            .header("host", node)
+            .header("accept", "text/html")
+            .body(Body::empty())
+            .expect("request");
+        let response = app.clone().oneshot(head).await.expect("response");
+        assert!(response.headers().get("location").is_none(), "HEAD {path}");
+    }
+    assert_eq!(page_load(&app, "/", "cinema.example").await, served);
+    assert_eq!(
+        page_load(&app, "/some/page", "cinema.example:32400").await,
+        served
+    );
+
+    // Even a request that looks like a page load gets its own answer anywhere
+    // but the web app's document.
+    for path in [
+        "/api/v1/server",
+        "/api/v1/settings",
+        "/api/v1/hls/session/index.m3u8",
+        "/api/nothing",
+        "/local/nothing",
+        "/assets/app.css",
+        "/assets/nothing.js",
+        "/manifest.webmanifest",
+        "/icons/icon-192.png",
+        "/healthz",
+        "/metrics",
+        "/identity",
+        "/library/sections",
+        "/library/parts/1/2/file.mkv",
+        "/photo/:/transcode",
+        "/jellyfin/System/Info/Public",
+        "/jellyfin/nothing",
+        "/download/plurx-android.apk",
+    ] {
+        let (status, location) = page_load(&app, path, node).await;
+        assert_eq!(location, None, "{path}");
+        assert_ne!(status, StatusCode::FOUND, "{path}");
+    }
+    let mut post = post("/some/page", None, json!({}));
+    post.headers_mut()
+        .insert("accept", "text/html".parse().expect("accept"));
+    post.headers_mut()
+        .insert("host", node.parse().expect("host"));
+    let response = app.clone().oneshot(post).await.expect("response");
+    assert!(response.headers().get("location").is_none());
+
+    for (switch, expected) in [("1", served.clone()), ("0", sent("/"))] {
+        state
+            .store
+            .put_setting(keys::CLUSTER_PRESENT_NODES, switch)
+            .await
+            .expect("switch");
+        assert_eq!(page_load(&app, "/", node).await, expected, "{switch}");
+    }
+    state
+        .store
+        .put_setting(keys::CLUSTER_PUBLIC_URL, "")
+        .await
+        .expect("clear");
+    assert_eq!(page_load(&app, "/", node).await, served);
+}
+
+/// The page is what an admin needs when the store is in trouble.
+#[tokio::test]
+async fn an_unreadable_public_url_serves_the_page_here() {
+    let dir = crate::test_tempdir().expect("database directory");
+    let db = dir.path().join("plurx.db");
+    let store = Arc::new(SqliteStore::open(&db).expect("store"));
+    let state = test_state_with_store(store, "test-node".into());
+    let app = router(state.clone());
+    state
+        .store
+        .put_setting(
+            plurx_core::store::keys::CLUSTER_PUBLIC_URL,
+            "https://cinema.example",
+        )
+        .await
+        .expect("public address");
+    assert_eq!(page_load(&app, "/", "10.42.0.3").await.0, StatusCode::FOUND);
+    rusqlite::Connection::open(&db)
+        .expect("fixture connection")
+        .execute_batch("ALTER TABLE settings RENAME TO settings_gone")
+        .expect("break the settings table");
+    assert!(
+        state
+            .applied
+            .setting(plurx_core::store::keys::CLUSTER_PUBLIC_URL)
+            .await
+            .is_err(),
+        "the read this test is about fails"
+    );
+    for path in ["/", "/some/page"] {
+        assert_eq!(
+            page_load(&app, path, "10.42.0.3").await,
+            (StatusCode::OK, None),
+            "{path}"
+        );
+    }
+}
+
+/// The check names what answered at the saved address, for an admin only, and
+/// a save never waits for it or depends on it.
+#[tokio::test]
+async fn the_public_url_check_reports_who_answers() {
+    use std::future::IntoFuture;
+    let (app, _state) = test_app_with_state();
+    let admin = setup_admin(&app).await;
+    let path = "/api/v1/settings/public-url";
+    assert_eq!(
+        call(&app, get(path, None)).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (status, check) = call(&app, get(path, Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(check, json!({"url": null, "answer": null}));
+
+    let listen = || async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let url = format!("http://{}", listener.local_addr().expect("address"));
+        (listener, url)
+    };
+    let (this, this_url) = listen().await;
+    let (other, other_url) = listen().await;
+    let (closed, closed_url) = listen().await;
+    drop(closed);
+    // A proxy that sends its node's own address as `Host`: the API answers,
+    // and every page load is sent back to the proxy.
+    let (rewriting, rewriting_url) = listen().await;
+    let node = app.clone();
+    let rewriting_app = Router::new().fallback(move |mut request: Request<Body>| {
+        let node = node.clone();
+        async move {
+            request
+                .headers_mut()
+                .insert("host", "10.42.0.3:32400".parse().expect("host"));
+            node.oneshot(request).await
+        }
+    });
+    // An address that moves its visitors to this server under the same host
+    // name, and one that moves them to it under another.
+    let moved = |to: String| {
+        Router::new().fallback(move |uri: axum::http::Uri| async move {
+            axum::response::Redirect::temporary(&format!("{to}{uri}"))
+        })
+    };
+    let (same_host, same_host_url) = listen().await;
+    let same_host_app = moved(this_url.clone());
+    let (elsewhere, elsewhere_url) = listen().await;
+    let elsewhere_app = moved(this_url.replace("127.0.0.1", "localhost"));
+    let other_app = Router::new().fallback(|| async { "a router's own page" });
+    let checks = async {
+        for (url, answer) in [
+            (&this_url, "this_server"),
+            (&other_url, "another_server"),
+            (&closed_url, "no_answer"),
+            (&rewriting_url, "redirect_loop"),
+            (&same_host_url, "this_server"),
+            (&elsewhere_url, "another_server"),
+        ] {
+            let (status, saved) = call(
+                &app,
+                put(
+                    "/api/v1/settings",
+                    Some(&admin),
+                    json!({"cluster_public_url": url}),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{saved}");
+            let (status, check) = call(&app, get(path, Some(&admin))).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(check, json!({"url": url, "answer": answer}));
+        }
+    };
+    tokio::select! {
+        _ = axum::serve(this, app.clone()).into_future() => panic!("the server stopped"),
+        _ = axum::serve(other, other_app).into_future() => panic!("the other server stopped"),
+        _ = axum::serve(rewriting, rewriting_app).into_future() => panic!("the proxy stopped"),
+        _ = axum::serve(same_host, same_host_app).into_future() => panic!("the redirect stopped"),
+        _ = axum::serve(elsewhere, elsewhere_app).into_future() => panic!("the redirect stopped"),
+        () = checks => {}
+    }
+}
+
 /// Readiness is advisory. Malformed or public addresses still refuse,
 /// and stale generations return 409. But "the tuner did not answer just now" is a thing the operator is
 /// *told*, not a thing they are held to — a feature nobody can switch on
@@ -7723,9 +8023,12 @@ async fn a_signed_in_reader_is_told_the_node_hostname_and_a_label_from_it() {
     let mut state = test_state_without_router();
     state.server_name = "plurx".into();
     state.node_hostname = Some("lab6".into());
+    // An advertised address alone does not make a server a cluster member.
+    state.cluster_advertisement = true;
     let app = router(state);
 
     let (_, public) = call(&app, get("/api/v1/server", None)).await;
+    assert_eq!(public["cluster_enabled"], true, "{public}");
     assert!(public.get("hostname").is_none(), "{public}");
     assert_eq!(
         call(&app, get("/api/v1/server/node", None)).await.0,
@@ -7735,7 +8038,10 @@ async fn a_signed_in_reader_is_told_the_node_hostname_and_a_label_from_it() {
     let token = setup_admin(&app).await;
     let (status, node) = call(&app, get("/api/v1/server/node", Some(&token))).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(node, json!({"hostname": "lab6", "display_name": "lab6"}));
+    assert_eq!(
+        node,
+        json!({"hostname": "lab6", "display_name": "lab6", "cluster_member": false})
+    );
 
     // A chosen name is kept; the hostname still says which machine.
     let (status, _) = call(
@@ -7751,7 +8057,7 @@ async fn a_signed_in_reader_is_told_the_node_hostname_and_a_label_from_it() {
     let (_, node) = call(&app, get("/api/v1/server/node", Some(&token))).await;
     assert_eq!(
         node,
-        json!({"hostname": "lab6", "display_name": "Living Room"})
+        json!({"hostname": "lab6", "display_name": "Living Room", "cluster_member": false})
     );
 
     let (_, system) = call(&app, get("/api/v1/system", Some(&token))).await;
@@ -12035,7 +12341,11 @@ async fn the_ingress_list_is_for_signed_in_viewers_and_nobody_else() {
         StatusCode::OK,
         "an ordinary viewer's player needs this list: {body}"
     );
-    assert!(body["node_urls"].is_array(), "{body}");
+    assert_eq!(
+        body,
+        json!({ "node_urls": [], "nodes": [] }),
+        "a standalone node has no other way in to offer"
+    );
 
     let (status, _) = call(&app, get("/api/v1/cluster/ingress", Some(&admin))).await;
     assert_eq!(status, StatusCode::OK);
@@ -17801,6 +18111,237 @@ async fn progressive_remux_delivers_first_playable_video_and_selected_audio() {
             );
         }
     }
+}
+
+/// A file whose audio sample entry misnames its essence, end to end: the
+/// scanner records the label beside the probed codec, `/decision` answers a
+/// copy remux instead of direct play, and the progressive remux that plan
+/// names really does deliver the track under an `ec-3` entry whose `dec3`
+/// places the dependent substream. Nothing is encoded on the way.
+#[tokio::test]
+async fn an_ac3_labelled_eac3_file_is_scanned_decided_and_remuxed_under_its_own_entry() {
+    use plurx_core::fmp4::{
+        dolby_audio_sample_entry_facts, DolbyAudioSampleEntryFacts, FragmentReader, Unit,
+    };
+
+    plurx_core::testfixtures::require_ffmpeg();
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    let seed = seed_content(&state).await;
+    let dir = crate::test_tempdir().expect("mislabelled audio fixture");
+    let source = dir.path().join("ac3-labelled-eac3.mp4");
+    std::fs::write(&source, plurx_core::testfixtures::ac3_labelled_eac3_mp4(64)).expect("fixture");
+
+    let scan = plurx_core::scan::probe::probe(&source)
+        .await
+        .expect("scan source");
+    let [audio] = scan.audio_streams.as_slice() else {
+        panic!("one audio stream: {:?}", scan.audio_streams);
+    };
+    assert_eq!(audio.codec, "eac3");
+    assert_eq!(audio.channels, Some(8));
+    assert_eq!(audio.sample_entry.as_deref(), Some("ac-3"));
+    let metadata = std::fs::metadata(&source).expect("metadata");
+    let mtime = metadata
+        .modified()
+        .expect("modified")
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("duration since");
+    let file = state
+        .store
+        .upsert_file(
+            seed.movie,
+            source.to_str().expect("UTF-8 fixture path"),
+            metadata.len() as i64,
+            mtime.as_secs() as i64,
+            &scan,
+        )
+        .await
+        .expect("catalogue fixture");
+
+    let caps = "acodec=aac,ac3,eac3&container=mp4&hdr=0";
+    let (status, decision) = call(
+        &app,
+        get(
+            &format!("/api/v1/files/{file}/decision?{caps}"),
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{decision}");
+    assert_eq!(decision["method"], "remux", "{decision}");
+    assert_eq!(decision["delivery"]["mode"], "remux", "{decision}");
+    assert_eq!(decision["delivery"]["aac"], false, "{decision}");
+    assert_eq!(
+        decision["reasons"],
+        json!([
+            "audio track is labelled AC-3 in this MP4 but carries E-AC-3; relabelled through \
+             copy delivery"
+        ]),
+        "{decision}"
+    );
+    let url = decision["delivery"]["url"].as_str().expect("remux URL");
+    assert_eq!(url, format!("/api/v1/files/{file}/stream.mp4"));
+
+    let response = app
+        .clone()
+        .oneshot(get(&format!("{url}?{caps}"), Some(&admin)))
+        .await
+        .expect("progressive response");
+    let status = response.status();
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .expect("response body")
+        .to_bytes();
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let mut reader = FragmentReader::new();
+    reader.push(&body);
+    let mut init = None;
+    let mut media_bytes = 0;
+    while let Some(unit) = reader.next_unit().expect("progressive fMP4") {
+        match unit {
+            Unit::Init(found) => init = Some(found),
+            Unit::Fragment(fragment) => media_bytes += fragment.bytes.len(),
+            Unit::Trailer => {}
+        }
+    }
+    assert_eq!(
+        dolby_audio_sample_entry_facts(&init.expect("init segment")).expect("Dolby entry"),
+        DolbyAudioSampleEntryFacts {
+            codec: "ec-3",
+            channels: 8,
+            joc_complexity: None,
+        }
+    );
+    assert!(
+        media_bytes > 64 * (2560 + 512),
+        "every access unit is copied: {media_bytes}"
+    );
+}
+
+/// The same fault on a track that is not the container's default. A direct
+/// play would hand that track over too, so the file is copy-remuxed whichever
+/// track is asked for; the reason names the other track when the judged one
+/// is sound, and the relabel when the mislabelled track is the one chosen.
+#[tokio::test]
+async fn a_file_with_an_ac3_labelled_eac3_track_is_remuxed_whichever_track_is_selected() {
+    use plurx_core::domain::{AudioStream, ProbeResult};
+
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    let seeded = seed_content(&state).await;
+    let dir = crate::test_tempdir().expect("media dir");
+    let path = dir.path().join("Second Track Mislabelled.mp4");
+    std::fs::write(&path, b"\x00\x00\x00\x18ftypmp42 placeholder").expect("media file");
+    let file = state
+        .store
+        .upsert_file(
+            seeded.movie,
+            &path.to_string_lossy(),
+            24,
+            1,
+            &ProbeResult {
+                duration_ms: Some(60_000),
+                container: Some("mp4".into()),
+                video_codec: Some("h264".into()),
+                width: Some(1920),
+                height: Some(1080),
+                audio_streams: vec![
+                    AudioStream {
+                        index: 0,
+                        codec: "aac".into(),
+                        channels: Some(2),
+                        language: Some("eng".into()),
+                        default: true,
+                        sample_entry: Some("mp4a".into()),
+                        ..Default::default()
+                    },
+                    AudioStream {
+                        index: 1,
+                        codec: "eac3".into(),
+                        channels: Some(8),
+                        sample_rate: Some(48_000),
+                        language: Some("fre".into()),
+                        sample_entry: Some("ac-3".into()),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("file");
+    let caps = "vcodec=h264&acodec=aac,ac3,eac3&container=mp4&hdr=0";
+
+    for query in ["", "&audio=0"] {
+        let (status, body) = call(
+            &app,
+            get(
+                &format!("/api/v1/files/{file}/decision?{caps}{query}"),
+                Some(&admin),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["method"], "remux", "{query}: {body}");
+        assert_eq!(body["delivery"]["aac"], false, "{query}: {body}");
+        assert_eq!(
+            body["reasons"],
+            json!([
+                "another audio track is labelled AC-3 in this MP4 but carries E-AC-3, so the \
+                 file is not sent as it is"
+            ]),
+            "{query}: {body}"
+        );
+    }
+
+    let (status, selected) = call(
+        &app,
+        get(
+            &format!("/api/v1/files/{file}/decision?{caps}&audio=1"),
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{selected}");
+    assert_eq!(selected["method"], "remux", "{selected}");
+    assert_eq!(selected["delivery"]["aac"], false, "{selected}");
+    assert_eq!(
+        selected["delivery"]["url"],
+        format!("/api/v1/files/{file}/stream.mp4?audio=1"),
+        "{selected}"
+    );
+    assert!(
+        selected["reasons"]
+            .as_array()
+            .is_some_and(|reasons| reasons.iter().any(|reason| {
+                reason
+                    == "audio track is labelled AC-3 in this MP4 but carries E-AC-3; \
+                        relabelled through copy delivery"
+            })),
+        "{selected}"
+    );
+
+    // The item detail carries the fact a client would show.
+    let (status, detail) = call(
+        &app,
+        get(&format!("/api/v1/items/{}", seeded.movie), Some(&admin)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    let streams = detail["files"]
+        .as_array()
+        .and_then(|files| {
+            files
+                .iter()
+                .find(|entry| entry["id"] == file)
+                .map(|entry| entry["audio_streams"].clone())
+        })
+        .expect("the file's audio streams");
+    assert_eq!(streams[1]["codec"], "eac3", "{streams}");
+    assert_eq!(streams[1]["sample_entry"], "ac-3", "{streams}");
 }
 
 /// A node whose finite trial lane is held by a real registration, and a
@@ -24794,6 +25335,7 @@ async fn seed_two_version_movie(state: &AppState) -> (i64, i64) {
                 bitrate: Some(56_000_000),
                 audio_streams: vec![AudioStream {
                     stream_id: None,
+                    sample_entry: None,
                     commentary: false,
                     descriptions: false,
                     profile: None,
@@ -24827,6 +25369,7 @@ async fn seed_two_version_movie(state: &AppState) -> (i64, i64) {
                 bitrate: Some(5_000_000),
                 audio_streams: vec![AudioStream {
                     stream_id: None,
+                    sample_entry: None,
                     commentary: false,
                     descriptions: false,
                     profile: None,
@@ -25039,6 +25582,7 @@ async fn facts_skip_photos_and_folders() {
                 bitrate: Some(8_000_000),
                 audio_streams: vec![plurx_core::domain::AudioStream {
                     stream_id: None,
+                    sample_entry: None,
                     commentary: false,
                     descriptions: false,
                     profile: None,
@@ -29360,8 +29904,10 @@ async fn binge_routes_start_join_skip_leave_and_end_without_wire_ids() {
             ("binge_end".to_owned(), Some(json!(true))),
             ("binge_join".to_owned(), None),
             ("skipped".to_owned(), None),
+            ("unwatched".to_owned(), None),
         ],
-        "bo left before any drain claimed the join: it went, and no leave"
+        "bo left before any drain claimed the join: it went, and no leave; \
+         the skip taken back is an unwatched"
     );
     for body in &bodies {
         assert!(!body.contains(&paul_wire), "{body}");

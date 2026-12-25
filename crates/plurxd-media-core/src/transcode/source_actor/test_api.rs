@@ -14,6 +14,29 @@ pub fn source_dovi_pixel_proof_purpose_for_test() -> &'static str {
     super::super::source_preparation::SOURCE_DOVI_PIXEL_PROOF.purpose
 }
 
+impl SourceViewerActor {
+    /// `control` for a fixture that calls it many times in one function.
+    ///
+    /// The control future is 27 KB, and an unoptimized `.await` keeps two
+    /// stack slots for the future it awaits, so each inline call adds 54 KB
+    /// to the frame of the function that makes it. Boxed here, in a function
+    /// that is not `async`, a call adds a pointer.
+    pub fn control_boxed(
+        &self,
+        request: crate::playback_control::ControlRequestV1,
+        deadline: Instant,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<control::SourceOpenedControl, SourceWorkerError>,
+                > + Send
+                + '_,
+        >,
+    > {
+        Box::pin(self.control(request, deadline))
+    }
+}
+
 impl TranscodeManager {
     pub fn source_index_hooks_for_test(&self) -> &crate::fragindex::SourceIndexHookOwner {
         &self.source_workers.index_hooks
@@ -123,6 +146,23 @@ impl SourceViewerActor {
             .expect("Source worker state")
             .writers
             .len()
+    }
+
+    /// Let the whole idle bound pass for a direct session's activity clock.
+    pub fn expire_direct_activity_for_test(&self) {
+        self.0
+            .state
+            .lock()
+            .expect("Source worker state")
+            .direct_activity = Instant::now().checked_sub(direct::SOURCE_DIRECT_IDLE);
+    }
+
+    pub fn direct_idle_for_test(&self) -> bool {
+        self.0
+            .state
+            .lock()
+            .expect("Source worker state")
+            .direct_idle()
     }
 
     pub fn source_finished_for_test(&self) -> bool {
