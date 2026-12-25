@@ -1045,13 +1045,26 @@ async fn unpublish(state: &AppState, names: &[String]) -> Result<(), &'static st
 }
 /// The administrator's choice of Tailscale for this server.
 pub(crate) async fn choose_route(state: &AppState, own_node: bool) -> Result<(), &'static str> {
-    use crate::sharing_route::{Route, Saved};
-    const STORAGE: &str = "sharing_route_storage_unavailable";
-    const AUTHORITY: &str = "sharing_authority_unavailable";
     if in_container(state) {
         return Err("sharing_route_container");
     }
     let _owner = state.sharing.own_node_lock.lock().await;
+    let mut lifted = None;
+    let result = apply_route(state, own_node, &mut lifted).await;
+    if let (Err(_), Some(name)) = (&result, lifted) {
+        // The host stays retired, so its old shares must still end.
+        crate::sharing_network::retire_device(state, &name).await?;
+    }
+    result
+}
+async fn apply_route(
+    state: &AppState,
+    own_node: bool,
+    lifted: &mut Option<String>,
+) -> Result<(), &'static str> {
+    use crate::sharing_route::{Route, Saved};
+    const STORAGE: &str = "sharing_route_storage_unavailable";
+    const AUTHORITY: &str = "sharing_authority_unavailable";
     let (route, _) = state.sharing.route();
     if route
         == if own_node {
@@ -1075,7 +1088,7 @@ pub(crate) async fn choose_route(state: &AppState, own_node: bool) -> Result<(),
         }
     } else {
         // This device is in use again: shares made from now on are live.
-        crate::sharing_network::unretire_device(state).await?;
+        *lifted = crate::sharing_network::unretire_device(state).await?;
         // The old address is still published when it was never retired: it
         // simply stays, and the own node's goes. Otherwise the host's
         // address replaces the own node's when it is published.
@@ -1108,6 +1121,37 @@ pub(crate) async fn choose_route(state: &AppState, own_node: bool) -> Result<(),
     tracing::info!(route = ?saved.route(), "an administrator chose this server's sharing connection");
     Ok(())
 }
+/// Remove the Serve rule Cinema made on the host's Tailscale. Without a usable
+/// host Tailscale the record of it stays, and a later pass tries again.
+async fn remove_host_rule(directory: &Path) -> Setup<()> {
+    let owned = directory.join("serve-owned.json");
+    if !owned.exists() {
+        return Ok(());
+    }
+    let Ok(program) = tailscale_program() else {
+        return Ok(());
+    };
+    match native_setup_with_program(
+        directory,
+        false,
+        None,
+        &mut None,
+        true,
+        &Cli::host(&program),
+    )
+    .await
+    {
+        // Somebody replaced the rule: it is not Cinema's to remove.
+        Err(error) if error.state == SetupState::PortConflict => std::fs::remove_file(&owned)
+            .map_err(|_| {
+                Failure::new(
+                    SetupState::Unavailable,
+                    "The record of the old forwarding rule could not be removed.",
+                )
+            }),
+        other => other.map(|_| ()),
+    }
+}
 /// End the host's old address after a switch: unpublish it, remove the Serve
 /// rule Cinema made for it, and mark its device's shares for removal. Each
 /// step can be repeated, so a failed retirement is finished by another try.
@@ -1127,36 +1171,10 @@ pub(crate) async fn retire_host_address(state: &AppState) -> Result<(), &'static
     }
     unpublish(state, std::slice::from_ref(&old)).await?;
     let directory = state.sharing.host_directory();
-    let owned = directory.join("serve-owned.json");
-    if owned.exists() {
-        let gone = match tailscale_program() {
-            // Tailscale was uninstalled, and its rule with it.
-            Err(_) => true,
-            Ok(program) => {
-                match native_setup_with_program(
-                    &directory,
-                    false,
-                    None,
-                    &mut None,
-                    true,
-                    &Cli::host(&program),
-                )
-                .await
-                {
-                    Ok(_) => false,
-                    // Somebody replaced the rule: it is not Cinema's to remove.
-                    Err(error) if error.state == SetupState::PortConflict => true,
-                    Err(error) => {
-                        tracing::warn!(state = ?error.state, detail = %error.detail, "the host's old sharing forward could not be removed");
-                        return Err("sharing_route_host_unavailable");
-                    }
-                }
-            }
-        };
-        if gone && owned.exists() {
-            std::fs::remove_file(&owned).map_err(|_| "sharing_route_storage_unavailable")?;
-        }
-    }
+    remove_host_rule(&directory).await.map_err(|error| {
+        tracing::warn!(state = ?error.state, detail = %error.detail, "the host's old sharing forward could not be removed");
+        "sharing_route_host_unavailable"
+    })?;
     crate::sharing_network::retire_device(state, &old).await?;
     crate::sharing_route::save(state.sharing.data_directory(), Saved::OWN)
         .map_err(|_| "sharing_route_storage_unavailable")?;
@@ -1265,7 +1283,7 @@ fn replaced_address(published: &[Endpoint], new: &Endpoint) -> Option<String> {
 struct NodeSeen {
     sign_in_url: Option<String>,
     key_expiry: Option<String>,
-    socks: Option<std::net::SocketAddr>,
+    dialer: Option<plurx_core::sharing_tls::NodeSocket>,
 }
 /// How long a freshly started node may take to answer its control socket
 /// before that counts as a failure rather than as starting.
@@ -1361,13 +1379,13 @@ async fn own_node_setup(
         &cli,
     )
     .await?;
-    if !node.owns_socks() {
+    seen.dialer = node.dialer();
+    if seen.dialer.is_none() {
         return Err(Failure::new(
             SetupState::Unavailable,
-            format!("Cinema's own Tailscale node is not the only process listening on its private outbound port {}.", crate::sharing_node::SOCKS),
+            "Another process answers for Cinema's own Tailscale node.",
         ));
     }
-    seen.socks = Some(crate::sharing_node::SOCKS);
     Ok(address)
 }
 /// Tailnet Lock refuses an unsigned node; tailscaled says so in its health.
@@ -1678,10 +1696,16 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken, native_man
             // loses it like any other while sharing is off.
             let mut carried = None;
             let old = if saved.from_host {
-                retiring(&state).await.ok().flatten()
+                retiring(&state).await
             } else {
-                None
+                Ok(None)
             };
+            if route == Route::OwnNode && !saved.joining && !container && matches!(old, Ok(None)) {
+                // No host address is published, so no rule may lead there. A
+                // switch from a host that never published one leaves a rule.
+                let _ = remove_host_rule(&directory).await;
+            }
+            let old = old.ok().flatten();
             if route == Route::OwnNode
                 && saved.from_host
                 && (saved.joining || !enabled || old.is_some())
@@ -1784,16 +1808,16 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken, native_man
             observation.legacy_host_component = legacy;
             observation.sign_in_url = seen.sign_in_url;
             observation.key_expiry = seen.key_expiry;
-            // The own node's port is published only after that node is ready
-            // and the port was checked, and only once it carries sharing.
-            let proxy = (setup == SetupState::Ready && !joining)
-                .then_some(seen.socks)
+            // Published only after the node is ready and its socket was
+            // checked, and only once it carries sharing.
+            let dialer = (setup == SetupState::Ready && !joining)
+                .then_some(seen.dialer)
                 .flatten();
             let source = if joining { carried } else { address };
             state.sharing.observe_host_setup(
                 observation,
                 source.map(|address| IpAddr::V4(address.ipv4)),
-                proxy,
+                dialer,
             );
         } else {
             let mut observation = SetupState::Unavailable.status();
@@ -2290,7 +2314,10 @@ esac
         manager.observe_host_setup(
             SetupState::Ready.status(),
             address,
-            Some(crate::sharing_node::SOCKS),
+            Some(plurx_core::sharing_tls::NodeSocket {
+                path: PathBuf::from("unused/tailscaled.sock"),
+                pid: 1,
+            }),
         );
         assert!(matches!(manager.egress(), PinnedEgress::OwnNode(_)));
         manager.route_unresolved();
@@ -2347,9 +2374,12 @@ esac
         );
         manager.set_route(crate::sharing_route::Saved::OWN);
         assert!(matches!(manager.egress(), PinnedEgress::LocalAddress(ip) if ip.is_unspecified()));
-        let proxy = crate::sharing_node::SOCKS;
-        manager.observe_host_setup(SetupState::Ready.status(), None, Some(proxy));
-        assert!(matches!(manager.egress(), PinnedEgress::OwnNode(route) if route == proxy));
+        let node = plurx_core::sharing_tls::NodeSocket {
+            path: PathBuf::from("unused/tailscaled.sock"),
+            pid: 1,
+        };
+        manager.observe_host_setup(SetupState::Ready.status(), None, Some(node.clone()));
+        assert!(matches!(manager.egress(), PinnedEgress::OwnNode(route) if route == node));
         manager.observe_host_setup(SetupState::Pending.status(), None, None);
         assert!(matches!(manager.egress(), PinnedEgress::LocalAddress(ip) if ip.is_unspecified()));
     }

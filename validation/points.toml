@@ -2359,6 +2359,7 @@ paths = [
   "crates/plurx-core/tests/store_contract/sharing_purpose_keys.rs",
   "crates/plurx-core/tests/store_contract/sharing_principal_runtime.rs",
   "crates/plurx-core/src/sharing_tls.rs",
+  "crates/plurx-core/src/sharing_dial.rs",
   "crates/plurx-core/src/sharing_dns.rs",
   "crates/plurxd-http/src/sharing.rs",
   "crates/plurxd-http/src/sharing_diagnosis.rs",

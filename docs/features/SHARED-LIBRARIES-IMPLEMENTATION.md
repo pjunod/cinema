@@ -130,7 +130,7 @@ name = "tailscale0"
 Docker Cinema runs its own Tailscale device ([own node](SHARING-OWN-NODE.md)):
 the listener binds container loopback, the device's Serve forwards 32443 to
 it, and outbound peers use `PinnedEgress::OwnNode` through that device's
-loopback SOCKS port. The earlier `docker_bridge` profile settings are still
+private control socket. The earlier `docker_bridge` profile settings are still
 parsed but ignored. TLS files remain under the daemon's data directory at
 `sharing-tls`; `transport`, `peer_port` and `key_directory` are not
 configuration fields.

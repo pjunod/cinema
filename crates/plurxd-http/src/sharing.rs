@@ -6,7 +6,7 @@ use plurx_core::{
     config::{SharingEgressConfig, SharingNetworkConfig},
     error::StoreError,
     secrets::CredentialKey,
-    sharing_tls::{LiveNodeTls, PinnedEgress, SharingTlsListener},
+    sharing_tls::{LiveNodeTls, NodeSocket, PinnedEgress, SharingTlsListener},
     store::{keys as setting_keys, stored_switch, Store},
 };
 use serde::Serialize;
@@ -112,8 +112,8 @@ pub(crate) struct SharingManager {
     /// Which Tailscale carries sharing: Cinema's own node or the host's.
     /// Changed only at startup and under [`Self::own_node_lock`].
     route: RwLock<(crate::sharing_route::Route, crate::sharing_route::Saved)>,
-    /// The own node's SOCKS listener, published only while setup is ready.
-    own_node_route: RwLock<Option<std::net::SocketAddr>>,
+    /// The way out through the own node, published only while setup is ready.
+    own_node_route: RwLock<Option<NodeSocket>>,
     /// Held by whoever changes the own node: the setup loop or its removal.
     pub(crate) own_node_lock: tokio::sync::Mutex<()>,
     key_directory: PathBuf,
@@ -634,6 +634,7 @@ impl SharingManager {
                     .own_node_route
                     .read()
                     .expect("own node route")
+                    .clone()
                     .map_or(nowhere, PinnedEgress::OwnNode)
             }
         }
@@ -717,7 +718,7 @@ impl SharingManager {
         &self,
         setup: crate::sharing_host::SetupStatus,
         ip: Option<std::net::IpAddr>,
-        own_node_route: Option<std::net::SocketAddr>,
+        own_node_route: Option<NodeSocket>,
     ) {
         *self.own_node_route.write().expect("own node route") = own_node_route;
         *self

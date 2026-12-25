@@ -1592,12 +1592,18 @@ pub(crate) async fn retire_device(state: &AppState, name: &str) -> Result<()> {
         .map_err(|_| AUTHORITY)
 }
 /// This server's host device is in use again, so its shares stay.
-pub(crate) async fn unretire_device(state: &AppState) -> Result<()> {
-    state
-        .store
-        .delete_settings(&[&format!("{RETIRED_PREFIX}{}", state.node_id)])
-        .await
-        .map_err(|_| AUTHORITY)
+/// Returns the name it was retired under, if it was.
+pub(crate) async fn unretire_device(state: &AppState) -> Result<Option<String>> {
+    let key = format!("{RETIRED_PREFIX}{}", state.node_id);
+    let name = state.store.get_setting(&key).await.map_err(|_| AUTHORITY)?;
+    if name.is_some() {
+        state
+            .store
+            .delete_settings(&[&key])
+            .await
+            .map_err(|_| AUTHORITY)?;
+    }
+    Ok(name)
 }
 /// End the recorded shares of retired devices. Their grants live on, reached
 /// through each server's current device.

@@ -43,13 +43,14 @@ Docker Cinema runs **its own Tailscale node** inside its own container:
 5. Inbound: the existing managed-native code path configures Serve **on Cinema's
    own node** (`serve --bg --tcp=32443 tcp://127.0.0.1:32444`). The listener stays
    the default `host_loopback` profile inside the container.
-6. Outbound: plurxd dials peers through the node's loopback SOCKS5 listener
-   (`--socks5-server=127.0.0.1:<fixed port>`), a new `PinnedEgress::OwnNode`
-   variant. Before trusting the port, plurxd checks that its own child is the
-   process listening on it. Numeric targets only; pinned TLS and source-UUID
-   checks are unchanged. Tailnet name lookups (`sharing_dns.rs`, today UDP to the
-   fixed resolver with a TCP retry) use the node's LocalAPI peer status in this
-   mode, because SOCKS carries no UDP.
+6. Outbound: plurxd asks the node, over its private control socket, to connect to
+   the peer (`POST /localapi/v0/dial`, as `tailscale nc` does), in
+   `PinnedEgress::OwnNode`. The node opens no proxy port, which any program could
+   use. Every dial checks that Cinema's own child is the process answering.
+   Numeric targets only; pinned TLS and source-UUID checks are unchanged. The
+   node dials an address it does not know over the host's ordinary network, so
+   plurxd first asks it whether the address is a device of its tailnet (`whois`)
+   and takes names from its device list instead of DNS.
 7. Device invites share **Cinema's node**, not the Docker host: the endpoint
    Cinema publishes is its own node's address, which `select_devices` already
    matches against the provider inventory.
@@ -71,7 +72,7 @@ tailnet member indefinitely once expiry is disabled.
 |---|---|
 | Root systemd worker per registration | none |
 | Host `tailscale serve` rule | Serve on Cinema's node, inside the container |
-| Host iptables egress guard + `require_host_egress_guard` | replaced by an in-process rule: sharing dials only `is_tailnet_address` targets, only through the child's SOCKS port, and fails closed when the child is down. The SOCKS listener itself would dial non-tailnet targets, so this rule, not routing, is the guarantee |
+| Host iptables egress guard + `require_host_egress_guard` | replaced by an in-process rule: sharing dials only `is_tailnet_address` targets, only through the child's control socket, and fails closed when the child is down. The node itself would dial non-tailnet targets, so this rule, not routing, is the guarantee |
 | Private Compose bridge, static IP, `127.0.0.1:32444` publication, generated `docker-compose.sharing-host.json` | none; ordinary Compose service |
 | `request.json` / `report.json` + root-ownership authentication | none; plurxd reads its own child's LocalAPI |
 | Recipients reach the whole Docker host | recipients reach only Cinema's node |
@@ -277,14 +278,14 @@ upgrade never moves an existing install, and a new one needs nothing on its host
 
 **Ports and privileges.** Everything is as in Docker, with no root and no second
 service, except WireGuard's UDP port: 41643, which leaves 41641 to the host's
-Tailscale. The SOCKS port is trusted only while Cinema's own child holds the
-listener, read from `/proc` on Linux and from `proc_pidfdinfo` on macOS.
+Tailscale.
 
-**Known exposure.** The SOCKS listener has no password. In a container only
-Cinema can reach it; on a direct install any program of that machine can use it
-to reach the tailnet as Cinema's device while sharing is on. Dialling through the
-node's private control socket would avoid the port. That is not built: it has to
-be tried against real Tailscale first.
+**Who can use the node.** Its control socket lies in a directory that only
+Cinema's user can enter, so other accounts of the machine cannot reach the
+tailnet through it. Programs running as Cinema's user could; they can read
+Cinema's data as well. The first version used a loopback SOCKS5 port instead. A
+trial on a Mac (2026-12-24) showed that any program could use that port, so it is
+gone, in Docker too.
 
 **A child left behind.** Linux ends the child with its parent. macOS has no such
 rule, so before starting a node Cinema asks the control socket in its private
@@ -349,8 +350,8 @@ Built in one PR (noirr/plurx#2672). The cluster key hand-off followed in its
 own PR (effort E-6950CFD928). The host-share re-issue with its cutover ordering
 (the step 4 open item) is still deferred; it only matters for a host that
 completed the old install, which lab6 is not. Slice D
-resolves names with DNS over TCP to 100.100.100.100 through the node's SOCKS
-port instead of LocalAPI.
+first resolved names with DNS over TCP to 100.100.100.100 and connected through a
+SOCKS5 port; the control socket replaced both (sections 2 and 5).
 
 | Slice | Content | Focused checks |
 |---|---|---|
@@ -402,7 +403,7 @@ addressed above.
 - the egress claim reworded (the SOCKS listener is not a tailnet-only route);
 - DNS resolution for own-node mode;
 - direct-path acceptance;
-- a fixed SOCKS port with an ownership check;
+- a fixed SOCKS port with an ownership check (since replaced by the control socket);
 - duplicate-state detection;
 - `--uninstall` marked as new work;
 - the restart, expired-key and fail-closed acceptance cases.

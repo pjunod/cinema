@@ -6,20 +6,16 @@
 //! userspace-networking mode: no TUN device, no added capabilities, no root,
 //! Cinema's own user, and nothing shared with a Tailscale the host runs. Its state and control socket live
 //! in a private directory under the data directory. Sharing listens behind
-//! that node's Serve rule and dials peers through its loopback SOCKS5
-//! listener. See docs/features/SHARING-OWN-NODE.md.
+//! that node's Serve rule and dials peers through its control socket: the node
+//! opens no proxy port, which any program could use. See docs/features/SHARING-OWN-NODE.md.
 use plurx_core::process::{spawn_job_reaped, ChildWork, ReapedChild};
+use plurx_core::sharing_tls::NodeSocket;
 use std::{
-    net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
-/// The node's SOCKS5 listener. Fixed, so a squatter is detectable: the port
-/// is trusted only while this process's own child is what listens on it.
-pub(crate) const SOCKS: SocketAddr =
-    SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), 32445);
 /// The node's WireGuard UDP port. Fixed so that an owner whose path is not
 /// direct can publish this one port; nothing requires them to. Outside a
 /// container it leaves 41641 to a Tailscale the host may run.
@@ -182,7 +178,6 @@ impl OwnNode {
             .arg("--tun=userspace-networking")
             .arg(format!("--statedir={}", self.state_directory().display()))
             .arg(format!("--socket={}", self.socket().display()))
-            .arg(format!("--socks5-server={SOCKS}"))
             .arg(format!("--port={}", wireguard_port()))
             // No upload of this node's logs to Tailscale's log service.
             .arg("--no-logs-no-support")
@@ -223,113 +218,13 @@ impl OwnNode {
             self.settled = stop_leftover(&self.socket()).await.is_ok();
         }
     }
-    /// Whether the SOCKS port is served by this child and nothing else.
-    pub(crate) fn owns_socks(&mut self) -> bool {
-        let Some(pid) = self.child.as_mut().and_then(ReapedChild::id) else {
-            return false;
-        };
-        socks_owned_by(pid)
+    /// The way out through this node, while this process's own child is what
+    /// answers on its control socket.
+    pub(crate) fn dialer(&mut self) -> Option<NodeSocket> {
+        let pid = self.child.as_mut().and_then(ReapedChild::id)?;
+        let path = self.socket();
+        (socket_peer(&path) == i32::try_from(pid).ok()).then_some(NodeSocket { path, pid })
     }
-}
-
-/// Every listening socket on [`SOCKS`] belongs to `pid`.
-#[cfg(target_os = "linux")]
-fn socks_owned_by(pid: u32) -> bool {
-    let Ok(table) = std::fs::read_to_string("/proc/net/tcp") else {
-        return false;
-    };
-    let listening = listening_inodes(&table, SOCKS.port());
-    if listening.is_empty() {
-        return false;
-    }
-    let Ok(descriptors) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
-        return false;
-    };
-    let owned: Vec<String> = descriptors
-        .flatten()
-        .filter_map(|entry| std::fs::read_link(entry.path()).ok())
-        .filter_map(|target| target.to_str().map(str::to_owned))
-        .collect();
-    listening.iter().all(|inode| {
-        owned
-            .iter()
-            .any(|target| *target == format!("socket:[{inode}]"))
-    })
-}
-/// macOS shows a process its own user's sockets only, so this reads the
-/// child's: it holds a listener on [`SOCKS`] itself, and the kernel gives an
-/// exact loopback address to one listener and prefers it to a wildcard one.
-#[cfg(target_os = "macos")]
-fn socks_owned_by(pid: u32) -> bool {
-    listens_on(pid, SOCKS.port())
-}
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn socks_owned_by(_pid: u32) -> bool {
-    // Own-node mode is selected only on Linux and macOS.
-    false
-}
-#[cfg(target_os = "macos")]
-fn listens_on(pid: u32, port: u16) -> bool {
-    // <sys/proc_info.h>, which the libc crate does not carry. The kernel
-    // returns exactly this many bytes or the call is not trusted.
-    const PROC_PIDFDSOCKETINFO: libc::c_int = 3;
-    const PROX_FDTYPE_SOCKET: u32 = 2;
-    const SOCKET_FDINFO: usize = 792;
-    const KIND: usize = 256;
-    const LOCAL_PORT: usize = 268;
-    const VERSION: usize = 288;
-    const LOCAL_V4: usize = 312 + 12;
-    const TCP_STATE: usize = 344;
-    let Ok(pid) = libc::c_int::try_from(pid) else {
-        return false;
-    };
-    let entry = std::mem::size_of::<libc::proc_fdinfo>();
-    let mut table = vec![
-        libc::proc_fdinfo {
-            proc_fd: 0,
-            proc_fdtype: 0
-        };
-        4096
-    ];
-    let Ok(capacity) = libc::c_int::try_from(table.len() * entry) else {
-        return false;
-    };
-    // SAFETY: the buffer is `capacity` writable bytes of plain data.
-    let filled = unsafe {
-        libc::proc_pidinfo(
-            pid,
-            libc::PROC_PIDLISTFDS,
-            0,
-            table.as_mut_ptr().cast(),
-            capacity,
-        )
-    };
-    let count = usize::try_from(filled).unwrap_or(0) / entry;
-    table.iter().take(count).any(|fd| {
-        if fd.proc_fdtype != PROX_FDTYPE_SOCKET {
-            return false;
-        }
-        let mut info = [0u8; SOCKET_FDINFO];
-        // SAFETY: the buffer is SOCKET_FDINFO writable bytes of plain data.
-        let read = unsafe {
-            libc::proc_pidfdinfo(
-                pid,
-                fd.proc_fd,
-                PROC_PIDFDSOCKETINFO,
-                info.as_mut_ptr().cast(),
-                SOCKET_FDINFO as libc::c_int,
-            )
-        };
-        let word =
-            |at: usize| u32::from_ne_bytes([info[at], info[at + 1], info[at + 2], info[at + 3]]);
-        // SOCKINFO_TCP, TSI_S_LISTEN, INI_IPV4; the port is in network order.
-        read == SOCKET_FDINFO as libc::c_int
-            && word(KIND) == 2
-            && word(TCP_STATE) == 1
-            && info[VERSION] & 1 == 1
-            && info[LOCAL_V4..LOCAL_V4 + 4] == [127, 0, 0, 1]
-            && info[LOCAL_PORT..LOCAL_PORT + 2] == port.to_be_bytes()
-    })
 }
 
 /// End a node that an earlier Cinema process left running when it was killed:
@@ -375,6 +270,10 @@ async fn stop_leftover(socket: &Path) -> Result<(), String> {
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 async fn stop_leftover(_socket: &Path) -> Result<(), String> {
     Ok(())
+}
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn socket_peer(_socket: &Path) -> Option<i32> {
+    None
 }
 /// The process that listens on `socket`, if any does.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -429,23 +328,6 @@ fn program_of(pid: libc::pid_t) -> Option<PathBuf> {
     Some(std::ffi::OsString::from_vec(buffer).into())
 }
 
-/// Inodes of sockets listening on 127.0.0.1:`port` in a `/proc/net/tcp`
-/// table (addresses are host-order hex; Linux targets are little-endian).
-#[cfg(any(target_os = "linux", test))]
-fn listening_inodes(table: &str, port: u16) -> Vec<String> {
-    let local = format!("0100007F:{port:04X}");
-    table
-        .lines()
-        .skip(1)
-        .filter_map(|line| {
-            let fields: Vec<&str> = line.split_whitespace().collect();
-            (fields.get(1) == Some(&local.as_str()) && fields.get(3) == Some(&"0A"))
-                .then(|| fields.get(9).map(|inode| (*inode).to_owned()))
-                .flatten()
-        })
-        .collect()
-}
-
 /// The device name this node asks for: `cinema-<server>-<node>`, lower case,
 /// letters, digits and hyphens only, at most 63 characters.
 pub(crate) fn hostname(server: &str, node: &str) -> String {
@@ -496,20 +378,6 @@ mod tests {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'));
     }
 
-    #[test]
-    fn only_loopback_listeners_on_the_socks_port_are_considered() {
-        let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
-   0: 0100007F:7EBD 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 4242 1 0 100 0 0 10 0\n\
-   1: 00000000:7EBD 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 4343 1 0 100 0 0 10 0\n\
-   2: 0100007F:7EBD 0100007F:9C40 01 00000000:00000000 00:00000000 00000000  1000        0 4444 1 0 100 0 0 10 0\n";
-        assert_eq!(SOCKS.port(), 0x7EBD);
-        assert_eq!(
-            listening_inodes(table, SOCKS.port()),
-            vec!["4242".to_owned()]
-        );
-        assert!(listening_inodes(table, 1).is_empty());
-    }
-
     #[tokio::test]
     async fn a_missing_daemon_is_reported_without_creating_state() {
         let root = tempfile::tempdir().expect("root");
@@ -519,7 +387,7 @@ mod tests {
             assert!(error.contains("without its built-in Tailscale"), "{error}");
             assert!(!node.directory().exists());
         }
-        assert!(!node.owns_socks());
+        assert!(node.dialer().is_none());
         node.stop();
     }
 
@@ -540,24 +408,6 @@ mod tests {
                 Path::new("/usr/bin/tailscaled")
             ]
         );
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn a_loopback_listener_is_attributed_to_the_process_that_holds_it() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let port = listener.local_addr().expect("address").port();
-        assert!(listens_on(std::process::id(), port));
-        assert!(!listens_on(1, port));
-        // A connected socket on the port is not a listener.
-        let client = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
-        let accepted = listener.accept().expect("accept");
-        drop(listener);
-        assert!(!listens_on(std::process::id(), port));
-        drop((client, accepted));
-        let wildcard = std::net::TcpListener::bind("0.0.0.0:0").expect("bind");
-        let port = wildcard.local_addr().expect("address").port();
-        assert!(!listens_on(std::process::id(), port));
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
