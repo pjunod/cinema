@@ -90,6 +90,12 @@ failure is classed by what stopped it:
   as an empty box, so no run could conclude. Samples are now tagged `hev1`,
   which keeps the source's record, and the sets a record does not configure
   are compared across the samples, in film order, instead of with the record.
+  Until 2026-12-25 an index run could also spend its 128 MiB read ceiling on
+  an ordinary film: each seek discarded a 4 MiB window that had been charged
+  whole. Replaying the seven samples on five production films cost 128 to
+  147 MiB that way; the two replayed again with the bounded read-ahead now
+  used cost about 23 MiB each. The index request's identity advances with the
+  reader, because a finished request blocks another of the same identity.
   An `inconclusive` record now names the reader that could not conclude
   (`reader`); one from an older reader reads as absent, so only those files
   are measured again. Verdicts carry no reader and stand, and the record's

@@ -1541,8 +1541,15 @@ impl AnalysisRetryPolicy {
 
 /// A census request has no copy recipe yet. Its versioned identity gives it
 /// a stable generation independent of both provisional and canonical recipes.
-/// Advance this when a new census regime must reopen historical requests.
-const HEVC_CENSUS_ANALYSIS_IDENTITY: &str = "hevc-census/v2";
+/// A finished request blocks another of the same generation for good, so the
+/// identity advances with the census reader: a reader that tries inconclusive
+/// films again has to be able to ask for them. Reader 1 asked as `v2`.
+fn hevc_census_analysis_identity() -> String {
+    format!(
+        "hevc-census/v{}",
+        plurx_core::transcode::hevc_census::READER + 1
+    )
+}
 
 /// Why a cluster-job attestation did not produce a usable source.
 ///
@@ -8938,7 +8945,7 @@ impl JobManager {
                         false,
                         "fragment_index",
                         "background",
-                        HEVC_CENSUS_ANALYSIS_IDENTITY,
+                        &hevc_census_analysis_identity(),
                     )
                     .await
                 {
@@ -10239,7 +10246,7 @@ impl JobManager {
                 });
             }
         }
-        if request.video_identity == HEVC_CENSUS_ANALYSIS_IDENTITY
+        if request.video_identity == hevc_census_analysis_identity()
             && request.target_node_id != node_id
         {
             // The verdict is shared. Discovery on the target can now derive

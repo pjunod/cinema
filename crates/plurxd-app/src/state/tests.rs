@@ -2534,6 +2534,39 @@ async fn cluster_discovery_queues_a_census_after_a_historical_ready_request() {
             [&old.request_id],
         )
         .expect("historical ready row");
+    // An older reader could not conclude this film and spent every attempt.
+    let spent = Census {
+        revision: REVISION,
+        verdict: Verdict::Inconclusive,
+        size: file.size,
+        mtime: file.mtime,
+        samples: 0,
+        differing: 0,
+        index_attempts: plurx_core::transcode::hevc_census::INDEX_ATTEMPTS,
+        reader: plurx_core::transcode::hevc_census::READER - 1,
+    };
+    assert!(store
+        .merge_file_probe_hevc_parameter_sets(file_id, file.size, file.mtime, &spent.to_json())
+        .await
+        .expect("persist the older reader's record"));
+    let (older, joined) = jobs
+        .request_file_analysis_for_identity(
+            file_id,
+            false,
+            "fragment_index",
+            "background",
+            "hevc-census/v2",
+        )
+        .await
+        .expect("older census request");
+    assert!(!joined);
+    rusqlite::Connection::open(&database)
+        .expect("older census connection")
+        .execute(
+            "UPDATE analysis_requests SET state = 'failed' WHERE request_id = ?1",
+            [&older.request_id],
+        )
+        .expect("older census failed");
 
     let permit = tokio_util::sync::CancellationToken::new();
     for _ in 0..2 {
@@ -2541,7 +2574,7 @@ async fn cluster_discovery_queues_a_census_after_a_historical_ready_request() {
             .await;
     }
     let rows = store.analysis_requests(10).await.expect("requests");
-    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.len(), 3);
     assert!(rows
         .iter()
         .any(|row| row.request_id == old.request_id && row.state == "ready"));
@@ -2549,7 +2582,7 @@ async fn cluster_discovery_queues_a_census_after_a_historical_ready_request() {
         .iter()
         .find(|row| row.state == "queued")
         .expect("census request");
-    assert_eq!(census.video_identity, HEVC_CENSUS_ANALYSIS_IDENTITY);
+    assert_eq!(census.video_identity, hevc_census_analysis_identity());
     assert_ne!(census.requested_generation, old.requested_generation);
     assert!(!census.force_rebuild);
 
@@ -2573,10 +2606,11 @@ async fn cluster_discovery_queues_a_census_after_a_historical_ready_request() {
         .analysis_requests(10)
         .await
         .expect("canonical discovery");
-    assert_eq!(rows.len(), 3);
+    assert_eq!(rows.len(), 4);
+    let known = [&old.request_id, &older.request_id, &census.request_id];
     let canonical = rows
         .iter()
-        .find(|row| row.request_id != old.request_id && row.request_id != census.request_id)
+        .find(|row| !known.contains(&&row.request_id))
         .expect("canonical request after the census");
     assert_eq!(canonical.state, "queued");
     assert_ne!(&canonical.video_identity, old_identity);

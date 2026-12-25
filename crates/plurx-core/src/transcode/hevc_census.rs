@@ -54,7 +54,11 @@ pub const REVISION: u32 = 1;
 /// 1: samples keep the source's own decoder configuration record. Before it
 /// (absent, 0) ffmpeg wrote the 23-byte minimum record as an empty `hvcC` and
 /// every run over such a source ended inconclusive.
-pub const READER: u32 = 1;
+///
+/// 2: samples read little past what they ask for. Before it an index run
+/// over an ordinary film spent its read ceiling on bytes its own seeks
+/// discarded, and ended inconclusive.
+pub const READER: u32 = 2;
 
 /// How many index measurements an inconclusive revision gets before index
 /// work accepts it as it stands: the same count the analysis queue gives any
