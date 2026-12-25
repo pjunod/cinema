@@ -5187,6 +5187,7 @@ async fn finite_vod_bitrate_ceiling_is_shared_by_native_recipe_and_worker_identi
         plurx_core::domain::ProbeResult {
             audio_streams: vec![plurx_core::domain::AudioStream {
                 stream_id: None,
+                sample_entry: None,
                 commentary: false,
                 descriptions: false,
                 profile: None,

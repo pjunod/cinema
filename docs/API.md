@@ -1372,7 +1372,8 @@ its detail screen from:
 "audio_streams": [
   { "index": 1,          // index among AUDIO streams (ffmpeg a:{n}), not global
     "codec": "truehd", "channels": 8,
-    "language": "eng", "title": "Atmos", "default": true }
+    "language": "eng", "title": "Atmos", "default": true,
+    "sample_entry": "mlpa" }           // ISO-BMFF files only; absent otherwise
 ],
 "subtitle_streams": [
   { "index": 2, "codec": "subrip", "language": "eng", "title": "English",
@@ -1386,6 +1387,16 @@ its detail screen from:
                 "preferred_language_status": "selected" }
 }
 ```
+
+`audio_streams[].sample_entry` is the four-character sample-entry label an
+MP4/MOV track is stored under, exactly as the container spells it (`mp4a`,
+`ac-3`, `ec-3`, `fLaC`). It is the container's claim; `codec` is what the
+probe found in the samples. The key is absent for every other container and
+for rows whose label was never recorded, and absent means unknown, never
+"matches". The two can disagree: `"codec": "eac3"` with `"sample_entry":
+"ac-3"` is a Dolby Digital Plus track labelled by its AC-3 core, and the server
+never direct plays a file that holds one ([PLAYBACK.md](PLAYBACK.md)). A client may show the
+label beside the codec; it must not derive a codec from it.
 
 `preferred_language_status` is `selected` · `available` · `missing` ·
 `unknown` · `no_tracks`. `available` is deliberately distinct from `selected`,

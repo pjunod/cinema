@@ -3252,7 +3252,11 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 # job_manager.rs 26 -> 27 (#2710 authored HDR10+): run_due_jobs spawns the
 # catalogue:hdr10plus-authored walk beside the HDR10+ frame walk; it runs under
 # the same JobManager lifetime and holds its own walk lease. No process.
-"crates/plurxd-app/src/job_manager.rs" = 27
+# job_manager.rs 27 -> 28 (audio sample entry): run_due_jobs spawns the
+# catalogue:audio-sample-entry stored-probe walk beside the field-order walk;
+# it runs under the same JobManager lifetime, holds its own walk lease and
+# ends for good once its done-stamp is set. No process.
+"crates/plurxd-app/src/job_manager.rs" = 28
 "crates/plurxd-app/src/library_search.rs" = 6
 "crates/plurxd-app/src/library_search/semantic.rs" = 3
 "crates/plurxd-app/src/library_search/semantic_work.rs" = 1
@@ -8485,7 +8489,11 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-http/src/http/system.rs" = 1
 "crates/plurxd-http/src/http/system/tests.rs" = 2
 # tests.rs page-load helper (2026-12-24): one more HTTP response .status(), not a process. No production owner is added.
-"crates/plurxd-http/src/http/tests.rs" = 104
+# http/tests.rs 104 -> 105 (audio sample entry): the end-to-end test for an
+# `ac-3`-labelled E-AC-3 MP4 requires FFmpeg and has the scanner probe its
+# synthetic fixture; the probe and the progressive remux it then requests are
+# the production launch paths, awaited and reaped inside the test.
+"crates/plurxd-http/src/http/tests.rs" = 105
 "crates/plurxd-http/src/http/tests/activity_routes.rs" = 3
 "crates/plurxd-http/src/http/tests/public_copy_wire.rs" = 2
 "crates/plurxd-http/src/http/trakt.rs" = 1
