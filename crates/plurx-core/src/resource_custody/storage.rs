@@ -20,23 +20,33 @@ pub(super) struct StorageIdentity {
     version: u32,
     platform: String,
     canonical_directory: String,
+    /// The device number when the record was written, for diagnosis only.
     device: u64,
     inode: u64,
+    /// Version 2: the filesystem's own identity, which a reboot keeps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    filesystem: Option<String>,
 }
 
 impl StorageIdentity {
     /// Whether `self`, read from a stored witness, names the directory
-    /// `current` describes. macOS assigns a volume's device number at mount,
-    /// so the same APFS Data volume can come back with another number after
-    /// a reboot; there the path and inode identify the directory. The device
-    /// stays recorded so the witness format and older readers are unchanged.
+    /// `current` describes. The device number never decides: macOS assigns it
+    /// at mount, and Linux assigns it when it probes NVMe partitions, activates
+    /// LVM volumes or mounts btrfs and ZFS, so a reboot can change it.
+    ///
+    /// Version 2 names the filesystem itself. Version 1 recorded nothing that
+    /// does, so only its path and inode can be compared; on Linux `open`
+    /// replaces it with version 2 once the journal binding is verified.
     fn names_same_directory(&self, current: &Self) -> bool {
-        let device_is_stable = self.platform != "macos";
-        self.version == current.version
+        let same_filesystem = match (self.version, &self.filesystem) {
+            (1, None) => true,
+            (2, Some(recorded)) => current.filesystem.as_ref() == Some(recorded),
+            _ => false,
+        };
+        same_filesystem
             && self.platform == current.platform
             && self.canonical_directory == current.canonical_directory
             && self.inode == current.inode
-            && (!device_is_stable || self.device == current.device)
     }
 }
 
@@ -183,7 +193,7 @@ fn configure(connection: &Connection) -> Result<(), CustodyError> {
 }
 
 #[cfg(unix)]
-fn validate_filesystem(directory: &File) -> Result<(), CustodyError> {
+fn validate_filesystem(directory: &File) -> Result<libc::statfs, CustodyError> {
     use std::os::fd::AsRawFd;
     let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
     if unsafe { libc::fstatfs(directory.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
@@ -211,13 +221,92 @@ fn validate_filesystem(directory: &File) -> Result<(), CustodyError> {
             "custody requires supported local durable filesystem",
         ));
     }
-    Ok(())
+    Ok(stat)
+}
+
+#[cfg(target_os = "linux")]
+const XFS_SUPER_MAGIC: u64 = 0x5846_5342;
+
+/// The identity the filesystem carries on disk. `f_fsid` comes from the UUID on
+/// ext4, from the UUID and subvolume on btrfs, and from the dataset on ZFS. XFS
+/// puts its device number there instead, so its UUID is read separately.
+#[cfg(target_os = "linux")]
+fn filesystem_identity(directory: &File, stat: &libc::statfs) -> Result<String, CustodyError> {
+    let unavailable = || {
+        CustodyError::new(
+            ErrorKind::UnsupportedStorage,
+            "custody filesystem identity unavailable",
+        )
+    };
+    let magic = stat.f_type as u64;
+    if magic == XFS_SUPER_MAGIC {
+        let uuid = xfs_uuid(directory).filter(|uuid| !uuid.is_nil());
+        return Ok(format!("xfs:{}", uuid.ok_or_else(unavailable)?));
+    }
+    const { assert!(std::mem::size_of::<libc::fsid_t>() == std::mem::size_of::<[u32; 2]>()) };
+    // SAFETY: fsid_t is a plain pair of C ints whose field libc keeps private;
+    // the size is asserted above and the read needs no alignment.
+    let id: [u32; 2] = unsafe {
+        std::ptr::from_ref(&stat.f_fsid)
+            .cast::<[u32; 2]>()
+            .read_unaligned()
+    };
+    if id == [0, 0] {
+        return Err(unavailable());
+    }
+    let name = match magic {
+        0xef53 => "ext",
+        0x9123_683e => "btrfs",
+        0x2fc1_2fc1 => "zfs",
+        _ => return Err(unavailable()),
+    };
+    Ok(format!("{name}:{:08x}{:08x}", id[0], id[1]))
+}
+
+/// `XFS_IOC_FSGEOMETRY_V1`, which every kernel answers without privilege.
+#[cfg(target_os = "linux")]
+fn xfs_uuid(directory: &File) -> Option<Uuid> {
+    use std::os::fd::AsRawFd;
+    /// `struct xfs_fsop_geom_v1`: eight u32 and four u64, then the UUID.
+    #[repr(C, align(8))]
+    struct Geometry([u8; 112]);
+    const XFS_IOC_FSGEOMETRY_V1: u32 = 0x8070_5864;
+    let mut geometry = Geometry([0; 112]);
+    // SAFETY: the descriptor stays open, and the kernel writes at most the 112
+    // bytes encoded in the request number.
+    let status = unsafe {
+        libc::ioctl(
+            directory.as_raw_fd(),
+            XFS_IOC_FSGEOMETRY_V1 as _,
+            std::ptr::from_mut(&mut geometry),
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    Uuid::from_slice(&geometry.0[64..80]).ok()
+}
+
+/// An unpublished record that a crash inside `publish` left behind. It has no
+/// authority beside a published `installation.json`.
+#[cfg(unix)]
+fn is_pending_witness(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .and_then(|name| name.strip_prefix("installation-")?.strip_suffix(".pending"))
+        .is_some_and(|id| Uuid::try_parse(id).is_ok())
 }
 
 #[cfg(unix)]
 fn read_storage_identity(path: &Path, directory: &File) -> Result<StorageIdentity, CustodyError> {
     use std::os::unix::fs::MetadataExt;
-    validate_filesystem(directory)?;
+    let stat = validate_filesystem(directory)?;
+    #[cfg(target_os = "linux")]
+    let (version, filesystem) = (2, Some(filesystem_identity(directory, &stat)?));
+    #[cfg(not(target_os = "linux"))]
+    let (version, filesystem) = {
+        let _ = stat;
+        (1, None)
+    };
     let dm = directory.metadata()?;
     if dm.uid() != unsafe { libc::geteuid() } || dm.mode() & 0o777 != 0o700 {
         return Err(CustodyError::new(
@@ -228,16 +317,17 @@ fn read_storage_identity(path: &Path, directory: &File) -> Result<StorageIdentit
     let canonical_directory = path.to_str().ok_or_else(|| {
         CustodyError::new(
             ErrorKind::UnsupportedStorage,
-            "custody path has no v1 identity codec",
+            "custody path has no identity codec",
         )
     })?;
     codec::long_text(canonical_directory)?;
     Ok(StorageIdentity {
-        version: 1,
+        version,
         platform: std::env::consts::OS.into(),
         canonical_directory: canonical_directory.into(),
         device: dm.dev(),
         inode: dm.ino(),
+        filesystem,
     })
 }
 
@@ -282,7 +372,10 @@ pub(crate) fn verify_settled_legacy_installation(
                 &mut source,
                 &mut secure_file(&scratch.path().join(&name), true)?,
             )?;
-        } else if name != "installation.json" && name != "obligations.sqlite3-shm" {
+        } else if name != "installation.json"
+            && name != "obligations.sqlite3-shm"
+            && !is_pending_witness(&name)
+        {
             return Err(CustodyError::new(
                 ErrorKind::UnreadableAuthority,
                 "legacy custody contains an unknown or hot rollback file",
@@ -425,6 +518,7 @@ impl Storage {
             ]
             .iter()
             .any(|expected| name == *expected)
+                && !is_pending_witness(name)
             {
                 return Err(CustodyError::new(
                     ErrorKind::UnreadableAuthority,
@@ -530,8 +624,18 @@ impl Storage {
             if rows != 0 || seq != 0 || owner.is_some() {
                 return Err(codec::invalid());
             }
+        }
+        // Everything above verified this installation. A version 1 identity is
+        // replaced now, while the directory is known, so that every later open
+        // can also prove the filesystem.
+        if installing || witness.storage_identity.version < storage_identity.version {
             witness.state = "ready".into();
+            witness.storage_identity = storage_identity;
             publish(&path, &directory, &witness, false)?;
+        }
+        for name in names.iter().filter(|name| is_pending_witness(name)) {
+            std::fs::remove_file(path.join(name))?;
+            sync(&directory)?;
         }
         let guard = UnixGuard {
             path,

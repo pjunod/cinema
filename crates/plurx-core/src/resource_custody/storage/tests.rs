@@ -85,56 +85,216 @@ fn same_path_directory_copy_replacement_fails_persisted_inode_binding() {
     assert!(custody.join("obligations.sqlite3").exists());
 }
 
-/// Rewrite only the recorded device number, as a later boot that mounted the
-/// same volume under another number would leave it.
+/// Rewrite the recorded storage identity, as another boot, host or build
+/// would have left it.
 #[cfg(unix)]
-fn shift_recorded_device(custody: &Path) {
+fn rewrite_identity(custody: &Path, change: impl FnOnce(&mut serde_json::Value)) {
     use std::os::unix::fs::PermissionsExt;
     let path = custody.join("installation.json");
     let mut witness: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).expect("witness")).expect("witness json");
-    let device = &mut witness["storage_identity"]["device"];
-    *device = (device.as_u64().expect("recorded device") + 4).into();
+    change(&mut witness["storage_identity"]);
     std::fs::write(&path, serde_json::to_vec(&witness).expect("encode")).expect("rewrite");
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("private");
 }
 
 #[cfg(unix)]
-#[test]
-fn macos_custody_survives_a_remount_that_renumbers_the_volume() {
-    let root = tempfile::tempdir().expect("fixture");
-    let identity = owner();
-    drop(
-        Storage::open(&options(
-            root.path(),
-            identity.clone(),
-            InstallationContext::FirstInstallation,
-        ))
-        .expect("install"),
-    );
-    let custody = root.path().join("resource-custody");
-    shift_recorded_device(&custody);
-    let custody = std::fs::canonicalize(&custody).expect("custody root");
-    // The legacy check reads a closed installation, as the Air's was.
-    let retired =
-        verify_settled_legacy_installation(&custody, &identity.node_id, &identity.cluster_id);
-    let reopened = Storage::open(&options(
-        root.path(),
-        identity.clone(),
-        InstallationContext::Existing,
-    ));
-    if cfg!(target_os = "macos") {
-        reopened.expect("same directory after a renumbering remount");
-        retired.expect("settled legacy custody retires after a renumbering remount");
-    } else {
-        // Linux device numbers are stable for a mounted filesystem.
-        assert_eq!(
-            reopened.err().expect("device moved").kind,
-            ErrorKind::IdentityMismatch
-        );
-        assert_eq!(
-            retired.expect_err("device moved").kind,
-            ErrorKind::IdentityMismatch
-        );
+fn shift(field: &'static str) -> impl Fn(&mut serde_json::Value) {
+    move |identity| {
+        let recorded = identity[field].as_u64().expect("recorded number");
+        identity[field] = (recorded + 6).into();
     }
+}
+
+/// What builds before the filesystem identity wrote.
+#[cfg(unix)]
+fn as_version_1(identity: &mut serde_json::Value) {
+    identity["version"] = 1.into();
+    identity
+        .as_object_mut()
+        .expect("identity object")
+        .remove("filesystem");
+}
+
+#[cfg(unix)]
+struct Installed {
+    root: tempfile::TempDir,
+    owner: super::super::OwnerIdentity,
+    custody: PathBuf,
+}
+
+#[cfg(unix)]
+impl Installed {
+    fn new() -> Self {
+        let root = tempfile::tempdir().expect("fixture");
+        let owner = owner();
+        drop(
+            Storage::open(&options(
+                root.path(),
+                owner.clone(),
+                InstallationContext::FirstInstallation,
+            ))
+            .expect("install"),
+        );
+        let custody = std::fs::canonicalize(root.path().join("resource-custody")).expect("custody");
+        Self {
+            root,
+            owner,
+            custody,
+        }
+    }
+
+    fn open(&self) -> Result<Storage, CustodyError> {
+        Storage::open(&options(
+            self.root.path(),
+            self.owner.clone(),
+            InstallationContext::Existing,
+        ))
+    }
+
+    fn retire(&self) -> Result<(), CustodyError> {
+        verify_settled_legacy_installation(
+            &self.custody,
+            &self.owner.node_id,
+            &self.owner.cluster_id,
+        )
+    }
+
+    fn record(&self) -> Vec<u8> {
+        std::fs::read(self.custody.join("installation.json")).expect("record")
+    }
+
+    fn identity(&self) -> serde_json::Value {
+        serde_json::from_slice::<serde_json::Value>(&self.record()).expect("record json")
+            ["storage_identity"]
+            .clone()
+    }
+
+    /// Both readers refuse, and neither rewrites the record.
+    fn assert_refused(&self, why: &str) {
+        let before = self.record();
+        assert_eq!(
+            self.open().err().expect(why).kind,
+            ErrorKind::IdentityMismatch,
+            "{why}"
+        );
+        assert_eq!(
+            self.retire().expect_err(why).kind,
+            ErrorKind::IdentityMismatch,
+            "{why}"
+        );
+        assert_eq!(self.record(), before, "{why}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn custody_survives_a_reboot_that_renumbers_the_device() {
+    let installed = Installed::new();
+    rewrite_identity(&installed.custody, shift("device"));
+    installed.retire().expect("legacy check after renumbering");
+    drop(installed.open().expect("open after renumbering"));
+}
+
+#[cfg(unix)]
+#[test]
+fn version_1_record_opens_after_renumbering_and_gains_the_filesystem() {
+    let installed = Installed::new();
+    let current = installed.identity();
+    rewrite_identity(&installed.custody, as_version_1);
+    rewrite_identity(&installed.custody, shift("device"));
+    let before = installed.record();
+    installed.retire().expect("legacy check reads version 1");
+    assert_eq!(installed.record(), before, "the legacy check only reads");
+
+    let storage = installed.open().expect("open version 1 after renumbering");
+    let written: Witness = codec::decode(&String::from_utf8(installed.record()).expect("utf8"))
+        .expect("published record");
+    let old: Witness = codec::decode(&String::from_utf8(before).expect("utf8")).expect("old");
+    assert_eq!(written.installation_id, old.installation_id);
+    assert_eq!(written.journal_id, old.journal_id);
+    assert_eq!(written.state, "ready");
+    drop(storage);
+    if cfg!(target_os = "linux") {
+        assert_eq!(installed.identity(), current, "replaced by version 2");
+        assert_eq!(current["version"], 2);
+        assert!(current["filesystem"].is_string());
+    } else {
+        assert_eq!(installed.identity()["version"], 1);
+    }
+    drop(installed.open().expect("open again"));
+}
+
+#[cfg(unix)]
+#[test]
+fn another_inode_or_path_is_refused_for_both_record_versions() {
+    for version_1 in [false, true] {
+        let change_path = |identity: &mut serde_json::Value| {
+            identity["canonical_directory"] = "/elsewhere/resource-custody".into();
+        };
+        for change in [
+            &shift("inode") as &dyn Fn(&mut serde_json::Value),
+            &change_path,
+        ] {
+            let installed = Installed::new();
+            if version_1 {
+                rewrite_identity(&installed.custody, as_version_1);
+            }
+            rewrite_identity(&installed.custody, change);
+            installed.assert_refused("another directory");
+        }
+    }
+}
+
+/// The directory was copied to another filesystem and got the same path, inode
+/// and even device number there.
+#[cfg(target_os = "linux")]
+#[test]
+fn another_filesystem_is_refused() {
+    let installed = Installed::new();
+    rewrite_identity(&installed.custody, |identity| {
+        identity["filesystem"] = "ext:0123456789abcdef".into();
+    });
+    installed.assert_refused("another filesystem");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_record_whose_version_and_filesystem_disagree_is_refused() {
+    for (version, filesystem) in [(1, Some("ext:0123456789abcdef")), (2, None), (3, None)] {
+        let installed = Installed::new();
+        rewrite_identity(&installed.custody, |identity| {
+            as_version_1(identity);
+            identity["version"] = version.into();
+            if let Some(filesystem) = filesystem {
+                identity["filesystem"] = filesystem.into();
+            }
+        });
+        installed.assert_refused("inconsistent record");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_crash_while_replacing_the_record_does_not_block_the_next_open() {
+    let installed = Installed::new();
+    rewrite_identity(&installed.custody, as_version_1);
+    let pending = installed
+        .custody
+        .join(format!("installation-{}.pending", Uuid::new_v4()));
+    secure_file(&pending, true)
+        .expect("pending")
+        .write_all(b"{\"version\":1,")
+        .expect("partial record");
+    installed.retire().expect("legacy check ignores it");
+    drop(installed.open().expect("the published record decides"));
+    assert!(!pending.exists());
+
+    let unknown = installed.custody.join("installation-copy.pending");
+    drop(secure_file(&unknown, true).expect("unknown"));
+    assert_eq!(
+        installed.open().err().expect("unknown file").kind,
+        ErrorKind::UnreadableAuthority
+    );
+    assert!(unknown.exists());
 }

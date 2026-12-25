@@ -367,12 +367,36 @@ relabel obligations when changing node identity. The offline restore/reidentity
 integration and its refusal cases remain part of the implementation backlog.
 A logical backup of a fresh node never settles the source node's physical work.
 
-The private v1 witness binds the retained directory's platform, canonical path,
-device and inode. It rejects detectable moves/copies and same-path directory
-replacement without rewriting identity. This is an installation-LOCATION guard,
-not authenticated host/deployment continuity, old-owner fencing or a refund.
-Missing/unknown identity does not migrate automatically. A remount may
-conservatively refuse; no supported move, rebind or force-adopt API exists.
+The private witness (`installation.json`) binds the retained directory's
+platform, canonical path, inode and, on Linux, filesystem. It rejects detectable
+moves/copies and same-path directory replacement without rewriting identity. This
+is an installation-LOCATION guard, not authenticated host/deployment continuity,
+old-owner fencing or a refund. No supported move, rebind or force-adopt API exists.
+
+**Amendment, 2026-12-25 — a new device number is still the same installation.**
+Linux assigns device numbers when it probes NVMe partitions, activates LVM
+volumes or mounts btrfs and ZFS, and macOS assigns them at mount. A reboot can
+change them. The witness used to compare the number on Linux, so a server whose
+NVMe partition came back as 259:10 instead of 259:4 refused to start with
+"custody installation binding differs". The number is still written, for diagnosis
+only.
+
+On Linux the identity is now version 2 and names the filesystem: `ext:`, `btrfs:`
+and `zfs:` with the `statfs` filesystem ID, `xfs:` with the UUID, because XFS puts
+its device number in that ID. A version 1 identity, which names no filesystem, is
+accepted on platform, path and inode, and replaced with version 2 at the next
+start. Until then, a copy on another filesystem that got the same path and inode
+number is not detected. macOS keeps version 1.
+
+- A release from before this change refuses a version 2 witness ("invalid"), as it
+  refuses a newer journal schema. Rolling back past it needs a newer build, not an
+  edit of the file.
+- A filesystem whose own ID changes is another filesystem to this guard:
+  `tune2fs -U`, `xfs_admin -U`, `btrfstune -u`, a btrfs snapshot put in place of
+  the subvolume, or a cloned btrfs disk mounted beside its original. Restore the
+  ID, or keep the original disk.
+- A crash while the witness is replaced leaves `installation-<uuid>.pending`. The
+  next start removes it once the published witness is verified.
 
 Matching fields do not detect coherent VM/filesystem clones, inode reuse,
 coincident cross-host identities or old DB+witness bytes restored INTO the same
