@@ -2889,6 +2889,7 @@ mod attachment_fixture {
         if encoded_candidate {
             file.audio_streams = vec![plurx_core::domain::AudioStream {
                 stream_id: None,
+                sample_entry: None,
                 commentary: false,
                 descriptions: false,
                 profile: None,

@@ -692,9 +692,10 @@ pub(super) fn served_live_playlist(
         out.push_str("#EXT-X-START:TIME-OFFSET=0\n");
     }
     // A comment to every player but ours (`hlsPictureLeadMs`).
-    if picture_lead_ms > 0 {
-        out.push_str(&format!("#PLURX-PICTURE-LEAD-MS:{picture_lead_ms}\n"));
-    }
+    // A copy from the film's start has it in the writer's header, copied above.
+    out.push_str(&plurx_core::fmp4::picture_lead_line(
+        u32::try_from(picture_lead_ms).unwrap_or(0),
+    ));
     for line in &lines[body_start..body_end] {
         out.push_str(line);
         out.push('\n');

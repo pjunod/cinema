@@ -1189,6 +1189,7 @@ async fn metrics_route_attribution_renders_fixed_labels_and_scoped_store_counts(
         ("/api/v1/files/{id}/direct", 5),
         ("/api/v1/files/{id}/download", 5),
         ("/api/v1/files/{id}/content", 5),
+        ("/api/v1/files/{id}/audio-window", 5),
         ("/api/v1/files/{id}/subs/{subtitle}", 5),
         ("/library/parts/{file_id}/{mtime}/{name}", 5),
         ("/api/v1/system/search-index/rebuild", 6),
@@ -10002,6 +10003,219 @@ async fn retry_cause_reopens_request_only_analysis_failures() {
     assert_eq!(body["retried"], 0, "a second call acts on none: {body}");
 }
 
+/// One fragment-index request that `target` claimed and failed with `code`.
+async fn fail_index_request(
+    state: &AppState,
+    file: &plurx_core::domain::MediaFile,
+    id: &str,
+    target: &str,
+    pipeline: &str,
+    code: &str,
+    now_ms: i64,
+) {
+    state
+        .store
+        .enqueue_analysis_request(&plurx_core::store::NewAnalysisRequest {
+            request_id: id.into(),
+            file_id: file.id,
+            source_size: file.size,
+            source_mtime: file.mtime,
+            component: "fragment_index".into(),
+            pipeline_version: pipeline.into(),
+            video_identity: format!("video-{id}"),
+            requested_generation: format!("generation-{id}"),
+            priority: "normal".into(),
+            trigger: "background".into(),
+            force_rebuild: false,
+            target_node_id: target.into(),
+            not_before_ms: now_ms,
+            created_at_ms: now_ms,
+        })
+        .await
+        .expect("request");
+    let claimed = state
+        .store
+        .claim_analysis_request(target, now_ms + 1, now_ms + 30_000)
+        .await
+        .expect("claim")
+        .expect("claimed");
+    assert_eq!(claimed.request_id, id);
+    assert!(state
+        .store
+        .fail_analysis_request(id, target, claimed.fence, code, now_ms + 2)
+        .await
+        .expect("fail"));
+}
+
+/// A node that is offline reports no engine, which says nothing about its
+/// failures: "Retry all" and the single retry still act on them. A failure
+/// whose own target reports another engine is refused by both.
+#[tokio::test]
+async fn retry_acts_on_the_failures_of_a_node_that_does_not_report() {
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    let seeded = seed_content(&state).await;
+    let file = state
+        .store
+        .get_file(seeded.file)
+        .await
+        .expect("read file")
+        .expect("file");
+    let own = "e".repeat(64);
+    let start_ms = crate::state::clock_ms() - 800_000;
+    for (step, (id, target, code)) in [
+        ("retired-one", state.node_id.as_str(), "index_source_io"),
+        ("silent-one", "node-silent", "index_source_io"),
+        ("retired-all", state.node_id.as_str(), "source_unavailable"),
+        ("silent-all", "node-silent", "source_unavailable"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let now_ms = start_ms + 200_000 * i64::try_from(step).expect("step");
+        fail_index_request(&state, &file, id, target, &own, code, now_ms).await;
+    }
+    state
+        .store
+        .put_setting(
+            &plurx_core::store::background_jobs::job_pause_key(Some("analysis")),
+            "true",
+        )
+        .await
+        .expect("hold the lane");
+    let engines = crate::background_jobs::analysis_reconcile::engines_in(state.reconcile_context())
+        .await
+        .expect("inventory");
+    assert!(engines.contains_key(&state.node_id));
+    assert!(!engines.contains_key("node-silent"));
+
+    for (id, expected) in [
+        ("retired-one", StatusCode::CONFLICT),
+        ("silent-one", StatusCode::OK),
+    ] {
+        let (status, body) = call(
+            &app,
+            post(
+                &format!("/api/v1/analysis/jobs/{id}/retry"),
+                Some(&admin),
+                json!({}),
+            ),
+        )
+        .await;
+        assert_eq!(status, expected, "{id}: {body}");
+    }
+    let (status, body) = call(
+        &app,
+        post(
+            "/api/v1/cluster/jobs/retry-cause",
+            Some(&admin),
+            json!({"group": "analysis", "code": "source_unavailable"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        (&body["retried"], &body["skipped"]),
+        (&json!(1), &json!(0)),
+        "{body}"
+    );
+    // By the work they repeat, not their target: the queue pass a retry kicks
+    // re-homes a request whose target is not a member, as here.
+    let mut retried = state
+        .store
+        .analysis_requests(20)
+        .await
+        .expect("requests")
+        .into_iter()
+        .filter(|request| request.state == "queued")
+        .map(|request| request.video_identity)
+        .collect::<Vec<_>>();
+    retried.sort();
+    assert_eq!(retried, ["video-silent-all", "video-silent-one"]);
+}
+
+/// Failures a retry could only repeat are not in the causes, and pressing
+/// "Retry all" on their codes, twice, neither creates a request nor moves the
+/// count. The third row is a real failure, so the overview is not just empty.
+#[tokio::test]
+async fn retry_cause_never_recreates_a_dead_analysis_failure() {
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    let seeded = seed_content(&state).await;
+    let file = state
+        .store
+        .get_file(seeded.file)
+        .await
+        .expect("read file")
+        .expect("file");
+    let engine = crate::ffmpeg::fragment_index_engine_digest().await;
+    let retired = "f".repeat(64);
+    let start_ms = crate::state::clock_ms() - 600_000;
+    for (step, (id, pipeline, code)) in [
+        ("superseded", engine.as_str(), "pipeline_superseded"),
+        ("retired", retired.as_str(), "index_source_io"),
+        ("genuine", engine.as_str(), "source_unavailable"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // Each past the reader slot the row before it held, all before now.
+        let now_ms = start_ms + 200_000 * i64::try_from(step).expect("step");
+        fail_index_request(&state, &file, id, &state.node_id, pipeline, code, now_ms).await;
+    }
+    state
+        .store
+        .put_setting(
+            &plurx_core::store::background_jobs::job_pause_key(Some("analysis")),
+            "true",
+        )
+        .await
+        .expect("hold the lane");
+    // The upkeep pass reads the inventory; the overview only uses its result.
+    let engines = crate::background_jobs::analysis_reconcile::engines_in(state.reconcile_context())
+        .await
+        .expect("inventory");
+    assert_eq!(engines.get(&state.node_id), Some(&engine));
+
+    for press in 1..=2 {
+        for code in ["pipeline_superseded", "index_source_io"] {
+            let (status, body) = call(
+                &app,
+                post(
+                    "/api/v1/cluster/jobs/retry-cause",
+                    Some(&admin),
+                    json!({"group": "analysis", "code": code}),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(
+                (&body["retried"], &body["skipped"]),
+                (&json!(0), &json!(0)),
+                "press {press} on {code}: {body}"
+            );
+        }
+        let (_, overview) = call(&app, get("/api/v1/cluster/jobs/overview", Some(&admin))).await;
+        let causes = overview["causes"].as_array().expect("causes");
+        assert_eq!(causes.len(), 1, "press {press}: {overview}");
+        assert_eq!(
+            (&causes[0]["code"], &causes[0]["count"]),
+            (&json!("source_unavailable"), &json!(1)),
+            "press {press}"
+        );
+        assert_eq!(
+            state
+                .store
+                .analysis_requests(10)
+                .await
+                .expect("requests")
+                .len(),
+            3,
+            "press {press} created nothing"
+        );
+    }
+}
+
 /// A cause retry stopped by its cap hands back a cursor, and the next call
 /// goes on past the failures already acted on, so failures that can never
 /// be retried (their source changed) do not hold back the one behind them.
@@ -18007,6 +18221,237 @@ async fn progressive_remux_delivers_first_playable_video_and_selected_audio() {
     }
 }
 
+/// A file whose audio sample entry misnames its essence, end to end: the
+/// scanner records the label beside the probed codec, `/decision` answers a
+/// copy remux instead of direct play, and the progressive remux that plan
+/// names really does deliver the track under an `ec-3` entry whose `dec3`
+/// places the dependent substream. Nothing is encoded on the way.
+#[tokio::test]
+async fn an_ac3_labelled_eac3_file_is_scanned_decided_and_remuxed_under_its_own_entry() {
+    use plurx_core::fmp4::{
+        dolby_audio_sample_entry_facts, DolbyAudioSampleEntryFacts, FragmentReader, Unit,
+    };
+
+    plurx_core::testfixtures::require_ffmpeg();
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    let seed = seed_content(&state).await;
+    let dir = crate::test_tempdir().expect("mislabelled audio fixture");
+    let source = dir.path().join("ac3-labelled-eac3.mp4");
+    std::fs::write(&source, plurx_core::testfixtures::ac3_labelled_eac3_mp4(64)).expect("fixture");
+
+    let scan = plurx_core::scan::probe::probe(&source)
+        .await
+        .expect("scan source");
+    let [audio] = scan.audio_streams.as_slice() else {
+        panic!("one audio stream: {:?}", scan.audio_streams);
+    };
+    assert_eq!(audio.codec, "eac3");
+    assert_eq!(audio.channels, Some(8));
+    assert_eq!(audio.sample_entry.as_deref(), Some("ac-3"));
+    let metadata = std::fs::metadata(&source).expect("metadata");
+    let mtime = metadata
+        .modified()
+        .expect("modified")
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("duration since");
+    let file = state
+        .store
+        .upsert_file(
+            seed.movie,
+            source.to_str().expect("UTF-8 fixture path"),
+            metadata.len() as i64,
+            mtime.as_secs() as i64,
+            &scan,
+        )
+        .await
+        .expect("catalogue fixture");
+
+    let caps = "acodec=aac,ac3,eac3&container=mp4&hdr=0";
+    let (status, decision) = call(
+        &app,
+        get(
+            &format!("/api/v1/files/{file}/decision?{caps}"),
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{decision}");
+    assert_eq!(decision["method"], "remux", "{decision}");
+    assert_eq!(decision["delivery"]["mode"], "remux", "{decision}");
+    assert_eq!(decision["delivery"]["aac"], false, "{decision}");
+    assert_eq!(
+        decision["reasons"],
+        json!([
+            "audio track is labelled AC-3 in this MP4 but carries E-AC-3; relabelled through \
+             copy delivery"
+        ]),
+        "{decision}"
+    );
+    let url = decision["delivery"]["url"].as_str().expect("remux URL");
+    assert_eq!(url, format!("/api/v1/files/{file}/stream.mp4"));
+
+    let response = app
+        .clone()
+        .oneshot(get(&format!("{url}?{caps}"), Some(&admin)))
+        .await
+        .expect("progressive response");
+    let status = response.status();
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .expect("response body")
+        .to_bytes();
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let mut reader = FragmentReader::new();
+    reader.push(&body);
+    let mut init = None;
+    let mut media_bytes = 0;
+    while let Some(unit) = reader.next_unit().expect("progressive fMP4") {
+        match unit {
+            Unit::Init(found) => init = Some(found),
+            Unit::Fragment(fragment) => media_bytes += fragment.bytes.len(),
+            Unit::Trailer => {}
+        }
+    }
+    assert_eq!(
+        dolby_audio_sample_entry_facts(&init.expect("init segment")).expect("Dolby entry"),
+        DolbyAudioSampleEntryFacts {
+            codec: "ec-3",
+            channels: 8,
+            joc_complexity: None,
+        }
+    );
+    assert!(
+        media_bytes > 64 * (2560 + 512),
+        "every access unit is copied: {media_bytes}"
+    );
+}
+
+/// The same fault on a track that is not the container's default. A direct
+/// play would hand that track over too, so the file is copy-remuxed whichever
+/// track is asked for; the reason names the other track when the judged one
+/// is sound, and the relabel when the mislabelled track is the one chosen.
+#[tokio::test]
+async fn a_file_with_an_ac3_labelled_eac3_track_is_remuxed_whichever_track_is_selected() {
+    use plurx_core::domain::{AudioStream, ProbeResult};
+
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    let seeded = seed_content(&state).await;
+    let dir = crate::test_tempdir().expect("media dir");
+    let path = dir.path().join("Second Track Mislabelled.mp4");
+    std::fs::write(&path, b"\x00\x00\x00\x18ftypmp42 placeholder").expect("media file");
+    let file = state
+        .store
+        .upsert_file(
+            seeded.movie,
+            &path.to_string_lossy(),
+            24,
+            1,
+            &ProbeResult {
+                duration_ms: Some(60_000),
+                container: Some("mp4".into()),
+                video_codec: Some("h264".into()),
+                width: Some(1920),
+                height: Some(1080),
+                audio_streams: vec![
+                    AudioStream {
+                        index: 0,
+                        codec: "aac".into(),
+                        channels: Some(2),
+                        language: Some("eng".into()),
+                        default: true,
+                        sample_entry: Some("mp4a".into()),
+                        ..Default::default()
+                    },
+                    AudioStream {
+                        index: 1,
+                        codec: "eac3".into(),
+                        channels: Some(8),
+                        sample_rate: Some(48_000),
+                        language: Some("fre".into()),
+                        sample_entry: Some("ac-3".into()),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("file");
+    let caps = "vcodec=h264&acodec=aac,ac3,eac3&container=mp4&hdr=0";
+
+    for query in ["", "&audio=0"] {
+        let (status, body) = call(
+            &app,
+            get(
+                &format!("/api/v1/files/{file}/decision?{caps}{query}"),
+                Some(&admin),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["method"], "remux", "{query}: {body}");
+        assert_eq!(body["delivery"]["aac"], false, "{query}: {body}");
+        assert_eq!(
+            body["reasons"],
+            json!([
+                "another audio track is labelled AC-3 in this MP4 but carries E-AC-3, so the \
+                 file is not sent as it is"
+            ]),
+            "{query}: {body}"
+        );
+    }
+
+    let (status, selected) = call(
+        &app,
+        get(
+            &format!("/api/v1/files/{file}/decision?{caps}&audio=1"),
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{selected}");
+    assert_eq!(selected["method"], "remux", "{selected}");
+    assert_eq!(selected["delivery"]["aac"], false, "{selected}");
+    assert_eq!(
+        selected["delivery"]["url"],
+        format!("/api/v1/files/{file}/stream.mp4?audio=1"),
+        "{selected}"
+    );
+    assert!(
+        selected["reasons"]
+            .as_array()
+            .is_some_and(|reasons| reasons.iter().any(|reason| {
+                reason
+                    == "audio track is labelled AC-3 in this MP4 but carries E-AC-3; \
+                        relabelled through copy delivery"
+            })),
+        "{selected}"
+    );
+
+    // The item detail carries the fact a client would show.
+    let (status, detail) = call(
+        &app,
+        get(&format!("/api/v1/items/{}", seeded.movie), Some(&admin)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    let streams = detail["files"]
+        .as_array()
+        .and_then(|files| {
+            files
+                .iter()
+                .find(|entry| entry["id"] == file)
+                .map(|entry| entry["audio_streams"].clone())
+        })
+        .expect("the file's audio streams");
+    assert_eq!(streams[1]["codec"], "eac3", "{streams}");
+    assert_eq!(streams[1]["sample_entry"], "ac-3", "{streams}");
+}
+
 /// A node whose finite trial lane is held by a real registration, and a
 /// request for the progressive remux of a file it can deliver.
 #[cfg(target_os = "linux")]
@@ -24998,6 +25443,7 @@ async fn seed_two_version_movie(state: &AppState) -> (i64, i64) {
                 bitrate: Some(56_000_000),
                 audio_streams: vec![AudioStream {
                     stream_id: None,
+                    sample_entry: None,
                     commentary: false,
                     descriptions: false,
                     profile: None,
@@ -25031,6 +25477,7 @@ async fn seed_two_version_movie(state: &AppState) -> (i64, i64) {
                 bitrate: Some(5_000_000),
                 audio_streams: vec![AudioStream {
                     stream_id: None,
+                    sample_entry: None,
                     commentary: false,
                     descriptions: false,
                     profile: None,
@@ -25243,6 +25690,7 @@ async fn facts_skip_photos_and_folders() {
                 bitrate: Some(8_000_000),
                 audio_streams: vec![plurx_core::domain::AudioStream {
                     stream_id: None,
+                    sample_entry: None,
                     commentary: false,
                     descriptions: false,
                     profile: None,
@@ -29564,8 +30012,10 @@ async fn binge_routes_start_join_skip_leave_and_end_without_wire_ids() {
             ("binge_end".to_owned(), Some(json!(true))),
             ("binge_join".to_owned(), None),
             ("skipped".to_owned(), None),
+            ("unwatched".to_owned(), None),
         ],
-        "bo left before any drain claimed the join: it went, and no leave"
+        "bo left before any drain claimed the join: it went, and no leave; \
+         the skip taken back is an unwatched"
     );
     for body in &bodies {
         assert!(!body.contains(&paul_wire), "{body}");

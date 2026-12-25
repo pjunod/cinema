@@ -29,7 +29,7 @@ This file is the specification in the meantime, written by reading the routers
 and the handlers on 2026-09-07. Where a plan document and the code disagreed,
 the code won and the disagreement is recorded in §23.
 
-As of 2026-12-25, Cinema has 518 routes declared by the ordinary listener's
+As of 2026-12-25, Cinema has 519 routes declared by the ordinary listener's
 assembled router. The ordinary HTTP listener (`:32400` by default) and optional
 HTTPS listener (`:32443`, off by default) serve the identical five surfaces
 below. HTTPS requires restart and explicit client trust.
@@ -38,7 +38,7 @@ Sharing uses a separate private TLS listener with its own peer credentials
 API is the only one under a version prefix, and §7-§18 state that prefix once
 per section rather than repeating it in every row.
 
-plurx has 518 routes across the registered routers.
+plurx has 519 routes across the registered routers.
 
 A test keeps that number and this inventory honest:
 `tests/operations/test_api_doc_routes.py` parses the router and fails the
@@ -1372,7 +1372,8 @@ its detail screen from:
 "audio_streams": [
   { "index": 1,          // index among AUDIO streams (ffmpeg a:{n}), not global
     "codec": "truehd", "channels": 8,
-    "language": "eng", "title": "Atmos", "default": true }
+    "language": "eng", "title": "Atmos", "default": true,
+    "sample_entry": "mlpa" }           // ISO-BMFF files only; absent otherwise
 ],
 "subtitle_streams": [
   { "index": 2, "codec": "subrip", "language": "eng", "title": "English",
@@ -1386,6 +1387,16 @@ its detail screen from:
                 "preferred_language_status": "selected" }
 }
 ```
+
+`audio_streams[].sample_entry` is the four-character sample-entry label an
+MP4/MOV track is stored under, exactly as the container spells it (`mp4a`,
+`ac-3`, `ec-3`, `fLaC`). It is the container's claim; `codec` is what the
+probe found in the samples. The key is absent for every other container and
+for rows whose label was never recorded, and absent means unknown, never
+"matches". The two can disagree: `"codec": "eac3"` with `"sample_entry":
+"ac-3"` is a Dolby Digital Plus track labelled by its AC-3 core, and the server
+never direct plays a file that holds one ([PLAYBACK.md](PLAYBACK.md)). A client may show the
+label beside the codec; it must not derive a codec from it.
 
 `preferred_language_status` is `selected` · `available` · `missing` ·
 `unknown` · `no_tracks`. `available` is deliberately distinct from `selected`,
@@ -2242,6 +2253,7 @@ qualification; the design is
 | GET | `/hls/{session}/speaker-atmos/{track}` | session capability | Return the version of the speaker render for this HLS session: the source generation its create pinned, rebased to the session's achieved origin. `{track}` must be the session's selected zero-based source soundtrack. Return 404 for another track, a split soundtrack, a replaced source, an origin not measured exactly or a missing render. Served only by the node that owns the session: a session owned by another node gets 404 (never relayed), and the player keeps ordinary audio until renders are placed with their sessions. |
 | GET, HEAD | `/hls/{session}/speaker-atmos/{track}/{version}` | session capability | Seekable 48 kHz stereo float WAVE (a synthesized 44-byte header, then the render from the session's first sample), with HTTP range support. The version is re-derived on every request; a stale one returns 404. Owner-only, like discovery. |
 | GET | `/files/{id}/download` | bearer or query token | Original file attachment, full HTTP range support; does not register playback |
+| GET | `/files/{id}/audio-window` | bearer or query token | One soundtrack window as 16 kHz mono 16-bit PCM WAV, for [captions recognized on the viewer's device](features/DEVICE-CAPTIONS.md). Query: `audio` (track ordinal, required), `from_ms` (required, inside the file), `duration_ms` (default 30000, at most 60000; clamped to the file's end). Sample 0 is film time `from_ms`. Touches no playback session; `Cache-Control: private, no-store`. `400` for a bad parameter, `404` for an unknown file or missing source, `422 audio_window_undecodable`, `503 audio_window_busy` with `Retry-After` when no CPU thread is free. |
 | GET | `/files/{id}/stream.mp4` | bearer | Progressive fragmented-MP4 remux from a live ffmpeg pipe |
 | GET | `/stream/{id}/status` | bearer, owner-checked | Progress of one progressive remux |
 
@@ -2485,8 +2497,12 @@ The response carries `session_id`, `playlist_url`, `duration_ms`,
   from just before the first picture. The media playlist then carries the
   difference as a comment, `#PLURX-PICTURE-LEAD-MS:<ms>`, and a client built
   on hls.js subtracts it from `media_origin_ms`. The comment is absent when
-  there is no difference, and on a session from 0:00, where it is not
-  measured. Other players ignore the line.
+  there is no difference. Other players ignore the line.
+- A copy session from 0:00 puts film time zero some whole seconds into its
+  media timestamps, so decode times do not start at 0. Players rebase on the
+  first segment, and WebVTT segments carry the same offset in
+  `X-TIMESTAMP-MAP`. A film whose first picture comes after its first sound
+  shows that picture from zero.
 - `vod` means the whole stream already exists on disk (a pre-transcode cache
   hit), so the player treats it like direct play and does not arm the stall
   watchdog's restart.
@@ -3597,7 +3613,7 @@ valid URL, the only way forward is to release and start over.
 | POST | `/api/v1/binge/shows/{id}/join` | bearer | Ask to join (or resume in) the show's open plan with the lowest id; body `{from?}`. 200 `{asked, plan_id}`; 409 `no_open_plan`, or `already_starting` while a start the caller withdrew on the show is still being taken back |
 | POST | `/api/v1/binge/shows/{id}/leave` | bearer | Leave the show's plan, or withdraw a start. 200 `{left}`; 403 `not_a_member` |
 | POST | `/api/v1/binge/shows/{id}/end` | bearer | End the show's plan: its requester, or an admin (sent with `admin: true`). 200 `{ending, plan_id}`; 403 `not_requester`; 409 `no_open_plan` |
-| POST, DELETE | `/api/v1/binge/episodes/{id}/skip` | bearer | *Skip this episode* for an active member (sent once; 200 `{skipped, new}`; 400 for a special; 403 `not_a_member`), or take it back locally (200 `{cleared}`, nothing sent) |
+| POST, DELETE | `/api/v1/binge/episodes/{id}/skip` | bearer | *Skip this episode* for an active member (sent once; 200 `{skipped, new}`; 400 for a special; 403 `not_a_member`), or take it back (200 `{cleared}`; Curator is sent one `unwatched` with `skip_undone`, unless the caller has watched the episode since) |
 | GET | `/api/v1/binge/invitations` | bearer | `{received, sent}`: invitations to the caller and the pending ones they sent (invitees shown to their inviter only) |
 | POST | `/api/v1/binge/invitations/{id}/accept` | bearer | Join the invitation's plan; body `{from?}`. 200 `{done, plan_id}`; 404; 409 `no_open_plan` / `not_pending` |
 | POST | `/api/v1/binge/invitations/{id}/decline` | bearer | Turn it down (nothing sent). 200; 404; 409 `not_pending` |
@@ -4605,7 +4621,7 @@ Every route is admin unless the row says otherwise. `/cluster/status` and
 | GET | `/api/v1/cluster/work/storage-domains` | admin | Library roots, applied `mappings`, latest `pending` revision/state, `waiting_on` (at most 32 rows) and distinct `waiting_total`. Each domain can have an aggregate background source reader limit through `storage_domain_source_readers` on `/api/v1/settings`. Without a domain limit, the per-root limits still apply. Library workers have a separate limit of two per provider. |
 | PUT | `/api/v1/cluster/work/storage-domains` | admin | Array of `{library_id, root_path, domain_id}` saves the desired revision immediately, at most 256 roots / 64 KiB. Empty IDs are omitted for the global fallback. Returns 200 with `saved`, `revision`, `applied`, latest `pending`, `waiting_on` and `waiting_total`; 400 for invalid input or a stale library root. Eligible nodes apply atomically when affected jobs and disturbed-domain readers no longer depend on the previous mapping. [Apply status](server/STORAGE-DOMAINS-DEFERRED-APPLY-STATUS.md) |
 | GET | `/api/v1/cluster/jobs` | admin | Optional `state` (a stored state, or `active` = queued+running+cancelling, `blocked`, `finished` = succeeded+failed+cancelled, `all`), `kind`, `group` (`library`, `analysis`, `dv`, `prep`, `subtitles`, `housekeeping`), `node_id`, `q` (substring of title, library or id), `by` (`requested_by`), `error_code` (exact last error code, `unknown` for none, across every retained row; failures a later run superseded are left out), `limit` (1–100; default 100) and `cursor` (the previous `next_cursor`). Queued, active and blocked lists are in claim order (administrator front, due, priority, age) with a 1-based `position` on queued rows; other lists are newest first. `total` counts every matching row. Each row adds `group`, `requested_by` (`playback`, `manual`, `schedule`, `discovery` or the stored consumer kind), `item_id`, `front`, `retry` (`null`, or a failed or cancelled job's newest later run `{job_id, state}`, `state` one of `queued`, `running`, `succeeded`, `failed`, `cancelled`: the same work started again by any path, an administrator retry included), and `blocked` with `reason`, `refused_by` and `suggested_node` when it cannot start. Bounded counts and up to 64 recent repair plans; payloads, paths and ownership tokens omitted |
-| GET | `/api/v1/cluster/jobs/overview` | admin | `{observed_at_ms, paused_all, state_all, groups:[{id, running, queued, blocked, failed_24h, state, paused, drainable, completed_window, pace_window_ms, pace_per_min, eta_ms, churn, last_finished_ms}], churn:{window_ms, retries, yields, lost_leases}, causes:[{group, kind, code, count, retry_count, request_only, nodes, retryable, last_ms}], running, running_total, blocked, blocked_total, finished:[{group, kind, count, succeeded, failed, last_ms, node_id, nodes, title?, took_ms?, scan}], oldest_queued_ms:{all, <group>}, overdue_manual}`. `state` (and `state_all`) is the switch: `running`, `draining` (new work declined, queued work continues) or `paused` (nothing new claimed); `paused` stays for compatibility. Pace: a group's attempts that succeeded in the last 15 minutes, per minute; `eta_ms` is the queued count that can start (blocked left out) at that pace (`null` at zero pace or while the group or all work is paused). Churn: attempts finished in the last 5 minutes as `retry`, `yielded` or `lease_expired`, for all work and per group. Causes: every retained failure no later run superseded (a later run that succeeded, or that failed and is counted itself, so work that keeps failing counts once), by group and last error code, including failed analysis requests that never had a job (`request_only` of `count`, which the list cannot show); `kind` is the kind with most of them; `retry_count` is what `retry-cause` acts on now (retryable kinds and request-only analysis failures with no live later run) and `retryable` is `retry_count > 0`. `running` and `blocked` hold at most 50 list rows; `blocked` also holds queued jobs pinned to a node in maintenance or a learner that is not serving (`reason`, `refused_by`, `suggested_node`). `nodes` is `{<node_id>: {running, queued_pinned}}`, counts not rows: running jobs by owner and queued jobs pinned or targeted to the node. `finished` groups terminal attempts of the last 30 minutes by kind. Its `scan` is `{jobs, added, updated, unchanged, removed}` summed over the library scans that finished, and is `null` for other kinds, or when any of those scans has no stored result; `unchanged` is the newest count per scanned path, not a sum over repeat scans. |
+| GET | `/api/v1/cluster/jobs/overview` | admin | `{observed_at_ms, paused_all, state_all, groups:[{id, running, queued, blocked, failed_24h, state, paused, drainable, completed_window, pace_window_ms, pace_per_min, eta_ms, churn, last_finished_ms}], churn:{window_ms, retries, yields, lost_leases}, causes:[{group, kind, code, count, retry_count, request_only, nodes, retryable, last_ms}], running, running_total, blocked, blocked_total, finished:[{group, kind, count, succeeded, failed, last_ms, node_id, nodes, title?, took_ms?, scan}], oldest_queued_ms:{all, <group>}, overdue_manual}`. `state` (and `state_all`) is the switch: `running`, `draining` (new work declined, queued work continues) or `paused` (nothing new claimed); `paused` stays for compatibility. Pace: a group's attempts that succeeded in the last 15 minutes, per minute; `eta_ms` is the queued count that can start (blocked left out) at that pace (`null` at zero pace or while the group or all work is paused). Churn: attempts finished in the last 5 minutes as `retry`, `yielded` or `lease_expired`, for all work and per group. Causes: every retained failure no later run superseded (a later run that succeeded, or that failed and is counted itself, so work that keeps failing counts once), by group and last error code, including failed analysis requests that never had a job (`request_only` of `count`, which the list cannot show) unless running them again could not help (its target node reports a different index engine and no reporting node runs the one it names, its target was removed, its source revision is gone, or it was superseded; a target that reports nothing retires nothing); `kind` is the kind with most of them; `retry_count` is what `retry-cause` acts on now (retryable kinds and request-only analysis failures with no live later run) and `retryable` is `retry_count > 0`. `running` and `blocked` hold at most 50 list rows; `blocked` also holds queued jobs pinned to a node in maintenance or a learner that is not serving (`reason`, `refused_by`, `suggested_node`). `nodes` is `{<node_id>: {running, queued_pinned}}`, counts not rows: running jobs by owner and queued jobs pinned or targeted to the node. `finished` groups terminal attempts of the last 30 minutes by kind. Its `scan` is `{jobs, added, updated, unchanged, removed}` summed over the library scans that finished, and is `null` for other kinds, or when any of those scans has no stored result; `unchanged` is the newest count per scanned path, not a sum over repeat scans. |
 | GET | `/api/v1/cluster/jobs/{id}` | admin | Durable summary, latest 16 attempts and first 100 interests. Each attempt carries `outcome` (`succeeded`, `failed`, `cancelled`; `yielded`: requeued uncharged; `retry`: requeued and charged; `lease_expired`: its owner stopped renewing) and `error_code`, the failure or yield reason (for a yield, why the node gave the job back, such as `node_local_refusal`, `source_changed`, `foreground_preempted` or `library_turn_limit`). `more_waiters` identifies truncation. `job.retry` is the newest later run as in the list, and `job.index_diagnostic` is `null` or the bounded index diagnostic an analysis build recorded (`selected_stream`, `expectation_provenance`, `covered_ms`, `expected_ms`, `container_ms`, `fragment_count`, `output_bytes`, `elapsed_ms`, `budget_ms`, `exit_category`, `stderr_tail`, …). Add `?explain=true` to sample the first blocking store claim predicate on the serving node. An empty block with `evaluated=true` means these predicates passed. Placement, physical capability and turn arbitration are checked separately. |
 | POST | `/api/v1/cluster/jobs/{id}/prioritize` | admin | Idempotently raises a queued Dolby Vision title-scan or F+ refit job ahead of ordinary maintenance. The original job, interests, retry timing and resource admission still apply. Returns `{id, prioritized: true}` on success. A job that is already running answers `{id, prioritized: false, running: true}`: its claim took it off the front and nothing is kept for a later retry. 404 for other work, 409 when the job cannot be prioritized |
 | POST | `/api/v1/cluster/jobs/{id}/cancel` | admin | Idempotent cooperative cancellation; running children retain reservations until joined or expired |

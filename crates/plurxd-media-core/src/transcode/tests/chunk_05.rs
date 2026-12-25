@@ -1165,6 +1165,8 @@ fn write_real_video(path: &std::path::Path, seconds: u32) {
         "ultrafast",
         "-g",
         "15",
+        "-bf",
+        "2",
         "-y",
     ])
     .arg(path)
@@ -1376,6 +1378,34 @@ async fn rolling_real_copy_complete_retention_attaches_new_owner_and_verified_bo
     assert!(std::str::from_utf8(&playlist)
         .expect("playlist")
         .contains("#EXT-X-ENDLIST"));
+    // The replay names the lead and the caption clock its producer had.
+    let live = manager
+        .playlist(&initial.session_id)
+        .await
+        .expect("live playlist");
+    let leads = |playlist: &[u8]| {
+        String::from_utf8_lossy(playlist)
+            .lines()
+            .filter(|line| line.starts_with(plurx_core::fmp4::PICTURE_LEAD_TAG))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(leads(&live).len(), 1, "one lead: {live:?}");
+    assert_eq!(leads(&live), leads(&playlist));
+    let film_zero = |session: &Session| {
+        session
+            .frozen_presentation
+            .as_ref()
+            .expect("frozen presentation")
+            .context
+            .film_zero_seconds
+    };
+    let source_file = &first.frozen_presentation.as_ref().expect("frozen").file;
+    assert_eq!(
+        Some(film_zero(&first)),
+        plurx_core::transcode::rolling_copy_film_zero_seconds(source_file, 0.0)
+    );
+    assert_eq!(film_zero(&first), film_zero(&second));
     let manifest = artifact.manifest().expect("verified inventory");
     let media_name = manifest
         .objects
@@ -2082,6 +2112,7 @@ async fn browser_hdr10_split_recoverable_local_start_failures_offer_vod() {
                 "browser-start",
                 true,
                 None,
+                None,
                 Some(false),
                 false,
                 false,
@@ -2175,6 +2206,7 @@ async fn d3_start(
             None,
             playback_id,
             false,
+            None,
             None,
             (!retention).then_some(false),
             false,
@@ -4325,6 +4357,7 @@ fn hls_master_advertises_the_output_frame_size_or_omits_it() {
         file_id: 91,
         start_seconds: 0.0,
         media_origin_seconds: 0.0,
+        film_zero_seconds: 0,
         codecs: "avc1.640028,mp4a.40.2".into(),
         supplemental_codecs: None,
         frame_rate: None,

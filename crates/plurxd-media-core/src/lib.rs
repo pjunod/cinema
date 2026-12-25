@@ -5,6 +5,7 @@
 pub mod ai_subtitles;
 pub mod analysis_progress;
 pub mod api_error;
+pub mod audio_window;
 pub mod availability;
 pub mod background_jobs;
 pub mod background_work;
@@ -43,6 +44,7 @@ pub mod macos_video;
 pub mod media_pool;
 pub mod media_sessions;
 pub mod meter;
+pub(crate) mod object_render_stage;
 pub mod offline;
 pub mod panics;
 pub mod peer_attestation;

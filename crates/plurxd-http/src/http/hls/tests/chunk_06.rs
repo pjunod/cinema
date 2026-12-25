@@ -2149,6 +2149,7 @@ fn hls_context(codecs: &str, supplemental_codecs: Option<&str>) -> crate::transc
         file_id: 5615,
         start_seconds: 0.0,
         media_origin_seconds: 0.0,
+        film_zero_seconds: 0,
         codecs: codecs.into(),
         supplemental_codecs: supplemental_codecs.map(str::to_owned),
         frame_rate: Some(24_000.0 / 1_001.0),
@@ -3437,6 +3438,7 @@ fn hls_context_with(codecs: &str, supplemental: Option<&str>) -> crate::transcod
         file_id: 1,
         start_seconds: 0.0,
         media_origin_seconds: 0.0,
+        film_zero_seconds: 0,
         codecs: codecs.to_owned(),
         supplemental_codecs: supplemental.map(str::to_owned),
         frame_rate: None,
@@ -3786,6 +3788,7 @@ async fn an_fmp4_avc_session_normalises_its_codec_from_the_init() {
         file_id: 1,
         start_seconds: 0.0,
         media_origin_seconds: 0.0,
+        film_zero_seconds: 0,
         codecs: "avc1.640034,mp4a.40.2".to_owned(),
         supplemental_codecs: None,
         frame_rate: None,
@@ -3814,6 +3817,7 @@ async fn an_fmp4_avc_session_refuses_ambiguous_sample_descriptions() {
         file_id: 1,
         start_seconds: 0.0,
         media_origin_seconds: 0.0,
+        film_zero_seconds: 0,
         codecs: "avc1.640034,mp4a.40.2".to_owned(),
         supplemental_codecs: None,
         frame_rate: None,
@@ -3841,6 +3845,7 @@ async fn an_mpegts_session_keeps_its_static_codec_string() {
         file_id: 1,
         start_seconds: 0.0,
         media_origin_seconds: 0.0,
+        film_zero_seconds: 0,
         codecs: "avc1.640034,mp4a.40.2".to_owned(),
         supplemental_codecs: None,
         frame_rate: None,
@@ -3952,6 +3957,7 @@ async fn a_preserved_dolby_vision_master_keeps_its_dolby_vision_identifier() {
         file_id: 1,
         start_seconds: 0.0,
         media_origin_seconds: 0.0,
+        film_zero_seconds: 0,
         codecs: "dvh1.05.06,ec-3".to_owned(),
         supplemental_codecs: None,
         frame_rate: None,
@@ -3984,6 +3990,7 @@ async fn a_bare_dolby_vision_declaration_is_completed_from_the_init() {
         file_id: 1,
         start_seconds: 0.0,
         media_origin_seconds: 0.0,
+        film_zero_seconds: 0,
         codecs: "dvh1,ec-3".to_owned(),
         supplemental_codecs: None,
         frame_rate: None,
@@ -4012,6 +4019,7 @@ async fn web_hls_startup_dolby_init_without_configuration_is_invalid() {
         file_id: 1,
         start_seconds: 0.0,
         media_origin_seconds: 0.0,
+        film_zero_seconds: 0,
         codecs: "dvh1.05.06,ec-3".to_owned(),
         supplemental_codecs: None,
         frame_rate: None,
@@ -4155,6 +4163,14 @@ fn subtitle_playlist_and_vtt_mirror_video_segments_at_resume_timeline() {
     assert!(second.contains("X-TIMESTAMP-MAP=MPEGTS:360000,LOCAL:00:00:04.000"));
     assert!(!second.contains("crossing"));
     assert!(second.contains("00:00:05.250 --> 00:00:06.500"));
+
+    // A copy from the film's start has film zero ten seconds into its media.
+    let mut context = sdr_context();
+    context.film_zero_seconds = 10;
+    let placed =
+        String::from_utf8(session_webvtt(&context, source, 0.0, 4.0)).expect("utf8");
+    assert!(placed.contains("X-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000"));
+    assert!(placed.contains("00:00:01.000 --> 00:00:02.000"));
 
     let finished = subtitle_media_playlist(
             b"#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:4.0,\nseg00000.m4s\n#EXT-X-ENDLIST\n",
@@ -6459,6 +6475,7 @@ async fn an_original_copy_without_a_candidate_is_offered_fel_reconstruction() {
     file.dolby_vision.rpu_present = Some(true);
     file.audio_streams = vec![plurx_core::domain::AudioStream {
         stream_id: None,
+        sample_entry: None,
         commentary: false,
         descriptions: false,
         profile: None,
@@ -6634,6 +6651,7 @@ async fn reviewed_catalog_ingress_keeps_p81_scope_through_encode_and_reselection
     file.dolby_vision.rpu_present = Some(true);
     file.audio_streams = vec![plurx_core::domain::AudioStream {
         stream_id: None,
+        sample_entry: None,
         commentary: false,
         descriptions: false,
         profile: None,
@@ -6873,6 +6891,7 @@ async fn ordinary_copy_catalog_audio_matches_reconciled_execution() {
     file.audio_streams = vec![
         plurx_core::domain::AudioStream {
             stream_id: None,
+            sample_entry: None,
             commentary: false,
             descriptions: false,
             profile: None,
@@ -6887,6 +6906,7 @@ async fn ordinary_copy_catalog_audio_matches_reconciled_execution() {
         },
         plurx_core::domain::AudioStream {
             stream_id: None,
+            sample_entry: None,
             commentary: false,
             descriptions: false,
             profile: None,
@@ -7165,6 +7185,7 @@ fn claimless_copy_audio_converts_what_the_caps_or_copy_mp4_cannot_take() {
     use crate::transcode::SessionKind;
     let stream = |index, codec: &str, channels| plurx_core::domain::AudioStream {
         stream_id: None,
+        sample_entry: None,
         commentary: false,
         descriptions: false,
         profile: None,
@@ -8200,6 +8221,7 @@ async fn ordinary_decision_and_create_catalogs_share_selected_audio_identity() {
         file.audio_streams = vec![
             plurx_core::domain::AudioStream {
                 stream_id: None,
+                sample_entry: None,
                 commentary: false,
                 descriptions: false,
                 profile: None,
@@ -8214,6 +8236,7 @@ async fn ordinary_decision_and_create_catalogs_share_selected_audio_identity() {
             },
             plurx_core::domain::AudioStream {
                 stream_id: None,
+                sample_entry: None,
                 commentary: false,
                 descriptions: false,
                 profile: None,
@@ -8817,7 +8840,7 @@ async fn legacy_manual_to_auto_preparation_binds_a_real_non_upgrading_candidate(
         .expect("item");
     let id = state.store.upsert_file(item, "/media/bootstrap.mkv", 4096, 1, &ProbeResult {
         container: Some("mkv".into()), video_codec: Some("h264".into()), width: Some(1920), height: Some(1080), bit_depth: Some(8),
-        audio_streams: vec![plurx_core::domain::AudioStream { profile: None, stream_id: None, commentary: false, descriptions: false, index: 0, codec: "aac".into(), channels: Some(2), sample_rate: Some(48000), channel_layout: Some("stereo".into()), language: None, title: None, default: true }],
+        audio_streams: vec![plurx_core::domain::AudioStream { profile: None, stream_id: None, sample_entry: None, commentary: false, descriptions: false, index: 0, codec: "aac".into(), channels: Some(2), sample_rate: Some(48000), channel_layout: Some("stereo".into()), language: None, title: None, default: true }],
         raw_json: Some(serde_json::json!({"streams":[{"index":0,"codec_type":"video","codec_name":"h264","profile":"High","width":1920,"height":1080,"pix_fmt":"yuv420p","sample_aspect_ratio":"1:1","r_frame_rate":"24/1","avg_frame_rate":"24/1"},{"index":1,"codec_type":"audio","codec_name":"aac","channels":2,"channel_layout":"stereo","sample_rate":"48000"}]}).to_string()), ..Default::default()
     }).await.expect("file");
     let source = state
@@ -9447,7 +9470,7 @@ async fn auto_transcode_selects_an_executable_route_before_normalization() {
         .expect("item");
     let id = state.store.upsert_file(item,source_path.to_str().expect("source path"),4096,source_mtime,&ProbeResult {
         container:Some("mkv".into()),video_codec:Some("h264".into()),width:Some(1920),height:Some(1080),bit_depth:Some(8),
-        audio_streams:vec![plurx_core::domain::AudioStream { profile: None, stream_id: None, commentary: false, descriptions: false, index:1,codec:"aac".into(),channels:Some(2),sample_rate:Some(48000),channel_layout:Some("stereo".into()),language:None,title:None,default:true }],
+        audio_streams:vec![plurx_core::domain::AudioStream { profile: None, stream_id: None, sample_entry: None, commentary: false, descriptions: false, index:1,codec:"aac".into(),channels:Some(2),sample_rate:Some(48000),channel_layout:Some("stereo".into()),language:None,title:None,default:true }],
         raw_json:Some(serde_json::json!({"streams":[{"index":0,"codec_type":"video","codec_name":"h264","profile":"High","width":1920,"height":1080,"pix_fmt":"yuv420p","sample_aspect_ratio":"1:1","r_frame_rate":"24/1","avg_frame_rate":"24/1"},{"index":1,"codec_type":"audio","codec_name":"aac","channels":2,"channel_layout":"stereo","sample_rate":"48000"}]}).to_string()),..Default::default()
     }).await.expect("file");
     let source = state
