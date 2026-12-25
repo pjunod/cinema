@@ -72,6 +72,7 @@
       "id_prefix": "validation:test_store_shard.",
       "inputs": [
         "validation/__init__.py",
+        "validation/core_unwind.py",
         "validation/crash_evidence.py",
         "validation/store_shard.py"
       ],
@@ -740,6 +741,7 @@
       "id_prefix": "validation:test_store_shard.StoreShardCase.test_the_store_binary_runs_its_test_threads_on_8_mib_stacks",
       "inputs": [
         "validation/__init__.py",
+        "validation/core_unwind.py",
         "validation/crash_evidence.py",
         "validation/store_shard.py",
         "Makefile"

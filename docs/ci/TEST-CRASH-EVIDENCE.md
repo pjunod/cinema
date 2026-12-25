@@ -1,7 +1,8 @@
 # When a test program dies by a signal
 
 **Status:** built · **Updated:** 2026-12-25 · **Code:**
-[`validation/crash_evidence.py`](../../validation/crash_evidence.py)
+[`validation/crash_evidence.py`](../../validation/crash_evidence.py),
+[`validation/core_unwind.py`](../../validation/core_unwind.py)
 
 Companion to [the Rust unit fan-out](RUST-UNIT-FANOUT.md).
 
@@ -13,7 +14,12 @@ line each: the signal's name.
 
 The job's log has a `native backtrace:` group per crashed program. The whole
 text is the job's `crash-evidence-…` artifact, kept 30 days: the thread that
-died, its registers and the instructions at the fault, then every other thread.
+died with its registers, then every other thread.
+
+Each frame ends with how it was found. `cfi` is exact. `stack-top`,
+`frame-pointer` and `scan` are guesses, made where a function has no frame
+information. A name of `??` with a module and offset is a private function of a
+stripped library: look the offset up in that library's debug symbols.
 
 Test builds carry no debug information (`profile.test` in `Cargo.toml`), so a
 frame is a function name without a file and line. That includes SQLite's C
@@ -23,9 +29,15 @@ functions. A core of a stack overflow shows the repeating frames.
 
 `CrashEvidence` raises the core-dump limit that the test programs inherit.
 After a run in which one died by a signal, it reads each core that the run
-left, takes the program from the core's own notes, and has gdb print it. Then
-it deletes the core. gdb is not in the CI image: the job installs it only when
-it has a crash to read.
+left, takes the program from the core's own notes, and prints it. Then it
+deletes the core.
+
+`core_unwind.py` does the printing with Python alone, for x86-64. The CI image
+has no debugger, and a CI VM cannot download one. When it was written it gave
+the same frames as gdb for every thread of twelve C and Rust crashes: in a
+callback from libc, in a signal handler, through a null function pointer, in
+`abort`, in `free`, and in a stack overflow. The core itself is never uploaded,
+because it holds the job's environment.
 
 | Runner of test programs | Jobs |
 |---|---|
@@ -46,7 +58,7 @@ These runs of test programs are not wrapped yet: `make ci-rust-gate`, the
 workspace continuation, doctests, the merge-base rerun of failures, and the
 cluster, uncapped and nightly checks.
 
-Reading cores, gdb's installation included, gets five minutes per job.
+Reading cores gets five minutes per test runner.
 
 It never changes a result. A crash still fails the test, and nothing is run
 again. If there is nothing to show, `no-core.txt` in the artifact says why. The

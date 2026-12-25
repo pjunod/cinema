@@ -914,6 +914,7 @@ paths = [
   "crates/plurx-core/tests/support/subtitle_jobs.rs",
   "crates/plurx-core/tests/fixtures/hiqlite-schema-v42.sql",
   "tests/validation/test_store_shard.py",
+  "validation/core_unwind.py",
   "validation/crash_evidence.py",
   "validation/store_shard.py",
   "crates/plurxd/src/lib.rs",

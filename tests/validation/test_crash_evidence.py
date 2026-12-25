@@ -3,6 +3,7 @@ import contextlib
 import io
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import struct
@@ -12,6 +13,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+from validation import core_unwind as cu
 from validation import crash_evidence as ce
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -21,14 +23,14 @@ def note(kind, body):
     return struct.pack("<III", 5, len(body), kind) + b"CORE\0\0\0\0" + body + b"\0" * (-len(body) % 4)
 
 
-def core_file(executable, signal=11, elf_type=ce.ET_CORE):
+def core_file(executable, signal=11, elf_type=cu.ET_CORE):
     names = b"/lib/libc.so.6\0" + os.fsencode(executable) + b"\0"
     mapped = struct.pack("<QQ", 2, 4096) + struct.pack("<QQQ", 0x7000, 0x8000, 0)
     mapped += struct.pack("<QQQ", 0x1000, 0x3000, 0) + names
-    notes = note(ce.NT_PRSTATUS, struct.pack("<iii", signal, 1, 0)) + note(ce.NT_PRSTATUS, struct.pack("<iii", 0, 0, 0))
-    notes += note(ce.NT_AUXV, struct.pack("<QQQQ", 6, 4096, ce.AT_ENTRY, 0x2040)) + note(ce.NT_FILE, mapped)
-    header = ce.ELF_HEADER.pack(b"\x7fELF\x02\x01\x01" + b"\0" * 9, elf_type, 62, 1, 0, 64, 0, 0, 64, 56, 1, 0, 0, 0)
-    return header + ce.PROGRAM_HEADER.pack(ce.PT_NOTE, 0, 120, 0, 0, len(notes), 0, 4) + notes
+    notes = note(cu.NT_PRSTATUS, struct.pack("<iii", signal, 1, 0)) + note(cu.NT_PRSTATUS, struct.pack("<iii", 0, 0, 0))
+    notes += note(cu.NT_AUXV, struct.pack("<QQQQ", 6, 4096, cu.AT_ENTRY, 0x2040)) + note(cu.NT_FILE, mapped)
+    header = cu.ELF_HEADER.pack(b"\x7fELF\x02\x01\x01" + b"\0" * 9, elf_type, 62, 1, 0, 64, 0, 0, 64, 56, 1, 0, 0, 0)
+    return header + cu.PROGRAM_HEADER.pack(cu.PT_NOTE, 0, 120, 0, 0, len(notes), 0, 4) + notes
 
 
 class CrashEvidenceTests(unittest.TestCase):
@@ -51,9 +53,9 @@ class CrashEvidenceTests(unittest.TestCase):
         self.assertEqual(limit.call_count, 1)
         return made
 
-    def finish(self, evidence, signals, gdb=None):
+    def finish(self, evidence, signals):
         output = io.StringIO()
-        with mock.patch.object(ce, "debugger", return_value=gdb), contextlib.redirect_stdout(output):
+        with contextlib.redirect_stdout(output):
             evidence.finish(signals, "store")
         return output.getvalue()
 
@@ -69,9 +71,9 @@ class CrashEvidenceTests(unittest.TestCase):
         evidence = self.evidence()
         core = self.crate / "core"
         core.write_bytes(core_file(self.program))
-        with mock.patch.object(ce, "backtrace", return_value="#0 sqlite3BtreeClose\n") as gdb:
-            output = self.finish(evidence, {11}, gdb="/usr/bin/gdb")
-        gdb.assert_called_once_with("/usr/bin/gdb", str(self.program), core, mock.ANY)
+        with mock.patch.object(ce, "backtrace", return_value="#0 sqlite3BtreeClose\n") as read:
+            output = self.finish(evidence, {11})
+        read.assert_called_once_with(core, mock.ANY)
         self.assertIn("#0 sqlite3BtreeClose", output)
         [report] = (self.root / ce.DIRECTORY).iterdir()
         self.assertEqual(report.name, "1-store_contract-1a.txt")
@@ -159,23 +161,86 @@ class CrashEvidenceTests(unittest.TestCase):
             evidence.finish({11}, "second")
         self.assertEqual([call.args[3] for call in report.call_args_list], [100.0 + 300, 500.0 + 20])
 
-    @unittest.skipUnless(sys.platform == "linux" and shutil.which("cc") and shutil.which("gdb"), "needs Linux, cc and gdb")
-    def test_a_real_crash_yields_a_symbolised_backtrace(self):
+    @unittest.skipUnless(sys.platform == "linux" and platform.machine() == "x86_64" and shutil.which("cc"),
+                         "needs x86-64 Linux and cc")
+    def test_a_real_crash_yields_every_frame_of_every_thread(self):
         pattern = ce.CORE_PATTERN.read_text().strip()
         if pattern.startswith(("|", "/")):
             self.skipTest("cores do not land beside the program here")
         source, program = self.crate / "crash.c", self.root / "target" / "crash"
         program.parent.mkdir()
-        source.write_text("__attribute__((noinline)) int the_faulting_function(volatile int *p) { return *p; }\n"
-                          "int main(void) { return the_faulting_function((int *)8); }\n")
-        subprocess.run(["cc", "-O0", str(source), "-o", str(program)], check=True)
+        source.write_text(CRASH_C)
+        # No frame pointers: only the call frame information leads from one frame to the next.
+        subprocess.run(["cc", "-O1", "-fomit-frame-pointer", "-fno-optimize-sibling-calls", "-pthread",
+                        str(source), "-o", str(program)], check=True)
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
             evidence = ce.CrashEvidence(self.root)
             status = subprocess.run([str(program)], cwd=self.crate).returncode
             evidence.finish({-status}, "real")
         self.assertEqual(status, -11)
-        self.assertIn("the_faulting_function", output.getvalue())
+        died, *others = output.getvalue().split("\nthread ")[1:]
+        self.assertIn("(the one that died)", died)
+        frames = re.findall(r"^  #\d+ .*", died, re.M)
+        self.assertFalse([frame for frame in frames if "[cfi" not in frame and "[registers" not in frame], frames)
+        chain = [name for frame in frames for name in re.findall(r" (\w+)\+0x", frame)]
+        ours = [name for name in chain if name in CRASH_C]
+        self.assertEqual(ours, ["fault", "in_handler", "raise", "send_signal", "worker"], died)
+        self.assertTrue(any("other_thread" in other for other in others), output.getvalue())
+
+
+CRASH_C = """
+#include <pthread.h>
+#include <signal.h>
+#include <unistd.h>
+__attribute__((noinline)) int fault(volatile int *p) { return *p + 1; }
+__attribute__((noinline)) void in_handler(int s) { volatile int kept = fault((int *)8) + s; (void)kept; }
+__attribute__((noinline)) int send_signal(void) { return raise(SIGUSR1) + 1; }
+static void *worker(void *unused) { (void)unused; signal(SIGUSR1, in_handler); return (void *)(long)send_signal(); }
+__attribute__((noinline)) static void *other_thread(void *unused) { for (;;) sleep(100); return unused; }
+int main(void) {
+    pthread_t thread;
+    pthread_create(&thread, 0, other_thread, 0);
+    usleep(50000);
+    pthread_create(&thread, 0, worker, 0);
+    pthread_join(thread, 0);
+}
+"""
+
+
+class CoreUnwindTests(unittest.TestCase):
+    """The parts that need no core. validation/core_unwind.py was compared with gdb, frame by frame, when written."""
+
+    def run_frame(self, program, address):
+        entry = cu.FrameEntry.__new__(cu.FrameEntry)
+        entry.code, entry.data, entry.encoding = 1, -8, 0x1B
+        state = {"cfa": (cu.RSP, 8), "rules": {cu.RIP: ("offset", -8)}}
+        entry.run((cu.Reader(program), 0, len(program)), state, dict(state["rules"]), address, 0x100)
+        return state["cfa"], state["rules"]
+
+    def test_the_row_is_the_one_that_holds_the_address(self):
+        # push rbp; 16-byte frame after 4 more bytes; both undone at 0x120, remembered for the code after it.
+        program = bytes([0x41, 0x0E, 16, 0x86, 2, 0x44, 0x0E, 32, 0x0A, 0x02, 0x1B, 0x0E, 8, 0xC6, 0x41, 0x0B])
+        saved = {cu.RIP: ("offset", -8), cu.RBP: ("offset", -16)}
+        self.assertEqual(self.run_frame(program, 0x100), ((cu.RSP, 8), {cu.RIP: ("offset", -8)}))
+        self.assertEqual(self.run_frame(program, 0x104), ((cu.RSP, 16), saved))
+        self.assertEqual(self.run_frame(program, 0x11F), ((cu.RSP, 32), saved))
+        self.assertEqual(self.run_frame(program, 0x120), ((cu.RSP, 8), {cu.RIP: ("offset", -8)}))
+        self.assertEqual(self.run_frame(program, 0x121), ((cu.RSP, 32), saved))
+
+    def test_the_linkers_expression_for_a_plt_entry(self):
+        # rsp + 8 + ((rip & 15) >= 11) * 8, as every x86-64 linker writes it.
+        expression = bytes([0x77, 8, 0x80, 0, 0x3F, 0x1A, 0x3B, 0x2A, 0x33, 0x24, 0x22])
+        registers = [0] * 17
+        registers[cu.RSP] = 0x7000
+        for rip, cfa in ((0x1020, 0x7008), (0x102B, 0x7010)):
+            registers[cu.RIP] = rip
+            self.assertEqual(cu.evaluate(expression, registers, None), cfa)
+
+    def test_signed_and_unsigned_leb128(self):
+        self.assertEqual(cu.Reader(b"\xe5\x8e\x26").uleb(), 624485)
+        self.assertEqual(cu.Reader(b"\x80\x7f").sleb(), -128)
+        self.assertEqual(cu.Reader(b"\x78").sleb(), -8)
 
 
 class CrashEvidenceWiringTests(unittest.TestCase):
@@ -194,7 +259,8 @@ class CrashEvidenceWiringTests(unittest.TestCase):
             step = text.index("Keep the native backtraces of crashed test programs")
             self.assertLess(text.index(runner), step, workflow)
             block = re.split(r"\n      - ", text[step:], maxsplit=1)[0]
-            self.assertIn("always() && hashFiles('target/crash-evidence/*')", block, workflow)
+            self.assertIn("if: always()", block, workflow)
+            self.assertNotIn("hashFiles", block, workflow)  # false on this runner even when the file is there
             self.assertIn("continue-on-error: true", block, workflow)
             self.assertIn(f"path: {ce.DIRECTORY}/", block, workflow)
 

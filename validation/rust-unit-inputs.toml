@@ -59,6 +59,7 @@ harness = [
     "validation/__init__.py",
     "validation/runner.py",
     "validation/evidence.py",
+    "validation/core_unwind.py",
     "validation/crash_evidence.py",
     "validation/rust_units.py",
     "validation/rust-unit-inputs.toml",

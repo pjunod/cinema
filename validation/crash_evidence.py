@@ -4,8 +4,8 @@ A test program that dies by SIGSEGV leaves one line in the job's log and
 nothing that says where it died. The runners of compiled test programs
 (`rust_units shard`, `workspace_rust_partitions`, `store_shard run`, the fan-out
 executor) wrap their run in `CrashEvidence`: it raises the core-dump limit the programs inherit and,
-when one of them was killed by a signal, turns every core into text with gdb
-and the test program's own symbols. The text goes into the job's log and into
+when one of them was killed by a signal, turns every core into text
+(`core_unwind`) with the test program's own symbols. The text goes into the job's log and into
 `DIRECTORY`, which the job uploads.
 
 This is evidence and never a verdict: nothing here raises, changes an exit
@@ -17,11 +17,13 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import re
-import shutil
 import struct
 import subprocess
+import sys
 import time
 import xml.etree.ElementTree as ET
+
+from validation import core_unwind
 
 DIRECTORY = Path("target/crash-evidence")
 CORE_PATTERN = Path("/proc/sys/kernel/core_pattern")
@@ -29,18 +31,10 @@ CORE_PATTERN = Path("/proc/sys/kernel/core_pattern")
 MAX_REPORTS = 6
 MAX_REPORT_BYTES = 2 << 20
 MAX_LOG_LINES = 400
-# For one runner's whole life, gdb's installation included: the job still has
-# its receipt to write after this, inside its own time limit.
+# For one runner's whole life: the job still has its receipt to write after
+# this, inside its own time limit.
 BUDGET_SECONDS = 300
 SKIPPED_DIRECTORIES = {".git", "target", "node_modules"}
-
-ELF_HEADER = struct.Struct("<16sHHIQQQIHHHHHH")
-PROGRAM_HEADER = struct.Struct("<IIQQQQQQ")
-NOTE_HEADER = struct.Struct("<III")
-ET_CORE, PT_NOTE = 4, 4
-NT_PRSTATUS, NT_AUXV, NT_FILE = 1, 6, 0x46494C45
-AT_ENTRY = 9
-MAX_NOTES_BYTES = 64 << 20
 
 
 def say(message):
@@ -54,48 +48,20 @@ def core_notes(path):
     it names the program that died even when that was another program's child.
     """
     with open(path, "rb") as core:
-        header = core.read(ELF_HEADER.size)
-        if len(header) < ELF_HEADER.size:
-            return None
-        fields = ELF_HEADER.unpack(header)
-        if fields[0][:6] != b"\x7fELF\x02\x01" or fields[1] != ET_CORE:
-            return None
-        table, count = fields[5], fields[10]
-        core.seek(table)
-        rows = core.read(PROGRAM_HEADER.size * count)
-        signal = entry = None
-        files = []
-        for row in PROGRAM_HEADER.iter_unpack(rows[:len(rows) // PROGRAM_HEADER.size * PROGRAM_HEADER.size]):
-            kind, offset, size = row[0], row[2], row[5]
-            if kind != PT_NOTE:
-                continue
-            core.seek(offset)
-            data = core.read(min(size, MAX_NOTES_BYTES))
-            at = 0
-            while at + NOTE_HEADER.size <= len(data):
-                name, length, note = NOTE_HEADER.unpack_from(data, at)
-                start = at + NOTE_HEADER.size + (name + 3 & ~3)
-                body = data[start:start + length]
-                at = start + (length + 3 & ~3)
-                if note == NT_PRSTATUS and signal is None and len(body) >= 4:
-                    signal = struct.unpack_from("<i", body)[0]  # the first thread is the one that died
-                elif note == NT_AUXV:
-                    pairs = struct.iter_unpack("<QQ", body[:len(body) // 16 * 16])
-                    entry = next((value for key, value in pairs if key == AT_ENTRY), entry)
-                elif note == NT_FILE and len(body) >= 16:
-                    files = mapped_files(body)
-    executable = next((name for first, last, name in files if entry is not None and first <= entry < last), None)
+        found = core_unwind.notes(core)
+    if found is None:
+        return None
+    signal = entry = None
+    files = []
+    for kind, body in found:
+        if kind == core_unwind.NT_PRSTATUS and signal is None and len(body) >= 4:
+            signal = struct.unpack_from("<i", body)[0]  # the first thread is the one that died
+        elif kind == core_unwind.NT_AUXV:
+            entry = core_unwind.auxiliary(body).get(core_unwind.AT_ENTRY, entry)
+        elif kind == core_unwind.NT_FILE:
+            files = core_unwind.mapped_files(body)
+    executable = next((name for first, last, _offset, name in files if entry is not None and first <= entry < last), None)
     return signal, executable
-
-
-def mapped_files(body):
-    count = struct.unpack_from("<Q", body)[0]
-    end = 16 + 24 * count
-    if end > len(body):
-        return []
-    names = body[end:].split(b"\0")
-    return [(*struct.unpack_from("<QQ", body, 16 + 24 * index), os.fsdecode(name))
-            for index, name in zip(range(count), names)]
 
 
 def core_name(pattern, uses_pid=False):
@@ -219,14 +185,13 @@ class CrashEvidence:
         if not expected:
             say(f"{label}: none of the {len(cores)} cores has the signal that killed the test "
                 f"({', '.join(map(str, sorted(signals)))}); a later crash in the same directory replaces a core")
-        gdb = debugger(deadline)
         for core, signal, executable in (expected + [core for core in cores if core not in expected])[:MAX_REPORTS]:
             title = f"signal {signal} in {executable or 'an unknown program'} ({core})"
             if (core, signal, executable) in expected:
                 title += f"\nkilled by a signal in this run: {label}"
             else:
                 title += "\nNOT the signal that killed the test: probably a child that a test crashes on purpose"
-            text = backtrace(gdb, executable, core, deadline) if gdb else "gdb is not available and could not be installed\n"
+            text = backtrace(core, deadline)
             self.reports += 1
             name = re.sub(r"[^A-Za-z0-9_.-]", "_", Path(executable or "unknown").name)
             report = self.directory / f"{self.reports}-{name}.txt"
@@ -242,34 +207,13 @@ class CrashEvidence:
             say(f"{len(cores) - MAX_REPORTS} older cores were not read")
 
 
-def debugger(deadline):
-    """gdb, installed now if the image lacks it: only a job that has a crash to read pays for it."""
-    if shutil.which("gdb") is None and shutil.which("apt-get") and os.geteuid() == 0:
-        environment = {**os.environ, "DEBIAN_FRONTEND": "noninteractive"}
-        for command in (["update"], ["install", "-y", "--no-install-recommends", "gdb"]):
-            try:
-                done = subprocess.run(["apt-get", "-o", "Acquire::Retries=3", *command], env=environment,
-                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                      errors="replace", timeout=max(1, deadline - time.monotonic()))
-            except (OSError, subprocess.TimeoutExpired) as error:
-                say(f"apt-get {command[0]}: {error}")
-                break
-            if done.returncode:
-                say(f"apt-get {command[0]} exited {done.returncode}: {done.stdout[-600:]}")
-    return shutil.which("gdb")
-
-
-def backtrace(gdb, executable, core, deadline):
-    commands = ["set pagination off", "set width 0", "bt 100", "info registers", "x/8i $pc",
-                "info sharedlibrary", "thread apply all bt 60"]
-    command = [gdb, "-q", "-nx", "-batch"]
-    for each in commands:
-        command += ["-ex", each]
-    command += [executable, str(core)] if executable and os.path.isfile(executable) else ["-c", str(core)]
+def backtrace(core, deadline):
+    """The core's threads as text, read in a process of its own so that a bad core cannot take this one along."""
+    command = [sys.executable, core_unwind.__file__, str(core)]
     try:
         done = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, timeout=max(1, deadline - time.monotonic()))
         output = done.stdout
     except subprocess.TimeoutExpired as error:
-        output = (error.stdout or b"") + b"\ngdb was stopped at its time limit\n"
+        output = (error.stdout or b"") + b"\nreading the core was stopped at its time limit\n"
     return output[:MAX_REPORT_BYTES].decode(errors="replace")
