@@ -303,6 +303,16 @@ pub(super) fn lists(directory: i32, name: &CString) -> io::Result<Option<bool>> 
     ))
 }
 
+/// The names in a directory by a new listing, on NFS. Elsewhere `None`, or if
+/// `anywhere` the listing that its client gives.
+pub(super) fn names(directory: i32, anywhere: bool) -> io::Result<Option<Vec<String>>> {
+    if !anywhere && !seam::allowed(directory)? {
+        return Ok(None);
+    }
+    let names = list(directory)?;
+    Ok(Some(names.into_iter().map(|(name, _)| name).collect()))
+}
+
 fn listed(names: &[(String, u64)], name: &str) -> Option<u64> {
     names
         .iter()

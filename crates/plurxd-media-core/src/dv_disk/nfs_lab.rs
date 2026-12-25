@@ -144,30 +144,42 @@ async fn nfs_client() {
         "clean" => {
             interrupt(&films, &order, &loss);
             let film = attach(&folder);
-            cleanup_after_commit(&film.file, "cleaner", &loss).await;
-            say(json!({"scratch": film.paths.directory.exists()}));
+            let done = cleanup_after_commit(&film.file, &loss).await;
+            say(json!({
+                "scratch": film.paths.directory.exists(),
+                "proven": done == Ok(true),
+            }));
         }
         // Fill the client's cache with every name, and keep a film open.
         "look" => {
             let film = attach(&folder);
-            let listed = std::fs::read_dir(&folder).expect("library").count();
-            let names = [
-                &film.file.path,
-                &film.paths.staged_original,
-                &film.paths.retained_original,
-                &film.paths.replacement,
-            ];
-            let mut held: Vec<_> = names
-                .iter()
-                .filter_map(|name| std::fs::File::open(name).ok())
-                .collect();
-            for prefix in [".plurx-parked-", ".plurx-settled-", ".plurx-move."] {
-                for name in film.in_scratch(prefix) {
-                    held.extend(std::fs::File::open(name).ok());
+            let look = || {
+                let listed = std::fs::read_dir(&folder).expect("library").count();
+                let names = [
+                    &film.file.path,
+                    &film.paths.staged_original,
+                    &film.paths.retained_original,
+                    &film.paths.replacement,
+                ];
+                let mut held: Vec<_> = names
+                    .iter()
+                    .filter_map(|name| std::fs::File::open(name).ok())
+                    .collect();
+                for prefix in [".plurx-parked-", ".plurx-settled-", ".plurx-move."] {
+                    for name in film.in_scratch(prefix) {
+                        held.extend(std::fs::File::open(name).ok());
+                    }
                 }
-            }
+                (listed, held)
+            };
+            let (mut listed, mut held) = look();
             if order["hold"] == true {
                 ready(json!({"held": held.len()}));
+            }
+            // The library has another time by now, and the cache none for it.
+            if order["again"] == true {
+                drop(held);
+                (listed, held) = look();
             }
             say(json!({"seen": held.len(), "listed": listed}));
         }

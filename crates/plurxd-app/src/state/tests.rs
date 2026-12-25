@@ -4778,8 +4778,21 @@ impl VerifiedDvConversion {
             .expect("row")
     }
 
-    /// A refused filesystem is asked again after an hour.
+    /// Another process, which remembers nothing.
+    fn restart(&mut self) {
+        self.jobs = Arc::new(
+            JobManager::new(Arc::clone(&self.store), self._artwork.path().to_path_buf())
+                .with_dv_disk_capabilities(crate::dv_disk::DvDiskCapabilities {
+                    available: true,
+                    ..Default::default()
+                }),
+        );
+    }
+
+    /// A refused filesystem is asked again after an hour, and a held row's rest
+    /// is over.
     fn an_hour_passes(&self) {
+        self.jobs.dv_disk_visits.a_day_passes();
         self.jobs.dv_disk_refusing.lock().expect("refusing").clear();
     }
 
@@ -5541,8 +5554,9 @@ async fn a_scratch_that_may_hold_the_original_is_not_deleted() {
         let _refused = refusing
             .then(|| crate::dv_disk::RefusedExclusiveRenames::below(conversion.media.path()));
         crate::dv_disk::cleanup_after_failure(&conversion.file, &CancellationToken::new()).await;
-        crate::dv_disk::cleanup_after_commit(&conversion.file, "node", &CancellationToken::new())
-            .await;
+        crate::dv_disk::cleanup_after_commit(&conversion.file, &CancellationToken::new())
+            .await
+            .expect_err("kept");
         crate::dv_disk::drop_large_files(&conversion.file, &CancellationToken::new())
             .await
             .expect_err("kept");
@@ -5607,6 +5621,169 @@ async fn a_dv_conversion_is_published_by_links_and_keeps_its_original() {
         );
         conversion.assert_committed(true).await;
     }
+}
+
+/// On NFS a look at a folder writes in it. So the looks at a conversion that
+/// is over must end, and a restart or another row must bring back just one.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_dv_conversion_that_is_over_leaves_its_folder_alone() {
+    let mut conversion = VerifiedDvConversion::new(true).await;
+    let folder = conversion.media.path().canonicalize().expect("folder");
+    let links = crate::dv_disk::LinkingFilesystem::below(&folder);
+    let _refused = crate::dv_disk::RefusedExclusiveRenames::below(&folder);
+    conversion.tick().await;
+    conversion.assert_committed(true).await;
+    links.renewals();
+    conversion.tick().await;
+    assert_eq!(
+        links.renewals(),
+        std::slice::from_ref(&folder),
+        "one listing proves it"
+    );
+    let written = std::fs::metadata(&folder).expect("folder").modified();
+    for _ in 0..5 {
+        conversion.pass().await;
+        conversion.an_hour_passes();
+    }
+    assert_eq!(links.renewals(), Vec::<PathBuf>::new());
+    let now = std::fs::metadata(&folder).expect("folder").modified();
+    assert_eq!(written.expect("time"), now.expect("time"));
+
+    // A restored working directory is found by the next process.
+    std::fs::create_dir(conversion.scratch()).expect("restored");
+    conversion.pass().await;
+    assert_eq!(links.renewals(), Vec::<PathBuf>::new());
+    conversion.restart();
+    for _ in 0..12 {
+        conversion.tick().await;
+    }
+    let looks = links.renewals().len();
+    assert_eq!(looks, 3, "three looks of one listing, then a rest");
+    conversion.an_hour_passes();
+    conversion.pass().await;
+    assert_eq!(links.renewals().len(), 1, "one more look");
+    std::fs::remove_dir(conversion.scratch()).expect("removed by hand");
+    conversion.an_hour_passes();
+    conversion.pass().await;
+    assert_eq!(links.renewals(), std::slice::from_ref(&folder));
+    conversion.an_hour_passes();
+    conversion.pass().await;
+    assert_eq!(links.renewals(), Vec::<PathBuf>::new());
+}
+
+/// What this node renews in each of the next ticks: in the library, and in the
+/// working directory.
+#[cfg(unix)]
+async fn dv_renewals_per_tick(
+    conversion: &VerifiedDvConversion,
+    links: &crate::dv_disk::LinkingFilesystem,
+) -> Vec<(usize, usize)> {
+    let folder = conversion.media.path().canonicalize().expect("folder");
+    links.renewals();
+    let mut ticks = Vec::new();
+    for _ in 0..12 {
+        conversion.tick().await;
+        let renewed = links.renewals();
+        let library = renewed.iter().filter(|renewed| **renewed == folder).count();
+        ticks.push((library, renewed.len() - library));
+    }
+    ticks
+}
+
+/// Somebody put a file of their own in the working directory, so it cannot be
+/// removed. The looks at it are bounded, and rest.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_dv_cleanup_that_cannot_end_lets_its_folder_rest() {
+    let conversion = VerifiedDvConversion::new(true).await;
+    let folder = conversion.media.path();
+    let links = crate::dv_disk::LinkingFilesystem::below(folder);
+    let _refused = crate::dv_disk::RefusedExclusiveRenames::below(folder);
+    let foreign = conversion.scratch().join("notes.txt");
+    std::fs::write(&foreign, "mine").expect("foreign file");
+    conversion.tick().await;
+    assert_eq!(conversion.row().await.state, DvConversionState::Committed);
+    let ticks = dv_renewals_per_tick(&conversion, &links).await;
+    assert!(foreign.exists());
+    for (library, scratch) in &ticks[..3] {
+        assert!((1..=5).contains(library) && *scratch <= 5, "{ticks:?}");
+    }
+    assert_eq!(ticks[3..], [(0, 0); 9], "{ticks:?}");
+}
+
+/// The guard of a removed row keeps the only original, and is never done.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_dv_guard_that_cannot_be_retired_lets_its_folder_rest() {
+    let conversion = VerifiedDvConversion::new(false).await;
+    conversion.record_intent().await;
+    conversion.publish().await;
+    assert!(conversion
+        .store
+        .delete_library(conversion.library)
+        .await
+        .expect("library removed"));
+    let links = crate::dv_disk::LinkingFilesystem::below(conversion.media.path());
+    let ticks = dv_renewals_per_tick(&conversion, &links).await;
+    assert!(ticks[0].0 + ticks[0].1 > 0, "{ticks:?}");
+    for (library, scratch) in &ticks[..3] {
+        assert!(*library <= 1 && *scratch <= 4, "{ticks:?}");
+    }
+    assert_eq!(ticks[3..], [(0, 0); 9], "{ticks:?}");
+    assert!(conversion.scratch().join("source.p7.original").exists());
+}
+
+/// A film that cannot be put back is tried ever more rarely, but at once when
+/// something about its row changes.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_dv_conversion_that_cannot_go_on_lets_its_folder_rest() {
+    let conversion = VerifiedDvConversion::new(true).await;
+    let folder = conversion.media.path();
+    let links = crate::dv_disk::LinkingFilesystem::below(folder);
+    let _refused = crate::dv_disk::RefusedExclusiveRenames::below(folder);
+    links.refuse_link(&conversion.file.path);
+    let ticks = dv_renewals_per_tick(&conversion, &links).await;
+    assert_eq!(conversion.row().await.state, DvConversionState::Verified);
+    assert!(!conversion.file.path.exists());
+    assert_eq!(ticks[8..], [(0, 0); 4], "{ticks:?}");
+    conversion.mode(DvConversionMode::Off).await;
+    let ticks = dv_renewals_per_tick(&conversion, &links).await;
+    assert!(
+        ticks.iter().all(|tick| tick.0 == 0 && tick.1 <= 6),
+        "{ticks:?}"
+    );
+    assert!(ticks[..2].iter().any(|tick| *tick != (0, 0)), "{ticks:?}");
+    assert_eq!(ticks[8..], [(0, 0); 4], "{ticks:?}");
+    conversion.mode(DvConversionMode::Manual).await;
+    links.forget();
+    conversion.change_manifest(|manifest| {
+        manifest.remove("publication_refused");
+    });
+    conversion.pass().await;
+    conversion.pass().await;
+    conversion.assert_committed(true).await;
+}
+
+/// A film can wait for its F+ fit for ever. Its folder is asked once how films
+/// move there, and again when the conversion starts.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_dv_film_that_waits_for_its_fit_leaves_its_folder_alone() {
+    let conversion = VerifiedDvConversion::new(true).await;
+    conversion.requeue().await;
+    conversion.tick().await;
+    let written = || {
+        let folder = std::fs::metadata(conversion.media.path()).expect("folder");
+        folder.modified().expect("time")
+    };
+    let before = written();
+    for _ in 0..4 {
+        conversion.pass().await;
+    }
+    assert_eq!(conversion.row().await.state, DvConversionState::Queued);
+    assert_eq!(written(), before);
 }
 
 /// A rollback stopped while its kept original had two names, and then a user

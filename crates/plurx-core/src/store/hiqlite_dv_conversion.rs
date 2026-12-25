@@ -14,11 +14,11 @@ use super::dv_conversion::{
 };
 use super::hiqlite::{database_error, timeout_store, validate_sql, HiqliteAuthStore};
 use super::{
-    keys, DvConversion, DvConversionCandidate, DvConversionMode, DvConversionProgress,
-    DvConversionProgressSnapshot, DvConversionQueueBatch, DvConversionState, DvConversionStore,
-    DvRecoveryGuard, DvRecoveryGuardSnapshot, DvRecoveryGuardState, DvRecoveryGuardSummary,
-    QueueDvConversionOutcome, DV_CONVERSION_LEDGER_READ_MAX, DV_CONVERSION_MODE_DISABLED_REASON,
-    DV_CONVERSION_QUEUE_BATCH_MAX, DV_RECOVERY_GUARD_READ_MAX,
+    keys, DvCommittedCleanup, DvConversion, DvConversionCandidate, DvConversionMode,
+    DvConversionProgress, DvConversionProgressSnapshot, DvConversionQueueBatch, DvConversionState,
+    DvConversionStore, DvRecoveryGuard, DvRecoveryGuardSnapshot, DvRecoveryGuardState,
+    DvRecoveryGuardSummary, QueueDvConversionOutcome, DV_CONVERSION_LEDGER_READ_MAX,
+    DV_CONVERSION_MODE_DISABLED_REASON, DV_CONVERSION_QUEUE_BATCH_MAX, DV_RECOVERY_GUARD_READ_MAX,
 };
 use crate::error::StoreError;
 
@@ -471,6 +471,19 @@ impl From<&mut Row<'_>> for CandidateRow {
             library_id: row.get("library_id"),
             state: row.get("state"),
         }
+    }
+}
+
+struct CommittedCleanupRow(DvCommittedCleanup);
+
+impl From<&mut Row<'_>> for CommittedCleanupRow {
+    fn from(row: &mut Row<'_>) -> Self {
+        Self(DvCommittedCleanup {
+            file_id: row.get("file_id"),
+            path: row.get("path"),
+            queued_at_ms: row.get("queued_at_ms"),
+            finished_at_ms: row.get("finished_at_ms"),
+        })
     }
 }
 
@@ -1038,24 +1051,30 @@ impl DvConversionStore for HiqliteAuthStore {
             .collect()
     }
 
-    async fn dv_committed_cleanup_candidate(
+    async fn dv_committed_cleanup_candidates(
         &self,
         after_file_id: i64,
-    ) -> Result<Option<i64>, StoreError> {
+        limit: i64,
+    ) -> Result<Vec<DvCommittedCleanup>, StoreError> {
+        if limit <= 0 {
+            return Ok(Vec::new());
+        }
         Ok(self
             .client()
-            .query_consistent_map::<PresentRow, _>(
-                "dv_committed_cleanup_candidate",
-                "SELECT file_id AS present FROM dv_conversions
-                  WHERE file_id > $1 AND state = 'committed'
-                    AND recovery_guard_id IS NULL
-                  ORDER BY file_id LIMIT 1",
-                params!(after_file_id),
+            .query_consistent_map::<CommittedCleanupRow, _>(
+                "dv_committed_cleanup_candidates",
+                "SELECT d.file_id, f.path, d.queued_at_ms, d.finished_at_ms
+                   FROM dv_conversions d
+                   JOIN files f ON f.id = d.file_id
+                  WHERE d.file_id > $1 AND d.state = 'committed'
+                    AND d.recovery_guard_id IS NULL
+                  ORDER BY d.file_id LIMIT $2",
+                params!(after_file_id, limit),
             )
             .await?
             .into_iter()
-            .next()
-            .map(|row| row.present))
+            .map(|row| row.0)
+            .collect())
     }
 
     async fn dv_recovery_guard(&self, file_id: i64) -> Result<Option<DvRecoveryGuard>, StoreError> {

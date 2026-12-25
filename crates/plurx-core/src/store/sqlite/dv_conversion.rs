@@ -12,11 +12,11 @@ use crate::store::dv_conversion::{
     eligibility_reason, held_reason, validate_recovery_guard_identity, DV_ORIGINAL_KEPT_ANYWAY,
 };
 use crate::store::{
-    keys, DvConversion, DvConversionCandidate, DvConversionMode, DvConversionProgress,
-    DvConversionProgressSnapshot, DvConversionQueueBatch, DvConversionState, DvConversionStore,
-    DvRecoveryGuard, DvRecoveryGuardSnapshot, DvRecoveryGuardState, DvRecoveryGuardSummary,
-    QueueDvConversionOutcome, DV_CONVERSION_LEDGER_READ_MAX, DV_CONVERSION_MODE_DISABLED_REASON,
-    DV_CONVERSION_QUEUE_BATCH_MAX, DV_RECOVERY_GUARD_READ_MAX,
+    keys, DvCommittedCleanup, DvConversion, DvConversionCandidate, DvConversionMode,
+    DvConversionProgress, DvConversionProgressSnapshot, DvConversionQueueBatch, DvConversionState,
+    DvConversionStore, DvRecoveryGuard, DvRecoveryGuardSnapshot, DvRecoveryGuardState,
+    DvRecoveryGuardSummary, QueueDvConversionOutcome, DV_CONVERSION_LEDGER_READ_MAX,
+    DV_CONVERSION_MODE_DISABLED_REASON, DV_CONVERSION_QUEUE_BATCH_MAX, DV_RECOVERY_GUARD_READ_MAX,
 };
 
 const JOINED_CONVERSION_COLS: &str = "d.file_id, d.state, d.el_type, d.original_path,
@@ -439,21 +439,32 @@ impl DvConversionStore for SqliteStore {
         .await
     }
 
-    async fn dv_committed_cleanup_candidate(
+    async fn dv_committed_cleanup_candidates(
         &self,
         after_file_id: i64,
-    ) -> Result<Option<i64>, StoreError> {
+        limit: i64,
+    ) -> Result<Vec<DvCommittedCleanup>, StoreError> {
+        if limit <= 0 {
+            return Ok(Vec::new());
+        }
         self.with_read(move |conn| {
-            Ok(conn
-                .query_row(
-                    "SELECT file_id FROM dv_conversions
-                      WHERE file_id > ?1 AND state = 'committed'
-                        AND recovery_guard_id IS NULL
-                      ORDER BY file_id LIMIT 1",
-                    [after_file_id],
-                    |row| row.get(0),
-                )
-                .optional()?)
+            let mut statement = conn.prepare(
+                "SELECT d.file_id, f.path, d.queued_at_ms, d.finished_at_ms
+                   FROM dv_conversions d
+                   JOIN files f ON f.id = d.file_id
+                  WHERE d.file_id > ?1 AND d.state = 'committed'
+                    AND d.recovery_guard_id IS NULL
+                  ORDER BY d.file_id LIMIT ?2",
+            )?;
+            let rows = statement.query_map(params![after_file_id, limit], |row| {
+                Ok(DvCommittedCleanup {
+                    file_id: row.get(0)?,
+                    path: row.get(1)?,
+                    queued_at_ms: row.get(2)?,
+                    finished_at_ms: row.get(3)?,
+                })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })
         .await
     }

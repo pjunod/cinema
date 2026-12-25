@@ -1346,6 +1346,7 @@ paths = [
   "crates/plurxd-media-core/src/dv_disk/exclusive_rename.rs",
   "crates/plurxd-media-core/src/dv_disk/exclusive_rename_refusal.rs",
   "crates/plurxd-media-core/src/dv_disk/link_move.rs",
+  "crates/plurxd-media-core/src/dv_disk/names.rs",
   "scripts/dv-nfs-lab.py",
   "scripts/dv-nfs-lab.example.json",
   "tests/operations/test_dv_nfs_lab.py",
@@ -1360,6 +1361,7 @@ paths = [
   "crates/plurxd-http/src/http/dv_disk.rs",
   # Settings › Maintenance: each job's last-run record and Run now.
   "crates/plurxd-app/src/maintenance_runs.rs",
+  "crates/plurxd-app/src/dv_visits.rs",
   "crates/plurxd-http/src/http/{maintenance,maintenance_tests}.rs",
   # On-request chapter thumbnails: one bounded ffmpeg per chapter, node-local
   # cache, counted for the Developer card. Runtime work with no producer.

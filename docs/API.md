@@ -3802,13 +3802,16 @@ to, and also the links that can stand in for them, the result could not be
 published, so nothing starts. Each node asks a refusing filesystem again after an hour, or after its restart, and the
 conversion starts by itself once the move works. Until then nothing is written
 in the library, and such a film does not take the turn of another. A check that
-failed for another reason also waits, with that reason, and is repeated on every
-pass.
+failed for another reason also waits, with that reason, and is repeated after the
+same growing pauses as below. A good answer is not asked for again until the
+conversion starts.
 
 A `verified` row has a finished replacement that is not committed yet. While
 something holds it, its `error` says what, and where the original film is if
-that is not at its own path. A later pass tries again by itself. Until the
-replacement takes the film's place, these are decided again on every pass:
+that is not at its own path. Each node looks again by itself: in the next passes,
+then after a pause that grows from two minutes to an hour, or at once when the
+film, the row, the library's mode or the setting changes. Until the
+replacement takes the film's place, these are decided again:
 
 - **The library is `off`:** the row and its working directory stay, and it
   continues when the mode is `manual` or `auto`. Off does not abandon it.
@@ -3820,7 +3823,7 @@ replacement takes the film's place, these are decided again on every pass:
   the same pass. It is not moved again for an hour, and then only after the
   replacement alone has made that move to a hidden name and back; a refused
   trial starts another hour. If the film cannot be put back, it stays in the
-  working directory, the row names the path, and every pass tries. A node whose
+  working directory, the row names the path, and each later look tries. A node whose
   own mount refuses the move cannot put it back.
 - **The replacement disappeared:** the film is put back if it was moved aside,
   and the row becomes `failed`.
@@ -3864,6 +3867,11 @@ begun, the original is restored, and its catalogue row describes it again before
 the conversion becomes `failed`. If somebody has put another film at the path
 instead, the conversion becomes `failed` and that film and any original stay as
 they are. A film that cannot be read only holds the row.
+
+After the commit, each node looks at the folder until nothing of the conversion
+is left there, and then not again before its restart. What cannot be removed, as
+with a recovery guard whose row is gone, it tries again after growing pauses of
+up to a day.
 
 Where renames are refused, the working directory of an ended conversion cannot
 be removed automatically, but its large files are. Nothing is deleted anywhere

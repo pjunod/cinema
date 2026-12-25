@@ -427,7 +427,7 @@ const DV_CONVERSION_METHODS: &[&str] = &[
     "queue_dv_conversion",
     "queue_library_dv_conversion_batch",
     "dv_conversion_candidates",
-    "dv_committed_cleanup_candidate",
+    "dv_committed_cleanup_candidates",
     "dv_recovery_guard",
     "dv_recovery_guard_by_id",
     "dv_recovery_guard_orphans",
@@ -38270,38 +38270,45 @@ async fn dv_conversion_contract_runs_through_dyn_store() {
             .await
             .expect("attached guard cannot advance"));
 
-        let first_cleanup = store
-            .dv_committed_cleanup_candidate(0)
+        let cleanups = store
+            .dv_committed_cleanup_candidates(0, 10)
             .await
-            .expect("first cleanup candidate")
-            .expect("first committed row");
-        assert_eq!(first_cleanup, p7, "{backend}");
-        let second_cleanup = store
-            .dv_committed_cleanup_candidate(first_cleanup)
-            .await
-            .expect("second cleanup candidate")
-            .expect("second committed row");
-        assert_eq!(second_cleanup, p7_race, "{backend}");
+            .expect("cleanup candidates");
         assert_eq!(
-            store
-                .dv_committed_cleanup_candidate(second_cleanup)
+            cleanups.iter().map(|row| row.file_id).collect::<Vec<_>>(),
+            [p7, p7_race],
+            "{backend}: committed rows, in order, but none that has a guard"
+        );
+        for cleanup in &cleanups {
+            let row = store
+                .dv_conversion(cleanup.file_id)
                 .await
-                .expect("exhausted cleanup cursor"),
-            None,
-            "{backend}: cleanup selector never wraps implicitly"
-        );
-        assert_eq!(
-            store
-                .dv_committed_cleanup_candidate(0)
+                .expect("committed ledger")
+                .expect("committed row");
+            let file = store
+                .get_file(cleanup.file_id)
                 .await
-                .expect("caller-driven cleanup wrap"),
-            Some(first_cleanup),
-            "{backend}: caller can wrap cleanup selection back to zero"
-        );
-        assert_ne!(
-            second_cleanup, p7_second,
-            "{backend}: an active recovery guard owns guarded committed scratch"
-        );
+                .expect("committed file")
+                .expect("committed file row");
+            assert_eq!(cleanup.queued_at_ms, row.queued_at_ms, "{backend}");
+            assert_eq!(cleanup.finished_at_ms, row.finished_at_ms, "{backend}");
+            assert_eq!(Some(cleanup.path.as_str()), file.path.to_str(), "{backend}");
+        }
+        for (after, limit, expected) in [
+            (0, 1, &cleanups[..1]),
+            (p7, 1, &cleanups[1..]),
+            (p7_race, 10, &[]),
+            (0, 0, &[]),
+        ] {
+            assert_eq!(
+                store
+                    .dv_committed_cleanup_candidates(after, limit)
+                    .await
+                    .expect("cleanup page"),
+                expected,
+                "{backend}: after {after}, at most {limit}; it never wraps by itself"
+            );
+        }
 
         assert_eq!(
             store

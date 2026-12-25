@@ -35,27 +35,30 @@ async fn describe(scratch: &OwnedScratch) -> Result<VerifiedConversion, String> 
     let keep_original = owner
         .keep_original
         .ok_or_else(|| "owned scratch has no persisted retention decision".to_owned())?;
+    let names = Names::of(&scratch.directory).await?;
     let mut untouched = !owner.discard_pending
         && owner.rollback_reason.is_none()
-        && child_exists(&scratch.directory, "replacement.mkv").await?;
+        && names.has("replacement.mkv").await?;
     for name in [
         "source.p7.original",
         DISCARD_PENDING_FILE,
         FAILED_PUBLISHED_FILE,
     ] {
-        untouched = untouched && !logical_child_exists(&scratch.directory, name).await?;
+        untouched = untouched && !names.has_file(name).await?;
     }
     Ok(VerifiedConversion {
         untouched,
         keep_original,
         publication_checked: owner.publication_checked,
         fit: owner.fit.clone(),
-        fitted_rpu: child_exists(&scratch.directory, "RPU.fitted.bin").await?,
+        fitted_rpu: names.has("RPU.fitted.bin").await?,
         replacement_written: replacement.local.identity.modified_seconds,
     })
 }
 
-/// Read the state of a `verified` conversion. This changes nothing.
+/// Read the state of a `verified` conversion. No film and no record changes; on
+/// NFS the working directory gets, and loses again, an empty file for each new
+/// listing.
 pub async fn verified_conversion(file: &MediaFile) -> Result<VerifiedConversion, String> {
     let paths = ConversionPaths::for_file(file)?;
     describe(&require_owned_scratch(&paths, file, None).await?).await
@@ -343,17 +346,18 @@ pub(super) async fn original_in_scratch(
     paths: &ConversionPaths,
     directory: &SecureDirectory,
 ) -> Result<Option<PathBuf>, String> {
+    let names = Names::of(directory).await?;
     for name in ["source.p7.original", DISCARD_PENDING_FILE] {
         for name in [
             name.to_owned(),
             delete_quarantine_name(name),
             final_delete_quarantine_name(name),
         ] {
-            if child_exists(directory, &name).await? {
+            if names.has(&name).await? {
                 return Ok(Some(paths.directory.join(name)));
             }
         }
-        if logical_child_exists(directory, name).await? {
+        if names.has_file(name).await? {
             return Ok(Some(paths.directory.join(PRIVATE_DELETE_ANCHOR)));
         }
     }

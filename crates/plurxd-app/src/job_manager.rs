@@ -2,6 +2,8 @@
 
 #[path = "cache_preparation.rs"]
 mod cache_preparation;
+#[path = "dv_visits.rs"]
+mod dv_visits;
 #[path = "state/identity_repair.rs"]
 pub mod identity_repair;
 #[path = "library_work.rs"]
@@ -70,6 +72,7 @@ use crate::dv_disk::FilmMoves;
 use crate::playback_viewer_demand::PlaybackViewerDemand;
 #[cfg(test)]
 use crate::vodserve::enqueue_copy_preparation_for_object_with_viewer;
+use dv_visits::{DvRow, CONVERSION_REST, LEFTOVER_REST};
 
 pub fn catalogue_mutations() -> &'static tokio::sync::Notify {
     static NOTIFY: OnceLock<tokio::sync::Notify> = OnceLock::new();
@@ -498,6 +501,10 @@ pub struct JobManager {
     /// The filesystems, as this node mounts them, that refused an exclusive
     /// rename, and when. Losing this costs one new check for each.
     dv_disk_refusing: std::sync::Mutex<HashMap<u64, Instant>>,
+    /// The folders, and the filesystem of each, in which an empty file made the
+    /// moves of a film for one that is still waiting.
+    dv_disk_moving: std::sync::Mutex<HashMap<PathBuf, u64>>,
+    dv_disk_visits: dv_visits::DvVisits,
     #[cfg(test)]
     dv_disk_tick_finished: tokio::sync::Notify,
     /// Boot-time availability of the two pinned destructive-media tools.
@@ -2499,6 +2506,8 @@ impl JobManager {
             background_upkeep_running: std::sync::atomic::AtomicBool::new(false),
             dv_disk_working: std::sync::atomic::AtomicBool::new(false),
             dv_disk_refusing: std::sync::Mutex::default(),
+            dv_disk_moving: std::sync::Mutex::default(),
+            dv_disk_visits: dv_visits::DvVisits::default(),
             #[cfg(test)]
             dv_disk_tick_finished: tokio::sync::Notify::new(),
             dv_disk_capabilities: crate::dv_disk::DvDiskCapabilities::default(),
@@ -3002,7 +3011,8 @@ impl JobManager {
             let mut selected = None;
             for candidate in candidates.by_ref() {
                 last_examined = candidate.file_id;
-                if self.dv_conversion_stays_off(&candidate).await
+                if self.dv_conversion_rests(&candidate, keep_original).await
+                    || self.dv_conversion_stays_off(&candidate).await
                     || self.dv_conversion_stays_refused(&candidate).await
                 {
                     continue;
@@ -3015,12 +3025,14 @@ impl JobManager {
                         // One that only waits for its library must not use up
                         // the slot's turn.
                         if self
-                            .hold_unstarted_dv_conversion(&candidate, &file_lease)
+                            .hold_unstarted_dv_conversion(&candidate, &file_lease, false)
                             .await
                             || self
                                 .hold_unmoved_dv_conversion(&candidate, &file_lease)
                                 .await
                         {
+                            self.note_dv_conversion_visit(&candidate, keep_original)
+                                .await;
                             let _ = file_lease.release().await;
                             continue;
                         }
@@ -3060,11 +3072,14 @@ impl JobManager {
                 manager
                     .process_dv_candidate(
                         capacity.as_ref(),
-                        candidate,
+                        candidate.clone(),
                         keep_original,
                         &file_lease,
                         &conversion_loss,
                     )
+                    .await;
+                manager
+                    .note_dv_conversion_visit(&candidate, keep_original)
                     .await;
                 loss_watcher.abort();
                 if let Err(error) = file_lease.release().await {
@@ -3093,13 +3108,18 @@ impl JobManager {
         }
     }
 
-    /// Revisit one guardless committed conversion per worker tick. Publication
+    /// Look at one guardless committed conversion per worker tick. Publication
     /// prunes every full-size intermediate before the ledger commit, so this
     /// bounded pass only has to converge an owned marker directory left by a
     /// process crash during post-commit cleanup. The same file and slot leases
     /// as conversion work fence the filesystem mutation and its I/O budget.
+    ///
+    /// Once a listing shows that nothing is left of one, this process does not
+    /// look at it again: that would wake its disk, and over NFS change its
+    /// folder, for ever.
     async fn reconcile_one_committed_dv_cleanup(&self) {
         const CURSOR: &str = "jobs.dv_disk_committed_cleanup_cursor";
+        const ROWS_PER_TICK: i64 = 256;
 
         let cursor_key = self.local_job_key(CURSOR);
         let cursor = self
@@ -3110,30 +3130,44 @@ impl JobManager {
             .flatten()
             .and_then(|value| value.parse::<i64>().ok())
             .unwrap_or(0);
-        let mut candidate = match self.store.dv_committed_cleanup_candidate(cursor).await {
-            Ok(candidate) => candidate,
-            Err(error) => {
-                tracing::warn!(%error, "selecting committed Dolby Vision cleanup candidate");
-                return;
-            }
-        };
-        if candidate.is_none() && cursor != 0 {
-            candidate = match self.store.dv_committed_cleanup_candidate(0).await {
-                Ok(candidate) => candidate,
+        let mut due = None;
+        let mut next = 0;
+        for after in [cursor, 0] {
+            let rows = match self
+                .store
+                .dv_committed_cleanup_candidates(after, ROWS_PER_TICK)
+                .await
+            {
+                Ok(rows) => rows,
                 Err(error) => {
-                    tracing::warn!(%error, "wrapping committed Dolby Vision cleanup cursor");
+                    tracing::warn!(%error, "selecting committed Dolby Vision cleanup candidate");
                     return;
                 }
             };
+            let full = rows.len() as i64 == ROWS_PER_TICK;
+            next = rows.last().filter(|_| full).map_or(0, |row| row.file_id);
+            due = rows
+                .into_iter()
+                .map(|row| {
+                    (
+                        DvRow::Committed(row.file_id),
+                        format!("{row:?}"),
+                        row.file_id,
+                    )
+                })
+                .find(|(row, revision, _)| !self.dv_disk_visits.rests(row, revision));
+            if due.is_some() || full || after == 0 {
+                break;
+            }
         }
-        let Some(file_id) = candidate else {
-            if cursor != 0 {
-                // Best-effort recovery cursor reset: a failed reset only
-                // repeats the bounded recovery inventory on the next tick.
+        let Some((row, revision, file_id)) = due else {
+            if cursor != next {
+                // Best-effort recovery cursor: a failed write only repeats the
+                // bounded recovery inventory on the next tick.
                 crate::store_result::observe(
                     crate::store_result::Operation::ResetDvRecoveryCursor,
                     crate::store_result::Discard::BestEffort,
-                    self.store.put_setting(&cursor_key, "0").await,
+                    self.store.put_setting(&cursor_key, &next.to_string()).await,
                 );
             }
             return;
@@ -3187,12 +3221,24 @@ impl JobManager {
         });
         match self.store.get_file(file_id).await {
             Ok(Some(file)) => {
-                crate::dv_disk::cleanup_after_commit(
-                    &file,
-                    self.coordinator.node_id(),
-                    &cleanup_loss,
-                )
-                .await;
+                let why = match crate::dv_disk::cleanup_after_commit(&file, &cleanup_loss).await {
+                    Ok(true) => None,
+                    Ok(false) => Some("a recovery guard keeps its working directory".to_owned()),
+                    Err(error) => Some(error),
+                };
+                // Without its lease this node proved nothing.
+                match why {
+                    _ if cleanup_loss.is_cancelled() => {}
+                    None => self.dv_disk_visits.is_done(row, revision),
+                    Some(why) => {
+                        if self
+                            .dv_disk_visits
+                            .got_nowhere(row, revision, LEFTOVER_REST, &why)
+                        {
+                            tracing::warn!(file_id, %why, "a committed Dolby Vision conversion is not cleaned up yet");
+                        }
+                    }
+                }
             }
             Ok(None) => {}
             Err(error) => {
@@ -3224,6 +3270,7 @@ impl JobManager {
     /// after confirmed scan deletion must not depend on dovi_tool or mkvmerge.
     async fn reconcile_one_dv_recovery_guard(&self) {
         const CURSOR: &str = "jobs.dv_disk_recovery_guard_cursor";
+        const GUARDS_PER_TICK: i64 = 32;
 
         let cursor_key = self.local_job_key(CURSOR);
         let cursor = self
@@ -3233,30 +3280,39 @@ impl JobManager {
             .ok()
             .flatten()
             .unwrap_or_default();
-        let mut candidates = match self.store.dv_recovery_guard_orphans(&cursor, 1).await {
-            Ok(candidates) => candidates,
-            Err(error) => {
-                tracing::warn!(%error, "selecting orphaned Dolby Vision recovery guard");
-                return;
-            }
-        };
-        if candidates.is_empty() && !cursor.is_empty() {
-            candidates = match self.store.dv_recovery_guard_orphans("", 1).await {
-                Ok(candidates) => candidates,
+        let mut due = None;
+        let mut next = String::new();
+        for after in [cursor.as_str(), ""] {
+            let guards = match self
+                .store
+                .dv_recovery_guard_orphans(after, GUARDS_PER_TICK)
+                .await
+            {
+                Ok(guards) => guards,
                 Err(error) => {
-                    tracing::warn!(%error, "wrapping Dolby Vision recovery-guard cursor");
+                    tracing::warn!(%error, "selecting orphaned Dolby Vision recovery guard");
                     return;
                 }
             };
+            let full = guards.len() as i64 == GUARDS_PER_TICK;
+            let last = guards.last().filter(|_| full);
+            next = last.map_or_else(String::new, |guard| guard.guard_id.clone());
+            due = guards.into_iter().find(|guard| {
+                let row = DvRow::Guard(guard.guard_id.clone());
+                !self.dv_disk_visits.rests(&row, &format!("{guard:?}"))
+            });
+            if due.is_some() || full || after.is_empty() {
+                break;
+            }
         }
-        let Some(guard) = candidates.into_iter().next() else {
-            if !cursor.is_empty() {
-                // Best-effort guard cursor reset: failed persistence repeats
-                // a bounded scan and cannot lose a recovery guard.
+        let Some(guard) = due else {
+            if cursor != next {
+                // Best-effort guard cursor: failed persistence repeats a
+                // bounded scan and cannot lose a recovery guard.
                 crate::store_result::observe(
                     crate::store_result::Operation::ResetDvGuardCursor,
                     crate::store_result::Discard::BestEffort,
-                    self.store.put_setting(&cursor_key, "").await,
+                    self.store.put_setting(&cursor_key, &next).await,
                 );
             }
             return;
@@ -3404,8 +3460,20 @@ impl JobManager {
             Ok::<_, StoreError>(())
         }
         .await;
-        if let Err(error) = cleanup {
-            tracing::warn!(file_id, guard_id = %guard.guard_id, %error, "reconciling orphaned Dolby Vision recovery guard");
+        let row = DvRow::Guard(guard.guard_id.clone());
+        match cleanup {
+            Ok(()) => self.dv_disk_visits.forget(&row),
+            Err(error) => {
+                // A step that was done has changed the row, which is then due.
+                let revision = format!("{guard:?}");
+                let why = error.to_string();
+                if self
+                    .dv_disk_visits
+                    .got_nowhere(row, revision, LEFTOVER_REST, &why)
+                {
+                    tracing::warn!(file_id, guard_id = %guard.guard_id, %error, "reconciling orphaned Dolby Vision recovery guard");
+                }
+            }
         }
         loss_watcher.abort();
         if let Err(error) = file_lease.release().await {
@@ -3748,6 +3816,13 @@ impl JobManager {
                 .and_then(|(table, tools)| tools.scanner().map(|scanner| (table, scanner)));
             #[cfg(not(target_os = "linux"))]
             let fitted_input = None;
+            // It may have waited for long since its folder was asked.
+            if self
+                .hold_unstarted_dv_conversion(&candidate, lease, true)
+                .await
+            {
+                return;
+            }
             match publisher
                 .mark_dv_conversion_running(file_id, file.size)
                 .await
@@ -4073,6 +4148,105 @@ impl JobManager {
         Ok(moves)
     }
 
+    /// Asking means to write in the film's folder. A film can wait for its F+
+    /// fit for as long as there is none, so a folder that was once found good
+    /// is not asked again for it before the conversion starts.
+    async fn an_unstarted_dv_film_can_move(
+        &self,
+        file: &MediaFile,
+        starts_now: bool,
+        loss: &CancellationToken,
+    ) -> Result<bool, String> {
+        let filesystem = crate::dv_disk::film_filesystem(file).await?;
+        let folder = file.path.parent().unwrap_or(&file.path).to_owned();
+        if !starts_now {
+            let moving = self.dv_disk_moving.lock().expect("moving folders");
+            if moving.get(&folder) == Some(&filesystem) {
+                return Ok(true);
+            }
+        }
+        let moves = self.how_dv_films_move(file, loss).await;
+        let can_move = moves
+            .as_ref()
+            .is_ok_and(|moves| *moves != FilmMoves::Refused);
+        let mut moving = self.dv_disk_moving.lock().expect("moving folders");
+        if can_move && !starts_now {
+            moving.insert(folder, filesystem);
+        } else {
+            moving.remove(&folder);
+        }
+        moves.map(|_| can_move)
+    }
+
+    /// All that a held conversion depends on and that the database knows. Not
+    /// what an earlier look wrote there, which may differ each time.
+    async fn dv_conversion_revision(
+        &self,
+        candidate: &DvConversionCandidate,
+        keep_original: bool,
+    ) -> Option<(plurx_core::store::DvConversion, String)> {
+        let row = self.store.dv_conversion(candidate.file_id).await.ok()??;
+        let file = self.store.get_file(candidate.file_id).await.ok()??;
+        let off = self.dv_disk_mode_is_off(candidate.library_id).await.ok()?;
+        let film = (&file.path, file.size, file.mtime);
+        let attempt = (row.state, row.queued_at_ms, row.bytes_after);
+        let revision = format!("{attempt:?} {film:?} {off} {keep_original}");
+        Some((row, revision))
+    }
+
+    /// Whether the last looks at a conversion left it as it was, and it is not
+    /// yet time for the next one. It then needs no lease.
+    async fn dv_conversion_rests(
+        &self,
+        candidate: &DvConversionCandidate,
+        keep_original: bool,
+    ) -> bool {
+        let row = DvRow::Conversion(candidate.file_id);
+        self.dv_disk_visits.knows(&row)
+            && self
+                .dv_conversion_revision(candidate, keep_original)
+                .await
+                .is_some_and(|(_, revision)| self.dv_disk_visits.rests(&row, &revision))
+    }
+
+    /// Remember a look at a conversion that is still held after it. One that
+    /// waits without its folder being looked at needs no rest.
+    async fn note_dv_conversion_visit(
+        &self,
+        candidate: &DvConversionCandidate,
+        keep_original: bool,
+    ) {
+        const REFUSED: [&str; 3] = [
+            DV_NOT_STARTED_WITHOUT_EXCLUSIVE_RENAME,
+            DV_HELD_WITHOUT_EXCLUSIVE_RENAME,
+            DV_HELD_BEGUN_ELSEWHERE,
+        ];
+        let row = DvRow::Conversion(candidate.file_id);
+        let held = self
+            .dv_conversion_revision(candidate, keep_original)
+            .await
+            .and_then(|(ledger, revision)| {
+                let open = matches!(
+                    ledger.state,
+                    DvConversionState::Queued
+                        | DvConversionState::Running
+                        | DvConversionState::Verified
+                );
+                let why = ledger.error.filter(|_| open)?;
+                let waits =
+                    why == DV_HELD_WHILE_OFF || REFUSED.iter().any(|said| why.starts_with(said));
+                (!waits).then_some((revision, why))
+            });
+        match held {
+            Some((revision, why)) => {
+                // The row itself says why.
+                self.dv_disk_visits
+                    .got_nowhere(row, revision, CONVERSION_REST, &why);
+            }
+            None => self.dv_disk_visits.forget(&row),
+        }
+    }
+
     /// Whether a row already says that its filesystem refuses the move, and
     /// that is not to be asked again yet. It then needs no lease.
     async fn dv_conversion_stays_refused(&self, candidate: &DvConversionCandidate) -> bool {
@@ -4106,6 +4280,7 @@ impl JobManager {
         &self,
         candidate: &DvConversionCandidate,
         lease: &ActiveJobLease,
+        starts_now: bool,
     ) -> bool {
         let (Ok(Some(file)), Ok(Some(ledger))) = (
             self.store.get_file(candidate.file_id).await,
@@ -4120,9 +4295,12 @@ impl JobManager {
             return false;
         }
         let loss = lease.loss_token();
-        let reason = match self.how_dv_films_move(&file, &loss).await {
-            Ok(FilmMoves::Refused) => Some(DV_NOT_STARTED_WITHOUT_EXCLUSIVE_RENAME.to_owned()),
-            Ok(_) => None,
+        let reason = match self
+            .an_unstarted_dv_film_can_move(&file, starts_now, &loss)
+            .await
+        {
+            Ok(true) => None,
+            Ok(false) => Some(DV_NOT_STARTED_WITHOUT_EXCLUSIVE_RENAME.to_owned()),
             Err(error) => Some(format!("Not started: {error}")),
         };
         if ledger.error != reason && !loss.is_cancelled() {
@@ -4367,7 +4545,9 @@ impl JobManager {
                 clock_ms(),
             )
             .await?;
-        crate::dv_disk::cleanup_after_commit(file, self.coordinator.node_id(), loss).await;
+        if let Err(error) = crate::dv_disk::cleanup_after_commit(file, loss).await {
+            tracing::warn!(file_id = file.id, %error, "cleaning up after a Dolby Vision conversion whose film was removed");
+        }
         tracing::info!(
             file_id = file.id,
             path = %file.path.display(),
@@ -4464,7 +4644,10 @@ impl JobManager {
                 "ledger refused the verified-to-committed transition".to_owned(),
             ));
         }
-        crate::dv_disk::cleanup_after_commit(file, self.coordinator.node_id(), loss).await;
+        if let Err(error) = crate::dv_disk::cleanup_after_commit(file, loss).await {
+            // The look at the committed rows repeats this, and warns.
+            tracing::debug!(file_id = file.id, %error, "cleaning up after a Dolby Vision commit");
+        }
         tracing::info!(file_id = file.id, path = %path, "Dolby Vision conversion committed");
         Ok(())
     }

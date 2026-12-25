@@ -204,6 +204,12 @@ impl LinkingFilesystem {
         self.with(|folder| folder.during_renewal = Some(Box::new(meanwhile)));
     }
 
+    /// The folders that were renewed for a new listing since this was last
+    /// asked, in order.
+    pub fn renewals(&self) -> Vec<PathBuf> {
+        self.with(|folder| std::mem::take(&mut folder.renewals))
+    }
+
     /// Whether [`Self::meanwhile`] has happened.
     pub fn happened(&self) -> bool {
         self.with(|folder| folder.meanwhile.is_none())
@@ -280,6 +286,8 @@ pub(super) mod links {
         pub(super) counts: Vec<(u64, u64)>,
         pub(super) refused_links: Vec<PathBuf>,
         pub(super) lost_answer: Option<(&'static str, usize, i32)>,
+        /// The folders that were renewed for a new listing, in order.
+        pub(super) renewals: Vec<PathBuf>,
     }
 
     impl Folder {
@@ -295,6 +303,7 @@ pub(super) mod links {
                 counts: Vec::new(),
                 refused_links: Vec::new(),
                 lost_answer: None,
+                renewals: Vec::new(),
             }
         }
     }
@@ -428,9 +437,11 @@ pub(super) mod links {
     }
 
     pub(in super::super) fn renewing(directory: i32) -> io::Result<()> {
-        if let Some(meanwhile) =
-            within(directory, |folder, _| folder.during_renewal.take())?.flatten()
-        {
+        let meanwhile = within(directory, |folder, path| {
+            folder.renewals.push(path.to_owned());
+            folder.during_renewal.take()
+        })?;
+        if let Some(meanwhile) = meanwhile.flatten() {
             meanwhile();
         }
         Ok(())

@@ -8,6 +8,7 @@ mod capacity;
 mod exclusive_rename;
 #[cfg(unix)]
 mod link_move;
+mod names;
 #[path = "dv_disk_refit.rs"]
 mod refit;
 mod verified;
@@ -30,6 +31,7 @@ use exclusive_rename::{return_rehearsed_replacement, undo_placement, Publication
 use link_move::{find_original_only_aside, original_last_seen};
 #[cfg(unix)]
 pub use link_move::{finish_interrupted_move, original_only_aside};
+use names::Names;
 pub use verified::{
     held_original, keep_verified_original, replaced_after_rollback, replacement_is_lost,
     return_unpublished_original, rolled_back_film, verified_conversion, verified_source_change,
@@ -37,6 +39,7 @@ pub use verified::{
 };
 use verified::{may_hold_original, original_is_only_staged, orphan_may_hold_original};
 
+use std::collections::BTreeSet;
 #[cfg(unix)]
 use std::ffi::CString;
 use std::ffi::{OsStr, OsString};
@@ -2416,11 +2419,13 @@ async fn run_cleanup_intent_hook(directory: &SecureDirectory) -> Result<(), Stri
     Ok(())
 }
 
+/// Finish an interrupted removal of a conversion's working directory. Returns
+/// the names in the film's folder as they are after that.
 async fn reconcile_cleanup_quarantine(
     paths: &ConversionPaths,
     file: &MediaFile,
     loss: &CancellationToken,
-) -> Result<(), String> {
+) -> Result<Names, String> {
     let parent_path = paths
         .directory
         .parent()
@@ -2428,13 +2433,14 @@ async fn reconcile_cleanup_quarantine(
     let parent = SecureDirectory::open(parent_path)
         .await
         .map_err(|error| format!("opening cleanup quarantine parent: {error}"))?;
-    reconcile_private_cleanup_quarantine(paths, file, parent_path, &parent, loss).await?;
+    let mut names =
+        reconcile_private_cleanup_quarantine(paths, file, parent_path, &parent, loss).await?;
 
     // Version 3 used one deterministic cleanup name without a sidecar. Keep
     // this bounded migration path so an upgrade can finish an older crash.
     let final_cleanup_name = format!("{}.removing", paths.cleanup_name);
-    if child_exists(&parent, &final_cleanup_name).await? {
-        if child_exists(&parent, &paths.cleanup_name).await? {
+    if names.has(&final_cleanup_name).await? {
+        if names.has(&paths.cleanup_name).await? {
             return Err("cleanup quarantine and one-shot removal root both exist".to_owned());
         }
         if loss.is_cancelled() {
@@ -2448,11 +2454,12 @@ async fn reconcile_cleanup_quarantine(
             return Err("cleanup quarantine reappeared during removal recovery".to_owned());
         }
         sync_directory(parent_path).await?;
+        names = Names::of(&parent).await?;
     }
-    if !logical_directory_exists(&parent, &paths.cleanup_name).await? {
-        return Ok(());
+    if !names.has_directory(&paths.cleanup_name).await? {
+        return Ok(names);
     }
-    let quarantine_visible = child_exists(&parent, &paths.cleanup_name).await?;
+    let quarantine_visible = names.has(&paths.cleanup_name).await?;
     let quarantine_path = if quarantine_visible {
         parent_path.join(&paths.cleanup_name)
     } else {
@@ -2477,12 +2484,12 @@ async fn reconcile_cleanup_quarantine(
         if loss.is_cancelled() {
             return Err("conversion lease was lost before anchored legacy cleanup".to_owned());
         }
-        return remove_flat_tree_expected(&parent, &paths.cleanup_name, &reopened, actual, loss)
-            .await;
+        remove_flat_tree_expected(&parent, &paths.cleanup_name, &reopened, actual, loss).await?;
+        return Names::of(&parent).await;
     }
     let scratch = require_owned_scratch(&quarantine_paths, file, None).await?;
-    if logical_child_exists(&scratch.directory, "source.p7.original").await?
-        || logical_child_exists(&scratch.directory, DISCARD_PENDING_FILE).await?
+    let inside = Names::of(&scratch.directory).await?;
+    if inside.has_file("source.p7.original").await? || inside.has_file(DISCARD_PENDING_FILE).await?
     {
         return Err("refusing cleanup quarantine that still contains a staged original".to_owned());
     }
@@ -2504,7 +2511,8 @@ async fn reconcile_cleanup_quarantine(
     if loss.is_cancelled() {
         return Err("conversion lease was lost before legacy cleanup reconciliation".to_owned());
     }
-    remove_flat_tree_expected(&parent, &paths.cleanup_name, &reopened, actual, loss).await
+    remove_flat_tree_expected(&parent, &paths.cleanup_name, &reopened, actual, loss).await?;
+    Names::of(&parent).await
 }
 
 async fn write_cleanup_state(
@@ -2584,10 +2592,11 @@ async fn unlink_cleanup_state(
     parent: &SecureDirectory,
     paths: &ConversionPaths,
 ) -> Result<(), String> {
-    if !logical_child_exists(parent, &paths.cleanup_state_name).await? {
+    let names = Names::of(parent).await?;
+    if !names.has_file(&paths.cleanup_state_name).await? {
         return Ok(());
     }
-    let expected = if child_exists(parent, &paths.cleanup_state_name).await? {
+    let expected = if names.has(&paths.cleanup_state_name).await? {
         child_identity(parent, &paths.cleanup_state_name).await?
     } else {
         let anchor = SecureDirectory::open(
@@ -2614,11 +2623,12 @@ async fn reconcile_private_cleanup_quarantine(
     parent_path: &Path,
     parent: &SecureDirectory,
     loss: &CancellationToken,
-) -> Result<(), String> {
+) -> Result<Names, String> {
     let delete_state_name = format!(".plurx-delete-{}", paths.cleanup_state_name);
     let final_delete_state_name = final_delete_quarantine_name(&paths.cleanup_state_name);
-    if child_exists(parent, &final_delete_state_name).await? {
-        if child_exists(parent, &delete_state_name).await? {
+    let mut names = Names::of(parent).await?;
+    if names.has(&final_delete_state_name).await? {
+        if names.has(&delete_state_name).await? {
             return Err(
                 "cleanup-state delete quarantine and one-shot removal child both exist".to_owned(),
             );
@@ -2636,12 +2646,13 @@ async fn reconcile_private_cleanup_quarantine(
             return Err("cleanup-state delete quarantine reappeared during recovery".to_owned());
         }
         sync_directory(parent_path).await?;
+        names = Names::of(parent).await?;
     }
-    if child_exists(parent, &delete_state_name).await? {
+    if names.has(&delete_state_name).await? {
         if loss.is_cancelled() {
             return Err("conversion lease was lost before cleanup state recovery".to_owned());
         }
-        if child_exists(parent, &paths.cleanup_state_name).await? {
+        if names.has(&paths.cleanup_state_name).await? {
             return Err(
                 "cleanup state and its interrupted delete quarantine both exist".to_owned(),
             );
@@ -2654,9 +2665,11 @@ async fn reconcile_private_cleanup_quarantine(
             return Err("cleanup state reappeared during delete recovery".to_owned());
         }
         sync_directory(parent_path).await?;
+        names = Names::of(parent).await?;
     }
-    if !child_exists(parent, &paths.cleanup_state_name).await?
-        && private_delete_pending(parent, &paths.cleanup_state_name, PrivateDeleteKind::File)
+    if !names.has(&paths.cleanup_state_name).await?
+        && names
+            .has_anchored(&paths.cleanup_state_name, PrivateDeleteKind::File)
             .await?
     {
         if loss.is_cancelled() {
@@ -2666,15 +2679,15 @@ async fn reconcile_private_cleanup_quarantine(
         }
         restore_private_delete_slot(parent, &paths.cleanup_state_name, PrivateDeleteKind::File)
             .await?;
+        names = Names::of(parent).await?;
     }
-    let bytes = match parent
+    if !names.has(&paths.cleanup_state_name).await? {
+        return Ok(names);
+    }
+    let bytes = parent
         .read_bounded_child(&paths.cleanup_state_name, MAX_CLEANUP_STATE_BYTES)
         .await
-    {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(format!("reading cleanup quarantine state: {error}")),
-    };
+        .map_err(|error| format!("reading cleanup quarantine state: {error}"))?;
     let mut state: CleanupQuarantineState = serde_json::from_slice(&bytes)
         .map_err(|error| format!("refusing invalid cleanup quarantine state: {error}"))?;
     let prefix = format!("{}.", paths.cleanup_name);
@@ -2689,8 +2702,8 @@ async fn reconcile_private_cleanup_quarantine(
         return Err("cleanup quarantine state is not owned by this conversion".to_owned());
     }
     let final_quarantine_name = format!("{}.removing", state.quarantine_name);
-    if child_exists(parent, &final_quarantine_name).await? {
-        if child_exists(parent, &state.quarantine_name).await? {
+    if names.has(&final_quarantine_name).await? {
+        if names.has(&state.quarantine_name).await? {
             return Err("cleanup quarantine and one-shot removal root both exist".to_owned());
         }
         if loss.is_cancelled() {
@@ -2706,8 +2719,9 @@ async fn reconcile_private_cleanup_quarantine(
             return Err("private cleanup quarantine reappeared during recovery".to_owned());
         }
         sync_directory(parent_path).await?;
+        names = Names::of(parent).await?;
     }
-    let quarantine_exists = logical_directory_exists(parent, &state.quarantine_name).await?;
+    let quarantine_exists = names.has_directory(&state.quarantine_name).await?;
     if !quarantine_exists {
         // The durable intent may precede the rename, or the root removal may
         // precede intent cleanup. In either state, there is no private tree to
@@ -2715,10 +2729,11 @@ async fn reconcile_private_cleanup_quarantine(
         if loss.is_cancelled() {
             return Err("conversion lease was lost before cleanup state finalization".to_owned());
         }
-        return unlink_cleanup_state(parent, paths).await;
+        unlink_cleanup_state(parent, paths).await?;
+        return Names::of(parent).await;
     }
 
-    let quarantine_visible = child_exists(parent, &state.quarantine_name).await?;
+    let quarantine_visible = names.has(&state.quarantine_name).await?;
     let quarantine_path = if quarantine_visible {
         parent_path.join(&state.quarantine_name)
     } else {
@@ -2759,13 +2774,14 @@ async fn reconcile_private_cleanup_quarantine(
         if loss.is_cancelled() {
             return Err("conversion lease was lost before cleanup state removal".to_owned());
         }
-        return unlink_cleanup_state(parent, paths).await;
+        unlink_cleanup_state(parent, paths).await?;
+        return Names::of(parent).await;
     }
     let interrupted_owner = delete_quarantine_name(SCRATCH_OWNER_FILE);
     let final_interrupted_owner = final_delete_quarantine_name(SCRATCH_OWNER_FILE);
-    if !child_exists(&quarantine_directory, SCRATCH_OWNER_FILE).await?
-        && (child_exists(&quarantine_directory, &interrupted_owner).await?
-            || child_exists(&quarantine_directory, &final_interrupted_owner).await?)
+    let inside = Names::of(&quarantine_directory).await?;
+    if !inside.has(SCRATCH_OWNER_FILE).await?
+        && (inside.has(&interrupted_owner).await? || inside.has(&final_interrupted_owner).await?)
     {
         restore_interrupted_scratch_owner(&quarantine_paths, loss).await?;
     }
@@ -2788,8 +2804,8 @@ async fn reconcile_private_cleanup_quarantine(
         }
         write_cleanup_state(parent, paths, &state).await?;
     }
-    if logical_child_exists(&reopened, "source.p7.original").await?
-        || logical_child_exists(&reopened, DISCARD_PENDING_FILE).await?
+    let inside = Names::of(&reopened).await?;
+    if inside.has_file("source.p7.original").await? || inside.has_file(DISCARD_PENDING_FILE).await?
     {
         return Err("refusing cleanup quarantine that still contains an original".to_owned());
     }
@@ -2800,7 +2816,8 @@ async fn reconcile_private_cleanup_quarantine(
     if loss.is_cancelled() {
         return Err("conversion lease was lost before cleanup state removal".to_owned());
     }
-    unlink_cleanup_state(parent, paths).await
+    unlink_cleanup_state(parent, paths).await?;
+    Names::of(parent).await
 }
 
 #[cfg(unix)]
@@ -3333,22 +3350,11 @@ async fn restore_private_delete_slot(
 }
 
 async fn logical_child_exists(directory: &SecureDirectory, name: &str) -> Result<bool, String> {
-    if child_exists(directory, name).await?
-        || child_exists(directory, &delete_quarantine_name(name)).await?
-        || child_exists(directory, &final_delete_quarantine_name(name)).await?
-    {
-        return Ok(true);
-    }
-    private_delete_pending(directory, name, PrivateDeleteKind::File).await
+    Names::of(directory).await?.has_file(name).await
 }
 
 async fn logical_directory_exists(directory: &SecureDirectory, name: &str) -> Result<bool, String> {
-    if child_exists(directory, name).await?
-        || child_exists(directory, &format!("{name}.removing")).await?
-    {
-        return Ok(true);
-    }
-    private_delete_pending(directory, name, PrivateDeleteKind::Directory).await
+    Names::of(directory).await?.has_directory(name).await
 }
 
 #[cfg(unix)]
@@ -5699,7 +5705,9 @@ pub async fn cleanup_after_failure(file: &MediaFile, loss: &CancellationToken) {
 
 async fn remove_failed_scratch(file: &MediaFile, loss: &CancellationToken) -> Result<(), String> {
     let paths = ConversionPaths::for_file(file)?;
-    let reconciled = reconcile_cleanup_quarantine(&paths, file, loss).await;
+    let reconciled = reconcile_cleanup_quarantine(&paths, file, loss)
+        .await
+        .map(|_| ());
     if !path_entry_exists(&paths.directory).await? {
         return reconciled;
     }
@@ -5723,39 +5731,37 @@ async fn remove_failed_scratch(file: &MediaFile, loss: &CancellationToken) -> Re
     removed
 }
 
-pub async fn cleanup_after_commit(file: &MediaFile, node_id: &str, loss: &CancellationToken) {
-    let Ok(paths) = ConversionPaths::for_file(file) else {
-        return;
-    };
-    if let Err(error) = reconcile_cleanup_quarantine(&paths, file, loss).await {
-        tracing::warn!(%error, "reconciling committed Dolby Vision cleanup quarantine");
-        return;
-    }
-    if !path_entry_exists(&paths.directory).await.unwrap_or(true) {
-        return;
-    }
-    let scratch = match require_owned_scratch(&paths, file, None).await {
-        Ok(scratch) => scratch,
-        Err(error) => {
-            tracing::warn!(%error, "refusing to clean unowned Dolby Vision scratch");
-            return;
-        }
-    };
-    if scratch.owner.keep_original == Some(false) {
-        if !child_exists(&scratch.directory, PUBLIC_PROOF_FILE)
+/// Remove what a committed conversion left beside its film. `true` if the
+/// names in the film's folder then show that nothing of it is left, `false` if
+/// its recovery guard keeps the working directory.
+pub async fn cleanup_after_commit(
+    file: &MediaFile,
+    loss: &CancellationToken,
+) -> Result<bool, String> {
+    let paths = ConversionPaths::for_file(file)?;
+    let mut names = reconcile_cleanup_quarantine(&paths, file, loss)
+        .await
+        .map_err(|error| format!("finishing an interrupted cleanup: {error}"))?;
+    if names.has(&paths.directory_name).await? {
+        let scratch = require_owned_scratch(&paths, file, None)
             .await
-            .unwrap_or(false)
-        {
-            tracing::warn!("committed Dolby Vision guard ledger has no filesystem guard");
+            .map_err(|error| format!("refusing to clean unowned scratch: {error}"))?;
+        if scratch.owner.keep_original == Some(false) {
+            if !child_exists(&scratch.directory, PUBLIC_PROOF_FILE).await? {
+                return Err("the guarded scratch has no filesystem guard".to_owned());
+            }
+            // The non-cascading recovery-guard ledger owns this scratch until a
+            // confirmed file-row deletion drives its monotone orphan cleanup.
+            return Ok(false);
         }
-        // The non-cascading recovery-guard ledger owns this scratch until a
-        // confirmed file-row deletion drives its monotone orphan cleanup.
-        return;
+        drop(scratch);
+        remove_owned_scratch(&paths, file, None, true, loss).await?;
+        names = Names::of(&open_parent(&file.path, "media source").await?).await?;
     }
-    drop(scratch);
-    let _ = node_id;
-    if let Err(error) = remove_owned_scratch(&paths, file, None, true, loss).await {
-        tracing::warn!(%error, "cleaning committed Dolby Vision conversion scratch");
+    let film = path_child_name(&file.path, "media source")?;
+    match names.left_of(&paths, &film).await? {
+        Some(name) => Err(format!("{name} is left beside the film")),
+        None => Ok(true),
     }
 }
 

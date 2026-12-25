@@ -92,15 +92,19 @@ async fn recover_published(
     .await
 }
 
-async fn cleanup_after_commit(file: &MediaFile) {
-    super::cleanup_after_commit(file, TEST_NODE_ID, &CancellationToken::new()).await;
+async fn cleanup_after_commit(file: &MediaFile) -> bool {
+    super::cleanup_after_commit(file, &CancellationToken::new())
+        .await
+        .expect("cleanup")
 }
 
 async fn reconcile_cleanup_quarantine(
     paths: &ConversionPaths,
     file: &MediaFile,
 ) -> Result<(), String> {
-    super::reconcile_cleanup_quarantine(paths, file, &CancellationToken::new()).await
+    super::reconcile_cleanup_quarantine(paths, file, &CancellationToken::new())
+        .await
+        .map(|_| ())
 }
 
 async fn remove_flat_tree_expected(
@@ -3540,11 +3544,69 @@ async fn committed_cleanup_reconciles_a_quarantine_without_active_scratch() {
         .await
         .expect("active absent"));
 
-    cleanup_after_commit(&file).await;
+    assert!(cleanup_after_commit(&file).await);
 
     assert!(!path_entry_exists(&root.path().join(&paths.cleanup_name))
         .await
         .expect("quarantine removed"));
+}
+
+/// Only this ends the looks at a committed conversion.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_committed_cleanup_is_proven_by_the_names_beside_its_film() {
+    let root = crate::test_tempdir().expect("library");
+    let source = root.path().join("movie.mkv");
+    tokio::fs::write(&source, b"film").await.expect("film");
+    let file = media_file(source.clone());
+    let paths = ConversionPaths::for_file(&file).expect("paths");
+    let own = &paths.directory_name;
+    let id = uuid::Uuid::new_v4();
+    for on_nfs in [false, true] {
+        let _links = on_nfs.then(|| LinkingFilesystem::below(root.path()));
+        assert!(cleanup_after_commit(&file).await, "nothing is left");
+        for (name, is_left) in [
+            (own.clone(), true),
+            (format!("{own}.cleanup.{id}"), true),
+            (format!("{own}.cleanup.{id}.removing"), true),
+            (format!(".plurx-delete-{own}.cleanup.{id}"), true),
+            (format!("{own}.cleanup-state"), true),
+            (format!("{own}.rehearsal"), true),
+            // Of another conversion, and what tried how films move.
+            (format!("{own}0"), false),
+            (format!("{own}.probe"), false),
+        ] {
+            let left = root.path().join(&name);
+            tokio::fs::write(&left, b"").await.expect("left");
+            let proven = super::cleanup_after_commit(&file, &CancellationToken::new()).await;
+            assert_eq!(proven.is_err(), is_left, "{on_nfs} {name}: {proven:?}");
+            tokio::fs::remove_file(&left).await.expect("removed");
+        }
+        // As where the library is not mounted.
+        tokio::fs::remove_file(&source).await.expect("no film");
+        super::cleanup_after_commit(&file, &CancellationToken::new())
+            .await
+            .expect_err("an empty folder proves nothing");
+        tokio::fs::write(&source, b"film").await.expect("film");
+    }
+}
+
+/// What another node left, and this client's cache does not have.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_committed_cleanup_is_not_proven_by_an_outdated_listing() {
+    let root = crate::test_tempdir().expect("library");
+    let source = root.path().join("movie.mkv");
+    tokio::fs::write(&source, b"film").await.expect("film");
+    let file = media_file(source);
+    let paths = ConversionPaths::for_file(&file).expect("paths");
+    let links = LinkingFilesystem::below(root.path());
+    let left = root.path().join(&paths.cleanup_state_name);
+    tokio::fs::write(&left, b"").await.expect("left");
+    links.remember_until_own_change(&left, None);
+    super::cleanup_after_commit(&file, &CancellationToken::new())
+        .await
+        .expect_err("the new listing has it");
 }
 
 #[tokio::test]
@@ -3569,7 +3631,8 @@ async fn committed_cleanup_lease_loss_preserves_all_recovery_artifacts() {
     drop(context);
     let loss = CancellationToken::new();
     loss.cancel();
-    super::cleanup_after_commit(&file, TEST_NODE_ID, &loss).await;
+    let done = super::cleanup_after_commit(&file, &loss).await;
+    assert_eq!(done, Ok(false), "its guard keeps the scratch");
     assert!(path_entry_exists(&paths.staged_original)
         .await
         .expect("staged original preserved"));

@@ -443,6 +443,16 @@ pub struct DvConversionCandidate {
     pub state: DvConversionState,
 }
 
+/// A committed conversion and what tells it from an earlier one of its file:
+/// a new attempt has other times, and a moved film another folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DvCommittedCleanup {
+    pub file_id: i64,
+    pub path: String,
+    pub queued_at_ms: i64,
+    pub finished_at_ms: Option<i64>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct DvConversionProgress {
     pub eligible: i64,
@@ -537,14 +547,15 @@ pub trait DvConversionStore: Send + Sync + 'static {
         limit: i64,
     ) -> Result<Vec<DvConversionCandidate>, StoreError>;
 
-    /// Return the next guardless terminal conversion whose owned scratch may
+    /// Return the next guardless terminal conversions whose owned scratch may
     /// need crash-convergent cleanup. Guarded commits deliberately retain their
     /// scratch until the non-cascading guard lifecycle becomes orphaned. The
     /// caller wraps by retrying from zero.
-    async fn dv_committed_cleanup_candidate(
+    async fn dv_committed_cleanup_candidates(
         &self,
         after_file_id: i64,
-    ) -> Result<Option<i64>, StoreError>;
+        limit: i64,
+    ) -> Result<Vec<DvCommittedCleanup>, StoreError>;
 
     /// Read the guard linked to the current conversion attempt for `file_id`.
     /// An unlinked orphan with a reused integer file id is intentionally not

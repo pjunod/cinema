@@ -182,7 +182,7 @@ impl Conversion {
         assert_eq!(published.size, self.replacement.len() as i64, "{case}");
         let retained = self.finalize().await.expect(case);
         assert_eq!(retained, published.original_path, "{case}");
-        cleanup_after_commit(&self.file, TEST_NODE_ID, &CancellationToken::new()).await;
+        let _ = cleanup_after_commit(&self.file, &CancellationToken::new()).await;
 
         assert_eq!(
             std::fs::read(&self.source).expect("public film"),
@@ -824,7 +824,7 @@ impl Conversion {
     /// The published film and its original are where they belong, after the
     /// rounds that visit a committed row.
     async fn assert_published(&self, case: &str) {
-        cleanup_after_commit(&self.file, OTHER_NODE, &CancellationToken::new()).await;
+        let _ = cleanup_after_commit(&self.file, &CancellationToken::new()).await;
         for (path, film) in [
             (&self.source, &self.replacement),
             (&self.paths.retained_original, &self.original),
@@ -988,7 +988,7 @@ async fn no_outdated_answer_costs_the_original() {
                 let _ = finish_interrupted_move(&conversion.file, &none).await;
                 assert!(!conversion.originals().is_empty(), "{case}: finished");
                 cleanup_after_failure(&conversion.file, &none).await;
-                cleanup_after_commit(&conversion.file, OTHER_NODE, &none).await;
+                let _ = cleanup_after_commit(&conversion.file, &none).await;
                 assert!(!conversion.originals().is_empty(), "{case}: cleaned");
                 let _ = return_unpublished_original(&conversion.file, OTHER_NODE, &none).await;
                 cleanup_after_failure(&conversion.file, &none).await;
@@ -1256,15 +1256,15 @@ async fn a_parked_original_is_deleted_only_beside_another_name_in_the_library() 
             std::fs::remove_file(extra).expect("only one is left");
         }
         by_links.filesystem.remember(retained, Some(&one), listings);
-        cleanup_after_commit(&conversion.file, OTHER_NODE, &CancellationToken::new()).await;
+        let _ = cleanup_after_commit(&conversion.file, &CancellationToken::new()).await;
         assert_eq!(parked(&conversion), [one], "{case}");
         // The user wanted it gone: it stays here until somebody removes it.
         by_links.filesystem.forget();
-        cleanup_after_commit(&conversion.file, OTHER_NODE, &CancellationToken::new()).await;
+        let _ = cleanup_after_commit(&conversion.file, &CancellationToken::new()).await;
         assert_eq!(parked(&conversion).len(), 1, "{case}");
         // Nor does a node delete it that has exclusive renames.
         drop(by_links);
-        cleanup_after_commit(&conversion.file, OTHER_NODE, &CancellationToken::new()).await;
+        let _ = cleanup_after_commit(&conversion.file, &CancellationToken::new()).await;
         assert_eq!(parked(&conversion).len(), 1, "{case}");
     }
 }
@@ -1490,7 +1490,7 @@ async fn a_film_that_only_has_a_parked_name_is_put_back() {
                 .expect(visitor),
 
             "committed row" => {
-                cleanup_after_commit(&conversion.file, OTHER_NODE, &none).await;
+                let _ = cleanup_after_commit(&conversion.file, &none).await;
             }
             _ => cleanup_after_failure(&conversion.file, &none).await,
         }
@@ -1593,7 +1593,7 @@ async fn a_committed_film_that_its_user_deleted_stays_deleted() {
             std::fs::remove_file(retained).expect("deleted by the user");
         }
         for _ in 0..3 {
-            cleanup_after_commit(&conversion.file, OTHER_NODE, &CancellationToken::new()).await;
+            let _ = cleanup_after_commit(&conversion.file, &CancellationToken::new()).await;
             assert!(!conversion.source.exists(), "{both}");
             assert_eq!(retained.exists(), !both);
             assert!(!conversion.originals().is_empty(), "{both}");
@@ -1759,7 +1759,7 @@ async fn a_converted_film_taken_after_the_commit_is_kept_in_the_scratch() {
         .expect("moved")
         .expect("taken");
     for _ in 0..3 {
-        cleanup_after_commit(&conversion.file, OTHER_NODE, &loss).await;
+        let _ = cleanup_after_commit(&conversion.file, &loss).await;
         assert!(!conversion.source.exists());
         let kept = std::fs::read(&conversion.paths.replacement).expect("kept");
         assert_eq!(kept, conversion.replacement);
@@ -1796,11 +1796,11 @@ async fn two_cleaners_never_delete_the_last_two_names() {
                 // The other does not find this one by its name.
                 by_links.filesystem.remember(&hidden, None, false);
                 let none = CancellationToken::new();
-                runtime.block_on(cleanup_after_commit(&conversion.file, OTHER_NODE, &none));
+                let _ = runtime.block_on(cleanup_after_commit(&conversion.file, &none));
             }
         });
         let none = CancellationToken::new();
-        cleanup_after_commit(&conversion.file, TEST_NODE_ID, &none).await;
+        let _ = cleanup_after_commit(&conversion.file, &none).await;
         assert!(!conversion.originals().is_empty(), "{hidden}");
     }
 }
@@ -1822,7 +1822,7 @@ async fn a_wrong_link_count_costs_no_original() {
             let _ = conversion.take_over().await;
             assert!(!conversion.originals().is_empty(), "{case}: finished");
             cleanup_after_failure(&conversion.file, &CancellationToken::new()).await;
-            cleanup_after_commit(&conversion.file, OTHER_NODE, &CancellationToken::new()).await;
+            let _ = cleanup_after_commit(&conversion.file, &CancellationToken::new()).await;
             assert!(!conversion.originals().is_empty(), "{case}: cleaned");
             if !stopped {
                 break;
@@ -1838,7 +1838,7 @@ async fn a_wrong_link_count_costs_no_original() {
     let retained = &conversion.paths.retained_original;
     by_links.filesystem.miscount(inode(retained), 9);
     std::fs::remove_file(retained).expect("removed by the user");
-    cleanup_after_commit(&conversion.file, OTHER_NODE, &CancellationToken::new()).await;
+    let _ = cleanup_after_commit(&conversion.file, &CancellationToken::new()).await;
     assert!(!conversion.originals().is_empty(), "only parked");
 }
 
