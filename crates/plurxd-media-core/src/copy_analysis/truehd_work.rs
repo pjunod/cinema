@@ -1,5 +1,8 @@
 //! Durable, node-local preparation using the common source job resources.
-use super::truehd_artifact::{self as artifact, SplitTrueHdDemand};
+use super::{
+    soundtrack_receipt,
+    truehd_artifact::{self as artifact, SplitTrueHdDemand},
+};
 use crate::{
     background_jobs::{ActiveBackgroundJob, JobFence},
     copyrange::truehd::TrueHdDemux,
@@ -68,30 +71,36 @@ pub(crate) async fn soundtrack_ready(
             Err(error) => return Err(error),
         }
     }
-    if let Some(job) = prior.as_ref() {
-        match job.state {
-            JobState::Succeeded => {
-                if let Some(result) = job.result_ref.as_deref() {
-                    if issued.is_some_and(|expected| result != expected) {
-                        return Ok(None);
-                    }
-                    match artifact::ReadyTrueHdReader::open_cached(runtime, &key, result).await {
-                        Ok(reader) => return Ok(Some((result.to_owned(), reader))),
-                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
-                        Err(error)
-                            if matches!(
-                                error.kind(),
-                                io::ErrorKind::NotFound | io::ErrorKind::InvalidData
-                            ) =>
-                        {
-                            if !artifact::discard_corrupt(runtime, &key, result).await? {
-                                return Ok(None);
-                            }
-                        }
-                        Err(error) => return Err(error),
-                    }
+    // The row of a completed job can leave the queue long before its result
+    // leaves the cache; its receipt still names that result.
+    let completed = match prior.as_ref() {
+        Some(job) if job.state == JobState::Succeeded => job.result_ref.clone(),
+        Some(_) => None,
+        None => usable_receipt(soundtrack_receipt::read(runtime, &key).await, &key, issued),
+    };
+    if let Some(result) = completed {
+        if issued.is_some_and(|expected| result != expected) {
+            return Ok(None);
+        }
+        match artifact::ReadyTrueHdReader::open_cached(runtime, &key, &result).await {
+            Ok(reader) => return Ok(Some((result, reader))),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+                ) =>
+            {
+                if !artifact::discard_corrupt(runtime, &key, &result).await? {
+                    return Ok(None);
                 }
             }
+            Err(error) => return Err(error),
+        }
+    }
+    if let Some(job) = prior.as_ref() {
+        match job.state {
+            JobState::Succeeded => {}
             JobState::Cancelled => {}
             JobState::Failed
                 if matches!(
@@ -158,32 +167,43 @@ pub(crate) async fn soundtrack_ready(
     Ok(None)
 }
 
+/// A receipt stands in for a missing row only when it names a result of this
+/// demand, and the one an issued layout was sealed to. Any other receipt is
+/// ignored, so it cannot keep the preparation from being queued again.
+fn usable_receipt(receipt: Option<String>, key: &str, issued: Option<&str>) -> Option<String> {
+    receipt.filter(|result| {
+        artifact::manifest_digest(key, result).is_ok()
+            && issued.is_none_or(|expected| result == expected)
+    })
+}
+
 pub async fn work_one(
     store: Arc<dyn Store>,
     authority: Arc<dyn ClusterJobAuthority>,
     transcode: &TranscodeManager,
     node: &str,
 ) -> Result<(), StoreError> {
-    if !transcode.fragment_worker_may_start() {
+    if transcode.background_yield_reason().is_some() {
         return Ok(());
     }
-    let now = crate::clock::clock_ms();
-    let candidates = store
-        .job_candidates(CandidateQuery {
+    let candidates = || {
+        store.job_candidates(CandidateQuery {
             node_id: node.into(),
             kinds: vec![KIND, JobKind::AudioPacketPrepare],
             after: None,
-            now_ms: now,
+            now_ms: crate::clock::clock_ms(),
             limit: 16,
             admissible_only: true,
         })
-        .await?;
-    if candidates.jobs.is_empty() {
+    };
+    if candidates().await?.jobs.is_empty() {
         return Ok(());
     }
     let Some(admission) = transcode.admit_split_truehd().await else {
         return Ok(());
     };
+    // The turn can take hours to come; claim what is waiting now.
+    let candidates = candidates().await?;
     static BOOT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let boot = BOOT.get_or_init(|| uuid::Uuid::new_v4().to_string());
     for candidate in candidates.jobs {
@@ -296,6 +316,7 @@ async fn prepare_with_pressure(
     admission: &FragmentAdmission,
 ) -> io::Result<()> {
     let lost = fence.loss_token();
+    let started = std::time::Instant::now();
     if transcode.fragment_must_yield(admission)
         || !fence
             .source_may_continue()
@@ -311,7 +332,7 @@ async fn prepare_with_pressure(
         let mut tick = tokio::time::interval(Duration::from_millis(300));
         loop {
             tick.tick().await;
-            if transcode.fragment_must_yield(admission)
+            if transcode.soundtrack_must_yield(admission, started)
                 || !fence.source_may_continue().await.unwrap_or(false)
             {
                 return;
@@ -481,6 +502,7 @@ async fn prepare_owned(
         {
             return Err(interrupted());
         }
+        soundtrack_receipt::record(runtime, &demand_key, &witness).await;
         Ok(())
     }
     .await;
@@ -490,4 +512,23 @@ async fn prepare_owned(
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::usable_receipt;
+
+    #[test]
+    fn a_receipt_replaces_a_missing_row_only_for_the_same_demand_and_witness() {
+        let (key, other) = ("a".repeat(64), "b".repeat(64));
+        let result = format!("thd1:{key}:{}", "c".repeat(64));
+        let newer = format!("thd1:{key}:{}", "d".repeat(64));
+        let usable = |receipt: &str, issued| usable_receipt(Some(receipt.into()), &key, issued);
+        assert_eq!(usable(&result, None).as_deref(), Some(&*result));
+        assert_eq!(usable(&result, Some(&result)).as_deref(), Some(&*result));
+        assert_eq!(usable(&newer, Some(&result)), None);
+        assert_eq!(usable("thd1:damaged", None), None);
+        assert_eq!(usable_receipt(Some(result), &other, None), None);
+        assert_eq!(usable_receipt(None, &key, None), None);
+    }
 }

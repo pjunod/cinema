@@ -19,7 +19,12 @@ data class Server(
     val setup_required: Boolean = false,
     val name: String? = null,
     val version: String? = null,
+    /** The cluster id: every committed voter answers with the same one. */
     val instance_id: String? = null,
+    val node_id: String? = null,
+    /** The server's switch for showing individual nodes. Absent on older
+     *  servers, which reads as off. */
+    val present_nodes: Boolean = false,
     val display_mode_match: Boolean = false,
     val playback_display_aware_auto: Boolean = false,
     val playback_auto_abr: Boolean = false,
@@ -44,11 +49,6 @@ fun serverSettingsLabel(name: String?, hostname: String?): String? {
     if (hostname.isNullOrEmpty() || hostname.equals(name, ignoreCase = true)) return name
     return "$name · $hostname"
 }
-
-@Serializable
-data class ClusterIngress(
-    val node_urls: List<String> = emptyList(),
-)
 
 @Serializable
 data class LoginReq(
@@ -125,6 +125,8 @@ data class Item(
     val overview: String? = null,
     val poster: String? = null,
     val backdrop: String? = null,
+    /** The title's own artwork logo, on a movie or show's detail only. */
+    val logo: String? = null,
     val season_number: Int? = null,
     val episode_number: Int? = null,
     val air_date: String? = null,
@@ -1070,7 +1072,9 @@ data class PlaybackEnhancement(
     /**
      * This enhancement as it may be shown right now, or null when it must not
      * be: a processed delivery whose report is missing, stale or for another
-     * generation shows neither pills nor the info row. Native DYN also needs
+     * generation shows neither pills nor the info row. A carried DYN (a
+     * Profile 7 source the server converted or rebuilt as Profile 8.1; the
+     * source's own Dolby Vision delivered unchanged has no active badge) also needs
      * a configured Dolby Vision codec and a Dolby Vision display verdict;
      * server-applied dynamic mapping remains governed by its processing report.
      */
@@ -1084,7 +1088,7 @@ data class PlaybackEnhancement(
         if (requiresEffectiveProcessing) {
             return takeIf { report?.matches(activeGeneration, delivered) == true }
         }
-        // A server reports the bytes it sent. Do not award native dynamic
+        // A server reports the bytes it sent. Do not award carried dynamic
         // metadata before Media3 initializes a Dolby Vision codec, or after
         // it chooses an HEVC alternate for the same Dolby Vision input Format.
         // The two vendor aliases are Media3's configured Dolby Vision MIME types.

@@ -127,6 +127,7 @@ api_bind = "0.0.0.0:32402"       # authenticated node-to-node requests
 advertise_host = ""              # empty keeps a never-joined voter on loopback
 join_url = ""                    # empty derives the public API URL above
 artwork_url = ""                 # empty derives a node-specific artwork URL
+client_url = ""                  # empty derives the origin given to clients
 join_token_file = ""             # absent bootstraps/reopens one voter
 trusted_network = ""             # required if transport is not TLS
 ```
@@ -377,6 +378,12 @@ clients do not deduplicate the voters, and retains the logical server id in
 `Logical-Identifier`. `server.name` moves into replicated settings; the config
 value is only the bootstrap seed. Node-specific records therefore remain
 addressable without losing their logical-server grouping.
+
+> **2026-12-23:** the GDM default is reversed by
+> the cluster identity presentation design (pull request 2943).
+> Every voter now presents the logical server id as `Resource-Identifier`, so
+> Plex clients show one server; `cluster.present_nodes` restores one row per
+> node. `Node-Identifier` still names the node, and Bonjour is unchanged.
 
 Replicated state never implies local bytes exist. Segment and artwork requests
 proxy to a known holder when local bytes are absent. Artwork repair is per-node
@@ -906,6 +913,11 @@ opening snapshot. An in-flight transfer still refuses, with the reason visible
 to the operator. The activity page aggregates
 direct-play and session rows from all healthy nodes instead of exposing only
 the process that answered the request.
+
+> **2026-12-23:** "three distinct node records" now holds for Bonjour, and for
+> GDM only with `cluster.present_nodes` on. By default the three voters present
+> one shared GDM `Resource-Identifier` with distinct `Node-Identifier`s; see
+> the cluster identity presentation design (pull request 2943).
 
 **M3e transport delivered.** Membership retains each node's explicitly
 configured plurxd URL in a cluster-internal table while the public status shape

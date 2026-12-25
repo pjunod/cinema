@@ -1592,6 +1592,7 @@ impl NodeResourceRuntime {
                                 limits: plan.limits,
                                 deadline,
                                 continuous: role.continuous_entry_deadline.as_ref(),
+                                pid_namespace: self.owner.platform_domain.namespace.as_deref(),
                             }),
                             None => None,
                         };
@@ -1622,6 +1623,7 @@ impl NodeResourceRuntime {
                                 limits: plan.limits,
                                 deadline,
                                 continuous: role.continuous_entry_deadline.as_ref(),
+                                pid_namespace: self.owner.platform_domain.namespace.as_deref(),
                             }),
                             None => None,
                         };

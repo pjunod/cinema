@@ -12,6 +12,18 @@ describes the state on the day it was written, and
 merged-pull-request rule it held in `STATUS.md`.
 
 
+## 2026-11-03 · Enhanced playback preparation and web recovery
+
+- **2026-11-03 · Enhanced playback preparation and web recovery:** [incident and acceptance ledger](../streaming/HDR10E-PREPARATION-AND-WEB-RECOVERY.md). Owner Codex; branch `codex/m6-hdr10e-preparation`. Bounded owned-source read-ahead and cache inventory overlap retain all checks. Balanced 32-window controls pass: reader waits average 1.60 s, maximum 1.76 s for two-second media. Partial rewatch resume passes. Current-main integration, compiler/CLI gates and live acceptance remain open; its schema upgrade prevents old-image rollback after activation. Merged as [PR #1374](http://forge.lan:3000/noirr/plurx/pulls/1374) and deployed 2026-11-07 to media1, lab4 and lab6 (builds `4ddbf1229` and `edf6d08fa`, both contain it), so old-image rollback no longer applies on those nodes.
+
+## 2026-11-02 · Playback startup, Resume and native callbacks
+
+- **2026-11-02 · Playback startup, Resume and native callbacks:** Owner Codex/root; [delivery ledger](../streaming/PLAYBACK-STARTUP-IMPLEMENTATION-STATUS.md). Astra closed all seven source findings; narrow test-phase corrections are recorded in the delivery ledger. All 86 focused Rust cases pass with successful cases retained and failures retried only. C controls, Apple (1) and Android (10) tests pass on matching inputs. Pinned compiler checks pass. [PR #1366](http://forge.lan:3000/noirr/plurx/pulls/1366) records the live main-lane checks and landing. Deployed 2026-11-07 to media1, lab4 and lab6 (media1 and lab6 on build `4ddbf1229`, lab4 on `edf6d08fa`; #1366 is in both); runtime cold-start acceptance is not yet measured.
+
+## 2026-10-26 · CM29 analytic gamut reconstruction
+
+- **2026-10-26 · CM29 analytic gamut reconstruction:** [current rendering ledger](../streaming/DISPLAY-TARGETED-DV-BUILD.md). Owner Codex chat 01a17554. Standard IPT D65, the published colorfulness equation, analytic gamut interpolation and separate stock SDR/output blacks replace fitted gains; method v5 invalidates older targeted renditions. Selected-frame comparisons improve across all four titles, including Smile’s dark band. Adversarial review approved; native parity passed. [PR #1289](http://forge.lan:3000/noirr/plurx/pulls/1289) records final fast-lane qualification and landing. Private raw evidence is retained. No deployment: Paul deploys.
+
 ## 2026-11-03 · Playback publication and Resume overlay
 
 Codex/root repaired initial playlist consumption accounting and destination-owned web wait retirement ([PR #1376](http://forge.lan:3000/noirr/plurx/pulls/1376), merged as `edf6d08fa`); deployed 2026-11-07 to media1, lab4 and lab6 (media1 and lab6 on build `4ddbf1229`, which contains it; lab4 on `edf6d08fa`). [Live implementation, review and merge status](PLAYBACK-PUBLICATION-OVERLAY-STATUS.md).
@@ -19,6 +31,22 @@ Codex/root repaired initial playlist consumption accounting and destination-owne
 ## Playback startup path: the per-read stall and the web scrim
 
 **Branch `effort/startup-read-path`, in a draft pull request; not deployed.** Two fixes: consistent reads on a cluster no longer wait 40 ms each on a delayed ACK (44.0 ms to 1.7 ms per read on three-voter TLS loopback; a start makes about forty), and the web scrim clears about two frames after playback starts instead of 500 to 1000 ms later. Fleet effect unmeasured. The remaining waits, ranked with owners, are in [PLAYBACK-STARTUP-PATH-FINDINGS.md](PLAYBACK-STARTUP-PATH-FINDINGS.md); its §5 client waits are unowned.
+
+## 2026-10-28 · Dolby Vision title scan without decoding
+
+- **2026-10-28 · Dolby Vision title scan without decoding:** [how it runs](../streaming/DISPLAY-TARGETED-DV-BUILD.md); [PR #1301](http://forge.lan:3000/noirr/plurx/pulls/1301). Owner Codex (resumed Claude session 01BCWL9z). `scan_title` parses RPUs without decoding pictures, and title demand is keyed by the scanner alone so renderer changes do not re-queue every title. During content analysis the scanner runs beside the index pass on a duplicate of the same held source; measured storage reads total one file copy. Adversarial review addressed; parity, mutation checks and final landing are tracked on the PR. Not deployed: Paul deploys plurxd, rebuilding the DV bundle; avoid mixed-version nodes during rollout.
+
+## 2026-10-27 · VOD index recovery
+
+- **2026-10-27 · VOD index recovery:** Owner Claude (Linux Dolby Vision session); [#1299](http://forge.lan:3000/noirr/plurx/pulls/1299). Large remuxes never got a VOD index, so every play fell back to live HLS: the index read's time budget ignored file size and a timed-out build was never retried yet reported "pending" forever (77 files on lab5), the local pass quit whenever a DV title scan held the background lane, and in the cluster a learner never resolved requests aimed at it while viewer requests were refused at the 4096-row queue cap. Fixed with a size- and rate-based budget, due/waiting/terminal outcomes with a distinct `vod_index_unavailable` reason, a queued local pass, and learner/viewer/removed-node queue handling; adversarial review's 12 findings fixed. Known limit: copy/VOD viewers without an admission do not preempt an index read. Deployed 2026-11-07 to media1, lab4 and lab6 (builds `4ddbf1229` and `edf6d08fa`, both contain it).
+
+## 2026-10-25 · Display-targeted DV creative trims (Phase E finish)
+
+- **2026-10-25 · Display-targeted DV creative trims (Phase E finish):** [build plan, phase 2](../streaming/DISPLAY-TARGETED-DV-BUILD.md#phase-2-closed-form-dolby-display-management-l1-l3-l2-l8). PR #1276 serves the CM v4 L8 and CM v2.9 L2 trims (L2 interpolated linearly in target PQ, measured on the reference), accepted by pixel comparison on eight real titles: CM v4 mean ΔE_ITP ≤ 0.011, CM v2.9 0.14–0.46 (untrimmed was 4.9–14). Playback reports `creative_trims_applied` per session; Apple 275, Android 181. Owner Claude; merged as 072d0f65 after two review rounds and one green fast lane. Not deployed: Paul deploys #1275 and #1276 together, then a GPT physical-display check.
+
+## 2026-10-25 · Display-targeted DV Phase E (closed-form Dolby display management)
+
+- **2026-10-25 · Display-targeted DV Phase E (closed-form Dolby display management):** [build plan, phase 2](../streaming/DISPLAY-TARGETED-DV-BUILD.md#phase-2-closed-form-dolby-display-management-l1-l3-l2-l8). PR #1275 replaces the Annex B.2 curve with our own CM v4 / CM v2.9 equations, checked privately against the licensed reference (CM v4 real P8 title mean ≤ 0.007 at 100 nits, ≤ 0.001 at 300–1600). Merged as 489e86e4 with served trims off; the trims PR #1276 turns them on. Paul deploys.
 
 ## 2026-10-11 · Startup and tone-map: fewer create-path reads, a tone-map census, lab arms
 

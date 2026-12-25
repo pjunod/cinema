@@ -13,7 +13,12 @@ struct ServerInfo: Codable {
     var name: String?
     var version: String?
     var build: String?
+    /// The cluster id: every committed voter answers with the same one.
     var instanceId: String?
+    var nodeId: String?
+    /// The server's switch for showing individual nodes. Absent on older
+    /// servers, which reads as off.
+    var presentNodes: Bool?
     var playbackDisplayAwareAuto: Bool?
     var playbackAutoAbr: Bool?
     var displayAwareAutoProtocol: String?
@@ -34,10 +39,6 @@ func serverSettingsLabel(name: String?, hostname: String?) -> String? {
     guard let name, !name.isEmpty else { return hostname }
     guard let hostname, !hostname.isEmpty, hostname.caseInsensitiveCompare(name) != .orderedSame else { return name }
     return "\(name) · \(hostname)"
-}
-
-struct ClusterIngress: Codable {
-    var nodeUrls: [String]?
 }
 
 struct User: Codable {
@@ -141,6 +142,8 @@ struct Item: Codable, Identifiable, Hashable {
     var overview: String?
     var poster: String?
     var backdrop: String?
+    /// The title's own artwork logo, on a movie or show's detail response.
+    var logo: String? = nil
     var seasonNumber: Int?
     var episodeNumber: Int?
     var showTitle: String?
@@ -1627,16 +1630,19 @@ struct DeliveredAudio: Codable, Equatable {
     var codec: String?
     var channels: Int?
     var bitrateKbps: Int?
+    var layout: String?
     var reason: String?
 
     private enum Keys: String, CodingKey { case action, reason }
-    private enum ActionKeys: String, CodingKey { case kind, codec, channels, bitrateKbps }
+    private enum ActionKeys: String, CodingKey { case kind, codec, channels, bitrateKbps, layout }
 
-    init(kind: String?, codec: String? = nil, channels: Int? = nil, bitrateKbps: Int? = nil, reason: String? = nil) {
+    init(kind: String?, codec: String? = nil, channels: Int? = nil, bitrateKbps: Int? = nil,
+         layout: String? = nil, reason: String? = nil) {
         self.kind = kind
         self.codec = codec
         self.channels = channels
         self.bitrateKbps = bitrateKbps
+        self.layout = layout
         self.reason = reason
     }
 
@@ -1648,6 +1654,7 @@ struct DeliveredAudio: Codable, Equatable {
             codec = try? action.decodeIfPresent(String.self, forKey: .codec)
             channels = try? action.decodeIfPresent(Int.self, forKey: .channels)
             bitrateKbps = try? action.decodeIfPresent(Int.self, forKey: .bitrateKbps)
+            layout = try? action.decodeIfPresent(String.self, forKey: .layout)
         }
     }
 
@@ -1659,12 +1666,18 @@ struct DeliveredAudio: Codable, Equatable {
         try action.encodeIfPresent(codec, forKey: .codec)
         try action.encodeIfPresent(channels, forKey: .channels)
         try action.encodeIfPresent(bitrateKbps, forKey: .bitrateKbps)
+        try action.encodeIfPresent(layout, forKey: .layout)
     }
 
     /// The "Delivered audio" row value: `"Copy · EAC3 · 6 ch"`,
     /// `"Encode · AAC · 2 ch · 160 kb/s"`, `"None"`; nil when the action is
-    /// not one this client can spell.
+    /// not one this client can spell. The server's object render of TrueHD
+    /// Atmos is named for what it is, never "Dolby Atmos": the objects are
+    /// placed on 7.1.4 speakers by the server, not by a Dolby renderer.
     var displayValue: String? {
+        if kind == "encode", codec == "pcm_s24le", layout == "7.1.4" {
+            return "7.1.4 PCM (object render)"
+        }
         func body(_ verb: String) -> String? {
             guard let codec, !codec.isEmpty else { return nil }
             var parts = [verb, codec.uppercased()]
