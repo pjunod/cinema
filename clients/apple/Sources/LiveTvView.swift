@@ -33,6 +33,9 @@ final class LiveTvPlayerController: ObservableObject {
     @Published private(set) var title: String?
     @Published private(set) var busy = false
     @Published private(set) var playing = false
+    /// A channel change from a playing picture: the page keeps the
+    /// picture's place until the new channel plays or the change fails.
+    @Published private(set) var retuning = false
     @Published private(set) var paused = false
     @Published private(set) var systemPaused = false
     /// True only for a sustained mid-stream stall. AVPlayer's ordinary
@@ -166,8 +169,10 @@ final class LiveTvPlayerController: ObservableObject {
         if busy { serial += 1 }
         serial += 1
         let expected = serial
+        let held = playing || retuning
         detach()
         busy = true
+        retuning = held
         message = "Starting \(channel.title)…"
         do {
             let info = try await lease.start(channel.id)
@@ -191,7 +196,7 @@ final class LiveTvPlayerController: ObservableObject {
             }
             endAudioSession()
         }
-        if serial == expected { busy = false }
+        if serial == expected { busy = false; retuning = false }
     }
 
     /// Only a current, explicit offer can invoke the normal start path. The
@@ -599,7 +604,7 @@ final class LiveTvPlayerController: ObservableObject {
         serial += 1
         let expected = serial
         detach()
-        busy = false
+        busy = false; retuning = false
         endAudioSession()
         Task {
             guard serial == expected else { return }
@@ -617,7 +622,7 @@ final class LiveTvPlayerController: ObservableObject {
     private func stopChecked() async throws {
         serial += 1
         detach()
-        busy = false
+        busy = false; retuning = false
         endAudioSession()
         try await lease?.stop()
     }
@@ -2228,6 +2233,10 @@ struct LiveTvView: View {
         nonmutating set { tvLayoutRaw = newValue.rawValue }
     }
 
+    /// The page lays itself out around a picture: one is playing, or a
+    /// channel change is about to put one back. Nothing jumps in between.
+    private var holdsPicture: Bool { live.playing || live.retuning }
+
     /// The picture size of the page on show: On now and Guide keep their own.
     private var pictureSize: LiveTvPictureSize {
         get {
@@ -2531,6 +2540,8 @@ struct LiveTvView: View {
             coverSheetOpener = nil
             #else
             temporaryGuide = false
+            // A panel opened over the picture must not re-present on the page.
+            showingInfo = false
             #endif
         }
         .onAppear {
@@ -2998,9 +3009,9 @@ struct LiveTvView: View {
                 }
             }
             .buttonStyle(.plain)
-            if live.playing || browse == .guide {
+            if holdsPicture || browse == .guide {
                 HStack(spacing: 8) {
-                    if live.playing && !fullscreen { touchPictureSizes }
+                    if holdsPicture && !fullscreen { touchPictureSizes }
                     Spacer(minLength: 4)
                     if browse == .guide { touchGuideTime }
                 }
@@ -3018,7 +3029,7 @@ struct LiveTvView: View {
     /// The picture has a size only while there is one and the page draws it
     /// beside its content: not on Recordings, nor where the guide lies over it.
     private var showsPictureSizes: Bool {
-        live.playing && browse != .recordings && tvLayout.presented != .guideOverlay
+        holdsPicture && browse != .recordings && tvLayout.presented != .guideOverlay
     }
 
     /// Small, Medium and Large resize the picture where it is; Full is the
@@ -3028,7 +3039,7 @@ struct LiveTvView: View {
         HStack(spacing: 0) {
             Text("Picture").font(LiveTvType.secondary).foregroundStyle(Palette.muted)
                 .lineLimit(1).fixedSize()
-                .padding(.leading, 14).padding(.trailing, 4)
+                .padding(.leading, 16).padding(.trailing, 10)
                 .accessibilityHidden(true)
             pictureSegment(.small, target: .pictureSmall)
             pictureSegment(.medium, target: .pictureMedium)
@@ -3390,41 +3401,54 @@ struct LiveTvView: View {
             // The picture stays while a channel plays: taking it away left
             // the sound and the tuner running with nothing to look at.
             VStack(spacing: 12) {
-                if live.playing && !fullscreen {
-                    tabletGuideStage(contentWidth: Double(geometry.size.width) - 32)
-                }
+                if holdsPicture && !fullscreen { tabletGuideStage(in: geometry) }
                 DvrRecordingsPanel(dvr: dvr, now: now)
             }
         case .guide:
             VStack(spacing: 12) {
-                if live.playing && !fullscreen {
-                    tabletGuideStage(contentWidth: Double(geometry.size.width) - 32)
-                }
+                if holdsPicture && !fullscreen { tabletGuideStage(in: geometry) }
                 guideGrid
             }
         case .list:
-            let wide = geometry.size.width >= 850
-            let layout = wide
-                ? AnyLayout(HStackLayout(alignment: .top, spacing: 20))
-                : AnyLayout(VStackLayout(spacing: 16))
-            layout {
-                tabletWatchPanel
-                    .frame(width: wide ? geometry.size.width * pictureSize.tabletOnNowShare : nil,
-                           height: wide ? nil : geometry.size.height * 0.48)
-                touchChannelList
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if geometry.size.width >= 850 {
+                HStack(alignment: .top, spacing: 20) {
+                    tabletWatchPanel
+                        .frame(width: geometry.size.width * pictureSize.tabletOnNowShare)
+                    touchChannelList
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            } else {
+                // Too narrow for a list beside the picture: the same stage
+                // as the guide, so the three sizes mean the same thing.
+                VStack(spacing: 12) {
+                    if holdsPicture && !fullscreen { tabletGuideStage(in: geometry) }
+                    touchChannelList
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
             }
         }
     }
 
-    /// The picture and what is on it, above the guide grid.
-    private func tabletGuideStage(contentWidth: Double) -> some View {
-        HStack(alignment: .top, spacing: 20) {
+    /// The picture and what is on it, above the page's own content. The
+    /// stage is exactly as tall as the picture, and the picture never takes
+    /// more than two fifths of the height, so the content below always has
+    /// room and a smaller picture always buys it rows.
+    private func tabletGuideStage(in geometry: GeometryProxy) -> some View {
+        let contentWidth = Double(geometry.size.width) - 32
+        let tallest = max(110, Double(geometry.size.height) * 0.4)
+        let width = min(pictureSize.tabletGuidePictureWidth(contentWidth: contentWidth), (tallest * 16 / 9).rounded())
+        let height = (width * 9 / 16).rounded()
+        return HStack(alignment: .top, spacing: 20) {
             tabletPicture
-                .frame(width: pictureSize.tabletGuidePictureWidth(contentWidth: contentWidth))
-            VStack(alignment: .leading, spacing: 8) { tabletNowDetails(upNext: false) }
-                .frame(maxWidth: .infinity, alignment: .topLeading)
+                .frame(width: width, height: height)
+            ViewThatFits(in: .vertical) {
+                VStack(alignment: .leading, spacing: 8) { tabletNowDetails(upNext: false) }
+                VStack(alignment: .leading, spacing: 6) { tabletNowDetails(upNext: false, compact: true) }
+            }
+            .frame(maxWidth: .infinity, alignment: .topLeading)
         }
+        .frame(height: height, alignment: .top)
+        .clipped()
     }
 
     @ViewBuilder private var tabletPicture: some View {
@@ -3433,6 +3457,11 @@ struct LiveTvView: View {
                           pgsOverlay: nil, allowsPictureInPicture: true)
                 .aspectRatio(16 / 9, contentMode: .fit)
                 .clipShape(RoundedRectangle(cornerRadius: 14))
+        } else if live.retuning {
+            RoundedRectangle(cornerRadius: 14).fill(Color.black)
+                .aspectRatio(16 / 9, contentMode: .fit)
+                .overlay { ProgressView().tint(.white) }
+                .accessibilityLabel("Changing channel")
         } else if !live.playing {
             ContentUnavailableView("Choose a channel", systemImage: "tv",
                 description: Text("Watch live television and browse what is on alongside the picture."))
@@ -3442,7 +3471,10 @@ struct LiveTvView: View {
         }
     }
 
-    @ViewBuilder private func tabletNowDetails(upNext: Bool) -> some View {
+    /// `compact` is what fits beside a small picture: what is on, when, and
+    /// the picture's own controls. Record and Remind stay one tap away on
+    /// the programme itself.
+    @ViewBuilder private func tabletNowDetails(upNext: Bool, compact: Bool = false) -> some View {
         if let channel = live.watching {
             let airing = live.airing(channel, now: now)
             HStack(spacing: 10) {
@@ -3452,10 +3484,19 @@ struct LiveTvView: View {
                 Text("LIVE · \(channel.title)").font(.subheadline.weight(.semibold))
                     .foregroundStyle(Palette.accent).lineLimit(1)
             }
-            Text(airing.now?.title ?? live.title ?? "Live television")
-                .font(.title2.bold()).fixedSize(horizontal: false, vertical: true)
-            LiveTvFormatBadges(channel: channel)
-            if let programme = airing.now {
+            if compact {
+                Text(airing.now?.title ?? live.title ?? "Live television")
+                    .font(.headline).lineLimit(1)
+            } else {
+                Text(airing.now?.title ?? live.title ?? "Live television")
+                    .font(.title2.bold()).fixedSize(horizontal: false, vertical: true)
+                LiveTvFormatBadges(channel: channel)
+            }
+            if let programme = airing.now, compact {
+                Text("\(liveTvTime(programme.start))–\(liveTvTime(programme.end))")
+                    .font(.subheadline).foregroundStyle(Palette.muted)
+                LiveTvProgressLine(value: airing.progress ?? 0, height: 3)
+            } else if let programme = airing.now {
                 Text("\(liveTvTime(programme.start))–\(liveTvTime(programme.end))")
                     .font(.subheadline).foregroundStyle(Palette.muted)
                 LiveTvProgressLine(value: airing.progress ?? 0, height: 3)
@@ -3586,15 +3627,20 @@ struct LiveTvView: View {
                 }
             } else {
                 let pictureWidth = pictureSize.tvOnNowPictureWidth(contentWidth: contentWidth)
+                // The column never gets narrower than its row of actions,
+                // however small the picture in it.
+                let columnWidth = max(pictureWidth, min(LiveTvView.tvDetailColumnFloor, contentWidth - LiveTvView.tvListColumnWidth - 24))
                 HStack(alignment: .top, spacing: 24) {
-                    tvChannelList.frame(width: max(LiveTvView.tvListColumnWidth, contentWidth - pictureWidth - 24))
-                    onNowDetail(pictureWidth: pictureWidth, contentHeight: contentHeight)
+                    tvChannelList.frame(width: max(LiveTvView.tvListColumnWidth, contentWidth - columnWidth - 24))
+                    onNowDetail(pictureWidth: pictureWidth, columnWidth: columnWidth, contentHeight: contentHeight)
                 }
             }
         }
     }
 
     static let tvListColumnWidth: CGFloat = 620
+    /// Room for Watch, Don't record, Record series and Forget reminder on one line.
+    static let tvDetailColumnFloor: Double = 820
     /// The full-screen guide shows this many channels: enough to change
     /// channel by, few enough that the picture keeps two thirds of the screen.
     static let miniGuideRows = 3
@@ -3602,7 +3648,7 @@ struct LiveTvView: View {
 
     /// The picture and everything known about what is on it, to the right of
     /// the list. The picture takes the width the list does not.
-    private func onNowDetail(pictureWidth: Double, contentHeight: Double) -> some View {
+    private func onNowDetail(pictureWidth: Double, columnWidth: Double, contentHeight: Double) -> some View {
         let pictureHeight = min(pictureWidth * 9 / 16, max(220, contentHeight - 120))
         return VStack(alignment: .leading, spacing: 12) {
             livePicture(width: pictureWidth, height: pictureHeight)
@@ -3611,7 +3657,7 @@ struct LiveTvView: View {
             if let channel = focusedTvChannel { channelSchedule(channel) }
             Spacer(minLength: 0)
         }
-        .frame(width: pictureWidth, alignment: .topLeading)
+        .frame(width: columnWidth, alignment: .topLeading)
     }
 
     /// Reserve guide height for programmes; an idle preview has no action.
@@ -3620,15 +3666,15 @@ struct LiveTvView: View {
     private func guideStage(contentWidth: Double) -> some View {
         let picture = pictureSize.tvGuidePicture
         return HStack(alignment: .top, spacing: 24) {
-            if live.playing {
+            if holdsPicture {
                 livePicture(width: picture.width, height: picture.height)
                     .modifier(detailInput(from: .picture, region: .guideStage))
             }
-            focusedProgrammeDetails(synopsisLines: live.playing ? pictureSize.tvGuideSynopsisLines : 1,
-                                    eyebrow: true, showFormats: live.playing && pictureSize != .small)
+            focusedProgrammeDetails(synopsisLines: holdsPicture ? pictureSize.tvGuideSynopsisLines : 1,
+                                    eyebrow: true, showFormats: holdsPicture && pictureSize != .small)
                 .frame(maxWidth: .infinity, alignment: .topLeading)
         }
-        .frame(height: live.playing ? picture.height + 16 : 176)
+        .frame(height: holdsPicture ? picture.height + 16 : 176)
     }
 
     private enum DetailRegion { case onNow, guideStage }

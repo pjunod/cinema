@@ -58,6 +58,18 @@ struct SharedSharingManagementView: View {
                 if !message.isEmpty {
                     Section { Label(message, systemImage: "info.circle").font(.callout).foregroundStyle(Palette.onBg) }
                 }
+                // Beside the message, not inside a panel: the wait can
+                // outlast the panel it started from, and it holds every
+                // other action until it ends or is stopped.
+                if networkWaiting {
+                    Section {
+                        Text("Sign in with the Tailscale account the other server uses. This continues by itself once the two servers can reach each other.").font(.caption).foregroundStyle(Palette.muted)
+                        ForEach(networkLinks, id: \.tsFqdn) { share in
+                            if let url = URL(string: share.inviteUrl) { Link("Allow the connection to \(share.tsFqdn)", destination: url) }
+                        }
+                        Button("Stop waiting") { networkWaiting = false; networkLinks = [] }
+                    }
+                }
                 Section {
                     Button { panel = panel == .invite ? nil : .invite } label: {
                         SharedSharingActionRow(symbol: "paperplane.fill", title: "Invite a server",
@@ -244,13 +256,6 @@ struct SharedSharingManagementView: View {
         #if os(iOS)
             .textInputAutocapitalization(.never)
         #endif
-        if networkWaiting {
-            Text("Sign in with the Tailscale account the other server uses. This continues by itself once the two servers can reach each other.").font(.caption).foregroundStyle(Palette.muted)
-            ForEach(networkLinks, id: \.tsFqdn) { share in
-                if let url = URL(string: share.inviteUrl) { Link("Allow the connection to \(share.tsFqdn)", destination: url) }
-            }
-            Button("Stop waiting") { networkWaiting = false; networkLinks = [] }
-        }
         Button("Add this server") { Task { await importSource() } }.disabled(busy || enteredInvitation.isEmpty)
     }
     /// One server that shares with this one: what to do next first, the

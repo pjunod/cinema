@@ -133,7 +133,38 @@ tabs); it is not caused by this work.
   real servers.
 - Landscape iPad and the Over picture layout were compiled, not looked at.
 
-## 7. Left for later
+## 7. Review findings
+
+Two adversarial reviews ran before the pull request. Fixed from them:
+
+- Shared title: Play waited for the row of other titles; Apple TV did not
+  re-read the title after playback, so Resume and Start over went stale.
+- Shared library on Apple TV: Load more and the search field are focus
+  sections, reachable from every column.
+- Shared hub: a Continue watching failure says so; each server is read once.
+- Invitations: the Tailscale links and Stop waiting sit beside the message,
+  not inside one panel.
+- Live TV holds the picture's place during a channel change
+  (`LiveTvPlayerController.retuning`), so the page does not jump.
+- iPad: the stage is as tall as its picture and never more than two fifths of
+  the height, with a short form of the details beside a small picture; a
+  narrow iPad uses the same stage on On now, so the sizes work in portrait.
+- Apple TV On now: the detail column keeps 820 pt for its row of actions
+  however small the picture.
+- iPhone and iPad: Stream information opened in full screen no longer comes
+  back as a sheet on the page.
+
+Known and not changed:
+
+- Choosing a version on an Apple TV Shared title rebuilds the chosen row;
+  where focus lands afterwards has not been checked (no fixture has two
+  versions).
+- With exactly six destinations the phone bar shows four and the gear holds
+  two, though one more would fit. The rule is kept simple: the same three are
+  always behind the gear.
+- Sharing management messages appear at the top of a long form.
+
+## 8. Left for later
 
 - Downloads is still a stock list.
 - The Marquee shell on iPhone and iPad uses the system tab container.

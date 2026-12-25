@@ -91,6 +91,7 @@ struct SharedLibrariesView: View {
     @EnvironmentObject private var navigation: RemoteNavigationCoordinator
     @State private var assignments: [SharedLibraryAssignment] = []
     @State private var history: [SharedContinueGroup] = []
+    @State private var historyUnavailable = false
     @State private var loading = false
     @State private var error: String?
     @State private var remoteLoadGeneration = UUID()
@@ -142,6 +143,10 @@ struct SharedLibrariesView: View {
                                  message: "When another server shares a library with your account, it appears here.")
                 }
                 if !continueEntries.isEmpty { continueRow }
+                if historyUnavailable && !assignments.isEmpty {
+                    Text("Continue watching isn't available right now.")
+                        .font(SharedLibraryType.secondary).foregroundStyle(Palette.muted)
+                }
                 ForEach(groups, id: \.first!.identity.sourceId) { group in
                     sourceSection(group)
                         .task(id: sourceTaskID(group)) { await loadSource(group) }
@@ -280,9 +285,13 @@ struct SharedLibrariesView: View {
         do {
             let client = try SharedLibraryClient()
             let rows = try await client.assignments(); try client.requireCurrent(); guard current() else { return }
+            // The continue groups first: each server's read starts once, from
+            // one change, instead of starting and being restarted.
+            let groups: [SharedContinueGroup]?
+            do { let result = try await client.continueGroups(); try client.requireCurrent(); guard current() else { return }; groups = result }
+            catch { guard current() else { return }; groups = nil }
             assignments = rows; error = nil
-            do { let result = try await client.continueGroups(); try client.requireCurrent(); guard current() else { return }; history = result }
-            catch { guard current() else { return }; history = [] }
+            history = groups ?? []; historyUnavailable = groups == nil
             sources = sources.filter { id, _ in rows.contains { $0.identity.sourceId == id } }
             reload = UUID()
         } catch { guard current() else { return }; self.error = error.localizedDescription }
@@ -445,6 +454,11 @@ struct SharedLibraryItemsView: View {
                         .id("shared:list-refresh")
                         .remoteControl("shared:list-refresh", label: "Refresh list", enabled: !loading) { Task { await load(reset: true) } }
                 }
+                #if os(tvOS)
+                // Reachable with Down from every column of the grid.
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .focusSection()
+                #endif
             }
             .padding(.horizontal, SharedLibraryMetrics.pagePadding)
             .padding(.vertical, 20)
@@ -475,8 +489,11 @@ struct SharedLibraryItemsView: View {
 
     private var searchField: some View {
         #if os(tvOS)
+        // Reachable with Up from every column of the grid.
         TextField("Find a title", text: $query)
             .frame(maxWidth: 760, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .focusSection()
         #else
         HStack(spacing: 10) {
             Image(systemName: "magnifyingglass").foregroundStyle(Palette.muted).accessibilityHidden(true)
@@ -670,7 +687,9 @@ struct SharedLibraryDetailView: View {
         .navigationTitle("")
         .fullScreenCover(
             isPresented: Binding(get: { playbackPlan != nil }, set: { if !$0 { playbackPlan = nil } }),
-            onDismiss: { dismissedPlayback = true; restorePlaybackFocus() }
+            // Play or Resume, Start over and the progress bar all depend on
+            // where the viewer stopped.
+            onDismiss: { dismissedPlayback = true; restorePlaybackFocus(); Task { await load(quiet: true) } }
         ) {
             if let playbackPlan { SharedPlayerView(plan: playbackPlan, requiresExplicitPlay: remotePreplay).environmentObject(model) }
         }
@@ -978,15 +997,20 @@ struct SharedLibraryDetailView: View {
             playbackPlan = plan; error = nil
         } catch { if current() { self.error = error.localizedDescription } }
     }
-    private func load() async {
+    /// `quiet` re-reads the title behind what is already on screen, without
+    /// disabling its buttons: on Apple TV a disabled button drops focus.
+    private func load(quiet: Bool = false) async {
         remoteLoadGeneration = UUID()
         let generation = remoteLoadGeneration, epoch = navigation.epoch
         func current() -> Bool { generation == remoteLoadGeneration && epoch == navigation.epoch && !Task.isCancelled }
-        loading = true; defer { if current() { loading = false } }
+        if !quiet { loading = true }
+        defer { if current() { loading = false } }
         do {
             let client = try SharedLibraryClient()
             let result = try await client.detail(reference); try client.requireCurrent(); guard current() else { return }
-            detail = result; error = nil
+            // The title is ready to play now; the row of others must not
+            // hold Play back while it loads.
+            detail = result; error = nil; loading = false
             // Others from the same library, for a title that is not itself
             // inside a series. A failure here leaves the row out.
             guard result.item.parent == nil, related.isEmpty,
