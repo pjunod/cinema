@@ -335,11 +335,10 @@ async fn put_back(
                 loss,
             )
             .await;
-            match staged {
-                Ok(staged) => staged,
-                Err(why) => return Err(still_away(why, &original, folder, film).await),
+            let taken = "a staged original appeared beside the retained one";
+            if let Err(why) = staged.and_then(|staged| staged.ok_or_else(|| taken.to_owned())) {
+                return Err(still_away(why, &original, folder, film).await);
             }
-            .ok_or("a staged original appeared beside the retained one")?;
         }
     }
     for name in [STAGED, DISCARD_PENDING_FILE] {
@@ -366,11 +365,11 @@ async fn put_back(
             loss,
         )
         .await;
-        let back = match back {
+        let taken = "another film appeared at the path";
+        let back = match back.and_then(|back| back.ok_or_else(|| taken.to_owned())) {
             Ok(back) => back,
             Err(why) => return Err(still_away(why, &original, folder, film).await),
-        }
-        .ok_or("another film appeared at the path")?;
+        };
         tracing::warn!(path = %paths.directory.with_file_name(film).display(), "put a film back whose conversion was deleted with its row");
         let owner = &mut scratch.owner;
         for recorded in std::iter::once(&mut owner.source).chain(owner.rollback_restore.as_mut()) {

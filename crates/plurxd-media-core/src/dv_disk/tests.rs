@@ -3792,6 +3792,60 @@ async fn a_lost_film_that_cannot_be_moved_is_read_only_once() {
     assert!(!paths.directory.exists());
 }
 
+/// The client still remembers the newer film that its user has moved away since.
+/// Linux then says that the name is taken, before NFS is asked. The server has
+/// nothing there, so the lost film goes back at the first try.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_film_returns_to_a_path_where_only_the_client_has_another_film() {
+    for is_there in [false, true] {
+        let root = crate::test_tempdir().expect("library");
+        let source = root.path().join("movie.mkv");
+        std::fs::write(&source, b"profile seven").expect("source");
+        let file = media_file(source.clone());
+        let paths = ConversionPaths::for_file(&file).expect("paths");
+        prepare_fresh_directory(&paths, &file)
+            .await
+            .expect("scratch");
+        bind_test_replacement(&paths, &file, b"profile eight", true).await;
+        std::fs::rename(&source, &paths.staged_original).expect("staged");
+        let newer = root.path().join("moved away.mkv");
+        std::fs::write(&newer, b"a newer film").expect("newer film");
+        let _refused = RefusedExclusiveRenames::below(root.path());
+        let links = LinkingFilesystem::below(root.path());
+        links.remember_until_own_change(&source, Some(&newer));
+        if is_there {
+            // It comes back once the path was seen to be empty.
+            let (newer, source) = (newer.clone(), source.clone());
+            links.meanwhile(0, move || {
+                std::fs::rename(newer, source).expect("moved back");
+            });
+        }
+        let library = [root.path().to_path_buf()];
+        let lost = LostConversion {
+            file_id: file.id,
+            source_path: &source,
+            library_paths: &library,
+            is_live: false,
+            has_guard: false,
+            away: None,
+        };
+        let settled =
+            settle_lost_conversion(&lost, "another node", &CancellationToken::new()).await;
+        if is_there {
+            assert!(links.happened());
+            assert_eq!(settled.expect_err("the path is taken").away, None);
+            assert_eq!(std::fs::read(&source).expect("newer film"), b"a newer film");
+            assert!(paths.staged_original.exists());
+        } else {
+            settled.expect("settled");
+            assert_eq!(std::fs::read(&source).expect("back"), b"profile seven");
+            assert_eq!(std::fs::read(&newer).expect("newer film"), b"a newer film");
+            assert!(!paths.directory.exists());
+        }
+    }
+}
+
 /// The library shows the original again while its hidden names are looked at:
 /// another node, which does not know yet that it lost its lease, rolled back.
 /// Its user has not deleted it, so the record must not end with them.

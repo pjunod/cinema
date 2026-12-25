@@ -931,6 +931,49 @@ async fn another_node_finishes_a_rollback_by_links_that_stopped_anywhere() {
     assert!(stops >= 15, "{stops}");
 }
 
+/// The film is away in the middle of a rollback, and the next node's client
+/// still remembers one at the path. Linux then says that the name is taken,
+/// before NFS is asked. The film goes back at the first try all the same.
+#[tokio::test]
+async fn another_node_ends_a_rollback_where_its_client_still_has_the_film() {
+    let mut away = 0;
+    for step in 0.. {
+        let conversion = Conversion::new(true).await;
+        let by_links = conversion.by_links();
+        conversion.publish().await.expect("published");
+        let mut context =
+            publication_context(&conversion.paths, &conversion.file, conversion.bytes)
+                .await
+                .expect("context");
+        let loss = CancellationToken::new();
+        by_links.filesystem.stop_after(step, &loss);
+        let reason = "its check failed".to_owned();
+        let _ = rollback_published(&conversion.file, &mut context, &loss, reason).await;
+        if !by_links.filesystem.take_over() {
+            break;
+        }
+        if conversion.source.exists() {
+            continue;
+        }
+        away += 1;
+        let gone = conversion.originals()[0].clone();
+        by_links
+            .filesystem
+            .remember_until_own_change(&conversion.source, Some(&gone));
+        let case = format!("stopped at step {step}");
+        assert!(matches!(
+            conversion.take_over().await.expect(&case),
+            PublicationOutcome::SafelyRolledBack { .. }
+        ));
+        assert_eq!(
+            std::fs::read(&conversion.source).expect(&case),
+            conversion.original,
+            "{case}"
+        );
+    }
+    assert!(away >= 3, "{away}");
+}
+
 /// The next node's client answers from its cache: a name that is gone is still
 /// there and is the original, or a name that is there is not. Whatever it then
 /// does, and it also tries to clean up, the original stays.

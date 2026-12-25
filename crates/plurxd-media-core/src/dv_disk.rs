@@ -3081,6 +3081,11 @@ async fn rename_expected_noreplace_between(
     .map_err(|error| format!("identity-conditioned rename failed: {error}"))
 }
 
+/// Rename only if the new name is free; `false` if it is taken. That answer is
+/// the server's as well: an NFS client refuses every exclusive rename, but
+/// Linux says before that that the name is taken if the client remembers a file
+/// there. With NFSv3 it can remember one that is gone for good, so there it is
+/// the client's refusal, and whoever can ask the server by a link does so.
 #[cfg(unix)]
 fn rename_noreplace_raw(
     from_parent: i32,
@@ -3088,9 +3093,31 @@ fn rename_noreplace_raw(
     to_parent: i32,
     to: &CString,
 ) -> io::Result<bool> {
+    match rename_noreplace_answered(from_parent, from, to_parent, to) {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            let refusal = io::Error::from_raw_os_error(libc::EINVAL);
+            if link_move::applies(from_parent, &refusal)? {
+                return Err(refusal);
+            }
+            Ok(false)
+        }
+        answer => answer.map(|()| true),
+    }
+}
+
+/// What this node's system says to it.
+#[cfg(unix)]
+fn rename_noreplace_answered(
+    from_parent: i32,
+    from: &CString,
+    to_parent: i32,
+    to: &CString,
+) -> io::Result<()> {
     #[cfg(any(test, feature = "test-support"))]
     if exclusive_rename_refusal::applies_to(from_parent, from, to)? {
-        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        let is_taken = exclusive_rename_refusal::links::remembered(to_parent, to) == Some(true);
+        let error = if is_taken { libc::EEXIST } else { libc::EINVAL };
+        return Err(io::Error::from_raw_os_error(error));
     }
     #[cfg(target_os = "macos")]
     let result = unsafe {
@@ -3116,7 +3143,7 @@ fn rename_noreplace_raw(
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let result = -1;
     if result == 0 {
-        return Ok(true);
+        return Ok(());
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     return Err(io::Error::new(
@@ -3124,14 +3151,7 @@ fn rename_noreplace_raw(
         "exclusive rename is unsupported on this platform",
     ));
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    {
-        let error = io::Error::last_os_error();
-        if error.kind() == io::ErrorKind::AlreadyExists {
-            Ok(false)
-        } else {
-            Err(error)
-        }
-    }
+    Err(io::Error::last_os_error())
 }
 
 #[cfg(unix)]
