@@ -29,7 +29,7 @@ This file is the specification in the meantime, written by reading the routers
 and the handlers on 2026-09-07. Where a plan document and the code disagreed,
 the code won and the disagreement is recorded in §23.
 
-As of 2026-12-25, Cinema has 517 routes declared by the ordinary listener's
+As of 2026-12-25, Cinema has 518 routes declared by the ordinary listener's
 assembled router. The ordinary HTTP listener (`:32400` by default) and optional
 HTTPS listener (`:32443`, off by default) serve the identical five surfaces
 below. HTTPS requires restart and explicit client trust.
@@ -38,7 +38,7 @@ Sharing uses a separate private TLS listener with its own peer credentials
 API is the only one under a version prefix, and §7-§18 state that prefix once
 per section rather than repeating it in every row.
 
-plurx has 517 routes across the registered routers.
+plurx has 518 routes across the registered routers.
 
 A test keeps that number and this inventory honest:
 `tests/operations/test_api_doc_routes.py` parses the router and fails the
@@ -5066,6 +5066,7 @@ streaming, and refuses a response signed for the wrong node or nonce.
 | POST | `/api/v1/internal/media/shared-cache-canary` | 1 KiB | Proves shared-cache identity and generation |
 | GET | `/internal/media/cache-copy/{recipe}/{digest}/{object}` | — | A signed committed member may fetch the authenticated manifest (`object=manifest`) or one zero-based manifest object from a published local transcode. Full digest checks, bounded response permits and cache reader pins apply; this never starts an encoder. |
 | GET | `/internal/media/scrub-previews/{file_id}` | — | This node's scrub preview manifest for a file, plus `idle_ms` since its last sheet was written; 404 when it holds none. Signed cluster read request; it never asks a third node |
+| POST | `/internal/media/scrub-previews/{file_id}/make` | empty | Asks this node to make a file's scrub previews because another node's viewer opened it. 202 when it is free, can open the file and puts it first; 409 when not. Signed cluster request |
 | GET | `/internal/media/scrub-previews/{file_id}/{generation}/{sheet}` | — | One of this node's sheets as JPEG. Signed cluster read request; at most four at a time per peer and eight in all, else 429 |
 | GET | `/internal/media/fragment-index/{cache_key}` | — | Streams the verified local fragment index |
 | GET | `/internal/media/copy-index-v3/{source_key}/{blob_sha256}` | — | Streams the variant a readable v3 copy-index head points at, when this node holds it, verified against its variant row by size and SHA-256. Signed cluster read request, the fragment-index read permits (four per node, two per peer) and the 32 MiB blob bound apply. A quarantined, superseded or unknown variant is a plain 404; only a 404 whose body is `copy-index-v3-variant-absent` says this node lacks the bytes, and only that lets the caller retire this node as a holder. The source video is never opened. |

@@ -1665,6 +1665,7 @@ fn learner_route_matrix_admits_only_bounded_reads_and_node_local_media() {
         (Method::GET, "/internal/media/subtitle-source/7/2/webvtt"),
         // Scrub previews: the peer reads, and the two viewer reads.
         (Method::GET, "/internal/media/scrub-previews/7"),
+        (Method::POST, "/internal/media/scrub-previews/7/make"),
         (
             Method::GET,
             "/internal/media/scrub-previews/7/00112233aabbccdd/0",
@@ -1683,6 +1684,10 @@ fn learner_route_matrix_admits_only_bounded_reads_and_node_local_media() {
     }
     for (method, path) in [
         (Method::POST, "/api/v1/files/8/dv/active-area.json"),
+        (Method::POST, "/internal/media/scrub-previews/7"),
+        (Method::GET, "/internal/media/scrub-previews/7/make"),
+        (Method::POST, "/internal/media/scrub-previews/0/make"),
+        (Method::POST, "/internal/media/scrub-previews/7/8/make"),
         (Method::GET, "/api/v1/files/8/dv"),
         (Method::GET, "/api/v1/files/8/dv/active-area"),
         (Method::GET, "/api/v1/files/8/dv/active-area.json/extra"),
