@@ -2200,7 +2200,7 @@ assert.equal(context.ACT_TIMER, null);
         vod_web = workflow.split("\n  vod_web:", 1)[1].split(
             "\n  web_layout:", 1
         )[0]
-        # A capacity edge: both Chromium gates pin the same four cores.
+        # A capacity edge: both Chromium gates can land on one physical host.
         self.assertIn("needs: [scope, structure, web_layout]", vod_web)
         self.assertIn("--cpuset-cpus 0-3", vod_web)
         self.assertIn("--cpuset-cpus 0-3", web_layout)

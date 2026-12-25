@@ -262,7 +262,7 @@ class Wired(unittest.TestCase):
         # python_unit_receipts run or a selected Python run can stage NumPy from
         # files.pythonhosted.org. A Firecracker guest's egress proxy refuses both
         # hosts, so on a VM class each must run in the plurx-ci image, which carries
-        # the npm cache and the wheel, and may install nothing else.
+        # the npm cache and the wheel, and its steps may install nothing directly.
         recipes = [target for target, recipe in re.findall(
             r"(?m)^([\w-]+):.*\n((?:\t.*\n|#.*\n)+)", (ROOT / "Makefile").read_text(encoding="utf-8"))
             if "scripts/web-types" in recipe]
@@ -272,7 +272,8 @@ class Wired(unittest.TestCase):
             r"|validation\.python_unit_receipts run\b"
             r"|validation\.native_python_execute prepare\b"
             r"|\bmake [^\n]*(?<![\w-])(?:%s)(?![\w-])" % "|".join(map(re.escape, recipes)))
-        installs = re.compile(r"\bnpm (?:ci|install)\b|\bpip3? install\b")
+        installs = re.compile(r"\bnpm\b[^\n]* (?:ci|i|install)\b|\bnpx\b"
+                              r"|\bpip3?\b[^\n]* (?:install|download)\b|\bplaywright install\b")
         found = set()
         for path in sorted((ROOT / ".forgejo/workflows").glob("*.yml")):
             jobs = path.read_text(encoding="utf-8").split("\njobs:\n", 1)[-1]

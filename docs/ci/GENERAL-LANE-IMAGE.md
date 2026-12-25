@@ -5,7 +5,7 @@
 `tests/ci-image-skips.toml`, every workflow job on
 `[self-hosted, Linux, X64, lab, general]`, `tests/operations/test_contracts.py`
 
-Applies to every job that selects the plain `general` label set: the main fast
+Applies to every small container job, on `general` or in a light-class VM: the main fast
 lane's paperwork, scope, preflight, web and promotion-gate jobs, the Rust unit
 stage's select, shard, verdict and gate jobs, and the same kind of job in
 `ci.yml`, `effort-ci.yml` and the smaller workflows. For any agent (Claude,
@@ -13,8 +13,7 @@ GPT, OpenRouter) or person.
 
 Most of these jobs now run in one-job VMs of the `ci-fleet-plurx-light-v1`
 label class, in the same image, without the swap option. A VM cannot reach
-npm or PyPI, so TypeScript and NumPy come from the image, and the preflights
-take the formal toolchain from the forge's package cache.
+npm or PyPI, so TypeScript and NumPy come from the image.
 
 The pinned digest was published from the current `ci` stage by `ci-image.yml`
 run 19525 on 2026-12-23, and its probe passed.
@@ -39,7 +38,8 @@ required to run every preflight test.
 
 ## What a general job is now
 
-Each job carries the block the shards carry, byte for byte:
+A job still on a `general` runner carries this block. A light-class job has the
+class's label and one of its container sizes instead; the rest is the same.
 
 ```yaml
     runs-on: [self-hosted, Linux, X64, lab, general]
