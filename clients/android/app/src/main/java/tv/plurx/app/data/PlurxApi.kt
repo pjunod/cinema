@@ -268,7 +268,7 @@ interface PlurxApi {
     @POST("binge/episodes/{id}/skip")
     suspend fun bingeSkip(@Path("id") episodeId: Long)
 
-    /** Takes a skip back here only; Curator keeps it skipped. */
+    /** Takes a skip back; Curator is told, and the episode waits for them again. */
     @DELETE("binge/episodes/{id}/skip")
     suspend fun bingeUnskip(@Path("id") episodeId: Long)
 
