@@ -274,6 +274,29 @@ fn a_record_whose_version_and_filesystem_disagree_is_refused() {
     }
 }
 
+/// Nothing is replaced or cleaned up before the journal proves the binding.
+#[cfg(unix)]
+#[test]
+fn a_foreign_journal_leaves_a_version_1_record_and_leftovers_untouched() {
+    use std::os::unix::fs::PermissionsExt;
+    let installed = Installed::new();
+    rewrite_identity(&installed.custody, as_version_1);
+    let path = installed.custody.join("installation.json");
+    let mut witness: serde_json::Value =
+        serde_json::from_slice(&installed.record()).expect("record json");
+    witness["journal_id"] = Uuid::new_v4().to_string().into();
+    std::fs::write(&path, serde_json::to_vec(&witness).expect("encode")).expect("rewrite");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("private");
+    let pending = installed
+        .custody
+        .join(format!("installation-{}.pending", Uuid::new_v4()));
+    drop(secure_file(&pending, true).expect("pending"));
+    let before = installed.record();
+    installed.open().err().expect("another journal");
+    assert_eq!(installed.record(), before);
+    assert!(pending.exists());
+}
+
 #[cfg(unix)]
 #[test]
 fn a_crash_while_replacing_the_record_does_not_block_the_next_open() {

@@ -146,19 +146,28 @@ fn publish(
     witness: &Witness,
     initial: bool,
 ) -> Result<(), CustodyError> {
+    let encoded = codec::encode(witness)?;
     let pending = directory.join(format!("installation-{}.pending", Uuid::new_v4()));
     let mut file = secure_file(&pending, true)?;
-    file.write_all(codec::encode(witness)?.as_bytes())?;
-    sync(&file)?;
     let destination = directory.join("installation.json");
-    if initial {
-        // Atomic no-clobber publication. Incomplete crash leftovers are preserved
-        // on reopen; they never authorize an empty replacement journal.
-        std::fs::hard_link(&pending, &destination)?;
-        std::fs::remove_file(&pending)?;
-    } else {
-        std::fs::rename(&pending, &destination)?;
+    let published = (|| -> Result<(), CustodyError> {
+        file.write_all(encoded.as_bytes())?;
+        sync(&file)?;
+        if initial {
+            // Atomic no-clobber publication. Incomplete crash leftovers are preserved
+            // on reopen; they never authorize an empty replacement journal.
+            std::fs::hard_link(&pending, &destination)?;
+            std::fs::remove_file(&pending)?;
+        } else {
+            std::fs::rename(&pending, &destination)?;
+        }
+        Ok(())
+    })();
+    if published.is_err() {
+        // A full disk must not gain one unpublished file per restart.
+        let _ = std::fs::remove_file(&pending);
     }
+    published?;
     sync(parent)
 }
 
@@ -287,8 +296,9 @@ fn xfs_uuid(directory: &File) -> Option<Uuid> {
     Uuid::from_slice(&geometry.0[64..80]).ok()
 }
 
-/// An unpublished record that a crash inside `publish` left behind. It has no
-/// authority beside a published `installation.json`.
+/// A replacement record that a crash inside `publish` left unpublished. It has
+/// no authority beside a published `installation.json`; without one, `open`
+/// still refuses the directory.
 #[cfg(unix)]
 fn is_pending_witness(name: &std::ffi::OsStr) -> bool {
     name.to_str()
@@ -625,17 +635,28 @@ impl Storage {
                 return Err(codec::invalid());
             }
         }
-        // Everything above verified this installation. A version 1 identity is
+        // Everything above verified this installation, so an unpublished
+        // replacement from an earlier start is only a leftover.
+        for name in names.iter().filter(|name| is_pending_witness(name)) {
+            std::fs::remove_file(path.join(name))?;
+        }
+        if witness.storage_identity.version < storage_identity.version
+            && witness.storage_identity.device != storage_identity.device
+        {
+            tracing::warn!(
+                recorded_device = witness.storage_identity.device,
+                device = storage_identity.device,
+                filesystem = storage_identity.filesystem.as_deref(),
+                "resource custody: the data disk has another device number and the old record names no filesystem; accepted on path and inode"
+            );
+        }
+        // A version 1 identity is
         // replaced now, while the directory is known, so that every later open
         // can also prove the filesystem.
         if installing || witness.storage_identity.version < storage_identity.version {
             witness.state = "ready".into();
             witness.storage_identity = storage_identity;
             publish(&path, &directory, &witness, false)?;
-        }
-        for name in names.iter().filter(|name| is_pending_witness(name)) {
-            std::fs::remove_file(path.join(name))?;
-            sync(&directory)?;
         }
         let guard = UnixGuard {
             path,

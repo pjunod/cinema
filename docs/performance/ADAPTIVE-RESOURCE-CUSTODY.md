@@ -385,16 +385,18 @@ On Linux the identity is now version 2 and names the filesystem: `ext:`, `btrfs:
 and `zfs:` with the `statfs` filesystem ID, `xfs:` with the UUID, because XFS puts
 its device number in that ID. A version 1 identity, which names no filesystem, is
 accepted on platform, path and inode, and replaced with version 2 at the next
-start. Until then, a copy on another filesystem that got the same path and inode
-number is not detected. macOS keeps version 1.
+start, with a warning if the device number differs. That first start cannot detect
+a copy on another filesystem at the same path that kept the inode number, as a
+block clone, `zfs send` or `btrfs send` can. macOS keeps version 1.
 
 - A release from before this change refuses a version 2 witness ("invalid"), as it
   refuses a newer journal schema. Rolling back past it needs a newer build, not an
   edit of the file.
 - A filesystem whose own ID changes is another filesystem to this guard:
   `tune2fs -U`, `xfs_admin -U`, `btrfstune -u`, a btrfs snapshot put in place of
-  the subvolume, or a cloned btrfs disk mounted beside its original. Restore the
-  ID, or keep the original disk.
+  the subvolume, or a cloned btrfs disk that is mounted while its original is (the
+  one mounted second gets a temporary ID, so the mount order decides). Restore the
+  ID, or keep the original disk. A filesystem with an all-zero ID is refused.
 - A crash while the witness is replaced leaves `installation-<uuid>.pending`. The
   next start removes it once the published witness is verified.
 
