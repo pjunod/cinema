@@ -3284,6 +3284,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-http/src/discovery.rs" = 3
 "crates/plurxd-http/src/http/analysis.rs" = 1
 "crates/plurxd-http/src/http/annotations.rs" = 1
+"crates/plurxd-http/src/http/audio_window.rs" = 1
 "crates/plurxd-http/src/http/auth.rs" = 1
 "crates/plurxd-http/src/http/browse.rs" = 1
 "crates/plurxd-http/src/http/chapter_thumbs.rs" = 1
@@ -5390,6 +5391,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # Fix Match bounds its initial provider enrichment while holding the two leases.
 "crates/plurxd-http/src/http/activity_starts/tests.rs" = 3
 "crates/plurxd-http/src/http/annotations.rs" = 1
+"crates/plurxd-http/src/http/audio_window.rs" = 1
+"crates/plurxd-http/src/http/audio_window_tests.rs" = 4
 "crates/plurxd-http/src/http/browse.rs" = 2
 "crates/plurxd-http/src/http/channel_subjects.rs" = 2
 "crates/plurxd-http/src/http/chapter_thumbs.rs" = 12
@@ -8099,6 +8102,7 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 "crates/plurx-core/src/scan/probe/dv_sample.rs" = 1
 "crates/plurxd-app/src/job_manager.rs" = 1
 "crates/plurxd-http/src/background_jobs/daemon_tests.rs" = 1
+"crates/plurxd-http/src/http/audio_window_tests.rs" = 2
 "crates/plurxd-http/src/http/chapter_thumbs.rs" = 3
 "crates/plurxd-http/src/http/cluster.rs" = 1
 "crates/plurxd-http/src/http/images.rs" = 1
@@ -8120,6 +8124,7 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 # its own tests; the production child runs under the bounded owner.
 # Promotion union: final count is measured after architectural conflict resolution.
 "crates/plurxd-http/src/telemetry/tests.rs" = 1
+"crates/plurxd-media-core/src/audio_window.rs" = 1
 "crates/plurxd-media-core/src/chapter_markers.rs" = 1
 "crates/plurxd-media-core/src/copy_analysis/gap_fill_tests.rs" = 2
 "crates/plurxd-media-core/src/copy_analysis/packet_work.rs" = 1
@@ -8335,6 +8340,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-http/src/discovery.rs" = 5
 "crates/plurxd-http/src/http/activity_controls/tests.rs" = 1
 "crates/plurxd-http/src/http/activity_starts/tests.rs" = 3
+"crates/plurxd-http/src/http/audio_window_tests.rs" = 2
 # Binge: lexical `.status(` matches are BingeClient::status, the Curator binge_status read. No process.
 "crates/plurxd-http/src/http/binge.rs" = 4
 "crates/plurxd-http/src/http/browse.rs" = 2

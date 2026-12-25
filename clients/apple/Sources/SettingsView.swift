@@ -585,6 +585,14 @@ struct SettingsView: View {
                 LabeledContent("App version", value: AppBuildInfo.current)
             }
             .settingsCategory(.about, selection: category)
+
+            // Still being built, so it sits under a Developer heading. It
+            // reports and measures; nothing here turns captions on or off.
+            Section("Developer") {
+                NavigationLink("On-device captions") { DeviceCaptionSettingsView() }
+                    .accessibilityIdentifier("settings-device-captions")
+            }
+            .settingsCategory(.about, selection: category)
         }
         #if os(tvOS)
         // The default Form picker pushes a choice list through the stack that
