@@ -3,8 +3,9 @@
 //!
 //! Neither route makes a picture. They read this node's set, else ask the
 //! other nodes for theirs and pass the answer through without keeping it, else
-//! say there is nothing. A file a viewer opened moves to the front of the idle
-//! sweep's list, and that is all a request can cause.
+//! say there is nothing. For a file a viewer opened without a complete set, one
+//! node is found to make it: one that is free, else this one, beside playback.
+//! It moves to the front of that node's sweep, and nobody waits for it.
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
@@ -22,7 +23,7 @@ use super::extract::AuthUser;
 use super::internal_media::authorize;
 use crate::cluster::calls::PeerAuthMode;
 use crate::cluster::{Cluster, Purpose};
-use crate::scrub_previews::{HeldSet, Manifest, ScrubPreviews, MAX_SHEET_BYTES};
+use crate::scrub_previews::{sweep, HeldSet, Manifest, ScrubPreviews, MAX_SHEET_BYTES};
 use crate::state::AppState;
 
 pub(crate) const PEER_PREFIX: &str = "/internal/media/scrub-previews/";
@@ -30,6 +31,10 @@ pub(crate) const PEER_PREFIX: &str = "/internal/media/scrub-previews/";
 /// one viewer's seek bar is concerned.
 const PEER_MANIFEST_WAIT: Duration = Duration::from_millis(1_500);
 const PEER_SHEET_WAIT: Duration = Duration::from_secs(4);
+/// One node's answer to whether it makes a set.
+const PEER_OFFER_WAIT: Duration = Duration::from_secs(2);
+/// The last part of the address that asks a node to make a set.
+const MAKE: &str = "make";
 const MAX_MANIFEST_BYTES: usize = 4 * 1024;
 /// A sheet's address names the file revision and the recipe, so its body never
 /// changes.
@@ -92,14 +97,18 @@ async fn best_manifest(state: &AppState, file: &MediaFile) -> Manifest {
     if !enabled(&state.applied).await {
         return nothing;
     }
-    let mut best = state
-        .scrub_previews
-        .held(file)
-        .await
-        .map(|held| held.manifest);
+    let held = state.scrub_previews.held(file).await;
+    let mut growing = match &held {
+        Some(held) if held.growing() => Growing::Here,
+        _ => Growing::Nowhere,
+    };
+    let mut best = held.map(|held| held.manifest);
     if !best.as_ref().is_some_and(Manifest::complete) {
         let generation = &nothing.generation;
-        for (_, held) in peer_sets(&state.cluster, &state.node_id, file.id, generation).await {
+        for (peer, held) in peer_sets(&state.cluster, &state.node_id, file.id, generation).await {
+            if held.growing() && growing == Growing::Nowhere {
+                growing = Growing::Peer(peer);
+            }
             if best
                 .as_ref()
                 .is_none_or(|best| held.manifest.ready_tiles > best.ready_tiles)
@@ -109,10 +118,118 @@ async fn best_manifest(state: &AppState, file: &MediaFile) -> Manifest {
         }
     }
     let best = best.unwrap_or(nothing);
-    if !best.complete() && file.video_codec.is_some() {
-        state.scrub_previews.want(file.id);
+    if !best.complete() && file.video_codec.is_some() && state.scrub_previews.may_place(file.id) {
+        let (state, file) = (state.clone(), file.clone());
+        tokio::spawn(async move { place(&state, &file, growing).await });
     }
     best
+}
+
+/// Find the node to make this file's set.
+async fn place(state: &AppState, file: &MediaFile, growing: Growing) {
+    let here = &state.scrub_previews;
+    let take_here = if sweep::is_worth_making(file) {
+        let free = async {
+            here.is_free_for(&state.transcode, file.id) && sweep::can_make_here(here, file).await
+        };
+        belongs_here(growing, free, |only| offer(state, file.id, only)).await
+    } else {
+        // The sweep knows when to look at it again.
+        true
+    };
+    if take_here {
+        here.want(file.id);
+    }
+}
+
+/// Which node is adding to the set already.
+#[derive(Debug, PartialEq, Eq)]
+enum Growing {
+    Nowhere,
+    Here,
+    Peer(String),
+}
+
+/// Whether this node makes the set, or another one took it. The node already
+/// adding to it keeps it. If that one refuses, no other would start while its
+/// set looks alive, so this node's sweep watches it and goes on if it stops.
+/// Else this node if it is free, else the first other that is, and at last
+/// this one beside its viewers.
+async fn belongs_here<F: std::future::Future<Output = bool>>(
+    growing: Growing,
+    free: impl std::future::Future<Output = bool>,
+    offer: impl Fn(Option<String>) -> F,
+) -> bool {
+    match growing {
+        Growing::Here => true,
+        Growing::Peer(peer) => !offer(Some(peer)).await,
+        Growing::Nowhere => free.await || !offer(None).await,
+    }
+}
+
+/// Ask other nodes one after the other, so at most one takes the file.
+async fn offer(state: &AppState, file_id: i64, only: Option<String>) -> bool {
+    let limit = tokio::time::Instant::now() + PEER_OFFER_WAIT;
+    let Ok(Ok(peers)) = tokio::time::timeout_at(
+        limit,
+        state.cluster.directory().peers(Purpose::MediaWorkers),
+    )
+    .await
+    else {
+        return false;
+    };
+    let transport = state.cluster.calls();
+    let path = format!("{PEER_PREFIX}{file_id}/{MAKE}");
+    for peer in peers.reachable() {
+        let Some(base) = peer.http_base.as_deref() else {
+            continue;
+        };
+        if peer.node_id == state.node_id || only.as_ref().is_some_and(|only| *only != peer.node_id)
+        {
+            continue;
+        }
+        let answer = transport
+            .request(
+                &peer.node_id,
+                base,
+                reqwest::Method::POST,
+                &path,
+                Vec::new(),
+                tokio::time::Instant::now() + PEER_OFFER_WAIT,
+                MAX_MANIFEST_BYTES,
+                PeerAuthMode::ExactRequest,
+            )
+            .await;
+        if answer.is_ok_and(|answer| answer.status == reqwest::StatusCode::ACCEPTED) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Another node's viewer opened this file. 202 when this node is free and
+/// starts on it, 409 when it has something else to do.
+pub(crate) async fn peer_make(
+    State(state): State<AppState>,
+    Path(file_id): Path<i64>,
+    headers: HeaderMap,
+) -> Result<StatusCode, StatusCode> {
+    let path = format!("{PEER_PREFIX}{file_id}/{MAKE}");
+    authorize(&state, &headers, "POST", &path, &[]).await?;
+    let file = peer_file(&state, file_id).await?;
+    Ok(take(&state, &file).await)
+}
+
+async fn take(state: &AppState, file: &MediaFile) -> StatusCode {
+    let here = &state.scrub_previews;
+    if !sweep::is_worth_making(file)
+        || !here.is_free_for(&state.transcode, file.id)
+        || !sweep::can_make_here(here, file).await
+    {
+        return StatusCode::CONFLICT;
+    }
+    here.want(file.id);
+    StatusCode::ACCEPTED
 }
 
 pub(crate) async fn sheet_for_file(
@@ -270,6 +387,14 @@ async fn peer_sets(
         |(_, held)| held.manifest.complete(),
     )
     .await
+}
+
+/// `POST {PEER_PREFIX}{file_id}/make`, which a learner answers too: its sweep
+/// runs like any other node's.
+pub(crate) fn peer_make_eligible(path: &str) -> bool {
+    path.strip_prefix(PEER_PREFIX)
+        .and_then(|rest| rest.strip_suffix(MAKE)?.strip_suffix('/'))
+        .is_some_and(|id| id.parse::<i64>().is_ok_and(|id| id > 0))
 }
 
 /// `PEER_PREFIX` followed by exactly a file, or a file, generation and sheet.

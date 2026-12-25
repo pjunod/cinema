@@ -1742,6 +1742,7 @@ web-unit-check: ## Run every Node web and playback test (no browser)
 	@node tests/web/layout-containment.test.js
 	@node tests/web/calm-library.test.js
 	@node tests/web/page-read-budget.test.js
+	@node --test tests/web/curation-tags.test.js
 	@node --test tests/web/media-preparation.test.js
 	@node --test tests/web/binge-model.test.js tests/web/binge-strip.test.js tests/web/up-next.test.js
 	@node tests/web/theme-family.test.js

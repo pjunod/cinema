@@ -175,6 +175,10 @@ struct PermitState {
     /// The current disposable read's yield request. Its original permit still
     /// owns the capacity; waiting starts hold only a weak reference here.
     disposable_background: Weak<DisposableBackground>,
+    /// When a stream was last refused capacity while a companion held some.
+    /// Not every stream queues, and one that asks once and goes away would
+    /// otherwise never be noticed by the companion in its way.
+    refused_beside_companion: Option<std::time::Instant>,
     /// Capacity a predecessor handed to its own viewer's prepared successor.
     /// Created before the predecessor's permit is released, so between that
     /// reap and the successor's retry no other start can take it; only the
@@ -249,6 +253,20 @@ impl PermitState {
     fn preempting_background_active(&self) -> bool {
         self.hardware_background > self.hardware_companion
             || self.software_background_permits > self.software_companion_permits
+    }
+
+    /// A successor runs beside a companion on the same terms as a live start,
+    /// and crosses neither a live waiter nor other background work.
+    fn speculative_blocked(&self) -> bool {
+        self.live_waiting > 0 || self.preempting_background_active()
+    }
+
+    fn note_refusal(&mut self, priority: Priority) {
+        if matches!(priority, Priority::Live | Priority::Speculative)
+            && (self.hardware_companion > 0 || self.software_companion_permits > 0)
+        {
+            self.refused_beside_companion = Some(std::time::Instant::now());
+        }
     }
 
     fn take_hardware(&mut self, priority: Priority) {
@@ -361,6 +379,8 @@ pub struct PoolSnapshot {
     pub software_used: usize,
     pub live_waiting: usize,
     pub background_active: bool,
+    /// Background work other than a companion, which a start must wait out.
+    pub preempting_background_active: bool,
     /// Unclaimed handoff reservations (counted in the used figures above).
     pub reservations: usize,
     /// Foreground-helper threads granted over budget (counted in
@@ -489,6 +509,17 @@ impl SwPool {
     /// session is over budget, and refusing all of them would turn the budget
     /// into a ban; one saturating session is the best that box can do.
     fn try_take(&self, budget: usize, weight: usize, priority: Priority) -> Option<SwPermit> {
+        let taken = self.try_take_once(budget, weight, priority);
+        if taken.is_none() {
+            self.permits
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .note_refusal(priority);
+        }
+        taken
+    }
+
+    fn try_take_once(&self, budget: usize, weight: usize, priority: Priority) -> Option<SwPermit> {
         let mut permits = self
             .permits
             .lock()
@@ -508,9 +539,7 @@ impl SwPool {
                 return None;
             }
             Priority::Companion if permits.companion_blocked() => return None,
-            Priority::Speculative if permits.live_waiting > 0 || permits.background_active() => {
-                return None;
-            }
+            Priority::Speculative if permits.speculative_blocked() => return None,
             _ => {}
         }
         let used = permits.software_used();
@@ -1365,6 +1394,22 @@ impl Admissions {
         priority: Priority,
         claim: Option<u64>,
     ) -> Option<Vec<TranscodePermit>> {
+        let admitted =
+            self.admit_bundles_once(hardware_max, software_budget, estimates, priority, claim);
+        if admitted.is_none() {
+            self.note_refusal(priority);
+        }
+        admitted
+    }
+
+    fn admit_bundles_once(
+        &self,
+        hardware_max: usize,
+        software_budget: usize,
+        estimates: &[TranscodeResourceEstimate],
+        priority: Priority,
+        claim: Option<u64>,
+    ) -> Option<Vec<TranscodePermit>> {
         if estimates.is_empty() || estimates.len() > 3 {
             return None;
         }
@@ -1406,7 +1451,8 @@ impl Admissions {
             }
             Priority::Companion if permits.companion_blocked() => return None,
             Priority::Speculative
-                if (permits.live_waiting > 0 && claim.is_none()) || permits.background_active() =>
+                if (permits.live_waiting > 0 && claim.is_none())
+                    || permits.preempting_background_active() =>
             {
                 return None;
             }
@@ -1505,6 +1551,29 @@ impl Admissions {
         retained: &[Option<RetainedTranscodePermit<'_>>],
         priority: Priority,
     ) -> Option<(u64, Vec<TranscodePermit>)> {
+        let admitted = self.admit_family_once(
+            hardware_max,
+            software_budget,
+            estimates,
+            deferred,
+            retained,
+            priority,
+        );
+        if admitted.is_none() {
+            self.note_refusal(priority);
+        }
+        admitted
+    }
+
+    fn admit_family_once(
+        &self,
+        hardware_max: usize,
+        software_budget: usize,
+        estimates: &[TranscodeResourceEstimate],
+        deferred: &[TranscodeResourceEstimate],
+        retained: &[Option<RetainedTranscodePermit<'_>>],
+        priority: Priority,
+    ) -> Option<(u64, Vec<TranscodePermit>)> {
         if estimates.is_empty()
             || estimates.len() != retained.len()
             || estimates
@@ -1536,12 +1605,8 @@ impl Admissions {
             return None;
         }
         permits.prune();
-        // A live family fits beside companion work; see `Priority::Companion`.
-        if if priority == Priority::Live {
-            permits.preempting_background_active()
-        } else {
-            permits.background_active()
-        } {
+        // A family fits beside companion work; see `Priority::Companion`.
+        if permits.preempting_background_active() {
             return None;
         }
         let mut family_id = None;
@@ -1847,6 +1912,23 @@ impl Admissions {
             .background_active()
     }
 
+    /// Whether a stream was refused capacity within `window` while companion
+    /// work held some. Work nobody waits for leaves on it and stays away.
+    pub fn refused_beside_companion_within(&self, window: std::time::Duration) -> bool {
+        self.permits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .refused_beside_companion
+            .is_some_and(|at| at.elapsed() < window)
+    }
+
+    fn note_refusal(&self, priority: Priority) {
+        self.permits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .note_refusal(priority);
+    }
+
     /// Does background work hold a permit a live start would have to wait
     /// out? Companion work does not count: it runs beside a live start that
     /// fits and yields to one that waits.
@@ -1903,6 +1985,7 @@ impl Admissions {
             software_used: permits.software_used(),
             live_waiting: permits.live_waiting,
             background_active: permits.background_active(),
+            preempting_background_active: permits.preempting_background_active(),
             reservations: permits.live_reservations(None).count(),
             helper_headroom: permits.software_helper_headroom,
         }
@@ -1923,14 +2006,18 @@ impl Admissions {
         wanted: &TranscodeResourceEstimate,
         released: &TranscodeResourceEstimate,
     ) -> bool {
-        let permits = self
+        let mut permits = self
             .permits
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if permits.live_waiting > 0 || permits.background_active() {
+        if permits.speculative_blocked() {
             return false;
         }
-        fits_after_release(&permits, hardware_max, software_budget, wanted, released)
+        let fits = fits_after_release(&permits, hardware_max, software_budget, wanted, released);
+        if !fits {
+            permits.note_refusal(Priority::Speculative);
+        }
+        fits
     }
 
     /// Would a queued live start for `wanted` be granted if a permit sized
@@ -2012,6 +2099,14 @@ impl Admissions {
     /// live permit remains. Live callers wait while background owns either
     /// pool, even if this hardware counter has numerical headroom.
     pub fn try_acquire(&self, max: usize, priority: Priority) -> Option<HwSlot> {
+        let slot = self.acquire_once(max, priority);
+        if slot.is_none() {
+            self.note_refusal(priority);
+        }
+        slot
+    }
+
+    fn acquire_once(&self, max: usize, priority: Priority) -> Option<HwSlot> {
         let mut permits = self
             .permits
             .lock()
@@ -2029,9 +2124,7 @@ impl Admissions {
                 return None;
             }
             Priority::Companion if permits.companion_blocked() => return None,
-            Priority::Speculative if permits.live_waiting > 0 || permits.background_active() => {
-                return None;
-            }
+            Priority::Speculative if permits.speculative_blocked() => return None,
             _ => {}
         }
         if permits.hardware_used() >= max {
@@ -3156,6 +3249,7 @@ mod tests {
                 software_used: 0,
                 live_waiting: 0,
                 background_active: false,
+                preempting_background_active: false,
                 reservations: 0,
                 helper_headroom: 0,
             }
@@ -3858,6 +3952,82 @@ mod tests {
             "preparation may try again after foreground demand settles",
         );
         drop(live);
+    }
+
+    #[test]
+    fn a_family_refused_with_its_deferred_roles_is_remembered_beside_a_companion() {
+        let window = std::time::Duration::from_secs(60);
+        let admissions = Admissions::new();
+        let threads = |cpu_threads| TranscodeResourceEstimate {
+            hardware_slot: false,
+            cpu_threads,
+            decoder_threads: None,
+        };
+        let _companion = admissions
+            .try_admit_bundle(0, 4, &threads(1), Priority::Companion)
+            .expect("spare capacity");
+        assert!(!admissions.refused_beside_companion_within(window));
+        // The held role fits; the whole shape would need the pool to itself.
+        assert!(admissions
+            .try_admit_family_with_ceiling(
+                0,
+                4,
+                &[threads(3)],
+                &[threads(3)],
+                &[None],
+                Priority::Live
+            )
+            .is_none());
+        assert!(admissions.refused_beside_companion_within(window));
+    }
+
+    #[test]
+    fn a_successor_runs_beside_a_companion_and_a_refused_stream_is_remembered() {
+        let window = std::time::Duration::from_secs(60);
+        let admissions = Admissions::new();
+        let threads = |cpu_threads| TranscodeResourceEstimate {
+            hardware_slot: false,
+            cpu_threads,
+            decoder_threads: None,
+        };
+        // Refused with no companion about: nobody has to leave.
+        let full = admissions.try_admit_software(4, 4, Priority::Live);
+        assert!(admissions
+            .try_admit_bundle(0, 4, &threads(1), Priority::Live)
+            .is_none());
+        assert!(!admissions.refused_beside_companion_within(window));
+        drop(full);
+        let companion = admissions
+            .try_admit_bundle(0, 4, &threads(1), Priority::Companion)
+            .expect("spare capacity");
+        let successor = admissions.try_admit_bundle(0, 4, &threads(3), Priority::Speculative);
+        assert!(successor.is_some(), "it fits beside the companion");
+        assert!(admissions.speculative_fits_after_release(0, 4, &threads(3), &threads(3)));
+        assert!(!admissions.refused_beside_companion_within(window));
+        drop(successor);
+        for priority in [Priority::Live, Priority::Speculative] {
+            admissions
+                .permits
+                .lock()
+                .expect("permits")
+                .refused_beside_companion = None;
+            assert!(admissions
+                .try_admit_bundle(0, 4, &threads(4), priority)
+                .is_none());
+            assert!(
+                admissions.refused_beside_companion_within(window),
+                "asked once and gone, {priority:?}"
+            );
+        }
+        drop(companion);
+        let background = admissions.try_admit_software(4, 1, Priority::Background);
+        assert!(
+            admissions
+                .try_admit_bundle(0, 4, &threads(1), Priority::Speculative)
+                .is_none(),
+            "other background work still goes first"
+        );
+        drop(background);
     }
 
     /// The preemption protocol, both halves. A queuing live start is the signal

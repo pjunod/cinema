@@ -1665,6 +1665,7 @@ fn learner_route_matrix_admits_only_bounded_reads_and_node_local_media() {
         (Method::GET, "/internal/media/subtitle-source/7/2/webvtt"),
         // Scrub previews: the peer reads, and the two viewer reads.
         (Method::GET, "/internal/media/scrub-previews/7"),
+        (Method::POST, "/internal/media/scrub-previews/7/make"),
         (
             Method::GET,
             "/internal/media/scrub-previews/7/00112233aabbccdd/0",
@@ -1683,6 +1684,10 @@ fn learner_route_matrix_admits_only_bounded_reads_and_node_local_media() {
     }
     for (method, path) in [
         (Method::POST, "/api/v1/files/8/dv/active-area.json"),
+        (Method::POST, "/internal/media/scrub-previews/7"),
+        (Method::GET, "/internal/media/scrub-previews/7/make"),
+        (Method::POST, "/internal/media/scrub-previews/0/make"),
+        (Method::POST, "/internal/media/scrub-previews/7/8/make"),
         (Method::GET, "/api/v1/files/8/dv"),
         (Method::GET, "/api/v1/files/8/dv/active-area"),
         (Method::GET, "/api/v1/files/8/dv/active-area.json/extra"),
@@ -28329,7 +28334,8 @@ async fn tags_filter_the_grid_drive_search_and_fill_home_rows() {
         post(
             &format!("/api/v1/tags/{tag}/items"),
             Some(&admin),
-            json!({"add": [seed.movie]}),
+            // The web UI sends exact text; other clients send numbers.
+            json!({"add": [seed.movie.to_string()]}),
         ),
     )
     .await;
@@ -28549,6 +28555,22 @@ async fn tagged_video_inside_a_folder_appears_in_its_reordered_home_row() {
     let (status, tags) = call(&app, put(&path, Some(&admin), json!({"tag_ids": [tag]}))).await;
     assert_eq!(status, StatusCode::OK, "{tags}");
     assert_eq!(tags["tags"][0]["id"], tag, "{tags}");
+    // Its photo sibling is refused, not silently skipped; the folder is taggable.
+    let path = format!("/api/v1/items/{}/tags", seed.photo);
+    let (status, body) = call(&app, put(&path, Some(&admin), json!({"tag_ids": [tag]}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    // An edit answers with the tag's current count.
+    let (status, edited) = call(
+        &app,
+        patch(
+            &format!("/api/v1/tags/{tag}"),
+            Some(&admin),
+            json!({"color": "blue"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{edited}");
+    assert_eq!(edited["item_count"], 1, "{edited}");
 
     let (status, grid) = call(
         &app,
