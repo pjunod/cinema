@@ -1630,6 +1630,18 @@ class CiCacheContractCase(unittest.TestCase):
                     else:
                         self.assertEqual(outputs["compiler_cache_gb"], expected)
 
+    def test_the_compiler_cache_server_outlives_a_long_test_run(self) -> None:
+        # sccache exits after ten idle minutes by default. A development
+        # check often tests for longer than that after its build, and the
+        # closing step then has no server to report the job's hit counts.
+        workflow = (ROOT / ".forgejo/workflows/compile.yml").read_text()
+        start = workflow.index('socket="$RUNNER_TEMP/plurx-sccache.sock"')
+        launched = workflow.index('"$dir/sccache" --start-server', start)
+        self.assertIn("SCCACHE_IDLE_TIMEOUT=0", workflow[start:launched])
+        # A client that has to start the server again must start it the same way.
+        exported = workflow[launched : workflow.index('>> "$GITHUB_ENV"', launched)]
+        self.assertIn('echo "SCCACHE_IDLE_TIMEOUT=0"', exported)
+
     def test_a_large_firecracker_disk_sets_room_aside_for_the_compiler_cache(self):
         gib = 1024 * 1024
         # Sizes in GiB. `old` lanes are listed oldest first; `compile` is the
