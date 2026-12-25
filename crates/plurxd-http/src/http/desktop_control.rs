@@ -656,6 +656,10 @@ fn drain_blocker(
                 (counts.legacy_software_threads, "software encoder threads"),
                 (counts.legacy_live_waiters, "queued playback starts"),
                 (counts.legacy_reservations, "encoder reservations"),
+                (
+                    counts.live_tv_unreaped_processes,
+                    "ended live TV processes still stopping",
+                ),
             ] {
                 if count != 0 {
                     blockers.push(format!("{count} {name}"));

@@ -90,6 +90,17 @@ use super::*;
 /// happens, not on how quickly.
 const LIVE_TV_TEST_HANG_GUARD: Duration = Duration::from_secs(60);
 
+/// Wait for an event some other task causes.
+async fn eventually(what: &str, happened: impl Fn() -> bool) {
+    tokio::time::timeout(LIVE_TV_TEST_HANG_GUARD, async {
+        while !happened() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("never happened: {what}"));
+}
+
 async fn serve_once(response: Vec<u8>) -> (reqwest::Url, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -4842,6 +4853,29 @@ async fn run_session_to_its_end(manager: &Arc<LiveTvManager>, session: &Arc<Live
     .await;
 }
 
+/// An FFmpeg stand-in that outlives the test unless it is killed.
+fn sleeping_child() -> (tokio::process::Child, crate::process_control::ChildJob) {
+    let mut command = tokio::process::Command::new("sleep");
+    command.arg("60");
+    crate::process_control::spawn_job_owned(
+        &mut command,
+        crate::process_control::ChildWork::realtime("Live TV test child"),
+    )
+    .expect("child")
+}
+
+/// Let the kernel confirm every withheld exit, and settle the orphans.
+async fn confirm_orphans(manager: &LiveTvManager) {
+    manager.withhold_reaps.store(false, Ordering::Release);
+    manager
+        .drain_orphans(
+            |_| true,
+            tokio::time::Instant::now() + LIVE_TV_TEST_HANG_GUARD,
+        )
+        .await
+        .expect("orphans settled");
+}
+
 fn orphan_gauges(manager: &LiveTvManager) -> (u64, u64) {
     (
         manager.metrics.orphans[0].load(Ordering::Acquire),
@@ -4885,13 +4919,7 @@ async fn a_failed_cleanup_retires_the_session_and_keeps_the_child_until_reaped()
         admitted_threads > idle_threads,
         "the fixture admission holds threads"
     );
-    let mut command = tokio::process::Command::new("sleep");
-    command.arg("30");
-    let (child, job) = crate::process_control::spawn_job_owned(
-        &mut command,
-        crate::process_control::ChildWork::realtime("Live TV test child"),
-    )
-    .expect("child");
+    let (child, job) = sleeping_child();
     let pid = child.id().expect("child pid");
     *session.process.lock().await = Some(LiveTvProcess {
         child,
@@ -4971,6 +4999,65 @@ async fn a_failed_cleanup_retires_the_session_and_keeps_the_child_until_reaped()
             .expect("drain after reap"),
         0
     );
+}
+
+/// A copied picture holds no encoder permit, so an FFmpeg whose exit is not
+/// confirmed shows in no pool once its session has left the registry. The
+/// drain reads `activities`, then `unreaped_processes`: stopped between the
+/// handover and the retirement, both show it, and afterwards the second still
+/// does until the reap, so no instant lies between them.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unconfirmed_copy_process_is_counted_from_before_its_session_leaves_until_the_reap() {
+    let root = crate::test_tempdir().expect("orphan root");
+    let (manager, transcode) = test_manager_and_transcode(root.path(), SystemInfo::default());
+    let session = test_session(manager.scratch_root.join("live-tv-copy-orphan"), 1);
+    tokio::fs::create_dir_all(&session.directory)
+        .await
+        .expect("session scratch");
+    let idle_threads = transcode.test_software_threads_in_use();
+    let (child, job) = sleeping_child();
+    *session.process.lock().await = Some(LiveTvProcess {
+        child,
+        sink: None,
+        _job: job,
+        _admission: None,
+        stderr: None,
+    });
+    manager.withhold_reaps.store(true, Ordering::Release);
+    manager.hold_orphan_retirement.send_replace(true);
+    assert_eq!(manager.unreaped_processes(), 0);
+
+    let observed = async {
+        eventually("the unconfirmed process reaches the orphan owner", || {
+            manager.unreaped_processes() > 0
+        })
+        .await;
+        let listed = manager.activities().len();
+        manager.hold_orphan_retirement.send_replace(false);
+        listed
+    };
+    let (listed, ()) = tokio::join!(observed, run_session_to_its_end(&manager, &session));
+    assert_eq!(
+        listed, 1,
+        "the orphan is counted while its session is still listed"
+    );
+    assert!(manager.activities().is_empty(), "the session left");
+    assert_eq!(
+        transcode.test_software_threads_in_use(),
+        idle_threads,
+        "no pool shows a copy session"
+    );
+    assert_eq!(manager.unreaped_processes(), 1);
+    manager.retry_orphans().await;
+    assert_eq!(
+        manager.unreaped_processes(),
+        1,
+        "a retry without a confirmed exit changes nothing"
+    );
+
+    confirm_orphans(&manager).await;
+    assert_eq!(manager.unreaped_processes(), 0);
 }
 
 /// The scratch half of the same handoff: the directory could not be

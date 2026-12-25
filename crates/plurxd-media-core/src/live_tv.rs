@@ -4039,6 +4039,10 @@ pub struct LiveTvManager {
     /// the orphan owner's `try_wait` sees the child as still running.
     #[cfg(test)]
     withhold_reaps: AtomicBool,
+    /// Test seam: while `true`, a session whose cleanup failed waits between
+    /// handing its process to the orphan owner and leaving the registry.
+    #[cfg(test)]
+    hold_orphan_retirement: tokio::sync::watch::Sender<bool>,
     /// Test seam: every scratch inventory scan started from now on hangs, as
     /// a `stat` on a stalled mount does.
     #[cfg(test)]
@@ -4137,6 +4141,8 @@ impl LiveTvManager {
             fail_settings_reads: AtomicBool::new(false),
             #[cfg(test)]
             withhold_reaps: AtomicBool::new(false),
+            #[cfg(test)]
+            hold_orphan_retirement: tokio::sync::watch::channel(false).0,
             #[cfg(test)]
             hang_scratch_scans: AtomicBool::new(false),
             #[cfg(test)]
@@ -5503,6 +5509,21 @@ impl LiveTvManager {
     #[cfg(not(test))]
     fn reap_withheld(&self) -> bool {
         false
+    }
+
+    /// Ended sessions whose FFmpeg exit is still unconfirmed, for a restart
+    /// drain. A copy or audio-only one holds no encoder permit, so this is the
+    /// only place it still shows. An orphan is counted before its session
+    /// leaves the registry: read `activities` first, then this.
+    pub fn unreaped_processes(&self) -> usize {
+        usize::try_from(self.metrics.orphans[0].load(Ordering::Acquire)).unwrap_or(usize::MAX)
+    }
+
+    /// Publish the orphan counts a caller outside this crate wants to see.
+    #[cfg(feature = "test-support")]
+    pub fn test_set_orphans(&self, processes: u64, scratch: u64) {
+        self.metrics.orphans[0].store(processes, Ordering::Release);
+        self.metrics.orphans[1].store(scratch, Ordering::Release);
     }
 
     /// Take over what a session's failed cleanup left: its process, if the
@@ -7612,6 +7633,12 @@ async fn run_live_session(
                 #[cfg(target_os = "linux")]
                 protection.take(),
             )
+            .await;
+        #[cfg(test)]
+        let _ = manager
+            .hold_orphan_retirement
+            .subscribe()
+            .wait_for(|held| !held)
             .await;
     }
     #[cfg(target_os = "linux")]
