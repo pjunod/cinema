@@ -4141,6 +4141,24 @@ fn a_replica_missing_part_of_the_membership_schema_is_not_ready_for_a_heartbeat(
         .expect_err("the first heartbeat's own read fails on this replica");
 }
 
+/// 2026-12-25: a binary with a new membership table was deployed to voters of
+/// a running cluster. Before it installs anything, each waited for its replica
+/// to hold that table, which no voter had created, and never started.
+#[test]
+fn a_replica_is_not_asked_for_schema_the_cluster_has_not_installed() {
+    let holds = super::replica_holds_the_cluster_schema;
+    // After this node installed the schema: only a complete replica is ready.
+    assert!(holds(Some(0), 0));
+    assert!(!holds(Some(1), 0));
+    // Before it installs: the cluster lacks the binary's one new table, and a
+    // replica lacking exactly that has caught up.
+    assert!(holds(Some(1), 1));
+    // Still replaying an older table as well: not yet.
+    assert!(!holds(Some(2), 1));
+    // No answer from the replica is never readiness.
+    assert!(!holds(None, 1));
+}
+
 #[test]
 fn maintenance_is_replicated_and_rollout_gated() {
     assert!(MEMBERSHIP_SCHEMA.iter().any(|statement| {

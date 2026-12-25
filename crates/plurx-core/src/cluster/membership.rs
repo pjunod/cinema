@@ -1141,6 +1141,12 @@ fn missing_membership_schema_sql() -> String {
     format!("SELECT {} AS count", terms.join(" + "))
 }
 
+/// Whether a replica lacking `missing` tables and columns has everything the
+/// cluster has, when the cluster itself lacks `cluster_lacks` of them.
+fn replica_holds_the_cluster_schema(missing: Option<i64>, cluster_lacks: i64) -> bool {
+    missing.is_some_and(|missing| missing <= cluster_lacks)
+}
+
 /// The membership schema a voter installs at boot, for offline restore
 /// fixtures that need the production tables and triggers without a cluster.
 #[cfg(test)]
@@ -5526,7 +5532,7 @@ impl MembershipManager {
         let applied = inner.local_metrics.current().ok_or_else(|| {
             MembershipError::Internal("clock observation lacks applied membership".into())
         })?;
-        if applied.members.len() == 1
+        let cluster_lacks = if applied.members.len() == 1
             && applied.voters.len() == 1
             && applied.local_node == inner.identity.raft_id
             && applied.voters.contains(&inner.identity.raft_id)
@@ -5555,13 +5561,22 @@ impl MembershipManager {
                     ClockRefusal::GenerationChanged,
                 ));
             }
+            0
         } else {
             manager.require_membership_schema().await?;
-        }
+            // Nothing was installed on this path: a voter of an existing
+            // cluster installs what its binary adds only after clock
+            // observation. Its replica can be asked to hold what the cluster
+            // holds, not a table no voter has created yet. Waiting for that
+            // one stopped every voter upgraded onto a binary with a new
+            // membership table (2026-12-25).
+            manager.cluster_missing_membership_schema().await?
+        };
         manager
             .wait_for_local_membership_schema(
                 inner,
                 tokio::time::Instant::now() + HEARTBEAT_INTERVAL,
+                cluster_lacks,
             )
             .await?;
         manager.require_clock_observation_identity().await?;
@@ -5681,7 +5696,7 @@ impl MembershipManager {
             // idempotent reconciliation, not a new acquisition to regate.
             self.backfill_removed_job_owner_fences().await?;
         }
-        self.wait_for_local_membership_schema(inner, original.deadline)
+        self.wait_for_local_membership_schema(inner, original.deadline, 0)
             .await?;
         self.commit_heartbeat_admitted(inner, Some(original))
             .await?;
@@ -5829,6 +5844,7 @@ impl MembershipManager {
             self.wait_for_local_membership_schema(
                 inner,
                 tokio::time::Instant::now() + HEARTBEAT_INTERVAL,
+                0,
             )
             .await?;
         } else {
@@ -5868,10 +5884,17 @@ impl MembershipManager {
     /// read before its own replica had the table, and startup failed with
     /// `no such table: cluster_node_maintenance`. A replica that already has
     /// the schema passes on the first read, however far behind it is.
+    ///
+    /// `cluster_lacks` is how many of those tables and columns the cluster
+    /// itself does not have yet: zero after this node installed the schema,
+    /// [`Self::cluster_missing_membership_schema`] where it has not. A replica
+    /// is a prefix of the cluster's log, so it lacks at least what the cluster
+    /// lacks, and lacking no more means it has caught up.
     async fn wait_for_local_membership_schema(
         &self,
         inner: &ReplicatedMembership,
         deadline: tokio::time::Instant,
+        cluster_lacks: i64,
     ) -> Result<(), MembershipError> {
         let sql = missing_membership_schema_sql();
         let mut metrics = inner.local_metrics.clone();
@@ -5889,7 +5912,7 @@ impl MembershipManager {
                 .await?
                 .first()
                 .map(|row| row.count);
-            if missing == Some(0) {
+            if replica_holds_the_cluster_schema(missing, cluster_lacks) {
                 return Ok(());
             }
             let applied = tokio::time::timeout_at(deadline, async {
@@ -5908,6 +5931,22 @@ impl MembershipManager {
                 ));
             }
         }
+    }
+
+    /// How many membership tables and additive columns the cluster has not
+    /// installed: what this binary adds and no voter running it has created.
+    async fn cluster_missing_membership_schema(&self) -> Result<i64, MembershipError> {
+        let inner = self.replicated_inner()?;
+        let rows = inner
+            .client
+            // authority: the cluster's schema, which a lagging replica cannot answer for.
+            .query_consistent_map::<CountRow, _>(
+                "cluster_missing_membership_schema",
+                missing_membership_schema_sql(),
+                params!(),
+            )
+            .await?;
+        Ok(rows.first().map_or(0, |row| row.count))
     }
 
     async fn require_membership_schema(&self) -> Result<(), MembershipError> {
@@ -6209,6 +6248,7 @@ impl MembershipManager {
         self.wait_for_local_membership_schema(
             self.replicated_inner()?,
             tokio::time::Instant::now() + HEARTBEAT_INTERVAL,
+            0,
         )
         .await?;
         self.backfill_removed_job_owner_fences().await?;
