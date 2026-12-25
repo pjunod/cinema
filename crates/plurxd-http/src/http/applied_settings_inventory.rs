@@ -32,6 +32,8 @@ const VIEW_READS: &[(&str, &str, usize, bool)] = &[
     ("http/developer.rs", "indexing_while_serving", 1, true),
     // Which id Plex-family clients are shown: it only presents this node.
     ("http/plex.rs", "machine_identifier", 1, true),
+    // Whether a page load goes to the public address: presentation only.
+    ("http/public_url.rs", "page_redirect", 1, true),
     ("http/system.rs", "configured_server_name", 1, true),
     ("http/system.rs", "features", 1, false),
     ("http/system.rs", "server_info", 1, false),
@@ -112,6 +114,18 @@ const HELPER_CALLERS: &[(&str, &str, &str, &str)] = &[
         "identity",
     ),
     ("http/plex.rs", "machine_identifier", "http/plex.rs", "root"),
+    (
+        "http/public_url.rs",
+        "page_redirect",
+        "http/mod.rs",
+        "root_dispatch",
+    ),
+    (
+        "http/public_url.rs",
+        "page_redirect",
+        "http/web.rs",
+        "fallback",
+    ),
     (
         "http/analysis.rs",
         "activity_summary",

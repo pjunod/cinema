@@ -1,7 +1,0 @@
-[[fixes]]
-id = "apple.paused-match-outlasts-switch"
-commits = ["8e06cb4586de0c19792190cd247ac4835945a0f1"]
-source = "clients/apple/Sources/PlayerController.swift"
-source_anchor = "guard !self.isChangingStream || !self.isSuperseded(self.surfaceAttachedGeneration)"
-test = "clients/apple/Tests/PlayerOperationOwnershipTests.swift"
-test_anchor = "func testDisplayCriteriaLoadCannotOutlastItsBound()"
