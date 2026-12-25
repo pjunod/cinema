@@ -193,3 +193,43 @@ redeemed through another. A node running a binary older than the table answers
   app links).
 - Handing the server address to a device that has not found its server yet.
 - Approving from a TV.
+
+## Nearby prompt
+
+A signed-in phone, tablet or browser on the same home network offers the
+sign-in without a scan. The new device shows a two-digit number; the signed-in
+device shows a card with three numbers and the person picks the one on the new
+device. The right pick opens the same approval step a scanned code opens.
+
+### Contract
+
+- `POST /auth/device-sign-ins` accepts `"nearby": true`. When the server can
+  prompt for the request it answers with `"match": 47` (10 to 99) beside the
+  existing fields; otherwise the field is absent and nothing else changes.
+- `GET /auth/device-sign-ins/nearby` (bearer, interactive session) answers
+  `{"requests":[{"id","device","expires_in","choices":[12,47,83]}],"poll_after":10}`.
+  `requests` holds at most three pending, unclaimed requests the caller may
+  be prompted for, oldest first, `choices` ascending. `poll_after` is seconds,
+  or `null` when the caller's address can never be prompted and the client
+  should stop asking until it next comes to the foreground.
+- `POST /auth/device-sign-ins/{id}/claim` with `{"number": 47}` answers as
+  `POST /auth/device-sign-ins/claim` does. A wrong number is `409
+  sign_in_match_wrong` and closes the request to the nearby prompt for good
+  (its QR code and typed code still work). A request the caller may not be
+  prompted for, or one that is gone, claimed or closed, is `404
+  sign_in_request_gone`. The typed-code throttle (`429 sign_in_code_backoff`)
+  counts wrong numbers too.
+
+### Rules
+
+- The server may prompt only when neither address came through a proxy, neither
+  is loopback, the two differ, and both are IPv4 private addresses in one /24
+  or IPv6 unique-local or link-local addresses in one /64. Carrier-grade NAT
+  (100.64.0.0/10) and global IPv6 never qualify.
+- The number and its two decoys derive from the stored code hash, so they are
+  stable for the request and nothing new is stored but the opt-in and the
+  closed time.
+- The listing names the device and never an address.
+- Televisions show the number and never the card. "Not me" hides the card on
+  that one device for ten minutes and changes nothing on the server; a setting
+  on each device turns the card off.
