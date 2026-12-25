@@ -176,7 +176,7 @@ struct DeviceSignInApprovalView: View {
             Button("Continue") { submit() }
                 .disabled(busy || DeviceSignInLink.normalizedCode(typed) == nil)
         } header: {
-            Text("Or type the code")
+            Text(DataScannerViewController.isSupported ? "Or type the code" : "Type the code")
         } footer: {
             Text("The other device shows the code on its sign-in screen.")
         }
