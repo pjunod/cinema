@@ -530,11 +530,35 @@ file limit and the shader cache were checked on Iris Xe through a harness
     here was checked with dash on macOS, not rerun on Linux.
 - Not measured: a run through the daemon, a kernel below ABI 3, AMD, NVIDIA
   and other models.
+- The three kernel tests are ignored by default, so no lane runs them. On
+  Linux with Landlock ABI 3:
+
+  ```
+  cargo test -p plurx-core --features hiqlite-store --lib write_tests -- --ignored
+  cargo test -p plurxd-media-core --features test-support,cluster --lib a_sealed_vulkan_child -- --ignored
+  ```
+
+  Since that run the test sources changed (the dash form, a direct
+  `truncate(2)` check) and the launcher's priority class is passed through to
+  the seal; none of it has run on Linux.
 
 **Open:**
 
 - Landlock bounds where the Vulkan child writes, not how much: inside the
   shader cache, `MESA_SHADER_CACHE_MAX_SIZE` binds only a driver that honours
   it.
+- The packaging self-test does not apply the write allow-list. A driver or
+  engine bump that needs another writable path would pass packaging and then
+  fail its proof on nodes.
+- The child resolves the granted paths itself; the parent does not hand it
+  descriptors it opened and checked.
+- A symlinked render node is not followed, so it gets no usable grant and the
+  GPU run fails closed.
+- No `REFER` right is granted: nothing can move between directories, which a
+  driver cache that did so would see refused.
+- The availability probe checks only the ABI number. A host that answers it
+  but refuses the restriction fails at the GPU proof's spawn instead.
+- The proprietary NVIDIA driver is expected to fall back to the CPU;
+  unmeasured.
 - A child that goes over the caption cap is not killed early: the pipe is
   drained to the end of the run and the result refused then.
