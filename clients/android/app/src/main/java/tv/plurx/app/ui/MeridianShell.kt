@@ -150,18 +150,6 @@ private fun MeridianDestinationButton(destination: MeridianDestination, selected
     }
 }
 
-@Composable
-internal fun MeridianLibraries(libraries: List<Library>, notice: String?, onLibrary: (Library) -> Unit) {
-    Column(Modifier.fillMaxSize().statusBarsPadding().padding(24.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text("Libraries", style = MaterialTheme.typography.headlineMedium)
-        notice?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
-        libraries.forEach { library ->
-            OutlinedButton(onClick = { onLibrary(library) }, modifier = Modifier.fillMaxWidth().heightIn(min = 64.dp)) { Text(library.name) }
-        }
-        if (libraries.isEmpty()) Text("No libraries available for this account.")
-    }
-}
-
 /** The existing item/detail/playback owners remain authoritative. */
 @Composable
 internal fun MeridianFeature(item: tv.plurx.app.data.Item, side: androidx.compose.ui.unit.Dp, featureFocus: FocusRequester, onPlay: () -> Unit, onDetails: () -> Unit) {

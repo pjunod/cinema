@@ -45,6 +45,12 @@ let CLUSTER_OPEN_NODES=[];
 // Which Cluster features rows are expanded. Module state for the same reason:
 // a repaint redraws them open, and nothing is written to storage.
 let CLUSTER_OPEN_FEATURES=[];
+// Which rows of the lower cards the operator opened or closed, by row id. A row
+// with something to report (a restart blocker, a storage fault) opens by
+// itself; closing it holds until what it reports changes.
+let CLUSTER_ROW_OPEN={};
+// What the last address check said, and the saved settings it was about.
+let PUBLIC_URL_CHECK=null;
 function forgetJoinToken(){ CLUSTER_TOKEN=null; CLUSTER_REFUSAL=null; CLUSTER_RAIL_EXPANDED=[]; }
 async function loadCluster(){
   const generation=PAGE_RENDER_GENERATION;
@@ -101,7 +107,7 @@ function repaintClusterPreserving(paint){
   clusterRestoreControlValues(controls);
   if(focused){
     const again=document.getElementById(focused);
-    if(again&&again!==document.activeElement&&again.focus) again.focus();
+    if(again&&again!==document.activeElement&&again.focus) again.focus({preventScroll:true});
   }
 }
 // Every choice the operator has made in this panel that lives only in the
@@ -406,6 +412,9 @@ function clusterSettingRows(){ return [
       ["reachable_peer","A media peer is reachable","A holder can serve verified tracks over the authenticated private media route."],
       ["local_cache","The subtitle store is local","Keep staging and stored tracks on a local filesystem."],
       ["free_space","The store has room","Leave capacity for stored tracks and a publish stage."]]},
+  {id:"present-nodes",key:"cluster_present_nodes",title:"Show individual nodes",standalone:true,
+    line:"Let clients see and choose each cluster node. Off shows one server.",
+    more:"Applies on every node without a restart. Plex-compatible clients such as Kodi show the nodes instead of the server while this is on, and need the server chosen again after a change. The cluster's first node keeps the server's own identifier, so clients already using the server stay on that node. While this is on, the public address below does not redirect the web app."},
   {id:"cluster-transport-recovery",title:"Transport recovery",always:true,
     line:"Resumes interrupted cluster transfers.",
     more:"Automatic on clustered nodes; no enable switch is required. Safe use is a deployment decision, not a code gate: keep a ready voter majority, deploy one node at a time, and expose the cluster API only on the trusted cluster network. Readiness is advisory.",
@@ -415,6 +424,12 @@ function clusterSettingRows(){ return [
       ["cache_revocation_capability","Cache revocation","Every member of the exact committed configuration must prove the capability in its current heartbeat before cache-only recovery authorization opens."],
       ["recovery_receipt","Recovery receipt","Qualify the real-TLS 3 MiB transport matrix, acknowledged writes, and twenty learner plus twenty voter recovery cycles before fleet rollout."]]},
 ]; }
+// The switches this server has a use for. Without a cluster that is only the
+// one that also stops the public address redirect.
+function clusterSettingRowsShown(d){
+  const rows=clusterSettingRows();
+  return settingsClusterEnabled(d)?rows:rows.filter(row=>row.standalone);
+}
 // The placement row's checks. Worker resources and Peer placement activity
 // carry each node's own evidence from the features report (and, for
 // admission, the operations snapshot); without it they keep what an older
@@ -471,15 +486,31 @@ function clusterChecksHtml(row,settings,readiness){
   if(!row.more) return {chip:"",more:""};
   const checks=clusterSettingChecks(row,settings,readiness);
   return {
-    chip:`<button type="button" class="clchipbtn" data-clchip="${row.id}" aria-expanded="false" aria-controls="clmore-${row.id}" onclick="toggleClusterChecks(this)">${clusterChecksChip(row,checks,readiness)}</button>`,
-    more:`<div class="clmore" id="clmore-${row.id}" data-clmore="${row.id}" hidden>${clusterChecksMore(row,checks)}</div>`,
+    // A row that lists no requirement has nothing to report about them.
+    chip:!row.reqs&&!row.checks?"":`<span class="system-state" data-clchip="${row.id}">${clusterChecksChip(row,checks,readiness)}</span>`,
+    more:`<div data-clmore="${row.id}">${clusterChecksMore(row,checks)}</div>`,
   };
 }
-function toggleClusterChecks(button){
+// One full-width row of the lower cards: a name and what it does, its state and
+// controls on the right, and the detail it opens. `signature` names what the
+// row is reporting; while it is non-empty the row starts open.
+function clusterRowOpen(id,signature){
+  const choice=CLUSTER_ROW_OPEN[id];
+  return choice&&choice.signature===signature?choice.open:signature!=="";
+}
+function clusterRow(row){
+  const signature=row.signature||"", open=clusterRowOpen(row.id,signature);
+  return `<div class="system-capability system-setting${row.child?" child":""}"${row.attrs||""}><div class="system-rowline">
+    <button type="button" class="system-rowbtn" data-clrow="${row.id}" data-signature="${esc(signature)}" aria-expanded="${open}" aria-controls="clmore-${row.id}" onclick="toggleClusterRow(this)"><span class="t">${esc(row.title)}</span><span class="system-rowdesc">${esc(row.line||"")}</span></button>
+    <div class="system-rowside">${row.side||""}</div></div>
+    <div class="system-detail" id="clmore-${row.id}"${open?"":" hidden"}>${row.detail}</div></div>`;
+}
+function toggleClusterRow(button){
   const more=document.getElementById(button.getAttribute("aria-controls"));
   if(!more) return;
   more.hidden=!more.hidden;
   button.setAttribute("aria-expanded",String(!more.hidden));
+  CLUSTER_ROW_OPEN[button.dataset.clrow]={open:!more.hidden,signature:button.dataset.signature||""};
 }
 // A readiness document arrived (or failed) after the settings were drawn:
 // redraw the chips and their text in place. The switches, an unsaved edit and
@@ -494,77 +525,184 @@ function patchClusterReadiness(readiness){
     if(chip) chip.innerHTML=clusterChecksChip(row,checks,readiness);
     const more=document.querySelector(`[data-clmore="${row.id}"]`);
     if(more) more.innerHTML=clusterChecksMore(row,checks);
+    const verdict=row.id==="cluster-backup"?document.querySelector("[data-clbackup]"):null;
+    if(verdict) verdict.innerHTML=clusterBackupVerdict(settings,checks);
   }
 }
 function clusterSettingRow(row,settings,readiness){
   const checks=clusterChecksHtml(row,settings,readiness);
   const control=row.always
     ? `<span class="clauto">always on</span>`
-    : `<input type="checkbox" id="${row.id}"${(row.defaultOn?settings[row.key]!==false:!!settings[row.key])?" checked":""}>`;
-  return `<div class="clset${row.child?" child":""}"><label${row.always?"":` for="${row.id}"`}><span class="t">${esc(row.title)}</span><span class="d">${esc(row.line)}</span></label>${checks.chip||"<span></span>"}${control}</div>${checks.more}`;
+    : `<input type="checkbox" id="${row.id}"${(row.defaultOn?settings[row.key]!==false:!!settings[row.key])?" checked":""} aria-label="${esc(row.title)}">`;
+  // A narrow screen drops the line beside the name, so the detail repeats it.
+  return clusterRow({id:row.id,title:row.title,line:row.line,child:row.child,side:checks.chip+control,
+    detail:`<p${checks.more?' class="system-rowdesc-inner"':""}>${esc(row.line)}</p>${checks.more}`});
 }
 // The mount and its three states. A repaint keeps the live node (see
 // SETTINGS_KEPT_MOUNTS), so an unsaved switch, the Save it enabled and an
 // open expansion survive every status repaint and a Refresh.
 function clusterSettingsSection(d){
   const settings=d&&d.settings;
-  const head=`<div class="clcardhead"><h2 id="cluster-settings-title">Cluster settings</h2></div>`;
-  if(!settings) return `<section class="clcard" id="cluster-settings" data-state="loading" aria-labelledby="cluster-settings-title">${head}<div class="empty">Loading cluster settings…</div></section>`;
+  const head=`<div class="system-heading"><h2 id="cluster-settings-title">Cluster settings</h2></div>`;
+  if(!settings) return `<section class="card system-card" id="cluster-settings" data-state="loading" aria-labelledby="cluster-settings-title">${head}<div class="empty">Loading cluster settings…</div></section>`;
   // A failed readiness read is not cached as data, so fall back to the last
   // document the page received (which records the failure) rather than draw
   // every chip as "checking…" forever.
   const readiness=d.developerReadiness||DEVELOPER_READINESS;
-  return `<section class="clcard setcard" id="cluster-settings" data-state="ready" aria-labelledby="cluster-settings-title" oninput="markSetCard(this)" onchange="markSetCard(this)">${head}
-    ${clusterSettingRows().map(row=>clusterSettingRow(row,settings,readiness)).join("")}
+  return `<section class="card system-card setcard" id="cluster-settings" data-state="ready" aria-labelledby="cluster-settings-title" oninput="markSetCard(this)" onchange="markSetCard(this)">${head}
+    <div class="system-resource-rows">${clusterSettingRowsShown(d).map(row=>clusterSettingRow(row,settings,readiness)).join("")}</div>
     <div class="err" id="cluster-settings-error" role="alert"></div>${setCardFoot("saveClusterSettings")}</section>`;
 }
-// One Save, one PUT, every key on the list.
+// One Save, one PUT, every key on the list this server draws.
 async function saveClusterSettings(btn){
   const err=document.getElementById("cluster-settings-error"); if(err) err.textContent="";
+  const saving=document.getElementById("cluster-settings"), revision=saving?saving.dataset.revision:undefined;
   btn.disabled=true;
   try{
     /** @type {Record<string,boolean>} */
     const body={};
-    for(const row of clusterSettingRows()){
+    for(const row of clusterSettingRowsShown(SETTINGS_DATA)){
       if(!row.key) continue;
       body[row.key]=/** @type {HTMLInputElement} */(document.getElementById(row.id)).checked;
     }
     const saved=cacheSettings(await api("/settings",{method:"PUT",body}));
-    const card=document.getElementById("cluster-settings");
-    if(card) card.outerHTML=clusterSettingsSection({settings:saved,developerReadiness:DEVELOPER_READINESS});
     toast("Cluster settings saved");
+    refreshPublicUrlState(saved);
+    const card=document.getElementById("cluster-settings");
+    // A switch changed while this save was in flight is not in it.
+    if(card&&card.dataset.revision!==revision){ btn.disabled=false; return; }
+    if(card) card.outerHTML=clusterSettingsSection({...SETTINGS_DATA,settings:saved,developerReadiness:DEVELOPER_READINESS});
   }catch(error){ if(err) err.textContent=error.message; btn.disabled=false; }
 }
+// Whether the saved address redirects now, and what holds it back.
+function publicUrlState(settings){
+  if(!settings.cluster_public_url) return {tone:"muted",label:"None",note:""};
+  return settings.cluster_present_nodes
+    ?{tone:"system-warn",label:"Not redirecting",note:"The web app is not redirecting to this address, because Show individual nodes is on. Turn it off in Cluster settings to redirect."}
+    :{tone:"system-good",label:"Set",note:""};
+}
+// The web app's one address. It works on a server outside a cluster too, so
+// clusterPanel draws this card there as well.
+function publicUrlCard(settings){
+  const title=`<h2 id="public-url-title">Public address</h2>`;
+  if(!settings) return `<section class="card system-card" id="public-url-card" data-state="loading" aria-labelledby="public-url-title"><div class="system-heading">${title}</div><div class="empty">Loading…</div></section>`;
+  const url=settings.cluster_public_url||"", state=publicUrlState(settings);
+  return `<section class="card system-card setcard" id="public-url-card" data-state="ready" aria-labelledby="public-url-title" oninput="markSetCard(this)" onchange="markSetCard(this)"><div class="system-heading">${title}<span class="system-small ${state.tone}" id="public-url-state">${state.label}</span></div>
+    <div class="system-preference system-backup-fields"><label>The one address people use for the web app<input id="public-url" type="url" value="${esc(url)}" placeholder="https://cinema.example"></label></div>
+    <div class="hint" id="public-url-note">${esc(state.note)}</div>
+    <div class="hint" id="public-url-check" role="status">${esc(publicUrlCheckText(settings))}</div>
+    <div class="err" id="public-url-error" role="alert"></div>${setCardFoot("savePublicUrl")}
+    <div class="system-resource-rows">${clusterRow({id:"public-url-details",title:"Details",detail:`<p>While this is set and Show individual nodes is off, opening the web app at any other host name goes to this address. Apps, playback and the API keep using node addresses. This does not create the address: a DNS name, a proxy or a shared IP must already lead to a node, and a proxy must pass the original Host header. Leave it empty for no public address. If it stops working, run "plurxd cluster clear-public-url" on any node.</p>`})}</div></section>`;
+}
+// The check's answer depends on the address and on whether it redirects, so
+// its advice is shown only beside the settings it was asked about.
+function publicUrlCheckKey(settings){ return JSON.stringify([settings.cluster_public_url||"",!!settings.cluster_present_nodes]); }
+function publicUrlCheckText(settings){
+  return PUBLIC_URL_CHECK&&PUBLIC_URL_CHECK.key===publicUrlCheckKey(settings)?PUBLIC_URL_CHECK.text:"";
+}
+// Redraws what the card reports and leaves its field alone, so an unsaved
+// address survives. An address already checked on this page is checked again.
+function refreshPublicUrlState(settings){
+  if(!settings) return;
+  const state=publicUrlState(settings);
+  const label=document.getElementById("public-url-state"); if(label){ label.textContent=state.label; label.className=`system-small ${state.tone}`; }
+  const note=document.getElementById("public-url-note"); if(note) note.textContent=state.note;
+  const status=document.getElementById("public-url-check"); if(status) status.textContent=publicUrlCheckText(settings);
+  if(PUBLIC_URL_CHECK) void checkPublicUrl(settings);
+}
+async function checkPublicUrl(settings){
+  const key=publicUrlCheckKey(settings);
+  let text="";
+  if(settings.cluster_public_url){
+    try{ text=publicUrlAdvice(await api("/settings/public-url")); }
+    catch(error){ text=`Saved, but the address could not be checked: ${error.message}`; }
+  }
+  // The settings changed while this was out: a later check answers for them.
+  if(SETTINGS_DATA.settings&&publicUrlCheckKey(SETTINGS_DATA.settings)!==key) return;
+  PUBLIC_URL_CHECK=settings.cluster_public_url?{key,text}:null;
+  const status=document.getElementById("public-url-check"); if(status) status.textContent=text;
+}
+// Advice only. The address is already stored whatever this says.
+function publicUrlAdvice(check){
+  if(!check||!check.url) return "";
+  if(check.answer==="this_server") return `${check.url} answers as this server.`;
+  if(check.answer==="redirect_loop") return `Saved, but ${check.url} keeps redirecting to itself, so the web app will not open there. The proxy is not passing the original Host header.`;
+  return check.answer==="another_server"
+    ?`Saved, but ${check.url} is not answering as this server.`
+    :`Saved, but this node got no answer from ${check.url}. Check that browsers can open it.`;
+}
+async function savePublicUrl(btn){
+  const err=document.getElementById("public-url-error"); if(err)err.textContent="";
+  const saving=document.getElementById("public-url-card"), revision=saving?saving.dataset.revision:undefined;
+  let saved;
+  if(btn)btn.disabled=true;
+  try{
+    saved=await api("/settings",{method:"PUT",body:{cluster_public_url:(/** @type {HTMLInputElement} */ (document.getElementById("public-url"))).value.trim()}});
+    cacheSettings(saved);
+    toast("Public address saved");
+    const card=document.getElementById("public-url-card");
+    // Something typed while this save was in flight is not in it: keep the
+    // card, its value and its Save.
+    if(card&&card.dataset.revision!==revision){ if(btn)btn.disabled=false; }
+    else if(card) card.outerHTML=publicUrlCard(saved);
+  }catch(error){if(err)err.textContent=error.message;if(btn)btn.disabled=false;return;}
+  await checkPublicUrl(saved);
+}
+// The card's own verdict: whether a run is scheduled, and whether a reported
+// check needs reading. When the last archive was published is the check's
+// evidence, not a field this page has.
+function clusterBackupVerdict(settings,checks){
+  const unmet=checks.some(check=>check.status==="unmet");
+  return `<span class="${unmet?"system-warn":"system-good"}">Scheduled · ${unmet?"a check needs attention":`daily at ${esc(settings.backup_schedule_utc||"02:30")} UTC`}</span>`;
+}
 function clusterBackupCard(settings,readiness){
-  const head=`<div class="clcardhead"><h2 id="cluster-backup-title">Backup</h2>`;
-  if(!settings) return `<section class="clcard" id="cluster-backup" data-state="loading" aria-labelledby="cluster-backup-title">${head}</div><div class="empty">Loading…</div></section>`;
+  const title=`<h2 id="cluster-backup-title">Backup</h2>`;
+  if(!settings) return `<section class="card system-card" id="cluster-backup" data-state="loading" aria-labelledby="cluster-backup-title"><div class="system-heading">${title}</div><div class="empty">Loading…</div></section>`;
   const enabled=!!String(settings.backup_destination||"").trim();
-  const checks=clusterChecksHtml(clusterBackupChecks(),settings,readiness);
-  return `<section class="clcard setcard" id="cluster-backup" data-state="ready" aria-labelledby="cluster-backup-title" oninput="markSetCard(this)" onchange="markSetCard(this)">${head}
-      <div class="row">${checks.chip}<span class="pill${enabled?" ok":""}">${enabled?"scheduled":"destination empty"}</span></div></div>
-    ${checks.more}
-    <div class="clfields"><label class="setfield"><span>Destination</span><input id="backup-destination" value="${esc(settings.backup_destination||"")}" placeholder="/mnt/nas/plurx-backups"></label>
-      <label class="setfield"><span>Daily (UTC)</span><input id="backup-schedule" value="${esc(settings.backup_schedule_utc||"02:30")}" placeholder="02:30"></label>
-      <label class="setfield"><span>Keep</span><input id="backup-keep" type="number" min="1" max="365" value="${Number(settings.backup_keep)||14}"></label></div>
-    <div class="err" id="backup-settings-error" role="alert"></div>${setCardFoot("saveClusterBackup")}</section>`;
+  const row=clusterBackupChecks(), checks=clusterChecksHtml(row,settings,readiness);
+  const setup=enabled||clusterRowOpen("cluster-backup-setup","");
+  const head=enabled
+    ? `<div class="system-heading">${title}<span class="system-small" data-clbackup>${clusterBackupVerdict(settings,clusterSettingChecks(row,settings,readiness))}</span></div>`
+    : `<div class="system-flatrow">${title}<span class="system-small muted">Not scheduled</span><button type="button" class="system-linkbtn" id="cluster-backup-setup"${setup?" hidden":""} onclick="showClusterBackupSetup(this)">Set up</button></div>`;
+  return `<section class="card system-card setcard${enabled?"":" system-compact"}" id="cluster-backup" data-state="ready" aria-labelledby="cluster-backup-title" oninput="markSetCard(this)" onchange="markSetCard(this)">${head}
+    <div id="cluster-backup-body"${setup?"":" hidden"}><div class="system-preference system-backup-fields"><label>Destination folder on the server<input id="backup-destination" value="${esc(settings.backup_destination||"")}" placeholder="/mnt/nas/plurx-backups"></label>
+      <label class="system-field-time">Daily at (UTC)<input id="backup-schedule" value="${esc(settings.backup_schedule_utc||"02:30")}" placeholder="02:30"></label>
+      <label class="system-field-narrow">Keep<input id="backup-keep" type="number" min="1" max="365" value="${Number(settings.backup_keep)||14}"></label></div>
+    <div class="err" id="backup-settings-error" role="alert"></div>${setCardFoot("saveClusterBackup")}
+    <div class="system-resource-rows">${clusterRow({id:row.id,title:"Checks",side:checks.chip,detail:checks.more})}</div></div></section>`;
+}
+function showClusterBackupSetup(button){
+  CLUSTER_ROW_OPEN["cluster-backup-setup"]={open:true,signature:""};
+  const body=document.getElementById("cluster-backup-body"); if(body) body.hidden=false;
+  button.hidden=true;
+  const destination=document.getElementById("backup-destination"); if(destination) destination.focus();
 }
 async function saveClusterBackup(btn){
   const err=document.getElementById("backup-settings-error"); if(err)err.textContent="";
+  const saving=document.getElementById("cluster-backup"), revision=saving?saving.dataset.revision:undefined;
   if(btn)btn.disabled=true;
   try{
-    cacheSettings(await api("/settings",{method:"PUT",body:{
+    const saved=cacheSettings(await api("/settings",{method:"PUT",body:{
       backup_destination:(/** @type {HTMLInputElement} */ (document.getElementById("backup-destination"))).value,
       backup_schedule_utc:(/** @type {HTMLInputElement} */ (document.getElementById("backup-schedule"))).value,
       backup_keep:Number((/** @type {HTMLInputElement} */ (document.getElementById("backup-keep"))).value)
     }}));
-    toast("Cluster backup settings saved"); if(btn)setCardSaved(btn);
+    toast("Cluster backup settings saved");
+    const card=document.getElementById("cluster-backup");
+    // Something typed while this save was in flight is not in it: keep the
+    // card, its value and its Save.
+    if(card&&card.dataset.revision!==revision){ if(btn)btn.disabled=false; return; }
+    // Redrawn from the answer: a destination just saved (or cleared) changes
+    // whether the card is the schedule or one "Not scheduled" line.
+    delete CLUSTER_ROW_OPEN["cluster-backup-setup"];
+    if(card) card.outerHTML=clusterBackupCard(saved,DEVELOPER_READINESS);
   }catch(error){if(err)err.textContent=error.message;if(btn)btn.disabled=false;}
 }
-// The settings read failed. Both mounts say so with their own retry, so the
+// The settings read failed. Each mount says so with its own retry, so the
 // page above never reloads for it; the state marker keeps a repaint from
 // drawing "Loading…" over it.
 function clusterSettingsUnavailable(message,id="cluster-settings",title="Cluster settings"){
-  return `<section class="clcard" id="${id}" data-state="error"><div class="clcardhead"><h2>${title}</h2></div><div class="clnote">${title} are unavailable: ${message}</div><div class="clfoot"><button class="ghost sm" onclick="retryClusterSettings(this)">Retry</button></div></section>`;
+  return `<section class="card system-card" id="${id}" data-state="error"><div class="system-heading"><h2>${title}</h2></div><div class="system-runline"><span class="system-small system-warn" role="alert">${title} are unavailable: ${message}</span><button class="ghost sm" onclick="retryClusterSettings(this)">Retry</button></div></section>`;
 }
 async function retryClusterSettings(button){
   const generation=PAGE_RENDER_GENERATION;

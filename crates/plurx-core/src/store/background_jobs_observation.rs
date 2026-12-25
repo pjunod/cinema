@@ -101,7 +101,8 @@ FROM (
     CASE WHEN held.owner_kind='playback' THEN 0 WHEN {live} THEN 1 ELSE 0 END AS live_demand,
     COALESCE(attempt.started_at_ms, analysis_attempt.started_at_ms, held.started_at_ms) AS started_at_ms,
     held.expires_at_ms AS lease_expires_at_ms,
-    CASE WHEN held.phase='paused' THEN 'source_paused'
+    CASE WHEN held.owner_kind='lease' AND held.phase='paused' THEN 'idle_read'
+      WHEN held.phase='paused' THEN 'source_paused'
       WHEN held.expires_at_ms<=json_extract($1,'$.now_ms') THEN 'cleanup_pending'
       WHEN held.owner_kind='playback' THEN held.phase
       WHEN held.owner_kind='analysis' THEN analysis_attempt.phase
@@ -553,7 +554,28 @@ pub struct KindAttemptWindow {
     pub last: Option<FinishedAttempt>,
     #[serde(default)]
     pub nodes: Vec<String>,
+    /// What the succeeded jobs found; only `library_scan` has it.
+    #[serde(default)]
+    pub scan: Option<ScanTotals>,
 }
+
+/// What the library scans in the window recorded, summed from their durable
+/// request results. `jobs` is how many jobs those results cover: a retired
+/// request takes its result with it, and at most [`SCAN_TOTALS_JOBS`] jobs are
+/// read, so the sums describe every scan only when `jobs` equals the kind's
+/// `succeeded`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanTotals {
+    pub jobs: i64,
+    pub added: i64,
+    pub updated: i64,
+    pub unchanged: i64,
+    pub removed: i64,
+}
+
+/// The most finished scans one overview read sums (each result can hold up to
+/// [`super::background_jobs_library::MAX_LIBRARY_RESULT_BYTES`]).
+pub(super) const SCAN_TOTALS_JOBS: i64 = 64;
 
 /// Retained failures of one kind and last error code that no later run has
 /// superseded (see [`later_run_ctes`]).
@@ -662,7 +684,8 @@ pub struct CauseActivity {
 }
 
 /// A kind's terminal attempts in the last [`JOB_FINISHED_WINDOW_MS`].
-/// `last` is the newest (its job, node and duration).
+/// `last` is the newest (its job, node and duration). `scan` is set only when
+/// it covers every succeeded job.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FinishedActivity {
     pub group: &'static str,
@@ -674,6 +697,7 @@ pub struct FinishedActivity {
     pub last_ms: Option<i64>,
     pub nodes: Vec<String>,
     pub last: Option<FinishedAttempt>,
+    pub scan: Option<ScanTotals>,
 }
 
 /// The overview's server-side arithmetic over [`JobOverviewObservation`].
@@ -756,6 +780,7 @@ pub fn summarize_activity(observation: &JobOverviewObservation) -> ActivitySumma
                 last_ms,
                 nodes: row.nodes.clone(),
                 last: row.last.clone(),
+                scan: row.scan.filter(|scan| scan.jobs == row.succeeded),
             });
         }
     }
@@ -942,6 +967,45 @@ WHERE attempt.finished_at_ms > json_extract($1, '$.finished_after_ms')
 GROUP BY job.kind ORDER BY job.kind LIMIT 128
 "#;
 
+/// What the newest succeeded library scans in the window recorded; see
+/// [`ScanTotals`]. Requests that shared one scan each hold a copy of its
+/// result, so equal results for the same input count once; a targeted request
+/// for another path, or scanned again later, holds its own. Changes add up
+/// across scans, but unchanged files are a state: scanning a library twice
+/// does not double them, so each path counts its newest result, and a full
+/// scan's stands for every path in its library. Overlapping targeted paths
+/// (a show and one of its seasons, or a symlink) still count separately.
+pub(super) const SCAN_TOTALS_SQL: &str = r#"
+WITH finished AS (
+  SELECT attempt.job_id FROM background_job_attempts attempt JOIN background_jobs job ON job.id = attempt.job_id
+  WHERE attempt.finished_at_ms > json_extract($1, '$.finished_after_ms')
+    AND attempt.finished_at_ms <= json_extract($1, '$.now_ms')
+    AND attempt.outcome = 'succeeded' AND job.kind = 'library_scan'
+  ORDER BY attempt.finished_at_ms DESC, attempt.job_id DESC LIMIT json_extract($1, '$.scan_jobs')
+), reports AS (
+  SELECT request.job_id AS job_id, request.library_id AS library_id,
+    json_extract(request.input_json, '$.kind') AS kind,
+    rtrim(json_extract(request.input_json, '$.path'), '/') AS path,
+    json_extract(request.result_json, '$.scan.report') AS report,
+    MAX(request.completed_at_ms) AS completed_at_ms
+  FROM finished JOIN background_library_requests request ON request.job_id = finished.job_id
+  WHERE json_extract(request.result_json, '$.outcome') = 'completed'
+  GROUP BY 1, 2, 3, 4, 5
+), ranked AS (
+  SELECT job_id, kind, report,
+    ROW_NUMBER() OVER (PARTITION BY library_id, kind, path ORDER BY completed_at_ms DESC, job_id DESC, report) AS age,
+    MAX(kind = 'full') OVER (PARTITION BY library_id) AS has_full
+  FROM reports
+)
+SELECT json_object('jobs', COUNT(DISTINCT job_id),
+    'added', COALESCE(SUM(json_extract(report, '$.added')), 0),
+    'updated', COALESCE(SUM(json_extract(report, '$.updated')), 0),
+    'unchanged', COALESCE(SUM(CASE WHEN age = 1 AND (kind = 'full' OR NOT has_full)
+      THEN json_extract(report, '$.unchanged') END), 0),
+    'removed', COALESCE(SUM(json_extract(report, '$.removed_files')), 0)) AS result_json
+FROM ranked
+"#;
+
 /// The indexes the later-run lookups seek on: SQLite migration v157, and on
 /// the replicated store an extension install (`IF NOT EXISTS`, indexes
 /// only) checked by [`LATER_RUN_INDEXES_SQL`].
@@ -1082,8 +1146,18 @@ LIMIT json_extract($1, '$.cause_limit')"#
 /// created since the failure (`retry_analysis_request_admin` makes one, as
 /// does any later request), mapped as in [`later_run_ctes`]; failures a
 /// later request superseded ([`SUPERSEDING_RUN_STATES_SQL`]: it succeeded,
-/// or failed and is counted itself) are left out.
-const REQUEST_FAILURES_CTE: &str = r#"failed_request AS (
+/// or failed and is counted itself) are left out, and so is one that running
+/// again could not help ([`analysis_failure_actionable_sql`], against the live
+/// engine digest of each reporting node in `$.live_engines`).
+///
+/// [`analysis_failure_actionable_sql`]: super::fragment_index_cluster::analysis_failure_actionable_sql
+fn request_failures_cte() -> String {
+    let actionable = super::fragment_index_cluster::analysis_failure_actionable_sql(
+        "request",
+        "json_extract($1, '$.live_engines')",
+    );
+    format!(
+        r#"failed_request AS (
   SELECT request.request_id, request.file_id, request.source_size, request.source_mtime,
     request.component, request.video_identity, request.target_node_id, request.updated_at_ms,
     COALESCE(request.last_error_code, 'unknown') AS code
@@ -1091,6 +1165,7 @@ const REQUEST_FAILURES_CTE: &str = r#"failed_request AS (
     AND request.component != 'subtitle_source'
     AND NOT EXISTS (SELECT 1 FROM background_job_waiters linked
       WHERE linked.request_scope = 'analysis' AND linked.request_id = request.request_id)
+    AND {actionable}
 ), request_run AS (
   SELECT failed.request_id AS original_id,
     CASE later.state WHEN 'submitted' THEN 'running' WHEN 'ready' THEN 'succeeded' ELSE later.state END AS run_state,
@@ -1108,13 +1183,16 @@ const REQUEST_FAILURES_CTE: &str = r#"failed_request AS (
     run.run_state
   FROM failed_request failed LEFT JOIN newest_request_run run ON run.original_id = failed.request_id
   WHERE run.run_state IS NULL OR run.run_state NOT IN ('succeeded','failed')
-)"#;
+)"#
+    )
+}
 
-/// [`REQUEST_FAILURES_CTE`] by component and code, as request-only
+/// [`request_failures_cte`] by component and code, as request-only
 /// [`FailureCause`] rows.
 pub(super) fn request_causes_sql() -> String {
+    let failures = request_failures_cte();
     format!(
-        r#"WITH {REQUEST_FAILURES_CTE}
+        r#"WITH {failures}
 SELECT json_object('kind', component, 'code', code, 'count', COUNT(*), 'last_ms', MAX(updated_at_ms),
     'retry_pending', SUM(run_state IS NULL OR run_state NOT IN ('queued','running')),
     'nodes', json_group_array(DISTINCT target_node_id),
@@ -1124,12 +1202,13 @@ LIMIT json_extract($1, '$.cause_limit')"#
     )
 }
 
-/// One page of [`REQUEST_FAILURES_CTE`] rows with code `$.code` and no live
+/// One page of [`request_failures_cte`] rows with code `$.code` and no live
 /// later request, oldest first, strictly after the keyset `$.after`; with
 /// `$.node_id`, only requests for that target node.
 pub(super) fn request_failures_page_sql() -> String {
+    let failures = request_failures_cte();
     format!(
-        r#"WITH {REQUEST_FAILURES_CTE}
+        r#"WITH {failures}
 SELECT json_object('request_id', request_id, 'updated_at_ms', updated_at_ms) AS result_json
 FROM request_failure
 WHERE code = json_extract($1, '$.code')

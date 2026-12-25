@@ -173,15 +173,47 @@ impl ApiError {
 /// The typed `code` an [`ApiError`] answered with, carried on the response so
 /// a layer that never sees the error itself (the playback failure log in
 /// `http::hls::fence`) can still say which refusal a client received.
+///
+/// Every typed code is one the diagnostic vocabulary lists
+/// (`plurx_core::diagnostics::api_error_code`): a client's report names the
+/// refusal it received only by that list. Built only through [`Self::new`],
+/// which refuses an unlisted code under test, so a new code cannot reach a
+/// client without joining the list
+/// (`crates/plurx-core/tests/fixtures/diagnostics-codes-v1.json`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ApiErrorCode(pub &'static str);
+pub struct ApiErrorCode(&'static str);
+
+impl ApiErrorCode {
+    pub fn new(code: &'static str) -> Self {
+        #[cfg(any(test, feature = "test-support"))]
+        assert!(
+            plurx_core::diagnostics::api_error_code(code),
+            "typed code `{code}` is missing from crates/plurx-core/tests/fixtures/diagnostics-codes-v1.json"
+        );
+        // A developer's debug daemon says so without turning the refusal into a
+        // dropped connection. An integration-test daemon is built with
+        // `test-support`, so there the assert above fails the test instead.
+        #[cfg(all(debug_assertions, not(any(test, feature = "test-support"))))]
+        if !plurx_core::diagnostics::api_error_code(code) {
+            tracing::error!(
+                code,
+                "typed code is missing from diagnostics-codes-v1.json; reports name it `unlisted`"
+            );
+        }
+        Self(code)
+    }
+
+    pub fn code(self) -> &'static str {
+        self.0
+    }
+}
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let code = self.code();
         let mut response = self.render();
         if let Some(code) = code {
-            response.extensions_mut().insert(ApiErrorCode(code));
+            response.extensions_mut().insert(ApiErrorCode::new(code));
         }
         response
     }

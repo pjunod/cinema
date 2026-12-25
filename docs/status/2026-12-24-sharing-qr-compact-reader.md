@@ -1,0 +1,1 @@
+- **2026-12-24 · Compact sharing QR:** Claude. Web, iOS and Android scanners read `cinema-connect-qr1`; nothing draws it yet. Next: [draw it in a later release](../features/SHARING-HOST-SETUP.md#compact-qr-payload--readers-first-drawn-in-a-later-release).

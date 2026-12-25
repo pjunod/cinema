@@ -31,6 +31,9 @@ pub(crate) fn test_tempdir() -> std::io::Result<tempfile::TempDir> {
     tempfile::tempdir_in(test_temp_root())
 }
 
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod pid_namespace_fixture;
+
 pub mod adaptive_resources;
 pub mod annotations;
 pub mod auth;

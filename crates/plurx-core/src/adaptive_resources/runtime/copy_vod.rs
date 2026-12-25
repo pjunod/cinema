@@ -20,7 +20,8 @@ pub(in crate::adaptive_resources::runtime) use cleanup_custody::{
 pub use command::CopyPipeCommand;
 pub use owner::{
     CopyCleanupHoldDiagnostic, CopyCleanupHoldReason, CopyCloseTicket, CopyFile, CopyOutput,
-    CopyProductionResult, CopyServedRevision, CopyVodOwner, COPY_VOD_MAX_SEGMENT_BYTES,
+    CopyProducerProgress, CopyProductionResult, CopyServedRevision, CopyVodOwner,
+    COPY_VOD_MAX_SEGMENT_BYTES,
 };
 pub(in crate::adaptive_resources) use sink::CopySink;
 

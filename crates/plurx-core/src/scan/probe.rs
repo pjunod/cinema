@@ -58,13 +58,14 @@ pub async fn self_check() -> bool {
 /// its first decoded frame, so a v1 worker would publish an SDR verdict a v2
 /// scanner no longer reaches for the same bytes. v3 promotes a stream with no
 /// Dolby Vision record but a verified RPU packet sample (`dv_sample`), so a
-/// v2 worker would publish HDR10 where v3 concludes Dolby Vision. Complete-title acquisition
+/// v2 worker would publish HDR10 where v3 concludes Dolby Vision. v4 reads the
+/// Dolby Vision of a separate enhancement track. Complete-title acquisition
 /// versions its own job/scanner contract and does not change these conclusions.
 pub async fn pipeline_digest() -> Option<String> {
     use sha2::{Digest, Sha256};
     let reporter = reporter_identity_of(&ffprobe_bin()).await?;
     Some(hex::encode(Sha256::digest(format!(
-        "leaf-probe-v3:{reporter}"
+        "leaf-probe-v4:{reporter}"
     ))))
 }
 
@@ -533,6 +534,12 @@ fn document_may_carry_in_band_dolby_vision(document: &Value) -> bool {
     if document.get(PACKET_SAMPLE_FIELD).is_some() || !dv_sample::may_sample(stream) {
         return false;
     }
+    // Catalogued before the scanner read separate layers (leaf probe v4).
+    if document.get(super::dv_layers::LAYERS_FIELD).is_none()
+        && super::dv_layers::playable_layers(document).is_some()
+    {
+        return true;
+    }
     let result = parse_probe_json(document);
     result.dolby_vision.is_empty()
         && result.hdr.as_deref() != Some("dolby_vision")
@@ -592,7 +599,10 @@ pub async fn read_packet_sample(
 /// Dolby Vision, and must not lose what they would have written.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PacketSamplePromotion {
-    /// The graft's JSON text, stored under `plurx_dv_packet_sample_v1`.
+    /// Where the graft goes: [`PACKET_SAMPLE_FIELD`], or
+    /// [`super::dv_layers::LAYERS_FIELD`] for a source with separate layers.
+    pub field: &'static str,
+    /// The graft's JSON text.
     pub graft: String,
     pub hdr_format: String,
     pub dolby_vision: crate::domain::DolbyVisionFacts,
@@ -614,11 +624,16 @@ pub fn promote_from_packet_sample(
     probe_json: &str,
     read: &PacketSampleRead,
 ) -> Option<PacketSamplePromotion> {
-    let graft = read.graft.clone()?;
     let mut document = serde_json::from_str::<Value>(probe_json).ok()?;
     if !document_may_carry_in_band_dolby_vision(&document) {
         return None;
     }
+    let (field, graft) = match super::dv_layers::playable_layers(&document) {
+        // Its record is in the stream document already; the read supplies
+        // only the first frame.
+        Some(layers) => (super::dv_layers::LAYERS_FIELD, layers_graft(layers)),
+        None => (PACKET_SAMPLE_FIELD, read.graft.clone()?),
+    };
     let mut result = parse_probe_json(&document);
     if transfer_left_to_bitstream(&document, &result) {
         apply_frame_dynamic_range(&mut result, &document, &read.frame);
@@ -628,14 +643,13 @@ pub fn promote_from_packet_sample(
     }
     apply_frame_hdr10plus(&mut result, &read.frame);
     let text = serde_json::to_string(&graft).ok()?;
-    document
-        .as_object_mut()?
-        .insert(PACKET_SAMPLE_FIELD.to_owned(), graft);
+    document.as_object_mut()?.insert(field.to_owned(), graft);
     apply_sampled_dolby_vision(&mut result, &document);
     if result.dolby_vision.is_empty() {
         return None;
     }
     Some(PacketSamplePromotion {
+        field,
         graft: text,
         hdr_format: result.hdr_format?,
         dolby_vision: result.dolby_vision,
@@ -885,6 +899,20 @@ fn frame_read_exit_failure(path: &Path, code: Option<i32>, stderr: &[u8]) -> Pro
     }
 }
 
+fn layers_graft(layers: super::dv_layers::SplitLayers) -> Value {
+    serde_json::json!({"base": layers.base, "enhancement": layers.enhancement})
+}
+
+/// The document with its separate layers named, as both stores project them.
+fn with_layers(json: &Value, layers: super::dv_layers::SplitLayers) -> Option<String> {
+    let mut document = json.clone();
+    document.as_object_mut()?.insert(
+        super::dv_layers::LAYERS_FIELD.to_owned(),
+        layers_graft(layers),
+    );
+    serde_json::to_string(&document).ok()
+}
+
 /// Pure parser over ffprobe JSON — unit-testable without spawning anything.
 pub fn parse_probe_json(json: &Value) -> ProbeResult {
     let mut result = ProbeResult {
@@ -912,16 +940,18 @@ pub fn parse_probe_json(json: &Value) -> ProbeResult {
         .unwrap_or(&empty);
 
     let (mut audio_i, mut sub_i) = (0i64, 0i64);
-    let mut video_seen = false;
+    let iso_bmff = is_iso_bmff_document(json);
+    let picture = first_playable_video(json);
+    let layers = super::dv_layers::playable_layers(json);
+    if let Some(layers) = layers {
+        result.raw_json = with_layers(json, layers);
+    }
 
     for stream in streams {
         match stream.get("codec_type").and_then(|v| v.as_str()) {
-            Some("video") if !video_seen => {
-                // Skip attached cover art / thumbnails.
-                if is_attached_pic(stream) {
-                    continue;
-                }
-                video_seen = true;
+            // Not attached cover art, a thumbnail or a separate Dolby Vision
+            // enhancement layer.
+            Some("video") if picture.is_some_and(|picture| std::ptr::eq(picture, stream)) => {
                 result.video_codec = str_field(stream, "codec_name");
                 result.video_codec_tag = video_codec_tag(stream);
                 result.field_order = str_field(stream, "field_order");
@@ -932,6 +962,16 @@ pub fn parse_probe_json(json: &Value) -> ProbeResult {
                 result.hdr = detect_hdr(stream);
                 result.hdr_format = detect_hdr_format(stream);
                 result.dolby_vision = detect_dolby_vision(stream);
+                if let Some(enhancement) = layers.and_then(|_| super::dv_layers::rpu_stream(json)) {
+                    // The record sits on the other track; the picture's own
+                    // colour and luminance still describe the base.
+                    result.hdr = Some("dolby_vision".to_owned());
+                    result.hdr_format = detect_hdr_format(enhancement);
+                    result.dolby_vision = DolbyVisionFacts {
+                        in_band_only: true,
+                        ..detect_dolby_vision(enhancement)
+                    };
+                }
                 apply_stream_luminance(&mut result, stream);
             }
             Some("audio") => {
@@ -957,6 +997,7 @@ pub fn parse_probe_json(json: &Value) -> ProbeResult {
                         .get("id")
                         .and_then(Value::as_str)
                         .and_then(normalize_source_spelling),
+                    sample_entry: audio_sample_entry(stream, iso_bmff),
                     commentary: disposition(stream, "comment"),
                     descriptions: disposition(stream, "visual_impaired")
                         || disposition(stream, "descriptions"),
@@ -1022,12 +1063,9 @@ fn apply_stream_luminance(result: &mut ProbeResult, stream: &Value) {
 }
 
 /// The video stream [`parse_probe_json`] classifies: the first one that is
-/// not an attached picture.
+/// neither an attached picture nor a separate enhancement layer.
 fn first_playable_video(document: &Value) -> Option<&Value> {
-    document.get("streams")?.as_array()?.iter().find(|stream| {
-        stream.get("codec_type").and_then(Value::as_str) == Some("video")
-            && !is_attached_pic(stream)
-    })
+    super::dv_layers::picture_stream(document)
 }
 
 /// Whether the stream read left the selected video's dynamic range to its
@@ -1246,6 +1284,67 @@ fn video_codec_tag(stream: &Value) -> Option<String> {
     (normalized != "0000").then_some(normalized)
 }
 
+/// Whether the probe document is of an ISO base media file. FFprobe names its
+/// one demuxer for the family `mov,mp4,m4a,3gp,3g2,mj2`, whatever the file is
+/// called, so the document answers without the path. A document that does not
+/// say (a stored probe without its `format` object) is not one.
+fn is_iso_bmff_document(json: &Value) -> bool {
+    json.get("format")
+        .and_then(|format| format.get("format_name"))
+        .and_then(Value::as_str)
+        .is_some_and(|names| names.split(',').any(|name| matches!(name, "mp4" | "mov")))
+}
+
+/// The sample-entry label an ISO-BMFF audio track is stored under.
+///
+/// `codec_tag_string` means a sample entry only in that family: MPEG-TS puts
+/// a registration descriptor there and Matroska nothing, so every other
+/// container answers `None`. [`video_codec_tag`] cannot be reused because the
+/// Dolby labels (`ac-3`, `ec-3`) carry a hyphen it rejects, and because an
+/// audio label's case is part of it.
+fn audio_sample_entry(stream: &Value, iso_bmff: bool) -> Option<String> {
+    if !iso_bmff {
+        return None;
+    }
+    stream
+        .get("codec_tag_string")
+        .and_then(Value::as_str)
+        .and_then(crate::domain::normalize_audio_sample_entry)
+}
+
+/// The stored audio streams of one row with the sample-entry labels its
+/// stored probe document carries, serialized for the catalogue, or `None`
+/// when the document adds nothing (another container, no usable label, the
+/// label already recorded, or either document unreadable).
+///
+/// Only the label moves. A stored stream takes it from the document's stream
+/// with the same audio ordinal and the same codec name, so a document that
+/// no longer describes the stored row labels nothing.
+pub fn audio_streams_with_stored_sample_entries(
+    probe_json: &str,
+    audio_streams: &str,
+) -> Option<String> {
+    let document = serde_json::from_str::<Value>(probe_json).ok()?;
+    let probed = parse_probe_json(&document).audio_streams;
+    let mut stored = serde_json::from_str::<Vec<AudioStream>>(audio_streams).ok()?;
+    let mut changed = false;
+    for stream in &mut stored {
+        let label = probed
+            .iter()
+            .find(|probed| probed.index == stream.index && probed.codec == stream.codec)
+            .and_then(|probed| probed.sample_entry.as_deref());
+        if let Some(label) = label {
+            if stream.sample_entry.as_deref() != Some(label) {
+                stream.sample_entry = Some(label.to_owned());
+                changed = true;
+            }
+        }
+    }
+    changed
+        .then(|| serde_json::to_string(&stored).ok())
+        .flatten()
+}
+
 fn int_field(stream: &Value, key: &str) -> Option<i64> {
     stream.get(key).and_then(|v| v.as_i64())
 }
@@ -1268,7 +1367,7 @@ fn disposition(stream: &Value, key: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn is_attached_pic(stream: &Value) -> bool {
+pub(super) fn is_attached_pic(stream: &Value) -> bool {
     disposition(stream, "attached_pic")
 }
 
@@ -2709,6 +2808,184 @@ pub(crate) mod tests {
         );
     }
 
+    /// The reference fault: an MP4 whose audio entry says `ac-3` while each
+    /// sample carries an AC-3 core frame and an E-AC-3 dependent frame.
+    /// ffprobe names the essence and still prints the container's label.
+    #[test]
+    fn audio_sample_entry_is_the_iso_bmff_label_beside_the_probed_codec() {
+        let stream = json!({
+            "codec_type": "audio", "codec_name": "eac3", "channels": 8,
+            "codec_tag_string": "ac-3", "codec_tag": "0x332d6361"
+        });
+        let mp4 = json!({
+            "format": { "format_name": "mov,mp4,m4a,3gp,3g2,mj2" },
+            "streams": [stream.clone()]
+        });
+        let audio = &parse_probe_json(&mp4).audio_streams[0];
+        assert_eq!(audio.codec, "eac3");
+        assert_eq!(audio.sample_entry.as_deref(), Some("ac-3"));
+        assert!(audio.sample_entry_contradiction().is_some());
+
+        // The same key is not a sample entry anywhere else: Matroska has no
+        // tag, MPEG-TS prints a registration descriptor, and a document with
+        // no format object does not say what it is.
+        for format in [
+            Some("matroska,webm"),
+            Some("mpegts"),
+            Some("mp3"),
+            Some("mpeg"),
+            None,
+        ] {
+            let mut document = json!({ "streams": [stream.clone()] });
+            if let Some(format) = format {
+                document["format"] = json!({ "format_name": format });
+            }
+            assert_eq!(
+                parse_probe_json(&document).audio_streams[0].sample_entry,
+                None,
+                "{format:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn audio_sample_entry_keeps_only_a_four_byte_label_in_its_own_case() {
+        let entry = |value: Value| {
+            let document = json!({
+                "format": { "format_name": "mov,mp4,m4a,3gp,3g2,mj2" },
+                "streams": [{
+                    "codec_type": "audio", "codec_name": "aac",
+                    "codec_tag_string": value
+                }]
+            });
+            parse_probe_json(&document).audio_streams[0]
+                .sample_entry
+                .clone()
+        };
+        for label in ["mp4a", "ec-3", "ac-3", "fLaC", "Opus", ".mp3", "raw "] {
+            assert_eq!(entry(json!(label)).as_deref(), Some(label));
+        }
+        for value in [
+            Value::Null,
+            json!(7),
+            json!(""),
+            json!("0000"),
+            json!("[0][0][0][0]"),
+            json!("ms[0]U"),
+            json!("ac3"),
+            json!("ec-3x"),
+            json!("éc-3"),
+            json!("ac\n3"),
+        ] {
+            assert_eq!(entry(value.clone()), None, "{value}");
+        }
+        // A stored row is read through the same rule.
+        let stored: AudioStream = serde_json::from_value(json!({
+            "index": 0, "codec": "eac3", "channels": 8, "language": null,
+            "title": null, "default": true, "sample_entry": "not a label"
+        }))
+        .expect("stored audio stream");
+        assert_eq!(stored.sample_entry, None);
+        let legacy: AudioStream = serde_json::from_value(json!({
+            "index": 0, "codec": "eac3", "channels": 8, "language": null,
+            "title": null, "default": true
+        }))
+        .expect("legacy audio stream");
+        assert_eq!(legacy.sample_entry, None);
+        assert!(legacy.sample_entry_contradiction().is_none());
+        assert!(!serde_json::to_string(&legacy)
+            .expect("serialized")
+            .contains("sample_entry"));
+    }
+
+    /// Only the measured pair is a contradiction.
+    #[test]
+    fn only_an_ac3_entry_over_eac3_essence_is_a_contradiction() {
+        let stream = |codec: &str, entry: Option<&str>| AudioStream {
+            codec: codec.to_owned(),
+            sample_entry: entry.map(str::to_owned),
+            ..AudioStream::default()
+        };
+        let fault = stream("eac3", Some("ac-3"))
+            .sample_entry_contradiction()
+            .expect("the measured fault");
+        assert_eq!((fault.labelled, fault.carried), ("AC-3", "E-AC-3"));
+        for (codec, entry) in [
+            ("eac3", Some("ec-3")),
+            ("eac3", None),
+            ("ac3", Some("ac-3")),
+            ("ac3", Some("ec-3")),
+            ("aac", Some("mp4a")),
+            ("dts", Some("mp4a")),
+            ("truehd", Some("mlpa")),
+        ] {
+            assert_eq!(
+                stream(codec, entry).sample_entry_contradiction(),
+                None,
+                "{codec} in {entry:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_separate_enhancement_track_is_never_the_catalogued_picture() {
+        let base = serde_json::json!({"codec_type": "video", "codec_name": "hevc",
+            "width": 3840, "height": 2160, "color_transfer": "smpte2084"});
+        let enhancement = serde_json::json!({"codec_type": "video", "codec_name": "hevc",
+            "width": 1920, "height": 1080, "color_transfer": "smpte2084",
+            "side_data_list": [{"side_data_type": "DOVI configuration record",
+                "dv_profile": 7, "rpu_present_flag": 1, "el_present_flag": 1,
+                "bl_present_flag": 0, "dv_bl_signal_compatibility_id": 6}]});
+        for (order, playable) in [
+            ([&base, &enhancement], true),
+            ([&enhancement, &base], false),
+        ] {
+            let mut streams = order.map(Clone::clone);
+            for (index, stream) in streams.iter_mut().enumerate() {
+                stream["index"] = index.into();
+            }
+            let document = serde_json::json!({ "streams": streams });
+            let result = parse_probe_json(&document);
+            assert_eq!((result.width, result.height), (Some(3840), Some(2160)));
+            let stored: Value =
+                serde_json::from_str(result.raw_json.as_deref().expect("document")).expect("JSON");
+            if playable {
+                assert_eq!(result.hdr.as_deref(), Some("dolby_vision"));
+                assert_eq!(
+                    result.hdr_format.as_deref(),
+                    Some("Dolby Vision · Profile 7 (HDR10-compatible)")
+                );
+                assert_eq!(result.dolby_vision.profile, Some(7));
+                assert_eq!(result.dolby_vision.el_present, Some(true));
+                assert!(result.dolby_vision.in_band_only);
+                assert_eq!(
+                    stored[super::super::dv_layers::LAYERS_FIELD],
+                    serde_json::json!({"base": 0, "enhancement": 1})
+                );
+                // A row catalogued before this was read gets the same facts
+                // from its stored document and first frame, once.
+                let read = PacketSampleRead {
+                    frame: serde_json::json!({"frames": [{}]}),
+                    graft: None,
+                };
+                let promotion =
+                    promote_from_packet_sample(&document.to_string(), &read).expect("promotion");
+                assert_eq!(promotion.field, super::super::dv_layers::LAYERS_FIELD);
+                assert_eq!(promotion.dolby_vision, result.dolby_vision);
+                assert_eq!(Some(promotion.hdr_format), result.hdr_format);
+                assert!(!stored_document_may_carry_in_band_dolby_vision(
+                    &stored.to_string()
+                ));
+            } else {
+                // Every copy maps the first video stream, so an enhancement
+                // layer in that place cannot be played with its base yet.
+                assert_eq!(result.hdr.as_deref(), Some("hdr10"));
+                assert!(result.dolby_vision.is_empty());
+                assert_eq!(stored, document);
+            }
+        }
+    }
+
     #[test]
     fn field_order_uses_the_first_playable_video_and_keeps_the_probe_token() {
         let j = json!({
@@ -2868,7 +3145,8 @@ mod namespace_tests {
                         continue;
                     }
                     assert!(
-                    key == "chapters" || key == "streams" || key.starts_with(super::APPLICATION_FIELD_PREFIX),
+                    matches!(key.as_str(), "chapters" | "format" | "streams")
+                        || key.starts_with(super::APPLICATION_FIELD_PREFIX),
                     "{}: probe_json path '$.{key}' is neither an FFprobe section nor an application graft",
                     path.display()
                 );

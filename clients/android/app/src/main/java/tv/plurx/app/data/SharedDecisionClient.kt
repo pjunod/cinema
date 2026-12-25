@@ -16,6 +16,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.MediaType.Companion.toMediaType
 import tv.plurx.app.BuildConfig
+import tv.plurx.app.diagnostics.DiagnosticRequest
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 import kotlin.coroutines.coroutineContext
@@ -263,7 +264,11 @@ internal class SharedDecisionClient private constructor(private val auth: Sessio
             val cancellation = coroutineContext[Job]?.invokeOnCompletion(onCancelling = true, invokeImmediately = true) { if (it != null) call.cancel() }
             try {
                 require(registration.generation == auth.generation); current(); ensureActive()
-                call.execute().use { response ->
+                // A decision or Start records itself: this transport is not the
+                // app client whose interceptor records every other request.
+                val observed = if (typedRefusals) DiagnosticRequest(request, auth.generation) else null
+                val answer = try { call.execute() } catch (error: java.io.IOException) { observed?.unanswered(call, error); throw error }
+                (observed?.answered(answer, readRefusal = answer.code != 401 && answer.code != 403) ?: answer).use { response ->
                     current(); ensureActive()
                     require(response.request.url == request.url && response.priorResponse == null)
                     if (response.code !in statuses) {

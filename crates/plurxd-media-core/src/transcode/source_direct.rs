@@ -66,8 +66,9 @@ impl<F: Future> Future for BudgetedSourceWorker<F> {
 }
 
 /// A published direct session with no open body and no new byte request for
-/// this long retires, the same idle bound the VOD presentation uses. Status
-/// renews the lease but is never viewer activity.
+/// this long retires, the same idle bound the VOD presentation uses. It runs
+/// from the last byte open or the end of the last byte body, whichever is
+/// later. Status renews the lease but is never viewer activity.
 pub(crate) const SOURCE_DIRECT_IDLE: Duration = Duration::from_secs(300);
 
 /// Prepared by current Source authority and the actual decision engine with
@@ -355,6 +356,7 @@ impl SourceViewerActor {
             source: None,
             source_request: None,
             writer: std::sync::OnceLock::new(),
+            direct_bytes: false,
         })
     }
     /// The published direct session for Start replay and status. It renews
@@ -547,6 +549,7 @@ impl SourceViewerActor {
             .lock()
             .expect("Source worker state")
             .direct_activity = Some(Instant::now());
+        guard.direct_bytes = true;
         Ok(SourceDirectOpened {
             payload: {
                 #[cfg(target_os = "linux")]
@@ -1287,13 +1290,11 @@ impl TranscodeManager {
                     _ = notification => {},
                     () = shutdown.cancelled() => break,
                     _ = renewal.tick() => {
-                        let idle = {
-                            let current = owner.state.lock().expect("Source worker state");
-                            current.responses_closed()
-                                && current
-                                    .direct_activity
-                                    .is_none_or(|at| at.elapsed() >= SOURCE_DIRECT_IDLE)
-                        };
+                        let idle = owner
+                            .state
+                            .lock()
+                            .expect("Source worker state")
+                            .direct_idle();
                         if idle {
                             break;
                         }
