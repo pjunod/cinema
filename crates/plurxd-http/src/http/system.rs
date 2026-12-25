@@ -19,6 +19,7 @@ use plurx_core::metadata::genres::GenreBackfillReport;
 use plurx_core::store::{keys, Store};
 use serde::{Deserialize, Serialize};
 
+use super::activity_shared::SharedPlayback;
 use super::auth::LoginResponse;
 use super::error::ApiError;
 use super::extract::{AdminUser, AuthUser};
@@ -5308,6 +5309,9 @@ struct ClusterDelivery {
     /// Viewer's node, worker and path; empty from a peer that predates them.
     #[serde(flatten)]
     route: super::internal_activity::ActivityRoute,
+    /// See [`Delivery::shared`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shared: Option<SharedPlayback>,
 }
 
 impl ClusterDelivery {
@@ -5330,6 +5334,7 @@ impl ClusterDelivery {
             node_id: node_id.to_owned(),
             viewer: delivery.viewer,
             route: delivery.route,
+            shared: delivery.shared,
         }
     }
 
@@ -5337,11 +5342,19 @@ impl ClusterDelivery {
         // A peer's session rows stop by their one-way session id, as local
         // ones do; a sessionless row carries its own handle (or none, from a
         // peer that predates it, which then offers no Stop).
-        let (stop_kind, stop_id) = match (&delivery.stop_id, &delivery.session_id) {
-            (Some(stop_id), _) => (Some("direct"), Some(stop_id.clone())),
-            (None, Some(session_id)) => (Some("session"), Some(session_id.clone())),
-            (None, None) => (None, None),
+        let (stop_kind, stop_id) = match (&delivery.shared, &delivery.stop_id, &delivery.session_id)
+        {
+            (Some(shared), _, _) => (Some("shared"), Some(shared.stop_id.clone())),
+            (None, Some(stop_id), _) => (Some("direct"), Some(stop_id.clone())),
+            (None, None, Some(session_id)) => (Some("session"), Some(session_id.clone())),
+            (None, None, None) => (None, None),
         };
+        let (file_id, item_id) = delivery
+            .shared
+            .as_ref()
+            .map_or((delivery.file_id, delivery.item_id), |shared| {
+                (shared.file_id, shared.item_id)
+            });
         Self {
             stop_kind,
             stop_id,
@@ -5349,8 +5362,8 @@ impl ClusterDelivery {
             method: delivery.method,
             presentation: delivery.presentation,
             user: delivery.user,
-            file_id: delivery.file_id,
-            item_id: delivery.item_id,
+            file_id,
+            item_id,
             title: delivery.title,
             started_unix: delivery.started_unix,
             idle_seconds: delivery.idle_seconds,
@@ -5360,6 +5373,7 @@ impl ClusterDelivery {
             node_id,
             viewer: delivery.viewer,
             route: delivery.route,
+            shared: delivery.shared,
         }
     }
 }
@@ -5617,7 +5631,14 @@ fn source_processed_owner<'a>(
                 if snapshot
                     .source_processed
                     .iter()
-                    .any(|row| row.stop_id == stop_id)
+                    .map(|row| &row.stop_id)
+                    .chain(
+                        snapshot
+                            .deliveries
+                            .iter()
+                            .filter_map(|row| row.shared.as_ref().map(|shared| &shared.stop_id)),
+                    )
+                    .any(|id| id == stop_id)
                     && owner.replace(node_id.as_str()).is_some()
                 {
                     return Err(());
@@ -6229,6 +6250,13 @@ async fn local_streams(state: &AppState) -> usize {
     state.transcode.active_sessions().await
         + state.streams.list().len()
         + state.direct_plays.list().len()
+        // A shared VOD is already one of the active sessions.
+        + state
+            .transcode
+            .source_shared_activities()
+            .iter()
+            .filter(|row| row.kind != crate::transcode::source_actor::SourceSharedKind::Vod)
+            .count()
 }
 
 async fn local_activity(state: &AppState) -> Result<Vec<Activity>, ApiError> {
@@ -6433,7 +6461,8 @@ pub struct Delivery {
     pub session_id: Option<String>,
     /// What `POST /activity/streams/stop` takes for this row: `kind` is
     /// `session` (an HLS/VOD session, `stop_id` = `session_id`) or `direct`
-    /// (a direct play or progressive remux, `stop_id` its one-way handle).
+    /// (a direct play or progressive remux, `stop_id` its one-way handle), or
+    /// `shared` (a stream served over a share, `stop_id` = `shared.stop_id`).
     pub stop_kind: Option<&'static str>,
     pub stop_id: Option<String>,
     /// Bytes handed to this client, where anything counts them. Direct play
@@ -6449,9 +6478,89 @@ pub struct Delivery {
     /// (CLUSTER-FEATURE-VISIBILITY.md, "Activity roles").
     #[serde(flatten)]
     pub route: super::internal_activity::ActivityRoute,
+    /// Present when this stream is served over a share, for an administrator.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shared: Option<SharedPlayback>,
 }
 
-/// Everything currently being delivered, from the three places that know.
+/// The parts of a delivery row that a share decides who may see.
+struct SharedParts<'a> {
+    shared: &'a mut Option<SharedPlayback>,
+    user: &'a str,
+    title: &'a str,
+    file_id: &'a mut i64,
+    item_id: &'a mut i64,
+    stop_kind: &'a mut Option<&'static str>,
+    stop_id: &'a mut Option<String>,
+}
+
+trait SharedRow {
+    fn shared_parts(&mut self) -> SharedParts<'_>;
+}
+
+impl SharedRow for Delivery {
+    fn shared_parts(&mut self) -> SharedParts<'_> {
+        SharedParts {
+            shared: &mut self.shared,
+            user: &self.user,
+            title: &self.title,
+            file_id: &mut self.file_id,
+            item_id: &mut self.item_id,
+            stop_kind: &mut self.stop_kind,
+            stop_id: &mut self.stop_id,
+        }
+    }
+}
+
+impl SharedRow for ClusterDelivery {
+    fn shared_parts(&mut self) -> SharedParts<'_> {
+        SharedParts {
+            shared: &mut self.shared,
+            user: &self.user,
+            title: &self.title,
+            file_id: &mut self.file_id,
+            item_id: &mut self.item_id,
+            stop_kind: &mut self.stop_kind,
+            stop_id: &mut self.stop_id,
+        }
+    }
+}
+
+/// Fit the shared rows to their reader. An administrator gets viewer codes
+/// short enough to say aloud; a household reader keeps the row but not which
+/// title, which server, which person, or how to stop it.
+fn finish_shared_rows<T: SharedRow>(mut rows: Vec<T>, admin: bool) -> Vec<T> {
+    if admin {
+        super::activity_shared::show_viewer_codes(
+            rows.iter_mut()
+                .filter_map(|row| row.shared_parts().shared.as_mut()),
+        );
+        return rows;
+    }
+    for row in &mut rows {
+        let row = row.shared_parts();
+        if super::activity_shared::is_shared_row(row.shared.as_ref(), row.user, row.title) {
+            *row.shared = None;
+            *row.file_id = 0;
+            *row.item_id = 0;
+            *row.stop_kind = None;
+            *row.stop_id = None;
+        }
+    }
+    rows
+}
+
+/// The same for the native `sessions` rows, whose ids keep their type.
+fn hide_shared_sessions(sessions: &mut [crate::transcode::SessionInfo]) {
+    for session in sessions {
+        if super::activity_shared::is_shared_row(None, &session.user_name, &session.item_title) {
+            session.file_id = 0;
+            session.item_id = 0;
+        }
+    }
+}
+
+/// Everything currently being delivered, from the places that know.
 ///
 /// Deliberately a join at read time rather than one registry. The two session
 /// registries own exact lifetimes — a reap, a `StreamGuard` drop — and their
@@ -6459,14 +6568,19 @@ pub struct Delivery {
 /// its holders await, `progressive::Streams` a sync one because a `Drop`
 /// deregisters and a `Drop` cannot await. Merging them would have forced one
 /// answer onto the other. Here, in an async handler, both can simply be read.
-async fn deliveries(state: &AppState) -> (Vec<crate::transcode::SessionInfo>, Vec<Delivery>) {
+async fn deliveries(
+    state: &AppState,
+    admin: bool,
+) -> (Vec<crate::transcode::SessionInfo>, Vec<Delivery>) {
     let sessions = state.transcode.list_deliveries().await;
     let sharing_sources = state
         .transcode
         .source_session_ingress(&state.source_http_starts.ingress_nodes());
+    let mut shared = super::activity_shared::local_shared(state, admin).await;
     let mut out: Vec<Delivery> = sessions
         .iter()
         .map(|(s, method)| Delivery {
+            shared: None,
             vod_observation: s.vod_observation.clone(),
             method: method.as_str(),
             presentation: Some(s.presentation),
@@ -6495,6 +6609,36 @@ async fn deliveries(state: &AppState) -> (Vec<crate::transcode::SessionInfo>, Ve
         })
         .collect();
 
+    for row in &mut out {
+        row.shared = row
+            .session_id
+            .as_ref()
+            .and_then(|id| shared.sessions.remove(id));
+        if let Some(shared) = &row.shared {
+            row.stop_kind = Some("shared");
+            row.stop_id = Some(shared.stop_id.clone());
+        }
+    }
+    out.extend(shared.rows.into_iter().map(|(method, row)| Delivery {
+        vod_observation: None,
+        method: method.as_str(),
+        presentation: None,
+        user: row.user,
+        file_id: row.shared.as_ref().map_or(0, |shared| shared.file_id),
+        item_id: row.shared.as_ref().map_or(0, |shared| shared.item_id),
+        title: row.title,
+        started_unix: row.started_unix,
+        idle_seconds: row.idle_seconds,
+        session_id: None,
+        stop_kind: Some("shared"),
+        stop_id: row.shared.as_ref().map(|shared| shared.stop_id.clone()),
+        delivered_bytes: None,
+        delivered_bps: None,
+        viewer: row.viewer,
+        route: row.route,
+        shared: row.shared,
+    }));
+
     // The two routes that hold no session. A remux carries the item id already
     // loaded at stream start, while titles are resolved here so they do not go
     // stale against a rename.
@@ -6502,6 +6646,7 @@ async fn deliveries(state: &AppState) -> (Vec<crate::transcode::SessionInfo>, Ve
     for stream in state.streams.list() {
         out.push(Delivery {
             vod_observation: None,
+            shared: None,
             method: crate::delivery::Method::Remux.as_str(),
             presentation: None,
             user: stream.user_name,
@@ -6528,6 +6673,7 @@ async fn deliveries(state: &AppState) -> (Vec<crate::transcode::SessionInfo>, Ve
     for play in state.direct_plays.list() {
         out.push(Delivery {
             vod_observation: None,
+            shared: None,
             method: crate::delivery::Method::Direct.as_str(),
             presentation: None,
             user: play.user_name,
@@ -6616,7 +6762,7 @@ pub async fn activity_detail(
     let ((sessions, deliveries), peers, hostnames, source_processed, receiver_processed) =
         if replicated {
             let (local, peers, hostnames, source_processed, receiver_processed) = tokio::join!(
-                deliveries(&state),
+                deliveries(&state, user.0.is_admin),
                 peer_activity(&state),
                 node_hostnames(&state, user.0.is_admin),
                 async {
@@ -6643,7 +6789,7 @@ pub async fn activity_detail(
             )
         } else {
             (
-                deliveries(&state).await,
+                deliveries(&state, user.0.is_admin).await,
                 PeerActivityRead::LocalOnly,
                 BTreeMap::new(),
                 if user.0.is_admin {
@@ -6666,6 +6812,10 @@ pub async fn activity_detail(
     };
     // Topology is configuration, not the number of peers answering this read.
     let clustered = replicated;
+    let mut sessions = sessions;
+    if !user.0.is_admin {
+        hide_shared_sessions(&mut sessions);
+    }
     let live_tv = clustered_live_tv(state.live_tv.activities(), &peers);
     let dvr_peers = match &peers {
         PeerActivityRead::Peers(outcomes) => Some(outcomes),
@@ -6673,10 +6823,14 @@ pub async fn activity_detail(
     };
     let dvr = super::dvr::collect_overview(&state, user.0.id, user.0.is_admin, dvr_peers).await;
     let deliveries = if clustered {
-        serde_json::to_value(clustered_deliveries(&state.node_id, deliveries, &peers))
-            .map_err(|error| ApiError::Internal(error.to_string()))?
+        serde_json::to_value(finish_shared_rows(
+            clustered_deliveries(&state.node_id, deliveries, &peers),
+            user.0.is_admin,
+        ))
+        .map_err(|error| ApiError::Internal(error.to_string()))?
     } else {
-        serde_json::to_value(deliveries).map_err(|error| ApiError::Internal(error.to_string()))?
+        serde_json::to_value(finish_shared_rows(deliveries, user.0.is_admin))
+            .map_err(|error| ApiError::Internal(error.to_string()))?
     };
     let offline = offline_work(&state).await?;
     let scans = scan_rows(&state).await?;
@@ -6994,11 +7148,11 @@ pub async fn stop_session(
         };
     }
     if id.starts_with("source-s-") {
-        match state.transcode.stop_source_processed_session(&id).await {
+        match state.transcode.stop_source_session(&id).await {
             Ok(true) => return Ok(Json(serde_json::json!({ "ok": true }))),
             Err(_) => {
                 return Err(ApiError::ServiceUnavailable(
-                    "Source processed work is still settling".to_owned(),
+                    "the shared stream is still closing".to_owned(),
                 ))
             }
             Ok(false) => {}
@@ -7021,16 +7175,16 @@ pub async fn stop_session(
                 })?;
             return match status {
                 StatusCode::NO_CONTENT => Ok(Json(serde_json::json!({ "ok": true }))),
-                StatusCode::NOT_FOUND => Err(ApiError::NotFound("Source processed session")),
+                StatusCode::NOT_FOUND => Err(ApiError::NotFound("shared stream")),
                 StatusCode::SERVICE_UNAVAILABLE => Err(ApiError::ServiceUnavailable(
-                    "Source processed work is still settling".to_owned(),
+                    "the shared stream is still closing".to_owned(),
                 )),
                 _ => Err(ApiError::Internal(
                     "unexpected Source stop status".to_owned(),
                 )),
             };
         }
-        return Err(ApiError::NotFound("Source processed session"));
+        return Err(ApiError::NotFound("shared stream"));
     }
     stop_hls_session_here(state, &id).await.map(Json)
 }

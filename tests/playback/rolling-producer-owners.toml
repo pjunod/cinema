@@ -2614,6 +2614,8 @@ pattern = "terminal_reason"
 # durable reasons (`deleted`, `admin_stop`). No new writer of a terminal cause.
 # 56 -> 57 with the E1c review: route_view_tests.rs's ended-row helper names
 # the durable reason. Test-only.
+# Shared playback in Activity: an administrator's stop settles the Source route as
+# the existing admin_stop cause (+2 source_actor.rs); its test reads that cause.
 [module_symbols.occurrences]
 "crates/plurxd-app/src/state/tests.rs" = 1
 "crates/plurxd-http/src/http/analysis.rs" = 3
@@ -2626,6 +2628,7 @@ pattern = "terminal_reason"
 "crates/plurxd-http/src/http/hls/tests/chunk_03.rs" = 1
 "crates/plurxd-http/src/http/hls/tests/chunk_04.rs" = 6
 "crates/plurxd-http/src/http/internal_media_sessions.rs" = 2
+"crates/plurxd-http/src/http/shared_source_activity_tests.rs" = 1
 "crates/plurxd-http/src/http/shared_source_superseded.rs" = 1
 "crates/plurxd-media-core/src/media_sessions.rs" = 5
 "crates/plurxd-media-core/src/media_sessions/cleanup_tests.rs" = 2
@@ -2633,7 +2636,7 @@ pattern = "terminal_reason"
 "crates/plurxd-media-core/src/media_sessions/test_support.rs" = 1
 "crates/plurxd-media-core/src/media_sessions/tests.rs" = 2
 "crates/plurxd-media-core/src/transcode/adaptive_attempts.rs" = 2
-"crates/plurxd-media-core/src/transcode/source_actor.rs" = 1
+"crates/plurxd-media-core/src/transcode/source_actor.rs" = 3
 "crates/plurxd-media-core/src/transcode/source_actor/settlement_tests.rs" = 1
 "crates/plurxd-media-core/src/transcode/tests/source_actor.rs" = 1
 "crates/plurxd-media-core/src/vod/index_refusal.rs" = 1
@@ -5315,6 +5318,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # bounds the preparation gate's accepted-capabilities read by the existing PREPARATION_STORE_BUDGET
 # before staging. A timeout stages as before; it owns no task, timer task, retry or process.
 # Viewer AI subtitle quick wins (#2721): worker.rs extracts the existing loop wait into idle(), whose new wake test adds a test-only deadline (+1); subtitle_translation_tests.rs +1 test-only 5 ms sleep in the cue-lease reuse test. No production timer, task or process: http/subtitle_translation_tests.rs 1 -> 2, subtitle_translation_app/worker.rs 1 -> 2.
+# Shared playback in Activity: +1 bounds how long an administrator's stop waits for
+# the Source owner, which keeps settling on its own; +1 bounds that stop in its test.
 # Remux beside a yielding finite trial (Linux): test-only bounds and short polls around awaited futures; none outlives its test.
 # Seek bar pictures of an opened film: +7. http/scrub_previews.rs +1, the 2 s bound
 # on listing the peers to ask. sweep.rs +2, the 5 s limit on holding the heavy
@@ -5517,6 +5522,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/shared_receiver_playback.rs" = 19
 "crates/plurxd-http/src/http/shared_receiver_retirement.rs" = 7
 # The held-range test waits past the peer guard's 3 s default (+1).
+"crates/plurxd-http/src/http/shared_source_activity_tests.rs" = 1
 # +5: the idle tests' bounded waits (four timeouts) and one 5 ms observation poll. Test-only.
 "crates/plurxd-http/src/http/shared_source_direct_tests.rs" = 17
 # The optional refusal-stage probe protects the original Start dispatch reserve.
@@ -5703,6 +5709,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/transcode/rolling/session.rs" = 6
 "crates/plurxd-media-core/src/transcode/session_request.rs" = 4
 "crates/plurxd-media-core/src/transcode/source_actor.rs" = 5
+"crates/plurxd-media-core/src/transcode/source_actor/activity.rs" = 1
 "crates/plurxd-media-core/src/transcode/source_actor/growing.rs" = 1
 "crates/plurxd-media-core/src/transcode/source_actor/restart_admission_tests.rs" = 3
 "crates/plurxd-media-core/src/transcode/source_actor/settlement_tests.rs" = 6
@@ -8317,6 +8324,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 # Remux beside a yielding finite trial (Linux): the same stand-in, and in-process HTTP response reads.
 # Copied-audio clock (#2653): the test's mkfifo `.status()` launch.
 # GPU speech: that test's one `.output()` launch, awaited by the test.
+# Shared playback in Activity: +1 response.status() assertion in a test; no process.
 # +1 test-only in transcode/tests/source_actor.rs: `source_control_ack_refused_without_slot`
 # runs its fixture on a std thread with an explicit 2 MiB stack, so that
 # RUST_MIN_STACK cannot hide a fixture that outgrew the default. The test joins
@@ -8456,6 +8464,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-http/src/http/shared_receiver_orphans.rs" = 6
 "crates/plurxd-http/src/http/shared_receiver_playback.rs" = 2
 # Includes the fixture-only split HTTP client.
+"crates/plurxd-http/src/http/shared_source_activity_tests.rs" = 1
 "crates/plurxd-http/src/http/shared_source_assets.rs" = 29
 # The held-range test spawns its one request; no process (+1).
 # +1: matches `.status()` by shape on an HTTP response; no process is launched.
