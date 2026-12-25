@@ -100,6 +100,9 @@ final class AppModel: ObservableObject {
     @Published private(set) var topShelfRequest: TopShelfLink?
     #endif
     private var authenticationGeneration: UInt64 = 0
+    /// Changes with every sign-in and sign-out, so an owner outside this class
+    /// can tell that an answer belongs to a session that has ended.
+    var authenticationEpoch: UInt64 { authenticationGeneration }
     private var transientAuthentication = false
     #if DEBUG
     var testAcceptanceLaunch: PlaybackAcceptanceLaunch?

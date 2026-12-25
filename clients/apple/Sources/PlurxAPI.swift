@@ -460,6 +460,15 @@ struct PlurxAPI {
     func claimDeviceSignIn(code: String) async throws -> DeviceSignInClaim {
         try await post("auth/device-sign-ins/claim", body: DeviceSignInClaimRequest(code: code))
     }
+    #if !os(tvOS)
+    // The nearby prompt. A television shows the number and never the card.
+    func nearbyDeviceSignIns() async throws -> DeviceSignInNearbyList {
+        try await get("auth/device-sign-ins/nearby")
+    }
+    func claimNearbyDeviceSignIn(id: String, number: Int) async throws -> DeviceSignInClaim {
+        try await post("auth/device-sign-ins/\(id)/claim", body: DeviceSignInNumberRequest(number: number))
+    }
+    #endif
     func approveDeviceSignIn(id: String) async throws { try await postNoContent("auth/device-sign-ins/\(id)/approve") }
     func denyDeviceSignIn(id: String) async throws { try await postNoContent("auth/device-sign-ins/\(id)/deny") }
     func me() async throws -> User { try await get("me") }

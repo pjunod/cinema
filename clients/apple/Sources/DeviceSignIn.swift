@@ -93,6 +93,9 @@ final class DeviceSignInController: ObservableObject {
     }
 
     @Published private(set) var state: State = .hidden
+    /// The number to pick on a nearby signed-in device; nil when the server
+    /// will not prompt one for this request.
+    @Published private(set) var match: Int?
     /// Changes when the person asks for a new code, restarting the run.
     @Published private(set) var attempt = 0
     /// Kept across a trip to the background, so coming back does not leave a
@@ -114,6 +117,7 @@ final class DeviceSignInController: ObservableObject {
 
     func retry() {
         request = nil
+        match = nil
         state = .retrying
         attempt += 1
     }
@@ -195,6 +199,7 @@ final class DeviceSignInController: ObservableObject {
             request = Request(id: answer.id, secret: answer.secret, link: link,
                               interval: max(1, answer.interval),
                               deadline: Date().addingTimeInterval(TimeInterval(max(1, answer.expiresIn))))
+            match = answer.match
             state = .waiting(link)
             return .started
         } catch {
@@ -263,3 +268,149 @@ enum DeviceSignInRefusal {
         }
     }
 }
+
+#if !os(tvOS)
+/// The signed-in side of the nearby prompt: asks which devices on this home
+/// network are waiting, offers one at a time, and claims it when the person
+/// picks its number. The root view runs it only while the scene is active.
+@MainActor
+final class DeviceSignInNearbyController: ObservableObject {
+    /// The settings toggle; on unless it was turned off.
+    static let enabledKey = "plurx.nearbySignInOffers"
+    /// When "Not me" stops hiding the card, in seconds since 1970.
+    static let mutedUntilKey = "plurx.nearbySignInMutedUntil"
+    static let muteSeconds: TimeInterval = 600
+    static let wrongNumber = "That number didn't match. Scan the code on that device instead."
+
+    /// The one request the card asks about.
+    @Published private(set) var offer: DeviceSignInNearbyRequest?
+    /// What the card says instead, for a few seconds, after a refused pick.
+    @Published private(set) var notice: String?
+    /// A right pick. The approval sheet is up while this is set.
+    @Published var claim: DeviceSignInClaim?
+    @Published private(set) var busy = false
+
+    private let defaults: UserDefaults
+    private let now: () -> Date
+    private let sleep: (Int) async throws -> Void
+    private var owner: UInt64?
+    /// Requests already picked or refused; never offered again.
+    private var spent: Set<String> = []
+
+    init(defaults: UserDefaults = .standard,
+         now: @escaping () -> Date = Date.init,
+         sleep: @escaping (Int) async throws -> Void = { try await Task.sleep(for: .seconds($0)) }) {
+        self.defaults = defaults
+        self.now = now
+        self.sleep = sleep
+    }
+
+    private var enabled: Bool { defaults.object(forKey: Self.enabledKey) as? Bool ?? true }
+
+    /// Seconds of "Not me" left. A stamp further out than the window itself is
+    /// a changed clock, not a longer wish.
+    var muteRemaining: TimeInterval {
+        let left = defaults.double(forKey: Self.mutedUntilKey) - now().timeIntervalSince1970
+        return left > 0 && left <= Self.muteSeconds ? left : 0
+    }
+
+    func notMe() {
+        defaults.set(now().timeIntervalSince1970 + Self.muteSeconds, forKey: Self.mutedUntilKey)
+        offer = nil
+    }
+
+    func dismissNotice() { notice = nil }
+
+    /// Everything here belongs to one sign-in.
+    private func adopt(_ epoch: UInt64) {
+        guard owner != epoch else { return }
+        owner = epoch
+        offer = nil
+        notice = nil
+        claim = nil
+        busy = false
+        spent = []
+    }
+
+    /// Polls until the server says to stop, this sign-in ends or the task is
+    /// cancelled. The next activation of the scene runs it again.
+    func run(model: AppModel, active: Bool) async {
+        adopt(model.authenticationEpoch)
+        offer = nil
+        if model.phase != .ready {
+            claim = nil
+            notice = nil
+            return
+        }
+        let epoch = model.authenticationEpoch
+        var interval = 30
+        while active, enabled, !Task.isCancelled, model.phase == .ready, model.authenticationEpoch == epoch {
+            let muted = muteRemaining
+            if muted > 0 {
+                do { try await sleep(max(1, min(60, Int(muted.rounded(.up))))) } catch { return }
+                continue
+            }
+            do {
+                let list = try await model.requireAPI().nearbyDeviceSignIns()
+                guard !Task.isCancelled, model.authenticationEpoch == epoch else { return }
+                show(list.requests)
+                guard let after = list.pollAfter else {
+                    offer = nil
+                    return
+                }
+                interval = max(1, after)
+            } catch {
+                guard !Task.isCancelled, model.authenticationEpoch == epoch else { return }
+                if let status = (error as? APIError)?.httpStatus, status == 401 || status == 404 {
+                    offer = nil
+                    return
+                }
+            }
+            do { try await sleep(interval) } catch { return }
+        }
+    }
+
+    /// One card at a time: the one already up stays while the server still
+    /// lists it, and nothing replaces it mid-answer.
+    private func show(_ requests: [DeviceSignInNearbyRequest]) {
+        guard !busy, claim == nil, notice == nil, muteRemaining == 0 else { return }
+        let open = requests.filter { !spent.contains($0.id) }
+        offer = open.first(where: { $0.id == offer?.id }) ?? open.first
+    }
+
+    func pick(_ number: Int, model: AppModel) async {
+        guard let request = offer, !busy, model.phase == .ready else { return }
+        adopt(model.authenticationEpoch)
+        guard offer != nil else { return }
+        let epoch = model.authenticationEpoch
+        let api = model.requireAPI()
+        busy = true
+        do {
+            let found = try await api.claimNearbyDeviceSignIn(id: request.id, number: number)
+            guard model.authenticationEpoch == epoch, model.phase == .ready else {
+                // Claimed for a session that has since ended: give it back.
+                try? await api.denyDeviceSignIn(id: found.id)
+                return
+            }
+            busy = false
+            spent.insert(request.id)
+            offer = nil
+            claim = found
+        } catch {
+            guard model.authenticationEpoch == epoch else { return }
+            busy = false
+            offer = nil
+            let failure = error as? APIError
+            if failure?.refusalCode == "sign_in_match_wrong" {
+                spent.insert(request.id)
+                notice = Self.wrongNumber
+            } else if failure?.httpStatus == 401, model.noteAuthFailure(error) {
+                return
+            } else {
+                if failure?.httpStatus == 404 { spent.insert(request.id) }
+                notice = DeviceSignInRefusal.message(for: error, step: failure?.httpStatus == 404 ? .decide : .claim)
+            }
+        }
+    }
+}
+#endif

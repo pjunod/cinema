@@ -119,6 +119,8 @@ struct RootView: View {
     @State private var invitationRecoveryPresented = false
     @State private var pendingInvitationHandoff: InvitationTapHandoff?
     @State private var invitationForegroundPresented = false
+    @StateObject private var nearbySignIn = DeviceSignInNearbyController()
+    @AppStorage(DeviceSignInNearbyController.enabledKey) private var nearbySignInOffers = true
     @ObservedObject private var downloads = OfflineDownloadManager.shared
     @ObservedObject private var bookDownloads = OfflineBookManager.shared
     #endif
@@ -249,8 +251,13 @@ struct RootView: View {
                     Button("Review screen invitation") { invitationRecoveryPresented = true }.buttonStyle(.accentProminent)
                 }
                 if !invitationForegroundPresented { RemoteSuggestionCard() }
+                if model.phase == .ready, nearbySignInOffers { DeviceSignInNearbyCard(controller: nearbySignIn) }
             }.padding()
         }
+        .task(id: "\(model.phase)|\(model.authenticationEpoch)|\(scenePhase == .active)|\(nearbySignInOffers)") {
+            await nearbySignIn.run(model: model, active: scenePhase == .active)
+        }
+        .sheet(item: $nearbySignIn.claim) { DeviceSignInApprovalView(prompted: $0) }
         .sheet(isPresented: $invitationRecoveryPresented, onDismiss: finishInvitationHandoff) { InvitationTapRecoveryView() }
         .onReceive(NotificationCenter.default.publisher(for: .plurxInvitationForeground)) { _ in invitationForegroundPresented = true }
         .task(id: invitationForegroundPresented) {

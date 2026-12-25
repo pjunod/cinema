@@ -68,6 +68,55 @@ final class DeviceSignInLinkTests: XCTestCase {
     }
 }
 
+final class DeviceSignInNearbyWireTests: XCTestCase {
+    private func decode<T: Decodable>(_ type: T.Type, _ json: String) throws -> T {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try decoder.decode(type, from: Data(json.utf8))
+    }
+
+    func testAStartAsksToBePromptedAndReadsItsNumber() throws {
+        let body = try JSONSerialization.jsonObject(with: JSONEncoder().encode(DeviceSignInStartRequest(device: "Apple TV")))
+        XCTAssertEqual((body as? [String: Any])?["nearby"] as? Bool, true)
+        let start = #"{"id":"r","code":"K7QM-2XRD","secret":"s","expires_in":300,"interval":2"#
+        XCTAssertEqual(try decode(DeviceSignInStart.self, start + #","match":47}"#).match, 47)
+        XCTAssertNil(try decode(DeviceSignInStart.self, start + "}").match)
+    }
+
+    func testTheNearbyListingDecodes() throws {
+        let list = try decode(DeviceSignInNearbyList.self,
+            #"{"requests":[{"id":"a","device":"Apple TV","expires_in":120,"choices":[12,47,83]}],"poll_after":10}"#)
+        XCTAssertEqual(list.requests, [DeviceSignInNearbyRequest(id: "a", device: "Apple TV", expiresIn: 120, choices: [12, 47, 83])])
+        XCTAssertEqual(list.pollAfter, 10)
+        XCTAssertNil(try decode(DeviceSignInNearbyList.self, #"{"requests":[],"poll_after":null}"#).pollAfter)
+    }
+}
+
+#if !os(tvOS)
+@MainActor
+final class DeviceSignInNearbyMuteTests: XCTestCase {
+    func testNotMeHidesTheCardForTenMinutes() throws {
+        let name = "plurx-nearby-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        var date = Date(timeIntervalSince1970: 1_000_000)
+        let controller = DeviceSignInNearbyController(defaults: defaults, now: { date })
+        XCTAssertEqual(controller.muteRemaining, 0)
+        controller.notMe()
+        XCTAssertEqual(controller.muteRemaining, 600)
+        date += 599
+        XCTAssertEqual(controller.muteRemaining, 1)
+        // The stamp is the device's, not the screen's.
+        XCTAssertEqual(DeviceSignInNearbyController(defaults: defaults, now: { date }).muteRemaining, 1)
+        date += 1
+        XCTAssertEqual(controller.muteRemaining, 0)
+        // A clock set back does not stretch the window.
+        date -= 3_600
+        XCTAssertEqual(controller.muteRemaining, 0)
+    }
+}
+#endif
+
 @MainActor
 final class DeviceSignInAbandonmentTests: XCTestCase {
     private func decline(_ sent: XCTestExpectation) -> DeviceSignInAbandonment.Decline {

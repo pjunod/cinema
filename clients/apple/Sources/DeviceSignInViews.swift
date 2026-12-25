@@ -49,6 +49,9 @@ struct DeviceSignInPanel: View {
                     .multilineTextAlignment(.center)
             case .waiting(let link):
                 code(link)
+                if let match = controller.match {
+                    matchLine(match)
+                }
                 Text("Open Cinema on a device that's signed in, go to Settings > Account > Sign in another device, and scan this code")
                     .font(.caption)
                     .foregroundColor(Palette.muted)
@@ -71,6 +74,26 @@ struct DeviceSignInPanel: View {
             }
         }
         .frame(maxWidth: width)
+    }
+
+    private var matchSize: CGFloat {
+        #if os(tvOS)
+        return 64
+        #else
+        return 34
+        #endif
+    }
+
+    private func matchLine(_ match: Int) -> some View {
+        let number = Text(verbatim: String(match))
+            .font(.system(size: matchSize, weight: .heavy, design: .rounded))
+            .foregroundColor(Palette.accent)
+        return Text("If another device asks, choose \(number)")
+            .font(.callout.weight(.semibold))
+            .foregroundColor(Palette.onBg)
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityIdentifier("device-sign-in-match")
     }
 
     private var newCodeButton: some View {
@@ -107,11 +130,61 @@ struct DeviceSignInPanel: View {
 /// Settings > Account > Sign in another device.
 struct DeviceSignInApprovalRow: View {
     @State private var presented = false
+    @AppStorage(DeviceSignInNearbyController.enabledKey) private var offersNearby = true
 
     var body: some View {
         Button("Sign in another device") { presented = true }
             .accessibilityIdentifier("settings-sign-in-device")
             .sheet(isPresented: $presented) { DeviceSignInApprovalView() }
+        Toggle("Offer to sign in nearby devices", isOn: $offersNearby)
+            .accessibilityIdentifier("settings-nearby-sign-in")
+    }
+}
+
+/// The root view's question about a device waiting on this home network. It
+/// looks like the remote suggestion beside it.
+struct DeviceSignInNearbyCard: View {
+    @ObservedObject var controller: DeviceSignInNearbyController
+    @EnvironmentObject private var model: AppModel
+
+    var body: some View {
+        if let notice = controller.notice {
+            card {
+                Text(verbatim: notice)
+                    .multilineTextAlignment(.center)
+            }
+            .task(id: notice) {
+                try? await Task.sleep(for: .seconds(6))
+                if !Task.isCancelled { controller.dismissNotice() }
+            }
+        } else if let offer = controller.offer {
+            card {
+                let device = offer.device.flatMap { $0.isEmpty ? nil : $0 } ?? "another device"
+                Text(verbatim: "Signing in on \(device)?").font(.headline)
+                Text("Pick the number shown on that device.").font(.subheadline)
+                HStack(spacing: 12) {
+                    ForEach(offer.choices, id: \.self) { number in
+                        Button {
+                            Task { await controller.pick(number, model: model) }
+                        } label: {
+                            Text(verbatim: String(number))
+                                .font(.title2.weight(.bold).monospacedDigit())
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+                Button("Not me") { controller.notMe() }
+            }
+            .disabled(controller.busy)
+        }
+    }
+
+    private func card<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        VStack(spacing: 10, content: content)
+            .padding()
+            .frame(maxWidth: 360)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
     }
 }
 
@@ -127,6 +200,9 @@ struct DeviceSignInApprovalView: View {
     @State private var busy = false
     @State private var scanning = false
     @State private var abandonment = DeviceSignInAbandonment()
+    /// A claim the nearby prompt already made; it opens at the approval step.
+    var prompted: DeviceSignInClaim?
+    @State private var adopted = false
 
     var body: some View {
         NavigationStack {
@@ -154,7 +230,14 @@ struct DeviceSignInApprovalView: View {
             }
         }
         // Cancel and swipe-down both end here.
-        .onAppear { abandonment.opened() }
+        .onAppear {
+            abandonment.opened()
+            guard let prompted, !adopted else { return }
+            adopted = true
+            claim = prompted
+            let api = model.requireAPI()
+            abandonment.claimed(decline: { try await api.denyDeviceSignIn(id: prompted.id) })
+        }
         .onDisappear { abandonment.close() }
         .sheet(isPresented: $scanning) {
             QRCodeScannerView { payload in
