@@ -4040,12 +4040,42 @@ fn requested_tracks_exist(
 /// still evaluates each request.
 pub fn placement_refusal(snapshot: &MediaNodeSnapshot) -> Option<&'static str> {
     if snapshot.protocol_version != PROTOCOL_VERSION {
-        Some("protocol_mismatch")
-    } else if !admission_permits(snapshot) {
+        return Some("protocol_mismatch");
+    }
+    capability_refusal(
+        admission_permits(snapshot),
+        snapshot.egress_pressure,
+        !snapshot.encoders.is_empty(),
+    )
+}
+
+/// [`placement_refusal`] of this node's own [`local_snapshot`], without
+/// building one. The snapshot also carries the configured encoder limits,
+/// which are Store reads the verdict never looks at, and the cluster status
+/// route has to answer while the Store does not.
+pub fn local_placement_refusal(state: &MediaPoolDeps) -> Option<&'static str> {
+    capability_refusal(
+        local_admission_from(state.resource_runtime.as_deref())
+            .is_none_or(|admission| admission.can_admit),
+        MediaIoPressure::local(state.quality_app()).compatibility_egress_pressure(),
+        !state
+            .transcode
+            .pretranscode_capabilities()
+            .encoder_families
+            .is_empty(),
+    )
+}
+
+fn capability_refusal(
+    can_admit: bool,
+    egress_pressure: PressureBand,
+    has_encoder: bool,
+) -> Option<&'static str> {
+    if !can_admit {
         Some("cannot_admit")
-    } else if snapshot.egress_pressure == PressureBand::Unavailable {
+    } else if egress_pressure == PressureBand::Unavailable {
         Some("egress_unavailable")
-    } else if snapshot.encoders.is_empty() {
+    } else if !has_encoder {
         Some("no_encoder")
     } else {
         None
