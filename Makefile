@@ -126,10 +126,12 @@ effort-rust-check: fmt-check spike-lock-check standalone-graph-check # Compile s
 # The fast lane's Rust gate. One all-target Clippy pass type-checks everything
 # `cargo check --all-targets` does (clippy-driver is rustc plus lints), so the
 # separate check pass the lane used to run first compiled the workspace twice.
+# The workspace pass turns on cluster-integration-tests, which includes cluster:
+# some Linux tests build only with it, and nothing else on a PR compiles them.
 .PHONY: fast-rust-gate
 fast-rust-gate: fmt-check spike-lock-check standalone-graph-check # Run Clippy for standalone, clustered workspace and vendored Hiqlite
 	$(CARGO) clippy --locked -p plurxd --all-targets -- -D warnings
-	$(CARGO) clippy --workspace --locked --all-targets --features plurxd/cluster -- -D warnings
+	$(CARGO) clippy --workspace --locked --all-targets --features plurxd/cluster-integration-tests -- -D warnings
 	$(MAKE) hiqlite-vendor-clippy
 
 .PHONY: bans-check license-check lint
@@ -1295,7 +1297,7 @@ cluster-harness-check: # Run replicated growth and topology harness contracts
 .PHONY: cluster-transport-recovery-contracts
 cluster-transport-recovery-contracts: # Run transport recovery schemas, validators, and focused regressions
 	test "$$(uname -s)" = Linux
-	PLURX_EXPECT_TEST_COUNT=85 \
+	PLURX_EXPECT_TEST_COUNT=86 \
 	  PLURX_EXPECT_TEST_NAMES='transport_recovery::tests::writer_exit_after_readiness_fails_the_recovery_promptly,transport_recovery::tests::two_early_acknowledgements_cannot_hide_a_long_recovery_gap,transport_recovery::tests::writer_must_cover_the_end_of_recovery,transport_recovery::tests::whole_recovery_duration_cannot_exceed_the_absolute_deadline,transport_recovery::tests::worst_transfer_duration_covers_the_complete_source_series,transport_recovery::tests::artifact_publication_replaces_stale_bytes_without_exposing_a_partial_result,transport_recovery::tests::owned_async_task_growth_has_no_resource_slack' \
 	  scripts/require-test-count $(CARGO) test --locked \
 	  -p plurx-cluster-check transport_recovery --lib

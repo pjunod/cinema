@@ -117,7 +117,8 @@ struct SharedDecisionClient {
         if let remaining = PlaybackStartupRequestContext.remainingMs {
             request.setValue(String(max(0, remaining)), forHTTPHeaderField: "X-Plurx-Startup-Remaining-Ms")
         }
-        let data = try await SharedDecisionReadOperation(request: request, configuration: configuration, typedRefusals: true) {
+        let data = try await SharedDecisionReadOperation(request: request, configuration: configuration, typedRefusals: true,
+                                                         observed: DiagnosticRequest(request, generation: generation)) {
             try requireCurrent(); _ = try context.path("hls/sessions")
         }.read()
         try Task.checkCancellation(); try requireCurrent()
@@ -322,7 +323,10 @@ struct SharedDecisionClient {
         guard let url = URL(string: origin + (try context.path("decision", query: query))) else { throw APIError.badURL }
         var request = URLRequest(url: url); request.httpMethod = "POST"; request.httpBody = body; request.timeoutInterval = 30
         try authorize(&request); request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let data = try await SharedDecisionReadOperation(request: request, configuration: configuration, typedRefusals: true) { try requireCurrent(); _ = try context.path("decision") }.read()
+        let data = try await SharedDecisionReadOperation(request: request, configuration: configuration, typedRefusals: true,
+                                                         observed: DiagnosticRequest(request, generation: generation)) {
+            try requireCurrent(); _ = try context.path("decision")
+        }.read()
         try Task.checkCancellation(); try requireCurrent()
         let decision = try SharedDecision.decode(data).validated(context); try requireCurrent()
         return (decision, caps)
@@ -436,17 +440,21 @@ private final class SharedDecisionReadOperation: NSObject, URLSessionDataDelegat
     /// The status of a refusal whose bounded body is being read for its
     /// typed `{code, message}`; nil while the answer is an accepted one.
     private var refusalStatus: Int?
+    /// The answer's status, accepted or not; 0 until one arrives.
     private var responseStatus = 0
+    /// Records a decision or Start, whose transport this is. The answer itself
+    /// is recorded, so one this client cannot use never reads as no answer.
+    private let observed: DiagnosticRequest?
     private var session: URLSession?
     private var task: URLSessionDataTask?
     private var observer: UUID?
-    init(request: URLRequest, configuration: URLSessionConfiguration, statuses: Set<Int> = [200], maxBytes: Int = 4_194_304, allowEmpty: Bool = false, typedRefusals: Bool = false, current: @escaping () throws -> Void) {
+    init(request: URLRequest, configuration: URLSessionConfiguration, statuses: Set<Int> = [200], maxBytes: Int = 4_194_304, allowEmpty: Bool = false, typedRefusals: Bool = false, observed: DiagnosticRequest? = nil, current: @escaping () throws -> Void) {
         // Preserve the custom bounded delegate, not URLSession's unbounded
         // data convenience. Account metadata was bound by the captured client.
         let exchange = ReadAfterHTTP.shared.prepare(for: request)
         self.receiptExchange = exchange; self.request = exchange.request
         self.configuration = configuration; self.current = current
-        self.statuses = statuses; self.maxBytes = maxBytes; self.allowEmpty = allowEmpty; self.typedRefusals = typedRefusals
+        self.statuses = statuses; self.maxBytes = maxBytes; self.allowEmpty = allowEmpty; self.typedRefusals = typedRefusals; self.observed = observed
         super.init(); data.reserveCapacity(maxBytes)
     }
     func read() async throws -> Data { try await readResponse().data }
@@ -480,17 +488,22 @@ private final class SharedDecisionReadOperation: NSObject, URLSessionDataDelegat
         let task = self.task; self.task = nil
         let session = self.session; self.session = nil
         let observer = self.observer; self.observer = nil
+        let status = responseStatus, body = data
         data = Data(); lock.unlock()
+        if status > 0 { observed?.answered(status, body: body) }
+        else if task != nil, case .failure(let error) = result { observed?.unanswered(error) }
         if case .failure = result { ReadAfterHTTP.shared.failed(receiptExchange) }
         if let observer { Session.shared.removeAuthorizationObserver(observer) }
         task?.cancel(); session?.invalidateAndCancel(); continuation?.resume(with: result)
     }
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        lock.lock(); responseStatus = response.statusCode; lock.unlock()
         completionHandler(nil); finish(.failure(APIError.badURL))
     }
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        if let status = (response as? HTTPURLResponse)?.statusCode { lock.lock(); responseStatus = status; lock.unlock() }
         do {
             try current()
             guard let response = response as? HTTPURLResponse, response.url == request.url else { throw APIError.badURL }
@@ -501,11 +514,11 @@ private final class SharedDecisionReadOperation: NSObject, URLSessionDataDelegat
                 // B's `{code, message}`. 401/403 never read a body.
                 guard typedRefusals, (400...599).contains(status), status != 401, status != 403,
                       response.expectedContentLength <= SharedRefusal.maximumBytes else { throw APIError.http(status) }
-                lock.lock(); let done = completed; refusalStatus = status; responseStatus = status; lock.unlock()
+                lock.lock(); let done = completed; refusalStatus = status; lock.unlock()
                 completionHandler(done ? .cancel : .allow); return
             }
             guard response.expectedContentLength < 0 || response.expectedContentLength <= maxBytes else { throw APIError.badURL }
-            lock.lock(); let done = completed; responseStatus = status; lock.unlock()
+            lock.lock(); let done = completed; lock.unlock()
             completionHandler(done ? .cancel : .allow)
         } catch { completionHandler(.cancel); finish(.failure(error)) }
     }
