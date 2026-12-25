@@ -258,7 +258,8 @@ function activityAttentionItems(d){
   if(o&&admin){
     const causes=o.causes||[],more=causes.slice(3);
     for(const c of causes.slice(0,3))items.push({key:`attn:cause:${c.group}:${c.code}`,tone:"bad",at:c.last_ms,t:`${actNum(c.count)} ${activityGroupLabel(c.group).toLowerCase()} ${c.count===1?"job":"jobs"} failed: ${activityCauseTitle(c.code).toLowerCase()}`,s:activityCauseWhere(c),
-      acts:activityCauseShowButton(c,"Show them")+activityCauseRetryButton(c)});
+      acts:activityCauseShowButton(c,"Show them",`attn:cause:${c.group}:${c.code}`)+activityCauseRetryButton(c),
+      ...(activityCauseRequestOnly(c)?{det:()=>activityCauseRequestsHtml(c)}:{})});
     // The rest are counted, never dropped: each of their groups lists its own
     // causes in Work.
     if(more.length)items.push({key:"attn:causes-more",tone:"bad",t:`And ${actPlural(more.length,"more cause")}`,s:`${actPlural(more.reduce((n,c)=>n+c.count,0),"failed job")}. Work lists every cause by kind of work.`,

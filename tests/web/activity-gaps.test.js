@@ -41,7 +41,7 @@ function overview(extra = {}) {
     oldest_queued_ms: {}, nodes: {}, ...extra};
 }
 function load(detail = {}, extra = {}) {
-  const h = loadActivity({api: extra.api, me: extra.me});
+  const h = loadActivity({api: extra.api, me: extra.me, hash: extra.hash});
   h.run(`ACTIVITY_DATA.detail = ${j({deliveries: [], live_tv: [], scans: [], offline: [], trakt: {}, producing: null, ...detail})}`);
   h.run(`ACTIVITY_DATA.overview = ${j(extra.overview || overview())}`);
   h.run("ACTIVITY_CLUSTER.at = Date.now(); var LIBS_CACHE = []");
@@ -73,6 +73,51 @@ test("Show on a cause filters Work by its error code, as a chip that a refresh k
   h.run("activityShowCause('analysis', 'source_unavailable')");
   h.run("activityWorkSet({state: 'queued'})");
   assert.doesNotMatch(h.run("activityWorkQuery()"), /error_code/);
+});
+
+test("a cause made only of requests lists them in place, from the analysis history", async () => {
+  const cause = {group: "analysis", kind: "fragment_index", code: "copy_publication_retry", count: 2, retry_count: 2, request_only: 2, nodes: [NODE_A], retryable: true, last_ms: Date.now()};
+  const row = (id, code, extra = {}) => ({row_key: `request:${id}`, request_id: id, job_id: "", file_id: "7", item_id: "70", title: `Title ${id}`, component: "fragment_index",
+    target_node_id: NODE_A, attempts: 5, request_error_code: code, job_error_code: "", updated_at_ms: Date.now() - 60000, ...extra});
+  const calls = [];
+  const h = load({}, {hash: "#/activity", overview: overview({causes: [cause]}), api: async (url) => {
+    calls.push(url);
+    // The history's search matches more than the code: a title can contain it.
+    return {rows: [row("a", "copy_publication_retry"), row("b", "copy_publication_retry", {item_id: null}), row("c", "index_source_io", {title: "copy_publication_retry the movie"})], next_cursor: null};
+  }});
+  const item = () => JSON.parse(h.run("JSON.stringify(activityAttentionItems(ACTIVITY_DATA.detail).map(a => ({key: a.key, acts: a.acts, det: a.det ? a.det() : null})))"))
+    .find((i) => i.key === "attn:cause:analysis:copy_publication_retry");
+  const closed = item();
+  assert.match(closed.acts, /aria-expanded="false"[^>]*>Show them</);
+  assert.doesNotMatch(closed.acts, /activityShowCause/, "the Work list has no rows for requests");
+  assert.match(closed.acts, /Retry all 2/);
+  assert.match(text(closed.det), /Loading/);
+
+  h.run("activityToggle('attn:cause:analysis:copy_publication_retry')");
+  await new Promise((done) => setTimeout(done, 0));
+  assert.deepEqual(calls, ["/analysis/jobs?filter=attention&state=failed&limit=100&q=copy_publication_retry"]);
+  const open = item();
+  assert.match(open.acts, /aria-expanded="true"[^>]*>Hide them</);
+  assert.match(open.det, /<a href="#\/item\/70">Title a<\/a>/);
+  assert.match(text(open.det), /Title b/);
+  assert.doesNotMatch(open.det, /the movie/, "another cause's request is not listed");
+  assert.match(text(open.det), /2 requests/);
+  assert.match(text(open.det), /fragment index/);
+  assert.match(text(open.det), /never reached a worker/);
+
+  // Work's own cause list opens the same requests under its own key.
+  assert.doesNotMatch(h.run("activityCausesHtml('analysis', ACTIVITY_DATA.overview)"), /Title a/);
+  h.run("activityToggle('cause-requests:analysis:copy_publication_retry')");
+  const lane = h.run("activityCausesHtml('analysis', ACTIVITY_DATA.overview)");
+  assert.match(lane, /aria-expanded="true"[^>]*>Hide</);
+  assert.match(lane, /Title a/);
+  assert.equal(calls.length, 1, "the list both views share was read once");
+
+  // A cause that has job rows still opens them in Work, and lists nothing here.
+  const mixed = load({}, {overview: overview({causes: [{...cause, count: 3}]})});
+  const acts = mixed.run("activityAttentionItems(ACTIVITY_DATA.detail)[0].acts");
+  assert.match(acts, /activityShowCause\(/);
+  assert.doesNotMatch(acts, /aria-expanded/);
 });
 
 test("Retry all counts what it would retry and is absent at zero", () => {
@@ -179,8 +224,9 @@ test("the All control and the group header show the state the server reports", (
   assert.match(lane, /retries are declined while draining/);
   assert.doesNotMatch(h.run(`activityJobActions(${j({id: "f", group: "analysis", state: "failed", retry_supported: true})}, true)`), />Retry</);
   assert.match(h.run("activityGroupHeaderHtml('dv', ACTIVITY_DATA.overview)"), /All background work is draining/);
-  // A cause made only of requests that never had a job has no rows to show.
-  assert.equal((lane.match(/>Show</g) || []).length, 1);
+  // A cause made only of requests that never had a job opens them in place.
+  assert.equal((lane.match(/>Show</g) || []).length, 2);
+  assert.equal((lane.match(/activityShowCause\(/g) || []).length, 1, "only job rows are in the Work list");
 });
 
 // ---- recordings -------------------------------------------------------------------------

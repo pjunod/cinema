@@ -279,7 +279,7 @@ function activityCausesHtml(group,o){
   const total=causes.reduce((n,c)=>n+c.count,0);
   return actLane("lane:causes","Failed, by cause",`${actPlural(total,"job")} · grouped across the whole queue, not just this page${activityDraining(group)?" · retries are declined while draining":""}`,causes.map(c=>{
     const info=analysisErrorInfo(c.code),tone=info.tone==="bad"?"bad":info.tone==="warn"?"warn":"",n=activityCauseRetryCount(c),other=n>0&&!activityDraining(c.group)&&activityClustered()&&Object.keys(activityNames()).length>1;
-    return `<div class="act-cause" data-key="cause:${esc(c.code)}"><span class="act-dot ${tone}"></span><div class="b"><b>${esc(info.title)} · ${esc(actPlural(c.count,"job"))}</b><span>${esc(activityCauseWhere(c))}</span></div>${activityCauseShowButton(c,"Show")}${activityCauseRetryButton(c)}${other?`<button onclick='activityChooseNode(${esc(JSON.stringify((c.nodes||[])[0]||""))},node=>activityRetryCause(${esc(JSON.stringify(c.group))},${esc(JSON.stringify(c.code))},node))'>Retry on another node</button>`:""}</div>`;
+    return `<div class="act-cause" data-key="cause:${esc(c.code)}"><span class="act-dot ${tone}"></span><div class="b"><b>${esc(info.title)} · ${esc(actPlural(c.count,"job"))}</b><span>${esc(activityCauseWhere(c))}</span></div>${activityCauseShowButton(c,"Show",`cause-requests:${c.group}:${c.code}`)}${activityCauseRetryButton(c)}${other?`<button onclick='activityChooseNode(${esc(JSON.stringify((c.nodes||[])[0]||""))},node=>activityRetryCause(${esc(JSON.stringify(c.group))},${esc(JSON.stringify(c.code))},node))'>Retry on another node</button>`:""}</div>${activityCauseRequestOnly(c)&&activityIsOpen(`cause-requests:${c.group}:${c.code}`)?`<div data-key="cause-requests:${esc(c.code)}:det">${activityCauseRequestsHtml(c)}</div>`:""}`;
   }).join(""),"","attn");
 }
 // How many failures of a cause "Retry all" would act on now: retryable kinds
@@ -289,11 +289,29 @@ function activityCauseRetryButton(c){
   const n=activityDraining(c.group)?0:activityCauseRetryCount(c);
   return n?`<button${activityBusy(`cause:${c.group}:${c.code}`)} onclick='activityRetryCause(${esc(JSON.stringify(c.group))},${esc(JSON.stringify(c.code))})'>Retry all ${actNum(n)}</button>`:"";
 }
-// Show lists the cause's job rows; failed analysis requests that never had a
-// job (request_only) are not rows, so a cause made only of them has no Show.
-function activityCauseShowButton(c,label){
+// Show lists the cause's job rows in Work. Failed analysis requests that never
+// had a job (request_only) are not rows there, so a cause made only of them
+// opens its requests in place instead, under `key`.
+function activityCauseRequestOnly(c){return (Number(c.count)||0)>0&&(Number(c.count)||0)-(Number(c.request_only)||0)<=0&&c.group==="analysis";}
+function activityCauseShowButton(c,label,key){
+  if(activityCauseRequestOnly(c)){
+    const open=activityIsOpen(key);
+    return `<button aria-expanded="${open}" onclick='activityToggle(${esc(JSON.stringify(key))})'>${open?esc(label.replace(/^Show/,"Hide")):esc(label)}</button>`;
+  }
   if((Number(c.count)||0)-(Number(c.request_only)||0)<=0)return "";
   return `<button onclick='activityShowCause(${esc(JSON.stringify(c.group))},${esc(JSON.stringify(c.code))})'>${esc(label)}</button>`;
+}
+// The requests of a request-only cause: what each is for, where, how often it
+// was tried and when it last failed.
+function activityCauseRequestsHtml(c){
+  const held=ACTIVITY_DATA.causeRequests.get(c.code);
+  if(!held||!held.at)return actBox(actSection("Failed requests","",[],[],"Loading…"));
+  const rows=held.rows.map(r=>[r.item_id?`<a href="#/item/${esc(r.item_id)}">${esc(r.title||`File ${r.file_id}`)}</a>`:esc(r.title||`File ${r.file_id}`),
+    esc(String(r.component||"").replace(/_/g," ")),esc(activityNodeName(r.target_node_id)||"—"),esc(actNum(Number(r.attempts)||0)),esc(actAgo(Number(r.updated_at_ms)))]);
+  const columns=[["Title","40%"],["Work","18%"],["Node","18%"],["Tries","8%","mono"],["Failed","16%","mono"]];
+  const [head,cells]=activityClustered()?[columns,rows]:actOmitColumn(columns,rows,2);
+  const note=held.error?`Couldn’t read the requests: ${held.error}`:held.more||rows.length<(Number(c.count)||0)?`Showing ${actNum(rows.length)} of ${actNum(Number(c.count)||0)}. These requests never reached a worker, so they have no job to open.`:"These requests never reached a worker, so they have no job to open.";
+  return actBox(actSection("Failed requests",actPlural(rows.length,"request"),head,cells,held.error?"Unknown":"None of them is in the newest page of the analysis history.")+actFoot(note,""));
 }
 function activityGroupHeaderHtml(group,o){
   const g=o&&o.groups.find(x=>x.id===group);
