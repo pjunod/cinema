@@ -185,7 +185,8 @@ class ManualQualificationBindingCase(unittest.TestCase):
     def test_a_live_main_tip_missing_from_the_checkout_is_fetched_before_it_is_judged(self):
         # Run 20748, 2026-12-25: main moved a second after preflight's checkout,
         # so the live tip was no local object and a contained base was refused.
-        with tempfile.TemporaryDirectory() as temporary:
+        host_config = dict(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull)
+        with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, host_config):
             forge, checkout = Path(temporary, "forge"), Path(temporary, "checkout")
 
             def git(repository, *args, content=None):
