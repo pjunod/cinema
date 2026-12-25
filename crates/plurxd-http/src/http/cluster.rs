@@ -659,6 +659,9 @@ mod tests {
             let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
                 .args([thread.name().expect("test name"), "--exact", "--nocapture"])
                 .env(HOSTNAME, INGRESS_FIXTURE_HOSTNAME)
+                // The CI shard counts result lines, and the child prints one
+                // for this same test. Its failure text goes to stderr.
+                .stdout(std::process::Stdio::null())
                 .status()
                 .expect("named ingress fixture");
             assert!(status.success(), "named ingress fixture failed: {status}");
