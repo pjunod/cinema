@@ -746,7 +746,7 @@ fn requested_index_is_local(job: &Value, file_id: i64) -> bool {
     // The detail view's state follows the current worker, which can be
     // cancelled after the request published. Local availability is tied
     // to this request's result cache key and target voter.
-    job["file_id"] == file_id.to_string()
+    job["file_id"].as_str().and_then(|id| id.parse().ok()) == Some(file_id)
         && job["component"] == "fragment_index"
         && job["request_state"] == "ready"
         && job["preparation"]["local_available"] == true

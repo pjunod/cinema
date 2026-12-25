@@ -68,6 +68,8 @@ use tracing_subscriber::EnvFilter;
 
 #[cfg(any(feature = "cluster", test))]
 use crate::job_lease::acquire_cluster_job;
+#[cfg(unix)]
+use plurxd_media_core::copyrange;
 use plurxd_media_core::system_info::{DecodeProbeBinding, SystemInfo};
 
 #[cfg(test)]

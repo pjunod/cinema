@@ -2749,6 +2749,8 @@ fn create_dirs(data_dir: &std::path::Path) -> anyhow::Result<crate::dirs::Dirs> 
     )
 }
 
+#[cfg(all(test, unix))]
+use plurxd_media_core::copyrange;
 #[cfg(test)]
 #[path = "../../plurxd/src/storage_startup.rs"]
 mod storage_startup;

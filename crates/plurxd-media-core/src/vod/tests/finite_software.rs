@@ -1541,6 +1541,8 @@ async fn dropped_finite_build_before_publication_keeps_its_original_cleanup_arm(
     let family = VodServe::reserve_media_group(
         &[Arc::clone(&rendition)],
         crate::admission::Priority::Speculative,
+        false,
+        crate::admission::LiveDemand::current(crate::admission::demand_purpose::TEST),
     )
     .await
     .expect("family adopts same authentic selected finite credit");

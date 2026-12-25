@@ -585,7 +585,7 @@ pub(super) fn create_dirs_for_storage_with_protected_policy(
     // a manifest back. They go at the same point, under the same daemon
     // lock. A failure leaves unread files behind and costs no boot.
     #[cfg(unix)]
-    if let Err(error) = plurxd_media_core::copyrange::reap_range_manifests(&normalized.data_dir) {
+    if let Err(error) = crate::copyrange::reap_range_manifests(&normalized.data_dir) {
         tracing::warn!(
             %error,
             "manifests of a previous process's copy ranges were not removed"
