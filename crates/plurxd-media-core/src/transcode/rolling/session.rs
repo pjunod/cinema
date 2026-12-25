@@ -2159,7 +2159,7 @@ impl Session {
             RollingBacking::LocalRange { range, .. } => {
                 let snapshot = range.snapshot().await;
                 (snapshot.live && snapshot.init && !snapshot.segments.is_empty())
-                    .then_some(snapshot.playlist)
+                    .then(|| with_picture_lead(snapshot.playlist, self.picture_lead_ms))
             }
             RollingBacking::Writer { .. } => self
                 .served_playlist(producer_attempt)

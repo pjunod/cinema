@@ -564,6 +564,25 @@ pub(super) fn validate_rolling_target(raw: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// The comment that names a session's picture lead; none without one.
+fn picture_lead_line(picture_lead_ms: i64) -> Option<String> {
+    (picture_lead_ms > 0).then(|| format!("#PLURX-PICTURE-LEAD-MS:{picture_lead_ms}\n"))
+}
+
+/// A playlist served as its producer wrote it, with the session's picture
+/// lead ahead of the first segment.
+pub(super) fn with_picture_lead(mut playlist: Vec<u8>, picture_lead_ms: i64) -> Vec<u8> {
+    const SEGMENT: &[u8] = b"#EXTINF:";
+    if let Some(line) = picture_lead_line(picture_lead_ms) {
+        let at = playlist
+            .windows(SEGMENT.len())
+            .position(|window| window == SEGMENT)
+            .unwrap_or(playlist.len());
+        playlist.splice(at..at, line.into_bytes());
+    }
+    playlist
+}
+
 /// Turn the append-only writer playlist into the sliding view clients see.
 ///
 /// FFmpeg and the copy segmenter keep an EVENT playlist on disk because the
@@ -692,8 +711,8 @@ pub(super) fn served_live_playlist(
         out.push_str("#EXT-X-START:TIME-OFFSET=0\n");
     }
     // A comment to every player but ours (`hlsPictureLeadMs`).
-    if picture_lead_ms > 0 {
-        out.push_str(&format!("#PLURX-PICTURE-LEAD-MS:{picture_lead_ms}\n"));
+    if let Some(line) = picture_lead_line(picture_lead_ms) {
+        out.push_str(&line);
     }
     for line in &lines[body_start..body_end] {
         out.push_str(line);
