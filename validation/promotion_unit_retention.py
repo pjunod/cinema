@@ -16,6 +16,7 @@ from validation import mirror_guard
 from validation import python_unit_receipts as r
 
 LANES = {'rust', 'apple', 'android_jvm', 'android_device', 'web_preflight'}
+COMMAND_UNIT_KINDS = ('validation', 'operations', 'android_jvm')
 COHORTS = {'rust': {'core', 'daemon', 'workspace-contracts'},
            'apple': {'iphone', 'ipad', 'tvos'},
            'android_jvm': {'jvm'}, 'android_device': {'device'},
@@ -83,6 +84,7 @@ PROTOCOL_PATHS = {
     'validation/retained_lane_commands.py',
     'tests/validation/test_retained_lane_commands.py',
     'validation/qualification_unit_continuation.py',
+    # Deleted with the retained Rust units; the deletion itself stays a protocol change.
     'validation/incremental_binary_control.py',
     'tests/validation/test_incremental_binary_control.py',
     'validation/native_makefile_compatibility.py',
@@ -1007,10 +1009,13 @@ def main():
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(proof, sort_keys=True) + '\n')
+    # Every cluster job runs its own Make target, so CI has no use for these.
+    r.require(set(proof.get('command_units', {})) <= set(COMMAND_UNIT_KINDS),
+              'Retained Rust command units are retired; the cluster jobs run them')
     print('retained_units=' + json.dumps(proof, separators=(',', ':')))
     for lane in sorted(LANES):
         print('retain_' + lane + '=' + str(lane in proof['lanes']).lower())
-    for kind in ['validation', 'operations', 'store_contract', 'wal', 'android_jvm','topology','transport']:
+    for kind in COMMAND_UNIT_KINDS:
         print('retain_' + kind + '_units=' + str(kind in proof.get('command_units', {})).lower())
 
 
