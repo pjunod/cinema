@@ -14,6 +14,29 @@ pub fn source_dovi_pixel_proof_purpose_for_test() -> &'static str {
     super::super::source_preparation::SOURCE_DOVI_PIXEL_PROOF.purpose
 }
 
+impl SourceViewerActor {
+    /// `control` for a fixture that calls it many times in one function.
+    ///
+    /// The control future is 27 KB, and an unoptimized `.await` keeps two
+    /// stack slots for the future it awaits, so each inline call adds 54 KB
+    /// to the frame of the function that makes it. Boxed here, in a function
+    /// that is not `async`, a call adds a pointer.
+    pub fn control_boxed(
+        &self,
+        request: crate::playback_control::ControlRequestV1,
+        deadline: Instant,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<control::SourceOpenedControl, SourceWorkerError>,
+                > + Send
+                + '_,
+        >,
+    > {
+        Box::pin(self.control(request, deadline))
+    }
+}
+
 impl TranscodeManager {
     pub fn source_index_hooks_for_test(&self) -> &crate::fragindex::SourceIndexHookOwner {
         &self.source_workers.index_hooks
