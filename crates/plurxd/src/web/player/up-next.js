@@ -9,8 +9,12 @@
 //   Waiting on group   the plan waits for someone: their names, Close
 //
 // The next episode is found by `resolveNextEpisodePage`, as autoplay always
-// did. The binge read was warmed 30 s before the end; if it failed or is slow
-// the card is drawn from the library alone, so playback never waits on it.
+// did. The library learns of an episode only once its file is scanned, so the
+// plan's own list says when an episode before it, or after its last one, is
+// still on its way (`bingeUpNextMissing`): the card then names that one, and
+// becomes the library's episode when it lands. The binge read was warmed 30 s
+// before the end; if it failed or is slow the card is drawn from the library
+// alone, so playback never waits on it.
 // While the card is up the read and the episode are re-read every 30 s, and
 // "Almost ready" turns into "Ready" (and starts the countdown) when the file
 // lands. The card is inside the player, so it is on screen in fullscreen too.
@@ -22,6 +26,14 @@ const UP_NEXT_POLL_SEC=30;
 let UP_NEXT=null;
 /** Below this player height the card goes compact (see upNextFit). */
 const UP_NEXT_COMPACT_PX=480;
+/** How long the end of the library's episodes waits for the plan's read. */
+const UP_NEXT_PLAN_WAIT_MS=3000;
+/**
+ * How many polls the card keeps naming an episode Curator has on disk and the
+ * library still does not list. It is usually scanned within one; it never is
+ * when its file is filed under another episode.
+ */
+const UP_NEXT_LANDING_POLLS=4;
 
 /** The show an episode page belongs to. @param {any} page */
 function upNextShowId(page){
@@ -31,8 +43,23 @@ function upNextShowId(page){
 /** What the model needs to know about the next episode. @param {any} page */
 function upNextFacts(page){
   const it=page.item;
+  if(page.missing)return {season:it.season_number,episode:it.episode_number,itemId:null,playable:false,offloaded:false,missing:true};
   return {season:Number(it.season_number)||0,episode:Number(it.episode_number)||0,itemId:exactWireId(it),
     playable:!!(page.playable&&page.playable.available!==false),offloaded:!!it.offloaded};
+}
+/**
+ * Put the right episode on the card: the one the plan is still fetching, or
+ * the library's. Returns the page, null when there is neither. `shown` is
+ * the page on the card now, which may be landing.
+ * @param {any} status @param {any} after @param {any} library @param {any} [shown]
+ */
+function upNextPlace(status,after,library,shown=null){
+  const landing=shown&&shown.missing&&(shown.landed||0)<=UP_NEXT_LANDING_POLLS?upNextFacts(shown):null;
+  const gap=after?bingeUpNextMissing(status,ME,after,library?upNextFacts(library):null,landing):null;
+  if(!gap)return library;
+  if(shown&&shown.missing&&shown.item.season_number===gap.season&&shown.item.episode_number===gap.episode)return shown;
+  return {id:null,missing:true,playable:null,ancestors:[],
+    item:{kind:"episode",title:"",season_number:gap.season,episode_number:gap.episode}};
 }
 /** @param {any} card */
 function upNextView(card){
@@ -83,19 +110,30 @@ function upNextHtml(card,view){
 async function showUpNextAtEnd(p){
   const continuation=playbackContinuation(p);
   const preparation=beginPlaybackPreparation(continuation);
-  let page=null;
-  try{ page=await resolvePreparedNextEpisode(p,preparation,continuation); }
-  catch(error){
-    page=null;
+  let page=null, after=null, status=null;
+  try{
+    page=await resolvePreparedNextEpisode(p,preparation,continuation);
+    after=page?page.after||null:continuation()?await resolveEndedEpisode(p,preparation):null;
+    // Nothing else can be shown yet, so this one read is worth a short wait.
+    if(!page&&after&&after.showId!=null)status=await upNextStatus(after.showId);
+  }catch(error){
+    page=null;after=null;
     if(continuation())toast("Could not load the next episode. Choose it from the library to retry.");
   }
   finally{ preparation.finish(); }
-  if(!continuation()||!page)return false;
-  openUpNext(page,continuation);
+  if(!continuation())return false;
+  const first=page||upNextPlace(status,after,null);
+  if(!first)return false;
+  openUpNext(first,continuation,after);
   return true;
 }
-/** @param {any} page @param {() => boolean} continuation */
-function openUpNext(page,continuation){
+/** The show's plan, or null when it takes longer than the card may wait. @param {any} showId */
+function upNextStatus(showId){
+  return Promise.race([bingeShow(showId).catch(()=>null),
+    new Promise(resolve=>setTimeout(()=>resolve(null),UP_NEXT_PLAN_WAIT_MS))]);
+}
+/** @param {any} page @param {() => boolean} continuation @param {any} [after] the episode just watched */
+function openUpNext(page,continuation,after=null){
   closeUpNext(false);
   const host=document.getElementById("player");
   if(!host)return;
@@ -104,8 +142,9 @@ function openUpNext(page,continuation){
   el.setAttribute("role","dialog");el.setAttribute("aria-modal","false");
   el.setAttribute("aria-labelledby","upnext-kicker upnext-title");el.setAttribute("aria-describedby","upnext-line");
   host.appendChild(el);
-  const showId=upNextShowId(page);
-  const card={el,page,continuation,showId,status:showId!=null?bingeCached(showId):null,
+  const showId=upNextShowId(page)??(after?after.showId:null);
+  const status=showId!=null?bingeCached(showId):null, library=page.missing?null:page;
+  const card={el,page:upNextPlace(status,after,library,page)||page,library,after,continuation,showId,status,
     countdown:null,error:"",ticks:0,timer:0,busy:false,state:""};
   UP_NEXT=card;
   upNextRender(card,true);
@@ -170,13 +209,37 @@ function upNextTick(card){
 async function upNextRefresh(card,force){
   try{
     const reads=[card.showId!=null?bingeShow(card.showId,{force}):Promise.resolve(null)];
-    if(force)reads.push(api(`/items/${encodeURIComponent(card.page.id)}`).then(data=>libsCached().then(libs=>itemPageModel(card.page.id,data,libs))).catch(()=>null));
+    if(force)reads.push(upNextRead(card).catch(()=>null));
+    const shown=card.page;
     const [status,page]=await Promise.all(reads);
     if(UP_NEXT!==card)return;
     if(status)card.status=status;
-    if(page&&page.id===card.page.id)card.page=page;
+    // A Skip may have moved the card on while this was reading.
+    if(card.page===shown){
+      if(page&&(shown.missing||page.id===shown.id))card.library=page;
+      if(force&&shown.missing&&bingeOnDisk(bingeEpisodeState(card.status,shown.item.season_number,shown.item.episode_number)))
+        shown.landed=(shown.landed||0)+1;
+      const place=upNextPlace(card.status,card.after,card.library,shown);
+      // Nothing is coming after all: the episode ends as it would have.
+      if(!place&&card.status){ closeUpNext(true); return; }
+      card.page=place||shown;
+    }
     upNextRender(card);
   }catch(error){ /* the card stays as it was */ }
+}
+/**
+ * The library's next episode, read again. One only the plan knows is looked
+ * for from the episode just watched, since its item is new when it lands.
+ * @param {any} card
+ */
+async function upNextRead(card){
+  if(card.page.missing){
+    const preparation=beginPlaybackPreparation(card.continuation);
+    try{ return await resolveNextEpisodePage(card.after.itemId,preparation); }
+    finally{ preparation.finish(); }
+  }
+  const id=card.page.id;
+  return itemPageModel(id,await api(`/items/${encodeURIComponent(id)}`),await libsCached());
 }
 /** Play the card's episode, as autoplay does. @param {any} card */
 async function upNextGo(card){
@@ -212,8 +275,12 @@ async function upNextSkip(card){
     try{ next=await resolveNextEpisodePage(skipped.id,preparation); }
     finally{ preparation.finish(); }
     if(UP_NEXT!==card)return;
-    if(!next){ closeUpNext(true); return; }
-    card.page=next;card.countdown=null;card.state="";
+    const facts=upNextFacts(skipped);
+    card.after={itemId:skipped.id,season:facts.season,episode:facts.episode,showId:card.showId};
+    card.library=next;
+    const place=upNextPlace(card.status,card.after,next);
+    if(!place){ closeUpNext(true); return; }
+    card.page=place;card.countdown=null;card.state="";
     upNextRender(card,true);
   }catch(error){
     if(UP_NEXT!==card||(error&&error.status===401))return;

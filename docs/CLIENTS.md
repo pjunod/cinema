@@ -234,6 +234,17 @@ a retryable failure replays as `invalid stall reopen` for the original id.
 
 **Explicit non-targets (2026):** Fire TV's Vega OS devices (no sideloading at all; Android Fire TVs still work with the Android app), Vidaa/Hisense and Vizio (no private install path), a native macOS or Windows viewer (use the web app), and Titan OS (a web-app platform; a port candidate only if it ever opens self-serve).
 
+### One cluster is one server
+
+The Apple and Android apps show a cluster as one row and save the cluster, not a node.
+
+- **Sign-in** works through any of its nodes. The token goes only to the address the person signed in to, or to one that answered with the saved cluster id since the app started.
+- **Failover:** a read that cannot connect moves to another verified node. A write is never sent twice. An open stream keeps the app on its node, and media fails over by its own route.
+- **HTTPS:** a server saved over HTTPS is never recovered over HTTP.
+- **Choosing a node** is offered only while the server shows its nodes. It pins the app to that node, with no failover.
+
+The web app has no node list. It uses the server's public address when one is set, and its header names the node that served the page. The operator's side is in [CLUSTER-IDENTITY-OPERATIONS.md](cluster/CLUSTER-IDENTITY-OPERATIONS.md); the details per app are in the [Apple](../clients/apple/README.md) and [Android](../clients/android/README.md) READMEs.
+
 ## 3. Third-party Plex clients — compatibility tiers
 
 The founding assumption "point Infuse at Cinema" turned out to be **false** (verified 2026-07): Infuse (like VidHub, Symfonium, and all official Plex apps) requires plex.tv sign-in and has no manual-server option for Plex sources (open feature request since 2020). What actually works with a direct connection, and what it costs:
@@ -245,7 +256,7 @@ The founding assumption "point Infuse at Cinema" turned out to be **false** (ver
 | **3 — Jellyfin-compat (built, off by default)** | Infuse 8.5.6 and Jellyfin for Android TV 0.19.10 (the two pinned clients); other Jellyfin clients untested | A Jellyfin-compatible façade at `/jellyfin` alongside the Plex one — **Infuse supports direct manual connections for Jellyfin servers** | Built and experimental, behind Settings → Integrations → *Allow Jellyfin clients*. Sign-in, movie/TV browsing, direct play, native VOD over HLS, sidecar subtitles and watch state. Physical qualification on both clients is still open. Contract and evidence: [JELLYFIN-COMPATIBILITY-BUILD.md](clients/JELLYFIN-COMPATIBILITY-BUILD.md), [status](clients/JELLYFIN-COMPATIBILITY-STATUS.md) |
 | Dead | MrMC | — | Project abandoned |
 
-Tier 1 is honest old-Plex compatibility: a Kodi box or the `plexapi` ecosystem sees Cinema as a Plex server on the LAN with zero cloud anywhere. Tier 3 turned "emulate a hostile cloud" into "implement a documented open API" and is built for two named clients; connect with `http://<voter>:32400/jellyfin` (see [OPERATIONS.md](OPERATIONS.md#jellyfin-client-compatibility)).
+Tier 1 is honest old-Plex compatibility: a Kodi box or the `plexapi` ecosystem sees Cinema as a Plex server on the LAN with zero cloud anywhere. A cluster appears as one such server, or as its nodes when an admin shows them; no real Kodi has been tested against the single server yet. Tier 3 turned "emulate a hostile cloud" into "implement a documented open API" and is built for two named clients; connect with `http://<voter>:32400/jellyfin` (see [OPERATIONS.md](OPERATIONS.md#jellyfin-client-compatibility)).
 
 ## 4. Living-room coverage today
 

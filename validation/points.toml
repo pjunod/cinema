@@ -1418,6 +1418,9 @@ paths = [
   # S-08's stored-probe field-order backfill page: catalogue maintenance that
   # gives probed rows the token the scanner writes for the same document.
   "crates/plurx-core/src/store/field_order_backfill.rs",
+  # The stored-probe audio sample-entry backfill page: the same catalogue
+  # maintenance for the label the scanner records on ISO-BMFF audio streams.
+  "crates/plurx-core/src/store/audio_sample_entry_backfill.rs",
   "crates/plurxd-app/src/state/backfill_tests.rs",
   "crates/plurxd-app/src/state/fragment_index_validation_tests.rs",
   "crates/plurx-core/src/store/sqlite/library.rs",

@@ -3244,7 +3244,11 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 # job_manager.rs 26 -> 27 (#2710 authored HDR10+): run_due_jobs spawns the
 # catalogue:hdr10plus-authored walk beside the HDR10+ frame walk; it runs under
 # the same JobManager lifetime and holds its own walk lease. No process.
-"crates/plurxd-app/src/job_manager.rs" = 27
+# job_manager.rs 27 -> 28 (audio sample entry): run_due_jobs spawns the
+# catalogue:audio-sample-entry stored-probe walk beside the field-order walk;
+# it runs under the same JobManager lifetime, holds its own walk lease and
+# ends for good once its done-stamp is set. No process.
+"crates/plurxd-app/src/job_manager.rs" = 28
 "crates/plurxd-app/src/library_search.rs" = 6
 "crates/plurxd-app/src/library_search/semantic.rs" = 3
 "crates/plurxd-app/src/library_search/semantic_work.rs" = 1
@@ -3284,7 +3288,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-http/src/http/browse.rs" = 1
 "crates/plurxd-http/src/http/chapter_thumbs.rs" = 1
 "crates/plurxd-http/src/http/cluster_operations.rs" = 1
-"crates/plurxd-http/src/http/cluster_operations/tests.rs" = 9
+# +1: cluster_operations/tests.rs parks the runtime's only blocking thread to wedge the test Store; test-only, released by its sender.
+"crates/plurxd-http/src/http/cluster_operations/tests.rs" = 10
 "crates/plurxd-http/src/http/comingsoon.rs" = 1
 "crates/plurxd-http/src/http/desktop_control.rs" = 3
 "crates/plurxd-http/src/http/desktop_control/tests.rs" = 3
@@ -4782,6 +4787,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 
 [[module_structures]]
 id = "method-spawn"
+# Client ingress origins (2026-12-24): http/cluster.rs +1, the fixture's one joined 8 MiB test thread.
 # No-fork copy root (#2736): deny_process_creation only configures a caller-owned
 # Command (process_group, pre_exec seccomp install); its tests spawn /bin/sh and
 # /bin/sleep, wait them and kill on drop. Nothing detaches or outlives a test.
@@ -5000,6 +5006,10 @@ pattern = "\\.spawn(?:_blocking|_local)?\\s*\\("
 # Settings UI batch (#2259): +1 test-only remux stand-in child in stream/tests.rs,
 # kill_on_drop and handed to the process owner under test, which reaps it.
 # Remux beside a yielding finite trial (Linux): the reap test's `sleep` stand-in, killed and reaped by the remux owner under test.
+# +1 test-only in transcode/tests/source_actor.rs: `source_control_ack_refused_without_slot`
+# runs its fixture on a std thread with an explicit 2 MiB stack, so that
+# RUST_MIN_STACK cannot hide a fixture that outgrew the default. The test joins
+# the thread; it starts no process and owns no producer.
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 1
 "crates/plurx-core/src/process/bounded/pause.rs" = 1
@@ -5025,6 +5035,7 @@ pattern = "\\.spawn(?:_blocking|_local)?\\s*\\("
 "crates/plurxd-http/src/discovery.rs" = 4
 "crates/plurxd-http/src/http/activity_starts/tests.rs" = 1
 "crates/plurxd-http/src/http/browse.rs" = 1
+"crates/plurxd-http/src/http/cluster.rs" = 1
 "crates/plurxd-http/src/http/cluster_operations.rs" = 1
 "crates/plurxd-http/src/http/cluster_operations/tests.rs" = 1
 "crates/plurxd-http/src/http/hls/preparation.rs" = 1
@@ -5078,7 +5089,7 @@ pattern = "\\.spawn(?:_blocking|_local)?\\s*\\("
 "crates/plurxd-media-core/src/transcode/tests/chunk_06.rs" = 1
 "crates/plurxd-media-core/src/transcode/tests/chunk_07.rs" = 2
 "crates/plurxd-media-core/src/transcode/tests/chunk_09.rs" = 2
-"crates/plurxd-media-core/src/transcode/tests/source_actor.rs" = 1
+"crates/plurxd-media-core/src/transcode/tests/source_actor.rs" = 2
 "crates/plurxd-media-core/src/vod/copy_preparation.rs" = 1
 "crates/plurxd-media-core/src/vod/tests/chunk_02.rs" = 5
 "crates/plurxd-media-core/src/vod/tests/chunk_03.rs" = 11
@@ -5369,7 +5380,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/background_jobs/daemon_tests.rs" = 3
 "crates/plurxd-http/src/background_jobs/source_tests.rs" = 2
 "crates/plurxd-http/src/clock_offset.rs" = 21
-"crates/plurxd-http/src/cluster_feature_facts.rs" = 1
+# +1: one 2 s `timeout` bounds the background sample of the feature toggles; no task, producer or owner is added.
+"crates/plurxd-http/src/cluster_feature_facts.rs" = 2
 "crates/plurxd-http/src/desktop_control.rs" = 1
 "crates/plurxd-http/src/diagnostics/snapshot_lifecycle_tests.rs" = 2
 # discovery.rs GDM live-follow test (2026-12-23): one test-only timeout bounds each reply. No production owner is added.
@@ -5385,7 +5397,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # The outage's ownerless-attempt sweep has the inventory read's 2 s bound. It owns no worker.
 "crates/plurxd-http/src/http/cluster_operations.rs" = 16
 # One test bounds the ownerless sweep that its maintenance signal starts.
-"crates/plurxd-http/src/http/cluster_operations/tests.rs" = 18
+# -2: the cluster status test proves its reads Store-free without a time limit.
+"crates/plurxd-http/src/http/cluster_operations/tests.rs" = 16
 # Native SQLite adds one bounded inventory wait.
 "crates/plurxd-http/src/http/desktop_control.rs" = 8
 # Native SQLite adds three fixture timers.
@@ -5413,7 +5426,9 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # Cancelling the current preparation drops the bounded wait.
 "crates/plurxd-http/src/http/hls/preparation.rs" = 15
 "crates/plurxd-http/src/http/hls/prepared_link.rs" = 2
-"crates/plurxd-http/src/http/hls/processed_upgrade.rs" = 3
+# The fourth shape, a 250 ms sleep, polls for the client an accepted exchange names. It is
+# raced with await_successor_start, whose cancellation and session bounds drop it.
+"crates/plurxd-http/src/http/hls/processed_upgrade.rs" = 4
 "crates/plurxd-http/src/http/hls/processed_upgrade_qualification.rs" = 2
 "crates/plurxd-http/src/http/hls/quality_cancellation_tests.rs" = 10
 "crates/plurxd-http/src/http/hls/quality_control.rs" = 1
@@ -5437,7 +5452,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/hls/tests/chunk_06.rs" = 12
 # Split negotiation bounds the existing quorum capability observation
 # inside the public start deadline.
-"crates/plurxd-http/src/http/hls/tests/processed_upgrade_runs.rs" = 15
+# The sixteenth bounds the wait for a client named after the trial; test-only.
+"crates/plurxd-http/src/http/hls/tests/processed_upgrade_runs.rs" = 16
 "crates/plurxd-http/src/http/hls/tests/route_view.rs" = 1
 "crates/plurxd-http/src/http/images.rs" = 13
 "crates/plurxd-http/src/http/images/tests.rs" = 5
@@ -5488,7 +5504,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # The optional refusal-stage probe protects the original Start dispatch reserve.
 "crates/plurxd-http/src/http/shared_source_forwarding.rs" = 19
 # run 9504 follow-up: the_ladder waits for the stopped encode's CPU and every_delivery for the completed copy producer (+4).
-"crates/plurxd-http/src/http/shared_source_forwarding_tests.rs" = 26
+"crates/plurxd-http/src/http/shared_source_forwarding_tests.rs" = 27
 "crates/plurxd-http/src/http/shared_source_ingress.rs" = 8
 "crates/plurxd-http/src/http/shared_source_playback.rs" = 7
 "crates/plurxd-http/src/http/shared_source_playback/tests.rs" = 70
@@ -7529,6 +7545,7 @@ pattern = "use\\s+tokio::time"
 
 [[module_structures]]
 id = "process-command-construction"
+# Client ingress origins (2026-12-24): http/cluster.rs +1, the test re-runs its own binary once under a fixture node name and waits for it.
 # No-fork copy root (#2736): deny_process_creation only configures a caller-owned
 # Command (process_group, pre_exec seccomp install); its tests spawn /bin/sh and
 # /bin/sleep, wait them and kill on drop. Nothing detaches or outlives a test.
@@ -8083,6 +8100,7 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 "crates/plurxd-app/src/job_manager.rs" = 1
 "crates/plurxd-http/src/background_jobs/daemon_tests.rs" = 1
 "crates/plurxd-http/src/http/chapter_thumbs.rs" = 3
+"crates/plurxd-http/src/http/cluster.rs" = 1
 "crates/plurxd-http/src/http/images.rs" = 1
 "crates/plurxd-http/src/http/images/tests.rs" = 4
 "crates/plurxd-http/src/http/internal_activity.rs" = 1
@@ -8226,6 +8244,7 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 
 [[module_structures]]
 id = "process-capable-launch-method"
+# Client ingress origins (2026-12-24): http/cluster.rs +2, that child's status() wait and the joined thread spawn.
 # No-fork copy root (#2736): deny_process_creation only configures a caller-owned
 # Command (process_group, pre_exec seccomp install); its tests spawn /bin/sh and
 # /bin/sleep, wait them and kill on drop. Nothing detaches or outlives a test.
@@ -8273,6 +8292,10 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 # Maintenance Run-now fixtures; each child is kill_on_drop and reaped by its test.
 # Remux beside a yielding finite trial (Linux): the same stand-in, and in-process HTTP response reads.
 # Copied-audio clock (#2653): the test's mkfifo `.status()` launch.
+# +1 test-only in transcode/tests/source_actor.rs: `source_control_ack_refused_without_slot`
+# runs its fixture on a std thread with an explicit 2 MiB stack, so that
+# RUST_MIN_STACK cannot hide a fixture that outgrew the default. The test joins
+# the thread; it starts no process and owns no producer.
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 2
 "crates/plurx-core/src/process/bounded/pause.rs" = 1
@@ -8316,6 +8339,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-http/src/http/binge.rs" = 4
 "crates/plurxd-http/src/http/browse.rs" = 2
 "crates/plurxd-http/src/http/chapter_thumbs.rs" = 3
+"crates/plurxd-http/src/http/cluster.rs" = 2
 "crates/plurxd-http/src/http/cluster_operations.rs" = 1
 "crates/plurxd-http/src/http/cluster_operations/tests.rs" = 7
 "crates/plurxd-http/src/http/comingsoon.rs" = 5
@@ -8430,7 +8454,11 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-http/src/http/system.rs" = 1
 "crates/plurxd-http/src/http/system/tests.rs" = 2
 # tests.rs page-load helper (2026-12-24): one more HTTP response .status(), not a process. No production owner is added.
-"crates/plurxd-http/src/http/tests.rs" = 104
+# http/tests.rs 104 -> 105 (audio sample entry): the end-to-end test for an
+# `ac-3`-labelled E-AC-3 MP4 requires FFmpeg and has the scanner probe its
+# synthetic fixture; the probe and the progressive remux it then requests are
+# the production launch paths, awaited and reaped inside the test.
+"crates/plurxd-http/src/http/tests.rs" = 105
 "crates/plurxd-http/src/http/tests/activity_routes.rs" = 3
 "crates/plurxd-http/src/http/tests/public_copy_wire.rs" = 2
 "crates/plurxd-http/src/http/trakt.rs" = 1
@@ -8533,7 +8561,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-media-core/src/transcode/tests/chunk_06.rs" = 2
 "crates/plurxd-media-core/src/transcode/tests/chunk_07.rs" = 3
 "crates/plurxd-media-core/src/transcode/tests/chunk_09.rs" = 2
-"crates/plurxd-media-core/src/transcode/tests/source_actor.rs" = 7
+"crates/plurxd-media-core/src/transcode/tests/source_actor.rs" = 8
 "crates/plurxd-media-core/src/vod/background_artifact.rs" = 1
 "crates/plurxd-media-core/src/vod/copied_audio_tests.rs" = 1
 "crates/plurxd-media-core/src/vod/copy_preparation.rs" = 1
