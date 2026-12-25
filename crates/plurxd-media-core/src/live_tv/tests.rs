@@ -492,6 +492,7 @@ fn test_session(directory: PathBuf, generation: i64) -> Arc<LiveTvSession> {
         signal_cache: tokio::sync::Mutex::new(None),
         transport: StdMutex::new(None),
         seat_reserved: AtomicBool::new(false),
+        start_counted: AtomicBool::new(false),
         consumer: StdMutex::new(None),
     })
 }
@@ -574,6 +575,7 @@ async fn register_test_session_at(
         signal_cache: tokio::sync::Mutex::new(None),
         transport: StdMutex::new(None),
         seat_reserved: AtomicBool::new(false),
+        start_counted: AtomicBool::new(false),
         consumer: StdMutex::new(None),
     });
     {
@@ -2423,6 +2425,215 @@ async fn watch_once_cold(manager: &Arc<LiveTvManager>) -> LiveTvProvisional {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     provisional
+}
+
+#[test]
+fn live_tv_start_errors_count_only_the_workers_own_failures() {
+    use crate::cluster_features::Reason;
+    use LiveTvError as E;
+    let m = String::new;
+    for error in [
+        E::ChannelNotFound(m()),
+        E::DrmUnsupported(m()),
+        E::Disabled(m()),
+        E::Conflict(m()),
+        E::CapabilityExpired(m()),
+        E::InvalidConfig(m()),
+        E::OwnerUnavailable(m()),
+        E::SettingsUnavailable(m()),
+        E::delivery_unresolved("client_route_unsupported: no route".into()),
+    ] {
+        assert_eq!(error.worker_outcome(), None, "{error:?} is the caller's");
+    }
+    for error in [
+        E::Capacity(m()),
+        E::EncoderCapacity(m()),
+        E::TunerUnavailable(m()),
+    ] {
+        assert_eq!(error.worker_outcome(), Some(Reason::Refused), "{error:?}");
+    }
+    for error in [
+        E::CodecUnsupported(m()),
+        E::delivery_unresolved("video_conversion_unavailable: no encoder".into()),
+        E::DeviceUnavailable(m()),
+        E::InvalidResponse(m()),
+        E::StartupTimeout(m()),
+        E::SourceFormatChanged(m()),
+        E::StreamFailed(m()),
+    ] {
+        assert_eq!(error.worker_outcome(), Some(Reason::Failed), "{error:?}");
+    }
+}
+
+/// The cluster Features page counts a start once, on the worker that took
+/// it: not the device reads it made on the way, not a replay of it, and not
+/// a start that was never this worker's (misaddressed, malformed).
+#[cfg(unix)]
+#[tokio::test]
+async fn a_start_is_counted_once_on_its_worker() {
+    use crate::cluster_features::{Feature, Recorder};
+    let root = crate::test_tempdir().expect("root");
+    let (manager, mut tuner) =
+        start_path_fixture(root.path(), &publishing_ffmpeg(root.path(), false), 1).await;
+    std::fs::write(root.path().join("probe.json"), PROBED_480).expect("probe answer");
+    let recorder: &'static Recorder = Box::leak(Box::default());
+    assert!(manager.feature_recorder.set(recorder).is_ok());
+    let counted = || {
+        let now = i64::try_from(unix_nanos() / 1_000_000_000).expect("unix seconds");
+        let cell = recorder.cell(now, Feature::LivetvWorkers);
+        (
+            cell.outcomes["started"],
+            cell.outcomes["refused"],
+            cell.outcomes["failed"],
+        )
+    };
+
+    let mut elsewhere = fixture_request(1);
+    elsewhere.expected_owner_node_id = "node-b".into();
+    assert!(manager.start_local(elsewhere).await.is_err());
+    let mut malformed = fixture_request(1);
+    malformed.request_id = "NOT A REQUEST ID".into();
+    assert!(manager.start_local(malformed).await.is_err());
+    assert_eq!(counted(), (0, 0, 0), "neither start was this worker's");
+
+    let start = |request: LiveTvStartRequest| {
+        let manager = Arc::clone(&manager);
+        async move {
+            tokio::time::timeout(Duration::from_secs(10), manager.start_local(request))
+                .await
+                .expect("start deadline")
+        }
+    };
+    let request = fixture_request(1);
+    let created = start(request.clone()).await.expect("cold start");
+    assert_eq!(created.outcome, LiveTvStartOutcome::Created);
+    assert_eq!(counted(), (1, 0, 0), "one start, counted once");
+    assert_eq!(manager.held_tuner_streams(), 1, "the start holds a tuner");
+    let replayed = start(request).await.expect("replayed start");
+    assert_eq!(replayed.outcome, LiveTvStartOutcome::Recovered);
+    assert_eq!(counted(), (1, 0, 0), "a replay is the same start");
+    manager
+        .stop_local(&created.capability)
+        .await
+        .expect("stop the start");
+
+    // The device goes away: the failed start reads it, and counts once.
+    tuner.server.abort();
+    let _ = (&mut tuner.server).await;
+    assert!(
+        start(fixture_request(2)).await.is_err(),
+        "no device answers"
+    );
+    assert_eq!(counted(), (1, 0, 1), "one failed start, counted once");
+}
+
+/// A viewer who leaves an unpublished start is not this worker failing; a
+/// start that had run out of time when it was abandoned is.
+#[test]
+fn an_abandoned_start_counts_only_once_it_is_out_of_time() {
+    use crate::cluster_features::Reason;
+    let started = tokio::time::Instant::now();
+    let stopped = |millis: u64, tuner_bytes: u64, awaited: bool| {
+        let ended = started + Duration::from_millis(millis);
+        abandoned_start(started, ended, tuner_bytes, 0, awaited).worker_outcome()
+    };
+    let outcome = |millis, tuner_bytes| stopped(millis, tuner_bytes, false);
+    assert_eq!(outcome(14_900, 0), None);
+    assert_eq!(outcome(15_000, 0), Some(Reason::Failed), "a silent tuner");
+    assert_eq!(
+        outcome(18_100, 4_000_000),
+        None,
+        "a slow channel that works"
+    );
+    assert_eq!(
+        outcome(19_900, 4_000_000),
+        Some(Reason::Failed),
+        "a relayed start its ingress gave up on"
+    );
+    assert_eq!(
+        stopped(19_900, 4_000_000, true),
+        None,
+        "the cluster took the attempt away while its viewer still waited"
+    );
+}
+
+/// The settings store failing is not the worker failing, wherever a start
+/// reads it, and clients see the code they always have.
+#[tokio::test]
+async fn an_unreadable_settings_store_is_not_a_worker_failure() {
+    let root = crate::test_tempdir().expect("root");
+    let manager = test_manager_with_system(root.path(), SystemInfo::default());
+    manager.test_fail_settings_reads(true);
+    for site in [SettingsReadSite::Request, SettingsReadSite::Fence] {
+        let error = manager.config_read_at(site).await.expect_err("no settings");
+        assert_eq!(error.worker_outcome(), None);
+        assert_eq!(error.code(), "device_unavailable");
+    }
+}
+
+/// The last viewer leaves a start that has not published: the session ends
+/// and nothing is counted.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_viewer_leaving_a_start_early_is_not_counted() {
+    use crate::cluster_features::{Feature, Recorder};
+    let root = crate::test_tempdir().expect("root");
+    // An FFmpeg that takes its input and never publishes.
+    let (manager, _tuner) = start_path_fixture(root.path(), "exec /bin/cat > /dev/null", 1).await;
+    std::fs::write(root.path().join("probe.json"), PROBED_480).expect("probe answer");
+    let recorder: &'static Recorder = Box::leak(Box::default());
+    assert!(manager.feature_recorder.set(recorder).is_ok());
+    let start = spawn_start(&manager, fixture_request(1));
+    admitted_transports(&manager, 1).await;
+    let session = manager
+        .registry
+        .lock()
+        .expect("registry")
+        .sessions
+        .values()
+        .next()
+        .cloned()
+        .expect("the start's session");
+    start.abort();
+    assert!(start.await.is_err(), "the viewer left");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    // `cleanup` is set after the session has settled its count.
+    while session.state.lock().expect("state").cleanup.is_none() {
+        assert!(tokio::time::Instant::now() < deadline, "the session ends");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let now = i64::try_from(unix_nanos() / 1_000_000_000).expect("unix seconds");
+    let cell = recorder.cell(now, Feature::LivetvWorkers);
+    for outcome in ["started", "refused", "failed"] {
+        assert_eq!(cell.outcomes[outcome], 0, "{outcome}");
+    }
+}
+
+/// A session's failure counts once however many requests wait on it or
+/// replay it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_session_is_counted_once_across_replays() {
+    use crate::cluster_features::{Feature, Recorder};
+    let root = crate::test_tempdir().expect("root");
+    // No probe.json: the source probe fails after the session exists.
+    let (manager, _tuner) =
+        start_path_fixture(root.path(), &publishing_ffmpeg(root.path(), false), 1).await;
+    let recorder: &'static Recorder = Box::leak(Box::default());
+    assert!(manager.feature_recorder.set(recorder).is_ok());
+    let request = fixture_request(1);
+    for attempt in ["the start", "its replay"] {
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            manager.start_local(request.clone()),
+        )
+        .await
+        .expect("start deadline");
+        assert!(result.is_err(), "{attempt} fails");
+    }
+    let now = i64::try_from(unix_nanos() / 1_000_000_000).expect("unix seconds");
+    let cell = recorder.cell(now, Feature::LivetvWorkers);
+    assert_eq!((cell.outcomes["started"], cell.outcomes["failed"]), (0, 1));
 }
 
 /// The one session registered, once its inventory is publishable.
@@ -5332,6 +5543,175 @@ async fn live_hevc_copy_preserves_leading_picture_timestamps() {
     }
 }
 
+/// A copied broadcast sets its own rate. Once the split is published, a second
+/// above the peak its master declared keeps playing; a pair whose clocks
+/// disagree still ends it.
+#[tokio::test]
+async fn a_busy_copied_second_keeps_a_published_live_split() {
+    let root = crate::test_tempdir().expect("live split fixture");
+    let input = root.path().join("tuner.ts");
+    let system = SystemInfo {
+        ffmpeg: plurx_core::testfixtures::ffmpeg(),
+        ..SystemInfo::default()
+    };
+    // Quiet for five seconds, then noise.
+    let source = tokio::process::Command::new(&system.ffmpeg)
+        .args([
+            "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x96:rate=30",
+            "-f", "lavfi", "-i", "sine=sample_rate=48000", "-t", "8.1",
+            "-vf", "noise=alls=100:allf=t:enable='gte(t,5)'",
+            "-c:v", "libx265", "-preset", "ultrafast", "-x265-params",
+            "pools=1:frame-threads=1:keyint=30:min-keyint=30:scenecut=0:open-gop=0:bframes=0:colorprim=bt709:transfer=bt709:colormatrix=bt709",
+            "-c:a", "ac3", "-f", "mpegts",
+        ])
+        .arg(&input)
+        .output()
+        .await
+        .expect("create synthetic broadcast");
+    assert!(
+        source.status.success(),
+        "{}",
+        String::from_utf8_lossy(&source.stderr)
+    );
+
+    let mut delivery = test_encode_delivery(96);
+    delivery.source.video_codec = Some("hevc".into());
+    delivery.source.width = Some(160);
+    delivery.source.height = Some(96);
+    delivery.output.width = 160;
+    delivery.output.video_codec = "hevc".into();
+    delivery.output.container = "fmp4".into();
+    delivery.video_action = LiveTrackAction::Copy;
+    delivery.packaging = LivePackaging::Fmp4;
+    let mut plan =
+        LiveTvTranscodePlan::new(&system, delivery.clone(), None, None).expect("copy plan");
+    plan.split_av = true;
+    let written = crate::test_tempdir().expect("live HLS output");
+    let encoded = live_ffmpeg_command(&system, &plan, written.path())
+        .expect("live HEVC copy command")
+        .stdin(std::process::Stdio::from(
+            std::fs::File::open(&input).expect("reopen tuner input"),
+        ))
+        .output()
+        .await
+        .expect("run live HEVC copy");
+    assert!(
+        encoded.status.success(),
+        "{}",
+        String::from_utf8_lossy(&encoded.stderr)
+    );
+    let inventory = inspect_scratch(written.path())
+        .await
+        .expect("inspect live output")
+        .expect("published playlist");
+    let playlist = std::fs::read_to_string(written.path().join("index.m3u8")).expect("playlist");
+    let names = (inventory.media_sequence..=inventory.newest_listed().expect("listed media"))
+        .map(|sequence| inventory.segments[&sequence].0.clone())
+        .collect::<Vec<_>>();
+    assert!(names.len() >= 8, "{names:?}");
+    let bits = |name: &String| {
+        8 * std::fs::metadata(written.path().join(name))
+            .expect("segment size")
+            .len()
+    };
+    let quiet = names[..4].iter().map(bits).max().expect("quiet seconds");
+    let busy = bits(&names[6]);
+    delivery.max_bitrate_bps = Some(quiet * 3 / 2);
+    assert!(
+        busy > 2 * (quiet * 3 / 2 + 192_000),
+        "the fixture's busy second must exceed the peak: {busy} against {quiet}"
+    );
+
+    let (opening, _) = playlist
+        .split_once(names[3].as_str())
+        .expect("fourth segment is listed");
+    let opening = format!("{opening}{}\n", names[3]);
+    for skewed in [false, true] {
+        let served = crate::test_tempdir().expect("served live output");
+        let publish = |name: &str| {
+            std::fs::copy(written.path().join(name), served.path().join(name))
+                .expect("publish live object");
+        };
+        let (init, _) = inventory.init.as_ref().expect("fMP4 init");
+        publish(init);
+        names[..4].iter().for_each(|name| publish(name));
+        std::fs::write(served.path().join("index.m3u8"), &opening).expect("opening playlist");
+        let mut projection = split::Projection::default();
+        let opened = inspect_scratch(served.path())
+            .await
+            .expect("inspect opening")
+            .expect("opening playlist");
+        projection
+            .observe(served.path(), &delivery, &opened, true)
+            .await
+            .expect("inspect the opening pairs")
+            .expect("the quiet opening publishes a split");
+
+        names[4..].iter().for_each(|name| publish(name));
+        if skewed {
+            delay_audio(&served.path().join(&names[6]), 9_600);
+        }
+        std::fs::write(served.path().join("index.m3u8"), &playlist).expect("next playlist");
+        let next = inspect_scratch(served.path())
+            .await
+            .expect("inspect the busy seconds")
+            .expect("next playlist");
+        let observed = projection
+            .observe(served.path(), &delivery, &next, true)
+            .await;
+        if skewed {
+            assert!(
+                matches!(&observed, Err(LiveTvError::StreamFailed(reason)) if reason.contains("clocks do not prove")),
+                "{observed:?}"
+            );
+        } else {
+            let window = observed
+                .expect("a busy second is not a stream failure")
+                .expect("the split stays published");
+            let master = window.master();
+            let (_, video) = master.split_once("video/").expect("video rendition");
+            let (id, _) = video.split_once('/').expect("video rendition ID");
+            assert!(window
+                .object(split::Role::Video, id, next.newest_listed())
+                .is_some());
+
+            let mut busy_opening = split::Projection::default();
+            assert!(
+                busy_opening
+                    .observe(served.path(), &delivery, &next, true)
+                    .await
+                    .expect("a busy opening is not a stream failure")
+                    .is_none(),
+                "nothing is published yet, so the muxed output takes over"
+            );
+        }
+    }
+}
+
+/// Move the audio track (ID 2) of one fMP4 segment later by `ticks`.
+fn delay_audio(path: &Path, ticks: u64) {
+    let mut bytes = std::fs::read(path).expect("read segment");
+    let mut moved = 0;
+    let mut audio = false;
+    for at in 0..bytes.len().saturating_sub(16) {
+        match &bytes[at..at + 4] {
+            // Type, version and flags, then the track ID.
+            b"tfhd" => audio = bytes[at + 8..at + 12] == 2_u32.to_be_bytes(),
+            b"tfdt" if audio => {
+                assert_eq!(bytes[at + 4], 1, "64-bit decode time");
+                let field = at + 8..at + 16;
+                let time = u64::from_be_bytes(bytes[field.clone()].try_into().expect("tfdt"));
+                bytes[field].copy_from_slice(&(time + ticks).to_be_bytes());
+                moved += 1;
+                audio = false;
+            }
+            _ => {}
+        }
+    }
+    assert!(moved > 0, "the segment carries an audio fragment");
+    std::fs::write(path, bytes).expect("write skewed segment");
+}
+
 /// Live TV has no pre-body codec facts, so its plan freezes the explicit
 /// software-auto input contract instead of reusing a movie cache plan.
 #[test]
@@ -7476,13 +7856,22 @@ async fn a_persisted_guide_survives_a_restart_at_its_real_age() {
         GuideFreshness::Stale,
         "an hour-old copy is served, and says so"
     );
-    assert_eq!(served.age_seconds, age.as_secs(), "the real age, not zero");
+    // The age is measured on the wall clock, which the paused runtime does not
+    // hold still: it may pass a second between the rewrite and the adoption.
+    let oldest = (unix_seconds() - fetched_at).unsigned_abs();
+    assert!(
+        (age.as_secs()..=oldest).contains(&served.age_seconds),
+        "the real age, not zero: {} is outside {}..={oldest}",
+        served.age_seconds,
+        age.as_secs()
+    );
     assert_eq!(served.fetched_at, Some(fetched_at));
     assert_eq!(served.channels.len(), 2);
 
     // It expires at the stale window measured from the fetch, not from the
     // adoption: five more hours, not six.
-    tokio::time::advance(guide::GUIDE_STALE_TTL - age - Duration::from_secs(1)).await;
+    let adopted_age = Duration::from_secs(served.age_seconds);
+    tokio::time::advance(guide::GUIDE_STALE_TTL - adopted_age - Duration::from_secs(1)).await;
     assert_eq!(
         restarted.read(&config, whole_window()).await.freshness,
         GuideFreshness::Stale,

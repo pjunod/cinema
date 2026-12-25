@@ -30,13 +30,14 @@ pub use super::background_jobs_observation::{
     summarize_activity, ActivitySummary, BlockedFacts, CauseActivity, FailureCause,
     FinishedActivity, FinishedAttempt, GroupActivity, GroupState, JobChurn, JobListCursor,
     JobListPage, JobListQuery, JobListRow, JobListState, JobOverviewObservation, JobRetry,
-    KindAttemptWindow, KindQueueObservation, NodeJobCount, RequestFailure, JOB_CAUSE_WINDOW_MS,
-    JOB_CHURN_WINDOW_MS, JOB_FINISHED_WINDOW_MS, JOB_GROUPS, JOB_PACE_WINDOW_MS,
+    KindAttemptWindow, KindQueueObservation, NodeJobCount, RequestFailure, ScanTotals,
+    JOB_CAUSE_WINDOW_MS, JOB_CHURN_WINDOW_MS, JOB_FINISHED_WINDOW_MS, JOB_GROUPS,
+    JOB_PACE_WINDOW_MS,
 };
 use super::background_jobs_observation::{
     causes_sql, job_list_sql, job_paused_sql, kind_queue_sql, latest_run_sql, request_causes_sql,
     request_failures_page_sql, ATTEMPTS_SQL, ATTEMPT_WINDOW_SQL, COUNTS_SQL, LABELS_SQL,
-    NODE_COMPLETIONS_SQL,
+    NODE_COMPLETIONS_SQL, SCAN_TOTALS_JOBS, SCAN_TOTALS_SQL,
 };
 pub use super::background_jobs_observation::{
     BackgroundJobMetrics, JobAttemptObservation, JobCount, JobLabel, NodeJobCompletions,
@@ -663,7 +664,7 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
           )
           AND (
             (d.terminal=1 AND NOT EXISTS(SELECT 1 FROM background_jobs j WHERE j.kind='dv_title_scan'
-              AND j.state IN ('queued','running','cancelling') AND json_extract(j.payload_json,'$.file_id')=d.file_id))
+              AND j.state IN ('queued','running','cancelling') AND json_extract(j.payload_json,'$.file_id')=+d.file_id))
             -- A viewer joins the sweep's still-queued reopen of this title,
             -- which then serves the viewer's node first (DEMAND_ROWS).
             OR (d.terminal=0 AND json_extract(body,'$.request.consumer_kind')='native_fel_head'
@@ -3484,6 +3485,9 @@ pub struct ArtifactViewerInterest {
 pub struct AnalysisPreparationObservation {
     pub has_live_viewer: bool,
     pub shared_io_eligible: bool,
+    /// Another node is reading this film in full and this queued request
+    /// will reuse its digest. Not meaningful once the request runs.
+    pub film_being_read: bool,
     pub artifact_job_id: Option<String>,
     pub artifact_state: Option<String>,
     pub hydration_job_id: Option<String>,
@@ -3718,11 +3722,18 @@ pub trait BackgroundJobStore: Send + Sync {
         &self,
         request: super::subtitle_translation_publication::PromoteTranslationSource,
     ) -> Result<bool, StoreError>;
-    /// Retire this node's unpromoted provisional assets from earlier boots.
+    /// Retire this node's unpromoted provisional assets from earlier boots,
+    /// and discard exactly the unconfirmed cores no live boot can confirm.
     async fn discard_provisional_translation_sources(
         &self,
         request: super::subtitle_translation_publication::DiscardProvisionalSources,
     ) -> Result<(), StoreError>;
+    /// Confirm, release or retire this boot's unconfirmed bindings of one
+    /// digest-holding asset from the background re-proof of its digest.
+    async fn confirm_translation_source(
+        &self,
+        request: super::subtitle_translation_publication::ConfirmTranslationSource,
+    ) -> Result<bool, StoreError>;
 
     /// File-scoped preparation history for the current catalog source only.
     /// This projection excludes payloads, paths and consumer credentials.
@@ -4178,13 +4189,13 @@ pub trait BackgroundJobStore: Send + Sync {
         output: super::dv_title_jobs::AnalysisTitleOutput,
     ) -> Result<super::dv_title_jobs::AnalysisTitleOutcome, StoreError>;
     /// Profile 7 FEL titles whose F+ fit is missing or stale for `helper`
-    /// and `fit_version`, after `after_file_id`.
+    /// and `fit_version`, one page in `walk`'s order.
     async fn dv_refit_demands(
         &self,
         helper: &str,
         fit_version: &str,
         include_all: bool,
-        after_file_id: i64,
+        walk: super::dv_refit_jobs::RefitWalk,
         limit: u32,
     ) -> Result<Vec<super::dv_refit_jobs::RefitDemand>, StoreError>;
     /// Publish a running F+ attempt's whole curve table in one replicated
@@ -4427,14 +4438,22 @@ pub trait BackgroundJobStore: Send + Sync {
         now_ms: i64,
     ) -> Result<bool, StoreError>;
     /// The Activity overview's bounded history reads.
-    async fn job_overview(&self, now_ms: i64) -> Result<JobOverviewObservation, StoreError>;
+    /// The failed analysis requests among them are only those a retry could
+    /// help, judged against `live_engines` (`None`: the inventory is unknown,
+    /// so no engine counts as retired).
+    async fn job_overview(
+        &self,
+        now_ms: i64,
+        live_engines: Option<&super::LiveAnalysisEngines>,
+    ) -> Result<JobOverviewObservation, StoreError>;
     /// One page of the Activity list.
     async fn list_job_rows(&self, query: JobListQuery) -> Result<JobListPage, StoreError>;
     /// The newest later run of a failed or cancelled job (its retry by any
     /// path); `None` for any other job or when there is none.
     async fn latest_job_run(&self, job_id: &str) -> Result<Option<JobRetry>, StoreError>;
     /// Failed analysis requests that never had a job, last error `code`, with
-    /// no live or superseding later request: what a cause retry acts on.
+    /// no live or superseding later request, that a retry could help (as in
+    /// [`Self::job_overview`]): what a cause retry acts on.
     /// With `node_id`, only requests for that target node. Oldest first,
     /// strictly after `after`, at most `limit`.
     async fn analysis_request_failures(
@@ -4443,6 +4462,7 @@ pub trait BackgroundJobStore: Send + Sync {
         node_id: Option<&str>,
         after: Option<RequestFailure>,
         limit: usize,
+        live_engines: Option<&super::LiveAnalysisEngines>,
     ) -> Result<Vec<RequestFailure>, StoreError>;
     /// None while a replicated store is waiting for the additive schema.
     async fn enhancement_job_priority(&self, id: &str) -> Result<Option<bool>, StoreError>;
@@ -5136,6 +5156,12 @@ impl<T: QueueSql> BackgroundJobStore for T {
     ) -> Result<(), StoreError> {
         super::subtitle_translation_publication::discard_provisional(self, request).await
     }
+    async fn confirm_translation_source(
+        &self,
+        request: super::subtitle_translation_publication::ConfirmTranslationSource,
+    ) -> Result<bool, StoreError> {
+        super::subtitle_translation_publication::confirm(self, request).await
+    }
 
     async fn media_preparation_history(
         &self,
@@ -5445,11 +5471,15 @@ impl<T: QueueSql> BackgroundJobStore for T {
         let viewer = super::fragment_index_cluster::analysis_live_viewer_clause(
             "json_extract($1, '$.now_ms')",
         );
+        let film_being_read = super::fragment_index_cluster::analysis_film_being_read_sql(
+            "json_extract($1, '$.now_ms')",
+        );
         let statement = format!(
             r#"
 SELECT json_object(
   'has_live_viewer', CASE WHEN {viewer} THEN json('true') ELSE json('false') END,
   'shared_io_eligible', CASE WHEN {capacity} THEN json('true') ELSE json('false') END,
+  'film_being_read', CASE WHEN {film_being_read} THEN json('true') ELSE json('false') END,
   'artifact_job_id', (SELECT waiter.job_id FROM background_job_waiters waiter
       WHERE waiter.request_scope = 'analysis' AND waiter.request_id = analysis_requests.request_id),
   'artifact_state', (SELECT job.state FROM background_jobs job JOIN background_job_waiters waiter
@@ -5864,11 +5894,10 @@ LIMIT 1
         helper: &str,
         fit_version: &str,
         include_all: bool,
-        after_file_id: i64,
+        walk: super::dv_refit_jobs::RefitWalk,
         limit: u32,
     ) -> Result<Vec<super::dv_refit_jobs::RefitDemand>, StoreError> {
-        super::dv_refit_jobs::demands(self, helper, fit_version, include_all, after_file_id, limit)
-            .await
+        super::dv_refit_jobs::demands(self, helper, fit_version, include_all, walk, limit).await
     }
     async fn publish_dv_refit_job(
         &self,
@@ -6381,7 +6410,11 @@ LIMIT 1
             .is_empty())
     }
 
-    async fn job_overview(&self, now_ms: i64) -> Result<JobOverviewObservation, StoreError> {
+    async fn job_overview(
+        &self,
+        now_ms: i64,
+        live_engines: Option<&super::LiveAnalysisEngines>,
+    ) -> Result<JobOverviewObservation, StoreError> {
         if now_ms < 0 {
             return Err(invalid("invalid queue observation time"));
         }
@@ -6393,6 +6426,8 @@ LIMIT 1
             "churn_after_ms": now_ms - JOB_CHURN_WINDOW_MS,
             "node_limit": 128,
             "cause_limit": 128,
+            "live_engines": live_engines.map(|live| &live.engines),
+            "scan_jobs": SCAN_TOTALS_JOBS,
         }))?;
         let kinds = self
             .queue_sql(kind_queue_sql(), body.clone(), false, false)
@@ -6400,6 +6435,21 @@ LIMIT 1
         let attempts = self
             .queue_sql(ATTEMPT_WINDOW_SQL.into(), body.clone(), false, false)
             .await?;
+        let mut attempts = attempts
+            .iter()
+            .map(|row| decode::<KindAttemptWindow>(row))
+            .collect::<Result<Vec<_>, _>>()?;
+        if let Some(scans) = attempts
+            .iter_mut()
+            .find(|row| row.kind == "library_scan" && row.succeeded > 0)
+        {
+            scans.scan = self
+                .queue_sql(SCAN_TOTALS_SQL.into(), body.clone(), false, false)
+                .await?
+                .first()
+                .map(|row| decode(row))
+                .transpose()?;
+        }
         let mut causes = self
             .queue_sql(causes_sql(), body.clone(), false, false)
             .await?;
@@ -6419,10 +6469,7 @@ LIMIT 1
                 .iter()
                 .map(|row| decode(row))
                 .collect::<Result<_, _>>()?,
-            attempts: attempts
-                .iter()
-                .map(|row| decode(row))
-                .collect::<Result<_, _>>()?,
+            attempts,
             causes: causes
                 .iter()
                 .map(|row| decode(row))
@@ -6506,6 +6553,7 @@ LIMIT 1
         node_id: Option<&str>,
         after: Option<RequestFailure>,
         limit: usize,
+        live_engines: Option<&super::LiveAnalysisEngines>,
     ) -> Result<Vec<RequestFailure>, StoreError> {
         if code.is_empty()
             || code.len() > 64
@@ -6517,7 +6565,10 @@ LIMIT 1
         }
         self.queue_sql(
             request_failures_page_sql(),
-            encode(&serde_json::json!({"code": code, "node_id": node_id, "after": after, "limit": limit}))?,
+            encode(&serde_json::json!({
+                "code": code, "node_id": node_id, "after": after, "limit": limit,
+                "live_engines": live_engines.map(|live| &live.engines),
+            }))?,
             false,
             false,
         )
@@ -8099,9 +8150,9 @@ SELECT json_object(
  'versions', json((SELECT json_group_array(json_object(
    'state', j.state, 'updated_at_ms', j.updated_at_ms))
    FROM (SELECT state, updated_at_ms FROM background_jobs WHERE kind = 'transcode_prepare'
-     AND json_extract(payload_json, '$.file_id') = f.id
-     AND json_extract(payload_json, '$.source_size') = f.size
-     AND json_extract(payload_json, '$.source_mtime') = f.mtime
+     AND json_extract(payload_json, '$.file_id') = +f.id
+     AND json_extract(payload_json, '$.source_size') = +f.size
+     AND json_extract(payload_json, '$.source_mtime') = +f.mtime
      ORDER BY updated_at_ms DESC LIMIT 128) j))
 ) AS result_json FROM files f JOIN items i ON i.id = f.item_id
 JOIN libraries l ON l.id = i.library_id

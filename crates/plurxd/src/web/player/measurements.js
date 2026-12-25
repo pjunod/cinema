@@ -182,6 +182,14 @@ function newAttempt(reason){
   PLAYER.attemptId=`a${++ATTEMPT_SEQ}`;
   PLAYER.attemptReason=reason||"cold-start";
   PLAYER.attemptAt=performance.now();
+  // The attempt owns its diagnostic events until a media attachment exists
+  // (beginPlaybackMediaAttachment retires it).
+  // A start can fail before anything attaches — the session create refused —
+  // and that failure is the one a report most needs. A change made while the
+  // old stream is still attached belongs to that attachment, so a refused one
+  // leaves no attempt behind to own the old stream's late events.
+  PLAYER.diagnosticAttempt=PLAYER.mediaAttachment?null:{id:PLAYER.attemptId};
+  try{window.CinemaDiagnostics?.attach(PLAYER.diagnosticAttempt,AUTH_GENERATION);}catch(_){}
 }
 function playbackContext(){
   const v=/** @type {HTMLVideoElement|null} */(document.getElementById("video")), p=/** @type {Player} */(PLAYER||{});

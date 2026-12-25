@@ -21,9 +21,12 @@ pub(super) fn now_ms() -> i64 {
         .map(|elapsed| elapsed.as_millis().min(i64::MAX as u128) as i64)
         .unwrap_or(0)
 }
-async fn pipeline() -> String {
+/// PNG output is keyed apart: it is written as RGBA since a palette PNG lost
+/// its transparency, and only those variants need deriving again.
+async fn pipeline(format: &str) -> String {
+    let output = if format == "png" { "-rgba" } else { "" };
     format!(
-        "{ARTWORK_PIPELINE}:{}",
+        "{ARTWORK_PIPELINE}{output}:{}",
         crate::ffmpeg::fragment_index_engine_digest().await
     )
 }
@@ -48,7 +51,7 @@ pub(super) async fn spec(
         source_sha256: hex::encode(digest),
         width: size.width()?,
         format: format.into(),
-        pipeline: pipeline().await,
+        pipeline: pipeline(format).await,
     };
     spec.validate().ok()?;
     Some(spec)
@@ -363,7 +366,7 @@ async fn prepare(
         if supplied.is_none() {
             return Err("artwork holders unavailable".into());
         }
-        if spec.pipeline != pipeline().await
+        if spec.pipeline != pipeline(&spec.format).await
             || !crate::ffmpeg::fragment_index_engine_is_current().await
         {
             return Err("artwork pipeline changed".into());
@@ -660,10 +663,17 @@ async fn pass(
         return Ok(false);
     };
 
-    let local_pipeline = pipeline().await;
+    let (png_pipeline, other_pipeline) = (pipeline("png").await, pipeline("jpeg").await);
     for candidate in page.jobs {
         let kind = match candidate.supported_payload() {
-            Ok(JobPayload::ArtworkDerivative { spec, .. }) if spec.pipeline == local_pipeline => {
+            Ok(JobPayload::ArtworkDerivative { spec, .. })
+                if spec.pipeline
+                    == *(if spec.format == "png" {
+                        &png_pipeline
+                    } else {
+                        &other_pipeline
+                    }) =>
+            {
                 if tokio::fs::File::open(state.artwork_dir.join(&spec.source_name))
                     .await
                     .is_err()

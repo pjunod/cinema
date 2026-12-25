@@ -2109,6 +2109,8 @@ struct SessionDir {
     /// Media written so far, summed from every published segment's real
     /// duration — what the publish gate measures.
     published_secs: f64,
+    /// See `fmp4::picture_lead_line`.
+    picture_lead_ms: u32,
     /// Withhold `index.m3u8` until this many seconds of media exist.
     gate_secs: u32,
     /// Fixed before the first response and enforced on every segment.
@@ -2187,6 +2189,7 @@ impl SessionDir {
             split_discarded: false,
             entries: String::new(),
             published_secs: 0.0,
+            picture_lead_ms: 0,
             gate_secs,
             target_duration: target_duration.max(1),
             started: false,
@@ -2208,6 +2211,7 @@ impl SessionDir {
                 self.target_duration, self.first_media_sequence, self.init_name,
             )
         };
+        out.push_str(&fmp4::picture_lead_line(self.picture_lead_ms));
         out.push_str(&self.entries);
         if end {
             out.push_str("#EXT-X-ENDLIST\n");
@@ -3084,6 +3088,10 @@ async fn session_directory_gone(dir: &Path) -> bool {
 }
 
 impl CopyPublicationSink for SessionDir {
+    fn set_picture_lead(&mut self, lead_ms: u32) {
+        self.picture_lead_ms = lead_ms;
+    }
+
     fn first_media_sequence(&self) -> u64 {
         self.first_media_sequence
     }
@@ -3338,6 +3346,7 @@ pub(crate) async fn run_observed<R: AsyncRead + Unpin>(
         None,
         None,
         None,
+        None,
     )
     .await
 }
@@ -3365,6 +3374,7 @@ pub(crate) async fn run_observed_retained<R: AsyncRead + Unpin>(
     #[cfg(target_os = "linux")] picture_clock: Option<CopyPicturePipe>,
     hdr10plus: Option<crate::hdr10plus_rolling::RollingHdr10Plus>,
     epoch: Option<CopyWriterEpoch>,
+    film_zero_seconds: Option<u32>,
     cancellation: Option<&tokio_util::sync::CancellationToken>,
 ) -> Outcome {
     match tokio::fs::metadata(&dir).await {
@@ -3409,6 +3419,7 @@ pub(crate) async fn run_observed_retained<R: AsyncRead + Unpin>(
         limits,
         source,
         video,
+        film_zero_seconds,
         cancellation,
     )
     .await
@@ -3785,6 +3796,53 @@ mod tests {
         (dir, outcome)
     }
 
+    /// The rolling session asks for the copy's sample order itself, so this
+    /// reads the order off the segments it published.
+    #[tokio::test]
+    async fn a_rolling_copy_publishes_its_sound_ahead_of_its_pictures() {
+        let limits = Limits {
+            floor_seconds: 3,
+            first_floor_seconds: 1,
+            max_bytes: 48_000_000,
+            max_seconds: 15,
+            target_seconds: 16,
+            publish_gate_secs: 0,
+        };
+        let (dir, outcome) = session("clean-cra", limits).await;
+        let Outcome::Completed(counts) = outcome else {
+            panic!("{outcome:?}");
+        };
+        let init = std::fs::read(dir.path().join("init.mp4")).expect("init");
+        let mut both = 0;
+        for index in 0..counts.segments {
+            let mut reader = FragmentReader::new();
+            reader.push(&init);
+            reader.push(
+                &std::fs::read(dir.path().join(format!("seg{index:05}.m4s"))).expect("segment"),
+            );
+            let Some(fmp4::Unit::Init(init)) = reader.next_unit().expect("init parses") else {
+                panic!("init");
+            };
+            let audio = init
+                .tracks
+                .iter()
+                .find(|track| track.kind == TrackKind::Audio)
+                .expect("the fixture has sound")
+                .id;
+            let video = init.video().expect("video").id;
+            let Some(fmp4::Unit::Fragment(fragment)) = reader.next_unit().expect("segment parses")
+            else {
+                panic!("fragment");
+            };
+            if let (Some(audio), Some(video)) = (fragment.track(audio), fragment.track(video)) {
+                assert_eq!(audio.runs[0].data_offset, fragment.mdat_payload.start);
+                assert!(video.runs[0].data_offset > audio.runs[0].data_offset);
+                both += 1;
+            }
+        }
+        assert!(both >= 2, "{counts:?}");
+    }
+
     #[test]
     fn shared_structural_hevc_refusal_uses_the_bounded_legacy_retry() {
         let outcome = hevc_promotion_failure(
@@ -3855,6 +3913,8 @@ mod tests {
                 has_edit_list: false,
                 codec: Some(VideoCodec::Hevc),
                 dolby_vision_config,
+                joined_rpus: false,
+                empty_hvcc: false,
                 nal_length_size: 4,
                 default_sample_duration: 0,
                 default_sample_size: 0,

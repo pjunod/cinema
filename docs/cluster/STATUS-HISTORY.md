@@ -2,7 +2,7 @@
 
 **Status:** done · records moved verbatim from `STATUS.md` on 2026-09-24
 
-**Moved here from [STATUS.md](../../STATUS.md) on 2026-09-24**, verbatim, by
+**Moved here from [STATUS.md](../status/STATUS.md) on 2026-09-24**, verbatim, by
 [LEDGER-TEXT-CONTRACTS-AND-RELEASE-TAGS.md](../ci/LEDGER-TEXT-CONTRACTS-AND-RELEASE-TAGS.md)
 M6. Each section keeps its original heading under the date it was first
 recorded in `STATUS.md`; relative links are re-based to this folder and
@@ -10,6 +10,18 @@ nothing else changed. Newest first. These are records: a section here
 describes the state on the day it was written, and
 `tests/operations/test_status_pr_claims.py` keeps holding it to the same
 merged-pull-request rule it held in `STATUS.md`.
+
+## 2026-10-22 · Rust admission refinement
+
+- **2026-10-22 · Rust admission refinement:** [live ledger](RUST-ADMISSION-REFINEMENT-STATUS.md); production controller and exact-body harnesses built; Fable final review delivered, amendments implemented and five affected runtime schedules passed. Qualification and landing are tracked in the PR. Owner: Codex coordinator; [PR #1260](http://forge.lan:3000/noirr/plurx/pulls/1260).
+
+## 2026-10-21 · Worker refinement
+
+- **2026-10-21 · Worker refinement:** [live ledger](WORKER-REFINEMENT-STATUS.md); seven Rust schedules pass; two complete workers, reviewed correspondence and observation projection built. Qualification and landing receipt: [PR #1251](http://forge.lan:3000/noirr/plurx/pulls/1251). Owner: Codex coordinator.
+
+## 2026-10-21 · Operation progress
+
+- **2026-10-21 · Operation progress:** [live ledger](OPERATION-PROGRESS-STATUS.md); wait map/model/checker built and qualified; Fable approved; live promotion and landing are in PR #1249. Owner: Codex coordinator.
 
 ## 2026-09-08 · The transport-recovery campaign asserted a property the system does not have
 

@@ -201,8 +201,8 @@ const SQLITE_SOURCES: &[(&str, &str)] = &[
 
 /// The shared store modules a replicated slice splices `const` SQL from.
 ///
-/// `hiqlite_fragment_index_cluster.rs` builds its history statements around
-/// `ANALYSIS_CANONICAL_CTE`, which lives in `fragment_index_cluster.rs`. Without
+/// `hiqlite_fragment_index_cluster.rs` builds its enqueue statements around
+/// `SUBTITLE_SOURCE_READY_UNCOVERED`, which lives in `fragment_index_cluster.rs`. Without
 /// these, such a statement resolves to a neutral token, stops looking like a
 /// statement, and is never judged.
 const SHARED_CONSTANT_SOURCES: &[(&str, &str)] = &[
@@ -256,12 +256,11 @@ const STATEMENT_KEYWORDS: [&str; 5] = ["UPDATE", "INSERT", "SELECT", "DELETE", "
 /// forbidden — it has to be looked at, and this number updated, which is what
 /// stops a whole statement from disappearing behind an interpolation.
 ///
-/// The ten today, each spliced into a host this census or its composition regression judges:
+/// The nine in these files, each spliced into a host this census or its composition regression judges:
 /// `hiqlite_media.rs`'s two `GENRE` predicates (into the item count and the
 /// item page), `hiqlite_durable.rs`'s two membership tombstone arms (into the
 /// offline-package insert, once per arm), and `hiqlite.rs`'s
-/// `CANONICAL_SETTINGS_GENERATION_PREDICATE`, `hiqlite_library_channels.rs`'s
-/// completed-request guard, and `hiqlite_publication.rs`'s artwork-repair
+/// `CANONICAL_SETTINGS_GENERATION_PREDICATE`, and `hiqlite_publication.rs`'s artwork-repair
 /// exclusion, plus `hiqlite_sessions.rs`'s `LocalSessionSql::existing_user`
 /// predicate, expanded through the actual finite helper at each host call.
 /// The remaining two are `hiqlite_media.rs`'s reconcile GUARD and its generated
@@ -288,7 +287,7 @@ const STATEMENT_KEYWORDS: [&str; 5] = ["UPDATE", "INSERT", "SELECT", "DELETE", "
 // `trial_domain::closed_hold_purge()`, a placeholder-free helper the scanner
 // cannot expand; the guard introduces `$1` then `$2`, so the composed
 // statement binds in order.
-const EXPECTED_FRAGMENTS: usize = 11;
+const EXPECTED_FRAGMENTS: usize = 10;
 
 /// One Rust string literal, with its escapes decoded.
 #[derive(Clone)]
@@ -1099,12 +1098,42 @@ fn store_sql_helper_call(expression: &str) -> Option<String> {
                 .expect("stranded SQL helper takes one literal placeholder");
             Some(super::fragment_index_cluster::analysis_request_stranded_sql(&captures[1]))
         }
+        "analysis_canonical_cte" => {
+            static CALL: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+            let call = CALL.get_or_init(|| {
+                regex::Regex::new(r#"^(?:[A-Za-z_][A-Za-z0-9_]*::)*analysis_canonical_cte\(\s*"([?$][1-9][0-9]*)"\s*\)$"#)
+                    .expect("analysis history helper grammar")
+            });
+            let captures = call
+                .captures(expression)
+                .expect("analysis history helper takes one literal placeholder");
+            Some(super::fragment_index_cluster::analysis_canonical_cte(
+                &captures[1],
+            ))
+        }
+        "analysis_failure_actionable_sql" => {
+            static CALL: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+            let call = CALL.get_or_init(|| {
+                regex::Regex::new(r#"^(?:[A-Za-z_][A-Za-z0-9_]*::)*analysis_failure_actionable_sql\(\s*"([a-z_]+)"\s*,\s*"([?$][1-9][0-9]*)"\s*,?\s*\)$"#)
+                    .expect("actionable failure helper grammar")
+            });
+            let captures = call
+                .captures(expression)
+                .expect("actionable failure helper takes a row alias and one literal placeholder");
+            Some(
+                super::fragment_index_cluster::analysis_failure_actionable_sql(
+                    &captures[1],
+                    &captures[2],
+                ),
+            )
+        }
         "analysis_source_capacity_clause"
+        | "analysis_file_turn_clause"
         | "analysis_live_viewer_clause"
         | "analysis_cross_node_clause" => {
             static CALL: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
             let call = CALL.get_or_init(|| {
-                regex::Regex::new(r#"^(?:[A-Za-z_][A-Za-z0-9_]*::)*(analysis_source_capacity_clause|analysis_live_viewer_clause|analysis_cross_node_clause)\(\s*"([?$][1-9][0-9]*)"\s*(?:,\s*"([?$][1-9][0-9]*)"\s*)?\)$"#)
+                regex::Regex::new(r#"^(?:[A-Za-z_][A-Za-z0-9_]*::)*(analysis_source_capacity_clause|analysis_file_turn_clause|analysis_live_viewer_clause|analysis_cross_node_clause)\(\s*"([?$][1-9][0-9]*)"\s*(?:,\s*"([?$][1-9][0-9]*)"\s*)?\)$"#)
                     .expect("analysis claim predicate helper grammar")
             });
             let captures = call
@@ -1119,6 +1148,9 @@ fn store_sql_helper_call(expression: &str) -> Option<String> {
                             .expect("capacity clause takes now and node placeholders")
                             .as_str(),
                     )
+                }
+                "analysis_file_turn_clause" => {
+                    super::fragment_index_cluster::analysis_file_turn_clause(&captures[2])
                 }
                 "analysis_live_viewer_clause" => {
                     super::fragment_index_cluster::analysis_live_viewer_clause(&captures[2])
@@ -2320,7 +2352,19 @@ fn is_sqlite_candidate(text: &str) -> bool {
 // 106 -> 107: media::files_missing_audio_equivalence (audio equivalence pass)
 // prepares its ?1/?2 page SELECT, then binds exactly [after_id, limit] in the
 // following query_map call, the same shape as its files_missing_* siblings.
-const EXPECTED_UNCHECKED_SQLITE_ARITY: usize = 107;
+// 107 -> 108: fragment_index_cluster::fragment_index_peer_sources prepares its
+// ?1..?3 SELECT, then binds exactly [file_id, node_id, limit] in the following
+// query_map call. The store contract runs it on both backends.
+// 108 -> 107: due_watched prepares the shared watch_signal::CLAIM_SQL, which
+// the scanner does not read; the store contract claims through it on both
+// backends.
+// 107 -> 108: media::video_files_before (scrub preview sweep) prepares its
+// ?1/?2 page SELECT, then binds exactly [before_id, limit] in the following
+// query_map call, the same shape as its files_missing_* siblings.
+// 108 -> 109: analysis_history's CTE is now a censused helper, so its page
+// query is judged at all; before, the imported constant hid it. It prepares
+// ?1..?9 and binds exactly nine values in the following query_map call.
+const EXPECTED_UNCHECKED_SQLITE_ARITY: usize = 109;
 
 #[test]
 fn every_sqlite_placeholder_and_local_binding_arity_is_valid() {
@@ -2768,6 +2812,7 @@ mod scanner {
             let source = format!(
                 r#"fn claim() {{
                 let capacity = super::fragment_index_cluster::analysis_source_capacity_clause("{backend}3", "{backend}1");
+                let file_turn = super::fragment_index_cluster::analysis_file_turn_clause("{backend}3");
                 let viewer = if viewer_only {{
                     super::fragment_index_cluster::analysis_live_viewer_clause("{backend}3")
                 }} else {{ "1".to_owned() }};
@@ -2780,7 +2825,7 @@ mod scanner {
                 let order = super::fragment_index_cluster::analysis_claim_order("{backend}1", "{backend}3", "{backend}{boost}");
                 conn.query_row(&format!("SELECT {backend}1 FROM analysis_requests WHERE attempts < {backend}2
                     AND not_before_ms <= {backend}3 AND pipeline_version = {backend}{pipeline}
-                    AND {{cross}} AND {{capacity}} AND {{viewer}} AND {{exclusion}} ORDER BY {{order}}"),
+                    AND {{cross}} AND {{capacity}} AND {{file_turn}} AND {{viewer}} AND {{exclusion}} ORDER BY {{order}}"),
                     params![1, 2, 3, 4, 5, 6], |row| row.get(0));
             }}"#
             );

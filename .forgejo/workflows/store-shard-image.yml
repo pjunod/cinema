@@ -1,6 +1,6 @@
 name: store shard image
 
-# Builds Dockerfile.store-shard-runtime, the small job container replicated
+# Builds docker/Dockerfile.store-shard-runtime, the small job container replicated
 # Store shards run in (python3, git, Node and the test binary's libraries),
 # publishes it to the fleet registry under a never-reused tag and prints the
 # digest for store-shards.yml to pin. A shard pulls it in a fresh CI Fleet VM,
@@ -44,7 +44,7 @@ jobs:
           fi
           DOCKER_BUILDKIT=1 docker build --platform linux/amd64 --target store-shard-runtime \
             --build-arg "PLURX_STORE_RUNTIME_SOURCE_SHA=$GITHUB_SHA" \
-            -f Dockerfile.store-shard-runtime -t "$tag" .
+            -f docker/Dockerfile.store-shard-runtime -t "$tag" .
           docker run --rm -v "$PWD:/src:ro" -w /src "$tag" sh -ec '
             node --version | grep -E "^v22\."
             command -v bash

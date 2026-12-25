@@ -26,7 +26,8 @@ use std::collections::HashSet;
 
 use super::*;
 use crate::store::fragment_index_cluster::{
-    analysis_backoff_ms, cluster_fragment_index_generation_key, ANALYSIS_SUMMARY_CTE,
+    analysis_backoff_ms, analysis_canonical_cte, analysis_summary_cte,
+    cluster_fragment_index_generation_key,
 };
 use crate::store::SettingsStore;
 
@@ -91,8 +92,12 @@ async fn explain(store: &SqliteStore, sql: String) -> Vec<String> {
 async fn analysis_projections_use_the_result_key_history_index() {
     let store = SqliteStore::open_in_memory().expect("store");
     for (name, cte, relation) in [
-        ("history", ANALYSIS_CANONICAL_CTE, "classified"),
-        ("summary", ANALYSIS_SUMMARY_CTE, "summary_classified"),
+        ("history", analysis_canonical_cte("NULL"), "classified"),
+        (
+            "summary",
+            analysis_summary_cte("NULL"),
+            "summary_classified",
+        ),
     ] {
         let details = explain(
             &store,
@@ -124,6 +129,53 @@ async fn analysis_projections_use_the_result_key_history_index() {
             );
         }
     }
+}
+
+/// The canonical relation covers every retained request, so an attempt lookup
+/// in it runs once per request in history instead of once per returned row.
+#[tokio::test]
+async fn analysis_history_reads_attempts_only_for_the_returned_page() {
+    let store = SqliteStore::open_in_memory().expect("store");
+    let canonical = analysis_canonical_cte("NULL");
+    let relation = explain(
+        &store,
+        format!(
+            "EXPLAIN QUERY PLAN {canonical}
+             SELECT {ANALYSIS_HISTORY_COLS} FROM classified"
+        ),
+    )
+    .await;
+    assert!(
+        relation.iter().any(|detail| detail.contains("request")),
+        "the relation must still read requests: {relation:?}"
+    );
+    assert!(
+        !relation.iter().any(|detail| detail.contains("attempt")),
+        "the unpaged relation must not look up attempts: {relation:?}"
+    );
+    let page = explain(
+        &store,
+        format!(
+            "EXPLAIN QUERY PLAN {canonical}, page AS (
+               SELECT {ANALYSIS_HISTORY_COLS} FROM classified LIMIT 10)
+             SELECT {ANALYSIS_HISTORY_PAGE_COLS} FROM page"
+        ),
+    )
+    .await;
+    let lookups = page
+        .iter()
+        .filter(|detail| detail.contains("attempt"))
+        .collect::<Vec<_>>();
+    assert!(
+        !lookups.is_empty(),
+        "the page must resolve attempts: {page:?}"
+    );
+    assert!(
+        lookups
+            .iter()
+            .all(|detail| detail.contains("SEARCH attempt") && detail.contains("request_id=?")),
+        "each page lookup must seek one request's attempts: {page:?}"
+    );
 }
 
 #[tokio::test]
@@ -166,8 +218,9 @@ async fn analysis_summary_preserves_request_ranking_and_attention_ties() {
 
     store
         .with_read(|conn| {
+            let summary = analysis_summary_cte("NULL");
             let sql = format!(
-                "{ANALYSIS_SUMMARY_CTE}
+                "{summary}
                  SELECT state, updated_at_ms FROM summary_canonical WHERE row_key = ?1"
             );
             let mut statement = conn.prepare(&sql)?;
@@ -187,7 +240,7 @@ async fn analysis_summary_preserves_request_ranking_and_attention_ties() {
         .await
         .expect("summary request rows");
 
-    let summary = store.analysis_status_summary().await.expect("summary");
+    let summary = store.analysis_status_summary(None).await.expect("summary");
     assert_eq!(summary.total, 6);
     assert_eq!(summary.working, 3);
     assert_eq!(summary.attention, 3);
@@ -496,20 +549,29 @@ async fn analysis_history_shows_request_attempts_when_no_job_exists() {
             // A history the old sweep overwrote ends in attempt_limit.
             claim(conn, "legacy", 1, "source_unavailable")?;
             claim(conn, "legacy", 2, "attempt_limit")?;
+            conn.execute(
+                "UPDATE analysis_attempts SET phase = 'failed'
+                  WHERE claim_epoch IN (SELECT MAX(claim_epoch) FROM analysis_attempts
+                                         GROUP BY request_id)",
+                [],
+            )?;
             Ok(())
         })
         .await
         .expect("seed jobless requests");
 
     let page = store
-        .analysis_history(&AnalysisHistoryQuery {
-            limit: 10,
-            cursor: None,
-            filter: AnalysisHistoryFilter::All,
-            search: String::new(),
-            states: Vec::new(),
-            now_ms: 0,
-        })
+        .analysis_history(
+            &AnalysisHistoryQuery {
+                limit: 10,
+                cursor: None,
+                filter: AnalysisHistoryFilter::All,
+                search: String::new(),
+                states: Vec::new(),
+                now_ms: 0,
+            },
+            None,
+        )
         .await
         .expect("history page");
     let codes = |request: &str| {
@@ -527,6 +589,10 @@ async fn analysis_history_shows_request_attempts_when_no_job_exists() {
          hevc_census_interrupted,hevc_census_interrupted"
     );
     assert_eq!(codes("legacy"), "source_unavailable");
+    assert!(
+        page.rows.iter().all(|row| row.phase == "failed"),
+        "a request's phase is its newest attempt's"
+    );
 }
 
 #[tokio::test]
@@ -607,14 +673,17 @@ async fn analysis_history_is_canonical_paginated_and_classified() {
     let mut rows = Vec::new();
     loop {
         let page = store
-            .analysis_history(&AnalysisHistoryQuery {
-                limit: 10,
-                cursor,
-                filter: AnalysisHistoryFilter::All,
-                search: String::new(),
-                states: Vec::new(),
-                now_ms: 0,
-            })
+            .analysis_history(
+                &AnalysisHistoryQuery {
+                    limit: 10,
+                    cursor,
+                    filter: AnalysisHistoryFilter::All,
+                    search: String::new(),
+                    states: Vec::new(),
+                    now_ms: 0,
+                },
+                None,
+            )
             .await
             .expect("history page");
         assert_eq!(page.filtered_total, 31);
@@ -657,14 +726,17 @@ async fn analysis_history_is_canonical_paginated_and_classified() {
     );
 
     let expected = store
-        .analysis_history(&AnalysisHistoryQuery {
-            limit: 10,
-            cursor: None,
-            filter: AnalysisHistoryFilter::Expected,
-            search: String::new(),
-            states: Vec::new(),
-            now_ms: 0,
-        })
+        .analysis_history(
+            &AnalysisHistoryQuery {
+                limit: 10,
+                cursor: None,
+                filter: AnalysisHistoryFilter::Expected,
+                search: String::new(),
+                states: Vec::new(),
+                now_ms: 0,
+            },
+            None,
+        )
         .await
         .expect("expected outcomes");
     assert_eq!(expected.filtered_total, 3);
@@ -674,20 +746,23 @@ async fn analysis_history_is_canonical_paginated_and_classified() {
         .all(|row| matches!(row.disposition.as_str(), "expected" | "unsupported")));
 
     let stale = store
-        .analysis_history(&AnalysisHistoryQuery {
-            limit: 10,
-            cursor: None,
-            filter: AnalysisHistoryFilter::All,
-            search: String::new(),
-            states: vec!["stale".to_owned()],
-            now_ms: 1_000,
-        })
+        .analysis_history(
+            &AnalysisHistoryQuery {
+                limit: 10,
+                cursor: None,
+                filter: AnalysisHistoryFilter::All,
+                search: String::new(),
+                states: vec!["stale".to_owned()],
+                now_ms: 1_000,
+            },
+            None,
+        )
         .await
         .expect("stale durable state");
     assert_eq!(stale.filtered_total, 1);
     assert_eq!(stale.rows[0].request_id, "superseded");
 
-    let summary = store.analysis_status_summary().await.expect("summary");
+    let summary = store.analysis_status_summary(None).await.expect("summary");
     assert_eq!(summary.total, 31);
     assert_eq!(summary.attention, 1);
     assert_eq!(summary.expected, 3);
@@ -695,18 +770,21 @@ async fn analysis_history_is_canonical_paginated_and_classified() {
     assert_eq!(summary.latest_error_code, "source_unavailable");
 
     let past_end = store
-        .analysis_history(&AnalysisHistoryQuery {
-            limit: 10,
-            cursor: Some(AnalysisHistoryCursor {
-                sort_rank: 6,
-                updated_at_ms: 0,
-                row_key: "past-the-retained-tail".to_owned(),
-            }),
-            filter: AnalysisHistoryFilter::All,
-            search: String::new(),
-            states: Vec::new(),
-            now_ms: 0,
-        })
+        .analysis_history(
+            &AnalysisHistoryQuery {
+                limit: 10,
+                cursor: Some(AnalysisHistoryCursor {
+                    sort_rank: 6,
+                    updated_at_ms: 0,
+                    row_key: "past-the-retained-tail".to_owned(),
+                }),
+                filter: AnalysisHistoryFilter::All,
+                search: String::new(),
+                states: Vec::new(),
+                now_ms: 0,
+            },
+            None,
+        )
         .await
         .expect("valid cursor past retained tail");
     assert!(past_end.rows.is_empty());
@@ -2680,6 +2758,137 @@ async fn stranded_backlog_does_not_hold_the_ceiling_against_runnable_work() {
     assert_eq!(joined.request_id, "runnable");
 }
 
+/// A failed index request that names no target (only an old row can: the
+/// enqueue refuses one) is never retired by an inventory, which does not say
+/// whether it covers every member. Nor is one whose target is missing from it.
+#[tokio::test]
+async fn a_failure_is_retired_only_when_its_target_moved_on_and_nobody_runs_its_engine() {
+    let store = SqliteStore::open_in_memory().expect("store");
+    seed_files(&store).await;
+    store
+        .enqueue_analysis_request(&request("failure", false, 10))
+        .await
+        .expect("enqueue");
+    let claimed = store
+        .claim_analysis_request("node-a", 10, 1_010)
+        .await
+        .expect("claim")
+        .expect("request");
+    assert!(store
+        .fail_analysis_request("failure", "node-a", claimed.fence, "index_source_io", 11)
+        .await
+        .expect("fail"));
+    let own = claimed.pipeline_version.as_str();
+    for (step, (target, engines, actionable)) in [
+        ("node-a", vec![("node-a", own)], true),
+        ("node-a", vec![("node-a", "another")], false),
+        (
+            "node-a",
+            vec![("node-a", "another"), ("node-b", "another")],
+            false,
+        ),
+        // node-b may claim it across nodes.
+        ("node-a", vec![("node-a", "another"), ("node-b", own)], true),
+        ("node-a", vec![("node-b", "another")], true),
+        ("", vec![("node-b", "another")], true),
+        ("", vec![("node-a", "another"), ("node-b", "another")], true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        store
+            .with_conn(move |conn| {
+                conn.execute(
+                    "UPDATE analysis_requests SET target_node_id = ?1 WHERE request_id = 'failure'",
+                    params![target],
+                )
+                .map_err(Into::into)
+            })
+            .await
+            .expect("retarget");
+        let live = crate::store::LiveAnalysisEngines {
+            engines: engines
+                .iter()
+                .map(|(node, engine)| ((*node).to_owned(), (*engine).to_owned()))
+                .collect(),
+            members: None,
+        };
+        let case = format!("target {target:?}, inventory {engines:?}");
+        let summary = store
+            .analysis_status_summary(Some(&live))
+            .await
+            .expect("summary");
+        assert_eq!(summary.attention, i64::from(actionable), "{case}");
+        let offered = store
+            .reopenable_analysis_requests(None, None, 10, Some(&live))
+            .await
+            .expect("reopenable");
+        assert_eq!(!offered.is_empty(), actionable, "{case}");
+        let successor = format!("again-{step}");
+        let retried = store
+            .retry_analysis_request_admin("failure", &successor, 20, Some(&live))
+            .await
+            .expect("retry");
+        assert_eq!(retried.is_some(), actionable, "{case}");
+        // The next case starts from the failure alone.
+        store
+            .with_conn(move |conn| {
+                conn.execute(
+                    "DELETE FROM analysis_requests WHERE request_id <> 'failure'",
+                    [],
+                )
+                .map_err(Into::into)
+            })
+            .await
+            .expect("drop the successor");
+    }
+}
+
+/// The enqueue cap's half of the rule: a submitted request is backlog while
+/// its build waits for an engine nobody runs, and work once somebody owns it.
+#[tokio::test]
+async fn a_submitted_request_is_stranded_only_while_its_build_is_unclaimed() {
+    let store = SqliteStore::open_in_memory().expect("store");
+    seed_files(&store).await;
+    let stranded = |live: &str| {
+        let sql = format!(
+            "SELECT COUNT(*) FROM analysis_requests WHERE state = 'submitted' AND {}",
+            crate::store::fragment_index_cluster::analysis_request_stranded_sql("?1")
+        );
+        let live = serde_json::json!([live]).to_string();
+        store.with_conn(move |conn| {
+            conn.query_row(&sql, params![live], |row| row.get::<_, i64>(0))
+                .map_err(Into::into)
+        })
+    };
+    store
+        .enqueue_analysis_request(&request("submitted", false, 10))
+        .await
+        .expect("enqueue");
+    let claimed = store
+        .claim_analysis_request("node-a", 10, 1_010)
+        .await
+        .expect("claim")
+        .expect("request");
+    let build = NewClusterFragmentIndexJob {
+        trigger: claimed.trigger.clone(),
+        target_node_id: claimed.target_node_id.clone(),
+        ..job(1, 10, 11)
+    };
+    assert!(store
+        .submit_fragment_index_analysis(&claimed, &build, 11)
+        .await
+        .expect("submit"));
+    assert_eq!(stranded("another-engine").await.expect("count"), 1);
+    assert_eq!(stranded("test-pipeline").await.expect("count"), 0);
+    store
+        .fixture_claim_cluster_fragment_index("node-a", &[], 11, 1_011)
+        .await
+        .expect("claim build")
+        .expect("build");
+    assert_eq!(stranded("another-engine").await.expect("count"), 0);
+}
+
 /// Contract-owned copy work is runnable on its own dispatcher. A full queue
 /// can still join and settle admitted work, making space for the next request.
 #[tokio::test]
@@ -2898,12 +3107,12 @@ async fn reopen_selects_by_last_error_code() {
         .await
         .expect("seed failed rows");
     let all = store
-        .reopenable_analysis_requests(None, None, 10)
+        .reopenable_analysis_requests(None, None, 10, None)
         .await
         .expect("all");
     assert_eq!(all.len(), 2);
     let one = store
-        .reopenable_analysis_requests(Some("fragment_index"), Some("attempt_limit"), 10)
+        .reopenable_analysis_requests(Some("fragment_index"), Some("attempt_limit"), 10, None)
         .await
         .expect("by code");
     assert_eq!(

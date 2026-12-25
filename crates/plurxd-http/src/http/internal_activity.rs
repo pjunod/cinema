@@ -45,8 +45,8 @@ const MAX_ANALYSIS_PROGRESS: usize = 64;
 const MAX_SOURCE_PROCESSED: usize = 64;
 const SOURCE_RESPONSE_RESERVE_BYTES: usize = 32 * 1024;
 const MAX_NODE_ID_BYTES: usize = 256;
-const MAX_USER_BYTES: usize = 256;
-const MAX_TITLE_BYTES: usize = 2 * 1024;
+pub(super) const MAX_USER_BYTES: usize = 256;
+pub(super) const MAX_TITLE_BYTES: usize = 2 * 1024;
 const PEER_CONCURRENCY: usize = 8;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -544,7 +544,7 @@ pub(super) async fn local_receiver_processed(state: &AppState) -> Vec<ReceiverPr
         .collect()
 }
 
-fn valid_source_stop_id(id: &str) -> bool {
+pub(super) fn valid_source_stop_id(id: &str) -> bool {
     id.strip_prefix("source-s-").is_some_and(|digest| {
         digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
     })
@@ -559,10 +559,12 @@ pub(super) async fn local_source_processed(state: &AppState) -> Vec<SourceProces
     }
     let ids = activities.iter().map(|row| row.item_id).collect::<Vec<_>>();
     let titles = state.store.item_titles(&ids).await.unwrap_or_default();
+    let labels = super::activity_shared::processed_labels(state, &activities).await;
     activities
         .into_iter()
-        .filter(|row| valid_source_stop_id(&row.stop_id))
-        .map(|row| SourceProcessedRow {
+        .zip(labels)
+        .filter(|(row, _)| valid_source_stop_id(&row.stop_id))
+        .map(|(row, (viewer, share))| SourceProcessedRow {
             stop_id: row.stop_id,
             session_id: row.session_id,
             node_id: state.node_id.clone(),
@@ -570,8 +572,8 @@ pub(super) async fn local_source_processed(state: &AppState) -> Vec<SourceProces
                 titles.get(&row.item_id).cloned().unwrap_or(row.title),
                 MAX_TITLE_BYTES,
             ),
-            viewer: bounded_text(row.viewer, MAX_USER_BYTES),
-            grant: bounded_text(row.grant, 64),
+            viewer: bounded_text(viewer, MAX_USER_BYTES),
+            grant: bounded_text(share, 64),
             file_id: row.file_id,
             item_id: row.item_id,
             started_unix: row.started_unix,
@@ -723,6 +725,9 @@ pub struct ActivityDelivery {
     /// falls back to the single serving node it always showed.
     #[serde(flatten)]
     pub route: ActivityRoute,
+    /// Present when this stream is served over a share.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared: Option<super::activity_shared::SharedPlayback>,
 }
 
 /// What a sessionless delivery (direct play, progressive remux) knows about
@@ -1513,7 +1518,7 @@ pub async fn stop_source_processed(
     } else {
         state
             .transcode
-            .stop_source_processed_session(&request.stop_id)
+            .stop_source_session(&request.stop_id)
             .await
             .map_err(|_| ())
     };
@@ -1653,6 +1658,10 @@ fn snapshot_is_bounded(snapshot: &ActivitySnapshot, expected_node_id: &str) -> b
                     .as_ref()
                     .is_none_or(|facts| facts.bounded())
                 && delivery.route.bounded()
+                && delivery
+                    .shared
+                    .as_ref()
+                    .is_none_or(super::activity_shared::SharedPlayback::bounded)
         })
         && snapshot.placements.len() <= MAX_STREAM_PLACEMENTS
         && snapshot.placements.iter().all(StreamPlacement::bounded)
@@ -1696,7 +1705,7 @@ fn snapshot_is_bounded(snapshot: &ActivitySnapshot, expected_node_id: &str) -> b
         })
 }
 
-fn bounded_text(value: String, max_bytes: usize) -> String {
+pub(super) fn bounded_text(value: String, max_bytes: usize) -> String {
     if value.len() <= max_bytes {
         return value;
     }
@@ -1750,6 +1759,7 @@ async fn local_snapshot(state: &AppState) -> ActivitySnapshot {
     })
     .await
     .unwrap_or_default();
+    let mut shared = super::activity_shared::local_shared(state, true).await;
     for candidate in candidates {
         match candidate {
             ActivityCandidate::Transcode(candidate) => {
@@ -1776,6 +1786,7 @@ async fn local_snapshot(state: &AppState) -> ActivitySnapshot {
                         ..DeliveryViewer::default()
                     },
                     route,
+                    shared: None,
                 });
             }
             ActivityCandidate::Vod(session) => {
@@ -1788,7 +1799,12 @@ async fn local_snapshot(state: &AppState) -> ActivitySnapshot {
                     &sharing_sources,
                     &state.node_id,
                 );
-                deliveries.push(vod_delivery(*session, route));
+                let mut row = vod_delivery(*session, route);
+                row.shared = row
+                    .session_id
+                    .as_ref()
+                    .and_then(|id| shared.sessions.remove(id));
+                deliveries.push(row);
             }
             ActivityCandidate::Remux(stream) => {
                 deliveries.push(ActivityDelivery {
@@ -1814,6 +1830,7 @@ async fn local_snapshot(state: &AppState) -> ActivitySnapshot {
                         position_age_ms: stream.position_age_ms,
                     },
                     route: ActivityRoute::local(&state.node_id),
+                    shared: None,
                 });
             }
             ActivityCandidate::Direct(play) => {
@@ -1840,10 +1857,15 @@ async fn local_snapshot(state: &AppState) -> ActivitySnapshot {
                         position_age_ms: play.position_age_ms,
                     },
                     route: ActivityRoute::local(&state.node_id),
+                    shared: None,
                 });
             }
         }
     }
+    deliveries.extend(shared.rows.into_iter().map(|(_, row)| row));
+    deliveries
+        .iter_mut()
+        .for_each(super::activity_shared::seal_ids);
     deliveries.sort_by(|left, right| {
         right
             .started_unix
@@ -1908,6 +1930,7 @@ fn vod_delivery(
             ..DeliveryViewer::default()
         },
         route,
+        shared: None,
     }
 }
 
@@ -2811,6 +2834,7 @@ mod tests {
     #[test]
     fn producer_obeys_the_exact_json_byte_budget_after_escaping() {
         let delivery = ActivityDelivery {
+            shared: None,
             stop_id: None,
             vod_observation: None,
             method: "x".repeat(32),
@@ -2861,6 +2885,7 @@ mod tests {
             )),
         });
         let delivery = ActivityDelivery {
+            shared: None,
             stop_id: None,
             vod_observation: None,
             method: "direct".into(),
@@ -2917,6 +2942,7 @@ mod tests {
     #[test]
     fn saturated_deliveries_preserve_analysis_progress_within_the_wire_budget() {
         let delivery = ActivityDelivery {
+            shared: None,
             stop_id: None,
             vod_observation: None,
             method: "x".repeat(32),
@@ -3069,6 +3095,7 @@ mod tests {
             &mut snapshot,
             vec![
                 ActivityDelivery {
+                    shared: None,
                     stop_id: None,
                     vod_observation: None,
                     method: "x".repeat(32),

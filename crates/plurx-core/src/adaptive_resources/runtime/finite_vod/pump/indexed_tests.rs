@@ -189,6 +189,7 @@ async fn finite_indexed_avc_matches_ordinary_copy_bytes_and_rejects_bad_row() {
             landing_clock: None,
             encoded_audio_anchor: None,
             source_audio: None,
+            copied_audio: None,
             encoded_frame_ticks: None,
             encoded_video_origin: None,
             identity,

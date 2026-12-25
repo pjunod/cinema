@@ -12,7 +12,7 @@
 //! returns, so `source_content_guard` is their authority point.
 use super::{
     chapter_thumbs, dv_active_area, error::ApiError, hls::SourcePlaybackTarget, pgs_overlay,
-    shared_library, shared_playback, stream,
+    scrub_previews, shared_library, shared_playback, stream,
 };
 #[cfg(test)]
 use crate::sharing::asset_wire::encode_reference;
@@ -39,22 +39,26 @@ static ASSETS: LazyLock<Arc<tokio::sync::Semaphore>> =
     LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(16)));
 
 /// Every asset route; the peer guard bounds each at the 30 s resource deadline.
-pub(crate) const ROUTES: [&str; 5] = [
+pub(crate) const ROUTES: [&str; 7] = [
     "/sharing/v1/items/{item}/files/{file}/subs/{subtitle}",
     "/sharing/v1/items/{item}/files/{file}/subs/{index}/overlay.json",
     "/sharing/v1/items/{item}/files/{file}/subs/{index}/overlay/{generation}/objects/{object}",
     "/sharing/v1/items/{item}/files/{file}/chapters/{index}/thumb",
     "/sharing/v1/items/{item}/files/{file}/dv/active-area.json",
+    "/sharing/v1/items/{item}/files/{file}/scrub-previews",
+    "/sharing/v1/items/{item}/files/{file}/scrub-previews/{generation}/{sheet}",
 ];
 
 pub(crate) fn peer_router(state: AppState) -> Router<AppState> {
-    let [subs, manifest, object, chapter, active_area] = ROUTES;
+    let [subs, manifest, object, chapter, active_area, scrub, scrub_sheet] = ROUTES;
     Router::new()
         .route(subs, get(subtitle))
         .route(manifest, get(overlay_manifest))
         .route(object, get(overlay_object))
         .route(chapter, get(chapter_thumb))
         .route(active_area, get(dv_active_area_timeline))
+        .route(scrub, get(scrub_preview_manifest))
+        .route(scrub_sheet, get(scrub_preview_sheet))
         .route(
             "/sharing/v1/items/{item}/files/{file}/captions",
             get(captions),
@@ -194,6 +198,21 @@ async fn dv_active_area_timeline(
 ) -> Result<Response, ApiError> {
     serve(&state, &headers, &item, &file, "dv/active-area.json").await
 }
+async fn scrub_preview_manifest(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((item, file)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    serve(&state, &headers, &item, &file, "scrub-previews").await
+}
+async fn scrub_preview_sheet(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((item, file, generation, sheet)): Path<(String, String, String, String)>,
+) -> Result<Response, ApiError> {
+    let suffix = format!("scrub-previews/{generation}/{sheet}");
+    serve(&state, &headers, &item, &file, &suffix).await
+}
 async fn chapter_thumb(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -275,6 +294,15 @@ async fn serve_with_revision(
         }
         SharingFileResourceKind::ChapterThumbnail { index } => {
             chapter_thumbs::serve_for_file(state, &media, index.into()).await?
+        }
+        SharingFileResourceKind::ScrubPreviews => {
+            scrub_previews::manifest_for_file(state, &media).await
+        }
+        SharingFileResourceKind::ScrubPreviewSheet { index } => {
+            let [_, generation, _] = suffix.split('/').collect::<Vec<_>>()[..] else {
+                return Err(invalid());
+            };
+            scrub_previews::sheet_for_file(state, &media, generation, index.into()).await?
         }
         // The Local answer from the same durable outcome, always whole: the
         // receiver applies its own viewer's `If-None-Match`.
@@ -688,8 +716,14 @@ pub(crate) mod tests {
     async fn sharing_source_asset_library_removed_mid_request_refuses() {
         let fixture = source_fixture().await;
         let file = fixture.file().await;
-        let thumbs =
-            chapter_thumbs::title_dir(&fixture.state.runtime_cache_dir, 0, file.size, file.mtime);
+        let filter = chapter_thumbs::filter_for(&file).await.expect("SDR");
+        let thumbs = chapter_thumbs::title_dir(
+            &fixture.state.runtime_cache_dir,
+            0,
+            file.size,
+            file.mtime,
+            &filter,
+        );
         std::fs::create_dir_all(&thumbs).expect("thumbnail cache");
         let stem = chapter_thumbs::cache_stem(1, 32_000);
         std::fs::write(thumbs.join(format!("{stem}.jpg")), JPEG).expect("cached thumbnail");

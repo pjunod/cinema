@@ -131,6 +131,19 @@ async fn ordinary_selected_finite_vod_reuses_dormant_s_after_process_restart() {
     let after_read = runtime.accounting().expect("cold reuse accounting");
     assert_eq!(after_read.unknown_peak_producers, 0);
     assert_eq!(after_read.held, 1);
+    // The earlier instance owes nothing more, because the output now being
+    // served has moved to a holder of this instance and is charged to it.
+    let recovered = runtime.recovery();
+    let earlier: Vec<_> = recovered
+        .obligations
+        .iter()
+        .map(|record| record.owner_id)
+        .chain(runtime.recovered_s_owners_for_test())
+        .collect();
+    assert!(!earlier.is_empty(), "the retained S came from a restart");
+    for instance in earlier {
+        assert!(runtime.previous_custody_settled_for_test(instance));
+    }
 
     assert!(
         serve

@@ -3,6 +3,7 @@
 import base64
 import binascii
 import io
+import copy
 import json
 import os
 from pathlib import Path
@@ -26,6 +27,34 @@ ANDROID_COMPILE_TASKS = (
 )
 ANDROID_VERIFY_ERROR = "ModuleNotFoundError: No module named 'tomllib'"
 TASK_HEADER = re.compile(r'received task ([1-9]\d*) of job ([\w-]+), triggered by event: workflow_dispatch\b')
+
+
+class CachedReadAPI:
+    """Reuse one run's immutable evidence reads within the existing API budget."""
+    def __init__(self, api):
+        self.api = api
+        self.cache = {}
+
+    def __getattr__(self, name):
+        return getattr(self.api, name)
+
+    def read(self, method, path, query=None, field=None):
+        if path.startswith('/branches/'):
+            return getattr(self.api, method)(path, query)
+        key = (method, path, json.dumps(query, sort_keys=True), field)
+        if key not in self.cache:
+            call = getattr(self.api, method)
+            self.cache[key] = call(path, query, field=field) if method == 'pages' else call(path, query)
+        return copy.deepcopy(self.cache[key])
+
+    def get(self, path, query=None):
+        return self.read('get', path, query)
+
+    def bytes(self, path, query=None):
+        return self.read('bytes', path, query)
+
+    def pages(self, path, query=None, field=None):
+        return self.read('pages', path, query, field)
 
 
 def execution_log(api, job, key):
@@ -391,7 +420,7 @@ def current_formal_mapping(package, current, current_inputs, profile):
                      and retention.digest(runner_raw) == profile['runner_sha256'],
                      'Current formal runner differs from the actual solver producer')
     models = [sha for path, sha in current_inputs.items()
-              if path.startswith('verification/' + package + '/') and path.endswith('.tla')]
+              if path.startswith('formal/' + package + '/') and path.endswith('.tla')]
     receipts.require(models == [profile['model_sha256']], 'Current formal model differs from the actual solver input')
     env = os.environ.copy()
     for secret in ('GITHUB_TOKEN', 'FORGEJO_TOKEN', 'ACTIONS_RUNTIME_TOKEN'):
@@ -534,8 +563,16 @@ def python_selection(old, binding, outcomes, inventories, current_inventory, cha
 
 def reviewed_inputs(old, current, paths):
     from validation import paperwork_continuation as paperwork
-    trees = [{path: paperwork.git('.', 'rev-parse', revision + ':' + path) for path in paths}
-             for revision in (old, current)]
+    def tree(revision, path):
+        # A path one side lacks (moved, as spikes/ was) is a changed input, not a crash.
+        try:
+            return paperwork.git('.', 'rev-parse', '--verify', '--quiet', revision + ':' + path)
+        except subprocess.CalledProcessError:
+            return None
+    trees = [{path: tree(revision, path) for path in paths} for revision in (old, current)]
+    # Only the old side may lack a path; every input must exist in the current tree.
+    receipts.require(all(trees[1].values()), 'Retained command inputs missing: ' + ', '.join(
+        path for path, oid in trees[1].items() if not oid))
     receipts.require(trees[0] == trees[1], 'Retained command inputs changed: ' + ', '.join(paths))
     return trees[1]
 
@@ -595,7 +632,7 @@ def topology_coverage(api, artifacts, job, prior, current, base, root):
     # for the FEL merge. Neither topology workload decodes media. Its HLS
     # failure drill serves synthetic responses to the proxy.
     inputs = reviewed_inputs(prior, current, ('Makefile', 'crates/plurx-cluster-check', 'vendor/hiqlite',
-                            'spikes/hiqlite-m0', 'crates/plurx-core/src/store', 'validation/ci_lane_receipt.py'))
+                            'tests/workspaces/hiqlite-m0', 'crates/plurx-core/src/store', 'validation/ci_lane_receipt.py'))
     raw = retention.git_bytes(current, nextest_base_bridge.PROFILE)
     receipts.require(retention.digest(raw) == nextest_base_bridge.PROFILE_SHA256,
                      'Unknown topology runtime source projection')
@@ -603,9 +640,12 @@ def topology_coverage(api, artifacts, job, prior, current, base, root):
     receipts.require(profile['source_before'] == prior, 'Topology projection names another execution source')
     selection = nextest_base_bridge.current_projection(profile, current, base)
     evidence = cluster_contract_receipt(api, artifacts, job, 'cluster_topology', prior, root)
-    receipts.require(evidence['commands'] == ['make hiqlite-vendor-clippy', 'make cluster-harness-check',
-                     'cargo clippy --locked --manifest-path spikes/hiqlite-m0/Cargo.toml --tests --no-deps -- -D warnings',
-                     'make hiqlite-spike'], 'Missing required actual topology or isolated spike command')
+    # The isolated workspace moved from spikes/ to tests/workspaces/ in the root
+    # layout cleanup; evidence from either side of that move names its own path.
+    receipts.require(evidence['commands'] in [['make hiqlite-vendor-clippy', 'make cluster-harness-check',
+                     f'cargo clippy --locked --manifest-path {spike}/Cargo.toml --tests --no-deps -- -D warnings',
+                     'make hiqlite-spike'] for spike in ('tests/workspaces/hiqlite-m0', 'spikes/hiqlite-m0')],
+                     'Missing required actual topology or isolated spike command')
     for archive in ('cluster-topology-semantic', 'cluster-failure-drills'):
         member = archive + '.json'
         result = landing.uploaded(api, artifacts, archive, job, 'cluster_topology', {member})
@@ -972,7 +1012,6 @@ def require_gate_pointer(pull, run):
 
 def repair_result(api, repo, pull, binding, value, root, run):
     from validation import qualification
-    from validation.publish_cinema_main import CachedReadAPI
     from validation import source_gate_landing as landing
     from validation import workspace_rust_continuation as workspace
 
@@ -1267,9 +1306,10 @@ def independent_command_coverage(api, artifacts, jobs, logs, source, root):
     daemon = native.clean(logs['cluster_daemon'].decode('utf-8', 'strict'))
     receipts.require('--test cluster_activation -- --nocapture' in daemon
                      and '--test cluster_activity -- --nocapture --test-threads=1' in daemon
-                     and len(re.findall(r'^test result: ok\. [1-9]\d* passed; 0 failed;', daemon, re.M)) == 2,
-                     'Missing one of the two actual daemon integration suites')
-    evidence['cluster_daemon'] = {'suites': ['cluster_activation', 'cluster_activity']}
+                     and '--test adaptive_two_node -- --nocapture --test-threads=1' in daemon
+                     and len(re.findall(r'^test result: ok\. [1-9]\d* passed; 0 failed;', daemon, re.M)) == 3,
+                     'Missing one of the three actual daemon integration suites')
+    evidence['cluster_daemon'] = {'suites': ['cluster_activation', 'cluster_activity', 'adaptive_two_node']}
 
     web = native.clean(logs['web_layout'].decode('utf-8', 'strict'))
     receipts.require('PASS no account token on capability requests; no VOD or account write from any Live TV path' in web

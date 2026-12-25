@@ -105,6 +105,30 @@ pub(super) struct LogicalOutput {
     candidate: Option<LogicalCandidate>,
     owner_node_id: Option<String>,
     production: Option<LogicalProduction>,
+    /// How a muxed copy orders its samples. A playlist cannot show it, so a
+    /// muxed copy sealed before the field existed reads as `None` and equals no
+    /// new one. Video-only copies and encoded output have no order to record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    copy_layout: Option<CopyLayout>,
+}
+
+/// Whether sealed output may resume a session it was already issued to. An
+/// unrecorded layout is allowed there: the segments locate their own samples,
+/// so they play on beside new ones, while a refusal would end the session at
+/// the first restart after an upgrade. A new viewer needs equality.
+pub(super) fn resumes(sealed: &Option<LogicalOutput>, requested: &Option<LogicalOutput>) -> bool {
+    match (sealed, requested) {
+        (Some(sealed), Some(requested)) if sealed.copy_layout.is_none() => {
+            *sealed == requested.clone().without_soundtrack()
+        }
+        _ => sealed == requested,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CopyLayout {
+    AudioFirstV1,
 }
 
 impl PartialEq for LogicalOutput {
@@ -125,6 +149,7 @@ impl PartialEq for LogicalOutput {
             candidate,
             owner_node_id: _,
             production,
+            copy_layout,
         } = self;
         *version == other.version
             && *file_id == other.file_id
@@ -141,6 +166,7 @@ impl PartialEq for LogicalOutput {
             )
             && *candidate == other.candidate
             && *production == other.production
+            && *copy_layout == other.copy_layout
     }
 }
 
@@ -304,7 +330,8 @@ impl LogicalOutput {
             audio_delivery,
             candidate,
             owner_node_id,
-            production
+            production,
+            copy_layout
         );
         if let Some((actual, requested)) = self.candidate.as_ref().zip(requested.candidate.as_ref())
         {
@@ -342,6 +369,13 @@ impl LogicalOutput {
         }
         serde_json::Value::Object(fields)
     }
+    /// The shared video of a split copy. It holds one track, so it has no
+    /// sample order, and output sealed before the field existed still matches.
+    pub(super) fn without_soundtrack(mut self) -> Self {
+        self.copy_layout = None;
+        self
+    }
+
     pub(super) fn resolve(
         request: &SessionRequest,
         encoding: Option<&crate::vodencode::Encoding>,
@@ -383,6 +417,7 @@ impl LogicalOutput {
                 .candidate_context
                 .as_ref()
                 .and_then(|c| c.owner_node_id.clone()),
+            copy_layout: encoding.is_none().then_some(CopyLayout::AudioFirstV1),
             production: encoding.map(|e| LogicalProduction {
                 dv_processing: match &e.dv_processing {
                     plurx_core::transcode::dv_processing::DvSelection::Selected(plan) => {

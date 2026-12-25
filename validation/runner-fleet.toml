@@ -170,14 +170,35 @@ job = "rust_units_archive"
 # shrink its container, move it to a larger class, or raise the class: the
 # ci-fleet config first (a reviewed ci-fleet change), then the row here.
 # ci-fleet's drift blocks when a row allows more than the controller runs.
-# Rows are added when a class is served, in the change that moves jobs to it:
-#
-#   [[label_classes]]
-#   label = "ci-fleet-plurx-light-v1"
-#   max_vcpus = 3
-#   max_memory_mib = 9216
-#   max_disk_gib = 16
-#   guest_overhead_mib = 2048
+# Rows are added when a class is served, in the change that moves jobs to it.
+# A job whose `runs-on` is exactly a class's label needs no runner here and no
+# [[ephemeral_jobs]] row: the class trusts any job of this repository's own
+# branches, and its ci-fleet policy's `hosts` and lease limit bound where and
+# how much it places. No rostered runner may carry a class label.
+
+# The light class: every container job that used to run on `general` (Python,
+# git and small containers; the host-mode `general` jobs stay there). The VM is
+# sized per job from the CI Fleet catalog and the job's own container, up to
+# this ceiling. The disk holds the ~7 GB unpacked plurx-ci image, its layers
+# during the pull and the checkout, so it matches the shard class's 24 GiB.
+[[label_classes]]
+label = "ci-fleet-plurx-light-v1"
+max_vcpus = 3
+max_memory_mib = 9216
+max_disk_gib = 24
+guest_overhead_mib = 2048
+
+# Container-bounded heavy and compile jobs, with a Cargo cache disk from the test
+# cache pool. Each declares 4 CPUs and either 20 GiB (a 22528 MiB guest, this
+# ceiling) or 16 GiB (18432 MiB; docs/ci/RUNNER-DISK.md lists those). The
+# Rust unit archive needs more than 20 GiB (docs/ci, task 80903 was OOM-killed
+# at its cap), so it stays on the compile pool and its AWS archive route.
+[[label_classes]]
+label = "ci-fleet-plurx-heavy-v1"
+max_vcpus = 4
+max_memory_mib = 22528
+max_disk_gib = 40
+guest_overhead_mib = 2048
 
 # --- lab1: Incus guest host, non-voter -------------------------------------
 [[runners]]
@@ -266,10 +287,12 @@ labels = ["ci-nonvoter-heavy-amd64", "ci-nonvoter-compile-amd64", "ci-nonvoter-s
 # uncapped SDK builds here; nightly media jobs use lab1 VMs (lab2 retired 2026-12-19).
 #
 # `gha-lab5-plurx-compile-01` was the second carrier of the nonvoter compile
-# pool (`ci-nonvoter-compile-amd64`). That pool runs only the jobs whose
+# pool (`ci-nonvoter-compile-amd64`). That pool runs only jobs whose
 # container the workflow itself bounds (`--memory 20g --cpus 4
 # --cpuset-cpus 0-3 --pids-limit 4096`, re-checked by each job's first
-# step), so a job gets the same box on lab1 or here. Registered 2026-11-11
+# step), so a job gets the same box on lab1 or here. Since the heavy label
+# class, that is only the Rust unit build archive; the other bounded jobs run
+# in `ci-fleet-plurx-heavy-v1` VMs. Registered 2026-11-11
 # (Forgejo runner id 61); its worker adds `--oom-score-adj=500` so lab5's
 # `plurxd` outlives a CI container under memory pressure.
 #
@@ -284,19 +307,19 @@ labels = ["ci-nonvoter-heavy-amd64", "ci-nonvoter-compile-amd64", "ci-nonvoter-s
 # - `ci-nonvoter-release-amd64` admits the named independent nonvoters with
 #   verified runner and BuildKit resource containment. Each host may carry
 #   one release worker. Publishers on the general pools
-#   (`publish-qualified-main.yml`, `ci-image.yml`, `rust-gate-image.yml`,
-#   `cinema-main-publish.yml`) are not pinned yet; that is a follow-up.
+#   (`publish-qualified-main.yml`, `ci-image.yml`, `rust-gate-image.yml`)
+#   are not pinned yet; that is a follow-up.
 # - `ci-nonvoter-heavy-amd64` is the multi-host heavy *test* pool: host-mode
-#   jobs, the disk-gated `web_layout`/`vod_web` pair and the other heavy test
-#   lanes. Any qualified carrier gives them the same reproducible box, so a
-#   held host no longer starves every heavy lane.
+#   jobs, the browser job `vod_web` and the other heavy test lanes. Any
+#   qualified carrier gives them the same reproducible box, so a held
+#   host no longer starves every heavy lane.
 #
 # How a host joins the heavy pool: a non-voter, Linux X64 runner with
 # `implicit_labels = false`, whose runner service runs inside a systemd slice
 # with exactly the contract bounds (host-mode jobs verify their own cgroup, not
 # a container, so the slice *is* the bound), that also carries
 # `ci-nonvoter-compile-amd64`. Then one green run of each lane class on it
-# (host-mode, bounded-container, disk-gated browser) before its row is added
+# (host-mode, and the browser job `vod_web`) before its row is added
 # here — the same standing rule as for Store slots above. The release label is
 # never added with a pool carrier.
 [[runners]]

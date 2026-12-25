@@ -107,7 +107,7 @@ class PaperworkContinuationTests(unittest.TestCase):
         from validation import nextest_shard_continuation as n
         raw = mirror_guard.read_file(Path(__file__).resolve().parents[2] / '.forgejo/workflows/main-fast-lane.yml', binary=True)
         projected = n.projected_main_workflow(raw)
-        self.assertEqual(pc.retention.digest(projected), n.HARNESS['.github/workflows/main-fast-lane.yml'])
+        self.assertNotIn(b'PLURX_PAPERWORK_CONTINUATION', projected)
         line = b'          PLURX_PAPERWORK_CONTINUATION: preliminary\n'
         moved = raw.replace(line, b'', 1).replace(b'  scope:\n', b'  scope:\n' + line, 1)
         for changed in (raw + line, moved, raw.replace(b'run --suite-dir tests/validation', b'run --suite-dir tests/other')):

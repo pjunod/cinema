@@ -870,6 +870,9 @@ pub(super) async fn guard_source_response(
     // Cancelled by the body's drop, or with the connection as its parent.
     let live = connection.0.child_token();
     let body_live = live.clone();
+    // The monitor is owned by the connection, so it holds only the parts of it
+    // that do not own the monitor back.
+    let writer = connection.ownership_key();
     let monitored = connection.monitor(async move {
         // Source media keeps producing bytes after the handler returns, so
         // authority is re-observed while this body is alive: when a table it
@@ -946,8 +949,14 @@ pub(super) async fn guard_source_response(
         }
         // EOF only releases the stream's copy. Queued Hyper DATA remains owned
         // until the accepted connection future and its writer have dropped, and
-        // a retiring Source must still be able to close that writer. Both are
-        // events; nothing is polled here.
+        // a retiring Source must still be able to close that writer. That needs
+        // one owner per connection, not one per response: a finished response
+        // is no open transfer, and on a keep-alive connection its closure never
+        // comes while the viewer plays.
+        if body_live.is_cancelled() && !source_guard.hold_writer(&writer) {
+            return;
+        }
+        // Both are events; nothing is polled here.
         tokio::select! {
             () = closed.wait() => {},
             () = source_guard.cancelled() => {

@@ -73,6 +73,20 @@ async fn brokered_packet_probe_launches_with_a_bound_descriptor_manifest() {
             source_lifetime::launch_snapshot().unverified,
             before.unverified + 1
         );
+        let folded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = std::sync::Arc::clone(&folded);
+        let output = super::brokered_packet_probe(
+            &mut command,
+            Duration::from_secs(5),
+            4,
+            Some(Box::new(move |chunk| {
+                seen.lock().expect("fold").extend_from_slice(chunk);
+            })),
+        )
+        .await
+        .expect("folded brokered packet probe");
+        assert!(output.status.success() && output.stdout.is_empty());
+        assert_eq!(*folded.lock().expect("fold"), b"{\"packets\":[]}\n");
     }
 }
 
@@ -2022,4 +2036,47 @@ fn a_child_dropped_off_the_runtime_tells_its_keeper_instead_of_panicking() {
         vec![OriginalWorkUncertainty::RuntimeUnavailable]
     );
     drop(runtime);
+}
+
+/// One failed startup probe must not decide the device for the process: a
+/// failure is asked again after its backoff, and a success is kept.
+#[tokio::test]
+async fn a_failed_device_proof_is_retried_and_a_success_is_kept() {
+    let proof = DeviceProof::new();
+    assert!(!proof.prove(true, || async { false }).await);
+    // Within the backoff nothing runs.
+    assert!(
+        !proof
+            .prove(true, || async { panic!("probed during its backoff") })
+            .await
+    );
+    proof.state().retry_at = Some(std::time::Instant::now());
+    assert!(proof.prove(true, || async { true }).await);
+    assert!(
+        proof
+            .prove(true, || async { panic!("probed a proved device") })
+            .await
+    );
+}
+
+/// A caller that must not wait answers `false` beside a running probe; one
+/// that may wait takes that probe's answer instead of running a second.
+#[tokio::test]
+async fn a_device_proof_runs_one_probe_at_a_time() {
+    let proof = DeviceProof::new();
+    let release = tokio::sync::Notify::new();
+    let first = proof.prove(true, || async {
+        release.notified().await;
+        true
+    });
+    let second = async {
+        assert!(
+            !proof
+                .prove(false, || async { panic!("second probe") })
+                .await
+        );
+        release.notify_one();
+        proof.prove(true, || async { panic!("second probe") }).await
+    };
+    assert_eq!(tokio::join!(biased; first, second), (true, true));
 }

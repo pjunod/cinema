@@ -130,6 +130,48 @@ const _: () = assert!(
 );
 const _: () = assert!(
     migration_is(
+        super::watch_signal::SQLITE_INTRODUCED_SCHEMA,
+        super::watch_signal::SQLITE_MIGRATION
+    ),
+    "watch_signal::SQLITE_INTRODUCED_SCHEMA does not name its migration"
+);
+const _: () = assert!(
+    migration_is(
+        super::binge::SQLITE_INTRODUCED_SCHEMA,
+        super::binge::SQLITE_MIGRATION
+    ),
+    "binge::SQLITE_INTRODUCED_SCHEMA does not name its migration"
+);
+const _: () = assert!(
+    migration_is(
+        super::watch_signal::SQLITE_V2_SCHEMA,
+        super::watch_signal::SQLITE_V2_MIGRATION
+    ),
+    "watch_signal::SQLITE_V2_SCHEMA does not name its migration"
+);
+const _: () = assert!(
+    migration_is(
+        super::watch_signal::SQLITE_V3_SCHEMA,
+        super::watch_signal::SQLITE_V3_MIGRATION
+    ),
+    "watch_signal::SQLITE_V3_SCHEMA does not name its migration"
+);
+const _: () = assert!(
+    migration_is(
+        super::binge::SQLITE_V2_SCHEMA,
+        super::binge::SQLITE_V2_MIGRATION
+    ),
+    "binge::SQLITE_V2_SCHEMA does not name its migration"
+);
+const _: () = assert!(
+    migration_is(
+        super::binge::SQLITE_V3_SCHEMA,
+        super::binge::SQLITE_V3_MIGRATION
+    ),
+    "binge::SQLITE_V3_SCHEMA does not name its migration"
+);
+const _: () = assert!(
+    migration_is(
         super::background_jobs::ENCODED_OUTPUT_SQLITE_SCHEMA,
         super::background_jobs::ENCODED_OUTPUT_SCHEMA
     ),
@@ -141,6 +183,13 @@ const _: () = assert!(
         super::subtitle_translation_schema::PROVISIONAL_MIGRATION
     ),
     "subtitle_translation_schema::SQLITE_PROVISIONAL_SCHEMA does not name its migration"
+);
+const _: () = assert!(
+    migration_is(
+        super::subtitle_translation_schema::SQLITE_UNCONFIRMED_SCHEMA,
+        super::subtitle_translation_schema::UNCONFIRMED_MIGRATION
+    ),
+    "subtitle_translation_schema::SQLITE_UNCONFIRMED_SCHEMA does not name its migration"
 );
 
 /// First SQLite schemas containing the continuous-quality tables: the
@@ -184,8 +233,9 @@ const DVR_AIRING_INDEX_VERSION: i64 = 161;
 /// The private native v161 carried the identity table before published main
 /// took v161 for the DVR airing page index.
 pub(crate) const PRE_PROMOTION_NATIVE_WITH_DISPATCH_VERSION: i64 = DVR_AIRING_INDEX_VERSION;
-/// The ordinal that added the native identity table: every later schema
-/// carries it.
+/// The published migration that added native storage identity. Every later
+/// schema carries it, so a database at or past it without a manifest has lost
+/// its native adoption intent.
 pub(crate) const NATIVE_AUTHORITY_VERSION: i64 = 162;
 const NATIVE_AUTHORITY_SCHEMA: &str = "CREATE TABLE storage_identity (singleton INTEGER PRIMARY KEY CHECK(singleton=1), instance_id TEXT NOT NULL, node_id TEXT NOT NULL, generation TEXT NOT NULL) STRICT;";
 const SUBTITLE_LIVE_OPERATIONS_INDEX_VERSION: i64 = 163;
@@ -199,9 +249,19 @@ const _: () = assert!(migration_is(
     super::subtitle_translation_indexes::JOB_OPERATION_INDEX
 ));
 const WAITER_CONSUMER_INDEX_VERSION: i64 = 165;
+const HISTORY_SWEEP_V3_VERSION: i64 = 175;
+const _: () = assert!(migration_is(
+    HISTORY_SWEEP_V3_VERSION,
+    super::analysis_history_sweep::MIGRATION_V3
+));
 const _: () = assert!(migration_is(
     WAITER_CONSUMER_INDEX_VERSION,
     super::background_job_waiter_indexes::CONSUMER_INDEX
+));
+const MAINTENANCE_INDEXES_VERSION: i64 = 168;
+const _: () = assert!(migration_is(
+    MAINTENANCE_INDEXES_VERSION,
+    super::background_job_maintenance_indexes::SCHEMA
 ));
 const _: () = assert!(migration_is(
     JOB_RESOURCES_VERSION,
@@ -1536,6 +1596,34 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     // v166: each Dolby Vision title's Level 5 active-area outcome, written
     // with its levels record.
     super::dv_active_area::SCHEMA,
+    // v167: a resumed AI subtitle asset binds this boot's local attestation
+    // as unconfirmed until the background re-proof of its digest, and each
+    // core it publishes meanwhile names that node and boot.
+    super::subtitle_translation_schema::UNCONFIRMED_MIGRATION,
+    // v168: queue maintenance and enqueue read fewer finished rows.
+    super::background_job_maintenance_indexes::SCHEMA,
+    // v169: watch signals for Curator are decided in the watch write itself,
+    // sequenced per user and show, and claimed head-of-line.
+    super::watch_signal::SQLITE_MIGRATION,
+    // v170: binge plans (phase 2): the replicated plan-show mirror, members,
+    // invitations, skips and holder refs, and the outbox's plan and consent.
+    super::binge::SQLITE_MIGRATION,
+    // v171: watch-signal object set version 2: binge-plan consent from
+    // active membership, the anonymous `holder`, and the user-delete leave.
+    super::watch_signal::SQLITE_V2_MIGRATION,
+    // v172: binge object set version 2: which plan joins were queued, so a
+    // user delete leaves only plans Curator may have seen.
+    super::binge::SQLITE_V2_MIGRATION,
+    // v173: binge object set version 3: the plans people started, kept until
+    // Curator names them as requester, and the user-delete detach.
+    super::binge::SQLITE_V3_MIGRATION,
+    // v174: watch-signal object set version 3: a `holder` only for a regular
+    // episode, never a special Curator refuses.
+    super::watch_signal::SQLITE_V3_MIGRATION,
+    // v175: repeats of a failed forced analysis go at its next run, and
+    // history for a removed node is no longer protected. After v160, which
+    // recreates the version 2 sweep trigger.
+    super::analysis_history_sweep::MIGRATION_V3,
 ];
 
 /// Highest SQLite schema version this binary can read and migrate.
@@ -1911,6 +1999,11 @@ impl SqliteStore {
         // Authored HDR10+ in Dolby Vision titles, the same additive shape. File
         // reads project it, so it is installed before the store is handed out.
         super::hdr10plus_authored::install_sqlite(&conn)?;
+        // Each movie and show's own artwork logo, the same additive shape.
+        super::title_logos::install_sqlite(&conn)?;
+        // Files a scan published, ahead of index discovery's backlog: the
+        // same additive extension shape.
+        super::fragment_index_fresh::install_sqlite(&conn)?;
         Self::backfill_hdr_format(&conn)?;
         Ok(SqliteStore {
             lifecycle,
@@ -2225,6 +2318,9 @@ impl SqliteStore {
             if version == super::subtitle_translation_schema::SQLITE_PROVISIONAL_SCHEMA {
                 super::subtitle_translation_schema::verify_provisional_predecessor(&tx)?;
             }
+            if version == super::subtitle_translation_schema::SQLITE_UNCONFIRMED_SCHEMA {
+                super::subtitle_translation_schema::verify_unconfirmed_predecessor(&tx)?;
+            }
             if version == 148 && !Self::contracted_source_lease_schema_matches(&tx, false)? {
                 return Err(StoreError::Migration(
                     "incompatible source lease AI authority predecessor".into(),
@@ -2274,7 +2370,7 @@ impl SqliteStore {
             if version == HISTORY_SWEEP_V2_VERSION {
                 // The first step after v157 refuses a missing provisional
                 // proof catalogue before any later step can commit.
-                super::subtitle_translation_schema::verify_sqlite(&tx)?;
+                super::subtitle_translation_schema::verify_sqlite_at(&tx, version)?;
             }
             if version == HISTORY_SWEEP_V2_VERSION
                 && super::analysis_history_sweep::sqlite_version(&tx)? != Some(1)
@@ -2282,6 +2378,9 @@ impl SqliteStore {
                 return Err(StoreError::Migration(
                     "terminal history sweep version 2 needs version 1 installed".into(),
                 ));
+            }
+            if version == HISTORY_SWEEP_V3_VERSION {
+                super::analysis_history_sweep::verify_sqlite_at(&tx, 2)?;
             }
             if version == ANALYSIS_HISTORY_SWEEP_VERSION
                 && super::analysis_history_sweep::sqlite_version(&tx)?.is_some()
@@ -2291,10 +2390,13 @@ impl SqliteStore {
                 ));
             }
             let native_already_installed = if version == NATIVE_AUTHORITY_VERSION {
-                super::subtitle_translation_schema::verify_sqlite(&tx)?;
+                super::subtitle_translation_schema::verify_sqlite_at(&tx, version)?;
                 // Published v158 and v159 precede the identity table; a
                 // private native predecessor must have replayed both.
-                super::analysis_history_sweep::verify_sqlite(&tx)?;
+                super::analysis_history_sweep::verify_sqlite_at(
+                    &tx,
+                    super::analysis_history_sweep::BEFORE_DISPATCH,
+                )?;
                 if Self::later_run_index_count(&tx)? != 2 {
                     return Err(StoreError::Migration(
                         "Activity later-run indexes are missing".into(),
@@ -2339,7 +2441,10 @@ impl SqliteStore {
             ));
         }
         if version == HISTORY_SWEEP_V2_VERSION {
-            super::analysis_history_sweep::verify_sqlite(&tx)?;
+            super::analysis_history_sweep::verify_sqlite_at(&tx, 2)?;
+        }
+        if version == HISTORY_SWEEP_V3_VERSION {
+            super::analysis_history_sweep::verify_sqlite_at(&tx, 3)?;
         }
         if version == LATER_RUN_INDEXES_VERSION && Self::later_run_index_count(&tx)? != 2 {
             return Err(StoreError::Migration(

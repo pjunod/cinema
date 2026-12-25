@@ -1149,7 +1149,7 @@ async fn background_retry_pins_to_one_node_in_its_enqueue() {
         assert_eq!((row.group.as_str(), row.requested_by.as_str()), ("prep", "manual"), "{backend}");
         assert_eq!(row.target_node_id.as_deref(), Some("node-a"), "{backend}");
         assert_eq!(row.item_id, Some(file.item_id), "{backend}");
-        let overview = store.job_overview(1007).await.expect("overview");
+        let overview = store.job_overview(1007, None).await.expect("overview");
         assert!(overview.kinds.iter().any(|kind| kind.kind == "transcode_prepare" && kind.queued == 1), "{backend}");
         assert_eq!(
             overview.nodes,
@@ -1157,6 +1157,385 @@ async fn background_retry_pins_to_one_node_in_its_enqueue() {
             "{backend}: per-node counts"
         );
     }).await;
+}
+
+/// Needs attention holds only failures a retry could help. A failed analysis
+/// request whose own target reports another engine and whose engine no node
+/// reports, whose target was removed, whose source revision is gone or whose
+/// demand moved on is neither counted, paged, reopened nor retried, and history
+/// calls it expected. An unknown inventory retires no engine, nor does a target
+/// missing from a known one.
+#[tokio::test]
+async fn dead_analysis_failures_leave_needs_attention_everywhere() {
+    use plurx_core::store::{
+        AnalysisHistoryFilter, AnalysisHistoryQuery, LiveAnalysisEngines, NewAnalysisRequest,
+    };
+    const REAL: &str = "index_source_io";
+    for_each_backend(|store, backend| async move {
+        let (_, file_id) = seed_file(&store, "dead-failures").await;
+        let (_, moved_id) = seed_file(&store, "dead-failures-moved").await;
+        let file = store.get_file(file_id).await.expect("file").expect("file");
+        let moved = store
+            .get_file(moved_id)
+            .await
+            .expect("moved")
+            .expect("moved");
+        let request = |id: &str, target: &str, engine: &str| NewAnalysisRequest {
+            request_id: id.into(),
+            file_id,
+            source_size: file.size,
+            source_mtime: file.mtime,
+            component: "fragment_index".into(),
+            pipeline_version: engine.into(),
+            // One identity each, so no row is another's later run.
+            video_identity: format!("video-{id}"),
+            requested_generation: format!("generation-{id}"),
+            priority: "normal".into(),
+            trigger: "background".into(),
+            force_rebuild: false,
+            target_node_id: target.into(),
+            not_before_ms: 0,
+            created_at_ms: 0,
+        };
+        let live_codes = [
+            "pipeline_superseded",
+            "source_superseded",
+            "source_changed",
+            "source_deleted",
+        ];
+        let mut rows = vec![
+            (request("genuine", "node-a", "live-engine"), REAL),
+            // Its own digest, which no reporting node runs: digests are per host.
+            (request("absent", "node-absent", "absent-engine"), REAL),
+            (
+                NewAnalysisRequest {
+                    priority: "forced".into(),
+                    trigger: "admin".into(),
+                    force_rebuild: true,
+                    ..request("forced", "node-a", "live-engine")
+                },
+                REAL,
+            ),
+            (
+                NewAnalysisRequest {
+                    component: "skip_markers".into(),
+                    video_identity: String::new(),
+                    ..request("markers", "", "chapters-v1")
+                },
+                REAL,
+            ),
+            (request("retired", "node-a", "retired-engine"), REAL),
+            // Its target moved on, but node-b runs that digest and may claim it.
+            (request("elsewhere", "node-a", "node-b-engine"), REAL),
+            (request("fenced", "node-removed", "live-engine"), REAL),
+            (
+                NewAnalysisRequest {
+                    file_id: moved_id,
+                    source_size: moved.size,
+                    source_mtime: moved.mtime,
+                    ..request("moved", "node-a", "live-engine")
+                },
+                REAL,
+            ),
+        ];
+        rows.extend(live_codes.map(|code| (request(code, "node-a", "live-engine"), code)));
+        let mut now = 1_000;
+        for (row, code) in &rows {
+            // Past the reader slot the row before it held.
+            now += 200_000;
+            let row = NewAnalysisRequest {
+                not_before_ms: now,
+                created_at_ms: now,
+                ..row.clone()
+            };
+            let id = row.request_id.as_str();
+            store
+                .enqueue_analysis_request(&row)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: enqueue {id}: {error}"));
+            let node = if row.target_node_id.is_empty() {
+                "node-a"
+            } else {
+                row.target_node_id.as_str()
+            };
+            let claimed = store
+                .claim_analysis_request(node, now + 1, now + 500)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: claim {id}: {error}"))
+                .unwrap_or_else(|| panic!("{backend}: {id} is claimable"));
+            assert_eq!(claimed.request_id, id, "{backend}");
+            assert!(
+                store
+                    .fail_analysis_request(id, node, claimed.fence, code, now + 2)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: fail {id}: {error}")),
+                "{backend}: {id}"
+            );
+        }
+        store
+            .upsert_file(
+                moved.item_id,
+                moved.path.to_str().expect("path"),
+                moved.size + 1,
+                moved.mtime + 1,
+                &Default::default(),
+            )
+            .await
+            .expect("replace the source");
+        store
+            .put_setting("internal.cluster_job_owner_removed.node-removed", "1")
+            .await
+            .expect("fence the removed node");
+
+        let live = LiveAnalysisEngines {
+            engines: [
+                ("node-a".to_owned(), "live-engine".to_owned()),
+                ("node-b".to_owned(), "node-b-engine".to_owned()),
+            ]
+            .into(),
+            members: None,
+        };
+        // node-a is restarting: only its peer answered this read.
+        let partial = LiveAnalysisEngines {
+            engines: [("node-b".to_owned(), "node-b-engine".to_owned())].into(),
+            members: None,
+        };
+        let dead = [
+            "retired",
+            "fenced",
+            "moved",
+            "pipeline_superseded",
+            "source_superseded",
+            "source_changed",
+            "source_deleted",
+        ];
+        for (inventory, actionable) in [
+            (
+                Some(&live),
+                vec!["absent", "elsewhere", "forced", "genuine", "markers"],
+            ),
+            (
+                Some(&partial),
+                vec![
+                    "absent",
+                    "elsewhere",
+                    "forced",
+                    "genuine",
+                    "markers",
+                    "retired",
+                ],
+            ),
+            (
+                None,
+                vec![
+                    "absent",
+                    "elsewhere",
+                    "forced",
+                    "genuine",
+                    "markers",
+                    "retired",
+                ],
+            ),
+        ] {
+            let known = inventory.map(|live| live.engines.len());
+            let mut paged = Vec::new();
+            for code in live_codes.iter().chain([&REAL]) {
+                paged.extend(
+                    store
+                        .analysis_request_failures(code, None, None, 100, inventory)
+                        .await
+                        .unwrap_or_else(|error| panic!("{backend}: page {code}: {error}"))
+                        .into_iter()
+                        .map(|failure| failure.request_id),
+                );
+            }
+            paged.sort();
+            assert_eq!(paged, actionable, "{backend}: paged, inventory {known:?}");
+            let counted: i64 = store
+                .job_overview(now + 10, inventory)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: overview: {error}"))
+                .causes
+                .iter()
+                .map(|cause| cause.count)
+                .sum();
+            assert_eq!(
+                counted,
+                actionable.len() as i64,
+                "{backend}: counted, inventory {known:?}"
+            );
+            let summary = store
+                .analysis_status_summary(inventory)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: summary: {error}"));
+            assert_eq!(
+                summary.attention, counted,
+                "{backend}: the summary agrees, inventory {known:?}"
+            );
+            assert_eq!(
+                summary.expected,
+                (rows.len() - actionable.len()) as i64,
+                "{backend}: the rest are expected, inventory {known:?}"
+            );
+            let mut reopenable = store
+                .reopenable_analysis_requests(None, None, 100, inventory)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: reopenable: {error}"))
+                .into_iter()
+                .map(|row| row.request_id)
+                .collect::<Vec<_>>();
+            reopenable.sort();
+            let unforced = actionable
+                .iter()
+                .copied()
+                .filter(|id| *id != "forced")
+                .collect::<Vec<_>>();
+            assert_eq!(reopenable, unforced, "{backend}: inventory {known:?}");
+        }
+
+        let history = store
+            .analysis_history(
+                &AnalysisHistoryQuery {
+                    limit: 100,
+                    cursor: None,
+                    filter: AnalysisHistoryFilter::All,
+                    search: String::new(),
+                    states: Vec::new(),
+                    now_ms: now + 10,
+                },
+                Some(&live),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: history: {error}"));
+        assert_eq!(history.rows.len(), rows.len(), "{backend}");
+        for row in &history.rows {
+            let id = row.request_id.as_str();
+            let expected = match id {
+                // The current revision of a superseded source can be asked for.
+                "source_superseded" => ("expected", "analyze_current"),
+                id if dead.contains(&id) => ("expected", "none"),
+                _ => ("attention", "retry"),
+            };
+            assert_eq!(
+                (row.disposition.as_str(), row.action.as_str()),
+                expected,
+                "{backend}: {id}"
+            );
+        }
+
+        // No caller can mint a successor for a dead row.
+        for id in dead {
+            assert!(
+                store
+                    .retry_analysis_request_admin(id, &format!("{id}-again"), now + 20, Some(&live))
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: retry {id}: {error}"))
+                    .is_none(),
+                "{backend}: {id}"
+            );
+        }
+        // Discovery still finds the superseded generation as its tombstone.
+        let (superseded, _) = rows
+            .iter()
+            .find(|(row, _)| row.request_id == "pipeline_superseded")
+            .expect("row");
+        let found = store
+            .enqueue_analysis_request(&NewAnalysisRequest {
+                request_id: "rediscovered".into(),
+                not_before_ms: now + 30,
+                created_at_ms: now + 30,
+                ..superseded.clone()
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: rediscover: {error}"));
+        assert_eq!(
+            (found.request_id.as_str(), found.state.as_str()),
+            ("pipeline_superseded", "failed"),
+            "{backend}"
+        );
+        assert_eq!(
+            store.analysis_requests(100).await.expect("requests").len(),
+            rows.len(),
+            "{backend}: nothing was created"
+        );
+        for id in ["genuine", "absent", "elsewhere", "forced", "markers"] {
+            let successor = store
+                .retry_analysis_request_admin(id, &format!("{id}-again"), now + 40, Some(&live))
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: retry {id}: {error}"))
+                .unwrap_or_else(|| panic!("{backend}: {id} can be retried"));
+            assert_eq!(successor.state, "queued", "{backend}: {id}");
+        }
+
+        // Each retry fails again. The work is still counted once, and the
+        // history sweep takes the forced row its own retry replaced; an
+        // ordinary failure stays as discovery's marker.
+        for _ in 0..5 {
+            now += 200_000;
+            let mut claimed = None;
+            for node in ["node-a", "node-absent"] {
+                claimed = store
+                    .claim_analysis_request(node, now, now + 500)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: claim a retry: {error}"));
+                if claimed.is_some() {
+                    break;
+                }
+            }
+            let claimed = claimed.unwrap_or_else(|| panic!("{backend}: a retry is claimable"));
+            assert!(
+                store
+                    .fail_analysis_request(
+                        &claimed.request_id,
+                        &claimed.owner_node_id,
+                        claimed.fence,
+                        REAL,
+                        now + 1,
+                    )
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: fail a retry: {error}")),
+                "{backend}: {}",
+                claimed.request_id
+            );
+        }
+        for (id, kept) in [
+            ("genuine", true),
+            ("absent", true),
+            ("elsewhere", true),
+            ("markers", true),
+            ("forced", false),
+        ] {
+            assert_eq!(
+                store
+                    .analysis_request(id)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: read {id}: {error}"))
+                    .is_some(),
+                kept,
+                "{backend}: {id}"
+            );
+        }
+        let mut remaining = store
+            .analysis_request_failures(REAL, None, None, 100, Some(&live))
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: page the retries: {error}"))
+            .into_iter()
+            .map(|failure| failure.request_id)
+            .collect::<Vec<_>>();
+        remaining.sort();
+        assert_eq!(
+            remaining,
+            [
+                "absent-again",
+                "elsewhere-again",
+                "forced-again",
+                "genuine-again",
+                "markers-again"
+            ],
+            "{backend}"
+        );
+    })
+    .await;
 }
 
 /// The Activity page's later-run, request-failure and continuation reads on
@@ -1262,7 +1641,7 @@ async fn activity_later_runs_request_failures_and_continuations_agree() {
             "{backend}"
         );
         let failures = store
-            .analysis_request_failures("source_unavailable", None, None, 10)
+            .analysis_request_failures("source_unavailable", None, None, 10, None)
             .await
             .expect("failures");
         assert_eq!(
@@ -1275,7 +1654,7 @@ async fn activity_later_runs_request_failures_and_continuations_agree() {
         );
         assert!(
             store
-                .analysis_request_failures("source_unavailable", Some("node-a"), None, 10)
+                .analysis_request_failures("source_unavailable", Some("node-a"), None, 10, None)
                 .await
                 .expect("node failures")
                 .is_empty(),
@@ -1283,7 +1662,7 @@ async fn activity_later_runs_request_failures_and_continuations_agree() {
         );
         assert!(
             store
-                .analysis_request_failures("other", None, None, 10)
+                .analysis_request_failures("other", None, None, 10, None)
                 .await
                 .expect("other code")
                 .is_empty(),
@@ -1295,7 +1674,8 @@ async fn activity_later_runs_request_failures_and_continuations_agree() {
                     "source_unavailable",
                     None,
                     Some(failures[0].clone()),
-                    10
+                    10,
+                    None
                 )
                 .await
                 .expect("after the last")
@@ -1308,7 +1688,7 @@ async fn activity_later_runs_request_failures_and_continuations_agree() {
             .expect("later request");
         assert!(
             store
-                .analysis_request_failures("source_unavailable", None, None, 10)
+                .analysis_request_failures("source_unavailable", None, None, 10, None)
                 .await
                 .expect("retried")
                 .is_empty(),
@@ -2201,6 +2581,22 @@ async fn background_library_publication_requires_both_live_owners() {
     .await;
 }
 
+fn scan_report(
+    added: usize,
+    updated: usize,
+    unchanged: usize,
+    removed: usize,
+) -> plurx_core::scan::ScanReport {
+    let mut report = plurx_core::scan::ScanReport::default();
+    (
+        report.added,
+        report.updated,
+        report.unchanged,
+        report.removed_files,
+    ) = (added, updated, unchanged, removed);
+    report
+}
+
 #[tokio::test]
 async fn background_library_intents_preserve_hints_and_do_not_settle_late_arrivals() {
     use super::acquired;
@@ -2242,13 +2638,21 @@ async fn background_library_intents_preserve_hints_and_do_not_settle_late_arriva
         // hint for the same path. It joins the computation but owes its own work.
         assert!(matches!(store.enqueue_library_work(different).await.expect("late join"),
             EnqueueOutcome::Accepted { job_id: joined, .. } if joined == job_id), "{backend}");
+        let mut shared = input.clone();
+        shared.request_id = "scan-request-shared".into();
+        assert!(matches!(store.enqueue_library_work(shared.clone()).await.expect("shared join"),
+            EnqueueOutcome::Accepted { job_id: joined, .. } if joined == job_id), "{backend}");
         let completion = CompleteLibraryWork { token: token.clone(), lease: lease.clone(),
             request_id: input.request_id.clone(), now_ms: now + 1,
             result: LibraryWorkResult::Completed { scan: plurx_core::scan::TargetedScan {
-                report: plurx_core::scan::ScanReport::default(), items: vec![] } },
+                report: scan_report(3, 1, 2114, 0),
+                items: vec![] } },
         };
         assert!(store.complete_library_work(completion.clone()).await.expect("first completion"), "{backend}");
         assert!(!store.complete_library_work(completion.clone()).await.expect("completion replay"), "{backend}");
+        // One scan answered both requests, so its counts must not double.
+        let copy = CompleteLibraryWork { request_id: shared.request_id, ..completion.clone() };
+        assert!(store.complete_library_work(copy).await.expect("shared completion"), "{backend}");
         assert_eq!(store.background_job(&job_id).await.expect("job").expect("job").state, JobState::Running, "{backend}");
         let pending = store.library_work_requests(LibraryWorkQuery {
             job_id: Some(job_id.clone()), pending_only: true, limit: 256, ..Default::default()
@@ -2256,12 +2660,22 @@ async fn background_library_intents_preserve_hints_and_do_not_settle_late_arriva
         assert_eq!(pending.len(), 1, "{backend}");
         assert_eq!(pending[0].request_id, "scan-request-two", "{backend}");
         assert!(matches!(&pending[0].input, LibraryWorkInput::Targeted { ids: Some(ids), .. } if ids.tmdb == Some(456)), "{backend}");
-        let second = CompleteLibraryWork { request_id: "scan-request-two".into(), ..completion };
+        assert!(store.job_overview(now + 1, None).await.expect("running overview").attempts.iter().all(|row| row.scan.is_none()),
+            "{backend}: nothing is summed before the job succeeds");
+        // The late request was scanned again and found one more file. What the
+        // first pass added is unchanged now, not a second set of files.
+        let mut second = CompleteLibraryWork { request_id: "scan-request-two".into(), ..completion };
+        second.now_ms = now + 2;
+        second.result = LibraryWorkResult::Completed { scan: plurx_core::scan::TargetedScan {
+            report: scan_report(1, 0, 2116, 2), items: vec![] } };
         assert!(store.complete_library_work(second).await.expect("second completion"), "{backend}");
         assert_eq!(store.background_job(&job_id).await.expect("job").expect("job").state, JobState::Succeeded, "{backend}");
+        let summary = summarize_activity(&store.job_overview(now + 3, None).await.expect("overview"));
+        assert_eq!(summary.finished.iter().find(|row| row.kind == "library_scan").and_then(|row| row.scan),
+            Some(ScanTotals { jobs: 1, added: 4, updated: 1, unchanged: 2116, removed: 2 }), "{backend}");
         let results = store.library_work_requests(LibraryWorkQuery { job_id: Some(job_id), limit: 256, ..Default::default() })
             .await.expect("durable results");
-        assert_eq!(results.len(), 2, "{backend}");
+        assert_eq!(results.len(), 3, "{backend}");
         assert!(results.iter().all(|row| row.state == "succeeded" && row.result.is_some()), "{backend}");
     }).await;
 }
@@ -3347,7 +3761,12 @@ async fn background_subtitle_admin_retry_and_later_intents_remain_admissible() {
             .await
             .expect("cancel");
         let retry = store
-            .retry_analysis_request_admin(&original.request_id, "subtitle-admin-successor", 1002)
+            .retry_analysis_request_admin(
+                &original.request_id,
+                "subtitle-admin-successor",
+                1002,
+                None,
+            )
             .await
             .expect("retry")
             .expect("successor");
@@ -6514,6 +6933,7 @@ async fn progressive_translation_source_bind_publication_stop_and_read_leases_sh
                     proof: plurx_core::store::subtitle_translation::SourceProofKind::Sha256,
                     content_sha256: None,
                     resolved_language: None,
+                    unconfirmed: false,
                     local_identity: "held-current-boot".into(),
                     now_ms: 1300
                 })
@@ -7515,6 +7935,281 @@ async fn a_later_playback_joins_one_output_preparation_and_refreshes_its_catalog
             .expect("job")
             .expect("row");
         assert_eq!(running.revision, claimed.revision, "{backend}");
+    })
+    .await;
+}
+
+/// A restarted boot binds a full-digest asset unconfirmed: an unproved core
+/// withholds every durable product until the background re-proof confirms,
+/// another digest retires the asset into a new epoch, and a gone source
+/// discards only that boot's unproved cores. Same SQL on every
+/// backend, so the replicated store must agree with SQLite.
+#[tokio::test]
+async fn unconfirmed_bindings_confirm_or_retire_on_every_backend() {
+    use plurx_core::store::{
+        subtitle_translation::{SourceProofKind, SourceRevision, TranslationProfile},
+        subtitle_translation_mutation::{TranslationAction, TranslationMutation},
+        subtitle_translation_publication::{BindTranslationSource, ConfirmTranslationSource},
+        subtitle_translation_read::{TranslationQuery, TranslationRead},
+        subtitle_translation_settings::{
+            settings_revision, TranslationSettings, TranslationSettingsWrite,
+        },
+    };
+    for_each_backend(|store, backend| async move {
+        let (first_boot, next_boot) = (uuid::Uuid::new_v4().to_string(), uuid::Uuid::new_v4().to_string());
+        let (_, id) = seed_file(&store, "unconfirmed-translation").await;
+        let user = store
+            .create_user("unconfirmed-admin", "hash", true)
+            .await
+            .expect("admin");
+        let file = store.get_file(id).await.expect("file").expect("file");
+        store
+            .upsert_file(
+                file.item_id,
+                &file.path.to_string_lossy(),
+                file.size,
+                file.mtime,
+                &plurx_core::domain::ProbeResult {
+                    raw_json: Some("{}".into()),
+                    duration_ms: Some(61000),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("complete probe");
+        let settings_id = uuid::Uuid::new_v4().to_string();
+        store
+            .write_translation_settings(TranslationSettingsWrite {
+                user_id: user.id,
+                request_id: settings_id.clone(),
+                request_digest: "1".repeat(64),
+                intent_expires_at_ms: 300000,
+                now_ms: 1000,
+                expected_revision: settings_revision(None).expect("absent"),
+                expected_raw: None,
+                settings: TranslationSettings {
+                    version: 1,
+                    revision: settings_id,
+                    enabled: true,
+                    model_id: None,
+                    profile_id: None,
+                    preferred_spoken_language: None,
+                },
+            })
+            .await
+            .expect("settings");
+        store
+            .put_setting("subtitles.ai.v1", r#"{"version":1,"download_match":true,"translate_text":true,"from_audio":true,"ahead_of_time":false,"who":"admins","quality":"balanced"}"#)
+            .await
+            .expect("AI subtitles from audio on");
+        let profile = TranslationProfile {
+            task: Default::default(),
+            version: 1,
+            model_id: "small".into(),
+            model_sha256: "a".repeat(64),
+            adapter_contract: "whisper.cpp-1.9.2-cpu-v1".into(),
+            pipeline_revision: "translation-window-v1".into(),
+            core_ms: 30000,
+            left_context_ms: 5000,
+            right_context_ms: 5000,
+            timeline_contract: "source-audio-clock-v1".into(),
+        };
+        let source = SourceRevision {
+            file_id: id,
+            source_size: file.size,
+            source_mtime: file.mtime,
+        };
+        let read = |query, now_ms| {
+            let store = store.clone();
+            async move {
+                store
+                    .read_subtitle_translation(TranslationRead {
+                        user_id: 0,
+                        now_ms,
+                        query,
+                    })
+                    .await
+                    .expect("service read")
+            }
+        };
+        let claim = |job_id: String, boot: String, now_ms: i64| {
+            let store = store.clone();
+            async move {
+                let job = store.background_job(&job_id).await.expect("job").expect("job");
+                match store
+                    .claim_artifact_job(ClaimJob {
+                        job_id,
+                        expected_revision: job.revision,
+                        node_id: "worker".into(),
+                        boot_id: boot,
+                        claim_id: uuid::Uuid::new_v4().to_string(),
+                        kind: JobKind::SubtitleTranslationPrepare,
+                        payload_version: 1,
+                        now_ms,
+                        dispatched_at_ms: now_ms,
+                    })
+                    .await
+                    .expect("claim")
+                {
+                    ClaimOutcome::Claimed { job } => *job,
+                    other => panic!("{other:?}"),
+                }
+            }
+        };
+        let bind = |job: BackgroundJob, key: String, identity: &'static str, unconfirmed: bool, now_ms: i64| {
+            let store = store.clone();
+            async move {
+                store
+                    .bind_translation_source(BindTranslationSource {
+                        token: job.token.clone().expect("token"),
+                        source: job.supported_payload().expect("payload"),
+                        source_sha256: key,
+                        proof: SourceProofKind::Sha256,
+                        content_sha256: None,
+                        resolved_language: None,
+                        unconfirmed,
+                        local_identity: identity.into(),
+                        now_ms,
+                    })
+                    .await
+                    .expect("bind")
+            }
+        };
+        // Create an operation on audio `audio_index`, bind it under `key`
+        // from the first boot, and re-prepare it on the next boot, which
+        // binds unconfirmed. Returns the operation and its asset.
+        let resumed = |audio_index: i64, key: String, now: i64| {
+            let store = store.clone();
+            let (profile, source) = (profile.clone(), source.clone());
+            let (first_boot, next_boot) = (first_boot.clone(), next_boot.clone());
+            async move {
+                let accepted = store
+                    .mutate_subtitle_translation(TranslationMutation {
+                        user_id: user.id,
+                        request_id: uuid::Uuid::new_v4().to_string(),
+                        request_digest: "2".repeat(64),
+                        intent_expires_at_ms: now + 300000,
+                        now_ms: now,
+                        action: TranslationAction::Create {
+                            source,
+                            profile,
+                            audio_index,
+                            spoken_language: "de".into(),
+                            duration_ms: 61000,
+                            target_node_id: "worker".into(),
+                            playback_id: uuid::Uuid::new_v4().to_string(),
+                            position_ms: 0,
+                            playback_rate: 1.0,
+                            paused: false,
+                            finish: false,
+                            continuity_id: None,
+                        },
+                    })
+                    .await
+                    .expect("create");
+                assert_eq!(accepted["outcome"], "accepted", "{backend}: {accepted}");
+                let operation = accepted["operation_id"].as_str().expect("op").to_owned();
+                let job = claim(accepted["job_id"].as_str().expect("prep").into(), first_boot, now + 10).await;
+                assert!(bind(job, key.clone(), "first-hashed", false, now + 20).await, "{backend}");
+                let op = read(TranslationQuery::Operation { operation_id: operation.clone() }, now + 30).await.remove(0);
+                let counter = |name: &str| op[name].as_str().expect("counter").parse::<i64>().expect("number");
+                let moved = store
+                    .mutate_subtitle_translation(TranslationMutation {
+                        user_id: user.id,
+                        request_id: uuid::Uuid::new_v4().to_string(),
+                        request_digest: "3".repeat(64),
+                        intent_expires_at_ms: now + 300000,
+                        now_ms: now + 40,
+                        action: TranslationAction::Retarget {
+                            operation_id: operation.clone(),
+                            expected_operation_epoch: counter("operation_epoch"),
+                            expected_view_revision: counter("view_revision"),
+                            expected_preparation_job_id: op["preparation_job_id"].as_str().expect("producer").into(),
+                            expected_target_node_id: "worker".into(),
+                            target_node_id: "worker".into(),
+                        },
+                    })
+                    .await
+                    .expect("retarget");
+                assert_eq!(moved["outcome"], "accepted", "{backend}: {moved}");
+                let job = claim(moved["job_id"].as_str().expect("replacement").into(), next_boot, now + 50).await;
+                assert!(bind(job, key, "next-held", true, now + 60).await, "{backend}: unconfirmed bind");
+                let asset = op["asset_id"].as_str().expect("asset").to_owned();
+                (operation, asset)
+            }
+        };
+        let confirm = |operation: &str, asset: &str, key: &str, sha256: Option<&str>, now_ms: i64| {
+            let store = store.clone();
+            let request = ConfirmTranslationSource {
+                asset_id: asset.into(),
+                operation_id: operation.into(),
+                node_id: "worker".into(),
+                boot_id: next_boot.clone(),
+                local_identity: "next-held".into(),
+                revision_key: key.into(),
+                sha256: sha256.map(str::to_owned),
+                now_ms,
+            };
+            async move { store.confirm_translation_source(request).await.expect("confirm") }
+        };
+        let mark = |asset: String, now_ms: i64| async move {
+            read(TranslationQuery::SourceBinding { asset_id: asset, node_id: "worker".into() }, now_ms)
+                .await
+                .remove(0)["unconfirmed"]
+                .clone()
+        };
+
+        // The matching digest confirms the binding.
+        let key = "b".repeat(64);
+        let (operation, asset) = resumed(0, key.clone(), 2000).await;
+        assert_eq!(mark(asset.clone(), 2100).await, "bound", "{backend}");
+        let promotable = read(
+            TranslationQuery::Promotable { node_id: "worker".into(), boot_id: next_boot.clone() },
+            2100,
+        )
+        .await;
+        assert_eq!(promotable.len(), 1, "{backend}: {promotable:?}");
+        assert_eq!(promotable[0]["expected_sha256"], key.as_str(), "{backend}");
+        assert!(confirm(&operation, &asset, &key, Some(&key), 2200).await, "{backend}");
+        assert!(mark(asset.clone(), 2300).await.is_null(), "{backend}: confirmed");
+        let op = read(TranslationQuery::Operation { operation_id: operation.clone() }, 2300).await.remove(0);
+        assert_eq!(op["asset_id"], asset.as_str(), "{backend}");
+
+        // Another digest retires the asset and moves the operation's epoch.
+        let key = "c".repeat(64);
+        let (operation, asset) = resumed(1, key.clone(), 3000).await;
+        assert!(confirm(&operation, &asset, &key, Some(&"d".repeat(64)), 3200).await, "{backend}");
+        let op = read(TranslationQuery::Operation { operation_id: operation.clone() }, 3300).await.remove(0);
+        assert!(op["asset_id"].is_null(), "{backend}: {op}");
+        assert_eq!(op["operation_epoch"], "2", "{backend}");
+        assert!(
+            read(TranslationQuery::Asset { asset_id: asset.clone() }, 3300).await.is_empty(),
+            "{backend}: retired"
+        );
+
+        // A gone source discards only what its boot published unconfirmed
+        // (nothing here) and drops the binding; the asset stays. A sweep by
+        // a later boot finds no unproved core to discard.
+        let key = "e".repeat(64);
+        let (operation, asset) = resumed(2, key.clone(), 4000).await;
+        assert!(confirm(&operation, &asset, &key, None, 4200).await, "{backend}");
+        let op = read(TranslationQuery::Operation { operation_id: operation.clone() }, 4300).await.remove(0);
+        assert_eq!(op["asset_id"], asset.as_str(), "{backend}: {op}");
+        store
+            .discard_provisional_translation_sources(
+                plurx_core::store::subtitle_translation_publication::DiscardProvisionalSources {
+                    node_id: "worker".into(),
+                    boot_id: uuid::Uuid::new_v4().to_string(),
+                    asset_id: None,
+                    now_ms: 4400,
+                },
+            )
+            .await
+            .expect("sweep");
+        assert!(
+            !read(TranslationQuery::Asset { asset_id: asset.clone() }, 4500).await.is_empty(),
+            "{backend}: the asset stays"
+        );
     })
     .await;
 }

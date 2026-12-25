@@ -595,6 +595,72 @@ fn mkv_hls_duration_conflict_compares_the_full_candidate_range() {
     ));
 }
 
+/// The tail reduction of a whole document, fed in pieces that split packets,
+/// keys and strings.
+fn tail_packet_end(
+    raw: &[u8],
+    stream_index: u32,
+) -> Result<Option<(i128, i128, u64)>, CompletionExpectationError> {
+    let whole = {
+        let mut tail = TailPackets::new(stream_index);
+        tail.push(raw);
+        tail.finish()
+    };
+    let mut tail = TailPackets::new(stream_index);
+    for piece in raw.chunks(7) {
+        tail.push(piece);
+    }
+    assert_eq!(tail.bytes, raw.len() as u64);
+    assert_eq!(tail.finish(), whole, "the reduction depends on chunking");
+    whole
+}
+
+#[test]
+fn a_tail_reduction_holds_one_packet_and_requires_a_whole_document() {
+    let mut document = String::from("{\n    \"packets\": [\n");
+    for at in 0..20_000 {
+        let comma = if at == 0 { "" } else { ",\n" };
+        document.push_str(&format!(
+            "{comma}        {{\n            \"stream_index\": 0,\n            \"pts\": {},\n            \"duration\": 17,\n            \"note\": \"}}\\\"{{\"\n        }}",
+            at * 17
+        ));
+    }
+    document.push_str("\n    ]\n}\n");
+    assert!(document.len() > 1024 * 1024);
+    let mut tail = TailPackets::new(0);
+    for piece in document.as_bytes().chunks(8 * 1024) {
+        tail.push(piece);
+        assert!(tail.framer.record.capacity() <= PACKET_RECORD_MAX_BYTES);
+        assert!(tail.framer.enclosing.len() < 32);
+    }
+    assert_eq!(tail.finish(), Ok(Some((0, 20_000 * 17, 20_000))));
+
+    for refused in [
+        &document[..document.len() / 2],
+        &document[..document.len() - 3],
+        "",
+        "{}",
+        "{\"packets\": {}}",
+        "{\"packets\": []}}",
+        "not json",
+    ] {
+        assert!(
+            matches!(
+                tail_packet_end(refused.as_bytes(), 0),
+                Err(CompletionExpectationError::Unverified(_))
+            ),
+            "{} bytes",
+            refused.len()
+        );
+    }
+    let oversized = format!(
+        "{{\"packets\": [{{\"pts\": \"{}\"}}]}}",
+        "9".repeat(8 * 1024)
+    );
+    assert!(tail_packet_end(oversized.as_bytes(), 0).is_err());
+    assert_eq!(tail_packet_end(b"{\"packets\": []}", 0), Ok(None));
+}
+
 #[test]
 fn mkv_hls_duration_packet_bounds_use_signed_pts_and_maximum_packet_end() {
     let head = serde_json::json!({
@@ -773,6 +839,59 @@ async fn the_packet_fallback_proves_an_end_on_a_file_without_duration_tags() {
         .expect("the packet fallback proves the selected video's end");
     assert!(bounds.packet_count > 0);
     assert!(bounds.end_ticks > bounds.origin_ticks);
+}
+
+/// Seven production files (59.94 fps, no usable duration tag) settled a
+/// terminal `index_completion_unverified` in under a second: the tail probe
+/// describes every packet of the last 128 s and more, that text passed the
+/// probe's 1 MiB cap, and the cap was reported as an unverifiable source.
+/// One keyframe makes the seek land at the start, so the tail is the whole
+/// file here, as it is for a long GOP.
+#[tokio::test]
+async fn the_packet_fallback_proves_an_end_past_a_megabyte_of_tail_packets() {
+    testfixtures::require_ffmpeg();
+    const FRAMES: u64 = 9_000;
+    let temp = crate::test_tempdir().expect("tempdir");
+    let source_path = temp.path().join("high-frame-rate.mkv");
+    let mut mux = std::process::Command::new(testfixtures::ffmpeg());
+    mux.args(["-y", "-v", "error", "-f", "lavfi", "-i"])
+        .arg("color=size=64x64:rate=60000/1001")
+        .args(["-frames:v", &FRAMES.to_string()])
+        .args(["-c:v", "libx264", "-preset", "ultrafast", "-bf", "0"])
+        .args(["-g", "100000", "-sc_threshold", "0", "-f", "matroska"])
+        .arg(&source_path);
+    testfixtures::run(&mut mux);
+    let mut bytes = std::fs::read(&source_path).expect("fixture bytes");
+    let tags: Vec<usize> = bytes
+        .windows(8)
+        .enumerate()
+        .filter_map(|(at, window)| (window == b"DURATION").then_some(at))
+        .collect();
+    assert!(!tags.is_empty(), "the fixture must carry DURATION tags");
+    for at in tags {
+        bytes[at + 7] = b'X';
+    }
+    std::fs::write(&source_path, &bytes).expect("patched fixture");
+
+    let source = std::fs::File::open(&source_path).expect("fixture source");
+    let raw = crate::ffmpeg::held_source_index_probe_json(&source, Duration::from_secs(30), None)
+        .await
+        .expect("metadata probe");
+    let context = packet_probe_context_from_metadata(&raw).expect("a format seek hint");
+    let bounds = held_source_video_packet_bounds(&source, context, Duration::from_secs(30))
+        .await
+        .expect("a long tail still proves the selected video's end");
+    assert_eq!(
+        bounds.packet_count,
+        FRAMES + u64::from(PACKET_PROBE_HEAD_PACKETS)
+    );
+    assert!(
+        bounds.output_bytes > 1024 * 1024,
+        "the fixture must pass the former cap: {bounds:?}"
+    );
+    // Milliseconds: 9,000 frames of 1001/60000 s, to a frame's rounding.
+    let span = bounds.end_ticks - bounds.origin_ticks;
+    assert!((150_130..=150_170).contains(&span), "{bounds:?}");
 }
 
 #[tokio::test]
@@ -2731,16 +2850,8 @@ exec /bin/sleep 60
         let videos = video_identities(&file, None, true, false);
         let cache = crate::test_tempdir().expect("cache");
         let started = Instant::now();
-        let builds = build_shared_fenced(
-            &file,
-            &videos,
-            cache.path(),
-            Duration::from_secs(7200),
-            None,
-            None,
-            None,
-        )
-        .await;
+        let builds =
+            build_shared_fenced(&file, &videos, cache.path(), Duration::from_secs(7200)).await;
         let lead = builds.into_iter().next().expect("lead");
         assert!(
             matches!(lead.outcome, IndexOutcome::Built(_)),

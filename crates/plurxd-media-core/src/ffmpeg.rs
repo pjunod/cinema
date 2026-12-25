@@ -51,10 +51,11 @@ pub fn verify_windows_source_path(
 pub use plurxd_media::ffmpeg_process::{bound_ffprobe_bin, DoviPixelProof, PacingCaps};
 use plurxd_media::ffmpeg_process::{
     burst_probe_args, classify_burst, declares_bsf, declares_filter_option, dovi_pixel_probe_args,
-    dovi_pixel_probe_graph, dovi_reshape_probe_args, hardware_main10_probe_args,
-    held_probe_outcome, hevc_main10_decode_probe_args, main10_probe_backoff, merged_output,
-    parse_pacing_caps, read_bounded_with_limit, read_packet_probe_pipe, resolve_executable_path,
-    BoundedCommandOutcome, HARDWARE_ENCODE_PROOF_RASTER,
+    dovi_pixel_probe_graph, dovi_reshape_probe_args, fold_packet_probe_pipe,
+    hardware_main10_probe_args, held_probe_outcome, hevc_main10_decode_probe_args,
+    main10_probe_backoff, merged_output, parse_pacing_caps, read_bounded_with_limit,
+    read_packet_probe_pipe, resolve_executable_path, BoundedCommandOutcome,
+    HARDWARE_ENCODE_PROOF_RASTER,
 };
 pub use plurxd_media::ffmpeg_process::{
     classify_diagnostic, dovi_pixel_probe_frames, dovi_pixel_verdict, drain_diagnostics,
@@ -995,8 +996,34 @@ pub(crate) async fn held_source_packet_probe_json(
     timeout: Duration,
     max_stdout_bytes: u64,
 ) -> Result<Vec<u8>, HeldPacketProbeError> {
-    held_source_packet_probe(source, request, timeout, max_stdout_bytes, false).await
+    let stdout = PacketProbeStdout::Retained(max_stdout_bytes);
+    held_source_packet_probe(source, request, timeout, stdout, false).await
 }
+
+/// [`held_source_packet_probe_json`] for a caller that reduces the packets as
+/// they arrive. The document is not retained, so its length is no limit: a
+/// read to EOF describes as many packets as the source has there.
+pub(crate) async fn held_source_packet_probe_fold(
+    source: &std::fs::File,
+    request: HeldPacketProbeRequest,
+    timeout: Duration,
+    fold: plurx_core::process::bounded::StdoutFold,
+) -> Result<(), HeldPacketProbeError> {
+    let stdout = PacketProbeStdout::Folded(fold);
+    held_source_packet_probe(source, request, timeout, stdout, false)
+        .await
+        .map(drop)
+}
+
+/// What a packet probe does with the document its child prints.
+enum PacketProbeStdout {
+    /// Return it, refusing one longer than this many bytes.
+    Retained(u64),
+    /// Hand it over as it arrives and return nothing.
+    Folded(plurx_core::process::bounded::StdoutFold),
+}
+
+const PACKET_PROBE_STDERR_MAX_BYTES: u64 = 64 * 1_024;
 
 /// Read packet clocks and payload identity from an independently opened held input.
 pub(crate) async fn held_source_audio_packets(
@@ -1013,17 +1040,30 @@ pub(crate) async fn held_source_audio_packets(
             packet_limit: None,
         },
         timeout,
-        max_stdout_bytes,
+        PacketProbeStdout::Retained(max_stdout_bytes),
         true,
     )
     .await
+}
+
+/// A payload census authorizes copying the whole track, and the packets
+/// before a break are still contiguous. Without a source input to record a
+/// failed read, FFprobe's own report is the only sign of one.
+fn whole_payload_census(stderr: &[u8]) -> Result<(), HeldPacketProbeError> {
+    if stderr.trim_ascii().is_empty() {
+        return Ok(());
+    }
+    let reason: String = String::from_utf8_lossy(stderr).chars().take(512).collect();
+    Err(HeldPacketProbeError::Source(format!(
+        "the packet census is incomplete: {reason}"
+    )))
 }
 
 async fn held_source_packet_probe(
     source: &std::fs::File,
     request: HeldPacketProbeRequest,
     timeout: Duration,
-    max_stdout_bytes: u64,
+    stdout_target: PacketProbeStdout,
     payload_hash: bool,
 ) -> Result<Vec<u8>, HeldPacketProbeError> {
     #[cfg(windows)]
@@ -1108,9 +1148,17 @@ async fn held_source_packet_probe(
         .kill_on_drop(true);
 
     if let Some(input) = input {
+        let (max_stdout_bytes, fold) = match stdout_target {
+            PacketProbeStdout::Retained(max) => (max, None),
+            PacketProbeStdout::Folded(fold) => (PACKET_PROBE_STDERR_MAX_BYTES, Some(fold)),
+        };
         let cap = usize::try_from(max_stdout_bytes.saturating_add(1))
             .map_err(|error| HeldPacketProbeError::Process(error.to_string()))?;
-        let output = brokered_packet_probe_output(&mut command, timeout, cap).await;
+        let output = brokered_packet_probe(&mut command, timeout, cap, fold).await;
+        // FFprobe exits successfully when its input ends early, so a failed
+        // read leaves a shorter census that looks complete. The input checks
+        // the source revision around every read and records any failure.
+        let interrupted = input.source_read_failed();
         input.close_and_wait().await.map_err(|error| {
             HeldPacketProbeError::Source(format!("joining packet source input: {error}"))
         })?;
@@ -1127,6 +1175,11 @@ async fn held_source_packet_probe(
         if !output.status.success() {
             return Err(HeldPacketProbeError::exited(output.status, &output.stderr));
         }
+        if interrupted {
+            return Err(HeldPacketProbeError::Source(
+                "the source could not be read through the packet probe".to_owned(),
+            ));
+        }
         return Ok(output.stdout);
     }
     let mut child = plurx_core::process::spawn_job_reaped(
@@ -1142,8 +1195,15 @@ async fn held_source_packet_probe(
     })?;
     let collect = async {
         tokio::try_join!(
-            read_packet_probe_pipe(stdout, max_stdout_bytes),
-            read_packet_probe_pipe(stderr, 64 * 1_024),
+            async {
+                match stdout_target {
+                    PacketProbeStdout::Retained(max) => read_packet_probe_pipe(stdout, max).await,
+                    PacketProbeStdout::Folded(fold) => fold_packet_probe_pipe(stdout, fold)
+                        .await
+                        .map(|()| Vec::new()),
+                }
+            },
+            read_packet_probe_pipe(stderr, PACKET_PROBE_STDERR_MAX_BYTES),
             async {
                 child.wait().await.map_err(|error| {
                     HeldPacketProbeError::Process(format!("waiting for packet probe: {error}"))
@@ -1153,7 +1213,13 @@ async fn held_source_packet_probe(
     };
     let collected = tokio::time::timeout(timeout, collect).await;
     let result = match collected {
-        Ok(Ok((stdout, _stderr, status))) if status.success() => Ok(stdout),
+        Ok(Ok((stdout, stderr, status))) if status.success() => {
+            if payload_hash {
+                whole_payload_census(&stderr).map(|()| stdout)
+            } else {
+                Ok(stdout)
+            }
+        }
         Ok(Ok((_stdout, stderr, status))) => Err(HeldPacketProbeError::exited(status, &stderr)),
         Ok(Err(error)) => Err(error),
         Err(_) => Err(HeldPacketProbeError::Timeout),
@@ -1195,6 +1261,16 @@ pub(crate) async fn brokered_packet_probe_output(
     timeout: Duration,
     cap: usize,
 ) -> std::io::Result<plurx_core::process::bounded::Output> {
+    brokered_packet_probe(command, timeout, cap, None).await
+}
+
+/// `cap` bounds each retained pipe; with a `fold`, that is stderr alone.
+async fn brokered_packet_probe(
+    command: &mut tokio::process::Command,
+    timeout: Duration,
+    cap: usize,
+    fold: Option<plurx_core::process::bounded::StdoutFold>,
+) -> std::io::Result<plurx_core::process::bounded::Output> {
     use plurx_core::process::{bounded, source_lifetime, ChildWork};
 
     // Only the broker URL is an input. Avoid the daemon's ambient cwd for
@@ -1204,13 +1280,21 @@ pub(crate) async fn brokered_packet_probe_output(
     }
     let manifest = crate::producer_spawn::Descriptors::default()
         .prepare(command, crate::producer_spawn::ChildStdios::CAPTURED)?;
-    source_lifetime::brokered(bounded::output_command_with_descriptors(
-        command,
-        timeout,
-        cap,
-        ChildWork::background("fragment index packet probe"),
-        manifest,
-    ))
+    let work = ChildWork::background("fragment index packet probe");
+    source_lifetime::brokered(async {
+        match fold {
+            Some(fold) => {
+                bounded::output_command_folding_stdout_with_descriptors(
+                    command, timeout, cap, work, manifest, fold,
+                )
+                .await
+            }
+            None => {
+                bounded::output_command_with_descriptors(command, timeout, cap, work, manifest)
+                    .await
+            }
+        }
+    })
     .await
 }
 
@@ -1459,23 +1543,93 @@ static DOVI_PASSTHROUGH: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::co
 static DOVI_PASSTHROUGH_QSV: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::const_new();
 static HDR10_PASSTHROUGH: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::const_new();
 static HDR10_PASSTHROUGH_QSV: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::const_new();
-static HDR10_PASSTHROUGH_VAAPI: [tokio::sync::OnceCell<bool>; 2] =
-    [const { tokio::sync::OnceCell::const_new() }; 2];
-/// What this process knows about the VA-API HEVC Main10 decode: proved (kept
-/// for the process), or failed `failures` times and next tried at `retry_at`.
-struct Main10DecodeProof {
+/// A device proof whose success is kept for the process and whose failure is
+/// not: a failure may be a device still settling or a machine too busy to
+/// answer in time, so the probe runs again on the next need after a backoff
+/// ([`main10_probe_backoff`]).
+struct DeviceProof {
+    state: std::sync::Mutex<DeviceProofState>,
+    /// One probe at a time.
+    probe: tokio::sync::Mutex<()>,
+}
+
+/// Proved, or failed `failures` times and next tried at `retry_at`.
+struct DeviceProofState {
     proved: bool,
     failures: u32,
     retry_at: Option<std::time::Instant>,
 }
-static HEVC_MAIN10_VAAPI_DECODE: std::sync::Mutex<Main10DecodeProof> =
-    std::sync::Mutex::new(Main10DecodeProof {
-        proved: false,
-        failures: 0,
-        retry_at: None,
-    });
-/// One probe at a time; a caller that finds one running does not wait.
-static HEVC_MAIN10_VAAPI_PROBE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+impl DeviceProof {
+    const fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(DeviceProofState {
+                proved: false,
+                failures: 0,
+                retry_at: None,
+            }),
+            probe: tokio::sync::Mutex::const_new(()),
+        }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, DeviceProofState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The answer without a probe, or `None` when a probe is due.
+    fn settled(&self) -> Option<bool> {
+        let state = self.state();
+        let waiting = state
+            .retry_at
+            .is_some_and(|at| std::time::Instant::now() < at);
+        (state.proved || waiting).then_some(state.proved)
+    }
+
+    /// Whether a caller would run the probe now.
+    #[cfg(target_os = "linux")]
+    fn due(&self) -> bool {
+        self.settled().is_none() && self.probe.try_lock().is_ok()
+    }
+
+    /// The proof, running `probe` when one is due. A caller that finds one
+    /// running waits for its answer, or with `wait` false answers `false`.
+    async fn prove<F: std::future::Future<Output = bool>>(
+        &self,
+        wait: bool,
+        probe: impl FnOnce() -> F,
+    ) -> bool {
+        if let Some(answer) = self.settled() {
+            return answer;
+        }
+        let _probe = if wait {
+            self.probe.lock().await
+        } else {
+            let Ok(running) = self.probe.try_lock() else {
+                return false;
+            };
+            running
+        };
+        if let Some(answer) = self.settled() {
+            return answer;
+        }
+        let proved = probe().await;
+        let mut state = self.state();
+        if proved {
+            state.proved = true;
+            state.retry_at = None;
+        } else {
+            state.failures = state.failures.saturating_add(1);
+            state.retry_at = Some(std::time::Instant::now() + main10_probe_backoff(state.failures));
+        }
+        proved
+    }
+}
+
+/// One proof per rate-control policy the encoder may run under.
+static HDR10_PASSTHROUGH_VAAPI: [DeviceProof; 2] = [const { DeviceProof::new() }; 2];
+static HEVC_MAIN10_VAAPI_DECODE: DeviceProof = DeviceProof::new();
 /// A two-picture 256x144 HEVC Main10 clip (x265, `-bitexact`), so the probe
 /// needs no encoder of its own.
 const HEVC_MAIN10_PROBE_CLIP: &[u8] = include_bytes!("ffmpeg/hevc-main10-probe.mkv");
@@ -4052,13 +4206,26 @@ pub async fn has_hdr10_passthrough_qsv() -> bool {
         .await
 }
 
+/// Whether [`has_hdr10_passthrough_vaapi`] would run its probe now: not
+/// proved, not backing off, and no probe already running.
+#[cfg(target_os = "linux")]
+pub(crate) fn hdr10_passthrough_vaapi_due(
+    policy: Option<plurx_core::transcode::VaapiHdrPolicy>,
+) -> bool {
+    HDR10_PASSTHROUGH_VAAPI[usize::from(policy.is_some())].due()
+}
+
 /// Plain PQ/BT.2020 scale and P010 upload into the VAAPI Main10 encoder.
 /// This proof does not advertise Dolby RPU processing or 4K throughput.
+///
+/// Kept once it succeeds and tried again after a failure ([`DeviceProof`]):
+/// this node's HDR10 encodes and FEL measurements both need it, and one probe
+/// that failed at a busy startup used to refuse them until the next restart.
 pub async fn has_hdr10_passthrough_vaapi(
     policy: Option<plurx_core::transcode::VaapiHdrPolicy>,
 ) -> bool {
-    *HDR10_PASSTHROUGH_VAAPI[usize::from(policy.is_some())]
-        .get_or_init(|| async {
+    HDR10_PASSTHROUGH_VAAPI[usize::from(policy.is_some())]
+        .prove(true, || async {
             let encoder = Encoder::Vaapi;
             let (width, height) = HARDWARE_ENCODE_PROOF_RASTER;
             let Some(filter) = Pipeline::Hdr10Passthrough.filters(
@@ -4089,7 +4256,7 @@ pub async fn has_hdr10_passthrough_vaapi(
                 ))
                 .args(policy.into_iter().flat_map(|policy| policy.flags()))
                 .args(["-bf", "0", "-f", "null", "-"]);
-            tokio::time::timeout(
+            let outcome = tokio::time::timeout(
                 Duration::from_secs(20),
                 crate::process_control::status_job_owned(
                     &mut command,
@@ -4098,8 +4265,16 @@ pub async fn has_hdr10_passthrough_vaapi(
                     ),
                 ),
             )
-            .await
-            .is_ok_and(|result| result.is_ok_and(|status| status.success()))
+            .await;
+            let passed = matches!(&outcome, Ok(Ok(status)) if status.success());
+            if !passed {
+                tracing::warn!(
+                    ?outcome,
+                    "ffmpeg could not run the VA-API Main10 encode; HDR10 output and FEL \
+                     measurement on it wait for a later probe"
+                );
+            }
+            passed
         })
         .await
 }
@@ -4123,43 +4298,9 @@ pub async fn has_hdr10_passthrough_vaapi(
 /// `false` and the renderer is debited its software shape. Warmed off the
 /// boot path at startup; the completed DV window stays the authority.
 pub async fn has_hevc_main10_vaapi_decode() -> bool {
-    let due = |proof: &Main10DecodeProof| {
-        !proof.proved
-            && proof
-                .retry_at
-                .is_none_or(|at| std::time::Instant::now() >= at)
-    };
-    {
-        let proof = HEVC_MAIN10_VAAPI_DECODE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if proof.proved || !due(&proof) {
-            return proof.proved;
-        }
-    }
-    let Ok(_probe) = HEVC_MAIN10_VAAPI_PROBE.try_lock() else {
-        return false;
-    };
-    {
-        let proof = HEVC_MAIN10_VAAPI_DECODE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !due(&proof) {
-            return proof.proved;
-        }
-    }
-    let proved = probe_hevc_main10_vaapi_decode().await;
-    let mut proof = HEVC_MAIN10_VAAPI_DECODE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if proved {
-        proof.proved = true;
-        proof.retry_at = None;
-    } else {
-        proof.failures = proof.failures.saturating_add(1);
-        proof.retry_at = Some(std::time::Instant::now() + main10_probe_backoff(proof.failures));
-    }
-    proved
+    HEVC_MAIN10_VAAPI_DECODE
+        .prove(false, probe_hevc_main10_vaapi_decode)
+        .await
 }
 
 async fn probe_hevc_main10_vaapi_decode() -> bool {

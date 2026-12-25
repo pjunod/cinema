@@ -8,6 +8,7 @@
 mod analysis;
 mod analysis_reconcile;
 pub(crate) mod annotations;
+mod audio_window;
 mod auth;
 pub(crate) mod background_jobs;
 mod backup;
@@ -43,6 +44,8 @@ pub(crate) mod ai_subtitles;
 pub(crate) mod subtitle_translation;
 // Activity controls (activity redesign)
 pub(crate) mod activity_controls;
+mod activity_shared;
+mod binge;
 mod fix_match;
 pub(crate) mod hls;
 mod hls_request_metrics;
@@ -83,6 +86,7 @@ mod applied_route_inventory;
 #[cfg(test)]
 mod applied_settings_inventory;
 pub(crate) mod plex_census;
+mod public_url;
 pub(crate) use plex_census::PlexCensus;
 #[cfg(test)]
 use plex_census::PLEX_OUTCOMES;
@@ -92,6 +96,7 @@ mod reading;
 pub(crate) mod remote;
 mod scan;
 pub(crate) mod scan_identity;
+pub(crate) mod scrub_previews;
 pub(crate) mod shared_artwork;
 pub(crate) mod shared_captions;
 pub(crate) mod shared_library;
@@ -568,6 +573,10 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/images/{filename}"
         | "/api/v1/files/{id}/chapters/{index}/thumb"
         | "/api/v1/shared/imports/{import}/files/{locator}/chapters/{index}/thumb"
+        | "/api/v1/files/{id}/scrub-previews"
+        | "/api/v1/files/{id}/scrub-previews/{generation}/{sheet}"
+        | "/api/v1/shared/imports/{import}/files/{locator}/scrub-previews"
+        | "/api/v1/shared/imports/{import}/files/{locator}/scrub-previews/{generation}/{sheet}"
         | "/api/v1/shared/imports/{import}/files/{locator}/hls/sessions"
         | "/api/v1/shared/imports/{import}/files/{locator}/playback" => 3,
 
@@ -611,6 +620,7 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/subtitle-translation/assets/{id}/coverage"
         | "/api/v1/subtitle-translation/assets/{id}/segments/{segment}"
         | "/api/v1/files/{id}/audio-offset"
+        | "/api/v1/files/{id}/audio-window"
         | "/api/v1/files/{id}/offline-options"
         | "/api/v1/files/{id}/offline-packages"
         | "/api/v1/files/{id}/publication"
@@ -694,6 +704,19 @@ fn http_route_group(path: &str) -> usize {
         | "/photo/:/transcode"
         | "/:/timeline"
         | "/:/scrobble"
+        // Binge plans with Curator: shared watch state on a show.
+        | "/api/v1/binge"
+        | "/api/v1/binge/people"
+        | "/api/v1/binge/shows/{id}"
+        | "/api/v1/binge/shows/{id}/start"
+        | "/api/v1/binge/shows/{id}/join"
+        | "/api/v1/binge/shows/{id}/leave"
+        | "/api/v1/binge/shows/{id}/end"
+        | "/api/v1/binge/episodes/{id}/skip"
+        | "/api/v1/binge/invitations"
+        | "/api/v1/binge/invitations/{id}/accept"
+        | "/api/v1/binge/invitations/{id}/decline"
+        | "/api/v1/binge/invitations/{id}"
         | "/:/unscrobble" => 5,
 
         // Configuration, diagnostics, scans, public shell and maintenance.
@@ -702,6 +725,7 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/server/node"
         | crate::discovery::PATH
         | "/api/v1/settings"
+        | "/api/v1/settings/public-url"
         | "/api/v1/maintenance"
         | "/api/v1/maintenance/jobs/{job}/run"
         | "/api/v1/ai-subtitles/settings"
@@ -817,6 +841,10 @@ fn http_route_group(path: &str) -> usize {
         | "/internal/media/cache-copy/{recipe}/{digest}/{object}"
         | "/internal/media/fragment-index/{cache_key}"
         | "/internal/media/copy-index-v3/{source_key}/{blob_sha256}"
+        | "/internal/media/soundtrack-packets/{demand}"
+        | "/internal/media/scrub-previews/{file_id}"
+        | "/internal/media/scrub-previews/{file_id}/make"
+        | "/internal/media/scrub-previews/{file_id}/{generation}/{sheet}"
         | "/internal/media/subtitle-source/{file_id}/{ordinal}/{format}" => 7,
         crate::diagnostics::PEER_PATH
         | internal_activity::PATH
@@ -1677,6 +1705,7 @@ pub fn router(state: AppState) -> Router {
         .route("/me", get(auth::me))
         .route("/features", get(system::features))
         .route("/settings", get(system::get_settings))
+        .route("/settings/public-url", get(public_url::check))
         .route("/maintenance", get(maintenance::status))
         .route("/system/https", get(https_admin::get))
         .route("/system/https/certificate", get(https_admin::certificate))
@@ -1801,6 +1830,14 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/files/{id}/chapters/{index}/thumb",
             get(chapter_thumbs::serve),
+        )
+        .route(
+            "/files/{id}/scrub-previews",
+            get(playback_handoffs::scoped_scrub_manifest),
+        )
+        .route(
+            "/files/{id}/scrub-previews/{generation}/{sheet}",
+            get(playback_handoffs::scoped_scrub_sheet),
         )
         .route("/dv-conversions", get(dv_disk::status))
         .route("/files/{id}/preparation", get(preparation::status))
@@ -1952,6 +1989,21 @@ pub fn router(state: AppState) -> Router {
             "/offline/packages/{id}/complete",
             post(offline::complete_package),
         )
+        .route("/binge", get(binge::overview))
+        .route("/binge/people", get(binge::people))
+        .route("/binge/shows/{id}", get(binge::show_status))
+        .route("/binge/shows/{id}/start", post(binge::start))
+        .route("/binge/shows/{id}/join", post(binge::join))
+        .route("/binge/shows/{id}/leave", post(binge::leave))
+        .route("/binge/shows/{id}/end", post(binge::end))
+        .route(
+            "/binge/episodes/{id}/skip",
+            post(binge::skip).delete(binge::unskip),
+        )
+        .route("/binge/invitations", get(binge::invitations))
+        .route("/binge/invitations/{id}/accept", post(binge::accept))
+        .route("/binge/invitations/{id}/decline", post(binge::decline))
+        .route("/binge/invitations/{id}", delete(binge::withdraw))
         .layer(axum::middleware::from_fn(json_short_deadline));
 
     let json_long = Router::new()
@@ -2346,6 +2398,8 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/files/{id}/download", get(stream::download))
         .route("/files/{id}/content", get(stream::book_content))
+        // A bounded PCM window of one soundtrack for on-device captions.
+        .route("/files/{id}/audio-window", get(audio_window::window))
         .route("/grants/{token}/content", get(file_grants::content))
         .route("/publication/{session}", delete(publication::close))
         .route(
@@ -2728,12 +2782,28 @@ pub fn router(state: AppState) -> Router {
             get(internal_media::copy_index_v3),
         )
         .route(
+            "/internal/media/soundtrack-packets/{demand}",
+            get(internal_media::soundtrack_packets),
+        )
+        .route(
             crate::subtitle_ranges::PATH,
             post(internal_media::subtitle_range).layer(DefaultBodyLimit::max(4096)),
         )
         .route(
             "/internal/media/subtitle-source/{file_id}/{ordinal}/{format}",
             get(internal_media::subtitle_source),
+        )
+        .route(
+            "/internal/media/scrub-previews/{file_id}",
+            get(scrub_previews::peer_manifest),
+        )
+        .route(
+            "/internal/media/scrub-previews/{file_id}/make",
+            post(scrub_previews::peer_make).layer(DefaultBodyLimit::max(0)),
+        )
+        .route(
+            "/internal/media/scrub-previews/{file_id}/{generation}/{sheet}",
+            get(scrub_previews::peer_sheet),
         )
         .route(
             crate::media_sessions::START_PATH,
@@ -3106,6 +3176,9 @@ fn learner_route_eligible(method: &Method, path: &str) -> bool {
     // directory: exactly one source key and one blob digest.
     let copy_index_read =
         method == Method::GET && crate::copy_index_v3::peer_route_key(path).is_some();
+    // A learner encodes and prepares soundtracks too, so it holds proofs.
+    let soundtrack_packets_read =
+        method == Method::GET && crate::copy_analysis::packet_peers::peer_route_key(path).is_some();
     let subtitle_source_read = method == Method::GET
         && path
             .strip_prefix("/internal/media/subtitle-source/")
@@ -3116,8 +3189,11 @@ fn learner_route_eligible(method: &Method, path: &str) -> bool {
                     && ordinal.parse::<i64>().is_ok_and(|value| value >= 0))
             });
     if (method == Method::GET && transcode_copies::route_eligible(path))
+        || (method == Method::GET && scrub_previews::peer_route_eligible(path))
+        || (method == Method::POST && scrub_previews::peer_make_eligible(path))
         || fragment_index_read
         || copy_index_read
+        || soundtrack_packets_read
         || subtitle_source_read
         || (method == Method::GET && path == crate::media_pool::SNAPSHOT_PATH)
         || (method == Method::POST
@@ -3190,6 +3266,8 @@ fn learner_route_eligible(method: &Method, path: &str) -> bool {
             segments.as_slice(),
             ["api", "v1", "files", _, "subs", _]
                 | ["api", "v1", "files", _, "subs", _, "overlay.json"]
+                | ["api", "v1", "files", _, "scrub-previews"]
+                | ["api", "v1", "files", _, "scrub-previews", _, _]
                 // A replica read of the durable outcome. A miss enqueues the
                 // levels job with a store write, which a learner's hiqlite
                 // client sends to the leader over its client stream
@@ -3362,6 +3440,8 @@ fn safe_trace_target(uri: &Uri) -> String {
 /// Root path: Plex clients get the capabilities container; browsers get the app.
 async fn root_dispatch(
     state: State<AppState>,
+    method: Method,
+    uri: Uri,
     headers: axum::http::HeaderMap,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
@@ -3375,14 +3455,30 @@ async fn root_dispatch(
         // is not façade traffic and must not be counted as any.
         census.record(PLEX_ROOT_HANDLER, plex_outcome(response.status()));
         response
+    } else if let Some(redirect) = public_url::page_redirect(&state, &method, &uri, &headers).await
+    {
+        redirect
     } else {
         web::index().await.into_response()
     }
 }
 
 /// Liveness: the process is up. Never touches storage.
-async fn healthz() -> &'static str {
-    "ok\n"
+async fn healthz(State(state): State<AppState>) -> impl IntoResponse {
+    let status = state.system.decode_probe_identity.status();
+    let mut response = "ok\n".into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        "x-plurx-ffprobe-identity",
+        HeaderValue::from_static(status.state),
+    );
+    if let Some(reason) = status.reason {
+        headers.insert(
+            "x-plurx-ffprobe-identity-reason",
+            HeaderValue::from_static(reason),
+        );
+    }
+    response
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -3644,7 +3740,7 @@ async fn serving_gate(
                     .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
                 response
                     .extensions_mut()
-                    .insert(error::ApiErrorCode("restart_drain_active"));
+                    .insert(error::ApiErrorCode::new("restart_drain_active"));
                 return response;
             }
         }
@@ -3673,7 +3769,9 @@ async fn serving_gate(
             .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
     }
     if let Some(code) = policy.code {
-        response.extensions_mut().insert(error::ApiErrorCode(code));
+        response
+            .extensions_mut()
+            .insert(error::ApiErrorCode::new(code));
     }
     response
 }

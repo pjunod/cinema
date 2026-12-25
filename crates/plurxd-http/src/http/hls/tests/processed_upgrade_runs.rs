@@ -310,6 +310,170 @@ async fn the_upgrade_positions_its_trial_and_stage_at_the_viewer_not_the_start()
 
 }
 
+/// 2026-12-23: an iPhone's first-frame report started its upgrade 6 s before
+/// its first control exchange named the client. The trial began 8 s ahead
+/// instead of 12 s, so the viewer passed the successor's start before its
+/// private runway was rendered and the ordinary picture stayed.
+#[tokio::test]
+async fn an_upgrade_started_before_the_first_exchange_leaves_the_runway_lead() {
+    use plurx_core::scan::dv_title::{DvTitleStats, TitleConstant, TitleElKind};
+    let dir = crate::test_tempdir().expect("state dir");
+    let playback = unique_playback_id("upgrade-unnamed-client");
+    let (fixture, session_id, route) = staging_fixture_for_playback(dir.path(), &playback).await;
+    super::hooks::prime_prepared_successors(&fixture.state, true);
+    let file = fixture
+        .store
+        .get_file(fixture.file_id())
+        .await
+        .expect("source read")
+        .expect("the fixture's source");
+    let stats = DvTitleStats {
+        schema: plurx_core::scan::dv_title::SCHEMA,
+        complete: true,
+        decoded_frames: 1,
+        valid_l1_frames: 1,
+        missing_l1_frames: 0,
+        invalid_l1_frames: 0,
+        max_l1_pq: Some(2_000),
+        mastering_luminance: TitleConstant::Unknown,
+        mastering_primaries: TitleConstant::Unknown,
+        el_kind: TitleConstant::Consistent(TitleElKind::Fel),
+    };
+    let mut probe = plurx_core::domain::ProbeResult {
+        duration_ms: file.duration_ms,
+        container: file.container.clone(),
+        video_codec: file.video_codec.clone(),
+        width: file.width,
+        height: file.height,
+        audio_streams: file.audio_streams.clone(),
+        raw_json: Some(
+            serde_json::json!({ (plurx_core::scan::dv_title::PROBE_FIELD): stats }).to_string(),
+        ),
+        ..Default::default()
+    };
+    probe.dolby_vision.profile = Some(7);
+    // A new row: saving over an existing one drops its recorded title scan.
+    let measured = fixture
+        .store
+        .upsert_file(
+            file.item_id,
+            "/media/measured-fel.mkv",
+            file.size,
+            file.mtime,
+            &probe,
+        )
+        .await
+        .expect("a title measured as full enhancement layer");
+    let recipe: RemoteStartRequest =
+        serde_json::from_str(&route.recipe_json).expect("the route's recipe");
+    let mut request = recipe.request;
+    request.file_id = measured;
+    let user_id = route.principal.local_user_id().expect("a local viewer");
+    super::processed_upgrade::register(super::processed_upgrade::UpgradeIntent {
+        user_id,
+        playback_id: route.playback_id.clone(),
+        session_id: session_id.clone(),
+        incarnation_id: route.incarnation_id.clone(),
+        request,
+        hdr10_intent: false,
+        auto_policy: false,
+        network: None,
+        network_prior: None,
+        incumbent_receipt: None,
+    });
+    let (intent, run) = super::processed_upgrade::take_on_first_frame(user_id, &session_id)
+        .expect("the first frame takes the upgrade");
+    let asked = std::sync::Mutex::new(None);
+    let outcome = super::processed_upgrade::run_upgrade_with(
+        &fixture.state,
+        &intent,
+        &run,
+        |request, _recovery| {
+            *asked.lock().expect("asked") = Some(request.start_seconds);
+            std::future::ready(Err("test trial".to_owned()))
+        },
+    )
+    .await;
+    assert_eq!(outcome, "declined");
+    let asked = asked.lock().expect("asked").expect("the trial was reached");
+    assert!(
+        (12.0..20.0).contains(&asked),
+        "the trial's 8 s budget and the 4 s runway lead: {asked} s"
+    );
+}
+
+/// The exchange that names the client also decides whether its runway may be
+/// rendered now. Staging's budget is fixed and its refusal final, so a paused
+/// viewer, a far one and a client that never waits keep the ordinary wait.
+#[tokio::test]
+async fn a_client_named_after_the_trial_starts_its_runway_only_while_playing_toward_it() {
+    use crate::playback_control::{ClientPlatform, PlaybackDemand, RenderState};
+    let playing = (PlaybackDemand::Active, RenderState::Rendering);
+    let paused = (PlaybackDemand::Hold, RenderState::Rendering);
+    for (case, platform, (demand, render_state), floor_ms, starts) in [
+        ("apple", ClientPlatform::Apple, playing, 40_000, true),
+        ("android", ClientPlatform::Android, playing, 40_000, true),
+        ("web", ClientPlatform::Web, playing, 40_000, false),
+        ("paused", ClientPlatform::Apple, paused, 40_000, false),
+        ("far", ClientPlatform::Apple, playing, 90_000, false),
+    ] {
+        let dir = crate::test_tempdir().expect("state dir");
+        let playback = unique_playback_id("upgrade-named-late");
+        let (fixture, session_id, route) =
+            staging_fixture_for_playback(dir.path(), &playback).await;
+        super::hooks::prime_prepared_successors(&fixture.state, true);
+        let mut request = control_request(route.incarnation_id.clone());
+        request.position_ms = 30_000;
+        request.buffered_from_ms = Some(28_000);
+        request.buffered_through_ms = 50_000;
+        request.demand = demand;
+        request.render_state = render_state;
+        request
+            .capabilities
+            .as_mut()
+            .expect("the exchange's capabilities")
+            .platform = platform;
+        let (status, body) = control_body(
+            control_local_inner(
+                &fixture.state,
+                &route,
+                request,
+                unix_ms().saturating_add(4_000),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{case}: {body}");
+        let recipe: RemoteStartRequest =
+            serde_json::from_str(&route.recipe_json).expect("the route's recipe");
+        let intent = super::processed_upgrade::UpgradeIntent {
+            user_id: route.principal.local_user_id().expect("a local viewer"),
+            playback_id: route.playback_id.clone(),
+            session_id,
+            incarnation_id: route.incarnation_id.clone(),
+            request: recipe.request,
+            hdr10_intent: false,
+            auto_policy: false,
+            network: None,
+            network_prior: None,
+            incumbent_receipt: None,
+        };
+        let limit = std::time::Duration::from_secs(if starts { 20 } else { 1 });
+        let started = tokio::time::timeout(
+            limit,
+            super::processed_upgrade::await_named_runway_client(
+                &fixture.state,
+                &intent,
+                &route,
+                floor_ms,
+            ),
+        )
+        .await
+        .ok();
+        assert_eq!(started, starts.then_some(floor_ms), "{case}");
+    }
+}
+
 #[tokio::test]
 async fn a_trial_without_an_eligible_stream_reports_its_decline() {
     let dir = crate::test_tempdir().expect("state dir");
@@ -1292,6 +1456,7 @@ async fn staged_processing_delivery_round_trip(profile81: bool, verified: bool) 
                 dolby_vision: dv,
                 audio_streams: vec![plurx_core::domain::AudioStream {
                     stream_id: None,
+                    sample_entry: None,
                     commentary: false,
                     descriptions: false,
                     profile: None,
@@ -1339,7 +1504,7 @@ async fn staged_processing_delivery_round_trip(profile81: bool, verified: bool) 
         caps: Some(caps.clone()),
         ..bare_create()
     };
-    let query = body.selection_catalog_request(source, &caps, body.reviewed_copy_scope(None));
+    let query = body.selection_catalog_request(source, &caps, body.reviewed_copy_scope(None), true);
     let candidate = QualityCandidate {
         id: CandidateId::for_recipe_digest([0x8a; 32]),
         recipe_digest: [0x8a; 32],
@@ -1662,4 +1827,188 @@ async fn a_processed_candidate_without_verified_root_does_not_claim_profile81_or
 #[tokio::test]
 async fn a_processed_hdr10_candidate_without_verified_root_accepts_its_current_owner_receipt() {
     staged_processing_delivery_round_trip(false, false).await;
+}
+
+/// A session whose processed upgrade registered a staged successor and has
+/// not finished its run yet.
+async fn staged_upgrade_successor(
+    fixture: &HlsDeliveryFixture,
+    session: &str,
+    route: &MediaSessionRoute,
+) -> (
+    Box<super::processed_upgrade::UpgradeIntent>,
+    super::processed_upgrade::UpgradeRun,
+    String,
+) {
+    let (intent, run, _) = upgrade_after_playing_to(fixture, session, route, 40_000).await;
+    let (preparation, _, _) = registered_preparation(fixture, session, route).await;
+    super::preparation::mark_test_preparation_processed_upgrade(&preparation.incarnation_id);
+    (intent, run, preparation.incarnation_id)
+}
+
+/// The client may never have been offered a successor the server takes back,
+/// so only the server can end the "preparing" stage it reported.
+#[tokio::test]
+async fn a_staged_upgrade_the_server_takes_back_is_reported_as_declined() {
+    use super::processed_upgrade::{cancel_for_session, enhancement_status, finish_upgrade_run};
+    let dir = crate::test_tempdir().expect("state dir");
+    let playback = unique_playback_id("staged-upgrade-withdrawn");
+    let (fixture, session, route) = staging_fixture_for_playback(dir.path(), &playback).await;
+    let (intent, run, _) = staged_upgrade_successor(&fixture, &session, &route).await;
+    assert_eq!(finish_upgrade_run(intent, run, "staged"), "staged");
+    assert!(
+        enhancement_status(&session, &route.incarnation_id).is_none(),
+        "a staged successor is the prepare action's to report"
+    );
+    super::preparation::cancel_preparations_for_incumbent_wait(&playback, None);
+    let status = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(status) = enhancement_status(&session, &route.incarnation_id) {
+                return status;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the withdrawn upgrade is reported");
+    assert_eq!(status.stage, "declined");
+    assert_eq!(status.reason_code.as_deref(), Some("declined"));
+    assert!(status
+        .reason
+        .as_deref()
+        .is_some_and(|reason| reason.contains("current stream was waiting for video")));
+    assert!(enhancement_status(&session, "another-generation").is_none());
+    cancel_for_session(&session);
+}
+
+/// The same withdrawal landing before the run records that it staged.
+#[tokio::test]
+async fn a_successor_taken_back_before_its_run_finishes_is_still_declined() {
+    use super::processed_upgrade::{cancel_for_session, enhancement_status, finish_upgrade_run};
+    let dir = crate::test_tempdir().expect("state dir");
+    let playback = unique_playback_id("staged-upgrade-withdrawn-early");
+    let (fixture, session, route) = staging_fixture_for_playback(dir.path(), &playback).await;
+    let (intent, run, staged) = staged_upgrade_successor(&fixture, &session, &route).await;
+    let active = super::preparation::take_active_preparation(&staged).expect("staged successor");
+    super::preparation::settle_cancelled_preparation(active, "prepared successor expired").await;
+    finish_upgrade_run(intent, run, "staged");
+    let status = enhancement_status(&session, &route.incarnation_id).expect("declined");
+    assert_eq!(status.stage, "declined");
+    assert!(status
+        .reason
+        .is_some_and(|reason| reason.contains("withdrawn")));
+    cancel_for_session(&session);
+}
+
+/// Neither an earlier attempt's late settlement nor the session's own release
+/// declines the upgrade.
+#[tokio::test]
+async fn only_the_upgrades_current_successor_can_decline_it() {
+    use super::processed_upgrade::{cancel_for_session, enhancement_status, finish_upgrade_run};
+    let dir = crate::test_tempdir().expect("state dir");
+    let playback = unique_playback_id("staged-upgrade-unrelated");
+    let (fixture, session, route) = staging_fixture_for_playback(dir.path(), &playback).await;
+    let (intent, run, staged) = staged_upgrade_successor(&fixture, &session, &route).await;
+    finish_upgrade_run(intent, run, "staged");
+    super::processed_upgrade::report_withdrawn_successor(
+        &route.incarnation_id,
+        "prepared successor expired",
+    );
+    assert!(
+        enhancement_status(&session, &route.incarnation_id).is_none(),
+        "the successor registered now is still staged"
+    );
+    cancel_for_session(&session);
+    let active = super::preparation::take_active_preparation(&staged).expect("staged successor");
+    super::preparation::settle_cancelled_preparation(active, "incumbent released before commit")
+        .await;
+    assert!(enhancement_status(&session, &route.incarnation_id).is_none());
+}
+
+/// The control exchange itself aborts a staged successor whose durable row no
+/// longer passes its checks, before any client was offered it.
+#[tokio::test]
+async fn a_staged_upgrade_that_fails_its_own_checks_is_reported_as_declined() {
+    let dir = crate::test_tempdir().expect("state dir");
+    let playback = unique_playback_id("staged-upgrade-invalid");
+    let (fixture, session, route) = staging_fixture_for_playback(dir.path(), &playback).await;
+    let (intent, run, mut control) =
+        upgrade_after_playing_to(&fixture, &session, &route, 40_000).await;
+    let executor = preparation_executor(&fixture, &session, &route).await;
+    let mut preparation = preparation_row(&fixture, &route, &uuid::Uuid::new_v4().to_string());
+    preparation.response_json = "{}".into();
+    assert!(executor.stage(&preparation).await.expect("stage the row"));
+    register_test_preparation(
+        fixture.state.clone(),
+        executor,
+        preparation.clone(),
+        PreparationPurpose::SelectionChange,
+    );
+    super::preparation::mark_test_preparation_processed_upgrade(&preparation.incarnation_id);
+    super::processed_upgrade::finish_upgrade_run(intent, run, "staged");
+    pace_control_exchanges().await;
+    control.sequence += 1;
+    control.supported_actions = Some(vec![
+        crate::playback_control::PREPARE_REPLACEMENT_ACTION.to_owned(),
+    ]);
+    accepted_exchange(&fixture, &route, &control).await;
+    assert!(active_preparation(&preparation.incarnation_id).is_none());
+    let status =
+        super::processed_upgrade::enhancement_status(&session, &route.incarnation_id)
+            .expect("the aborted upgrade is reported");
+    assert_eq!(status.stage, "declined");
+    super::processed_upgrade::cancel_for_session(&session);
+}
+
+/// Staging with a processing delivery registers the successor as an upgrade's;
+/// without that mark every staged upgrade would read as withdrawn.
+#[tokio::test]
+async fn staging_a_processing_delivery_registers_an_upgrade_successor() {
+    use super::preparation::{AcceptedAsk, StagedProcessingDelivery, StagedSuccessorIds};
+    let dir = crate::test_tempdir().expect("state dir");
+    let playback = unique_playback_id("staged-upgrade-mark");
+    let (fixture, session, route) = staging_fixture_for_playback(dir.path(), &playback).await;
+    let (intent, run, _) = upgrade_after_playing_to(&fixture, &session, &route, 30_000).await;
+    let source = staging_source(&fixture).await;
+    let predecessor: RemoteStartRequest =
+        serde_json::from_str(&route.recipe_json).expect("predecessor recipe");
+    let staging = super::preparation::stage_prepared_successor_with_delivery_as(
+        &fixture.state,
+        &session,
+        &route,
+        &predecessor,
+        &intent.request,
+        Some(&source),
+        &fixture.state.node_id,
+        PreparationPurpose::SelectionChange,
+        AcceptedAsk {
+            platform: None,
+            prepared_proof: None,
+            film_time_ms: 30_000,
+            desired_digest: None,
+            planning_cancellation: None,
+            planning_registration: None,
+            quality_intent: None,
+        },
+        true,
+        StagedSuccessorIds::mint(),
+        Some(StagedProcessingDelivery {
+            dolby_vision_profile: None,
+            fel: None,
+            may_wait_for_private_runway: false,
+        }),
+        None,
+    );
+    let registered = async {
+        while !super::preparation::upgrade_successor_registered(&route.incarnation_id) {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = registered => {}
+        outcome = staging => panic!("staging ended unregistered: {outcome:?}"),
+    }
+    super::processed_upgrade::cancel_for_session(&session);
+    drop(run);
 }

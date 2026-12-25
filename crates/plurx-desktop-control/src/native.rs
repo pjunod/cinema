@@ -260,9 +260,7 @@ fn settle_unfinished_in(
     if j.phase == Phase::Restoring {
         let unchanged = crate::transaction::restores_unchanged(old, &j);
         let apps = apps?;
-        if unchanged {
-            crate::transaction::verify_unchanged(old, &store, &j)?;
-        } else {
+        if !unchanged {
             verify_promoted_installation_at(old, &store, &j, &apps.join("Plurx Server.app"))?;
         }
         if launching()? {
@@ -271,17 +269,14 @@ fn settle_unfinished_in(
                 "the previous candidate is still launching; retry the install",
             ));
         }
+        if unchanged {
+            // The bootstrap carries the start intent itself.
+            store.settle_unchanged(old, true)?;
+            return Ok(crate::transaction::wants_running(&j));
+        }
         // An older journal with no recorded start request carries no intent.
-        let wanted_running = if unchanged {
-            j.initial_running && j.operation != crate::protocol::Operation::Stop
-        } else {
-            restore_running(&store, &j)?.unwrap_or(false)
-        };
-        j.transition(if unchanged {
-            crate::transaction::unchanged_outcome(&j)
-        } else {
-            Phase::Committed
-        })?;
+        let wanted_running = restore_running(&store, &j)?.unwrap_or(false);
+        j.transition(Phase::Committed)?;
         j.start_permit_expires = None;
         let handover = "installed files verified; a later operation took over its daemon start";
         j.detail = Some(match j.detail.take() {
