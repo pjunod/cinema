@@ -145,10 +145,15 @@ BUILD_SPECS = {
     # two Apple test targets (one folder entry each, read by the shared binge
     # contract tests); it joins APPLE_EXTERNAL_INPUTS. No script, flag or
     # package changes.
+    # The Apple UI redesign gives plurx-iOSUITests the whole in-tree
+    # UITests/Fixtures folder as its resource (was navigation.mp4 alone), so
+    # the phone Live TV journey can serve the bundled live stream that
+    # plurx-tvOSUITests already carries. No script, flag, package or outside
+    # path changes.
     # On-device captions bundle one fixed speech clip, the self-test input,
     # from crates/plurxd-media-core into both app targets as a resource; it
     # joins APPLE_EXTERNAL_INPUTS. No script, flag or package changes.
-    'clients/apple/project.yml': 'd050e461744378ec9b9854a7c71e243cbb7e2ba1be54d098905f9fd68f1c5969',
+    'clients/apple/project.yml': '662a75560f20e9b2edc8075b5828bafed079c54508165151792f65b0075fdcf0',
     'validation/apple_simulator_runtime.py': '76b4169a6c3dab2dbf32c28ee5f765f0c0b09a24ca9d83abce5cfa2e7ec95a32',
     'scripts/apple-tv-navigation-test': 'c758a25eb73a8991508d5ed165e615dd12c49b5e8edbb990f97826ddc1dc0b4e',
     'clients/server-tray/macos/Package.swift': '8e5ac76e4b9bece61bd85f3f92ecdceca2482bd99cfbd23bbdf4e0b6dee0c322',
@@ -201,7 +206,7 @@ def ci_producer(commit, current):
 # The reviewed input closure is unchanged by the generated positive integer
 # build counter. Actual input fingerprints and case compatibility still use
 # complete Git blobs, so this does not transfer passes between build numbers.
-APPLE_PROJECT_SHAPE = "2df14d2c782da94b7abc15bc3d2574b0fa9d5a4e4126a165d2439f807df6b09b"
+APPLE_PROJECT_SHAPE = "a3ab5a56842b915f0754d18cd7e38e11d0ea9ce842f29b47cc1ed50c5dca25dd"
 APPLE_BUILD_COUNTER = re.compile(rb'(?m)^(    CURRENT_PROJECT_VERSION: ")[1-9][0-9]*(")$')
 
 
@@ -735,8 +740,9 @@ CASE_PRE_TIMEOUT_RUNNER_SHA256 = '834944f7ee9e7d235a921a604b4bb150e158b3ca4c169b
 # Reviewed required-journey addition: Playback info topics, paging and Back
 # keep native focus. Selection, parsing and simulator are unchanged; the
 # Makefile pin already separates receipts from before this runner.
-# The hold menu, Top Shelf and title logo journeys are the same kind of addition.
-CASE_RUNNER_SHA256 = '1b3d9226c7f42527aac35995cd09b9780d0c5c49610d6be7d384077e13e9c574'
+# The hold menu, Top Shelf, title logo and Live TV picture size journeys are
+# the same kind of addition.
+CASE_RUNNER_SHA256 = '36f196e4b7cab2cd74b70ccea856f1d54ab0234a133fa5d4234fa68c258597f1'
 CASE_TIMEOUT_TRANSCRIPT_SHA256 = '9f7e17957a8f0166093a3a95b55c6007b527e165754effee92d93b20c52f6ef7'
 CASE_TRANSCRIPT_SHA256 = '31e86fd3fcf09375c4b49c7b9de0fed02ab63ec2b68e4516d8cf98e619bb5aff'
 # PR #2449 changes the tvOS journey target's help marker, without changing

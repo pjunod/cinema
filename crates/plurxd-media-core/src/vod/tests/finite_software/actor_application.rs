@@ -11,8 +11,8 @@ async fn original_application_lease_waits_for_last_actor_snapshot_before_same_ro
     let runtime = &fixture.runtime;
     let baseline = runtime.accounting().expect("original baseline accounting");
     let deadline = Instant::now() + Duration::from_secs(90);
-    let epoch = runtime
-        .refresh_admission_capacity(deadline)
+    let (epoch, sample) = runtime
+        .refresh_admission_capacity_held(deadline)
         .await
         .expect("actual admission capacity");
     let capacity = runtime.accounting().expect("observed capacity").capacity;
@@ -38,6 +38,7 @@ async fn original_application_lease_waits_for_last_actor_snapshot_before_same_ro
     let owner = runtime
         .prepare_software_vod(request, deadline)
         .expect("actual original never-entered R owner");
+    drop(sample);
     let held = runtime.accounting().expect("accepted original role").used;
     assert_ne!(held, baseline.used, "fixture failed to hold an actual R");
     let application = owner
@@ -126,8 +127,8 @@ async fn original_actor_fixture() -> OriginalActorFixture {
     let runtime = &fixture.runtime;
     let baseline = runtime.accounting().expect("original baseline").used;
     let deadline = Instant::now() + Duration::from_secs(90);
-    let epoch = runtime
-        .refresh_admission_capacity(deadline)
+    let (epoch, sample) = runtime
+        .refresh_admission_capacity_held(deadline)
         .await
         .expect("actual capacity");
     let (mut request, _finalized_threads) = finite_profile::compile(
@@ -152,6 +153,7 @@ async fn original_actor_fixture() -> OriginalActorFixture {
     let owner = runtime
         .prepare_software_vod(request, deadline)
         .expect("original never-entered R");
+    drop(sample);
     let application = owner
         .take_application_lease(application_bytes)
         .expect("SAME original application lease");

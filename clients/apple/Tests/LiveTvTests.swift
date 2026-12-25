@@ -854,7 +854,7 @@ final class LiveTvTests: XCTestCase {
         // Sharing.
         let sharing = try Self.appleSource("SharedSharingSettingsView.swift")
         XCTAssertTrue(sharing.contains("SharedSharingEnableSection()"))
-        XCTAssertTrue(sharing.contains("Toggle(\"Enable Shared libraries\""))
+        XCTAssertTrue(sharing.contains("Toggle(\"Shared libraries\""))
         XCTAssertTrue(sharing.contains("SettingsDisclosure(\"Details\")"))
         XCTAssertFalse(sharing.contains("Developer"))
         // No client toggle for server behaviour that is now always on.
@@ -1553,7 +1553,7 @@ final class LiveTvTests: XCTestCase {
         //    copies are gated off while it is up.
         let cover = source
             .components(separatedBy: ".fullScreenCover(isPresented: $fullscreen, onDismiss: {")[1]
-            .components(separatedBy: "#if os(iOS)")[0]
+            .components(separatedBy: ".sheet(item: rootProgrammeDetail,")[0]
         for sheet in ["coverSheet($showingLayout)", "coverSheet($showingMore)"] {
             XCTAssertTrue(cover.contains(".sheet(isPresented: \(sheet),\n                       onDismiss: { returnFocusToCoverSheetOpener() })"),
                           "\(sheet) returns focus from onDismiss, after the sheet has gone")
@@ -2680,10 +2680,10 @@ final class LiveTvTests: XCTestCase {
         let source = try String(
             contentsOf: testsDirectory.appendingPathComponent("../Sources/LiveTvView.swift").standardizedFileURL,
             encoding: .utf8)
-        // The mutually exclusive iOS inline, iPad tablet watch panel
-        // (298eced8e), tvOS browse-picture, and fullscreen sites all hand the
-        // element to AVKit.
-        XCTAssertEqual(source.components(separatedBy: "allowsPictureInPicture: true").count - 1, 4,
+        // The mutually exclusive iPhone full-width and Small pictures, iPad
+        // picture (298eced8e), tvOS browse-picture, and fullscreen sites all
+        // hand the element to AVKit.
+        XCTAssertEqual(source.components(separatedBy: "allowsPictureInPicture: true").count - 1, 5,
                        "every live picture surface must allow picture-in-picture")
         XCTAssertFalse(source.contains("allowsPictureInPicture: false"))
         // Entering PiP backgrounds the app. Stopping on that would kill the one

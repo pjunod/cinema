@@ -751,6 +751,11 @@ mod tests {
         all.insert(0, first);
     }
 
+    fn scales_of(timescales: &[(u32, u32)], id: u32) -> u32 {
+        let found = timescales.iter().find(|(track, _)| *track == id);
+        found.expect("track").1
+    }
+
     fn timescales(init: &Init) -> Vec<(u32, u32)> {
         let mut all: Vec<_> = init.tracks.iter().map(|t| (t.id, t.timescale)).collect();
         all.push((EXTRA, init.video().expect("video").timescale));
@@ -834,6 +839,79 @@ mod tests {
                         "{count} pictures of lead-in, track {}",
                         track.track_id
                     );
+                }
+            }
+        }
+    }
+
+    /// A landing GOP shorter than the sound's lag is written together with the
+    /// next one. The fold keeps them in one fragment, and the cut that restores
+    /// one fragment per GOP leaves every picture with its own RPU.
+    #[test]
+    fn a_merged_landing_is_folded_and_still_separates_into_its_gops() {
+        let (init, original) = joined();
+        let video = init.video().expect("video").id;
+        let scales = timescales(&init);
+        let first = pictures(&original[0], video);
+        let gop: u64 = first.iter().map(|picture| u64::from(picture.1)).sum();
+        for (count, rebased) in [(0, false), (24, false), (24, true)] {
+            let seeked = split(&record(false), |all| {
+                all.truncate(1);
+                let of = |id: u32| scales_of(&scales, id);
+                for (id, base, samples) in &mut all[0] {
+                    if *id == video || *id == EXTRA {
+                        // The same GOP again: its first sample is a keyframe.
+                        samples.extend_from_within(..);
+                    } else {
+                        // The sound arrives only during the second GOP.
+                        *base += gop * u64::from(of(*id)) / u64::from(of(EXTRA));
+                    }
+                }
+                if count > 0 && rebased {
+                    lead_in(all, count, &scales);
+                } else if count > 0 {
+                    let metadata = all[0].iter().find(|(id, ..)| *id == EXTRA);
+                    let filler = metadata.expect("metadata").2[0].clone();
+                    let lead = u64::from(count * filler.0.duration);
+                    for (id, base, _) in &mut all[0] {
+                        *base += lead * u64::from(of(*id)) / u64::from(of(EXTRA));
+                    }
+                    all.insert(0, vec![(EXTRA, 0, vec![filler; count as usize])]);
+                }
+            });
+            let case = format!("{count} pictures of lead-in, rebased {rebased}");
+            let (init, mut fragments) = units(&seeked).expect("folded");
+            assert_eq!(fragments.len(), 1, "{case}");
+            let folded = fragments.remove(0);
+            let pieces =
+                super::super::split_merged_gops(folded, &init.tracks, video).expect("separated");
+            assert_eq!(pieces.len(), 2, "{case}");
+            for (piece, start) in pieces.iter().zip([0, i128::from(gop)]) {
+                let mut expected = first.clone();
+                for picture in &mut expected {
+                    picture.0 += start;
+                }
+                assert_eq!(pictures(piece, video), expected, "{case}");
+            }
+            for track in original[0].tracks.iter().filter(|t| t.track_id != video) {
+                assert!(pieces[0].track(track.track_id).is_none(), "{case}");
+                let sound = |fragment: &Fragment| -> Vec<_> {
+                    let samples = pictures(fragment, track.track_id).into_iter();
+                    samples.map(|sample| (sample.0, sample.4)).collect()
+                };
+                let shift = i128::from(gop) * i128::from(scales_of(&scales, track.track_id))
+                    / i128::from(scales_of(&scales, EXTRA));
+                let (served, expected) = (sound(&pieces[1]), sound(&original[0]));
+                assert_eq!(served.len(), expected.len(), "{case}");
+                for (at, (served, expected)) in served.iter().zip(&expected).enumerate() {
+                    assert_eq!(served.1, expected.1, "{case}");
+                    // A rebased muxer starts the first sound sample at zero.
+                    let start = if rebased && at == 0 {
+                        0
+                    } else {
+                        expected.0 + shift
+                    };
+                    assert_eq!(served.0, start, "{case}, sound sample {at}");
                 }
             }
         }
