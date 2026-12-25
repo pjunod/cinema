@@ -86,7 +86,6 @@ MOUNTS = {
     for suffix, options in (("", ""), ("-long-cache", "actimeo=600,"))
 }
 EINVAL = 22
-FAILURES = (AssertionError, subprocess.SubprocessError, KeyError, ValueError, OSError)
 NEWER = b"a newer film that somebody put there"
 NOT_COVERED = (
     "a node that runs on the server and uses its disk directly",
@@ -297,9 +296,9 @@ class Client:
         source, target = shlex.quote(f"{address}:{server['export']}"), shlex.quote(self.mount)
         self.host.run(f"mkdir -p {target} && mount -t nfs -o {shlex.quote(options)} {source} {target}", root=True)
 
-    def detach(self):
+    def detach(self, force=False):
         if not self.lab.simulate:
-            self.here("unmount", self.mount, *self.sources, root=True)
+            self.here("unmount", *(["--force"] if force else []), self.mount, *self.sources, root=True)
 
     def path(self, folder):
         return folder if self.lab.simulate else self.mount + folder[len(self.lab.export):]
@@ -415,8 +414,9 @@ class Lab:
             client.attach(options)
 
     def after_failure(self):
-        """A failed case can leave clients running, frozen ones too, and a mount
-        through its proxy. End them, or they keep the mount busy, and mount again."""
+        """A case that ended early can leave clients running, frozen ones too, and
+        a mount through its proxy. End them, or they keep the mount busy, and
+        mount again; by force, as the proxy no longer answers."""
         if not self.simulate:
             for client in self.clients:
                 client.here("stop", client.driver, client.script)
@@ -424,6 +424,8 @@ class Lab:
             action.process.kill()
             action.process.communicate(timeout=60)
         self.running.clear()
+        for client in self.clients:
+            client.detach(force=True)
         self.mount(self.options)
 
     def restart_server(self):
@@ -487,7 +489,10 @@ def one_tick(lab, films):
 
     def watch(name, rounds, renew):
         film = films(name)
-        running = client.start("watch", film.folder, milliseconds=rounds * 220 + 10_000, renew=renew)
+        # It ends once it has the last name. The time is only for when that is
+        # missed, so it can be far more than the rounds take.
+        running = client.start("watch", film.folder, milliseconds=rounds * 1000 + 30_000, renew=renew,
+                               last=f"tick-{rounds - 1}-b")
         running.expect("watching")
         command = f"python3 -I {shlex.quote(lab.script)} ticks {shlex.quote(film.folder)} {rounds}"
         made = json.loads(lab.server.run(command, root=not lab.simulate))
@@ -633,6 +638,38 @@ def frozen(lab, films):
         every_step(run)
 
 
+def parked_over(lab, films):
+    """The second client has seen every name. Then the first parks the film and
+    links the new one at its name, without a new time on the library, and dies.
+    The old film lives on under its parked name, and the second client goes on.
+    In `killed` and `frozen` this can happen as well, but nothing there shows
+    that the time stayed the same."""
+    first, second = lab.clients
+    times = f"python3 -I {shlex.quote(lab.script)} times"
+    proven = 0
+    for number in range(40):
+        film = films(f"parked-over-{number}")
+        # From just before the film is parked, to just after the link.
+        running = first.start("publish", film.folder, step=2, interrupt="stop", then_kill=4)
+        stopped = running.expect("at_step")
+        folder = shlex.quote(film.folder)
+        before = lab.server.run(f"{times} --new-second {folder}", root=not lab.simulate)
+        second.look(film.folder)
+        running.resume(stopped["pid"])
+        running.expect("killed_after")
+        require(running.read() is None, "the first client was not killed")
+        running.end()
+        after = lab.server.run(f"{times} {folder}", root=not lab.simulate)
+        files = film.check("a film was linked over a parked one")
+        require(files["movie.mkv"]["sha256"] == film.replacement, "the new film is not at the path")
+        proven += before == after
+        film.finish(second, "a film was linked over a parked one")
+        if proven >= 3:
+            print(f"    {proven} of {number + 1} times without a new time on the library")
+            return
+    raise NotProven(f"only {proven} times without a new time on the library")
+
+
 def cleanup(lab, films):
     """Both clients clean up at once, with and without the kept original."""
     first, second = lab.clients
@@ -751,7 +788,8 @@ def lost_replies(lab, films):
                 proxy.stdin.close()
                 said = proxy.stdout.read().split()
                 proxy.wait(timeout=60)
-                first.detach()
+                # Still there after a failure, and nobody answers it any more.
+                first.detach(force=True)
                 first.attach(lab.options)
             print(f"    {operation} {number}: {said} {answer}")
             film.finish(second, f"a lost reply to {operation} {number}", may_roll_back=True)
@@ -832,7 +870,7 @@ def restarts(lab, films):
 
 CASES = {
     "refusal": refusal, "listings": listings, "one-tick": one_tick, "link-held": link_held,
-    "link-counts": link_counts, "records": records, "killed": killed, "frozen": frozen,
+    "link-counts": link_counts, "records": records, "killed": killed, "frozen": frozen, "parked-over": parked_over,
     "cleanup": cleanup, "library-name-removed": library_name_removed, "deleted": deleted,
     "lost-replies": lost_replies, "silly-renames": silly_renames, "other-owner": other_owner,
     "restarts": restarts,
@@ -847,8 +885,8 @@ def run_case(lab, mount, name):
         return "skipped", str(why)
     except NotProven as why:
         return "not proven", str(why)
-    except FAILURES as error:
-        return "failed", str(error) or repr(error)
+    except Exception as error:
+        return "failed", str(error) if isinstance(error, AssertionError) and str(error) else repr(error)
 
 
 def summary(results, simulate=False):
@@ -867,10 +905,10 @@ def summary(results, simulate=False):
 
 def run_mount(lab, mount, names, results):
     """Every case on one way of mounting. If that cannot be mounted, or not
-    again after a failed case, what is left of its cases has failed."""
+    again after a case that ended early, what is left of its cases has failed."""
     try:
         lab.mount(MOUNTS[mount])
-    except FAILURES as error:
+    except Exception as error:
         print(f"{mount}\n    failed to mount: {error}", flush=True)
         results.update({(mount, name): "failed" for name in names})
         return
@@ -881,10 +919,10 @@ def run_mount(lab, mount, names, results):
         outcome, why = run_case(lab, mount, name)
         results[mount, name] = outcome
         print(f"    {outcome} in {time.monotonic() - started:.0f} s{why and ': ' + why}", flush=True)
-        if outcome == "failed":
+        if outcome in ("failed", "not proven"):
             try:
                 lab.after_failure()
-            except FAILURES as error:
+            except Exception as error:
                 print(f"    the rest of {mount} failed, as it cannot be mounted again: {error}", flush=True)
                 results.update({(mount, name): "failed" for name in names[number + 1:]})
                 return
@@ -903,13 +941,14 @@ def run_lab(arguments):
         try:
             lab.remove(keep)
             removed = True
-        except FAILURES as error:
+        except Exception as error:
             removed = False
             print(f"NOT REMOVED, use cleanup: {error}", flush=True)
-    code, text = summary(results, lab.simulate)
-    print(text)
-    if keep:
-        print(f"The films stay in {lab.root} on the server.")
+        # Also if the run was interrupted.
+        code, text = summary(results, lab.simulate)
+        print(text)
+        if keep:
+            print(f"The films stay in {lab.root} on the server.")
     return code if removed else 1
 
 
@@ -995,6 +1034,15 @@ def make_ticks(folder, rounds):
         made.append({"same_time": facts[0] == facts[1]})
         time.sleep(0.1)
     return {"granularity_ns": granularity, "rounds": made}
+
+
+def times_of(folder, new_second=False):
+    """The times of a folder; if asked, new ones from the start of a second."""
+    if new_second:
+        time.sleep(1.01 - time.time() % 1)
+        os.utime(folder)
+    facts = os.stat(folder)
+    return [facts.st_mtime_ns, facts.st_ctime_ns]
 
 
 def files_below(folder):
@@ -1136,6 +1184,7 @@ def main(arguments=None):
 
     part("files", "folder")
     part("ticks", "folder", "rounds", rounds={"type": int})
+    part("times", "folder").add_argument("--new-second", action="store_true")
     part("check-client", "target", "driver", "script")
     part("check-mount", "target")
     part("unmount", "target", "sources", sources={"nargs": "+"}).add_argument("--force", action="store_true")
@@ -1152,6 +1201,8 @@ def main(arguments=None):
         print(json.dumps(files_below(given.folder)))
     elif given.action == "ticks":
         print(json.dumps(make_ticks(given.folder, given.rounds)))
+    elif given.action == "times":
+        print(json.dumps(times_of(given.folder, given.new_second)))
     elif given.action == "check-client":
         check_mount_directory(given.target)
         found = our_processes(given.driver, given.script)

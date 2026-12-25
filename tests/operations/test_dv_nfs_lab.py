@@ -309,10 +309,65 @@ class NfsLabTests(unittest.TestCase):
         code, said, lab = self.run_with(cases, **{"mount.side_effect": [busy, None]})
         self.assertEqual((code, said.count("passed in")), (1, 2))
         self.assertIn("  failed: 4: v3 one, v3 two, v3 three, v3-long-cache one", said)
+        # Whatever goes wrong in a case, and also if it proved nothing.
+        def breaks(*_):
+            raise IndexError("list index out of range")
+
+        def proves_nothing(*_):
+            raise LAB.NotProven("never happened")
+
+        for case, outcome, expected in ((breaks, "failed", 1), (proves_nothing, "not proven", 2)):
+            code, said, lab = self.run_with({"one": case, "two": cases["two"]})
+            self.assertEqual((code, said.count("passed in"), lab.after_failure.call_count), (expected, 2, 2))
+            self.assertIn(f"  {outcome}: 2: v3 one, v3-long-cache one", said)
         passes = {"two": cases["two"]}
         code, said, lab = self.run_with(passes, **{"remove.side_effect": busy})
         self.assertEqual(code, 1)
         self.assertIn("Summary", said)
+
+    def test_an_interrupted_run_still_says_what_it_did(self):
+        def interrupts(*_):
+            raise KeyboardInterrupt
+
+        with redirect_stdout(io.StringIO()) as said, self.assertRaises(KeyboardInterrupt), \
+                patch.object(LAB, "Lab", return_value=Mock(simulate=False)), \
+                patch.object(LAB, "CASES", {"one": lambda *_: None, "two": interrupts}):
+            LAB.run_lab(Mock(lab=EXAMPLE, mount=["v3"], only=None, keep=False))
+        self.assertIn("  passed: 1", said.getvalue())
+
+    def test_a_mount_whose_proxy_is_dead_is_taken_away_by_force(self):
+        lab = LAB.Lab(LAB.read_lab(EXAMPLE))
+        first = lab.clients[0]
+        first.host = LAB.Host(["sh", "-c"])
+        calls = []
+        proxy = Mock(stdout=Mock(readline=Mock(return_value="ready"), read=Mock(return_value="lost")))
+        with patch.object(LAB.subprocess, "Popen", return_value=proxy), \
+                patch.object(first, "here", lambda *words, **_: calls.append(words)), \
+                patch.object(first, "attach"), patch.object(first, "do", side_effect=AssertionError("failed")), \
+                self.assertRaises(AssertionError):
+            LAB.lost_replies(lab, Mock())
+        self.assertEqual([words[:2] for words in calls], [("unmount", first.mount), ("unmount", "--force")])
+
+    def test_a_film_linked_over_a_parked_one_must_not_change_the_time(self):
+        def run(times):
+            film = Mock(folder="/f", replacement="new")
+            film.check.return_value = {"movie.mkv": {"sha256": "new"}}
+            running = Mock(expect=Mock(return_value={"pid": 1}), read=Mock(return_value=None))
+            lab = Mock(clients=(Mock(start=Mock(return_value=running)), Mock()), script="/s.py")
+            lab.server.run.side_effect = times
+            with redirect_stdout(io.StringIO()):
+                LAB.parked_over(lab, lambda _: film)
+            return film.finish.call_count
+
+        self.assertEqual(run(["1", "2"] + ["1", "1"] * 3), 4)
+        with self.assertRaises(LAB.NotProven):
+            run(["1", "2"] * 40)
+
+    def test_a_folder_gets_the_time_of_a_new_second(self):
+        with tempfile.TemporaryDirectory() as directory:
+            mtime, _ = LAB.times_of(directory, new_second=True)
+            self.assertLess(mtime % 10**9, 5 * 10**8)
+            self.assertEqual(LAB.times_of(directory)[0], mtime)
 
     def test_a_failed_case_leaves_no_client_running(self):
         lab = LAB.Lab(LAB.read_lab(EXAMPLE))
@@ -330,6 +385,8 @@ class NfsLabTests(unittest.TestCase):
             lab.after_failure()
             self.assertIsNotNone(action.process.poll())
             mount.assert_called_once()
+        for client in lab.clients:
+            client.detach.assert_called_once_with(force=True)
         self.assertEqual(lab.running, [])
         self.assertEqual([words[0] for words in calls], ["stop", "stop"])
 
