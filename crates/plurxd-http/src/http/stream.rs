@@ -3976,8 +3976,8 @@ async fn remux(spec: RemuxSpec<'_>) -> Result<Response, ApiError> {
     // This playback's A/V sync correction (positive = audio later). Copied audio
     // keeps the second `-itsoffset`'d input of the same file — copy moves
     // packets and filters need frames, so there is no other way in — with
-    // the same input-seek so resume stays aligned (make_zero below shifts
-    // all streams by one shared amount, preserving the correction). Audio
+    // the same input-seek so resume stays aligned (`progressive_mux_args`
+    // moves all streams by one shared amount, if any). Audio
     // that is being transcoded anyway takes the correction as a filter on
     // the one input instead of a second demuxer reading the whole source
     // again (review §3.4).
@@ -4051,27 +4051,15 @@ async fn remux(spec: RemuxSpec<'_>) -> Result<Response, ApiError> {
         );
     }
     // Fragmented MP4 so it streams without a seekable output.
-    // `-avoid_negative_ts make_zero` normalizes the first timestamp to zero: a
-    // source container that starts at a non-zero (or negative) PTS — very common
-    // in MKV remuxes — otherwise yields a first fragment with a non-zero
-    // baseMediaDecodeTime that some browsers sit on forever (gray screen, no
-    // error). Harmless when the input already starts at zero.
     // `delay_moov` holds the init moov until the first packet, so codecs whose
     // sample entry needs a packet peek — AC-3/E-AC-3 copy especially — don't
     // fail with "cannot write moov atom before AC3 packets". Harmless for
     // AAC/H.264 (verified: ftyp+moov still lead the stream).
-    args.extend(
-        [
-            "-avoid_negative_ts",
-            "make_zero",
-            "-movflags",
-            "frag_keyframe+empty_moov+default_base_moof+delay_moov",
-            "-f",
-            "mp4",
-            "pipe:1",
-        ]
-        .map(str::to_owned),
-    );
+    args.extend(progressive_mux_args(start).map(str::to_owned));
+    args.push("pipe:1".to_owned());
+    if let Some(start) = start.filter(|start| *start > 0.0) {
+        plurx_core::transcode::start_seek_within_film(&mut args, start);
+    }
 
     #[cfg(windows)]
     let descriptors = crate::producer_spawn::Descriptors::default()
@@ -4176,7 +4164,7 @@ async fn remux(spec: RemuxSpec<'_>) -> Result<Response, ApiError> {
 
     // Probe after the remux starts opening the source, matching the HLS copy
     // path: the work overlaps instead of adding its full latency to startup.
-    // `make_zero` makes the earliest packet local time zero, so the requested
+    // After a seek the earliest packet is local time zero, so the requested
     // seek is not an accurate source-time origin for copied video.
     let start_seconds = start.unwrap_or(0.0).max(0.0);
     let origin_file = {
@@ -4267,6 +4255,33 @@ async fn remux(spec: RemuxSpec<'_>) -> Result<Response, ApiError> {
     #[cfg(target_os = "linux")]
     let response = protect_body(response, protection);
     Ok(response)
+}
+
+/// The muxer options of a progressive copy, which also decide where its zero is.
+///
+/// From the start of the film, its zero is the film's. FFmpeg has already
+/// taken the container's start time off, and whatever still lies before zero
+/// is not shown: B-frame decode times, AAC priming, sound a correction moves
+/// ahead of the film. The edit lists say so, and players honour them. Shifting
+/// those packets to zero instead showed the whole film that much late.
+///
+/// After a seek the zero is the earliest packet, whose source time the
+/// response names in [`MEDIA_ORIGIN_MS_HEADER`]. That packet is never from
+/// before the film (`transcode::start_seek_within_film`).
+fn progressive_mux_args(start: Option<f64>) -> [&'static str; 6] {
+    let negative_ts = if start.is_some_and(|start| start > 0.0) {
+        "make_zero"
+    } else {
+        "disabled"
+    };
+    [
+        "-avoid_negative_ts",
+        negative_ts,
+        "-movflags",
+        "frag_keyframe+empty_moov+default_base_moof+delay_moov",
+        "-f",
+        "mp4",
+    ]
 }
 
 fn progressive_audio_args(transcode_audio: bool) -> &'static [&'static str] {

@@ -3369,10 +3369,20 @@ pub fn rolling_copy_film_zero_seconds(source: &MediaFile, start_seconds: f64) ->
 /// Its fragments start at zero whatever the output offset is, which it writes
 /// as an edit list that hls.js does not read. The nested MP4 muxer needs the
 /// pipe's options for the offset to reach the fragments.
+///
+/// No segmenter follows it to hold a late first picture from film zero
+/// (`fmp4::Segmenter::placing_film_zero`), so the first packet is moved there
+/// instead. The muxer gives it the time up to the second. Nor does anything
+/// drop the sound a correction moved ahead of the film, so the command does.
 pub fn place_hls_film_zero(args: &mut Vec<String>, seconds: u32) {
+    const HOLD: &str =
+        "setts=pts='if(eq(N,0),min(PTS,0),PTS)':dts='if(eq(N,0),DTS-max(PTS,0),DTS)'";
+    const DROP: &str = "noise=drop='lt(pts*tb,-0.1)'";
     const TIMELINE: &str =
         "avoid_negative_ts=make_non_negative:movflags=+frag_discont:use_editlist=0";
     place_film_zero(args, seconds);
+    append_bitstream_filter(args, "-bsf:v", HOLD);
+    append_bitstream_filter(args, "-bsf:a", DROP);
     // A repeated option replaces the first, so join the one TrueHD sets.
     if let Some(at) = args.iter().position(|arg| arg == "-hls_segment_options") {
         args[at + 1] = format!("{}:{TIMELINE}", args[at + 1]);
@@ -3383,6 +3393,42 @@ pub fn place_hls_film_zero(args: &mut Vec<String>, seconds: u32) {
             ["-hls_segment_options".to_owned(), TIMELINE.to_owned()],
         );
     }
+}
+
+/// Run `filter` after the bitstream filters `option` already names, in an FFmpeg
+/// command whose last argument is its output. A repeated option would replace
+/// them.
+fn append_bitstream_filter(args: &mut Vec<String>, option: &str, filter: &str) {
+    if let Some(at) = args.iter().rposition(|arg| arg == option) {
+        args[at + 1] = format!("{},{filter}", args[at + 1]);
+    } else {
+        let output = args.len().saturating_sub(1);
+        args.splice(output..output, [option.to_owned(), filter.to_owned()]);
+    }
+}
+
+/// Start no packet of a copy that seeks to `seconds` before film zero, in an
+/// FFmpeg command whose last argument is its output.
+///
+/// A seek into the film's first group of pictures lands on its first picture.
+/// B-frames decode before it, AAC primes before it, and a correction can move
+/// sound before it. `make_zero` would then make a moment before the film the
+/// output's zero, and an origin cannot be negative. The pictures keep their
+/// times; only decode times move, a tick apart. Any other seek is unchanged.
+pub fn start_seek_within_film(args: &mut Vec<String>, seconds: f64) {
+    append_bitstream_filter(
+        args,
+        "-bsf:v",
+        &format!("setts=pts=PTS:dts='if(eq(DTS,NOPTS),DTS,max(DTS,N-{seconds}/TB))'"),
+    );
+    append_bitstream_filter(
+        args,
+        "-bsf:a",
+        &format!(
+            "noise=drop='lte((pts+duration)*tb,-{seconds})',\
+             setts=ts='if(eq(TS,NOPTS),TS,max(TS,-{seconds}/TB))'"
+        ),
+    );
 }
 
 /// Put film zero at `seconds` in an FFmpeg command whose last argument is its
