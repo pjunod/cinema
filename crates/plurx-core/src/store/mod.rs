@@ -2222,6 +2222,13 @@ pub(crate) fn live_engines_param(live: Option<&LiveAnalysisEngines>) -> Option<S
     live.map(|live| serde_json::to_string(&live.digests()).unwrap_or_else(|_| "[]".to_owned()))
 }
 
+/// The JSON-object parameter both backends bind where a rule asks what a
+/// request's own target runs: node id to digest, or NULL when the inventory
+/// is unknown.
+pub(crate) fn live_engine_targets_param(live: Option<&LiveAnalysisEngines>) -> Option<String> {
+    live.map(|live| serde_json::to_string(&live.engines).unwrap_or_else(|_| "{}".to_owned()))
+}
+
 /// Shared SQL for the pre-worker request half of [`AnalysisQueueHealth`] and
 /// the failed-by-code breakdown. `{now}` is Unix seconds and `{live}` the
 /// nullable JSON array of live engine digests; each backend substitutes its

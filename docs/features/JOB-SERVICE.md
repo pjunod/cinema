@@ -57,3 +57,32 @@ The dispatch migration preserves wait credit and installs new trigger definition
 - Run the same claim and completion scenarios against SQLite and replicated storage. Restart the standalone daemon mid-attempt. In a real multi-node Raft fixture kill the worker, change leader, restore the stale worker, and verify a single visible result and retained attempt history. Record the nodes that actually ran distinct jobs concurrently.
 - Exercise subtitle extraction and incremental AI transcription during playback, a cold Dolby Vision request, disconnect/rejoin and a missed notification. Measure enqueue-to-first-usable-result, missed deadlines and oldest eligible background age. Establish per-workload budgets from player deadlines and measured worker capacity before promotion.
 - Inspect one file, request and attempt through the authenticated daemon. Show live ownership, expired ownership, physical custody, refusal or wait reason and next retry. Recover the exact entry without erasing existing valid work. Repeat the November queue observation against the deployed candidate when authorized.
+
+## Failures that cannot run again
+
+Needs attention, *Failed, by cause*, **Retry all** and
+[`analysis/reopen`](../OPERATIONS.md#putting-a-failed-queue-back-to-work) skip
+a failed analysis request when its target node currently reports a different
+index engine than the one it names and no reporting node runs that one, its
+target node was removed from the cluster, its source revision is no longer in
+the catalog, or it ended as `pipeline_superseded`, `source_superseded`,
+`source_changed` or `source_deleted`. A retry copies the request, so it would
+only fail the same way. The rows stay in the analysis history as expected, and
+`plurx_analysis_queue_failed_by_code` still counts them, so that metric can
+exceed Needs attention. An idle node running the named engine may take the
+request, so any such node keeps the failure here. A target that is offline or
+restarting keeps its failures here, whatever other nodes run, and so does a
+request that names no target. While the worker inventory is unknown (no
+successful read in the last 90 seconds) no engine is treated as retired, so the
+count can rise until the next read.
+
+The `analysis/reopen` response says what stopped it.
+`skipped_unavailable` counts rows whose
+successor could not be created: the request stopped being runnable since the
+read (for example its file changed, so discovery owns it now), or another actor
+inserted a successor between this call's read and its write.
+`stopped_at_headroom` means the active-request table was close enough to its
+4,096-row ceiling that continuing would have started refusing *every other*
+producer — discovery, playback's foreground enqueue, your own single-row Retry —
+so the call stopped early; run it again once the queue has drained.
+`scan_truncated` means more is reopenable than one call reads, so run it again.

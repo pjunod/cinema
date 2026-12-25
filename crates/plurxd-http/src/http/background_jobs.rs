@@ -287,8 +287,8 @@ pub async fn list(
 ///   pace; `null` while the pace is zero or the group (or all work) is
 ///   paused.
 /// - causes: every retained failure no later run superseded, by group and
-///   last error code, with failed analysis requests that never had a job;
-///   `retry_count` is what `retry-cause` acts on now.
+///   last error code, with failed analysis requests that never had a job
+///   and that running again could help; `retry_count` is what `retry-cause` acts on now.
 /// - state: each switch, `running`, `draining` (new work declined, queued
 ///   work continues) or `paused` (nothing new is claimed).
 /// - blocked: queued jobs that cannot start as things are (see
@@ -312,8 +312,9 @@ pub async fn overview(
         now_ms,
         ..Default::default()
     };
+    let live = crate::background_jobs::analysis_reconcile::live_engines_snapshot();
     let (observation, running, blocked, counts, settings) = tokio::try_join!(
-        state.store.job_overview(now_ms),
+        state.store.job_overview(now_ms, live.as_deref()),
         state
             .store
             .list_job_rows(listing(JobListState::Running, 50)),
@@ -1637,7 +1638,8 @@ async fn retry_request_failures(
     limit: usize,
     now_ms: i64,
 ) -> Result<((usize, usize), Option<Option<RequestFailure>>), ApiError> {
-    let summary = state.store.analysis_status_summary().await?;
+    let live = crate::background_jobs::analysis_reconcile::live_engines_snapshot();
+    let summary = state.store.analysis_status_summary(live.as_deref()).await?;
     let headroom = usize::try_from(
         (plurx_core::store::MAX_ACTIVE_ANALYSIS_REQUESTS
             - super::analysis::ANALYSIS_REOPEN_HEADROOM
@@ -1650,7 +1652,7 @@ async fn retry_request_failures(
     'pages: loop {
         let page = state
             .store
-            .analysis_request_failures(code, node_id, after.clone(), 100)
+            .analysis_request_failures(code, node_id, after.clone(), 100, live.as_deref())
             .await?;
         for failure in &page {
             if retried + skipped >= limit || retried >= headroom {
@@ -1660,11 +1662,17 @@ async fn retry_request_failures(
             let successor_id = uuid::Uuid::new_v4().to_string();
             match state
                 .store
-                .retry_analysis_request_admin(&failure.request_id, &successor_id, now_ms)
+                .retry_analysis_request_admin(
+                    &failure.request_id,
+                    &successor_id,
+                    now_ms,
+                    live.as_deref(),
+                )
                 .await?
             {
                 Some(_) => retried += 1,
-                // The source moved, or a successor appeared since the read.
+                // It stopped being runnable, or a successor appeared, since
+                // the read.
                 None => skipped += 1,
             }
             after = Some(failure.clone());
