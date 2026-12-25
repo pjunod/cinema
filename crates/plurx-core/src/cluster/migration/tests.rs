@@ -646,6 +646,51 @@ async fn restore_remap_takes_a_lost_dv_conversion_along() {
     );
 }
 
+/// One record gets the path that another one had, and two get one path.
+#[cfg(feature = "hiqlite-store")]
+#[tokio::test]
+async fn restore_remap_joins_lost_dv_conversions_that_get_one_path() {
+    let (_parent, target, result) = restore_archive_remapping(
+        &[r#"INSERT INTO dv_lost_conversions VALUES
+               (7,'/a/film.mkv',NULL,NULL,NULL),
+               (7,'/b/film.mkv',3,'["/b","/x"]','stuck'),
+               (7,'/c/film.mkv',4,'["/x","/c"]',NULL),
+               (8,'/c/film.mkv',NULL,NULL,NULL);"#],
+        &[
+            (PathBuf::from("/a"), PathBuf::from("/b")),
+            (PathBuf::from("/b"), PathBuf::from("/d")),
+            (PathBuf::from("/c"), PathBuf::from("/d")),
+        ],
+    )
+    .await;
+    result.expect("restore with a remap");
+    let restored = Connection::open(
+        target
+            .join(HIQLITE_ACTIVE_DIRNAME)
+            .join("state_machine/db")
+            .join(HIQLITE_DATABASE_FILENAME),
+    )
+    .expect("restored image");
+    let records = restored
+        .prepare(
+            "SELECT format('%d %s %s %s %s', file_id, source_path, library_id, library_paths,
+                           problem) FROM dv_lost_conversions ORDER BY file_id, source_path",
+        )
+        .expect("prepare")
+        .query_map([], |row| row.get::<_, String>(0))
+        .expect("read")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("records");
+    assert_eq!(
+        records,
+        [
+            "7 /b/film.mkv   ",
+            r#"7 /d/film.mkv 3 ["/d/","/x"] stuck"#,
+            "8 /d/film.mkv   ",
+        ]
+    );
+}
+
 #[cfg(feature = "hiqlite-store")]
 fn restored_count(connection: &Connection, sql: &str) -> i64 {
     connection

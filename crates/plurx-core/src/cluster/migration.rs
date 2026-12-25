@@ -3277,53 +3277,80 @@ fn remap_dv_recovery_guards(
 
 /// These name films that have no row any more: only this can bring them back
 /// from a working directory under the new mount.
+///
+/// Two of them can come to have one path. They are one then: a path and a file
+/// id name one working directory. As one may also get the old path of another,
+/// all are taken out before any is written.
 #[cfg(feature = "hiqlite-store")]
 fn remap_dv_lost_conversions(
     transaction: &rusqlite::Transaction<'_>,
     remaps: &[(PathBuf, PathBuf)],
 ) -> Result<(), StoreError> {
+    #[derive(Default)]
+    struct Lost {
+        library_id: Option<i64>,
+        folders: Option<Vec<String>>,
+        problem: Option<String>,
+    }
+
     let failed = |action: &str, error: String| {
         StoreError::Migration(format!("{action} lost Dolby Vision conversions: {error}"))
     };
     if !restored_table_exists(transaction, "dv_lost_conversions")? {
         return Ok(());
     }
-    let lost = transaction
+    let records = transaction
         .prepare(
-            "SELECT file_id, source_path, library_paths FROM dv_lost_conversions
-              ORDER BY file_id, source_path",
+            "SELECT file_id, source_path, library_id, library_paths, problem
+               FROM dv_lost_conversions ORDER BY file_id, source_path",
         )
         .and_then(|mut statement| {
             let rows = statement.query_map((), |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, String>(1)?,
-                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<i64>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
                 ))
             })?;
             rows.collect::<rusqlite::Result<Vec<_>>>()
         })
         .map_err(|error| failed("reading restored", error.to_string()))?;
-    for (file_id, source, folders) in lost {
-        let new_source = remap_path(&source, remaps)?;
-        let new_folders = folders
-            .as_deref()
-            .map(|folders| {
-                let folders: Vec<String> = serde_json::from_str(folders)
-                    .map_err(|error| failed("decoding", error.to_string()))?;
-                let folders = folders
-                    .iter()
-                    .map(|folder| remap_path(folder, remaps))
-                    .collect::<Result<Vec<_>, _>>()?;
-                serde_json::to_string(&folders)
-                    .map_err(|error| failed("encoding", error.to_string()))
-            })
-            .transpose()?;
+    let mut remapped = std::collections::BTreeMap::<(i64, String), Lost>::new();
+    for (file_id, source, library_id, folders, problem) in records {
+        let lost = remapped
+            .entry((file_id, remap_path(&source, remaps)?))
+            .or_default();
+        lost.library_id = lost.library_id.or(library_id);
+        lost.problem = lost.problem.take().or(problem);
+        if let Some(folders) = folders {
+            let folders: Vec<String> = serde_json::from_str(&folders)
+                .map_err(|error| failed("decoding", error.to_string()))?;
+            let known = lost.folders.get_or_insert_default();
+            for folder in folders {
+                let folder = remap_path(&folder, remaps)?;
+                if !known.contains(&folder) {
+                    known.push(folder);
+                }
+            }
+        }
+    }
+    transaction
+        .execute("DELETE FROM dv_lost_conversions", ())
+        .map_err(|error| failed("remapping", error.to_string()))?;
+    for ((file_id, source), lost) in remapped {
+        let folders = lost
+            .folders
+            .map(|folders| serde_json::to_string(&folders))
+            .transpose()
+            .map_err(|error| failed("encoding", error.to_string()))?;
         transaction
             .execute(
-                "UPDATE dv_lost_conversions SET source_path=?1, library_paths=?2
-                  WHERE file_id=?3 AND source_path=?4",
-                rusqlite::params![new_source, new_folders, file_id, source],
+                "INSERT INTO dv_lost_conversions
+                        (file_id, source_path, library_id, library_paths, problem)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![file_id, source, lost.library_id, folders, lost.problem],
             )
             .map_err(|error| failed("remapping", error.to_string()))?;
     }
