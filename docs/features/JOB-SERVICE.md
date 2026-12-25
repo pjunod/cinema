@@ -94,6 +94,13 @@ returns the request itself, and `analysis/reopen` reports its `successor_id` as
 coordinator for the same source, is history: it is listed as expected and
 offered no retry.
 
+A failed or refused copy step (`copy_quarantine_retry`, `copy_gap_fill_retry`,
+`copy_publication_retry`, `copy_observation_refused`) is charged an attempt and
+waits the analysis backoff before its next one: the base interval doubled per
+attempt spent, with jitter, up to the cap (5 seconds and 5 minutes by default).
+A source that was only busy (`copy_index_busy`) is not charged and waits the
+base interval.
+
 The `analysis/reopen` response says what stopped it.
 `skipped_unavailable` counts rows whose
 successor could not be created: the request stopped being runnable since the
