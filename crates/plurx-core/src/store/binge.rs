@@ -1153,7 +1153,15 @@ const SHOW_OF_EPISODE: &str = "COALESCE(\
 /// `JOIN`. Each id is its own index search (`idx_items_tmdb`,
 /// `idx_items_imdb`, `idx_items_parent`): `sql_source.rs` found the planner
 /// does not drive an `OR` of two indexes.
-const PLAN_EPISODES: &str = "items s JOIN items i ON s.kind='show' AND s.id IN (\
+///
+/// `CROSS JOIN` keeps the show first, then its episodes. A caller joins a
+/// person's rows to `i` with `CROSS JOIN` too, so each episode is one lookup
+/// by `(user_id, item_id)`. Left to choose, the planner reads the person's
+/// whole watch history and searches the show again for every row of it, once
+/// for each plan. `INDEXED BY` keeps the episode step on the parent index: with
+/// the statistics of a small library the planner scans every item instead.
+const PLAN_EPISODES: &str =
+    "items s CROSS JOIN items i INDEXED BY idx_items_parent ON s.kind='show' AND s.id IN (\
      SELECT t.id FROM items t WHERE t.tmdb_id=p.tmdb UNION ALL \
      SELECT t.id FROM items t WHERE t.imdb_id=p.imdb COLLATE NOCASE AND t.imdb_id=p.imdb) \
      AND i.kind='episode' AND i.season_number>0 AND i.episode_number IS NOT NULL \
@@ -1192,14 +1200,15 @@ fn sync_statements(now: i64) -> Vec<Statement> {
         )
     };
     let watched =
-        pairs("JOIN watch_state w ON w.user_id=m.user_id AND w.item_id=i.id AND w.watched=1");
+        pairs("CROSS JOIN watch_state w ON w.user_id=m.user_id AND w.item_id=i.id AND w.watched=1");
     let skipped = pairs(
-        "JOIN binge_skip k ON k.user_id=m.user_id AND k.item_id=i.id AND k.at>=m.joined_at \
+        "CROSS JOIN binge_skip k ON k.user_id=m.user_id AND k.item_id=i.id AND k.at>=m.joined_at \
          AND NOT EXISTS(SELECT 1 FROM watch_state w WHERE w.user_id=m.user_id AND w.item_id=i.id \
          AND w.watched=1)",
     );
-    let in_progress =
-        pairs("JOIN watch_state w ON w.user_id=m.user_id AND w.item_id=i.id AND w.signal_phase=1");
+    let in_progress = pairs(
+        "CROSS JOIN watch_state w ON w.user_id=m.user_id AND w.item_id=i.id AND w.signal_phase=1",
+    );
     vec![
         (
             "DELETE FROM watched_outbox WHERE user_ref IS NULL AND event='binge_sync' \
@@ -1328,7 +1337,7 @@ fn history_insert(event: &str, filter: &str, at: &str, extra: &str) -> String {
          FROM (SELECT i.season_number AS sn,i.episode_number AS en,MIN(s.id) AS show_id,\
          MIN(s.tmdb_id) AS tmdb,MIN(s.imdb_id) AS imdb,{at} AS at \
          FROM binge_member m JOIN binge_plan_show p ON p.plan_id=m.plan_id JOIN {PLAN_EPISODES} \
-         JOIN watch_state w ON w.user_id=m.user_id AND w.item_id=i.id AND {filter} \
+         CROSS JOIN watch_state w ON w.user_id=m.user_id AND w.item_id=i.id AND {filter} \
          WHERE m.plan_id=$3 AND m.user_id=$1 AND m.state='requested' \
          AND EXISTS(SELECT 1 FROM binge_join_queued q WHERE q.plan_id=$3 AND q.user_id=$1) \
          AND (i.season_number>m.from_season OR (i.season_number=m.from_season \
@@ -2640,8 +2649,15 @@ mod tests {
     /// `EXPLAIN QUERY PLAN` of `sql` on the migrated SQLite schema, with
     /// every parameter bound to 0, one detail line per step.
     fn query_plan(sql: &str) -> Vec<String> {
+        query_plan_with(sql, "")
+    }
+
+    /// [`query_plan`] after `statistics`, for the planner's choices on a
+    /// library of a given size.
+    fn query_plan_with(sql: &str, statistics: &str) -> Vec<String> {
         let conn = rusqlite::Connection::open_in_memory().expect("catalogue");
         crate::store::sqlite::SqliteStore::migrate(&conn).expect("current schema");
+        conn.execute_batch(statistics).expect("statistics");
         let (sql, values) =
             crate::store::sharing::ordered(sql, sql_values(sql)).expect("numbered parameters");
         let mut statement = conn
@@ -2698,6 +2714,41 @@ mod tests {
                     .any(|step| step.starts_with("SEARCH w USING INDEX idx_watch_updated")),
                 "{plan:#?}"
             );
+        }
+    }
+
+    /// The snapshot and the join's history read a person's rows by the
+    /// episodes of the plan's show. Starting from the person instead costs
+    /// their whole watch history, times the show search, for every plan. The
+    /// second round has the statistics of a library of about 1,000 items.
+    #[test]
+    fn plan_episodes_are_read_before_a_persons_rows() {
+        const SMALL_LIBRARY: &str = "ANALYZE; DELETE FROM sqlite_stat1; \
+             INSERT INTO sqlite_stat1(tbl,idx,stat) VALUES \
+             ('items','idx_items_parent','1022 24'),('items','idx_items_tmdb','1022 2'),\
+             ('items','idx_items_imdb','1022 2'); ANALYZE sqlite_schema;";
+        let activation = super::activation_statements(41, 7, 1_000);
+        let snapshot = &super::sync_statements(1_000)[1].0;
+        for (sql, lists, statistics) in [
+            (snapshot, 3, ""),
+            (&activation[0].0, 1, ""),
+            (&activation[2].0, 1, ""),
+            (snapshot, 3, SMALL_LIBRARY),
+            (&activation[0].0, 1, SMALL_LIBRARY),
+            (&activation[2].0, 1, SMALL_LIBRARY),
+        ] {
+            let plan = query_plan_with(sql, statistics);
+            let count = |wanted: &str| plan.iter().filter(|step| step.contains(wanted)).count();
+            assert_eq!(
+                count("SEARCH i USING INDEX idx_items_parent (parent_id=?)"),
+                lists,
+                "{plan:#?}"
+            );
+            for step in &plan {
+                if step.starts_with("SEARCH w ") || step.starts_with("SEARCH k ") {
+                    assert!(step.contains("(user_id=? AND item_id=?)"), "{plan:#?}");
+                }
+            }
         }
     }
 

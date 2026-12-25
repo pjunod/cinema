@@ -2929,7 +2929,8 @@ async fn plex_identifier(client: &reqwest::Client, base: &str, path: &str) -> St
 
 /// Three real voters are one server to a Plex client: their GDM answers and
 /// `/identity` carry the cluster id. The admin's switch makes every node its
-/// own server and back, and a rename reaches GDM, with no restart.
+/// own server and back, and a rename reaches GDM, with no restart. The web app
+/// has one public address, and a sign-in there survives its serving node.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn three_voters_present_one_server_until_the_admin_shows_nodes() {
     let root = canonical_tempdir();
@@ -3015,8 +3016,282 @@ async fn three_voters_present_one_server_until_the_admin_shows_nodes() {
             }
         }
     }
-    for index in 0..3 {
+    // The web app's address: a save through one node sends page loads on every
+    // node there, and the recovery command works through a node's own address.
+    let saved = client
+        .put(format!("{}/api/v1/settings", bases[0]))
+        .bearer_auth(&cluster.voters.token)
+        .json(&json!({"cluster_public_url": "https://cinema.example"}))
+        .send()
+        .await
+        .expect("save the public address");
+    assert_eq!(saved.status(), StatusCode::OK);
+    await_page_loads(&bases, Some("https://cinema.example/some/page?x=1")).await;
+    let cleared = clear_public_url(
+        root.path(),
+        &cluster.voters.token,
+        &["--show-nodes", "--server", &bases[cluster.target_index]],
+    )
+    .await;
+    assert!(cleared.status.success(), "{cleared:?}");
+    await_page_loads(&bases, None).await;
+    let settings: Value = client
+        .get(format!("{}/api/v1/settings", bases[cluster.target_index]))
+        .bearer_auth(&cluster.voters.token)
+        .send()
+        .await
+        .expect("settings")
+        .json()
+        .await
+        .expect("settings JSON");
+    assert_eq!(settings["cluster_public_url"], "");
+    assert_eq!(settings["cluster_present_nodes"], true);
+
+    for (index, base) in bases.iter().enumerate() {
         cluster.daemon(index).assert_running("after the switch");
+        let node: Value = client
+            .get(format!("{base}/api/v1/server/node"))
+            .bearer_auth(&cluster.voters.token)
+            .send()
+            .await
+            .expect("server node")
+            .json()
+            .await
+            .expect("server node JSON");
+        assert_eq!(node["cluster_member"], true, "{node}");
+    }
+
+    // One sign-in at the public address, served by the leader, outlives it:
+    // the same token reads and writes through another node under that name.
+    let through = |method: reqwest::Method, index: usize, path: &str| {
+        client
+            .request(method, format!("{}{path}", bases[index]))
+            .header(header::HOST, "cinema.example")
+    };
+    let served = cluster.leader_index;
+    let other = cluster.target_index;
+    let signed_in = through(reqwest::Method::POST, served, "/api/v1/auth/login")
+        .json(&json!({"username": "owner", "password": "cluster-proof-password"}))
+        .send()
+        .await
+        .expect("sign in");
+    assert_eq!(signed_in.status(), StatusCode::OK);
+    let session = signed_in.json::<Value>().await.expect("sign-in JSON")["token"]
+        .as_str()
+        .expect("session token")
+        .to_owned();
+    assert_ne!(session, cluster.voters.token, "a sign-in of its own");
+    cluster.daemon(served).terminate();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while cluster.daemon(served).exited().is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "the serving node never stopped\n{}",
+            cluster.diagnostics()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    for (method, path, body) in [
+        (reqwest::Method::GET, "/api/v1/me", None),
+        (
+            reqwest::Method::PUT,
+            "/api/v1/settings",
+            Some(json!({"server_name": "Cinema after a stop"})),
+        ),
+    ] {
+        // A new leader may take a moment; the sign-in is never refused.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let mut request = through(method.clone(), other, path).bearer_auth(&session);
+            if let Some(body) = &body {
+                request = request.json(body);
+            }
+            let response = request.send().await.expect("the other node answers");
+            let status = response.status();
+            assert_ne!(status, StatusCode::UNAUTHORIZED, "{method} {path}");
+            if status == StatusCode::OK {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{method} {path} answered {status}\n{}",
+                cluster.diagnostics()
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    let info: Value = through(reqwest::Method::GET, other, "/api/v1/server")
+        .send()
+        .await
+        .expect("server info")
+        .json()
+        .await
+        .expect("server info JSON");
+    assert_eq!(info["name"], "Cinema after a stop", "{info}");
+}
+
+/// Run the real recovery command as an operator does, with the token in an
+/// owner-only file under `root`.
+async fn clear_public_url(root: &Path, token: &str, arguments: &[&str]) -> std::process::Output {
+    let token_file = root.join("admin-token");
+    std::fs::write(&token_file, token).expect("token file");
+    std::fs::set_permissions(&token_file, Permissions::from_mode(0o600))
+        .expect("owner-only token file");
+    let config = root.join("node-a.toml");
+    tokio::process::Command::new(env!("CARGO_BIN_EXE_plurxd"))
+        .arg("--config")
+        .arg(config)
+        .args(["cluster", "clear-public-url", "--token-file"])
+        .arg(&token_file)
+        .args(arguments)
+        .current_dir(root)
+        .output()
+        .await
+        .expect("run the recovery command")
+}
+
+/// On a node with built-in HTTPS the settings API answers plain HTTP with a
+/// redirect, and https with a certificate only that node knows. The recovery
+/// command still works there from the plain loopback address, and trusts the
+/// certificate only because it can read it from the node's data directory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_recovery_command_works_on_a_node_with_its_own_https() {
+    let root = canonical_tempdir();
+    let mut ports = reserved_ports(4);
+    let [http, raft, api, https] = std::array::from_fn(|index| ports[index].port);
+    let data = root.path().join("node-a");
+    std::fs::create_dir_all(&data).expect("node data");
+    drop(SqliteStore::open(&data.join("plurx.db")).expect("legacy SQLite source"));
+    let config = root.path().join("node-a.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "{}[server.https]\nenabled = true\nport = {https}\n",
+            two_voter_config(http, &data, raft, api, None)
+        ),
+    )
+    .expect("node config");
+    for port in &mut ports {
+        port.release();
+    }
+    let mut daemon = Daemon::spawn(&config, root.path().join("node-a.log"), "plurx-node-a");
+    wait_ready(&two_voter_client(), &mut daemon, http).await;
+
+    let pem = std::fs::read(data.join("https/identity.pem")).expect("generated identity");
+    let certificate = String::from_utf8(pem).expect("PEM");
+    let end = "-----END CERTIFICATE-----";
+    let certificate = &certificate[..certificate.find(end).expect("certificate") + end.len()];
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .add_root_certificate(
+            reqwest::Certificate::from_pem(certificate.as_bytes()).expect("certificate"),
+        )
+        .build()
+        .expect("client that trusts the node");
+    let secure = format!("https://127.0.0.1:{https}");
+    let setup = client
+        .post(format!("{secure}/api/v1/setup"))
+        .json(&json!({"username": "owner", "password": "cluster-proof-password"}))
+        .send()
+        .await
+        .expect("setup");
+    assert_eq!(setup.status(), StatusCode::OK);
+    let token = setup.json::<Value>().await.expect("setup JSON")["token"]
+        .as_str()
+        .expect("token")
+        .to_owned();
+    let public_url = || async {
+        let info: Value = client
+            .get(format!("{secure}/api/v1/server"))
+            .send()
+            .await
+            .expect("server info")
+            .json()
+            .await
+            .expect("server info JSON");
+        info["public_url"].as_str().map(str::to_owned)
+    };
+    let plain = format!("http://127.0.0.1:{http}");
+    for server in [&plain, &secure] {
+        let saved = client
+            .put(format!("{secure}/api/v1/settings"))
+            .bearer_auth(&token)
+            .json(&json!({"cluster_public_url": "https://cinema.example"}))
+            .send()
+            .await
+            .expect("save the public address");
+        assert_eq!(saved.status(), StatusCode::OK);
+        assert_eq!(
+            public_url().await.as_deref(),
+            Some("https://cinema.example")
+        );
+
+        // Without the node's certificate it is not trusted, and nothing is sent.
+        let directory = data.join("https");
+        let aside = data.join("https-aside");
+        std::fs::rename(&directory, &aside).expect("hide the identity");
+        let refused = clear_public_url(root.path(), &token, &["--server", server]).await;
+        std::fs::rename(&aside, &directory).expect("restore the identity");
+        assert_eq!(refused.status.code(), Some(3), "{refused:?}");
+        let message = String::from_utf8_lossy(&refused.stderr).into_owned();
+        assert!(
+            message.contains("the public address was not cleared")
+                && message.contains("certificate could not be read"),
+            "{message}"
+        );
+        assert_eq!(
+            public_url().await.as_deref(),
+            Some("https://cinema.example")
+        );
+
+        let cleared = clear_public_url(root.path(), &token, &["--server", server]).await;
+        assert!(cleared.status.success(), "{cleared:?}");
+        assert_eq!(public_url().await, None);
+    }
+    let refused = clear_public_url(root.path(), "not-a-token", &["--server", &plain]).await;
+    assert_eq!(refused.status.code(), Some(2), "{refused:?}");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("refused the token"),
+        "{refused:?}"
+    );
+    daemon.assert_running("after the recovery command");
+}
+
+/// Wait until a browser's page load on every node is sent to `target`, or is
+/// served there when `target` is `None`.
+async fn await_page_loads(bases: &[String], target: Option<&str>) {
+    let browser = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("browser client");
+    for base in bases {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let response = browser
+                .get(format!("{base}/some/page?x=1"))
+                .header(header::ACCEPT, "text/html")
+                .send()
+                .await
+                .expect("page load");
+            let status = response.status();
+            let location = response
+                .headers()
+                .get(header::LOCATION)
+                .map(|value| value.to_str().expect("location"));
+            let expected = if target.is_some() {
+                StatusCode::FOUND
+            } else {
+                StatusCode::OK
+            };
+            if status == expected && location == target {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{base} answered {status} {location:?}; expected {target:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 }
 

@@ -100,6 +100,24 @@ async function refreshFeatures(){
   if(typeof layoutNavChanged==="function") layoutNavChanged();
   return true;
 }
+// The machine that served this page, named beside the logo on a cluster
+// member, where every node answers under the one server name. Its hostname is
+// for signed-in users only, so the sign-in page has no label. Behind a proxy
+// this is the node that answered while the page loaded.
+/** @type {string|null} */
+let SERVER_NODE=null;
+async function loadServerNode(){
+  // An advertised address alone sets cluster_enabled, so the node itself says
+  // whether it is a member; without that setting it cannot be one.
+  if(!SERVER||!SERVER.cluster_enabled) return;
+  try{
+    const node=await api("/server/node");
+    SERVER_NODE=node&&node.cluster_member===true&&typeof node.hostname==="string"?node.hostname:null;
+  }catch(e){ void e; }   // a label only: without it the page is unchanged
+}
+function nodeLabelHtml(){
+  return SERVER_NODE?`<span class="nodelabel" title="Served by ${esc(SERVER_NODE)}">${esc(SERVER_NODE)}</span>`:"";
+}
 async function boot(){
   // Before anything can build a /decision URL: the MediaCapabilities refinement
   // of PLAY_CAPS is async, and the server hears one capability answer per
@@ -126,7 +144,7 @@ async function boot(){
   if(typeof diagnosticProvisionForCurrentAccount==="function")void diagnosticProvisionForCurrentAccount();
   // Before the first chrome paint, so a disabled section never flashes in
   // the nav. Never throws: a failed read leaves every section showing.
-  await loadFeatures();
+  await Promise.all([loadFeatures(),loadServerNode()]);
   location.hash=location.hash||"#/";
   render();
 }
@@ -164,7 +182,7 @@ function renderSetup(){
       if(typeof sharedDecisionRetire==="function")sharedDecisionRetire();
       if(typeof bingeRetire==="function")bingeRetire();
       TOKEN=r.token; AUTH_GENERATION++; AUTH_NOTICE=""; localStorage.setItem("plurx_token",TOKEN); ME=r.user;
-      refreshClientErrorReporterAuth(); await loadFeatures(); location.hash=location.hash.startsWith("#/curator-consent?")?location.hash:"#/"; render();
+      refreshClientErrorReporterAuth(); await Promise.all([loadFeatures(),loadServerNode()]); location.hash=location.hash.startsWith("#/curator-consent?")?location.hash:"#/"; render();
     });
   markBootReady();
 }
@@ -187,7 +205,7 @@ function renderLogin(){
       if(typeof sharedDecisionRetire==="function")sharedDecisionRetire();
       if(typeof bingeRetire==="function")bingeRetire();
       TOKEN=r.token; AUTH_GENERATION++; AUTH_NOTICE=""; localStorage.setItem("plurx_token",TOKEN); ME=r.user;
-      refreshClientErrorReporterAuth(); await loadFeatures(); location.hash=location.hash.startsWith("#/curator-consent?")?location.hash:"#/"; render();
+      refreshClientErrorReporterAuth(); await Promise.all([loadFeatures(),loadServerNode()]); location.hash=location.hash.startsWith("#/curator-consent?")?location.hash:"#/"; render();
     },false);
   markBootReady();
 }

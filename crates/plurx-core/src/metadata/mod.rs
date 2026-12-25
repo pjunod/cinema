@@ -2213,6 +2213,9 @@ mod tests {
             );
         }
 
+        // Far more than a loaded machine needs to store the first season, and
+        // less than the client's own request timeout.
+        const ITEM_DEADLINE: Duration = Duration::from_secs(8);
         let season_two_hits = Arc::new(AtomicUsize::new(0));
         let season_two_handler_hits = Arc::clone(&season_two_hits);
         let base = serve(
@@ -2246,7 +2249,12 @@ mod tests {
                         let hits = Arc::clone(&season_two_handler_hits);
                         async move {
                             if hits.fetch_add(1, Ordering::SeqCst) == 0 {
-                                tokio::time::sleep(Duration::from_secs(30)).await;
+                                // The deadline passes at this request, not at a
+                                // point on the clock the first season may miss.
+                                tokio::time::pause();
+                                tokio::time::advance(ITEM_DEADLINE).await;
+                                tokio::time::resume();
+                                std::future::pending::<()>().await;
                             }
                             Json(json!({
                                 "overview": "second season",
@@ -2274,9 +2282,14 @@ mod tests {
             None,
             None,
             None,
-            Duration::from_millis(100),
+            ITEM_DEADLINE,
         )
         .await;
+        assert_eq!(
+            season_two_hits.load(Ordering::SeqCst),
+            1,
+            "the second season's request ended the first pass"
+        );
         assert_eq!(first.errors, 1);
         assert_eq!(first.matched, 0);
         assert_eq!(
@@ -2316,7 +2329,7 @@ mod tests {
             None,
             None,
             None,
-            Duration::from_secs(1),
+            ITEM_DEADLINE,
         )
         .await;
         assert_eq!(second.errors, 0, "ordinary retry completes: {second:?}");
