@@ -30,6 +30,10 @@ const VIEW_READS: &[(&str, &str, usize, bool)] = &[
     // only; every claim reads the limit inside its own statement.
     ("http/analysis.rs", "activity_summary", 1, true),
     ("http/developer.rs", "indexing_while_serving", 1, true),
+    // Which id Plex-family clients are shown: it only presents this node.
+    ("http/plex.rs", "machine_identifier", 1, true),
+    // Whether a page load goes to the public address: presentation only.
+    ("http/public_url.rs", "page_redirect", 1, true),
     ("http/system.rs", "configured_server_name", 1, true),
     ("http/system.rs", "features", 1, false),
     ("http/system.rs", "server_info", 1, false),
@@ -40,9 +44,10 @@ const VIEW_READS: &[(&str, &str, usize, bool)] = &[
     ("media_pool.rs", "diagnostics", 2, true),
     // The cluster features report (`docs/cluster/CLUSTER-FEATURE-VISIBILITY.md`):
     // display only; no admission or placement decision reads it.
-    ("cluster_feature_facts.rs", "feature_toggles", 2, true),
+    ("cluster_feature_facts.rs", "feature_toggles", 1, true),
     // The playback request path: preference reads.
     ("http/chapter_thumbs.rs", "enabled", 1, true),
+    ("http/scrub_previews.rs", "enabled", 1, true),
     (
         "http/internal_media.rs",
         "subtitle_cluster_source_enabled",
@@ -103,6 +108,25 @@ const VIEW_READS: &[(&str, &str, usize, bool)] = &[
 /// caller file, caller)`.
 const HELPER_CALLERS: &[(&str, &str, &str, &str)] = &[
     (
+        "http/plex.rs",
+        "machine_identifier",
+        "http/plex.rs",
+        "identity",
+    ),
+    ("http/plex.rs", "machine_identifier", "http/plex.rs", "root"),
+    (
+        "http/public_url.rs",
+        "page_redirect",
+        "http/mod.rs",
+        "root_dispatch",
+    ),
+    (
+        "http/public_url.rs",
+        "page_redirect",
+        "http/web.rs",
+        "fallback",
+    ),
+    (
         "http/analysis.rs",
         "activity_summary",
         "http/analysis.rs",
@@ -131,6 +155,30 @@ const HELPER_CALLERS: &[(&str, &str, &str, &str)] = &[
         "enabled",
         "http/developer.rs",
         "chapter_thumbnails",
+    ),
+    (
+        "http/scrub_previews.rs",
+        "enabled",
+        "http/developer.rs",
+        "scrub_previews",
+    ),
+    (
+        "http/scrub_previews.rs",
+        "enabled",
+        "http/scrub_previews.rs",
+        "best_manifest",
+    ),
+    (
+        "http/scrub_previews.rs",
+        "enabled",
+        "http/scrub_previews.rs",
+        "peer_file",
+    ),
+    (
+        "http/scrub_previews.rs",
+        "enabled",
+        "http/scrub_previews.rs",
+        "sheet_for_file",
     ),
     (
         "http/internal_media.rs",
@@ -207,6 +255,13 @@ const HELPER_CALLERS: &[(&str, &str, &str, &str)] = &[
         "feature_toggles",
         "cluster_feature_facts.rs",
         "local_features",
+    ),
+    // The background sample the Store-free cluster status route reads.
+    (
+        "cluster_feature_facts.rs",
+        "feature_toggles",
+        "cluster_feature_facts.rs",
+        "sample_feature_toggles",
     ),
     (
         "http/hls/start_plan.rs",

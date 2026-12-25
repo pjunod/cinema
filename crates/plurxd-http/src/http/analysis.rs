@@ -71,7 +71,8 @@ fn summary_value(
 /// appear as two pieces of work on one page and one piece on another.
 pub(crate) async fn activity_summary(state: &AppState) -> Result<serde_json::Value, ApiError> {
     let now_ms = crate::state::clock_ms();
-    let summary = state.store.analysis_status_summary().await?;
+    let live = crate::background_jobs::analysis_reconcile::live_engines_snapshot();
+    let summary = state.store.analysis_status_summary(live.as_deref()).await?;
     let source_io_holders = state.store.source_io_holders(now_ms).await?;
     let metrics = state.store_metrics.snapshot();
     let mut value = summary_value(
@@ -651,6 +652,8 @@ async fn request_value(
                 ("awaiting_attestation", "source_reader")
             } else if request.state == "queued" && not_before_ms > now_ms {
                 ("analysis_retry_wait", "backoff")
+            } else if request.state == "queued" && observation.film_being_read {
+                ("film_being_read", "peer_source_digest")
             } else if request.state == "queued" && !observation.shared_io_eligible {
                 ("shared_io_refused", "source_io_capacity")
             } else if request.state == "queued" && !local_capacity {
@@ -774,7 +777,11 @@ pub async fn jobs(
         states,
         now_ms,
     };
-    let page = state.store.analysis_history(&query).await?;
+    let live = crate::background_jobs::analysis_reconcile::live_engines_snapshot();
+    let page = state
+        .store
+        .analysis_history(&query, live.as_deref())
+        .await?;
     let paused = state.jobs.analysis_paused().await;
     // Every row here is attributed to a node by id, and an id names no
     // machine. `AdminUser` above is the permission this read needs, so it is
@@ -830,13 +837,14 @@ pub async fn retry_job(
     super::background_jobs::refuse_while_draining(&state, "analysis").await?;
     let now_ms = crate::state::clock_ms();
     let successor_id = uuid::Uuid::new_v4().to_string();
+    let live = crate::background_jobs::analysis_reconcile::live_engines_snapshot();
     let retried = state
         .store
-        .retry_analysis_request_admin(&job_id, &successor_id, now_ms)
+        .retry_analysis_request_admin(&job_id, &successor_id, now_ms, live.as_deref())
         .await?
         .ok_or_else(|| {
             ApiError::Conflict(
-                "analysis source changed; request a new generation from the file".to_owned(),
+                "this analysis request can no longer run: its source, indexing engine or node was replaced; request a new generation from the file".to_owned(),
             )
         })?;
     kick_analysis_queue(&state);
@@ -946,7 +954,8 @@ async fn resolve_legacy_repair_identities(
 /// What makes it safe to press twice is the store's own definition of
 /// reopenable (`reopenable_analysis_requests`): a terminal row counts only
 /// while no request for the same source, component and target is `queued`,
-/// `running`, `submitted` or `ready`. A failed row is never deleted, so
+/// `running`, `submitted` or `ready`, and while running it again could help
+/// (its engine, target and source still exist). A failed row is never deleted, so
 /// without that predicate a file repaired on Monday would still be offered
 /// on Friday and re-forced on a library that is already indexed.
 ///
@@ -1136,7 +1145,8 @@ pub async fn reopen(
         super::background_jobs::refuse_while_draining(&state, "analysis").await?;
     }
     let now_ms = crate::state::clock_ms();
-    let summary = state.store.analysis_status_summary().await?;
+    let live = crate::background_jobs::analysis_reconcile::live_engines_snapshot();
+    let summary = state.store.analysis_status_summary(live.as_deref()).await?;
     // Everything this action can insert has to fit under the ceiling every
     // other producer shares, with room left over for them.
     let headroom = (plurx_core::store::MAX_ACTIVE_ANALYSIS_REQUESTS
@@ -1149,6 +1159,7 @@ pub async fn reopen(
             params.component.as_deref(),
             params.last_error_code.as_deref(),
             ANALYSIS_REOPEN_SCAN_LIMIT,
+            live.as_deref(),
         )
         .await?;
     let considered = candidates.len() as u64;
@@ -1179,11 +1190,16 @@ pub async fn reopen(
         let successor_id = uuid::Uuid::new_v4().to_string();
         let Some(retried) = state
             .store
-            .retry_analysis_request_admin(&request.request_id, &successor_id, now_ms)
+            .retry_analysis_request_admin(
+                &request.request_id,
+                &successor_id,
+                now_ms,
+                live.as_deref(),
+            )
             .await?
         else {
-            // Either the source moved under the request — its identity is no
-            // longer reachable, so this is discovery's job — or somebody
+            // Either the request stopped being runnable since the read (its
+            // source moved, so this is discovery's job) or somebody
             // inserted a successor between the read above and this write.
             // Both mean "not ours to reopen", and neither is worth failing
             // the whole call over.

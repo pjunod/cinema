@@ -631,6 +631,10 @@ pub fn run(candidate_path: &Path) -> Result<ControlResultV1> {
         ));
     }
     let store = TransactionStore::locked(&i)?;
+    store.settle_unchanged(
+        &i,
+        supervisor::observe(&i).is_ok_and(|o| o.process.is_some()),
+    )?;
     if let Some(active) = store.active()? {
         if active.transaction_id == candidate.transaction_id {
             let saved: CandidateV1 = store.dir(&active.transaction_id)?.json(INTENT)?;
@@ -667,7 +671,14 @@ pub fn run(candidate_path: &Path) -> Result<ControlResultV1> {
             }
         }
         if !active.terminal() {
-            return Err(fail("unfinished source/native transaction retains original intent; explicit recovery required before retry"));
+            return Err(fail(&transaction::recovery_message(
+                &i,
+                &active,
+                format!(
+                    "unfinished source/native transaction {} retains original intent; explicit recovery required before retry",
+                    active.transaction_id
+                ),
+            )));
         }
     }
     launch_lock::initialize(&i)?;

@@ -61,7 +61,7 @@ internal class InvitationModel(private val app: Context) {
     fun configure(vm: AppViewModel, owner: RemoteClientModel) {
         val auth = Session.playbackAuthorization()
         val selected = if (auth.token != null && vm.serverInstanceId != null && vm.currentUserId != null)
-            runCatching { RemoteProfileScope.create(auth.origin, requireNotNull(vm.serverInstanceId), requireNotNull(vm.currentUserId)) }.getOrNull() else null
+            runCatching { RemoteProfileScope.create(Session.identityOrigin, requireNotNull(vm.serverInstanceId), requireNotNull(vm.currentUserId)) }.getOrNull() else null
         if (selected == profile && auth == authorization) { remote = owner; resume(); return }
         retire(); profile = selected; authorization = if (selected == null) null else auth; remote = owner
         installations = emptyList(); nextCursor = null; local = null; corrupt = false

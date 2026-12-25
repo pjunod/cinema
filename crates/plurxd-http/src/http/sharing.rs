@@ -207,11 +207,36 @@ async fn peer_guard(
             Err(error) => return authority(error).into_response(),
         }
     }
-    let deadline = match request
+    let route = request
         .extensions()
         .get::<axum::extract::MatchedPath>()
-        .map(|path| path.as_str())
-    {
+        .cloned();
+    let route = route.as_ref().map(|path| path.as_str());
+    let deadline = peer_deadline(route);
+    match tokio::time::timeout(deadline, next.run(request)).await {
+        Ok(response) => response,
+        Err(_) => {
+            // The registered route, never the request's own path.
+            tracing::warn!(
+                target: "plurx::sharing",
+                stage = "peer_guard.deadline",
+                route = route.unwrap_or("unmatched"),
+                deadline_ms = deadline.as_millis(),
+                "Source peer request outlived its route deadline"
+            );
+            failure(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "sharing_authority_unavailable",
+            )
+            .into_response()
+        }
+    }
+}
+/// How long the peer guard lets a registered route run. It is the outer bound:
+/// a route whose handler budgets its own work must be named here with more
+/// than that budget, or the guard ends the work first.
+fn peer_deadline(route: Option<&str>) -> Duration {
+    match route {
         Some(
             "/sharing/v1/items/{item}/files/{file}/decision"
             | "/sharing/v1/items/{item}/files/{file}/sessions/{request}/status"
@@ -221,24 +246,19 @@ async fn peer_guard(
             "/sharing/v1/items/{item}/files/{file}/sessions"
             | "/sharing/v1/items/{item}/files/{file}/sessions/{request}/end",
         ) => Duration::from_secs(310),
-        Some("/sharing/v1/items/{item}/files/{file}/sessions/{request}/resources") => {
-            Duration::from_secs(30)
-        }
+        // Both give their own work 25 s; a receiver waits 30 s for the head.
+        Some(
+            "/sharing/v1/items/{item}/files/{file}/sessions/{request}/resources"
+            | "/sharing/v1/items/{item}/files/{file}/sessions/{request}/direct",
+        ) => Duration::from_secs(30),
         Some(path) if super::shared_source_assets::ROUTES.contains(&path) => {
             Duration::from_secs(30)
         }
         Some("/sharing/v1/items/{item}/files/{file}/sessions/{request}/control") => {
             Duration::from_secs(5)
         }
+        Some("/sharing/v1/art/{resource}") => super::shared_artwork::SOURCE_GUARD,
         _ => Duration::from_secs(3),
-    };
-    match tokio::time::timeout(deadline, next.run(request)).await {
-        Ok(response) => response,
-        Err(_) => failure(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "sharing_authority_unavailable",
-        )
-        .into_response(),
     }
 }
 async fn name(state: &AppState) -> Result<String, ApiError> {

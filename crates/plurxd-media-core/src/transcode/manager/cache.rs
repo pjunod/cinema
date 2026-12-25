@@ -879,6 +879,7 @@ impl TranscodeManager {
                 file_id: file.id,
                 start_seconds: 0.0,
                 media_origin_seconds: 0.0,
+                film_zero_seconds: 0,
                 codecs: cached_codecs.clone(),
                 supplemental_codecs: None,
                 frame_rate: frozen_video_frame_rate(cached_probe_json.as_deref()),
@@ -978,6 +979,7 @@ impl TranscodeManager {
             speaker_atmos_source: std::sync::OnceLock::new(),
             // A cached generation is served from its start.
             media_origin_exact: true,
+            picture_lead_ms: 0,
             // A cache hit only ever answers a transcode request (`serve_cached`
             // is reached from the transcode path alone); the encoder label goes to
             // "cached" here, which is exactly why the method is not read off it.

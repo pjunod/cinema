@@ -42,6 +42,10 @@ impl ScratchFold {
     pub(super) fn has_pending(&self) -> bool {
         self.pending.is_some()
     }
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn pending(&self) -> Option<&(Id, AssetIoV1)> {
+        self.pending.as_ref()
+    }
     pub(super) fn pending_read_with_only_reader_copies(&self) -> Option<Id> {
         let (io, AssetIoV1::ReadRange { lease_id, .. }) = self.pending.as_ref()? else {
             return None;

@@ -628,7 +628,7 @@ struct DvrActionButton: View {
         // `.borderedProminent` are different types, and erasing them to pick
         // between them costs more than writing both.
         if prominent {
-            button.font(.system(size: 13, weight: .semibold)).buttonStyle(.borderedProminent)
+            button.font(.system(size: 13, weight: .semibold)).buttonStyle(.accentProminent)
         } else {
             button.font(.system(size: 13, weight: .semibold)).buttonStyle(.bordered)
         }

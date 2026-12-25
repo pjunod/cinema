@@ -11,6 +11,7 @@ from validation import mirror_guard
 from validation import promotion_unit_retention as retention
 from validation import python_unit_receipts as receipts
 from validation import qualification_unit_continuation as commands
+from validation import recipe_pins
 from validation import workspace_rust_outcomes as native
 from validation.native_makefile_compatibility import reviewed_native_makefile_transition
 
@@ -54,9 +55,18 @@ STACK_8M_JOB = '89fcea13dc18711bb02021fcd414e2489a07ce51831e0322fbc9940637e0fd3b
 # helper and test it exercised. Checkout, image, toolchain, Cargo flags,
 # job/test threads, stack, timeout and resource limits are unchanged; current
 # admission accepts only this recipe.
-CURRENT_JOB = 'd5ab64d11a15bc00aedfb2c6d099bd079f94091a4dcedef585aaa1384cda1fd6'
+ROOT_STEP_RETIRED_JOB = 'd5ab64d11a15bc00aedfb2c6d099bd079f94091a4dcedef585aaa1384cda1fd6'
+# Reviewed image pin only (2026-12-23): the container moves from BASELINE_IMAGE
+# to CI_IMAGE: added tools and libraries and a newer media runtime base
+# (docs/ci/GENERAL-LANE-IMAGE.md). rust-toolchain.toml still fixes the compiler.
+# Commands, flags, threads, stack, timeout and limits are unchanged. No pass
+# recorded on another image is retained.
+CURRENT_JOB = 'f8385e1c542e9942cca501ca2bcb2c0541d26716626ffcf46a1abb8d01b3d202'
+# A `stands-for` pin says the recipe does what the baseline does, on CI_IMAGE.
+BASELINE_IMAGE = b'6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d'
+CI_IMAGE = b'0bceeb18293884dc3dd0fb4a8b1516d8083f69bdde97f7ad779c81d2945b34bc'
 HISTORICAL_JOBS = (ORIGINAL_JOB, PRE_NONVOTER_JOB, NONVOTER_JOB, CGROUP_PARSE_JOB, TIMEOUT_180_JOB,
-                   IMAGE_6A989B4D_JOB, STACK_8M_JOB, CURRENT_JOB)
+                   IMAGE_6A989B4D_JOB, STACK_8M_JOB, ROOT_STEP_RETIRED_JOB, CURRENT_JOB)
 PROTECTED = {'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'Makefile'}
 NATIVE_ACTIONS = ('.cargo/', '.github/actions/rust-native-deps/', '.github/actions/ffmpeg/',
                   '.github/actions/cargo-cache/', '.github/actions/cargo-cache-finalize/')
@@ -362,6 +372,8 @@ PLAYBACK_INFO_ON_SPLIT_WORKFLOW_SHA256 = '934b96097613e522ac6b5b73ed057866cc6416
 # restores that reviewed workflow byte for byte.
 PLAYBACK_INFO_ON_STRUCTURE_GATE_WORKFLOW_SHA256 = '606a49bfefe3de8a5dcd8c9df82cf3d1776a0f47bd72fdab9171a6a3cf307e91'
 DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE = 'eb1a3fdc18795a58d10ae18e1dff4f1eb1b2540b'
+# Closed: these whole-file identities are for commits made before per-job pins.
+# Never add one. A current ci.yml is reviewed through validation/recipe-pins/ci.yml.
 COVERAGE_WORKFLOW_BASES = {
     # The fresh cluster daemon job uses the pinned static parser. These
     # variants cover the separate and combined reviewed ARM and debug jobs.
@@ -539,6 +551,11 @@ COVERAGE_WORKFLOW_BASES = {
     '234a909788dc7657eda142a46091ac4561480b6b34589327d4bc0884c0d40686': (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
+    # Only the independent VOD browser job's deadline changes from the
+    # preceding workflow. The continued preflight and Rust recipes are unchanged.
+    '4cc01c8c55ccbc61905d2bbe61b280fd35564b0111a1b3ca0b473b19402b49b8': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
     # Workspace coverage uploads the failed campaign log and host receipt from
     # its separate qualification job. The continued preflight and Rust check
     # jobs have the same recipe as 234a9097 above.
@@ -549,6 +566,26 @@ COVERAGE_WORKFLOW_BASES = {
     # existing small jobs. Main's coverage diagnostics and all job steps
     # are retained.
     'fa94008112857a9b7269658d449cfbb8eb075b916d6f185bfcd6e55af32f0f63': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    # The same workflow with rust_compile's image re-pinned to the build that adds
+    # the macOS standard library. No other line of ci.yml changes.
+    'df3a63961e642410c481713585db8ed22911210e1b2a4b6279079752eac44848': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    # The re-pinned workflow above with the VOD browser job's longer deadline.
+    # The continued preflight and Rust recipes are unchanged.
+    '038d0eb82ba5f47335e812693be8cc6745e1970e431dafabcdc9a7d597cdf014': (
+        DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
+    ),
+    # First, only scheduling changes: container jobs move to the CI Fleet label classes
+    # (ci-fleet-plurx-light-v1, ci-fleet-plurx-heavy-v1). The check job's
+    # partitions all select the heavy class; web_layout and vod_web stay, and
+    # preflight returns to a high-cpu general runner. That move keeps every
+    # compile and test step and image.
+    # Then `check` and `cluster_daemon` take a 16 GiB container and end by
+    # printing the job's memory use. Every compile and test step is unchanged.
+    '19c58f0b1781da8b64aa7ecfa1df1d363be887466ab8ff722a9d857a794c4d6c': (
         DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, DAEMON_RECOVERY_WORKFLOW_SHA256,
     ),
 }
@@ -591,8 +628,34 @@ def without_full_rust_fixture_storage(raw):
     return raw.replace(added, original, 1)
 
 
+def pinned_workflow(raw):
+    try:
+        recipe_pins.require_reviewed_workflow('ci.yml', raw, baseline=DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE)
+    except receipts.ReceiptError:
+        return False
+    return True
+
+
+def ci_images(raw):
+    return set(re.findall(rb'/plurx-ci@sha256:([0-9a-f]{64})', raw))
+
+
+def require_same_image(prior, current):
+    receipts.require(ci_images(prior) == ci_images(current),
+                     'Historical Rust passes were recorded on another CI image')
+
+
 def continuation_preflight_recipe(raw):
-    raw = without_full_rust_fixture_storage(mirror_guard.historical_recipe(raw))
+    raw = mirror_guard.historical_recipe(raw)
+    pinned = b'SOURCE_GATE_REPAIR_SELECTION_SHA256' in raw and pinned_workflow(raw)
+    if pinned:
+        receipts.require(ci_images(raw) == {CI_IMAGE}, 'Pinned workflow does not run on the reviewed CI image')
+        # Each pin says its recipe still does what this baseline does. A recipe
+        # reviewed without that statement is refused here and cuts old passes.
+        raw = retention.git_bytes(DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, '.github/workflows/ci.yml')
+        receipts.require(raw is not None and hashlib.sha256(raw).hexdigest() == DAEMON_RECOVERY_WORKFLOW_SHA256,
+                         'Reviewed uninstrumented coverage baseline is missing')
+    raw = without_full_rust_fixture_storage(raw)
     if b'SOURCE_GATE_REPAIR_SELECTION_SHA256' not in raw:
         return raw
     from validation import source_gate_repair as continuation
@@ -630,7 +693,8 @@ def continuation_preflight_recipe(raw):
     else:
         receipts.require(hdr_guard in check and check.replace(hdr_guard, hdr_original) == expected_check,
                          'Ordinary continuation changed the reviewed Rust recipe')
-    return raw.replace(preflight, previous).replace(check, expected_check)
+    raw = raw.replace(preflight, previous).replace(check, expected_check)
+    return raw.replace(BASELINE_IMAGE, CI_IMAGE) if pinned else raw
 
 
 def selected_preflight_projection(raw):
@@ -769,7 +833,9 @@ def authenticate(api, descriptor, binding, candidate, *, current_run=None):
                      and jobs[0]['status'] in ('success','failure'), 'Original native Rust job differs')
     workflow = retention.git_bytes(prior, '.github/workflows/ci.yml').decode()
     check_workflow_environment(workflow,HISTORICAL_JOBS)
-    check_workflow_environment(retention.git_bytes(candidate,'.github/workflows/ci.yml').decode(),CURRENT_JOB)
+    current = retention.git_bytes(candidate,'.github/workflows/ci.yml')
+    check_workflow_environment(current.decode(),CURRENT_JOB)
+    require_same_image(workflow.encode(), current)
     commands.authenticate_scope(api, run_id, run, workflow, record, prior, repository)
     authenticate_native_inputs(api, inputs, binding, repository, prior)
     source = api.bytes(f'/actions/jobs/{job_id}/logs')

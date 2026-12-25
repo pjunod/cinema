@@ -379,6 +379,9 @@ struct State {
     epoch: u64,
     cap: ResourceCapacity,
     capacity_observed_at: Option<std::time::Instant>,
+    /// See `ResourceLedger::pin_evidence_clock`.
+    #[cfg(any(test, all(feature = "fixtures", target_os = "linux")))]
+    pinned_evidence_clock: Option<std::time::Instant>,
     used: ResourceVector,
     next_reservation: u64,
     next_family: u64,
@@ -396,6 +399,27 @@ struct State {
     attempt_support: Option<finalization_support::SupportEntry>,
     native_factory_support: Option<finalization_support::SupportEntry>,
     next_support_generation: u64,
+}
+
+/// Keeps a test's real capacity sample as fresh as when it was measured, so a
+/// stalled host cannot age it before the reservation the test makes from it.
+/// Dropping it returns the ledger to the real clock. Hold it across that
+/// reservation only: a newer sample would be later than the held clock.
+/// Holds do not nest: whichever drops first releases the clock for all.
+#[cfg(any(test, all(feature = "fixtures", target_os = "linux")))]
+#[must_use = "the ledger returns to the real clock when this drops"]
+pub struct HeldCapacitySample {
+    ledger: ResourceLedger,
+}
+
+#[cfg(any(test, all(feature = "fixtures", target_os = "linux")))]
+impl Drop for HeldCapacitySample {
+    fn drop(&mut self) {
+        // A poisoned ledger already refuses everything; do not panic in drop.
+        if let Ok(mut state) = self.ledger.inner.lock() {
+            state.pinned_evidence_clock = None;
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -777,6 +801,19 @@ impl State {
             || (pair == serialized && entry.contained.is_none())
     }
 
+    /// The one clock every check of this ledger's capacity evidence reads.
+    fn evidence_now(&self) -> std::time::Instant {
+        #[cfg(any(test, all(feature = "fixtures", target_os = "linux")))]
+        if let Some(pinned) = self.pinned_evidence_clock {
+            return pinned;
+        }
+        std::time::Instant::now()
+    }
+    /// Age of a capacity observation; zero if it is later than the clock.
+    fn evidence_age(&self, observed_at: std::time::Instant) -> std::time::Duration {
+        self.evidence_now().saturating_duration_since(observed_at)
+    }
+
     fn assess(&self, demand: WorkloadDemand) -> Result<ResourceVector, AdmissionRefusal> {
         let tasks = match demand.resources {
             Metric::Known(resources) => TaskClaim::from_processes(resources.processes),
@@ -802,7 +839,7 @@ impl State {
         }
         if self
             .capacity_observed_at
-            .is_some_and(|at| at.elapsed() > std::time::Duration::from_secs(1))
+            .is_some_and(|at| self.evidence_age(at) > finalization_support::FRESH_FOR)
         {
             return Err(AdmissionRefusal::InsufficientEvidence);
         }
@@ -880,6 +917,8 @@ impl ResourceLedger {
                 epoch: limit_epoch,
                 cap: hard_cap,
                 capacity_observed_at: None,
+                #[cfg(any(test, all(feature = "fixtures", target_os = "linux")))]
+                pinned_evidence_clock: None,
                 used: ResourceVector::default(),
                 next_reservation: 1,
                 next_family: 1,
@@ -1330,6 +1369,37 @@ impl ResourceLedger {
         Ok(state.epoch)
     }
 
+    /// Hold this ledger's evidence clock at `now`. A fixture's observation then
+    /// ages only when the test moves the clock, never while a loaded host has
+    /// the test descheduled. A runtime that refreshes real capacity must not
+    /// stay pinned: its next sample would be later than the clock. Such a test
+    /// uses `hold_sampled_capacity` around its own reservation instead.
+    #[cfg(any(test, all(feature = "fixtures", target_os = "linux")))]
+    fn pin_evidence_clock(&self, now: std::time::Instant) {
+        self.inner.lock().expect("state").pinned_evidence_clock = Some(now);
+    }
+
+    /// Observe `cap` as a fixture and pin the evidence clock to that moment.
+    /// The Linux attempt-root fixture is built for other crates' tests, hence
+    /// the `fixtures` gate; no shipping build enables it.
+    #[cfg(any(test, all(feature = "fixtures", target_os = "linux")))]
+    fn observe_pinned_capacity(&self, cap: ResourceCapacity) -> Result<u64, AdmissionRefusal> {
+        let now = std::time::Instant::now();
+        self.pin_evidence_clock(now);
+        self.observe_capacity(cap, now)
+    }
+
+    /// Hold the evidence clock at the time of the ledger's own latest sample
+    /// until the returned guard drops.
+    #[cfg(any(test, all(feature = "fixtures", target_os = "linux")))]
+    fn hold_sampled_capacity(&self) -> HeldCapacitySample {
+        let mut state = self.inner.lock().expect("state");
+        state.pinned_evidence_clock = state.capacity_observed_at;
+        HeldCapacitySample {
+            ledger: self.clone(),
+        }
+    }
+
     /// Ledger-only demotion of a joined rolling copy to its extinct-copy
     /// charge; see `State::demote_extinct_copy`. The caller must hold the
     /// role's matched original `CopyProcessClosure` and have established
@@ -1483,7 +1553,9 @@ impl ResourceLedger {
             capacity_observation_age_ms: state
                 .capacity_observed_at
                 .map(|at| {
-                    Metric::Known(u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX))
+                    Metric::Known(
+                        u64::try_from(state.evidence_age(at).as_millis()).unwrap_or(u64::MAX),
+                    )
                 })
                 .unwrap_or(Metric::Unknown(UnknownReason::InsufficientEvidence)),
             managed_memory_peak_bytes: if state.any_support()

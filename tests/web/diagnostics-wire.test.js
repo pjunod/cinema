@@ -13,3 +13,16 @@ test('shared diagnostic events preserve codec layers and refuse private fields',
  const fixtures=JSON.parse(fs.readFileSync('crates/plurx-core/tests/fixtures/diagnostics-events-v1.json'));
  for(const c of fixtures.cases) { let valid=false;try {context.wire.event(c.json);valid=true;}catch{}assert.equal(valid,c.valid,c.name); }
 });
+test('the wire carries exactly the code list plurx-core validates',()=>{
+ const list=JSON.parse(fs.readFileSync('crates/plurx-core/tests/fixtures/diagnostics-codes-v1.json'));
+ assert.deepEqual([...context.wire.codes],[...list.codes,...list.reserved]);
+ const {copies}=require('../../scripts/diagnostics-codes');
+ for(const {file,current,next} of copies())assert.equal(current,next,file+': run scripts/diagnostics-codes --embed');
+});
+test('a refusal is named by its typed code, never by free text',()=>{
+ assert.equal(context.wire.code('hevc_configuration_unverified'),'hevc_configuration_unverified');
+ assert.equal(context.wire.code('drm_unsupported'),'drm_unsupported');
+ assert.equal(context.wire.code('a_code_this_build_has_never_heard_of'),'unlisted');
+ assert.equal(context.wire.code('https://CANARY_HOST/?token=CANARY_SECRET'),'unlisted');
+ for(const absent of [null,undefined,'',42,{}])assert.equal(context.wire.code(absent),'untyped');
+});

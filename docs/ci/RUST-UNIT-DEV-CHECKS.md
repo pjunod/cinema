@@ -45,7 +45,7 @@ unchanged) takes the `units` branch instead of running a command:
 1. builds a nextest archive with one `--package` per named crate. The
    `workspace` scope instead builds the archive exactly as the lane does:
    the whole unit workspace with `--features plurxd/cluster` and the lane's
-   `RUST_MIN_STACK=16777216`. A targeted check cannot name `plurxd/cluster`
+   `RUST_MIN_STACK=33554432`. A targeted check cannot name `plurxd/cluster`
    unless plurxd is selected, so it gives each named package, and each
    member it depends on directly, the features of its own that the lane's
    build turns on: those `plurxd/cluster` reaches and those the other
@@ -68,7 +68,11 @@ unchanged) takes the `units` branch instead of running a command:
    most 10 GiB and only what both of `scripts/ci-cache-prune`'s rules leave
    over: the 30 GiB budget less the rest of the runner root and room for the
    lane target's full 21 GiB, and free disk less the pruner's floor and the
-   job's own 25 GiB. The pruner removes it after the lane targets. Workspace checks
+   job's own 25 GiB. A CI Fleet cache disk large enough for two full lane
+   targets, the Cargo home and the cache sets the cache's room aside instead:
+   the job prunes the oldest lane targets only as far as the cache needs to
+   reach 10 GiB, and logs the grant and the disk size. The pruner removes the
+   cache after the lane targets. Workspace checks
    publish adoptable receipts and keep the wrapper-free policy of the lanes
    whose checks refuse `RUSTC_WRAPPER`. Job logs show the cache mode and
    compiler hit statistics;
@@ -77,7 +81,8 @@ unchanged) takes the `units` branch instead of running a command:
    with nothing adopted, narrowed to the matching tests, in one shard, and
    states the archive's size and SHA-256 as the lane's plan does;
 3. runs it with `rust_units shard` in the lane shard's harness: the same image,
-   pinned nextest, `--profile ci`, two test threads on at most three CPUs, an
+   pinned nextest, `--profile ci`, on at most three CPUs with two test threads
+   (a lane shard runs three), an
    8 MiB stack, D-Bus, the FFmpeg action and frames with checkpoints. The
    job's tokens and the Cargo target directory are withheld from the tests;
 4. in workspace scope, `devcheck-receipts` publishes one receipt per crate, named
@@ -151,7 +156,7 @@ Still in the trust base, as for the lane's own receipts:
 - Main changing `compile.yml` or any other harness file between the check and
   the lane re-keys everything; the lane then runs the tests. So does merging
   main into the branch after the check when main changed any crate.
-- The check's VM has 20 GiB; a lane shard has 7 GiB. Resource-dependent
+- The check's VM has 20 GiB; a lane shard has 3 GiB. Resource-dependent
   outcomes can differ, as between the lane's general runners.
 - Doctests are not run by either.
 
