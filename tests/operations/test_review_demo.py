@@ -3,6 +3,7 @@ import hashlib
 import http.server
 import importlib.util
 import json
+import re
 import stat
 import tempfile
 import threading
@@ -147,10 +148,30 @@ class ReviewDemoExposure(unittest.TestCase):
         seed = script.index("python3 /root/cinema-demo/seed.py")
         self.assertLess(script.index("systemctl stop caddy"), install)
         self.assertLess(bind, install)
-        # Without it the packaged unit cannot create its database.
+        # Without it 0.12.0 cannot create its database.
         self.assertLess(script.index("SQLITE_TMPDIR=/var/lib/plurx"), install)
         self.assertLess(install, seed)
         self.assertLess(seed, script.index("systemctl restart caddy"))
+
+    def test_the_package_is_checked_before_it_is_installed(self):
+        script = (DEMO / "bootstrap.sh.tftpl").read_text()
+        self.assertLess(script.index("set -euo pipefail"), script.index("curl "))
+        self.assertLess(script.index("curl "), script.index('"${sha256}  $deb" | sha256sum -c -'))
+        self.assertLess(script.index("sha256sum -c -"), script.index('install -y "$deb"'))
+
+    def test_only_web_ports_are_open_to_everyone(self):
+        stack = (DEMO / "main.tf").read_text()
+        rules = re.findall(r"port_info \{(.*?)\n  \}", stack, re.S)
+        ports = {}
+        for rule in rules:
+            low, high = (re.search(rf"{k}\s*=\s*(\d+)", rule)[1] for k in ("from_port", "to_port"))
+            self.assertEqual(low, high)
+            ports[int(low)] = "cidrs     = [var.ssh_cidr]" in rule
+        self.assertEqual(ports, {22: True, 80: False, 443: False})
+
+    def test_the_access_log_drops_session_tokens(self):
+        script = (DEMO / "bootstrap.sh.tftpl").read_text()
+        self.assertRegex(script, r"request>uri query \{\s+delete token\s+\}")
 
 
 if __name__ == "__main__":

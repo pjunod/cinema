@@ -38,7 +38,17 @@ python3 /root/cinema-demo/seed.py
 
 cat > /etc/caddy/Caddyfile <<'CADDY'
 ${hostname} {
-	log
+	# The apps put a session token in media and image addresses.
+	log {
+		format filter {
+			wrap json
+			fields {
+				request>uri query {
+					delete token
+				}
+			}
+		}
+	}
 	reverse_proxy 127.0.0.1:32400
 }
 CADDY

@@ -13,7 +13,9 @@ listed at $24 a month in December 2026; destroy it when the review is over.
 
 You need Terraform and AWS credentials that may manage Lightsail;
 [iam-policy.json](iam-policy.json) lists the permissions this stack uses.
-Keep the state file outside the checkout: `destroy` needs it.
+Keep the state file outside the checkout: `destroy` needs it. The policy covers
+`us-east-1` only; edit it to use another `region`. It covers every Lightsail
+resource there, so do not use it in an account with other Lightsail servers.
 
 ```sh
 cd deploy/review-demo
@@ -23,8 +25,9 @@ export TF_VAR_ssh_cidr="$(curl -fsS https://checkip.amazonaws.com)/32"
 terraform apply
 ```
 
-The films take several minutes to download. The public address answers only
-after the library and both accounts exist. Follow progress with
+The films take several minutes to download. Cinema is public only after the
+library and both accounts exist. If the VM restarts before then, run
+`terraform apply -replace=aws_lightsail_instance.demo` to start again. Follow progress with
 `sudo tail -f /var/log/cinema-demo.log` over the `ssh` output; the last line is
 `cinema review demo ready`.
 
@@ -46,6 +49,9 @@ Apple publishes no address list for its reviewers, so ports 80 and 443 stay
 open to everyone. `sudo journalctl -u caddy` shows who connected.
 
 ## Tear it down
+
+Terraform asks for both `TF_VAR_` values again, so export them first if this is
+a new shell.
 
 ```sh
 terraform destroy

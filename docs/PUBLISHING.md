@@ -335,16 +335,12 @@ table, with Terraform: `apply` stands it up and `destroy` removes it.
 | Seeded with content you have the **right to distribute** | This is the part people get wrong |
 | Up for the whole review window, and again for every resubmission | Reviews get reassigned; a server that was up on Tuesday and down on Thursday reads as a broken app |
 
-**On the content:** point the demo server at films that are legally yours to
-show a stranger — the Blender open movies (*Big Buck Bunny*, *Sintel*, *Tears
-of Steel*, *Cosmos Laundromat*) are the standard choice, CC-BY, and they're
-real H.264/HEVC files with proper metadata so the library actually looks like a
-library. Add a couple of large MKVs if you want the reviewer to see the
-transcode path work. Do **not** point a reviewer at your own library: Cinema is
-a player for media you already have, which is fine, but a reviewer browsing a
-wall of scene releases is an invitation to a
+**On the content:** use films that are legally yours to show a stranger. The
+Blender open movies (*Big Buck Bunny*, *Sintel*, *Tears of Steel*, *Cosmos
+Laundromat*) are CC-BY and the standard choice. Do **not** point a reviewer at
+your own library: a wall of scene releases invites a
 [5.2](https://developer.apple.com/app-store/review/guidelines/#intellectual-property)
-intellectual-property rejection that no appeal will fix.
+intellectual-property rejection.
 
 **How to read a rejection here:** "we were unable to sign in" or "the app
 displayed no content" is a 2.1, not a judgement on the app. The usual fix is
