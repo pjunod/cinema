@@ -2200,7 +2200,7 @@ assert.equal(context.ACT_TIMER, null);
         vod_web = workflow.split("\n  vod_web:", 1)[1].split(
             "\n  web_layout:", 1
         )[0]
-        # A capacity edge: both Chromium gates pin the same four cores.
+        # A capacity edge: both Chromium gates can land on one physical host.
         self.assertIn("needs: [scope, structure, web_layout]", vod_web)
         self.assertIn("--cpuset-cpus 0-3", vod_web)
         self.assertIn("--cpuset-cpus 0-3", web_layout)
@@ -5488,13 +5488,7 @@ assert.equal(context.ACT_TIMER, null);
         general = local("Linux", "X64", "lab", "general")
         # Container jobs that ran on `general` run in a one-job CI Fleet VM of
         # the light label class (FIRECRACKER_LABEL_CLASSES.md in noirr/ci-fleet);
-        # host-mode jobs stay on `general` until the host class exists. So do
-        # the jobs that download from a package registry, which a guest's
-        # egress proxy refuses (test_web_types.py names them).
-        registry_jobs = {
-            (".forgejo/workflows/main-fast-lane.yml", "web_compile"),
-            (".forgejo/workflows/effort-ci.yml", "web_static"),
-        }
+        # host-mode jobs stay on `general` until the host class exists.
         light = "    runs-on: [ci-fleet-plurx-light-v1]"
         # Container-bounded heavy and compile jobs run in a one-job VM of the
         # heavy label class.
@@ -5530,8 +5524,7 @@ assert.equal(context.ACT_TIMER, null);
                 if runs_on is None:
                     self.assertIn("\n    uses:", block, f"{path}:{name} has no runner")
                     continue
-                in_class = "\n    container:" in block and (path, name) not in registry_jobs
-                expected = light if in_class else general
+                expected = light if "\n    container:" in block else general
                 if (
                     path == ".forgejo/workflows/ci.yml" and name == "apple"
                 ) or (
@@ -5539,24 +5532,16 @@ assert.equal(context.ACT_TIMER, null);
                     and name == "apple_compile"
                 ):
                     expected = apple
-                elif path in (
-                    ".forgejo/workflows/ci.yml", ".forgejo/workflows/effort-ci.yml"
-                ) and name == "preflight":
-                    # They can stage NumPy from PyPI, so they stay off the class too.
-                    expected = release_high_cpu
                 elif path == ".forgejo/workflows/ci.yml" and name in {
-                    "check", "cluster_daemon"
+                    "check", "cluster_daemon", "web_layout"
                 }:
                     # Container-bounded heavy jobs run in a one-job CI Fleet VM
                     # of the heavy label class. The daemon suite's pinned image
                     # retains shipped FFmpeg 8.
                     expected = heavy
-                elif path == ".forgejo/workflows/ci.yml" and name in {
-                    "web_layout", "vod_web"
-                }:
-                    # web_layout's first run on the class is still to be
-                    # proven; vod_web's Cargo cache demands 45 GB
-                    # free, more than the class's 40 GiB guest disk.
+                elif path == ".forgejo/workflows/ci.yml" and name == "vod_web":
+                    # Its Cargo cache demands 45 GB free, more than the
+                    # class's 40 GiB guest disk.
                     expected = "    runs-on: [ci-nonvoter-heavy-amd64]"
                 elif path == ".forgejo/workflows/ci.yml" and name == "rust_coverage":
                     expected = "    runs-on: [ci-nonvoter-heavy-amd64]"
@@ -6208,7 +6193,7 @@ assert.equal(context.ACT_TIMER, null);
                 if light in selected:
                     expected_labels = light
                 else:
-                    expected_labels = (*general, "high-cpu") if (relative, name) in bounded_preflights else general
+                    expected_labels = general
                     if not any(set(labels) == set(expected_labels) for labels in selected):
                         continue
                 header = block.split("    steps:\n", 1)[0]
