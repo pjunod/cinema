@@ -16,7 +16,6 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures_util::{stream, StreamExt};
 use plurx_core::cluster::membership_types::ArtworkPeerAuth;
-use plurx_core::domain::Item;
 use plurx_core::error::StoreError;
 use plurx_core::store::ArtworkInventoryItem;
 #[cfg(test)]
@@ -1101,6 +1100,11 @@ fn derivative_command(
     if matches!(extension, "jpg" | "jpeg") {
         command.args(["-q:v", "3"]);
     }
+    if codec == "png" {
+        // Scaling a palette PNG in its own format drops the transparent entry
+        // and paints a see-through title logo onto a solid box.
+        command.args(["-pix_fmt", "rgba"]);
+    }
     command.args(["-f", "image2pipe", "-vcodec", codec, "pipe:1"]);
     crate::producer_spawn::configure_ffmpeg_runtime(&mut command, runtime_cache);
     command
@@ -1897,37 +1901,31 @@ async fn install_artwork(
 struct ArtworkReference {
     item_id: i64,
     filename: String,
+    /// A title logo, which has its own way back when every copy is gone.
+    title_logo: bool,
 }
 
-trait ArtworkPaths {
-    fn into_artwork_paths(self) -> (i64, Option<String>, Option<String>);
-}
-
-impl ArtworkPaths for Item {
-    fn into_artwork_paths(self) -> (i64, Option<String>, Option<String>) {
-        (self.id, self.poster_path, self.backdrop_path)
-    }
-}
-
-impl ArtworkPaths for ArtworkInventoryItem {
-    fn into_artwork_paths(self) -> (i64, Option<String>, Option<String>) {
-        (self.id, self.poster_path, self.backdrop_path)
-    }
-}
-
-fn artwork_references<T: ArtworkPaths>(items: Vec<T>) -> Vec<ArtworkReference> {
-    let mut references = BTreeMap::<String, i64>::new();
+fn artwork_references(items: Vec<ArtworkInventoryItem>) -> Vec<ArtworkReference> {
+    let mut references = BTreeMap::<String, (i64, bool)>::new();
     for item in items {
-        let (item_id, poster_path, backdrop_path) = item.into_artwork_paths();
-        for filename in [poster_path, backdrop_path].into_iter().flatten() {
+        for (filename, title_logo) in [
+            (item.poster_path, false),
+            (item.backdrop_path, false),
+            (item.logo_path, true),
+        ] {
+            let Some(filename) = filename else { continue };
             if safe_artwork_name(&filename).is_ok() {
-                references.entry(filename).or_insert(item_id);
+                references.entry(filename).or_insert((item.id, title_logo));
             }
         }
     }
     references
         .into_iter()
-        .map(|(filename, item_id)| ArtworkReference { item_id, filename })
+        .map(|(filename, (item_id, title_logo))| ArtworkReference {
+            item_id,
+            filename,
+            title_logo,
+        })
         .collect()
 }
 
@@ -2023,7 +2021,7 @@ fn managed_artwork_filename(filename: &str) -> bool {
     if item_id <= 0 {
         return false;
     }
-    if matches!(kind, "poster" | "backdrop") {
+    if matches!(kind, "poster" | "backdrop" | "logo") {
         return true;
     }
     kind.strip_prefix("poster-").is_some_and(|digest| {
@@ -2127,7 +2125,8 @@ fn supported_artwork_extension(extension: &str) -> bool {
 
 fn managed_artwork_stem(stem: &str) -> Option<&str> {
     let (item_id, kind) = stem.split_once('-')?;
-    (item_id.parse::<i64>().ok()? > 0 && matches!(kind, "poster" | "backdrop")).then_some(kind)
+    (item_id.parse::<i64>().ok()? > 0 && matches!(kind, "poster" | "backdrop" | "logo"))
+        .then_some(kind)
 }
 
 /// Classify the two immutable artwork formats Plurx publishes. Keeping this
@@ -2616,6 +2615,27 @@ enum ArtworkReconciliation {
     Full,
 }
 
+/// Whether the artwork directory holds any file. An unmounted one is usually
+/// still there, only empty, and says nothing about what has been lost.
+async fn artwork_directory_in_use(state: &AppState) -> bool {
+    let Ok(mut entries) = tokio::fs::read_dir(&state.artwork_dir).await else {
+        return false;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        if entry.file_type().await.is_ok_and(|kind| kind.is_file()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Drop a logo whose file is gone, so the title logo pass asks for it again.
+async fn forget_lost_logo(state: &AppState, item_id: i64, filename: &str) {
+    if let Err(error) = state.store.forget_title_logo(item_id, filename).await {
+        tracing::warn!(item_id, %error, "cannot forget a lost title logo");
+    }
+}
+
 /// Reconcile every filename named by replicated item rows onto this node.
 /// Peer copies are preferred; source/provider repair is a bounded fallback for
 /// the case where the last node holding a file disappeared before convergence,
@@ -2628,7 +2648,8 @@ async fn materialize_once(
     orphan_walker: &mut ArtworkOrphanWalker,
 ) -> Result<MaterializeReport, StoreError> {
     let orphans_removed = sweep_content_orphans(state, orphan_walker).await;
-    if !state.cluster.role().is_clustered() {
+    let clustered = state.cluster.role().is_clustered();
+    if !clustered && !artwork_directory_in_use(state).await {
         return Ok(MaterializeReport {
             orphans_removed,
             ..Default::default()
@@ -2643,7 +2664,12 @@ async fn materialize_once(
     } else {
         *item_cursor = items.last().map_or(0, |item| item.id);
     }
-    let references = artwork_references(items);
+    let mut references = artwork_references(items);
+    if !clustered {
+        // No peer to copy from, and the artwork sweep repairs a lost poster or
+        // backdrop from the item row. A logo it can only ask for again.
+        references.retain(|reference| reference.title_logo);
+    }
     let mut report = MaterializeReport {
         references: references.len(),
         orphans_removed,
@@ -2674,6 +2700,20 @@ async fn materialize_once(
     report.missing = missing.len();
     let now = Instant::now();
     retain_recent_artwork_repairs(repair_after, now);
+    if !clustered {
+        for reference in missing {
+            // A file that is there but cannot be read just now is not lost.
+            let path = state.artwork_dir.join(&reference.filename);
+            let gone = tokio::fs::symlink_metadata(&path)
+                .await
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+            if !gone {
+                continue;
+            }
+            forget_lost_logo(state, reference.item_id, &reference.filename).await;
+        }
+        return Ok(report);
+    }
     if missing.is_empty() {
         return Ok(report);
     }
@@ -2714,12 +2754,16 @@ async fn materialize_once(
     let mut unresolved_by_item = BTreeMap::<i64, Vec<String>>::new();
     let mut deferred_items = BTreeSet::new();
     let mut observed_items = BTreeSet::new();
+    let mut unresolved_logos = BTreeSet::new();
     while let Some((reference, outcome)) = pulls.next().await {
         observed_items.insert(reference.item_id);
         match outcome {
             ArtworkPullOutcome::Copied => report.copied += 1,
             ArtworkPullOutcome::Missing => {
                 report.unresolved += 1;
+                if reference.title_logo {
+                    unresolved_logos.insert(reference.filename.clone());
+                }
                 unresolved_by_item
                     .entry(reference.item_id)
                     .or_default()
@@ -2752,6 +2796,19 @@ async fn materialize_once(
     }
 
     for (item_id, filenames) in repair_items.into_iter().take(SOURCE_REPAIRS_PER_PASS) {
+        // A logo no node holds is forgotten, and the title logo pass asks TMDB
+        // for it again like any title it has not asked about. Only the item's
+        // poster and backdrop need the source repair below.
+        let (logos, filenames): (Vec<_>, Vec<_>) = filenames
+            .into_iter()
+            .partition(|filename| unresolved_logos.contains(filename));
+        for filename in logos {
+            forget_lost_logo(state, item_id, &filename).await;
+        }
+        if filenames.is_empty() {
+            repair_after.remove(&item_id);
+            continue;
+        }
         let local_deadline = tokio::time::Instant::now() + SOURCE_REPAIR_LEASE;
         match tokio::time::timeout_at(
             local_deadline,

@@ -130,13 +130,7 @@ impl Segmenter {
                     )));
                 }
             }
-            let segment = merge_retaining_bounded(
-                fragments,
-                &self.init,
-                index as u32 + 1,
-                self.retain_hevc_parameter_sets,
-                limits.merge,
-            )?;
+            let segment = self.merge_run(fragments, index)?;
             published.push(Published {
                 index,
                 segment,
@@ -322,6 +316,60 @@ mod tests {
                 assert!((output[0].seconds - (1.0 + f64::from(extra) / 48_000.0)).abs() < 1e-9);
             }
         }
+    }
+
+    /// A copy sends its sound first whichever merge publishes it, and moves
+    /// only bytes: the timing and samples each track declares are unchanged.
+    #[test]
+    fn every_copy_merge_path_leads_with_the_soundtrack() {
+        let policy = CutPolicy::new(1, 1, 64 * 1024, 24, 24_000);
+        let mut source = boundary_fragment();
+        for track in &mut source.tracks {
+            track.base_decode_time = 0;
+        }
+        source.bytes[8..16].fill(1);
+        source.bytes[16..32].fill(2);
+        let publish = |segmenter: Segmenter, lead: bool| {
+            let mut segmenter = segmenter.leading_with_soundtrack(lead);
+            assert!(segmenter.push(source.clone()).expect("buffer").is_none());
+            let mut published = segmenter.finish().expect("publish");
+            assert_eq!(published.len(), 1);
+            published.remove(0).segment.bytes
+        };
+        let ordinary = || Segmenter::following(muxed_init(), policy, 0, vec![0]).unwrap();
+        let bounded = || {
+            Segmenter::following_copy_bounded(muxed_init(), policy, 0, vec![0], limits()).unwrap()
+        };
+        let rolling = || {
+            Segmenter::new_copy_bounded(muxed_init(), policy, Vec::with_capacity(2), 4096, 4096)
+                .unwrap()
+        };
+        let led = publish(ordinary(), true);
+        assert_eq!(led, publish(bounded(), true));
+        assert_eq!(led, publish(rolling(), true));
+        let plain = publish(ordinary(), false);
+
+        let mdat = led.len() - 24;
+        assert_eq!(led[mdat..], [[2; 16].as_slice(), &[1; 8]].concat());
+        assert_eq!(plain[mdat..], [[1; 8].as_slice(), &[2; 16]].concat());
+        let read = |bytes: &[u8]| {
+            let moof = bytes.windows(4).position(|w| w == b"moof").expect("moof") - 4;
+            let tracks = parse_moof(&bytes[moof..mdat - 8], 8, &muxed_init().tracks).unwrap();
+            let samples = |id: u32| {
+                let track = tracks.iter().find(|t| t.track_id == id).expect("track");
+                let run = &track.runs[0];
+                let end = run.data_offset + run.byte_len();
+                let timing: Vec<_> = run
+                    .samples
+                    .iter()
+                    .map(|s| (s.duration, s.size, s.flags, s.cto))
+                    .collect();
+                let payload = bytes[moof + run.data_offset..moof + end].to_vec();
+                (track.base_decode_time, timing, payload)
+            };
+            (samples(1), samples(2))
+        };
+        assert_eq!(read(&led), read(&plain));
     }
 
     #[test]

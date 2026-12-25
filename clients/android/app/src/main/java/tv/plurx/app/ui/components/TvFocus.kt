@@ -48,6 +48,7 @@ import androidx.compose.ui.zIndex
 import kotlinx.coroutines.delay
 import tv.plurx.app.ui.FormFactor
 import tv.plurx.app.ui.currentFormFactor
+import tv.plurx.app.ui.theme.Palette
 
 internal val TvFocusVisibleKey = SemanticsPropertyKey<Boolean>("TvFocusVisible")
 internal var SemanticsPropertyReceiver.tvFocusVisible by TvFocusVisibleKey
@@ -213,6 +214,11 @@ fun TvButton(
             modifier = modifier.tvFocusRing(shape),
             enabled = enabled,
             shape = shape,
+            colors = if (Palette.isMarquee) {
+                ButtonDefaults.buttonColors(containerColor = Palette.accentFill, contentColor = Palette.onAccent)
+            } else {
+                ButtonDefaults.buttonColors()
+            },
             content = content,
         )
     }

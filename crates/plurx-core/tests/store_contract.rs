@@ -595,6 +595,10 @@ const MEDIA_METHODS: &[&str] = &[
     "items_with_artwork_page",
     "artwork_filename_is_referenced",
     "referenced_artwork_filenames",
+    "title_logo",
+    "title_logo_candidates",
+    "put_title_logo",
+    "forget_title_logo",
     "items_missing_genres",
     "update_item_fields",
     "set_nfo_seeded",
@@ -16105,6 +16109,7 @@ const OUTSIDE_STORE_BOOTSTRAP: &[&str] = &[
     "cluster_membership_meta",
     "cluster_node_activity_keys",
     "cluster_node_capabilities",
+    "cluster_node_client_origin",
     "cluster_node_heartbeat_intents",
     "cluster_node_hostnames",
     "cluster_node_http",
@@ -16859,6 +16864,102 @@ async fn fresh_bootstrap_matches_the_migration_chain_from_a_frozen_v42_tree() {
         differences.len(),
         differences.join("\n")
     );
+}
+
+/// Rust's default thread stack, which test threads and Tokio workers get
+/// unless `RUST_MIN_STACK` or a builder says otherwise.
+#[cfg(feature = "hiqlite-contract-tests")]
+const DEFAULT_THREAD_STACK: usize = 2 * 1024 * 1024;
+
+/// An unoptimized build gives every `.await` in a function its own stack
+/// slots for the future it awaits (two copies of it), and a store call's
+/// future is 5 to 14 KB. `migrate_schema` awaits in some seventy migration
+/// branches and, like fresh bootstrap, listed fifty schema installers one by
+/// one. One poll of it came to need 1.5 MB of stack, and starting a store on
+/// a default thread overflowed it; bootstrap needed 0.7 MB.
+///
+/// The installer and settlement futures awaited there are now erased
+/// (`CURRENT_SCHEMA_INSTALLERS`, `settle_migration_attempt`, as
+/// `schema_migration_transaction` already was), so they no longer sit in
+/// those frames. This polls a fresh bootstrap, an open at the current marker
+/// and the whole chain from the frozen schema-42 tree on a thread whose stack
+/// is set explicitly to the default size, so the `RUST_MIN_STACK` the test
+/// lanes export cannot hide a regression. The deepest of the three took
+/// 1.1 MB when this was written; the current-marker open did not fit before.
+///
+/// A stack overflow in this test (the process aborts, naming the thread
+/// `schema-default-stack`) means concrete futures are again awaited directly
+/// in a function with many steps. Erase them like their neighbours; do not
+/// raise the stack.
+#[cfg(feature = "hiqlite-contract-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn schema_bootstrap_and_migration_fit_a_default_thread_stack() {
+    let _case = HIQLITE_CASE.lock().await;
+    let fresh = ContractCluster::start().await;
+    let fresh_client = Client::remote(
+        fresh.addresses.clone(),
+        true,
+        true,
+        CONTRACT_API_SECRET.to_owned(),
+        false,
+        None,
+    )
+    .await
+    .expect("connect fresh default-stack client");
+    let fresh_telemetry = fresh._root.path().join("default-stack-fresh-telemetry.db");
+
+    let frozen = ContractCluster::start().await;
+    let frozen_client = Client::remote(
+        frozen.addresses.clone(),
+        true,
+        true,
+        CONTRACT_API_SECRET.to_owned(),
+        false,
+        None,
+    )
+    .await
+    .expect("connect frozen default-stack client");
+    for result in frozen_client
+        .batch(FROZEN_V42_SCHEMA)
+        .await
+        .expect("submit frozen schema-42 tree")
+    {
+        result.expect("load frozen schema-42 tree");
+    }
+    let frozen_telemetry = frozen._root.path().join("default-stack-chain-telemetry.db");
+
+    let runtime = tokio::runtime::Handle::current();
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("schema-default-stack".to_owned())
+            .stack_size(DEFAULT_THREAD_STACK)
+            .spawn_scoped(scope, || {
+                runtime.block_on(async {
+                    drop(
+                        HiqliteAuthStore::bootstrap(
+                            fresh_client.clone(),
+                            CONTRACT_INSTANCE_ID,
+                            &fresh_telemetry,
+                        )
+                        .await
+                        .expect("bootstrap on a default stack"),
+                    );
+                    drop(
+                        HiqliteAuthStore::open_or_migrate(fresh_client.clone(), &fresh_telemetry)
+                            .await
+                            .expect("open the current schema on a default stack"),
+                    );
+                    drop(
+                        HiqliteAuthStore::open_or_migrate(frozen_client.clone(), &frozen_telemetry)
+                            .await
+                            .expect("migrate the frozen schema-42 tree on a default stack"),
+                    );
+                });
+            })
+            .expect("spawn the default-stack thread")
+            .join()
+            .expect("schema bootstrap and migration on a default stack");
+    });
 }
 
 #[cfg(feature = "hiqlite-contract-tests")]
@@ -24027,11 +24128,192 @@ fn contract_inventory_matches_every_store_method() {
     // the scrub preview sweep (E-DD5EFED2C1). Named in MEDIA_METHODS, covered
     // on both backends by video_files_page_newest_first_with_a_picture_and_a_length.
     // No new trait or supertrait of `Store`.
-    assert_eq!(declared.len(), 706, "review the Store method count");
+    // 706 -> 710: title logos on `MediaStore`: `title_logo` reads a title's
+    // logo for its current TMDB id, `title_logo_candidates` pages the titles
+    // TMDB has not been asked about, `put_title_logo` records an answer fenced
+    // to that id, and `forget_title_logo` drops one whose file is gone. Named
+    // in MEDIA_METHODS, covered on both backends by
+    // title_logos_follow_the_current_match_and_are_asked_once. No new trait or
+    // supertrait of `Store`.
+    assert_eq!(declared.len(), 710, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
     );
+}
+
+#[tokio::test]
+async fn title_logos_follow_the_current_match_and_are_asked_once() {
+    use plurx_core::store::title_logos::{
+        TitleLogoCandidate, TitleLogoOutcome, ABSENT_RETRY_SECS, FAILED_RETRY_SECS,
+    };
+    for_each_backend(|store, backend| async move {
+        let library = store
+            .create_library(&NewLibrary {
+                name: "Logos".into(),
+                kind: LibraryKind::Movies,
+                paths: vec!["/logos".into()],
+                anime: false,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: library: {error}"));
+        let add = |title: &'static str| {
+            let store = Arc::clone(&store);
+            async move {
+                store
+                    .insert_item(&NewItem {
+                        library_id: library.id,
+                        kind: ItemKind::Movie,
+                        parent_id: None,
+                        title: title.into(),
+                        year: Some(2026),
+                        season_number: None,
+                        episode_number: None,
+                    })
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: item: {error}"))
+            }
+        };
+        let matched = |item: i64, tmdb_id: i64| {
+            let store = Arc::clone(&store);
+            async move {
+                store
+                    .apply_metadata(
+                        item,
+                        &MetadataPatch {
+                            tmdb_id: Some(tmdb_id),
+                            enriched: true,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: match: {error}"));
+            }
+        };
+        let due = |now: i64, limit: i64| {
+            let store = Arc::clone(&store);
+            async move {
+                store
+                    .title_logo_candidates(now, limit)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: candidates: {error}"))
+            }
+        };
+        let ids =
+            |rows: &[TitleLogoCandidate]| rows.iter().map(|row| row.item_id).collect::<Vec<_>>();
+        let put = |candidate: TitleLogoCandidate, outcome: TitleLogoOutcome, now: i64| {
+            let store = Arc::clone(&store);
+            async move {
+                store
+                    .put_title_logo(&candidate, &outcome, now)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: put: {error}"))
+            }
+        };
+
+        let older = add("Older").await;
+        let newer = add("Newer").await;
+        add("Never matched").await;
+        matched(older, 10).await;
+        matched(newer, 20).await;
+
+        // Everything already enriched is waiting, newest first and bounded.
+        let candidates = due(0, 10).await;
+        assert_eq!(ids(&candidates), vec![newer, older], "{backend}");
+        assert_eq!(ids(&due(0, 1).await), vec![newer], "{backend}");
+        assert_eq!(candidates[1].tmdb_id, 10, "{backend}");
+        assert_eq!(candidates[1].kind, ItemKind::Movie, "{backend}");
+        assert_eq!(store.title_logo(older).await.expect("read"), None);
+
+        let file = "1-logo-c0123456789abcdef.png";
+        let stored = || TitleLogoOutcome::Stored(file.to_owned());
+        assert!(put(candidates[1].clone(), stored(), 100).await, "{backend}");
+        assert!(
+            put(candidates[0].clone(), TitleLogoOutcome::Absent, 100).await,
+            "{backend}"
+        );
+        assert_eq!(
+            store.title_logo(older).await.expect("read").as_deref(),
+            Some(file),
+            "{backend}"
+        );
+        assert_eq!(store.title_logo(newer).await.expect("read"), None);
+        assert!(due(100, 10).await.is_empty(), "{backend}: both answered");
+        assert_eq!(
+            ids(&due(100 + ABSENT_RETRY_SECS, 10).await),
+            vec![newer],
+            "{backend}: a stored logo is settled, an absent one is asked again"
+        );
+
+        // The artwork cleanup and the cluster copy both see the file, though
+        // the item has no poster.
+        assert!(store
+            .artwork_filename_is_referenced(file)
+            .await
+            .expect("referenced"));
+        assert_eq!(
+            store
+                .referenced_artwork_filenames(&[file.to_owned(), "2-logo-c0.png".to_owned()])
+                .await
+                .expect("batch"),
+            vec![file.to_owned()],
+            "{backend}"
+        );
+        for inventory in [
+            store.items_with_artwork().await.expect("inventory"),
+            store.items_with_artwork_page(0, 10).await.expect("page"),
+        ] {
+            assert_eq!(inventory.len(), 1, "{backend}");
+            assert_eq!(inventory[0].id, older, "{backend}");
+            assert_eq!(inventory[0].logo_path.as_deref(), Some(file), "{backend}");
+        }
+
+        // A failed refresh keeps the logo and comes back a day later.
+        assert!(put(candidates[1].clone(), TitleLogoOutcome::Failed, 200).await);
+        assert_eq!(
+            store.title_logo(older).await.expect("read").as_deref(),
+            Some(file),
+            "{backend}"
+        );
+        assert_eq!(
+            ids(&due(200 + FAILED_RETRY_SECS, 10).await),
+            vec![older],
+            "{backend}"
+        );
+
+        // Rematched, by any node: the old logo is not the new title's, its file
+        // is no longer referenced, a late answer for the old match is refused,
+        // and a failure for the new one does not resurrect the file.
+        matched(older, 11).await;
+        assert_eq!(store.title_logo(older).await.expect("read"), None);
+        assert!(!store
+            .artwork_filename_is_referenced(file)
+            .await
+            .expect("referenced"));
+        assert!(store
+            .items_with_artwork_page(0, 10)
+            .await
+            .expect("page")
+            .is_empty());
+        assert!(
+            !put(candidates[1].clone(), stored(), 300).await,
+            "{backend}: answer for the previous match"
+        );
+        let again = due(300, 10).await;
+        assert_eq!(ids(&again), vec![older], "{backend}");
+        assert!(put(again[0].clone(), TitleLogoOutcome::Failed, 300).await);
+        assert_eq!(store.title_logo(older).await.expect("read"), None);
+
+        // A logo no node holds is forgotten by its exact name, then asked again.
+        assert!(put(again[0].clone(), stored(), 400).await, "{backend}");
+        assert!(!store
+            .forget_title_logo(older, "other.png")
+            .await
+            .expect("cas"));
+        assert!(store.forget_title_logo(older, file).await.expect("forget"));
+        assert_eq!(ids(&due(400, 10).await), vec![older], "{backend}");
+    })
+    .await;
 }
 
 #[tokio::test]

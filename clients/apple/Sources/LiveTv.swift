@@ -198,6 +198,81 @@ enum TvLiveLayout: String, Codable, CaseIterable, Identifiable, Sendable {
     static var offered: [TvLiveLayout] { [.guidePreview, .guideOverlay] }
 }
 
+/// How much of the Live TV page the picture takes while a channel plays.
+/// Full screen is the fourth choice; it is a presentation, not a stored size.
+/// On now and Guide each remember their own, because a list wants a large
+/// picture beside it and a grid wants its rows.
+enum LiveTvPictureSize: String, CaseIterable, Identifiable, Sendable {
+    case small, medium, large
+
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .small: "Small"
+        case .medium: "Medium"
+        case .large: "Large"
+        }
+    }
+
+    static let onNowKey = "plurx.liveTvPictureSize.onNow"
+    static let guideKey = "plurx.liveTvPictureSize.guide"
+    static let onNowDefault = LiveTvPictureSize.large
+    static let guideDefault = LiveTvPictureSize.medium
+
+    /// Apple TV, On now: the picture's width beside the channel list. Large
+    /// leaves the list its 620 pt column; the smaller sizes give the list the
+    /// room instead.
+    func tvOnNowPictureWidth(contentWidth: Double) -> Double {
+        switch self {
+        case .large: return max(420, contentWidth - 620 - 24)
+        case .medium: return max(420, (contentWidth * 0.46).rounded())
+        case .small: return max(360, (contentWidth * 0.30).rounded())
+        }
+    }
+
+    /// Apple TV, Guide: the picture in the stage above the grid.
+    var tvGuidePicture: CGSize {
+        switch self {
+        case .small: return CGSize(width: 284, height: 160)
+        case .medium: return CGSize(width: 512, height: 288)
+        case .large: return CGSize(width: 768, height: 432)
+        }
+    }
+
+    /// Lines of synopsis that fit beside the stage picture.
+    var tvGuideSynopsisLines: Int {
+        switch self {
+        case .small: 1
+        case .medium: 3
+        case .large: 6
+        }
+    }
+
+    /// iPad, On now: the watch panel's share of the width beside the list.
+    var tabletOnNowShare: Double {
+        switch self {
+        case .small: 0.36
+        case .medium: 0.46
+        case .large: 0.57
+        }
+    }
+
+    /// iPad, Guide: the picture's width in the stage above the grid, never
+    /// more than half the page.
+    func tabletGuidePictureWidth(contentWidth: Double) -> Double {
+        let wanted: Double
+        switch self {
+        case .small: wanted = 280
+        case .medium: wanted = 420
+        case .large: wanted = 600
+        }
+        return min(wanted, (contentWidth * 0.5).rounded())
+    }
+
+    /// iPhone has two sizes: a strip beside the title, or the full width.
+    var phoneFullWidth: Bool { self != .small }
+}
+
 struct LiveTvLineup: Decodable, Sendable {
     let channels: [LiveTvChannel]
     let freshness: String

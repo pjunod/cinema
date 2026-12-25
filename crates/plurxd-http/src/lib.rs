@@ -79,6 +79,7 @@ pub(crate) use plurxd_media_core::hdr10plus_generation;
 pub(crate) use plurxd_media_core::hevc_census;
 pub mod http;
 mod https;
+pub use https::managed_certificate_pem;
 pub(crate) use plurxd_base::job_lease;
 mod job_manager;
 pub(crate) use plurxd_app::library_search;
@@ -2137,7 +2138,7 @@ pub async fn boot_observing(
             .https
             .enabled
             .then_some(config.server.https.port),
-        std::env::var("PLURX_HTTPS_REDIRECT_PORT"),
+        std::env::var(plurx_core::config::https::HTTPS_REDIRECT_PORT_ENV),
     )?;
     let Boot {
         source_activation_at_boot,

@@ -52,14 +52,46 @@ final class SharedSharingManagementTests: XCTestCase {
         XCTAssertEqual(image.scale, 1)
         XCTAssertGreaterThan(image.size.width, 256)
     }
+    /// `tests/sharing/protocol-cases.json` `invitation_qr`: the QR-only compact form, read from an image and
+    /// from a camera payload, restores the exact invitation text; a malformed or oversized one is refused.
+    func testScannedCompactQRCodeRestoresTheExactInvitationText() throws {
+        let url = try XCTUnwrap(Bundle(for: SharedSharingManagementTests.self).url(forResource: "protocol-cases", withExtension: "json"))
+        let fixture = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        let cases = try XCTUnwrap(fixture["invitation_qr"] as? [String: Any])
+        let accepted = try XCTUnwrap(cases["accepted"] as? [[String: Any]]), refused = try XCTUnwrap(cases["refused"] as? [[String: Any]])
+        XCTAssertFalse(accepted.isEmpty || refused.isEmpty)
+        for row in accepted {
+            let compact = try XCTUnwrap(row["qr"] as? String), invitation = try XCTUnwrap(row["invitation"] as? String)
+            XCTAssertEqual(try SharedSharingInvitationQR.scanned(compact), invitation)
+            XCTAssertEqual(try SharedSharingInvitationQR.scanned(invitation), invitation)
+            let filter = CIFilter.qrCodeGenerator(); filter.message = Data(compact.utf8); filter.correctionLevel = "M"
+            let code = try XCTUnwrap(filter.outputImage).transformed(by: CGAffineTransform(scaleX: 6, y: 6))
+            let framed = code.composited(over: CIImage(color: .white).cropped(to: code.extent.insetBy(dx: -24, dy: -24)))
+            let image = try XCTUnwrap(CIContext().createCGImage(framed, from: framed.extent))
+            XCTAssertEqual(try SharedSharingInvitationQR.decode(XCTUnwrap(UIImage(cgImage: image).pngData())), invitation)
+            // Only a scan reads the compact form: the text path stays v1.
+            XCTAssertThrowsError(try SharedSharingInvitationQR.invitation(compact))
+        }
+        for row in refused { XCTAssertThrowsError(try SharedSharingInvitationQR.scanned(XCTUnwrap(row["qr"] as? String)), "\(row["id"] ?? "")") }
+        let small = try XCTUnwrap(accepted[0]["qr"] as? String), parts = small.split(separator: "\n")
+        func sized(_ bytes: Int) -> String { parts[0].dropLast() + String(repeating: " ", count: bytes - small.utf8.count) + "}\n" + parts[1] }
+        XCTAssertNoThrow(try SharedSharingInvitationQR.scanned(sized(SharedSharingInvitationQR.maximumQRBytes)))
+        XCTAssertThrowsError(try SharedSharingInvitationQR.scanned(sized(SharedSharingInvitationQR.maximumQRBytes + 1)))
+    }
     func testInvitationQRRejectsUnrelatedOrAmbiguousImagesAndOversizedPayloads() throws {
         XCTAssertNil(SharedSharingInvitationQR.image(for: "https://example.test/invitation"))
         for whitespace in ["\n", "\r", "\r\n", "\t", " "] {
             XCTAssertThrowsError(try SharedSharingInvitationQR.invitation("cinema-share-v1:abc123" + whitespace))
             XCTAssertNil(SharedSharingInvitationQR.image(for: "cinema-share-v1:abc123" + whitespace))
         }
+        for size in [SharedSharingInvitationQR.mediumQRBytes, SharedSharingInvitationQR.mediumQRBytes + 1] {
+            let boundary = "cinema-share-v1:" + String(repeating: "a", count: size - 16)
+            let png = try XCTUnwrap(SharedSharingInvitationQR.image(for: boundary)?.pngData())
+            XCTAssertEqual(try SharedSharingInvitationQR.decode(png), boundary)
+        }
         let largest = "cinema-share-v1:" + String(repeating: "a", count: SharedSharingInvitationQR.maximumQRBytes - 16)
-        XCTAssertNotNil(SharedSharingInvitationQR.image(for: largest))
+        let largestPNG = try XCTUnwrap(SharedSharingInvitationQR.image(for: largest)?.pngData())
+        XCTAssertEqual(try SharedSharingInvitationQR.decode(largestPNG), largest)
         XCTAssertNil(SharedSharingInvitationQR.image(for: largest + "a"))
         XCTAssertThrowsError(try SharedSharingInvitationQR.decode(Data("not an image".utf8)))
         XCTAssertThrowsError(try SharedSharingInvitationQR.decode(Data(repeating: 0, count: SharedSharingInvitationQR.maximumImageBytes + 1)))

@@ -2778,9 +2778,42 @@ assert.equal(context.ACT_TIMER, null);
                                     step_order.index(reauthentication_name))
                     self.assertLess(step_order.index(reauthentication_name),
                                     step_order.index("Require native TV navigation journeys"))
+                if path.endswith("/ci.yml"):
+                    # The qualification settles its receipts before it runs any
+                    # command they could answer for, and publishes what it decided.
+                    order = list(steps)
+                    receipts = steps["Authenticate compatible original native test receipts"]
+                    guard = "needs.preflight.outputs.apple_native_retained != 'true'"
+                    self.assertEqual(workflow_step_scalar(receipts, "if"), guard)
+                    self.assertIn("fetch-depth: 0", job)
+                    self.assertLess(order.index("Authenticate compatible original native test receipts"),
+                                    order.index(desktop_name))
+                    # Its upload can fail, so it comes after every test.
+                    self.assertLess(order.index("Require native TV navigation journeys"),
+                                    order.index("Preserve native adoption provenance"))
+                    self.assertEqual(workflow_step_scalar(steps["Preserve native adoption provenance"], "if"),
+                                     "always() && " + guard)
+                    # The unit tests ignore every receipt, and the journeys step
+                    # always runs: only its plan may leave a journey out, and that
+                    # plan is authenticated again right before it.
+                    units = steps["Run the shared XCTest suite on iPhone, iPad, and Apple TV"]
+                    journeys = steps["Require native TV navigation journeys"]
+                    plan = steps["Reauthenticate original native cases before executing the pending selection"]
+                    for step in (units, journeys, plan):
+                        self.assertNotIn("native_receipts.outputs", step)
+                    self.assertEqual(workflow_step_scalar(units, "run"), "make apple-test")
+                    self.assertNotIn("PLURX_TV_NAVIGATION_PLAN", units)
+                    self.assertEqual(workflow_step_scalar(plan, "run"),
+                                     "python3 -m validation.native_receipts --verify-tv-plan")
+                    self.assertIn("PLURX_TV_NAVIGATION_PLAN: .main-preflight-receipts/native/receipt.json", journeys)
+                    self.assertEqual(order[order.index("Require native TV navigation journeys") - 1],
+                                     "Reauthenticate original native cases before executing the pending selection")
+                    for step in (receipts, plan):
+                        self.assertIn("GITHUB_TOKEN: ${{ github.token }}", step)
+                        self.assertIn("PROMOTION_BINDING: ${{ needs.scope.outputs.promotion_binding }}", step)
                 self.assertNotIn("xcodegen", steps["Verify the pinned Apple toolchain"])
                 for name, step in steps.items():
-                    if path.endswith("main-fast-lane.yml") and name in {
+                    if path.endswith(("main-fast-lane.yml", "/ci.yml")) and name in {
                         "Authenticate compatible original native test receipts",
                         "Preserve native adoption provenance",
                     }:
@@ -2840,8 +2873,7 @@ assert.equal(context.ACT_TIMER, null);
             step = workflow_step_blocks(workflow_job_blocks(path)[name])[
                 "Build and test native macOS server tray"]
             raw_commands = "\n".join(workflow_step_literal(step, "run"))
-            adoption_modes = (False, True) if path.endswith("main-fast-lane.yml") else (False,)
-            for adopted in adoption_modes:
+            for adopted in (False, True):
                 commands = raw_commands.replace(
                     "${{ steps.native_receipts.outputs.desktop_macos }}", str(adopted).lower())
                 for status in (0, 7):
@@ -3062,7 +3094,7 @@ assert.equal(context.ACT_TIMER, null);
         )
         gate = makefile.split("\nfast-rust-gate:", 1)[1].split("\n\n", 1)[0]
         self.assertIn("$(CARGO) clippy --locked -p plurxd --all-targets -- -D warnings", gate)
-        self.assertIn("$(CARGO) clippy --workspace --locked --all-targets --features plurxd/cluster -- -D warnings", gate)
+        self.assertIn("$(CARGO) clippy --workspace --locked --all-targets --features plurxd/cluster-integration-tests -- -D warnings", gate)
         self.assertIn("standalone-graph-check", gate)
         self.assertIn("$(MAKE) hiqlite-vendor-clippy", gate)
         self.assertNotIn("check --workspace", gate)
@@ -3728,6 +3760,36 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("""read -r magic filesystem < <(stat -f -c '%t %T' -- "$scratch")""", commands)
         self.assertIn("  ef53|58465342|9123683e|2fc12fc1) ;;", commands)
         self.assertEqual(commands[-1], 'TMPDIR="$scratch" make cluster-daemon-check')
+
+    def test_cluster_databases_stay_in_job_owned_scratch(self):
+        # A cancel kills these jobs outright, so whatever they had put in the
+        # host's /tmp stayed there: 2.7 GB on a host whose /tmp is memory.
+        scratch = "python3 -m validation.job_scratch run -- "
+        ci = workflow_job_blocks(".forgejo/workflows/ci.yml")
+        store = workflow_job_blocks(".forgejo/workflows/store-shards.yml")
+        backstop = workflow_job_blocks(".forgejo/workflows/cluster-store-backstop.yml")
+        for job, name, command in (
+            (ci["cluster_transport_recovery_voter"], "Run 20 voter snapshot recovery cycles",
+             "make cluster-transport-recovery-voter-check"),
+            (ci["cluster_transport_recovery_learner"], "Run 20 learner snapshot recovery cycles",
+             "make cluster-transport-recovery-learner-check"),
+            (store["lineage"], "Verify the full schema-lineage bridge",
+             "scripts/require-test-count cargo test"),
+            (store["lineage"], "Verify the full schema-lineage bridge and record its profiles",
+             "scripts/require-test-count python3 -m validation.coverage_profiles capture"),
+            (backstop["cluster-store-backstop"], "Run the complete Store inventory without sharding",
+             "make cluster-store-check"),
+        ):
+            with self.subTest(step=name):
+                step = workflow_step_blocks(job)[name]
+                lines = [line.strip() for line in workflow_step_literal(step, "run")
+                         if not line.lstrip().startswith("#")]
+                commands = " ".join(lines).replace("\\ ", "")
+                self.assertEqual(commands.count(command), 1)
+                self.assertIn(scratch + command, commands)
+                # A pipe to tee must still report the command's own failure.
+                self.assertIn("set -euo pipefail", lines)
+                self.assertNotIn("TMPDIR", step)
 
     def test_debug_fixture_checks_use_the_rust_test_stack(self):
         jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")

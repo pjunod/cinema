@@ -192,6 +192,8 @@ struct TvTheaterHero: View {
             }
             .accessibilityHidden(true)
         }
+        // This layout's feature is drawn on black in every appearance.
+        .marqueeDarkGround(standardTheater)
         .tvNavigationFocusSection()
     }
 
