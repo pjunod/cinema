@@ -127,11 +127,10 @@ function onHlsPictureLead(hls,current,apply){
 // Film time from a player's local time. The commit boundary is expressed in
 // film time, so a handoff that reasons in local time lands the viewer at the
 // wrong second and reads as a seek bug rather than an alignment bug.
-function realMediaPositionMs(localMs,baseMs,isVod){
+function realMediaPositionMs(localMs,baseMs){
   const local=Number(localMs);
   if(!Number.isFinite(local)) return 0;
-  const base=isVod?0:(Number(baseMs)||0);
-  return Math.max(0,Math.round(base+local));
+  return Math.max(0,Math.round((Number(baseMs)||0)+local));
 }
 // The inverse: where a film position sits on a session whose zero is `baseMs`.
 // This is the only thing that puts the second pipeline on the first's second.
@@ -141,7 +140,7 @@ function preparedLocalPositionMs(filmMs,baseMs){
 // Where the incumbent is, in film time, right now.
 function playbackFilmPositionMs(v,p){
   if(!v||!p) return 0;
-  return realMediaPositionMs(Math.max(0,(v.currentTime||0)*1000),(p.offset||0)*1000,!!p.vod);
+  return realMediaPositionMs(Math.max(0,(v.currentTime||0)*1000),(p.offset||0)*1000);
 }
 // The queued settlement, if this exchange may carry it.
 //
@@ -1421,7 +1420,7 @@ function exposePreparedReplacementAtFrame(p,state,v,spare){
         }
         if(!Number.isFinite(meta?.mediaTime)){ finish(false,"lost-alignment"); return; }
         incumbentFrame={
-          filmSeconds:realMediaPositionMs(Number(meta?.mediaTime)*1000,(p.offset||0)*1000,!!p.vod)/1000,
+          filmSeconds:realMediaPositionMs(Number(meta?.mediaTime)*1000,(p.offset||0)*1000)/1000,
           displayMs:Number.isFinite(meta?.expectedDisplayTime)?meta.expectedDisplayTime:now
         };
         lastIncumbentFrameAt=performance.now();

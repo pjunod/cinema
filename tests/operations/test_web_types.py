@@ -257,11 +257,12 @@ class Wired(unittest.TestCase):
         self.assertIn("PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}", job)
         self.assertIn('scripts/web-types --base "$PR_BASE_SHA"', job)
 
-    def test_no_vm_class_job_downloads_from_a_package_registry(self):
+    def test_a_vm_class_job_takes_registry_packages_from_the_image(self):
         # scripts/web-types installs tsc from registry.npmjs.org, and a full
         # python_unit_receipts run or a selected Python run can stage NumPy from
-        # files.pythonhosted.org.
-        # A Firecracker guest's egress proxy refuses both hosts.
+        # files.pythonhosted.org. A Firecracker guest's egress proxy refuses both
+        # hosts, so on a VM class each must run in the plurx-ci image, which carries
+        # the npm cache and the wheel, and its steps may install nothing directly.
         recipes = [target for target, recipe in re.findall(
             r"(?m)^([\w-]+):.*\n((?:\t.*\n|#.*\n)+)", (ROOT / "Makefile").read_text(encoding="utf-8"))
             if "scripts/web-types" in recipe]
@@ -271,14 +272,21 @@ class Wired(unittest.TestCase):
             r"|validation\.python_unit_receipts run\b"
             r"|validation\.native_python_execute prepare\b"
             r"|\bmake [^\n]*(?<![\w-])(?:%s)(?![\w-])" % "|".join(map(re.escape, recipes)))
+        installs = re.compile(r"\bnpm\b[^\n]* (?:ci|i|install)\b|\bnpx\b"
+                              r"|\bpip3?\b[^\n]* (?:install|download)\b|\bplaywright install\b")
         found = set()
         for path in sorted((ROOT / ".forgejo/workflows").glob("*.yml")):
             jobs = path.read_text(encoding="utf-8").split("\njobs:\n", 1)[-1]
             for name, job in re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)", jobs):
-                if downloads.search(re.sub(r"(?m)^\s*#.*$", "", job)):
+                code = re.sub(r"(?m)^\s*#.*$", "", job)
+                if downloads.search(code):
                     found.add((path.name, name))
                     route = re.search(r"(?m)^    runs-on: (.+)$", job)
-                    self.assertNotIn("ci-fleet-", route[1], f"{path.name}:{name}")
+                    if "ci-fleet-" in route[1]:
+                        self.assertRegex(job.split("    steps:\n", 1)[0],
+                                         r"(?m)^      image: \S.*/noirr/plurx-ci@sha256:[0-9a-f]{64}$",
+                                         f"{path.name}:{name}")
+                        self.assertNotRegex(code, installs, f"{path.name}:{name}")
         self.assertLessEqual({("main-fast-lane.yml", "web_compile"), ("effort-ci.yml", "web_static"),
                               ("effort-ci.yml", "preflight"), ("ci.yml", "preflight")}, found)
 

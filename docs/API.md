@@ -29,7 +29,7 @@ This file is the specification in the meantime, written by reading the routers
 and the handlers on 2026-09-07. Where a plan document and the code disagreed,
 the code won and the disagreement is recorded in §23.
 
-As of 2026-12-25, Cinema has 516 routes declared by the ordinary listener's
+As of 2026-12-25, Cinema has 517 routes declared by the ordinary listener's
 assembled router. The ordinary HTTP listener (`:32400` by default) and optional
 HTTPS listener (`:32443`, off by default) serve the identical five surfaces
 below. HTTPS requires restart and explicit client trust.
@@ -38,7 +38,7 @@ Sharing uses a separate private TLS listener with its own peer credentials
 API is the only one under a version prefix, and §7-§18 state that prefix once
 per section rather than repeating it in every row.
 
-plurx has 516 routes across the registered routers.
+plurx has 517 routes across the registered routers.
 
 A test keeps that number and this inventory honest:
 `tests/operations/test_api_doc_routes.py` parses the router and fails the
@@ -2253,6 +2253,7 @@ qualification; the design is
 | GET | `/hls/{session}/speaker-atmos/{track}` | session capability | Return the version of the speaker render for this HLS session: the source generation its create pinned, rebased to the session's achieved origin. `{track}` must be the session's selected zero-based source soundtrack. Return 404 for another track, a split soundtrack, a replaced source, an origin not measured exactly or a missing render. Served only by the node that owns the session: a session owned by another node gets 404 (never relayed), and the player keeps ordinary audio until renders are placed with their sessions. |
 | GET, HEAD | `/hls/{session}/speaker-atmos/{track}/{version}` | session capability | Seekable 48 kHz stereo float WAVE (a synthesized 44-byte header, then the render from the session's first sample), with HTTP range support. The version is re-derived on every request; a stale one returns 404. Owner-only, like discovery. |
 | GET | `/files/{id}/download` | bearer or query token | Original file attachment, full HTTP range support; does not register playback |
+| GET | `/files/{id}/audio-window` | bearer or query token | One soundtrack window as 16 kHz mono 16-bit PCM WAV, for [captions recognized on the viewer's device](features/DEVICE-CAPTIONS.md). Query: `audio` (track ordinal, required), `from_ms` (required, inside the file), `duration_ms` (default 30000, at most 60000; clamped to the file's end). Sample 0 is film time `from_ms`. Touches no playback session; `Cache-Control: private, no-store`. `400` for a bad parameter, `404` for an unknown file or missing source, `422 audio_window_undecodable`, `503 audio_window_busy` with `Retry-After` when no CPU thread is free. |
 | GET | `/files/{id}/stream.mp4` | bearer | Progressive fragmented-MP4 remux from a live ffmpeg pipe |
 | GET | `/stream/{id}/status` | bearer, owner-checked | Progress of one progressive remux |
 
@@ -2496,8 +2497,13 @@ The response carries `session_id`, `playlist_url`, `duration_ms`,
   from just before the first picture. The media playlist then carries the
   difference as a comment, `#PLURX-PICTURE-LEAD-MS:<ms>`, and a client built
   on hls.js subtracts it from `media_origin_ms`. The comment is absent when
-  there is no difference, and on a session from 0:00 that FFmpeg muxes, where
-  it is not measured. Other players ignore the line.
+  there is no difference. Other players ignore the line.
+- A muxed copy session from 0:00 puts film time zero some whole seconds into
+  its media timestamps, and a session served from a local copy range keeps the
+  source's own clock, so decode times do not start at 0. Players rebase on the
+  first segment, and WebVTT segments carry the same offset in
+  `X-TIMESTAMP-MAP`. A muxed film whose first picture comes after its first
+  sound shows that picture from zero.
 - `vod` means the whole stream already exists on disk (a pre-transcode cache
   hit), so the player treats it like direct play and does not arm the stall
   watchdog's restart.

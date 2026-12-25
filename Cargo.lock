@@ -4308,6 +4308,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "plurx-core",
+ "plurx-object-render",
  "plurx-pgs",
  "plurxd-admission",
  "plurxd-base",

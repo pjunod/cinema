@@ -271,6 +271,10 @@ renderer*. Ranking, first admitted wins:
    verified-equivalent JOC companion track, or a prepared JOC derivative
    (3.4). Objects outrank channel count, so TrueHD Atmos on a JOC-capable
    route takes an equivalent JOC track before FLAC 7.1.
+   2b. **Object render (built, protocol 30).** Below every object-preserving
+   form and above the lossless bed: a server render of TrueHD Atmos to 7.1.4
+   PCM for a player with a device receipt; see
+   [Atmos without TrueHD §4](AUDIO-ATMOS-WITHOUT-TRUEHD.md#4-object-render-to-714-pcm).
 3. Lossless re-encode keeping the layout (FLAC, or PCM where the carrier
    allows), for a client that decodes it at that channel count, with the
    encoder qualified for that target layout. The channel count is the
@@ -480,46 +484,9 @@ on, so a probe republish drops the record.
 
 ### 3.4 Atmos for receivers without TrueHD [F-9]
 
-The only common format for the two measured setups is E-AC-3 JOC. Order of
-preference:
-
-1. A verified-equivalent JOC companion already in the source.
-2. A prepared derivative from a licensed Dolby Encoding Engine ADM/DAMF path,
-   if one is available to the owner.
-3. The experimental chain `truehdd` or `oadec` (TrueHD → DAMF/ADM BWF) into
-   JOCForge (ADM BWF → E-AC-3 JOC; file-based; 5.1 is its validated path;
-   its README records a silent-playback case on the iOS system decoder).
-
-Whichever source is used, it ships only as a **prepared derivative** in the
-existing prepared-soundtrack artifact machinery, keyed to source generation,
-track index, recipe and tool versions, and therefore available on every
-transport through 3.1. Live JOC encoding is out of scope.
-
-**Acceptance receipt, per setup (Hisense U7 internal speakers; Apple TV 4K
-to Sonos Arc):** excerpt and tool versions; an independent parse of the JOC
-extension and `dec3` complexity; HLS `CHANNELS` matching it; sustained
-audible playback and a seek; the device's own indication (U7 input/render
-mode; Sonos app Now Playing "Dolby Atmos", with the Apple TV audio settings
-recorded); and a plain E-AC-3 control under the same settings. Delivered-JOC
-evidence and device-rendering evidence are recorded separately.
-When both encoder chains are available, compare the same source excerpt
-with matched layout, bitrate and playback settings. Retain each chain’s
-packet, signalling, seek and rendering results per setup. If an
-encoder or renderer receipt cannot be obtained, the effort records the
-concrete blocker (AC-7).
-
-**Built (slice 6a, signalling).** The `dec3` extension's complexity index is
-a proved init fact (`DolbyAudioSampleEntryFacts.joc_complexity`; a JOC flag
-without an index is malformed). A copied E-AC-3 JOC soundtrack on split HLS
-is admitted with it, and the split master writes `CHANNELS="{n}/JOC"` (Apple
-HLS Authoring Specification) instead of the bed channel count; before this a
-selected Atmos E-AC-3 track failed the split generation outright. Rolling
-native split still refuses a JOC init at projection (its one rendition is an
-encode). Encoded VOD can publish an independently verified E-AC-3
-companion alongside encoded video. The paired fallback stays AAC.
-#2411 protects the object contract across
-prepared switches. #2419 supplies measured sibling evidence where companion
-copy is supported. A failed measurement leaves the selected program in place.
+Moved to [Atmos without TrueHD](AUDIO-ATMOS-WITHOUT-TRUEHD.md): the JOC
+preference order and receipt (§1–3, unchanged) and the 7.1.4 object render
+(§4, rank 2b).
 
 ### 3.5 Clients and route changes [F-10]
 

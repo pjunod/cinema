@@ -564,16 +564,12 @@ pub(super) fn validate_rolling_target(raw: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// The comment that names a session's picture lead; none without one.
-fn picture_lead_line(picture_lead_ms: i64) -> Option<String> {
-    (picture_lead_ms > 0).then(|| format!("#PLURX-PICTURE-LEAD-MS:{picture_lead_ms}\n"))
-}
-
 /// A playlist served as its producer wrote it, with the session's picture
 /// lead ahead of the first segment.
 pub(super) fn with_picture_lead(mut playlist: Vec<u8>, picture_lead_ms: i64) -> Vec<u8> {
     const SEGMENT: &[u8] = b"#EXTINF:";
-    if let Some(line) = picture_lead_line(picture_lead_ms) {
+    let line = plurx_core::fmp4::picture_lead_line(u32::try_from(picture_lead_ms).unwrap_or(0));
+    if !line.is_empty() {
         let at = playlist
             .windows(SEGMENT.len())
             .position(|window| window == SEGMENT)
@@ -711,9 +707,10 @@ pub(super) fn served_live_playlist(
         out.push_str("#EXT-X-START:TIME-OFFSET=0\n");
     }
     // A comment to every player but ours (`hlsPictureLeadMs`).
-    if let Some(line) = picture_lead_line(picture_lead_ms) {
-        out.push_str(&line);
-    }
+    // A copy from the film's start has it in the writer's header, copied above.
+    out.push_str(&plurx_core::fmp4::picture_lead_line(
+        u32::try_from(picture_lead_ms).unwrap_or(0),
+    ));
     for line in &lines[body_start..body_end] {
         out.push_str(line);
         out.push('\n');

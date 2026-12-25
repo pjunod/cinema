@@ -1336,6 +1336,9 @@ paths = [
   "crates/plurxd-base/src/{cli_exit,redact,schedule}.rs",
   "crates/plurxd-http/src/https/**",
   "crates/plurxd-http/src/http/subtitle_models.rs",
+  # The bounded soundtrack window on-device captions read.
+  "crates/plurxd-http/src/http/{audio_window,audio_window_tests}.rs",
+  "crates/plurxd-media-core/src/audio_window.rs",
   "crates/plurxd-media-core/src/subtitle_models/*.rs",
   "crates/plurxd-media-core/src/subtitle_models/admitted_work/**",
   "crates/plurxd-base/src/admitted_work.rs",
@@ -1654,7 +1657,7 @@ paths = [
   "crates/plurxd-telemetry/src/playstart.rs",
   "crates/plurxd-base/src/{delivery,produce,scratch_ledger}.rs",
   "crates/plurxd-admission/src/{admission,waitpool}.rs",
-  "crates/plurxd-media-core/src/{copyseg,decode_facts,dv_segment,ffmpeg,fontenv,fontenv_tests,fragindex,fragment_index_cluster,hevc_census,meter,pgs_overlay,playback_cache,process_control,prodrun,producer_spawn,progressive,renditiondir,rolling_provenance,scratch_put,source_fence,subtitle_ride_along,subtitle_ranges,subtitle_source,subtitles,transcode,vodencode,vodencode_manager_tests,vodencode_tests,vodgen,vodserve}.rs",
+  "crates/plurxd-media-core/src/{copyseg,decode_facts,dv_segment,ffmpeg,fontenv,fontenv_tests,fragindex,fragment_index_cluster,hevc_census,meter,object_render_stage,pgs_overlay,playback_cache,process_control,prodrun,producer_spawn,progressive,renditiondir,rolling_provenance,scratch_put,source_fence,subtitle_ride_along,subtitle_ranges,subtitle_source,subtitles,transcode,vodencode,vodencode_manager_tests,vodencode_tests,vodgen,vodserve}.rs",
   "crates/plurxd-media-core/src/vodgen/tests/merged_landing.rs",
   "crates/plurxd-base/src/{dvpipe,prodexec,prodsched,rolling_output,titlestore}.rs",
   "crates/plurxd-base/src/seam_hooks.rs",
