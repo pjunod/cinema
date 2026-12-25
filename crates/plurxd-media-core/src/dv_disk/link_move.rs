@@ -208,14 +208,30 @@ fn renew(directory: i32) -> io::Result<()> {
     }
     // Closed first, or the client would only hide it.
     drop(unsafe { OwnedFd::from_raw_fd(raw) });
+    seam::renewing(directory)?;
+    // Another node may have taken it for a leftover, and deleted it.
     seam::answer(directory, "renewal", unlink(directory, &name))?;
     seam::renewed(directory)
 }
 
-/// Whether this is the name of a file that [`renew`] made.
-fn is_renewal(name: &str) -> bool {
-    name.strip_prefix(RENEWAL)
-        .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+/// Whether [`renew`] made this file: its exact name, and nothing in it. One
+/// that is gone by now was another node's.
+fn is_renewal(directory: i32, name: &str) -> bool {
+    let is_name = name
+        .strip_prefix(RENEWAL)
+        .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id));
+    let Some(name) = is_name.then(|| c(name).ok()).flatten() else {
+        return false;
+    };
+    let mut facts = std::mem::MaybeUninit::<libc::stat>::uninit();
+    let flags = libc::AT_SYMLINK_NOFOLLOW;
+    match check(unsafe { libc::fstatat(directory, name.as_ptr(), facts.as_mut_ptr(), flags) }) {
+        Ok(()) => {
+            let facts = unsafe { facts.assume_init() };
+            facts.st_mode & libc::S_IFMT == libc::S_IFREG && facts.st_size == 0
+        }
+        Err(error) => error.kind() == io::ErrorKind::NotFound,
+    }
 }
 
 /// The names in a directory and the inode of each, as they are on the server.
@@ -267,13 +283,24 @@ fn read(directory: i32) -> io::Result<Vec<(String, u64)>> {
     // What a node left that died in between. Where it cannot be deleted, it
     // still is nothing that anybody asks for.
     names.retain(|(name, _)| {
-        let is_renewal = is_renewal(name);
+        let is_renewal = is_renewal(directory, name);
         if is_renewal {
             let _ = c(name).and_then(|name| unlink(directory, &name));
         }
         !is_renewal
     });
     Ok(names)
+}
+
+/// Whether a new listing has the name, on NFS. `None` elsewhere: there a lookup
+/// is as good.
+pub(super) fn lists(directory: i32, name: &CString) -> io::Result<Option<bool>> {
+    if !seam::allowed(directory)? {
+        return Ok(None);
+    }
+    Ok(Some(
+        listed(&list(directory)?, &name.to_string_lossy()).is_some(),
+    ))
 }
 
 fn listed(names: &[(String, u64)], name: &str) -> Option<u64> {
@@ -532,12 +559,12 @@ pub(super) fn link_move(
     to_name: &CString,
     loss: &CancellationToken,
 ) -> io::Result<bool> {
-    // By name, although that can be outdated: the marker is there before the
-    // first move and until the last, and never in a library. A wrong `false`
-    // only refuses the move.
+    // By a lookup, although that can be outdated: the marker is there before
+    // the first move and until the last, and never in a library. A wrong
+    // `false` only refuses the move.
     let marker = c(SCRATCH_OWNER_FILE)?;
-    let from_scratch = raw_child_exists(from, &marker)?;
-    let to_scratch = raw_child_exists(to, &marker)?;
+    let from_scratch = raw_child_looked_up(from, &marker)?;
+    let to_scratch = raw_child_looked_up(to, &marker)?;
     let scratch = match (from_scratch, to_scratch) {
         (true, _) => from,
         (_, true) => to,
@@ -952,10 +979,14 @@ pub(super) async fn left_behind(
 
 /// Where the original is if the library no longer has it, because its user
 /// deleted it there: the name in the scratch that is kept for that.
-pub async fn original_only_aside(file: &MediaFile) -> Option<PathBuf> {
-    let paths = ConversionPaths::for_file(file).ok()?;
-    let scratch = require_owned_scratch(&paths, file, None).await.ok()?;
-    let films = Films::of(&paths, file, &scratch).await.ok()?;
+pub async fn original_only_aside(file: &MediaFile) -> Option<OriginalPlace> {
+    OriginalPlace::told(file, find_original_only_aside(file).await).await
+}
+
+pub(super) async fn find_original_only_aside(file: &MediaFile) -> Result<Option<PathBuf>, String> {
+    let paths = ConversionPaths::for_file(file)?;
+    let scratch = require_owned_scratch(&paths, file, None).await?;
+    let films = Films::of(&paths, file, &scratch).await?;
     let name = blocking("looking for the original", move || {
         let names = list(films.scratch.raw_fd())?;
         let is_original = |(_, inode): &&(String, u64)| *inode == films.original;
@@ -972,7 +1003,35 @@ pub async fn original_only_aside(file: &MediaFile) -> Option<PathBuf> {
             _ => None,
         })
     });
-    Some(paths.directory.join(name.await.ok()??))
+    Ok(name.await?.map(|name| paths.directory.join(name)))
+}
+
+/// Where this client's own listings have the original, if not at the film's
+/// path. They can be outdated, so this is only to be told, never acted on.
+pub(super) async fn original_last_seen(file: &MediaFile) -> Result<Option<PathBuf>, String> {
+    let paths = ConversionPaths::for_file(file)?;
+    let scratch = require_owned_scratch(&paths, file, None).await?;
+    let films = Films::of(&paths, file, &scratch).await?;
+    blocking("reading where the original was", move || {
+        // By its name too, like a look that is certain.
+        let own = ["source.p7.original", DISCARD_PENDING_FILE];
+        let is_original = |(name, inode): &&(String, u64)| {
+            *inode == films.original || own.contains(&name.as_str())
+        };
+        let library = read(films.folder.raw_fd())?;
+        if listed(&library, &films.film) == Some(films.original) {
+            return Ok(None);
+        }
+        let name = read(films.scratch.raw_fd())?
+            .iter()
+            .find(is_original)
+            .map(|(name, _)| films.directory.join(name));
+        Ok(name.or_else(|| {
+            (listed(&library, &films.retained) == Some(films.original))
+                .then_some(paths.retained_original)
+        }))
+    })
+    .await
 }
 
 /// Delete the parked and settled names of films that have another name, after a
@@ -1022,9 +1081,8 @@ pub(super) const DERIVED: [&str; 9] = [
 ];
 
 /// Remove a scratch in place, where it cannot first be renamed exclusively.
-/// Only names that hold no original are deleted. With any other in it, the
-/// directory and its manifest stay; the server refuses to remove a directory
-/// that is not empty.
+/// Only names that hold no original are deleted, and none of them if there is
+/// any other. The server refuses to remove a directory that is not empty.
 pub(super) async fn remove_scratch_in_place(
     parent: &SecureDirectory,
     paths: &ConversionPaths,
@@ -1036,25 +1094,31 @@ pub(super) async fn remove_scratch_in_place(
     let loss = loss.clone();
     let removed = blocking("removing the working directory", move || {
         let scratch = directory.raw_fd();
-        let mut others = Vec::new();
-        for (name, _) in list(scratch)? {
-            if loss.is_cancelled() {
-                return Err(io::Error::other("the conversion lease was lost"));
-            }
-            if DERIVED.contains(&name.as_str())
-                || name == RENAME_PROBE_FILE
-                || name.starts_with(RECORD_DRAFT)
-            {
-                unlink(scratch, &c(&name)?)?;
-            } else if name == PRIVATE_DELETE_ANCHOR {
-                check(unsafe { libc::unlinkat(scratch, c(&name)?.as_ptr(), libc::AT_REMOVEDIR) })?;
-            } else if ![".", "..", SCRATCH_OWNER_FILE].contains(&name.as_str()) {
-                others.push(name);
-            }
-        }
+        let mut names: Vec<_> = list(scratch)?.into_iter().map(|(name, _)| name).collect();
+        names.retain(|name| ![".", "..", SCRATCH_OWNER_FILE].contains(&name.as_str()));
+        // First, as the server refuses it if there still is something in it.
+        names.sort_by_key(|name| name != PRIVATE_DELETE_ANCHOR);
+        let others: Vec<_> = names
+            .iter()
+            .filter(|name| {
+                *name != PRIVATE_DELETE_ANCHOR
+                    && !DERIVED.contains(&name.as_str())
+                    && *name != RENAME_PROBE_FILE
+                    && !name.starts_with(RECORD_DRAFT)
+            })
+            .collect();
         if !others.is_empty() {
             return Err(io::Error::other(format!("it also holds {others:?}")));
         }
+        for name in &names {
+            cancelled(&loss)?;
+            if name == PRIVATE_DELETE_ANCHOR {
+                check(unsafe { libc::unlinkat(scratch, c(name)?.as_ptr(), libc::AT_REMOVEDIR) })?;
+            } else {
+                unlink(scratch, &c(name)?)?;
+            }
+        }
+        cancelled(&loss)?;
         unlink(scratch, &c(SCRATCH_OWNER_FILE)?)?;
         let root = c(&root)?;
         Ok(
@@ -1153,6 +1217,9 @@ mod seam {
     }
     pub(super) fn look_up(directory: i32, name: &CString) -> io::Result<Option<(i32, &CString)>> {
         Ok(Some((directory, name)))
+    }
+    pub(super) fn renewing(_: i32) -> io::Result<()> {
+        Ok(())
     }
     pub(super) fn renewed(_: i32) -> io::Result<()> {
         Ok(())

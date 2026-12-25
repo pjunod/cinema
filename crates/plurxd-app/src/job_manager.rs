@@ -4260,7 +4260,7 @@ impl JobManager {
     ) -> Result<(), StoreError> {
         // The film may be missing because its user deleted it.
         let reason = match crate::dv_disk::original_only_aside(file).await {
-            Some(original) => format!("{reason}. The original is at {}", original.display()),
+            Some(original) => format!("{reason}. {original}"),
             None => reason.to_owned(),
         };
         // Without its intent the scratch needs no recovery, and is freed here.
@@ -4289,7 +4289,7 @@ impl JobManager {
         reason: &str,
     ) -> Result<(), StoreError> {
         let reason = match crate::dv_disk::held_original(file).await {
-            Some(original) => format!("{reason}. The original is at {}", original.display()),
+            Some(original) => format!("{reason}. {original}"),
             None => reason.to_owned(),
         };
         let guarded = publisher.dv_recovery_guard(file.id).await?.is_some();
@@ -4323,7 +4323,7 @@ impl JobManager {
         loss: &CancellationToken,
     ) {
         let reason = match crate::dv_disk::held_original(file).await {
-            Some(original) => format!("{reason}. The original is at {}", original.display()),
+            Some(original) => format!("{reason}. {original}"),
             None => reason.to_owned(),
         };
         if held_before == Some(reason.as_str()) {

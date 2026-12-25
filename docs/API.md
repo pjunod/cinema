@@ -3846,9 +3846,13 @@ deletes the original, other nodes leave it alone. If a newer film that somebody
 put there during a move cannot be put back, nothing is published, and the row
 names the file. A film that its user deletes is not put back; an original that
 is then only in the working directory stays there, and a row that has not been
-committed names it. To read a folder afresh there, a node first makes and deletes an empty
-file `.plurx-renewal-…` in it, also in the film's own. Upgrade every node first: an older one deletes the names
-kept aside. `scripts/dv-nfs-lab.py` tests this by hand on a real server and clients.
+committed names it. If the folder cannot be asked, the row says where the original was last
+seen. To read a folder afresh there, a node first makes and deletes an empty
+file `.plurx-renewal-…` in it, also in the film's own. If a node stops in
+between, the file stays until this code next lists that folder, which may never
+happen; it can be deleted by hand. Upgrade every node first: an older one deletes
+the names kept aside. `scripts/dv-nfs-lab.py` tests this by hand on a real server
+and clients.
 
 A stop between moving the film aside and publishing its replacement leaves no
 film at the path. The next pass moves it back first, then decides as above.

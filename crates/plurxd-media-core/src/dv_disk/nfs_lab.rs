@@ -46,19 +46,31 @@ fn outcome(result: Result<PublicationOutcome, String>) -> Value {
     }
 }
 
+/// To the whole process, with its cache in the kernel left as it is.
+fn signal_self(signal: i32) {
+    unsafe { libc::raise(signal) };
+}
+
 /// Stand still, or die, at the asked step of the moves that follow.
-fn interrupt(films: &LinkingFilesystem, order: &Value, loss: &CancellationToken) {
+fn interrupt(films: &Arc<LinkingFilesystem>, order: &Value, loss: &CancellationToken) {
     let Some(step) = order["step"].as_u64() else {
         return;
     };
     let kill = order["interrupt"] == "kill";
     let (lost, loss) = (order["lost"] == true, loss.clone());
+    let then_kill = order["then_kill"].as_u64();
+    let again = films.clone();
     films.meanwhile(step as usize, move || {
         say(json!({"at_step": step, "pid": std::process::id()}));
-        // The whole process, with its cache in the kernel left as it is.
-        unsafe { libc::raise(if kill { libc::SIGKILL } else { libc::SIGSTOP }) };
+        signal_self(if kill { libc::SIGKILL } else { libc::SIGSTOP });
         if lost {
             loss.cancel();
+        }
+        if let Some(steps) = then_kill {
+            again.meanwhile(steps as usize, move || {
+                say(json!({"killed_after": steps}));
+                signal_self(libc::SIGKILL);
+            });
         }
     });
 }
@@ -75,6 +87,7 @@ async fn nfs_client() {
     } else {
         LinkingFilesystem::watched(&folder)
     };
+    let films = Arc::new(films);
     let _refused = (order["simulate"] == true).then(|| RefusedExclusiveRenames::below(&folder));
     let loss = CancellationToken::new();
     match order["do"].as_str().expect("action") {
@@ -137,6 +150,7 @@ async fn nfs_client() {
         // Fill the client's cache with every name, and keep a film open.
         "look" => {
             let film = attach(&folder);
+            let listed = std::fs::read_dir(&folder).expect("library").count();
             let names = [
                 &film.file.path,
                 &film.paths.staged_original,
@@ -155,7 +169,7 @@ async fn nfs_client() {
             if order["hold"] == true {
                 ready(json!({"held": held.len()}));
             }
-            say(json!({"seen": held.len()}));
+            say(json!({"seen": held.len(), "listed": listed}));
         }
         "names" => {
             let names = link_move::lab::names(directory(&folder).as_raw_fd()).expect("listing");
@@ -180,7 +194,12 @@ async fn nfs_client() {
                 let mut names = names.into_iter().map(|(name, _)| name);
                 if let Some(name) = names.find(|name| name.starts_with("tick-")) {
                     match seen.last_mut() {
-                        Some((last, times)) if *last == name => *times += 1,
+                        Some((last, times)) if *last == name => {
+                            *times += 1;
+                            if order["last"] == name.as_str() && *times >= 5 {
+                                break;
+                            }
+                        }
                         _ => seen.push((name, 1)),
                     }
                 }

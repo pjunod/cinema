@@ -525,7 +525,8 @@ async fn an_unproven_quarantined_original_is_held() {
     .await
     .expect_err("held");
     assert_eq!(std::fs::read(&pending).expect("held"), other);
-    assert_eq!(held_original(&conversion.file).await, Some(pending));
+    let held = held_original(&conversion.file).await.expect("known");
+    assert_eq!((held.path, held.is_certain), (pending, true));
     assert_eq!(
         std::fs::read(&conversion.source).expect("film"),
         conversion.replacement
@@ -1004,8 +1005,8 @@ async fn no_outdated_answer_costs_the_original() {
 }
 
 /// The next node's client still answers as before the move, for its listings
-/// until the node itself changes the folder, and for the film's old name after
-/// that as well. It finishes the move all the same.
+/// until the node itself changes the folder, and for names that are gone after
+/// that as well. It finishes the move and the publication all the same.
 #[tokio::test]
 async fn another_node_finishes_a_move_that_its_client_has_not_seen() {
     let mut opened_a_gone_name = 0;
@@ -1035,21 +1036,158 @@ async fn another_node_finishes_a_move_that_its_client_has_not_seen() {
             &conversion.paths.staged_original,
             &conversion.paths.retained_original,
         ] {
-            if name.exists() {
-                old.remember_until_own_change(name, None);
-            }
+            let now = conversion.originals()[0].clone();
+            old.remember_until_own_change(name, (!name.exists()).then_some(&*now));
+        }
+        if !conversion.paths.replacement.exists() {
+            let now = conversion.source.clone();
+            old.remember_until_own_change(&conversion.paths.replacement, Some(&now));
         }
         let none = CancellationToken::new();
         finish_interrupted_move(&conversion.file, &none)
             .await
             .expect(&case);
         assert!(conversion.in_scratch(".plurx-move.").is_empty(), "{case}");
-        // The library is read in another way from here on.
-        old.forget();
         let outcome = conversion.take_over().await.expect(&case);
         conversion.finish(true, outcome, &case).await;
     }
     assert!(opened_a_gone_name >= 3, "{opened_a_gone_name}");
+}
+
+/// Another node ended the conversion within the time that this client's folders
+/// show, so every name that is gone still opens here. None of them may count.
+#[tokio::test]
+async fn a_name_that_is_gone_but_still_opens_holds_no_row() {
+    let conversion = Conversion::new(true).await;
+    let by_links = conversion.by_links();
+    let old = &by_links.filesystem;
+    conversion.publish().await.expect("published");
+    for (name, now) in [
+        (
+            &conversion.paths.staged_original,
+            &conversion.paths.retained_original,
+        ),
+        (&conversion.paths.replacement, &conversion.source),
+    ] {
+        assert!(!name.exists());
+        old.remember_until_own_change(name, Some(now));
+    }
+    let outcome = conversion.recover().await.expect("not held");
+    conversion
+        .finish(true, outcome, "names that are gone")
+        .await;
+
+    let scratch = &conversion.paths.directory;
+    assert!(!scratch.exists());
+    old.remember_until_own_change(scratch, Some(&conversion.source));
+    assert_eq!(path_entry_exists(scratch).await, Ok(false));
+    remove_failed_scratch(&conversion.file, &CancellationToken::new())
+        .await
+        .expect("nothing is left to remove");
+}
+
+/// If a folder cannot be asked, a held row still says where the original was,
+/// and that this is not certain.
+#[tokio::test]
+async fn a_held_row_names_the_original_in_a_folder_that_cannot_be_asked() {
+    let conversion = Conversion::new(true).await;
+    let by_links = conversion.by_links();
+    let loss = CancellationToken::new();
+    // The film is staged, and nothing is in its place.
+    by_links.filesystem.stop_after(6, &loss);
+    let _ = conversion.publish_until(&loss).await;
+    assert!(by_links.filesystem.take_over());
+    assert!(!conversion.source.exists());
+    for renewals in 0..2 {
+        by_links
+            .filesystem
+            .lose_answer("renewal", renewals, libc::EACCES);
+        let held = held_original(&conversion.file).await.expect("known");
+        // The first name is found by the first listing.
+        assert_eq!(held.is_certain, renewals > 0);
+        assert_eq!(
+            std::fs::read(&held.path).expect("there"),
+            conversion.original
+        );
+        let text = held.to_string();
+        assert_eq!(
+            text.contains("could not be checked now"),
+            renewals == 0,
+            "{text}"
+        );
+        assert!(text.contains(held.path.to_str().expect("UTF-8")), "{text}");
+    }
+    by_links.filesystem.forget();
+    by_links.filesystem.lose_answer("renewal", 0, libc::EACCES);
+    let aside = original_only_aside(&conversion.file).await.expect("known");
+    assert!(!aside.is_certain);
+    assert_eq!(
+        std::fs::read(&aside.path).expect("there"),
+        conversion.original
+    );
+
+    // At its own path it is not aside, whatever cannot be asked.
+    std::fs::rename(&conversion.paths.staged_original, &conversion.source).expect("back");
+    by_links.filesystem.lose_answer("renewal", 0, libc::EACCES);
+    assert_eq!(original_only_aside(&conversion.file).await, None);
+}
+
+/// Another node lists the folder while this one is changing it, and takes its
+/// file for a leftover.
+#[tokio::test]
+async fn two_nodes_can_read_a_folder_afresh_at_once() {
+    let conversion = Conversion::new(true).await;
+    let by_links = conversion.by_links();
+    let folder = std::fs::File::open(&conversion.root).expect("folder");
+    let renewals = |folder: &Path| {
+        std::fs::read_dir(folder)
+            .expect("folder")
+            .filter(|entry| {
+                let name = entry.as_ref().expect("entry").file_name();
+                name.to_string_lossy().starts_with(".plurx-renewal-")
+            })
+            .count()
+    };
+    let (other, root) = (folder.try_clone().expect("folder"), conversion.root.clone());
+    let (done, happened) = std::sync::mpsc::channel();
+    by_links.filesystem.during_renewal(move || {
+        assert_eq!(renewals(&root), 1);
+        let names = link_move::lab::names(other.as_raw_fd()).expect("the other node");
+        assert!(names.iter().any(|(name, _)| name == "movie.mkv"));
+        assert_eq!(renewals(&root), 0);
+        done.send(()).expect("told");
+    });
+    let names = link_move::lab::names(folder.as_raw_fd()).expect("this node");
+    happened.try_recv().expect("in the middle");
+    assert!(names.iter().any(|(name, _)| name == "movie.mkv"));
+}
+
+/// A working directory with a file that nobody here knows stays as it is.
+#[tokio::test]
+async fn nothing_is_removed_beside_an_unknown_file() {
+    let conversion = Conversion::new(true).await;
+    let by_links = conversion.by_links();
+    let scratch = require_owned_scratch(&conversion.paths, &conversion.file, None)
+        .await
+        .expect("scratch");
+    let parent = SecureDirectory::open(&conversion.root)
+        .await
+        .expect("folder");
+    for name in ["BL_RPU.hevc", "RPU.bin", "somebody's notes"] {
+        std::fs::write(conversion.paths.directory.join(name), b"bytes").expect("file");
+    }
+    let before = conversion.in_scratch("");
+    let remove = || async {
+        let loss = CancellationToken::new();
+        link_move::remove_scratch_in_place(&parent, &conversion.paths, &scratch, &loss).await
+    };
+    let error = remove().await.expect_err("kept");
+    assert!(error.contains("somebody's notes"), "{error}");
+    assert_eq!(conversion.in_scratch(""), before);
+    std::fs::remove_file(conversion.paths.directory.join("somebody's notes")).expect("gone");
+    remove().await.expect("removed");
+    assert!(!conversion.paths.directory.exists());
+    drop(by_links);
 }
 
 /// A node died between the two halves of its change of a folder.
@@ -1062,13 +1200,32 @@ async fn a_leftover_folder_change_holds_nothing_and_goes_away() {
     for leftover in &leftovers {
         std::fs::write(leftover, b"").expect("leftover");
     }
-    // Only names that this code makes are its to delete.
-    let foreign = conversion.root.join(".plurx-renewal-notes");
-    std::fs::write(&foreign, b"notes").expect("foreign");
+    // Only what this code makes is its to delete: the exact name, and empty.
+    let id = uuid::Uuid::new_v4();
+    let foreign = [
+        ".plurx-renewal-notes".to_owned(),
+        format!(".plurx-renewal-{}", id.simple()),
+        format!(
+            ".plurx-renewal-{}",
+            uuid::Uuid::new_v4().to_string().to_uppercase()
+        ),
+        format!(".plurx-renewal-{id}"),
+        format!(".plurx-renewal-{}", uuid::Uuid::new_v4()),
+    ]
+    .map(|name| conversion.root.join(name));
+    for empty in &foreign[..3] {
+        std::fs::write(empty, b"").expect("foreign");
+    }
+    std::fs::write(&foreign[3], b"notes").expect("foreign");
+    std::fs::create_dir(&foreign[4]).expect("foreign");
     let outcome = conversion.publish().await.expect("published");
     assert!(!leftovers.iter().any(|leftover| leftover.exists()));
-    assert!(foreign.exists());
-    std::fs::remove_file(foreign).expect("foreign");
+    for foreign in foreign {
+        assert!(foreign.exists(), "{}", foreign.display());
+        std::fs::remove_file(&foreign)
+            .or_else(|_| std::fs::remove_dir(&foreign))
+            .expect("foreign");
+    }
     conversion.finish(true, outcome, "a leftover").await;
 }
 
@@ -1411,7 +1568,11 @@ async fn a_film_that_its_user_deleted_stays_deleted() {
         assert_eq!(known.is_some(), kept, "{case}");
         if let Some(known) = known {
             deleted += 1;
-            assert_eq!(std::fs::read(&known).expect("kept"), conversion.original);
+            assert!(known.is_certain, "{case}");
+            assert_eq!(
+                std::fs::read(&known.path).expect("kept"),
+                conversion.original
+            );
             assert_eq!(held_original(&conversion.file).await, Some(known));
         }
     }

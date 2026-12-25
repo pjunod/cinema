@@ -170,8 +170,18 @@ pub async fn how_films_move(
 }
 
 #[cfg(not(unix))]
-pub async fn original_only_aside(_file: &MediaFile) -> Option<PathBuf> {
+pub async fn original_only_aside(_file: &MediaFile) -> Option<OriginalPlace> {
     None
+}
+
+#[cfg(not(unix))]
+pub(super) async fn find_original_only_aside(_file: &MediaFile) -> Result<Option<PathBuf>, String> {
+    Ok(None)
+}
+
+#[cfg(not(unix))]
+pub(super) async fn original_last_seen(_file: &MediaFile) -> Result<Option<PathBuf>, String> {
+    Ok(None)
 }
 
 #[cfg(not(unix))]

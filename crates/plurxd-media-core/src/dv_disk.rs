@@ -22,14 +22,18 @@ pub use exclusive_rename::{
     drop_large_files, film_filesystem, how_films_move, publication_refusal, FilmMoves,
 };
 #[cfg(not(unix))]
+use exclusive_rename::{find_original_only_aside, original_last_seen};
+#[cfg(not(unix))]
 pub use exclusive_rename::{finish_interrupted_move, original_only_aside};
 use exclusive_rename::{return_rehearsed_replacement, undo_placement, PublicationRefusal};
+#[cfg(unix)]
+use link_move::{find_original_only_aside, original_last_seen};
 #[cfg(unix)]
 pub use link_move::{finish_interrupted_move, original_only_aside};
 pub use verified::{
     held_original, keep_verified_original, replaced_after_rollback, replacement_is_lost,
     return_unpublished_original, rolled_back_film, verified_conversion, verified_source_change,
-    FitBasis, RolledBackFilm, VerifiedConversion,
+    FitBasis, OriginalPlace, RolledBackFilm, VerifiedConversion,
 };
 use verified::{may_hold_original, original_is_only_staged, orphan_may_hold_original};
 
@@ -1150,22 +1154,12 @@ async fn prepare_fresh_directory(
     reconcile_cleanup_quarantine(paths, file, loss).await?;
     if path_entry_exists(&paths.directory).await? {
         let scratch = require_owned_scratch(paths, file, Some(&source)).await?;
-        match scratch.directory.child_metadata("source.p7.original").await {
-            Ok(_) => {
-                return Err(format!(
-                    "conversion recovery required: staged original remains at {}",
-                    paths.staged_original.display()
-                )
-                .into());
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(format!(
-                    "inspecting staged original in {}: {error}",
-                    paths.directory.display()
-                )
-                .into());
-            }
+        if child_exists(&scratch.directory, "source.p7.original").await? {
+            return Err(format!(
+                "conversion recovery required: staged original remains at {}",
+                paths.staged_original.display()
+            )
+            .into());
         }
         remove_owned_scratch(paths, file, Some(&source), false, loss).await?;
     }
@@ -2117,6 +2111,26 @@ async fn probe_bound(
     ))
 }
 
+/// As [`child_exists`], but a missing folder has no entry either.
+#[cfg(unix)]
+async fn path_entry_exists(path: &Path) -> Result<bool, String> {
+    let entry = path.to_owned();
+    exclusive_rename::blocking("inspecting a path", move || {
+        let (Some(folder), Some(name)) = (entry.parent(), entry.file_name()) else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        let folder = match std::fs::File::open(folder) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            folder => folder?,
+        };
+        let name = CString::new(std::os::unix::ffi::OsStrExt::as_bytes(name))?;
+        raw_child_exists(folder.as_raw_fd(), &name)
+    })
+    .await
+    .map_err(|error| format!("{}: {error}", path.display()))
+}
+
+#[cfg(not(unix))]
 async fn path_entry_exists(path: &Path) -> Result<bool, String> {
     match tokio::fs::symlink_metadata(path).await {
         Ok(_) => Ok(true),
@@ -2218,11 +2232,18 @@ async fn child_identity(
     held_media_identity(&file, &metadata).await
 }
 
+#[cfg(unix)]
 async fn child_exists(directory: &SecureDirectory, name: &str) -> Result<bool, String> {
-    #[cfg(all(unix, any(test, feature = "test-support")))]
-    if let Some(exists) = exclusive_rename_refusal::links::remembered(directory.raw_fd(), name) {
-        return Ok(exists);
-    }
+    let (directory, child) = (directory.clone(), name.to_owned());
+    exclusive_rename::blocking("inspecting a scratch child", move || {
+        raw_child_exists(directory.raw_fd(), &CString::new(child)?)
+    })
+    .await
+    .map_err(|error| format!("{name}: {error}"))
+}
+
+#[cfg(not(unix))]
+async fn child_exists(directory: &SecureDirectory, name: &str) -> Result<bool, String> {
     match directory.child_metadata(name).await {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -3215,8 +3236,28 @@ fn open_private_delete_anchor_raw(
     Ok(Some(anchor))
 }
 
+/// Whether a directory has this name: over NFS by a new listing, as the answer
+/// to a lookup can stay wrong there for as long as the client keeps it. If the
+/// directory cannot be renewed for that, the question stays open: an error.
 #[cfg(unix)]
 fn raw_child_exists(parent_fd: i32, name: &CString) -> io::Result<bool> {
+    match link_move::lists(parent_fd, name)? {
+        Some(exists) => Ok(exists),
+        None => raw_child_looked_up(parent_fd, name),
+    }
+}
+
+/// The same by a lookup, everywhere. This is for where a wrong answer only
+/// refuses something, as in a private delete anchor. Files get there by an
+/// exclusive rename only, which an NFS client cannot make, and the server
+/// removes no anchor that still has one. A renewal that a stop left behind
+/// would block that removal.
+#[cfg(unix)]
+fn raw_child_looked_up(parent_fd: i32, name: &CString) -> io::Result<bool> {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(exists) = exclusive_rename_refusal::links::remembered(parent_fd, name) {
+        return Ok(exists);
+    }
     let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
     if unsafe {
         libc::fstatat(
@@ -3251,7 +3292,7 @@ async fn private_delete_pending(
             return Ok(false);
         };
         let slot = CString::new(slot).expect("hashed private slot has no NUL");
-        raw_child_exists(anchor.as_raw_fd(), &slot)
+        raw_child_looked_up(anchor.as_raw_fd(), &slot)
     })
     .await
     .map_err(|error| format!("joining private delete inspection: {error}"))?
@@ -3272,7 +3313,7 @@ async fn restore_private_delete_slot(
             return Ok(false);
         };
         let slot = CString::new(slot).expect("hashed private slot has no NUL");
-        if !raw_child_exists(anchor.as_raw_fd(), &slot)? {
+        if !raw_child_looked_up(anchor.as_raw_fd(), &slot)? {
             return Ok(false);
         }
         let name = CString::new(name)
@@ -3433,7 +3474,7 @@ async fn unlink_expected_child(
         // A crash after the exclusive move is resumed wholly below the held
         // private capability. The per-file lease serializes plurxd workers;
         // the 0700 uid boundary excludes pathname mutation by other users.
-        if raw_child_exists(anchor.as_raw_fd(), &slot)? {
+        if raw_child_looked_up(anchor.as_raw_fd(), &slot)? {
             let raw = unsafe {
                 libc::openat(
                     anchor.as_raw_fd(),
@@ -4017,7 +4058,7 @@ async fn remove_flat_tree_expected(
         let anchor = open_private_delete_anchor_raw(parent.raw_fd(), true)?
             .expect("create=true returns an anchor");
 
-        if raw_child_exists(anchor.as_raw_fd(), &slot)? {
+        if raw_child_looked_up(anchor.as_raw_fd(), &slot)? {
             let raw = unsafe {
                 libc::openat(
                     anchor.as_raw_fd(),
@@ -4847,7 +4888,10 @@ async fn rollback_published(
         // Finalization already began to delete the original, after this same
         // replacement was verified. Recording a rollback that can never be
         // carried out would stop every later pass from finishing the commit.
-        return Err(match held_original(file).await {
+        let held = verified::find_held_original(file)
+            .await
+            .map_err(|error| format!("{reason}; {error}"))?;
+        return Err(match held {
             Some(_) if !context.keep_original => {
                 format!("the original's deletion had begun, so it is not restored: {reason}")
             }
@@ -5747,6 +5791,9 @@ async fn read_recovery_guard_witness(
     guard_id: &str,
 ) -> Result<Option<RecoveryGuardWitness>, String> {
     let name = recovery_guard_witness_name(file_id, source_path, guard_id);
+    if !child_exists(parent, &name).await? {
+        return Ok(None);
+    }
     let metadata = match parent.child_metadata(&name).await {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),

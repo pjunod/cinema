@@ -434,24 +434,65 @@ pub(super) async fn may_hold_original(
     Ok((!child_exists(&folder, &film).await?).then(|| "the film is not at its path".to_owned()))
 }
 
+/// Where an original is, for the row and the log.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OriginalPlace {
+    pub path: PathBuf,
+    /// Not so if the folder could not be asked now; the path is then from what
+    /// this node knew of it before.
+    pub is_certain: bool,
+}
+
+impl std::fmt::Display for OriginalPlace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let path = self.path.display();
+        if self.is_certain {
+            write!(f, "The original is at {path}")
+        } else {
+            write!(
+                f,
+                "The original was last seen at {path}, but this could not be checked now"
+            )
+        }
+    }
+}
+
+impl OriginalPlace {
+    pub(super) async fn told(
+        file: &MediaFile,
+        found: Result<Option<PathBuf>, String>,
+    ) -> Option<Self> {
+        let (path, is_certain) = match found {
+            Ok(path) => (path, true),
+            Err(error) => {
+                tracing::debug!(file_id = file.id, %error, "looking for a held original");
+                (original_last_seen(file).await.ok()?, false)
+            }
+        };
+        path.map(|path| Self { path, is_certain })
+    }
+}
+
 /// Where the original of an unfinished publication is while it is not at the
 /// film's own path.
-pub async fn held_original(file: &MediaFile) -> Option<PathBuf> {
-    let paths = ConversionPaths::for_file(file).ok()?;
-    let scratch = require_owned_scratch(&paths, file, None).await.ok()?;
-    if let Some(original) = original_in_scratch(&paths, &scratch.directory).await.ok()? {
-        return Some(original);
+pub async fn held_original(file: &MediaFile) -> Option<OriginalPlace> {
+    OriginalPlace::told(file, find_held_original(file).await).await
+}
+
+pub(super) async fn find_held_original(file: &MediaFile) -> Result<Option<PathBuf>, String> {
+    let paths = ConversionPaths::for_file(file)?;
+    let scratch = require_owned_scratch(&paths, file, None).await?;
+    if let Some(original) = original_in_scratch(&paths, &scratch.directory).await? {
+        return Ok(Some(original));
     }
     let is_retained = scratch.owner.keep_original == Some(true)
         && scratch.owner.rollback_reason.is_none()
-        && !child_exists(&scratch.directory, "replacement.mkv")
-            .await
-            .ok()?
-        && path_entry_exists(&paths.retained_original).await.ok()?;
+        && !child_exists(&scratch.directory, "replacement.mkv").await?
+        && path_entry_exists(&paths.retained_original).await?;
     if is_retained {
-        return Some(paths.retained_original);
+        return Ok(Some(paths.retained_original));
     }
-    original_only_aside(file).await
+    find_original_only_aside(file).await
 }
 
 /// Undo the quarantine of an original whose deletion has not begun, so that a

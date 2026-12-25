@@ -143,10 +143,11 @@ impl LinkingFilesystem {
         self.remember_until(name, now, listings, false);
     }
 
-    /// As an NFSv3 client whose directory's time did not change: also a listing
-    /// is old, until this node itself changes the folder. The next one is right,
-    /// and so is then what a name that it has leads to. A name that it does not
-    /// have still opens the file that `now` is, until `forget`.
+    /// As a real NFSv3 client did whose directory's time did not change: also a
+    /// listing is old, until this node itself changes the folder. The next one
+    /// is right, and so is then what a name that it has leads to, even if the
+    /// file that it led to lives on elsewhere. A name that it does not have
+    /// still opens the file that `now` is, whatever this node changes.
     pub fn remember_until_own_change(&self, name: &Path, now: Option<&Path>) {
         self.remember_until(name, now, true, true);
     }
@@ -195,6 +196,12 @@ impl LinkingFilesystem {
     /// got there stands still.
     pub fn meanwhile(&self, steps: usize, meanwhile: impl FnOnce() + Send + 'static) {
         self.with(|folder| folder.meanwhile = Some((steps, Box::new(meanwhile))));
+    }
+
+    /// This happens in the middle of the next renewal of a folder: its file is
+    /// made and not deleted yet.
+    pub fn during_renewal(&self, meanwhile: impl FnOnce() + Send + 'static) {
+        self.with(|folder| folder.during_renewal = Some(Box::new(meanwhile)));
     }
 
     /// Whether [`Self::meanwhile`] has happened.
@@ -269,6 +276,7 @@ pub(super) mod links {
         pub(super) stopped: bool,
         pub(super) stale: Vec<Stale>,
         pub(super) meanwhile: Option<(usize, Box<dyn FnOnce() + Send>)>,
+        pub(super) during_renewal: Option<Box<dyn FnOnce() + Send>>,
         pub(super) counts: Vec<(u64, u64)>,
         pub(super) refused_links: Vec<PathBuf>,
         pub(super) lost_answer: Option<(&'static str, usize, i32)>,
@@ -283,6 +291,7 @@ pub(super) mod links {
                 stopped: false,
                 stale: Vec::new(),
                 meanwhile: None,
+                during_renewal: None,
                 counts: Vec::new(),
                 refused_links: Vec::new(),
                 lost_answer: None,
@@ -407,15 +416,24 @@ pub(super) mod links {
     }
 
     /// The outdated answer to whether a name exists, if there is one.
-    pub(in super::super) fn remembered(directory: i32, name: &str) -> Option<bool> {
+    pub(in super::super) fn remembered(directory: i32, name: &CString) -> Option<bool> {
         within(directory, |folder, path| {
-            let path = path.join(name);
+            let path = path.join(OsStr::from_bytes(name.to_bytes()));
             let stale = folder.stale.iter().find(|stale| stale.name == path)?;
             Some(stale.now.is_some())
         })
         .ok()
         .flatten()
         .flatten()
+    }
+
+    pub(in super::super) fn renewing(directory: i32) -> io::Result<()> {
+        if let Some(meanwhile) =
+            within(directory, |folder, _| folder.during_renewal.take())?.flatten()
+        {
+            meanwhile();
+        }
+        Ok(())
     }
 
     pub(in super::super) fn renewed(directory: i32) -> io::Result<()> {
