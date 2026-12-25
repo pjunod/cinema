@@ -19,7 +19,12 @@ data class Server(
     val setup_required: Boolean = false,
     val name: String? = null,
     val version: String? = null,
+    /** The cluster id: every committed voter answers with the same one. */
     val instance_id: String? = null,
+    val node_id: String? = null,
+    /** The server's switch for showing individual nodes. Absent on older
+     *  servers, which reads as off. */
+    val present_nodes: Boolean = false,
     val display_mode_match: Boolean = false,
     val playback_display_aware_auto: Boolean = false,
     val playback_auto_abr: Boolean = false,
@@ -44,11 +49,6 @@ fun serverSettingsLabel(name: String?, hostname: String?): String? {
     if (hostname.isNullOrEmpty() || hostname.equals(name, ignoreCase = true)) return name
     return "$name · $hostname"
 }
-
-@Serializable
-data class ClusterIngress(
-    val node_urls: List<String> = emptyList(),
-)
 
 @Serializable
 data class LoginReq(
@@ -125,6 +125,8 @@ data class Item(
     val overview: String? = null,
     val poster: String? = null,
     val backdrop: String? = null,
+    /** The title's own artwork logo, on a movie or show's detail only. */
+    val logo: String? = null,
     val season_number: Int? = null,
     val episode_number: Int? = null,
     val air_date: String? = null,

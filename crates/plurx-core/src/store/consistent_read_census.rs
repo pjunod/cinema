@@ -81,11 +81,15 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     // DVR airing pagination checks the committed ordered index.
     // Subtitle scheduling indexes check both committed index statements.
     // The waiter consumer index checks its committed statement.
+    // Watch signals (binge phase 1) check their columns, objects and object-set
+    // version: three more, in the shared versioned-object-set install that
+    // binge plans (phase 2) reuse without adding a site.
     // Authored HDR10+ (E-A5CB6B03B7) checks its shape and marker: two more.
     // The DV active-area table checks its committed shape: one more.
     // Fresh index files (E-D92D1C5E0C) check their shape and marker: two more.
+    // Title logos check their shape and marker: two more.
     // The queue maintenance indexes check their committed statements.
-    ("hiqlite.rs", 122),
+    ("hiqlite.rs", 127),
     // Dispatch installation and lost-ack reconciliation share one catalog probe.
     ("hiqlite/dispatch_turns.rs", 1),
     // Two rating-cache reads and three person-owned list membership/page reads.
@@ -123,7 +127,8 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     // DV packet sample (E-5738724726): that walk's cursor page, one more.
     // Authored HDR10+ (E-A5CB6B03B7): the check's candidate page: one more.
     // Fresh index files (E-D92D1C5E0C): discovery's committed fresh list: one more.
-    ("hiqlite_media.rs", 82),
+    // Title logos: the item page's authority fallback and the backfill page: two more.
+    ("hiqlite_media.rs", 84),
     // Handoff status, the redemption verdict, handoff-audience authentication
     // and the token scope each read committed authority; see the
     // `authority:` reasons at the sites.
@@ -603,6 +608,7 @@ const NOT_A_STORE_METHOD: &[(&str, &str)] = &[
     ("fragment_publication_installed", STARTUP),
     ("hdr10plus_generated_shape", STARTUP),
     ("hdr10plus_authored_shape", STARTUP),
+    ("title_logos_shape", STARTUP),
     ("fragment_index_fresh_shape", STARTUP),
     ("dispatch_turns_installed", STARTUP),
     ("committed_schema_version_unchecked", STARTUP),
@@ -610,6 +616,8 @@ const NOT_A_STORE_METHOD: &[(&str, &str)] = &[
     ("access_tokens_schema_version", STARTUP),
     ("analysis_history_sweep_schema_version", STARTUP),
     ("background_job_dispatch_installed", STARTUP),
+    ("watch_signal_schema_installed", STARTUP),
+    ("binge_schema_installed", STARTUP),
     ("apply_indexes_schema_version", STARTUP),
     ("later_run_index_count", STARTUP),
     ("has_dvr_recording_airing_index", STARTUP),

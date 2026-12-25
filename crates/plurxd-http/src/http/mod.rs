@@ -43,6 +43,7 @@ pub(crate) mod ai_subtitles;
 pub(crate) mod subtitle_translation;
 // Activity controls (activity redesign)
 pub(crate) mod activity_controls;
+mod binge;
 mod fix_match;
 pub(crate) mod hls;
 mod hls_request_metrics;
@@ -700,6 +701,19 @@ fn http_route_group(path: &str) -> usize {
         | "/photo/:/transcode"
         | "/:/timeline"
         | "/:/scrobble"
+        // Binge plans with Curator: shared watch state on a show.
+        | "/api/v1/binge"
+        | "/api/v1/binge/people"
+        | "/api/v1/binge/shows/{id}"
+        | "/api/v1/binge/shows/{id}/start"
+        | "/api/v1/binge/shows/{id}/join"
+        | "/api/v1/binge/shows/{id}/leave"
+        | "/api/v1/binge/shows/{id}/end"
+        | "/api/v1/binge/episodes/{id}/skip"
+        | "/api/v1/binge/invitations"
+        | "/api/v1/binge/invitations/{id}/accept"
+        | "/api/v1/binge/invitations/{id}/decline"
+        | "/api/v1/binge/invitations/{id}"
         | "/:/unscrobble" => 5,
 
         // Configuration, diagnostics, scans, public shell and maintenance.
@@ -824,6 +838,7 @@ fn http_route_group(path: &str) -> usize {
         | "/internal/media/cache-copy/{recipe}/{digest}/{object}"
         | "/internal/media/fragment-index/{cache_key}"
         | "/internal/media/copy-index-v3/{source_key}/{blob_sha256}"
+        | "/internal/media/soundtrack-packets/{demand}"
         | "/internal/media/scrub-previews/{file_id}"
         | "/internal/media/scrub-previews/{file_id}/{generation}/{sheet}"
         | "/internal/media/subtitle-source/{file_id}/{ordinal}/{format}" => 7,
@@ -1970,6 +1985,21 @@ pub fn router(state: AppState) -> Router {
             "/offline/packages/{id}/complete",
             post(offline::complete_package),
         )
+        .route("/binge", get(binge::overview))
+        .route("/binge/people", get(binge::people))
+        .route("/binge/shows/{id}", get(binge::show_status))
+        .route("/binge/shows/{id}/start", post(binge::start))
+        .route("/binge/shows/{id}/join", post(binge::join))
+        .route("/binge/shows/{id}/leave", post(binge::leave))
+        .route("/binge/shows/{id}/end", post(binge::end))
+        .route(
+            "/binge/episodes/{id}/skip",
+            post(binge::skip).delete(binge::unskip),
+        )
+        .route("/binge/invitations", get(binge::invitations))
+        .route("/binge/invitations/{id}/accept", post(binge::accept))
+        .route("/binge/invitations/{id}/decline", post(binge::decline))
+        .route("/binge/invitations/{id}", delete(binge::withdraw))
         .layer(axum::middleware::from_fn(json_short_deadline));
 
     let json_long = Router::new()
@@ -2746,6 +2776,10 @@ pub fn router(state: AppState) -> Router {
             get(internal_media::copy_index_v3),
         )
         .route(
+            "/internal/media/soundtrack-packets/{demand}",
+            get(internal_media::soundtrack_packets),
+        )
+        .route(
             crate::subtitle_ranges::PATH,
             post(internal_media::subtitle_range).layer(DefaultBodyLimit::max(4096)),
         )
@@ -3132,6 +3166,9 @@ fn learner_route_eligible(method: &Method, path: &str) -> bool {
     // directory: exactly one source key and one blob digest.
     let copy_index_read =
         method == Method::GET && crate::copy_index_v3::peer_route_key(path).is_some();
+    // A learner encodes and prepares soundtracks too, so it holds proofs.
+    let soundtrack_packets_read =
+        method == Method::GET && crate::copy_analysis::packet_peers::peer_route_key(path).is_some();
     let subtitle_source_read = method == Method::GET
         && path
             .strip_prefix("/internal/media/subtitle-source/")
@@ -3145,6 +3182,7 @@ fn learner_route_eligible(method: &Method, path: &str) -> bool {
         || (method == Method::GET && scrub_previews::peer_route_eligible(path))
         || fragment_index_read
         || copy_index_read
+        || soundtrack_packets_read
         || subtitle_source_read
         || (method == Method::GET && path == crate::media_pool::SNAPSHOT_PATH)
         || (method == Method::POST
@@ -3691,7 +3729,7 @@ async fn serving_gate(
                     .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
                 response
                     .extensions_mut()
-                    .insert(error::ApiErrorCode("restart_drain_active"));
+                    .insert(error::ApiErrorCode::new("restart_drain_active"));
                 return response;
             }
         }
@@ -3720,7 +3758,9 @@ async fn serving_gate(
             .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
     }
     if let Some(code) = policy.code {
-        response.extensions_mut().insert(error::ApiErrorCode(code));
+        response
+            .extensions_mut()
+            .insert(error::ApiErrorCode::new(code));
     }
     response
 }

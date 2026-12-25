@@ -1,0 +1,387 @@
+import SwiftUI
+
+// The Up next card (PIPELINE-CONTRACT-BINGE.md "Screens", frame 3). At the
+// natural end of an episode the player shows what comes next, for every
+// show: one end-of-episode path, with a binge plan's states as extra states.
+//
+//   Ready              a playable file: 10 s countdown (autoplay on), Play now, Cancel
+//   Almost ready       Curator is fetching it: progress, countdown held, Skip, Close
+//   Not available yet  searching, not aired, removed…: the reason, Skip, Close
+//   Waiting on group   the plan waits for someone: their names, Close
+//
+// The next episode is found by `AppModel.upNextTarget(after:)`, the rule
+// autoplay always used. The binge read comes from the show's cache and is
+// re-read with the episode every 30 s while the card is up, so "Almost ready"
+// turns Ready (and starts counting) when the file lands. If the read fails or
+// is slow the card is drawn from the library alone: playback never waits on
+// binge. Back is the player's own (`PlayerRemoteAdapter`): with the card up
+// the player reports its chrome hidden, so Back leaves the player, as Close.
+
+/// The episode the card offers.
+struct UpNextTarget {
+    let item: Item
+    /// The show it belongs to, for its binge read.
+    let showId: Int?
+    /// How to play it, when it has a file.
+    let context: PlayContext?
+    /// Whether the file can play now.
+    let playable: Bool
+
+    var facts: BingeUpNextFacts {
+        BingeUpNextFacts(season: item.seasonNumber ?? 0, episode: item.episodeNumber ?? 0, itemId: item.id,
+                         playable: playable && context != nil, offloaded: item.isOffloaded)
+    }
+}
+
+@MainActor
+final class UpNextModel: ObservableObject {
+    static let countdownSeconds = 10
+
+    @Published private(set) var target: UpNextTarget
+    @Published private(set) var status: BingeStatus?
+    @Published private(set) var countdown: Int?
+    @Published private(set) var error: String?
+    @Published private(set) var busy = false
+    private(set) var viewer: BingeViewer
+    let autoplay: Bool
+
+    init(target: UpNextTarget, autoplay: Bool, viewer: BingeViewer, status: BingeStatus? = nil) {
+        self.target = target
+        self.autoplay = autoplay
+        self.viewer = viewer
+        self.status = status ?? target.showId.flatMap { BingeShowStore.cached(show: $0, user: viewer.id) }
+        syncCountdown()
+    }
+
+    var view: BingeUpNextView { bingeUpNextState(status, target.facts, viewer, people: BingePeopleCache.current(user: viewer.id)) }
+
+    var title: String {
+        let item = target.item
+        let number = (item.seasonNumber ?? 0) > 0 && (item.episodeNumber ?? 0) > 0
+            ? "S\(item.seasonNumber ?? 0) E\(item.episodeNumber ?? 0)" : ""
+        return [number, item.title].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    /// The card's main line: the countdown while one runs.
+    var line: String {
+        let view = self.view
+        if view.state == .ready, let countdown { return BingeCopy.text("upnext.ready", ["n": countdown]) }
+        return view.line
+    }
+
+    /// The countdown starts the first time the card is Ready with autoplay
+    /// on, and is held in every other state.
+    private func syncCountdown() {
+        if view.state != .ready { countdown = nil }
+        else if countdown == nil, autoplay { countdown = Self.countdownSeconds }
+    }
+
+    /// One second of the card's life. True when the countdown ran out.
+    func tick() -> Bool {
+        guard let current = countdown, !busy else { return false }
+        if current <= 1 { countdown = 0; return true }
+        countdown = current - 1
+        return false
+    }
+
+    func apply(status: BingeStatus?) {
+        if let status, status != self.status { self.status = status }
+        syncCountdown()
+    }
+
+    func apply(target: UpNextTarget) {
+        self.target = target
+        syncCountdown()
+    }
+
+    /// Re-read the plan and the episode. A failed read keeps what is shown.
+    func refresh(_ app: AppModel) async {
+        let current = target
+        if let showId = current.showId,
+           let answer = try? await BingeShowStore.read(app.requireAPI(), show: showId, user: viewer.id) {
+            if target.item.id == current.item.id { apply(status: answer) }
+        }
+        if let fresh = await app.upNextTarget(item: current.item.id, showId: current.showId),
+           target.item.id == current.item.id {
+            apply(target: fresh)
+        }
+    }
+
+    /// Skip this episode for the plan, then move to the one after it. False
+    /// when there is nothing after it.
+    func skip(_ app: AppModel) async -> Bool {
+        guard !busy else { return true }
+        busy = true
+        error = nil
+        defer { busy = false }
+        let skipped = target
+        let api = app.requireAPI()
+        let user = viewer.id
+        // The write and its re-read are not the card's to cancel: Back closes
+        // the card (and the player) at any time, and a Skip already sent must
+        // still land. Its re-read goes through the show's store, so the show,
+        // season or episode page the person returns to draws the skip.
+        let write = Task { @MainActor () throws -> BingeStatus? in
+            try await api.bingeSkip(episodeId: skipped.item.id)
+            guard let showId = skipped.showId else { return nil }
+            return try? await BingeShowStore.read(api, show: showId, user: user)
+        }
+        do {
+            if let answer = try await write.value { status = answer }
+        } catch {
+            _ = app.noteAuthFailure(error)
+            let plan = bingeErrorPlan(error, op: .skip)
+            guard !Task.isCancelled else {
+                // The card closed while the write ran: the refusal is said
+                // on the page the person returned to, and that page re-reads
+                // when the plan says the answer may have changed.
+                if let showId = skipped.showId {
+                    BingeShowStore.refused(plan.text, show: showId, user: user)
+                    // Not this cancelled task's: it would cancel the read.
+                    if plan.reread { Task { _ = try? await BingeShowStore.read(api, show: showId, user: user) } }
+                }
+                return true
+            }
+            let text = plan.text
+            self.error = text
+            bingeAnnounce(text)
+            return true
+        }
+        // The card closed while the write ran: nothing more to show here.
+        guard !Task.isCancelled else { return true }
+        // A failed read is said on the card; only the end of the series
+        // closes it.
+        let next: UpNextTarget?
+        do {
+            next = try await app.findUpNext(after: skipped.item.id)
+        } catch {
+            guard !(error is CancellationError) else { return true }
+            let text = bingeErrorPlan(error, op: .skip).text
+            self.error = text
+            bingeAnnounce(text)
+            return true
+        }
+        guard let next else { return false }
+        countdown = nil
+        apply(target: next)
+        return true
+    }
+}
+
+/// The card, drawn over the ended episode inside the player.
+struct UpNextCard: View {
+    @EnvironmentObject private var model: AppModel
+    @StateObject private var card: UpNextModel
+    let onPlay: (PlayContext) -> Void
+    let onClose: () -> Void
+    @FocusState private var focus: String?
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var skipTask: Task<Void, Never>?
+    /// The card's button that last held focus (or VoiceOver).
+    @State private var lastFocus: String?
+    #if os(iOS)
+    @AccessibilityFocusState private var accessibilityFocus: String?
+    #endif
+
+    init(target: UpNextTarget, autoplay: Bool, viewer: BingeViewer,
+         onPlay: @escaping (PlayContext) -> Void, onClose: @escaping () -> Void) {
+        _card = StateObject(wrappedValue: UpNextModel(target: target, autoplay: autoplay, viewer: viewer))
+        self.onPlay = onPlay
+        self.onClose = onClose
+    }
+
+    private struct Action: Identifiable {
+        let id: String
+        let label: String
+        let primary: Bool
+    }
+
+    private var actions: [Action] {
+        let view = card.view
+        if view.state == .ready {
+            return [Action(id: "upnext:play", label: BingeCopy.text("upnext.play"), primary: true),
+                    Action(id: "upnext:cancel", label: BingeCopy.text("upnext.cancel"), primary: false)]
+        }
+        var out: [Action] = []
+        let skip = view.canSkip && view.state != .group
+        if skip { out.append(Action(id: "upnext:skip", label: BingeCopy.text("act.skip"), primary: false)) }
+        out.append(Action(id: "upnext:close", label: BingeCopy.text("act.close"), primary: !skip))
+        return out
+    }
+
+    var body: some View {
+        let view = card.view
+        VStack(alignment: .leading, spacing: 12) {
+            Text(BingeCopy.text("upnext.kicker"))
+                .font(kickerFont)
+                .foregroundStyle(Palette.muted)
+            Text(card.title)
+                .font(titleFont)
+                .foregroundStyle(Palette.onBg)
+                .lineLimit(2)
+                .accessibilityAddTraits(.isHeader)
+            Text(card.line)
+                .font(lineFont)
+                .foregroundStyle(Palette.onBg)
+                .accessibilityIdentifier("upnext:line")
+            if let reason = view.reason {
+                Text(reason).font(lineFont).foregroundStyle(Palette.muted).fixedSize(horizontal: false, vertical: true)
+            }
+            if view.state == .almost, let pct = view.pct {
+                ProgressView(value: Double(pct), total: 100)
+                    .tint(Palette.accent)
+                    .accessibilityLabel(BingeCopy.text("upnext.almost_plain"))
+                    .accessibilityValue("\(pct)%")
+            }
+            if let error = card.error {
+                Text(error).font(lineFont).foregroundStyle(Palette.accent).fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("upnext:error")
+            }
+            HStack(spacing: 14) {
+                ForEach(actions) { action in
+                    Button { perform(action.id) } label: { Text(action.label).lineLimit(1) }
+                        .bingeActionStyle(primary: action.primary)
+                        .disabled(card.busy)
+                        .focused($focus, equals: action.id)
+                        #if os(iOS)
+                        .accessibilityFocused($accessibilityFocus, equals: action.id)
+                        #endif
+                        .accessibilityIdentifier(action.id)
+                }
+            }
+        }
+        .padding(cardPadding)
+        .frame(maxWidth: cardWidth, alignment: .leading)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(Palette.outline, lineWidth: 1))
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color.black.opacity(0.45).ignoresSafeArea())
+        .accessibilityElement(children: .contain)
+        .accessibilityAddTraits(.isModal)
+        .accessibilityIdentifier("upnext:card")
+        #if os(tvOS)
+        .focusSection()
+        #endif
+        .defaultFocus($focus, actions.first?.id)
+        .onAppear { enter() }
+        .onChange(of: focus) { _, value in if let value { lastFocus = value } }
+        #if os(iOS)
+        .onChange(of: accessibilityFocus) { _, value in if let value { lastFocus = value } }
+        #endif
+        .onChange(of: view.state) { _, _ in bingeAnnounce(card.line) }
+        // A poll that takes away the button holding focus moves focus to the
+        // card's first action; one that leaves it (or a countdown tick, or
+        // focus the person took elsewhere) moves nothing.
+        .onChange(of: actions.map(\.id)) { old, new in
+            if Self.refocus(held: heldFocus, last: lastFocus, old: old, new: new) { enter() }
+        }
+        .onDisappear { skipTask?.cancel() }
+        // Counting and reading happen only while the app is in front.
+        .task(id: scenePhase == .active) {
+            guard scenePhase == .active else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled else { return }
+                if card.tick() { play() }
+            }
+        }
+        .task(id: scenePhase == .active) {
+            guard scenePhase == .active else { return }
+            await card.refresh(model)
+            while !Task.isCancelled {
+                try? await Task.sleep(for: BingeShowModel.pollInterval)
+                guard !Task.isCancelled else { return }
+                await card.refresh(model)
+            }
+        }
+    }
+
+    /// Which of the card's buttons holds focus now: the focused one, or on
+    /// iPhone and iPad the one VoiceOver is on.
+    private var heldFocus: String? {
+        #if os(iOS)
+        accessibilityFocus ?? focus
+        #else
+        focus
+        #endif
+    }
+
+    /// Whether a change of the card's buttons should move focus to its first
+    /// action: only when the button that last held focus is gone. A button
+    /// still holding focus keeps it, and focus that was never on the card's
+    /// buttons (VoiceOver reading the title, touch with no focus) is not
+    /// pulled to them.
+    static func refocus(held: String?, last: String?, old: [String], new: [String]) -> Bool {
+        if let held, new.contains(held) { return false }
+        guard let last, old.contains(last) else { return false }
+        return !new.contains(last)
+    }
+
+    private func enter() {
+        let first = actions.first?.id
+        focus = first
+        #if os(iOS)
+        accessibilityFocus = first
+        #endif
+    }
+
+    private func perform(_ id: String) {
+        switch id {
+        case "upnext:play": play()
+        case "upnext:skip":
+            skipTask?.cancel()
+            skipTask = Task {
+                let more = await card.skip(model)
+                guard !Task.isCancelled else { return }
+                if more { enter() } else { onClose() }
+            }
+        default: onClose()
+        }
+    }
+
+    private func play() {
+        guard let context = card.target.context, card.view.state == .ready else { return }
+        onPlay(context)
+    }
+
+    private var cardWidth: CGFloat {
+        #if os(tvOS)
+        760
+        #else
+        460
+        #endif
+    }
+
+    private var cardPadding: CGFloat {
+        #if os(tvOS)
+        36
+        #else
+        20
+        #endif
+    }
+
+    private var kickerFont: Font {
+        #if os(tvOS)
+        .system(size: 24, weight: .semibold)
+        #else
+        .caption.weight(.semibold)
+        #endif
+    }
+
+    private var titleFont: Font {
+        #if os(tvOS)
+        .system(size: 38, weight: .bold)
+        #else
+        .title3.bold()
+        #endif
+    }
+
+    private var lineFont: Font {
+        #if os(tvOS)
+        .system(size: 26, weight: .medium)
+        #else
+        .callout
+        #endif
+    }
+}

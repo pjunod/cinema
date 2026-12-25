@@ -101,6 +101,8 @@ struct PosterCard: View {
                     .clipped()
                     .background(Palette.surfaceHi)
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    // Marquee dims the picture alone, so the badge over it reads.
+                    .opacity(item.isOffloaded && Palette.isMarquee ? 0.5 : 1)
 
                 cardBadges
 
@@ -132,7 +134,7 @@ struct PosterCard: View {
             }
             .aspectRatio(2 / 3, contentMode: .fit)
             // Offloaded: the files are gone, the title stays — dimmed, not hidden.
-            .opacity(item.isOffloaded ? 0.5 : 1)
+            .opacity(item.isOffloaded && !Palette.isMarquee ? 0.5 : 1)
 
             #if os(tvOS)
             // One title line and one quiet line: a medium row is short
@@ -204,7 +206,7 @@ struct PosterCard: View {
         VStack(alignment: .leading, spacing: 5) {
             if item.watch?.watched == true {
                 Image(systemName: "checkmark.circle.fill")
-                    .foregroundStyle(.white, Palette.accent)
+                    .foregroundStyle(Palette.accentInk, Palette.accent)
                     .padding(7)
             }
             Spacer()
@@ -380,6 +382,8 @@ struct EpisodeCard: View {
     var width: CGFloat = shelfLandscapeWidth
     var isStarting = false
     var remoteShelf: String? = nil
+    /// The episode's binge state, when its show has a plan.
+    var badge: BingeBadge? = nil
     let onPlay: () -> Void
 
     var body: some View {
@@ -393,7 +397,7 @@ struct EpisodeCard: View {
             .posterButtonStyle()
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(episodeCardPlayAccessibilityLabel(item))
-            .accessibilityValue(tvEpisodeCardAccessibilityValue(item, isStarting: isStarting))
+            .accessibilityValue(withBingeBadge(tvEpisodeCardAccessibilityValue(item, isStarting: isStarting)))
             .accessibilityIdentifier("episode-card:\(item.id)")
             .modifier(RemoteEpisodePlayModifier(shelf: remoteShelf, item: item, onPlay: onPlay))
             // Select plays; a long press offers the details page and the rest.
@@ -434,7 +438,7 @@ struct EpisodeCard: View {
                 .buttonStyle(.plain)
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(episodeCardDetailsAccessibilityLabel(item))
-                .accessibilityValue(episodeCardDetailsAccessibilityValue(item))
+                .accessibilityValue(withBingeBadge(episodeCardDetailsAccessibilityValue(item)))
             }
         }
         .frame(width: width, alignment: .leading)
@@ -534,8 +538,20 @@ struct EpisodeCard: View {
                 .lineLimit(1)
 
             EpisodeMediaSummary(badges: episodeMediaSummaryBadges(item))
+
+            if let badge {
+                BingeEpisodeBadgeView(badge: badge)
+                    .accessibilityIdentifier("binge-badge:\(item.id)")
+            }
         }
         .frame(width: width, alignment: .leading)
+    }
+
+    /// The card is one accessibility element, so its binge state is part of
+    /// the value it reads.
+    private func withBingeBadge(_ value: String) -> String {
+        guard let badge else { return value }
+        return value.isEmpty ? badge.text : value + ", " + badge.text
     }
 
     private func perform(_ action: EpisodeCardAction) {
@@ -757,6 +773,8 @@ struct MediaRow: View {
     var landscapeCopyStyle: LandscapeCardCopyStyle = .plain
     var startingEpisodeID: Int?
     var onPlayEpisode: ((Item) -> Void)?
+    /// An episode's binge badge, matched by number from the show's plan.
+    var episodeBadge: ((Item) -> BingeBadge?)? = nil
 
     var body: some View {
         if !items.isEmpty || destination != nil {
@@ -829,6 +847,7 @@ struct MediaRow: View {
                                         itemID: item.id
                                     ),
                                     remoteShelf: remoteShelf,
+                                    badge: episodeBadge?(item),
                                     onPlay: { onPlayEpisode?(item) }
                                 ).id(item.id)
                             }

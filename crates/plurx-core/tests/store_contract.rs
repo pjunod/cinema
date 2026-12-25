@@ -113,6 +113,8 @@ mod access_tokens;
 mod applied_view;
 #[path = "store_contract/background_jobs.rs"]
 mod background_jobs;
+#[path = "store_contract/binge.rs"]
+mod binge;
 #[path = "store_contract/channel_subject_prune.rs"]
 mod channel_subject_prune;
 #[path = "store_contract/claim_selection.rs"]
@@ -593,6 +595,10 @@ const MEDIA_METHODS: &[&str] = &[
     "items_with_artwork_page",
     "artwork_filename_is_referenced",
     "referenced_artwork_filenames",
+    "title_logo",
+    "title_logo_candidates",
+    "put_title_logo",
+    "forget_title_logo",
     "items_missing_genres",
     "update_item_fields",
     "set_nfo_seeded",
@@ -21591,6 +21597,11 @@ async fn populated_v14_sqlite_import_has_exact_three_voter_parity() {
             "background_storage_domain_pending",
             "background_storage_domains",
             "background_transcode_artifacts",
+            "binge_invitation",
+            "binge_join_queued",
+            "binge_member",
+            "binge_skip",
+            "binge_start_intent",
             "cache_consumer_pins",
             "cache_storage_members",
             "candidate_recovery",
@@ -21691,6 +21702,7 @@ async fn populated_v14_sqlite_import_has_exact_three_voter_parity() {
             "users",
             "watch_state",
             "watched_outbox",
+            "watched_seq",
         ],
         "complete current import-plan names, including empty later families"
     );
@@ -24019,11 +24031,192 @@ fn contract_inventory_matches_every_store_method() {
     // the scrub preview sweep (E-DD5EFED2C1). Named in MEDIA_METHODS, covered
     // on both backends by video_files_page_newest_first_with_a_picture_and_a_length.
     // No new trait or supertrait of `Store`.
-    assert_eq!(declared.len(), 706, "review the Store method count");
+    // 706 -> 710: title logos on `MediaStore`: `title_logo` reads a title's
+    // logo for its current TMDB id, `title_logo_candidates` pages the titles
+    // TMDB has not been asked about, `put_title_logo` records an answer fenced
+    // to that id, and `forget_title_logo` drops one whose file is gone. Named
+    // in MEDIA_METHODS, covered on both backends by
+    // title_logos_follow_the_current_match_and_are_asked_once. No new trait or
+    // supertrait of `Store`.
+    assert_eq!(declared.len(), 710, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
     );
+}
+
+#[tokio::test]
+async fn title_logos_follow_the_current_match_and_are_asked_once() {
+    use plurx_core::store::title_logos::{
+        TitleLogoCandidate, TitleLogoOutcome, ABSENT_RETRY_SECS, FAILED_RETRY_SECS,
+    };
+    for_each_backend(|store, backend| async move {
+        let library = store
+            .create_library(&NewLibrary {
+                name: "Logos".into(),
+                kind: LibraryKind::Movies,
+                paths: vec!["/logos".into()],
+                anime: false,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: library: {error}"));
+        let add = |title: &'static str| {
+            let store = Arc::clone(&store);
+            async move {
+                store
+                    .insert_item(&NewItem {
+                        library_id: library.id,
+                        kind: ItemKind::Movie,
+                        parent_id: None,
+                        title: title.into(),
+                        year: Some(2026),
+                        season_number: None,
+                        episode_number: None,
+                    })
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: item: {error}"))
+            }
+        };
+        let matched = |item: i64, tmdb_id: i64| {
+            let store = Arc::clone(&store);
+            async move {
+                store
+                    .apply_metadata(
+                        item,
+                        &MetadataPatch {
+                            tmdb_id: Some(tmdb_id),
+                            enriched: true,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: match: {error}"));
+            }
+        };
+        let due = |now: i64, limit: i64| {
+            let store = Arc::clone(&store);
+            async move {
+                store
+                    .title_logo_candidates(now, limit)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: candidates: {error}"))
+            }
+        };
+        let ids =
+            |rows: &[TitleLogoCandidate]| rows.iter().map(|row| row.item_id).collect::<Vec<_>>();
+        let put = |candidate: TitleLogoCandidate, outcome: TitleLogoOutcome, now: i64| {
+            let store = Arc::clone(&store);
+            async move {
+                store
+                    .put_title_logo(&candidate, &outcome, now)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: put: {error}"))
+            }
+        };
+
+        let older = add("Older").await;
+        let newer = add("Newer").await;
+        add("Never matched").await;
+        matched(older, 10).await;
+        matched(newer, 20).await;
+
+        // Everything already enriched is waiting, newest first and bounded.
+        let candidates = due(0, 10).await;
+        assert_eq!(ids(&candidates), vec![newer, older], "{backend}");
+        assert_eq!(ids(&due(0, 1).await), vec![newer], "{backend}");
+        assert_eq!(candidates[1].tmdb_id, 10, "{backend}");
+        assert_eq!(candidates[1].kind, ItemKind::Movie, "{backend}");
+        assert_eq!(store.title_logo(older).await.expect("read"), None);
+
+        let file = "1-logo-c0123456789abcdef.png";
+        let stored = || TitleLogoOutcome::Stored(file.to_owned());
+        assert!(put(candidates[1].clone(), stored(), 100).await, "{backend}");
+        assert!(
+            put(candidates[0].clone(), TitleLogoOutcome::Absent, 100).await,
+            "{backend}"
+        );
+        assert_eq!(
+            store.title_logo(older).await.expect("read").as_deref(),
+            Some(file),
+            "{backend}"
+        );
+        assert_eq!(store.title_logo(newer).await.expect("read"), None);
+        assert!(due(100, 10).await.is_empty(), "{backend}: both answered");
+        assert_eq!(
+            ids(&due(100 + ABSENT_RETRY_SECS, 10).await),
+            vec![newer],
+            "{backend}: a stored logo is settled, an absent one is asked again"
+        );
+
+        // The artwork cleanup and the cluster copy both see the file, though
+        // the item has no poster.
+        assert!(store
+            .artwork_filename_is_referenced(file)
+            .await
+            .expect("referenced"));
+        assert_eq!(
+            store
+                .referenced_artwork_filenames(&[file.to_owned(), "2-logo-c0.png".to_owned()])
+                .await
+                .expect("batch"),
+            vec![file.to_owned()],
+            "{backend}"
+        );
+        for inventory in [
+            store.items_with_artwork().await.expect("inventory"),
+            store.items_with_artwork_page(0, 10).await.expect("page"),
+        ] {
+            assert_eq!(inventory.len(), 1, "{backend}");
+            assert_eq!(inventory[0].id, older, "{backend}");
+            assert_eq!(inventory[0].logo_path.as_deref(), Some(file), "{backend}");
+        }
+
+        // A failed refresh keeps the logo and comes back a day later.
+        assert!(put(candidates[1].clone(), TitleLogoOutcome::Failed, 200).await);
+        assert_eq!(
+            store.title_logo(older).await.expect("read").as_deref(),
+            Some(file),
+            "{backend}"
+        );
+        assert_eq!(
+            ids(&due(200 + FAILED_RETRY_SECS, 10).await),
+            vec![older],
+            "{backend}"
+        );
+
+        // Rematched, by any node: the old logo is not the new title's, its file
+        // is no longer referenced, a late answer for the old match is refused,
+        // and a failure for the new one does not resurrect the file.
+        matched(older, 11).await;
+        assert_eq!(store.title_logo(older).await.expect("read"), None);
+        assert!(!store
+            .artwork_filename_is_referenced(file)
+            .await
+            .expect("referenced"));
+        assert!(store
+            .items_with_artwork_page(0, 10)
+            .await
+            .expect("page")
+            .is_empty());
+        assert!(
+            !put(candidates[1].clone(), stored(), 300).await,
+            "{backend}: answer for the previous match"
+        );
+        let again = due(300, 10).await;
+        assert_eq!(ids(&again), vec![older], "{backend}");
+        assert!(put(again[0].clone(), TitleLogoOutcome::Failed, 300).await);
+        assert_eq!(store.title_logo(older).await.expect("read"), None);
+
+        // A logo no node holds is forgotten by its exact name, then asked again.
+        assert!(put(again[0].clone(), stored(), 400).await, "{backend}");
+        assert!(!store
+            .forget_title_logo(older, "other.png")
+            .await
+            .expect("cas"));
+        assert!(store.forget_title_logo(older, file).await.expect("forget"));
+        assert_eq!(ids(&due(400, 10).await), vec![older], "{backend}");
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -40636,6 +40829,358 @@ async fn trakt_contract_runs_through_dyn_store() {
     .await;
 }
 
+/// Settle every claimable signal as delivered, claim after claim, and return
+/// the bodies in the order the claims handed them out.
+async fn deliver_watch_signals(store: &dyn Store) -> Vec<serde_json::Value> {
+    let mut delivered = Vec::new();
+    loop {
+        let due = store.due_watched(50).await.expect("claim signals");
+        if due.is_empty() {
+            return delivered;
+        }
+        for entry in due {
+            delivered.push(serde_json::from_str(&entry.payload).expect("signal body"));
+            store
+                .settle_watched(&OutboxEntry {
+                    attempts: 1,
+                    status: "ok".into(),
+                    next_at: 0,
+                    ..entry
+                })
+                .await
+                .expect("settle signal");
+        }
+    }
+}
+
+/// Phase 1 of binge signals (docs/features/PIPELINE-CONTRACT-BINGE.md): every
+/// event is decided by the watch write itself, on both backends, so a Plex
+/// mark or a coalesced final is told like any other, and a remote import is
+/// told to no one.
+#[tokio::test]
+async fn watch_signals_are_decided_in_the_watch_write_on_every_backend() {
+    use plurx_core::domain::MetadataPatch;
+    use plurx_core::store::JellyfinEntityKind;
+    for_each_backend(|store, backend| async move {
+        let user = store
+            .create_user("viewer", "hash", false)
+            .await
+            .expect("user");
+        let shows = store
+            .create_library(&NewLibrary {
+                name: "Signal Shows".into(),
+                kind: LibraryKind::Shows,
+                paths: vec![],
+                anime: false,
+            })
+            .await
+            .expect("shows");
+        let item = |kind, parent, season, episode, title: &str| NewItem {
+            library_id: shows.id,
+            kind,
+            parent_id: parent,
+            title: title.into(),
+            year: None,
+            season_number: season,
+            episode_number: episode,
+        };
+        let show = store
+            .insert_item(&item(ItemKind::Show, None, None, None, "Show"))
+            .await
+            .expect("show");
+        store
+            .apply_metadata(
+                show,
+                &MetadataPatch {
+                    tmdb_id: Some(95_396),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("show ids");
+        let season = store
+            .insert_item(&item(ItemKind::Season, Some(show), Some(1), None, "S1"))
+            .await
+            .expect("season");
+        let first = store
+            .insert_item(&item(
+                ItemKind::Episode,
+                Some(season),
+                Some(1),
+                Some(1),
+                "E1",
+            ))
+            .await
+            .expect("first");
+        let second = store
+            .insert_item(&item(
+                ItemKind::Episode,
+                Some(season),
+                Some(1),
+                Some(2),
+                "E2",
+            ))
+            .await
+            .expect("second");
+        let movies = store
+            .create_library(&NewLibrary {
+                name: "Signal Movies".into(),
+                kind: LibraryKind::Movies,
+                paths: vec![],
+                anime: false,
+            })
+            .await
+            .expect("movies");
+        let movie = store
+            .insert_item(&NewItem {
+                library_id: movies.id,
+                kind: ItemKind::Movie,
+                parent_id: None,
+                title: "Heat".into(),
+                year: Some(1995),
+                season_number: None,
+                episode_number: None,
+            })
+            .await
+            .expect("movie");
+        store
+            .apply_metadata(
+                movie,
+                &MetadataPatch {
+                    imdb_id: Some("tt0113277".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("movie ids");
+        let issuer = store.instance_id().await.expect("issuer");
+        let wire = store
+            .jellyfin_entity_ids(JellyfinEntityKind::User, &[user.id])
+            .await
+            .expect("user wire id")
+            .pop()
+            .expect("allocated")
+            .wire_id;
+        let runtime = Some(100_000);
+
+        // Consent off: the watch-through still starts, silently.
+        store
+            .put_progress(user.id, first, 60_000, runtime)
+            .await
+            .expect("first beat");
+        assert_eq!(
+            store.watched_outbox_counts().await.expect("counts"),
+            (0, 0, 0),
+            "backend {backend}: nothing is sent without consent"
+        );
+
+        store
+            .put_setting("monarr.watched_sync", "1")
+            .await
+            .expect("consent");
+        // Finishing the open watch-through is a playback watch; the start
+        // decided while consent was off is not replayed.
+        store
+            .put_progress(user.id, first, 96_000, runtime)
+            .await
+            .expect("finish first");
+        let sent = deliver_watch_signals(store.as_ref()).await;
+        assert_eq!(sent.len(), 1, "backend {backend}: {sent:?}");
+        let watched = &sent[0];
+        assert_eq!(watched["event"], "watched", "backend {backend}");
+        assert_eq!(watched["source"], "playback", "backend {backend}");
+        assert_eq!(watched["kind"], "episode", "backend {backend}");
+        assert_eq!(watched["tmdb"], 95_396, "backend {backend}");
+        assert_eq!(watched["season"], 1, "backend {backend}");
+        assert_eq!(watched["episode"], 1, "backend {backend}");
+        assert_eq!(watched["user"], "viewer", "backend {backend}");
+        assert_eq!(watched["user_id"], wire.as_str(), "backend {backend}");
+        assert_eq!(watched["issuer"], issuer.as_str(), "backend {backend}");
+        // `seq` starts at the write's own time in milliseconds, so a counter
+        // rewound by a restore cannot reissue a number Curator applied.
+        let mut last_seq = watched["seq"].as_i64().expect("seq");
+        assert!(
+            last_seq >= watched["at"].as_i64().expect("at") * 1000,
+            "backend {backend}: {watched}"
+        );
+        let mut rises = |event: &serde_json::Value| {
+            let seq = event["seq"].as_i64().expect("seq");
+            assert!(seq > last_seq, "backend {backend}: {seq} after {last_seq}");
+            last_seq = seq;
+        };
+        assert_eq!(watched["at"], watched["watched_at"], "backend {backend}");
+        assert!(
+            watched.get("imdb").is_none(),
+            "backend {backend}: nulls are omitted"
+        );
+        // Beats after the end, and a replay of the same write, tell nothing.
+        store
+            .put_progress(user.id, first, 97_000, runtime)
+            .await
+            .expect("after the end");
+        assert!(deliver_watch_signals(store.as_ref()).await.is_empty());
+
+        // `started` at 5% of a 100 s runtime (earlier than 2 minutes), once.
+        for position in [1_000, 6_000, 7_000] {
+            store
+                .put_progress(user.id, second, position, runtime)
+                .await
+                .expect("second beat");
+        }
+        let sent = deliver_watch_signals(store.as_ref()).await;
+        assert_eq!(sent.len(), 1, "backend {backend}: {sent:?}");
+        assert_eq!(sent[0]["event"], "started", "backend {backend}");
+        assert_eq!(sent[0]["episode"], 2, "backend {backend}");
+        rises(&sent[0]);
+        assert!(sent[0].get("source").is_none(), "backend {backend}");
+        assert!(sent[0].get("watched_at").is_none(), "backend {backend}");
+
+        // Unmarking a started episode retracts it; marking the show watched
+        // tells only the episode that was not already watched.
+        store
+            .set_watched_tree(user.id, second, false)
+            .await
+            .expect("unmark");
+        store
+            .set_watched_tree(user.id, show, true)
+            .await
+            .expect("mark show");
+        let sent = deliver_watch_signals(store.as_ref()).await;
+        let events = sent
+            .iter()
+            .map(|event| {
+                (
+                    event["event"].as_str().unwrap_or_default().to_owned(),
+                    event["episode"].as_i64().unwrap_or_default(),
+                    event["source"].as_str().map(str::to_owned),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            events,
+            vec![
+                ("unwatched".to_owned(), 2, None),
+                ("watched".to_owned(), 2, Some("mark".to_owned())),
+            ],
+            "backend {backend}"
+        );
+        sent.iter().for_each(&mut rises);
+
+        // A Trakt or sharing import is told to no one, and leaves nothing
+        // for a later local write to replay.
+        store
+            .apply_remote_watch(user.id, movie, true, 100_000, runtime, 1)
+            .await
+            .expect("remote watch");
+        store
+            .put_progress(user.id, movie, 99_000, runtime)
+            .await
+            .expect("beat after import");
+        assert!(
+            deliver_watch_signals(store.as_ref()).await.is_empty(),
+            "backend {backend}: an import or its aftermath was announced"
+        );
+
+        // A rewatch starts again once the position is back under the start
+        // threshold, and its end is a playback watch.
+        for position in [1_000, 10_000, 99_000] {
+            store
+                .put_progress(user.id, first, position, runtime)
+                .await
+                .expect("rewatch beat");
+        }
+        let sent = deliver_watch_signals(store.as_ref()).await;
+        let events = sent
+            .iter()
+            .map(|event| event["event"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            events,
+            vec![serde_json::json!("started"), serde_json::json!("watched")],
+            "backend {backend}"
+        );
+        sent.iter().for_each(&mut rises);
+
+        // Head-of-line per (user, show): with two rows for the show and
+        // one for the movie waiting, a claim hands out one per key, and a
+        // row that is claimed or backing off holds back the ones behind it.
+        store
+            .set_watched_tree(user.id, show, false)
+            .await
+            .expect("unmark show");
+        store
+            .set_watched_tree(user.id, movie, false)
+            .await
+            .expect("unmark movie");
+        let mut claimed = store.due_watched(50).await.expect("claim heads");
+        assert_eq!(claimed.len(), 2, "backend {backend}: {claimed:?}");
+        claimed.sort_by_key(|entry| entry.id);
+        let head = claimed.remove(0);
+        let head_body: serde_json::Value = serde_json::from_str(&head.payload).expect("head");
+        assert_eq!(head_body["event"], "unwatched", "backend {backend}");
+        assert_eq!(head_body["kind"], "episode", "backend {backend}");
+        assert_eq!(head.user_ref, Some(user.id), "backend {backend}");
+        assert!(!head.plan_show, "backend {backend}");
+        assert!(
+            store
+                .due_watched(50)
+                .await
+                .expect("claim behind")
+                .is_empty(),
+            "backend {backend}: a row overtook its claimed head"
+        );
+        store
+            .settle_watched(&OutboxEntry {
+                attempts: 1,
+                status: "pending".into(),
+                last_error: "monarr returned 503".into(),
+                next_at: i64::MAX,
+                ..head
+            })
+            .await
+            .expect("head backs off");
+        assert!(
+            store
+                .due_watched(50)
+                .await
+                .expect("claim behind backoff")
+                .is_empty(),
+            "backend {backend}: a row overtook a head that is backing off"
+        );
+        let movie_row = claimed.remove(0);
+        store
+            .settle_watched(&OutboxEntry {
+                attempts: 1,
+                status: "ok".into(),
+                ..movie_row
+            })
+            .await
+            .expect("movie delivered");
+        assert!(
+            !store.watched_outbox_hint().await.expect("hint"),
+            "backend {backend}: the hint offered a row stuck behind its head"
+        );
+        assert_eq!(
+            store.watched_outbox_counts().await.expect("counts"),
+            (2, 7, 0),
+            "backend {backend}"
+        );
+
+        // Deleting the user deletes the events still queued for them (the
+        // id can be reused); what was delivered stays until it ages out.
+        assert!(store.delete_user(user.id).await.expect("delete user"));
+        assert_eq!(
+            store
+                .watched_outbox_counts()
+                .await
+                .expect("counts after delete"),
+            (0, 7, 0),
+            "backend {backend}"
+        );
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn watched_outbox_contract_runs_through_dyn_store() {
     for_each_backend(|store, backend| async move {
@@ -47371,6 +47916,302 @@ async fn hevc_full_attestation_survives_sampled_memos_on_every_backend() {
             .await
             .expect(backend)
             .is_some());
+    })
+    .await;
+}
+
+/// One node at a time reads a film for its fragment-index requests: a second
+/// node takes its next film, a viewer is not held, and the film is free once
+/// the readings end.
+#[tokio::test]
+async fn one_node_at_a_time_reads_a_film_for_analysis_on_every_backend() {
+    for_each_backend(|store, backend| async move {
+        // Two libraries, so the storage readers never decide these claims.
+        let (_, shared) = seed_file(&store, "turn-shared").await;
+        let (_, other) = seed_file(&store, "turn-other").await;
+        let (_, sampled) = seed_file(&store, "turn-sampled").await;
+        let (_, raced) = seed_file(&store, "turn-raced").await;
+        let request = |node: &str, file_id: i64, at: i64| NewAnalysisRequest {
+            request_id: format!("turn-{node}-{file_id}"),
+            file_id,
+            source_size: 10_000,
+            source_mtime: 1,
+            component: "fragment_index".into(),
+            pipeline_version: "b".repeat(64),
+            video_identity: String::new(),
+            requested_generation: format!("turn-{node}-{file_id}"),
+            priority: "normal".into(),
+            trigger: "background".into(),
+            force_rebuild: false,
+            target_node_id: node.into(),
+            not_before_ms: at,
+            created_at_ms: at,
+        };
+        for (name, file_id, codec) in [
+            ("turn-shared", shared, "hevc"),
+            ("turn-other", other, "hevc"),
+            ("turn-sampled", sampled, "h264"),
+            ("turn-raced", raced, "hevc"),
+        ] {
+            let item = store
+                .get_file(file_id)
+                .await
+                .expect(backend)
+                .expect("file")
+                .item_id;
+            let again = store
+                .upsert_file(
+                    item,
+                    &format!("/{name}/movie.mkv"),
+                    10_000,
+                    1,
+                    &ProbeResult {
+                        duration_ms: Some(7_200_000),
+                        container: Some("mkv".into()),
+                        video_codec: Some(codec.into()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect(backend);
+            assert_eq!(again, file_id, "{backend}");
+        }
+        let mut waiting = None;
+        for (node, file_id, at) in [
+            ("node-a", shared, 1),
+            ("node-b", shared, 2),
+            ("node-b", other, 3),
+            ("node-c", shared, 4),
+        ] {
+            let row = store
+                .enqueue_analysis_request(&request(node, file_id, at))
+                .await
+                .expect(backend);
+            if node == "node-c" {
+                waiting = Some(row);
+            }
+        }
+        let waiting = waiting.expect("node-c request");
+        let first = store
+            .claim_analysis_request("node-a", 10, 30_010)
+            .await
+            .expect(backend)
+            .expect("the first reader");
+        assert_eq!(first.file_id, shared, "{backend}");
+        let next = store
+            .claim_analysis_request("node-b", 11, 30_011)
+            .await
+            .expect(backend)
+            .expect("another film");
+        assert_eq!(next.file_id, other, "{backend}: skips the film being read");
+        assert!(
+            store
+                .claim_analysis_request("node-c", 12, 30_012)
+                .await
+                .expect(backend)
+                .is_none(),
+            "{backend}: node-c has only the film being read"
+        );
+        let held = store
+            .analysis_preparation_observation(&waiting.request_id, 12)
+            .await
+            .expect(backend)
+            .expect("observation");
+        assert!(held.film_being_read, "{backend}: the wait names its cause");
+        assert!(store
+            .join_analysis_viewer(AnalysisViewerInterest {
+                analysis_request_id: waiting.request_id.clone(),
+                requested_generation: waiting.requested_generation.clone(),
+                pipeline_version: waiting.pipeline_version.clone(),
+                video_identity: waiting.video_identity.clone(),
+                target_node_id: waiting.target_node_id.clone(),
+                principal: plurx_core::playback_principal::PlaybackPrincipal::LocalUser {
+                    user_id: 1,
+                },
+                playback_id: "turn-viewer".into(),
+                now_ms: 13,
+            })
+            .await
+            .expect(backend));
+        let viewed = store
+            .claim_analysis_request("node-c", 14, 30_014)
+            .await
+            .expect(backend)
+            .expect("a viewer does not wait for another node's reading");
+        assert_eq!(viewed.request_id, waiting.request_id, "{backend}");
+
+        // node-b's turn at the shared film comes when both readings end.
+        assert!(store
+            .retry_analysis_request(&viewed, "foreground_preempted", 15, 500_000, false)
+            .await
+            .expect(backend));
+        assert!(
+            store
+                .claim_analysis_request("node-b", 16, 30_016)
+                .await
+                .expect(backend)
+                .is_none(),
+            "{backend}: node-a still reads"
+        );
+        assert!(store
+            .retry_analysis_request(&first, "foreground_preempted", 17, 500_000, false)
+            .await
+            .expect(backend));
+        let turn = store
+            .claim_analysis_request("node-b", 18, 400_000)
+            .await
+            .expect(backend)
+            .expect("the film is free");
+        assert_eq!(turn.file_id, shared, "{backend}");
+
+        // From here the returned readings' source slots have run out too, so
+        // only the turn can refuse node-d.
+        let later = store
+            .enqueue_analysis_request(&request("node-d", shared, 5))
+            .await
+            .expect(backend);
+        assert!(store
+            .claim_analysis_request("node-d", 100_000, 130_000)
+            .await
+            .expect(backend)
+            .is_none());
+        assert!(
+            !store
+                .analysis_preparation_observation(&later.request_id, 400_000)
+                .await
+                .expect(backend)
+                .expect("observation")
+                .film_being_read,
+            "{backend}: node-b's lease has run out"
+        );
+        // Once a whole-file digest is on record there is nothing to wait for.
+        store
+            .record_fragment_index_source(&plurx_core::store::FragmentIndexSourceObservation {
+                node_id: "node-a".into(),
+                file_id: shared,
+                object_version: "hevc-full-v1:s1:1:2:3:4:5:6:7".into(),
+                source_size: 10_000,
+                source_mtime: 1,
+                source_sha256: "a".repeat(64),
+                observed_at_ms: 100_001,
+            })
+            .await
+            .expect(backend);
+        let known = store
+            .claim_analysis_request("node-d", 100_002, 130_002)
+            .await
+            .expect(backend)
+            .expect("a recorded digest ends the wait");
+        assert_eq!(known.file_id, shared, "{backend}");
+
+        // A sampled file is each node's own short read.
+        for (node, at) in [("node-e", 40), ("node-f", 41)] {
+            store
+                .enqueue_analysis_request(&request(node, sampled, at))
+                .await
+                .expect(backend);
+            assert!(
+                store
+                    .claim_analysis_request(node, 100_042, 130_042)
+                    .await
+                    .expect(backend)
+                    .is_some(),
+                "{backend}: {node} reads its own sample"
+            );
+        }
+
+        // Two nodes claiming one film together: the fenced claim settles it.
+        for node in ["node-g", "node-h"] {
+            store
+                .enqueue_analysis_request(&request(node, raced, 50))
+                .await
+                .expect(backend);
+        }
+        let (left, right) = tokio::join!(
+            store.claim_analysis_request("node-g", 100_051, 130_051),
+            store.claim_analysis_request("node-h", 100_051, 130_051),
+        );
+        assert_eq!(
+            usize::from(left.expect(backend).is_some())
+                + usize::from(right.expect(backend).is_some()),
+            1,
+            "{backend}: one reader"
+        );
+    })
+    .await;
+}
+
+/// Peers' whole-file digests: other nodes only, this file only, the full
+/// regime only, newest first. The replicated answer is a local read, so the
+/// expected rows are waited for.
+#[tokio::test]
+async fn peer_source_digests_list_other_nodes_full_reads_on_every_backend() {
+    for_each_backend(|store, backend| async move {
+        let row = |node: &str, file_id: i64, version: &str, at: i64| {
+            plurx_core::store::FragmentIndexSourceObservation {
+                node_id: node.into(),
+                file_id,
+                object_version: version.into(),
+                source_size: 100,
+                source_mtime: 1,
+                source_sha256: "a".repeat(64),
+                observed_at_ms: at,
+            }
+        };
+        let expected = [
+            row("peer-c", 41, "hevc-full-v1:s1:c", 30),
+            row("peer-a", 41, "hevc-full-v1:s1:a", 20),
+            row("peer-b", 41, "hevc-full-v1:s1:b", 20),
+        ];
+        for observation in [
+            row("asker", 41, "hevc-full-v1:s1:own", 90),
+            row("peer-sampled", 41, "s1:d", 80),
+            row("peer-other-file", 42, "hevc-full-v1:s1:e", 70),
+        ]
+        .iter()
+        .chain(&expected)
+        {
+            store
+                .record_fragment_index_source(observation)
+                .await
+                .expect(backend);
+        }
+        let mut found = Vec::new();
+        for _ in 0..200 {
+            found = store
+                .fragment_index_peer_sources("asker", 41)
+                .await
+                .expect(backend);
+            if found.len() >= expected.len() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(found, expected, "{backend}");
+        for index in 0..20 {
+            store
+                .record_fragment_index_source(&row(
+                    &format!("many-{index:02}"),
+                    43,
+                    "hevc-full-v1:s1:m",
+                    index,
+                ))
+                .await
+                .expect(backend);
+        }
+        let mut newest = Vec::new();
+        for _ in 0..200 {
+            newest = store
+                .fragment_index_peer_sources("asker", 43)
+                .await
+                .expect(backend);
+            if newest.first().is_some_and(|row| row.node_id == "many-19") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(newest.len(), 16, "{backend}");
+        assert_eq!(newest[15].node_id, "many-04", "{backend}");
     })
     .await;
 }

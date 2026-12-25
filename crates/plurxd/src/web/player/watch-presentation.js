@@ -8,10 +8,11 @@ let WATCH_FULLSCREEN_REQUEST=null;
 const WATCH_CONTROLS={};
 function watchNarrow(){ return window.innerWidth<=550; }
 function watchBrowserMounted(){ return !!(WATCH?.page&&WATCH.slot&&WATCH.slot===document.getElementById("watch-slot")); }
-// Any page slot the picture can return to: the item's watch browser, or the
-// Library channels page's stage. Only the item browser carries chapters,
-// seasons and the ledger, so watchBrowserMounted stays item-only.
-function watchSlotMounted(){ return !!((WATCH?.page||WATCH?.channel)&&WATCH.slot&&WATCH.slot===document.getElementById("watch-slot")); }
+// Any page slot the picture can return to: the item's watch browser, a Shared
+// title's watch browser, or the Library channels page's stage. Only the item
+// browser carries chapters, seasons and the ledger, so watchBrowserMounted
+// stays item-only.
+function watchSlotMounted(){ return !!((WATCH?.page||WATCH?.shared||WATCH?.channel)&&WATCH.slot&&WATCH.slot===document.getElementById("watch-slot")); }
 function watchRouteInput(state,input){
   const panel=playerPanelOutcome(state,input);
   if(panel) return panel;
@@ -30,7 +31,9 @@ function watchPrepare(fileId,meta){
   // item page last visited is still in WATCH_ITEM_PAGE, and a reopen of the
   // same file (seek, quality, recovery) would otherwise accept it and rewrite
   // the route to that item while the channels page is on screen.
-  const eligible=page&&!WATCH?.channel&&!meta?.libraryChannelHost
+  // A Shared file's number belongs to the other Cinema, so it can equal a
+  // local file's: a Shared play is never matched against the local item page.
+  const eligible=page&&!WATCH?.channel&&!meta?.libraryChannelHost&&!meta?.sharedReference
     &&["movie","episode"].includes(page.item.kind)&&page.files.some(f=>String(f.id)===String(fileId))
     &&(!!WATCH||location.hash===`#/item/${exactWireId(page.item)}`);
   // Audiobooks retain their existing modal owner and part continuation.
@@ -39,15 +42,19 @@ function watchPrepare(fileId,meta){
   // plays in that page's stage, so Smaller has somewhere to go.
   const channel=!eligible&&meta?.libraryChannelHost&&location.hash==="#/library-channels"
     ?meta.libraryChannelHost:null;
+  // A Shared title begun on its own page plays in that page, as a local one does.
+  const shared=meta?.sharedReference&&!meta.libraryChannelHost
+    &&(WATCH?WATCH.shared:location.hash===sharedCatalogueHref(meta.sharedReference))?watchSharedPage(meta):null;
   if(!WATCH){
-    WATCH={generation:++WATCH_GENERATION,mode:eligible||channel?"slot":"full",size:watchSavedSize(),
-      page:eligible?page:null,channel,accepted:null,load:0,seasonLoad:0,route:location.hash,
+    WATCH={generation:++WATCH_GENERATION,mode:eligible||channel||shared?"slot":"full",size:watchSavedSize(),
+      page:eligible?page:null,channel,shared,accepted:null,load:0,seasonLoad:0,route:location.hash,
       browserScroll:window.scrollY,fullOpener:null,observer:null,frame:null};
     if(eligible) watchMount(page);
     else if(channel) watchMountChannel(channel);
+    else if(shared) watchMountShared();
   }
   else if(channel&&WATCH.channel){WATCH.channel=channel;watchRenderChannelNow(channel);}
-  const ticket={watch:WATCH,generation:WATCH.generation,page:eligible?page:null,fileId};
+  const ticket={watch:WATCH,generation:WATCH.generation,page:eligible?page:null,shared,fileId};
   const modal=document.getElementById("modal");
   modal.classList.add("watch-host");
   modal.setAttribute("role","region");modal.removeAttribute("aria-modal");
@@ -66,6 +73,11 @@ function watchAccept(ticket,owner){
     WATCH_ITEM_PAGE=ticket.page;
     watchRenderTitle();watchRenderPlaying();watchRenderChapters();
   }
+  else if(ticket.shared){
+    WATCH.shared=ticket.shared;
+    WATCH.accepted=ticket.shared.reference.item_id;
+    watchRenderTitle();
+  }
   watchLayout();
 }
 function watchMount(page){
@@ -81,6 +93,47 @@ function watchMount(page){
   watchRenderTitle();
   watchRenderChapters();
   if(page.item.kind==="episode") watchLoadSeasons(page);
+}
+// What the title panel shows for a Shared play, in the item page's shape. The
+// next episode arrives without a trail and keeps the library's.
+function watchSharedPage(meta){
+  const runtime=meta.presentation?.runtime_ms||meta.runtime_ms||0;
+  const crumbs=meta.sharedCrumbs||(WATCH?.shared?.crumbs||[]).slice(0,-1).concat([{label:meta.title||"Title"}]);
+  return {reference:meta.sharedReference,crumbs,runtime,item:{title:meta.title||"Shared item",kind:meta.kind},
+    meta:{show:meta.show_title||null,season:meta.season_number??null,episode:meta.episode_number??null,
+      year:meta.year||null,runtime_ms:runtime,overview:meta.overview||""}};
+}
+// The Shared page keeps its own nodes, hidden while the picture has the page,
+// so closing returns to them without asking the other Cinema again. Chapters,
+// episodes and the track ledger read local items, so they are not mounted.
+function watchMountShared(){
+  const main=document.getElementById("main"),catalogue=document.getElementById("shared-catalogue");
+  const browser=document.createElement("section");
+  browser.id="watch-browser";browser.className="watch-browser";browser.setAttribute("aria-label","Watch");
+  browser.innerHTML=`<div id="watch-head"></div><div class="watch-stage"><div class="watch-picture"><div id="watch-slot" class="watch-slot" aria-label="Player space"></div></div><aside id="watch-title-panel" class="watch-title" aria-label="Now playing"><div id="watch-title"></div></aside></div><div id="watch-band" class="watch-band"><div id="watch-band-title" class="watch-band-title"></div></div><dialog id="watch-details" class="watch-details"></dialog>`;
+  main.prepend(browser);
+  if(catalogue)catalogue.hidden=true;
+  WATCH.sharedBrowser=browser;
+  WATCH.slot=document.getElementById("watch-slot");
+  WATCH.observer=new ResizeObserver(watchScheduleLayout);
+  WATCH.observer.observe(WATCH.slot);
+  watchRenderTitle();
+}
+// Give the page back. After another episode has played, the address moves to it
+// here and not while it plays: an open Shared file context is only good for the
+// route it was read on (core/shared-decision.js), and a quality change or retry
+// reuses it. Returns whether the page underneath must be read again.
+function watchUnmountShared(w,routeLeave){
+  w.sharedBrowser.remove();
+  const catalogue=document.getElementById("shared-catalogue");if(catalogue)catalogue.hidden=false;
+  const route=sharedCatalogueHref(w.shared.reference);
+  if(routeLeave||!w.accepted||route===w.route)return false;
+  history.replaceState(history.state,"",route);
+  LAST_ROUTE=route;
+  // The first episode's page must not stand under the new address while the
+  // final progress is saved: its buttons belong to the old route.
+  if(catalogue)catalogue.innerHTML='<div class="empty">Loading…</div>';
+  return true;
 }
 // The channels page repaints its own content (refresh timer, favourites,
 // rebuilds, the editor), so the stage is one node kept apart from that

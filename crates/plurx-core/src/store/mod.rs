@@ -23,6 +23,7 @@ pub mod fragment_index_fresh;
 pub mod hdr10plus_authored;
 pub mod hdr10plus_generated;
 pub mod playback_device_caps;
+pub mod title_logos;
 pub use playback_device_caps::PlaybackDeviceCaps;
 pub mod playback_input_keys;
 pub use copy_index_v3::{
@@ -107,6 +108,8 @@ pub use downloaded_subtitles::{
 pub use file_grants::{FileGrant, FileGrantStore, NewFileGrant, FILE_GRANTS_SCHEMA};
 pub mod access_tokens;
 pub use access_tokens::AccessTokenStore;
+pub mod binge;
+pub use binge::BingeStore;
 pub(crate) mod analysis_history_sweep;
 pub(crate) mod apply_indexes;
 mod background_job_dispatch;
@@ -178,6 +181,9 @@ mod sqlite;
 mod telemetry;
 mod timeline_annotations;
 
+// Only the replicated (hiqlite-store) install plans an object set.
+#[cfg_attr(not(feature = "hiqlite-store"), allow(dead_code))]
+pub(crate) mod object_set;
 pub(crate) mod offload;
 mod publication;
 mod scan_identity_repair;
@@ -346,6 +352,7 @@ mod subtitle_text_translation_schema;
 mod subtitle_translation_indexes;
 mod subtitle_translation_schema;
 mod subtitle_translation_tracks;
+pub(crate) mod watch_signal;
 pub mod watched_drain;
 
 #[cfg(feature = "hiqlite-contract-tests")]
@@ -1551,6 +1558,8 @@ pub struct ArtworkInventoryItem {
     pub id: i64,
     pub poster_path: Option<String>,
     pub backdrop_path: Option<String>,
+    /// The title's artwork logo, from [`title_logos`].
+    pub logo_path: Option<String>,
 }
 
 /// One stored-probe row eligible for the sample-entry backfill.
@@ -2452,6 +2461,15 @@ pub mod keys {
     /// from the URL/key pair, because reading Curator's calendar and sending
     /// it your household's viewing history are very different consents.
     pub const MONARR_WATCHED_SYNC: &str = "monarr.watched_sync";
+    /// Rises by one, in the same transaction, every time
+    /// [`MONARR_WATCHED_SYNC`] changes value (absent is 0). It is part of
+    /// every binge `holder_ref`, so a holder's ref rotates with the setting
+    /// and cannot be tied to the same person's named events after it.
+    pub const BINGE_WATCH_SYNC_EPOCH: &str = "binge.watch_sync_epoch";
+    /// The binge `holder_ref` HMAC key: 32 random bytes, hex, generated once
+    /// by whichever node needs it first and replicated. Never logged, never
+    /// in SQL text, never sent.
+    pub const BINGE_HOLDER_KEY: &str = "binge.holder_key";
     /// Preferred default audio language (ISO 639 code, e.g. "eng").
     pub const AUDIO_LANG: &str = "playback.audio_lang";
     /// Preferred default subtitle language (ISO 639 code, e.g. "eng").
@@ -3796,8 +3814,8 @@ pub trait MediaStore: Send + Sync + 'static {
     /// Every item that names at least one materialized artwork file.
     ///
     /// Cluster voters use this as a reconciliation inventory: item rows are
-    /// replicated, while the bytes named by `poster_path` and `backdrop_path`
-    /// remain node-local. This intentionally returns a narrow local projection
+    /// replicated, while the bytes named by `poster_path`, `backdrop_path` and
+    /// the title logo remain node-local. This intentionally returns a narrow local projection
     /// so a periodic node-local pass does not rendezvous at the leader or move
     /// complete catalogue rows.
     async fn items_with_artwork(&self) -> Result<Vec<ArtworkInventoryItem>, StoreError>;
@@ -3806,7 +3824,7 @@ pub trait MediaStore: Send + Sync + 'static {
         &self,
         after_item_id: i64,
         limit: i64,
-    ) -> Result<Vec<Item>, StoreError>;
+    ) -> Result<Vec<ArtworkInventoryItem>, StoreError>;
     /// Exact authority check immediately before orphan quarantine/removal.
     async fn artwork_filename_is_referenced(&self, filename: &str) -> Result<bool, StoreError>;
     /// Bounded batch authority snapshot for orphan prefiltering.
@@ -3814,6 +3832,26 @@ pub trait MediaStore: Send + Sync + 'static {
         &self,
         filenames: &[String],
     ) -> Result<Vec<String>, StoreError>;
+    /// The artwork file of a movie or show's own logo, for its current TMDB
+    /// id. `None` when it has none or has not been asked about.
+    async fn title_logo(&self, item_id: i64) -> Result<Option<String>, StoreError>;
+    /// Matched titles whose logo TMDB has not been asked for, newest first,
+    /// then those due to be asked again at `now`.
+    async fn title_logo_candidates(
+        &self,
+        now: i64,
+        limit: i64,
+    ) -> Result<Vec<title_logos::TitleLogoCandidate>, StoreError>;
+    /// Record what TMDB answered, only while the item still has the
+    /// candidate's TMDB id. Answers whether it was written.
+    async fn put_title_logo(
+        &self,
+        candidate: &title_logos::TitleLogoCandidate,
+        outcome: &title_logos::TitleLogoOutcome,
+        now: i64,
+    ) -> Result<bool, StoreError>;
+    /// Forget a logo whose file no node holds, so it is fetched again.
+    async fn forget_title_logo(&self, item_id: i64, filename: &str) -> Result<bool, StoreError>;
     /// One page of a library's grid, optionally narrowed to a single genre.
     ///
     /// The genre is matched against the item's stored list (migration v13),
@@ -5097,6 +5135,23 @@ pub struct OutboxEntry {
     /// Lease deadline for the worker that fetched this row. A stale worker's
     /// settlement is ignored after another voter reclaims the delivery.
     pub claim_until: i64,
+    /// The local user a watch signal is about (`None` for a row written
+    /// before signals carried one, a `holder`, which keeps its person in a
+    /// column only the claim and the user-delete cleanup read, or a
+    /// detached `binge_leave`). The drain adds the user's wire id from it
+    /// when the body has none yet.
+    pub user_ref: Option<i64>,
+    /// A row about a show with an open binge plan: a transport error or a
+    /// 5xx never fails it (docs/features/PIPELINE-CONTRACT-BINGE.md).
+    pub plan_show: bool,
+    /// When the row was queued (Unix seconds). A normal row that Curator
+    /// keeps answering busy is failed a day after this.
+    pub created_at: i64,
+    /// Why the row may be sent: `setting` ("Send watch state to Curator",
+    /// re-checked at delivery), `member` (an active plan member's own show),
+    /// `anonymous` (a `holder`, which names no one; the drain never adds a
+    /// user id to it) or `action` (the person's own plan action).
+    pub consent: String,
 }
 
 /// The outbox for watched notifications (master plan §11.1).
@@ -7163,6 +7218,7 @@ pub trait Store:
     + PlaybackHandoffStore
     + DelegationStore
     + AccessTokenStore
+    + BingeStore
     + RemoteStore
     + InvitationStore
     + PlaybackTelemetryStore
@@ -7228,6 +7284,7 @@ impl<T> Store for T where
         + PlaybackHandoffStore
         + DelegationStore
         + AccessTokenStore
+        + BingeStore
         + RemoteStore
         + InvitationStore
         + PlaybackTelemetryStore
@@ -8115,6 +8172,19 @@ impl CatalogueReader {
             }
         }
         self.authority.offloaded_leaf_counts(ids).await
+    }
+
+    /// A title's logo, from the bounded replica when it is proven fresh
+    /// enough, like the item read beside it.
+    pub async fn title_logo(&self, item_id: i64) -> Result<Option<String>, StoreError> {
+        #[cfg(feature = "hiqlite-store")]
+        if let Some(result) = self
+            .bounded(move |store| async move { store.local_title_logo(item_id).await })
+            .await
+        {
+            return Ok(result);
+        }
+        self.authority.title_logo(item_id).await
     }
 
     pub async fn get_item_children(&self, parent_id: i64) -> Result<Vec<Item>, StoreError> {

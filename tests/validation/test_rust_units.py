@@ -66,7 +66,9 @@ def main_promotion_gate(**outputs):
                   WORKER_CONTROL_RESULT="success", WORKER_CONTROL_REQUIRED="true",
                   RUST_UNITS_REQUIRED="true", RUST_UNITS_RESULT="success",
                   RUST_REQUIRED="false", RUST_REUSE_RESULT="skipped", RUST_REUSED="",
-                  RUST_RESULT="skipped", WEB_RESULT="skipped", APPLE_RESULT="skipped", ANDROID_RESULT="skipped")
+                  RUST_RESULT="skipped", WEB_RESULT="skipped", ANDROID_RESULT="skipped",
+                  APPLE_REQUIRED="false", DESKTOP_MACOS_REQUIRED="false", APPLE_RESULT="skipped",
+                  APPLE_RECEIPTS_RESULT="skipped", APPLE_ALL_ADOPTED="")
     values.update(outputs)
     environment = os.environ.copy()
     for name, value in values.items():

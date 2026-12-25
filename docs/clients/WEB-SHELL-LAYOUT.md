@@ -237,7 +237,10 @@ had to be edited.
 | 105 | [`pages/activity-starts.js`](../../crates/plurxd/src/web/pages/activity-starts.js) | Activity → Starts: one row per playback start across the cluster (each media-session create, and each direct or progressive request that opened one), with outcome (an unobserved row says why), time to first frame, where the time went, the title's index state and the `Index now` action. | **New.** Playback-start attribution. |
 | 106 | [`curator-login.js`](../../crates/plurxd/src/web/curator-login.js) | Explicit household-only Curator consent and local administrator connection registration. | **New.** Optional Curator login. |
 | 107 | [`pages/curation.js`](../../crates/plurxd/src/web/pages/curation.js) | Custom tags, saved rows and Home order: `homeRegions`, Customize Home, the row editor, detail tags, the library tag filter and bulk tagging, tag pages and the suggestions review queue. | **New.** Custom tags. |
-| 108 | [`router.js`](../../crates/plurxd/src/web/router.js) | `PAGE_TIMER`, `setPageTimer`, `render`, and the `hashchange` and boot statements that start the app. | 23784–23898 |
+| 108 | [`pages/binge-model.js`](../../crates/plurxd/src/web/pages/binge-model.js) | Binge plans' pure model: `BINGE_COPY` (equal to `tests/contracts/binge/copy.json`), the viewer's role, status and waiting lines, episode badges, the Up next state and how each refusal renders. No DOM, no fetch. | **New.** Binge screens. |
+| 109 | [`pages/binge.js`](../../crates/plurxd/src/web/pages/binge.js) | Binge reads and writes, the 30 s poll, the show strip, episode badges and Skip, the start, join, leave and end dialogs, and the Home "Binging" rail. Repaints in place without moving scroll or focus. | **New.** Binge screens. |
+| 110 | [`player/up-next.js`](../../crates/plurxd/src/web/player/up-next.js) | The Up next card at an episode's natural end, for every show: Ready with a cancelable countdown, Almost ready, Not available yet, Waiting on the group, and Skip. | **New.** Binge screens. |
+| 111 | [`router.js`](../../crates/plurxd/src/web/router.js) | `PAGE_TIMER`, `setPageTimer`, `render`, and the `hashchange` and boot statements that start the app. | 23784–23898 |
 
 ## 3. Adding a file
 

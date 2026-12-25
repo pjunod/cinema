@@ -1,8 +1,0 @@
-# Themes without an information colour used their accent, so Transcode drew in red under Noirr and amber under Meridian; every theme now names a blue.
-[[fixes]]
-id = "android.theme-information-colour"
-commits = ["dbcae92c2907a44a3b51e060411ad1b4871c0180"]
-source = "clients/android/app/src/main/java/tv/plurx/app/ui/theme/Theme.kt"
-source_anchor = "    val info: Color,"
-test = "clients/android/app/src/test/java/tv/plurx/app/ui/theme/MarqueeContrastTest.kt"
-test_anchor = "fun informationIsBlueInEveryPalette()"

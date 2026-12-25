@@ -1094,6 +1094,43 @@ where
     Ok(response)
 }
 
+/// Close the attempts that name this node and have no owner, before the outage
+/// inventory counts them: no owner will ever close them. What stays unproven or
+/// does not finish in time is still counted, and preparing again resumes.
+/// Callers have already drained new admissions.
+pub(crate) async fn close_ownerless_adaptive_attempts(state: &AppState) {
+    #[cfg(target_os = "linux")]
+    if let Some(runtime) = state.resource_runtime.as_deref() {
+        use crate::transcode::adaptive_attempts::{AttemptWorker, OwnerlessRows};
+        let worker = AttemptWorker {
+            node_id: &state.node_id,
+            runtime,
+        };
+        match tokio::time::timeout(
+            ADAPTIVE_OUTAGE_INVENTORY_TIMEOUT,
+            state
+                .transcode
+                .close_ownerless_rows(worker, OwnerlessRows::All),
+        )
+        .await
+        {
+            Ok(Ok(sweep)) if sweep.closed == 0 => {}
+            Ok(Ok(sweep)) => {
+                tracing::info!(
+                    closed = sweep.closed,
+                    "closed adaptive attempts that had no owner"
+                );
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "an ownerless adaptive attempt stays held");
+            }
+            Err(_) => tracing::warn!("closing ownerless adaptive attempts timed out"),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = state;
+}
+
 /// Require a fresh first-page zero under this caller's original outage owner.
 /// Store authority is checked separately from the Store-free admission mutex;
 /// neither an earlier empty page nor a local registry proves durable closure.
@@ -1124,6 +1161,7 @@ pub(crate) async fn require_adaptive_outage_zero(
     if !state.cluster.operations().outage_is_current(token).await {
         return Err(expired());
     }
+    close_ownerless_adaptive_attempts(state).await;
     let page = tokio::time::timeout(
         ADAPTIVE_OUTAGE_INVENTORY_TIMEOUT,
         state.store.unclosed_adaptive_attempts_under_outage(
@@ -3027,4 +3065,4 @@ fn local_hostname() -> String {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -53,7 +53,11 @@ final class LiveTvPlayerController: ObservableObject {
     /// never gates a start: a page that waited on it would be a page that
     /// cannot tune while a guide host is slow.
     @Published private(set) var guide: LiveTvGuide?
-    @Published private(set) var watching: LiveTvChannel?
+    @Published private(set) var watching: LiveTvChannel? {
+        // The tuned session's lease and control calls name one origin.
+        didSet { originHold = watching == nil ? nil : (originHold ?? Session.shared.holdOrigin()) }
+    }
+    private var originHold: Session.OriginHold?
     @Published private(set) var status: LiveTvStatus?
     @Published private(set) var delivery: LiveTvDelivery?
     /// The attached session: the key a `sent_stream` must carry to be drawn.
@@ -1100,7 +1104,7 @@ struct LiveTvChannelRow: View {
         .padding(.horizontal, 22)
         .padding(.vertical, 14)
         .frame(minHeight: 100)
-        .opacity(channel.watchable ? 1 : 0.55)
+        .opacity(Palette.rowOpacity(available: channel.watchable, faded: 0.55))
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(selected ? [.isSelected] : [])
     }
@@ -1159,7 +1163,7 @@ struct LiveTvChannelRow: View {
                 RoundedRectangle(cornerRadius: cornerRadius).stroke(Palette.accent, lineWidth: 1)
             }
         }
-        .opacity(channel.watchable ? 1 : 0.55)
+        .opacity(Palette.rowOpacity(available: channel.watchable, faded: 0.55))
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(selected ? [.isSelected] : [])
     }
@@ -2417,6 +2421,7 @@ struct LiveTvView: View {
             // has gone — because a write made while it is still animating out
             // targets a covered presentation and is dropped.
             fullscreenSurface
+                .marqueeDarkGround()
                 .background(RemoteOwnedPresentationProbe(navigation: remoteNavigation, token: remoteOwner, scope: "live-tv"))
                 .diagnosticReportHost(owner: "live-player")
                 .remoteScope("live-tv")

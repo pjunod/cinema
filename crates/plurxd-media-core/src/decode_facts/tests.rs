@@ -59,6 +59,8 @@ async fn native_probe_lease_requires_a_positive_join_after_entry() {
 
 #[tokio::test]
 async fn strict_native_listener_accounts_alias_seek_and_scalar_reads_and_denies_bypasses() {
+    use plurx_core::store::background_jobs_resources::BackgroundSourceServiceGrant;
+
     let root = crate::test_tempdir().expect("create strict source test directory");
     for mode in 20..=23 {
         let (_store, _job, active) = crate::background_jobs::tests::active().await;
@@ -72,6 +74,18 @@ async fn strict_native_listener_accounts_alias_seek_and_scalar_reads_and_denies_
         let media = root.path().join(format!("source-{mode}.bin"));
         std::fs::write(&media, b"production-bound source").expect("write strict source fixture");
         let source = Arc::new(std::fs::File::open(media).expect("open strict source fixture"));
+        // Allocated receipts end on a five-second wall-clock boundary and the
+        // total below covers one receipt, so hold a single one for every read.
+        let now = crate::clock::clock_ms();
+        budget
+            .install_test_service_grant(BackgroundSourceServiceGrant {
+                receipt_id: uuid::Uuid::new_v4().to_string(),
+                epoch_id: now / 5000,
+                expires_at_ms: now + 60_000,
+                byte_allowance: None,
+                resource_keys: vec!["source_io".into()],
+            })
+            .await;
         let facts = crate::background_jobs::budgeted(Arc::clone(&budget), async {
             DecodeFactCache::new()
                 .get_or_probe(

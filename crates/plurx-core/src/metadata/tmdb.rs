@@ -48,6 +48,66 @@ pub struct Match {
     pub genres: Vec<String>,
 }
 
+/// The logo an image list offers for a title page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LogoChoice {
+    /// TMDB-relative path of a PNG.
+    Png(String),
+    /// The list was there and has nothing we can show.
+    Absent,
+}
+
+/// The languages a logo may be in, best first: this client asks TMDB for its
+/// default, English, everywhere else too. After these come logos TMDB marks as
+/// having no language. One in any other language is never shown, because the
+/// page's text title would be the better answer.
+const LOGO_LANGUAGES: [&str; 1] = ["en"];
+
+fn logo_languages() -> String {
+    format!("{},null", LOGO_LANGUAGES.join(","))
+}
+
+/// Choose a title's logo from a TMDB image list (`{"logos": [...]}`): a PNG
+/// (TMDB also serves SVG, which no client here decodes), in the best language,
+/// then the best voted. The path settles an exact tie, so the choice does not
+/// depend on the order TMDB happened to answer in.
+fn choose_logo(images: &Value) -> Option<LogoChoice> {
+    let logos = images.get("logos")?.as_array()?;
+    let language_rank = |logo: &Value| match logo.get("iso_639_1").and_then(Value::as_str) {
+        None | Some("" | "xx") => Some(LOGO_LANGUAGES.len()),
+        Some(language) => LOGO_LANGUAGES.iter().position(|known| *known == language),
+    };
+    let votes = |logo: &Value| {
+        (
+            logo.get("vote_average")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0),
+            logo.get("vote_count").and_then(Value::as_i64).unwrap_or(0),
+        )
+    };
+    let best = logos
+        .iter()
+        .filter_map(|logo| {
+            let path = logo.get("file_path")?.as_str()?;
+            path.to_ascii_lowercase().ends_with(".png").then_some((
+                language_rank(logo)?,
+                votes(logo),
+                path,
+            ))
+        })
+        .min_by(
+            |(rank, votes, path), (other_rank, other_votes, other_path)| {
+                rank.cmp(other_rank)
+                    .then_with(|| other_votes.0.total_cmp(&votes.0))
+                    .then_with(|| other_votes.1.cmp(&votes.1))
+                    .then_with(|| path.cmp(other_path))
+            },
+        );
+    Some(best.map_or(LogoChoice::Absent, |(_, _, path)| {
+        LogoChoice::Png(path.to_owned())
+    }))
+}
+
 /// Which of TMDB's two genre vocabularies an id belongs to. They are separate
 /// lists with overlapping numbering and different names ("Action & Adventure"
 /// is TV-only, id 10759 is "Action & Adventure" on TV and nothing on film), so
@@ -119,6 +179,8 @@ pub struct TmdbClient {
     /// hosts, and a CDN outage must not stop titles from matching.
     api_health: HostHealth,
     image_health: HostHealth,
+    /// See [`TmdbClient::held_back`].
+    held_back: std::sync::atomic::AtomicBool,
 }
 
 /// TMDB genre ids to names, for one vocabulary.
@@ -173,7 +235,20 @@ impl TmdbClient {
             genre_index_failed: std::sync::atomic::AtomicBool::new(false),
             api_health: HostHealth::default(),
             image_health: HostHealth::default(),
+            held_back: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Whether the last call is, or ended, waiting for leave to be sent: the
+    /// shared allowance, a cooldown, or a 429 from TMDB. A caller that gives
+    /// up then has learned nothing about what it was asking for.
+    pub(crate) fn held_back(&self) -> bool {
+        self.held_back.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn set_held_back(&self, held_back: bool) {
+        self.held_back
+            .store(held_back, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Why this client stopped calling the TMDB API, if it has: the
@@ -262,6 +337,7 @@ impl TmdbClient {
         let started = Instant::now();
         let mut delay = RETRY_BASE_DELAY;
         for attempt in 1..=MAX_ATTEMPTS {
+            self.set_held_back(true);
             super::budget::acquire(&self.budget, Provider::Tmdb).await?;
             let remaining = PROVIDER_CALL_BUDGET.saturating_sub(started.elapsed());
             if remaining < PROVIDER_CONNECT_TIMEOUT {
@@ -269,6 +345,7 @@ impl TmdbClient {
                     "provider call retry budget exhausted".to_owned(),
                 ));
             }
+            self.set_held_back(false);
             // Without the URL from here on: the retry line below logs this
             // error, and the URL can carry the v3 key (see `authorize`).
             let resp = super::budget::cancellable(
@@ -286,6 +363,7 @@ impl TmdbClient {
                 Ok(resp) if resp.status().is_success() => return Ok(resp),
                 Ok(resp) => {
                     let status = resp.status();
+                    self.set_held_back(status.as_u16() == 429);
                     if last || !retryable(status.as_u16()) {
                         return Err(MetadataError::Status(status.as_u16()));
                     }
@@ -500,6 +578,26 @@ impl TmdbClient {
     pub async fn show_by_id(&self, tmdb_id: i64) -> Result<Match, MetadataError> {
         let details = self.get(&format!("/tv/{tmdb_id}"), &[]).await?;
         Ok(show_match(tmdb_id, &details))
+    }
+
+    /// The logo TMDB offers for one title.
+    pub async fn title_logo(
+        &self,
+        kind: crate::domain::ItemKind,
+        tmdb_id: i64,
+    ) -> Result<LogoChoice, MetadataError> {
+        let route = if kind == crate::domain::ItemKind::Show {
+            "tv"
+        } else {
+            "movie"
+        };
+        let body = self
+            .get(
+                &format!("/{route}/{tmdb_id}/images"),
+                &[("include_image_language", logo_languages())],
+            )
+            .await?;
+        choose_logo(&body).ok_or_else(|| MetadataError::Parse("missing logo list".to_owned()))
     }
 
     /// TMDB's own user score for a movie or show, and the IMDb id TMDB knows
@@ -867,6 +965,57 @@ mod tests {
     }
 
     use super::*;
+
+    fn chosen(logos: Value) -> Option<LogoChoice> {
+        choose_logo(&json!({ "logos": logos }))
+    }
+
+    fn png(path: &str) -> Option<LogoChoice> {
+        Some(LogoChoice::Png(path.to_owned()))
+    }
+
+    #[test]
+    fn a_logo_is_a_png_in_our_language_then_without_one_then_by_votes() {
+        let logo = |path: &str, language: Value, votes: f64| json!({ "file_path": path, "iso_639_1": language, "vote_average": votes, "vote_count": 1 });
+        // English beats a better voted logo with no language.
+        assert_eq!(
+            chosen(json!([
+                logo("/none.png", Value::Null, 9.0),
+                logo("/en.png", json!("en"), 1.0)
+            ])),
+            png("/en.png")
+        );
+        // Votes decide within a language, whatever order TMDB answers in.
+        let (low, high) = (
+            logo("/a.png", json!("en"), 2.0),
+            logo("/b.png", json!("en"), 5.5),
+        );
+        assert_eq!(chosen(json!([low, high])), png("/b.png"));
+        assert_eq!(chosen(json!([high, low])), png("/b.png"));
+        let (first, second) = (
+            logo("/a.png", json!("en"), 5.0),
+            logo("/b.png", json!("en"), 5.0),
+        );
+        assert_eq!(chosen(json!([second, first])), png("/a.png"));
+        // An SVG is passed over even when it is the best one.
+        assert_eq!(
+            chosen(json!([
+                logo("/en.svg", json!("en"), 9.0),
+                logo("/none.png", Value::Null, 0.0)
+            ])),
+            png("/none.png")
+        );
+    }
+
+    #[test]
+    fn a_foreign_logo_is_never_chosen_and_a_missing_list_is_not_an_answer() {
+        assert_eq!(
+            chosen(json!([{ "file_path": "/ja.png", "iso_639_1": "ja", "vote_average": 9.0 }])),
+            Some(LogoChoice::Absent)
+        );
+        assert_eq!(chosen(json!([])), Some(LogoChoice::Absent));
+        assert_eq!(choose_logo(&json!({ "id": 1 })), None);
+    }
     use serde_json::json;
     use std::time::Duration;
 

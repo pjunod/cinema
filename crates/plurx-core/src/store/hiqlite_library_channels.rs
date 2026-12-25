@@ -6,6 +6,7 @@ use hiqlite::Row;
 
 use super::hiqlite::{database_error, validate_sql, HiqliteAuthStore};
 use super::LibraryChannelStore;
+use crate::channel_subjects::Bind;
 use crate::error::StoreError;
 use crate::library_channels::{
     generation_content_digest, ChannelBuildMutation, ChannelCandidate, ChannelGenerationEntry,
@@ -395,15 +396,32 @@ fn decode_list(value: &str) -> Result<Vec<String>, StoreError> {
         .map_err(|error| StoreError::Database(format!("channel catalogue list: {error}")))
 }
 
+fn subject_params(binds: Vec<Bind>) -> hiqlite::Params {
+    binds
+        .into_iter()
+        .map(|bind| match bind {
+            Bind::Integer(v) => hiqlite::Param::Integer(v),
+            Bind::Text(v) => hiqlite::Param::Text(v),
+            Bind::Null => hiqlite::Param::Null,
+        })
+        .collect()
+}
+
 #[async_trait]
 impl LibraryChannelStore for HiqliteAuthStore {
     async fn subject_job(
         &self,
         query: crate::channel_subjects::JobQuery,
     ) -> Result<Option<crate::channel_subjects::SubjectJob>, StoreError> {
+        let statement = query.statement();
+        validate_sql(&statement.sql)?;
         let rows = self
             .client()
-            .query_consistent_map::<SubjectRow, _>("subject_job", query.sql(), params!())
+            .query_consistent_map::<SubjectRow, _>(
+                "subject_job",
+                statement.sql,
+                subject_params(statement.binds),
+            )
             .await
             .map_err(database_error)?;
         rows.into_iter()
@@ -422,11 +440,11 @@ impl LibraryChannelStore for HiqliteAuthStore {
         write: crate::channel_subjects::JobWrite,
     ) -> Result<bool, StoreError> {
         let statements = write
-            .sql()
+            .statements()
             .into_iter()
-            .map(|sql| {
-                validate_sql(&sql)?;
-                Ok((sql, params!()))
+            .map(|statement| {
+                validate_sql(&statement.sql)?;
+                Ok((statement.sql, subject_params(statement.binds)))
             })
             .collect::<Result<Vec<_>, StoreError>>()?;
         let results = self
@@ -447,10 +465,15 @@ impl LibraryChannelStore for HiqliteAuthStore {
         profile: &str,
         ids: &[(i64, String)],
     ) -> Result<Vec<crate::channel_subjects::CachedDecision>, StoreError> {
-        let sql = crate::channel_subjects::decision_query(owner, subject, profile, ids);
+        let statement = crate::channel_subjects::decision_query(owner, subject, profile, ids);
+        validate_sql(&statement.sql)?;
         let rows = self
             .client()
-            .query_consistent_map::<SubjectPayload, _>("subject_decisions", sql, params!())
+            .query_consistent_map::<SubjectPayload, _>(
+                "subject_decisions",
+                statement.sql,
+                subject_params(statement.binds),
+            )
             .await
             .map_err(database_error)?;
         rows.into_iter()
@@ -728,18 +751,15 @@ impl LibraryChannelStore for HiqliteAuthStore {
                 update.now_ms,
             );
             job.activate_next_programme = update.subject_next_programme;
-            for sql in crate::channel_subjects::JobWrite::Enqueue(job).sql() {
-                let sql = format!("{sql} AND EXISTS(SELECT 1 FROM library_channel_requests WHERE user_id=$1 AND request_id=$2 AND operation_hash=$3 AND result_revision=$4)");
-                statements.push((
-                    sql,
-                    params!(
-                        update.actor_user_id,
-                        update.request_id.as_str(),
-                        update.request_hash.as_str(),
-                        update.expected_revision + 1
-                    ),
-                ));
-            }
+            let statement = crate::channel_subjects::enqueue_after_request(
+                job,
+                update.actor_user_id,
+                &update.request_id,
+                &update.request_hash,
+                update.expected_revision + 1,
+            );
+            validate_sql(&statement.sql)?;
+            statements.push((statement.sql, subject_params(statement.binds)));
         }
         let results = self
             .client()

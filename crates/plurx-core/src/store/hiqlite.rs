@@ -2522,6 +2522,7 @@ impl HiqliteAuthStore {
         store.install_playback_device_caps_schema(None).await?;
         store.install_hdr10plus_generated_schema(None).await?;
         store.install_hdr10plus_authored_schema(None).await?;
+        store.install_title_logos_schema(None).await?;
         store.install_fragment_index_fresh_schema(None).await?;
         store.install_subtitle_managed_schema(None).await?;
         store.install_subtitle_translation_schema(None).await?;
@@ -2566,6 +2567,9 @@ impl HiqliteAuthStore {
         store.install_waiter_consumer_index(None).await?;
         store.install_dv_active_area_schema(None).await?;
         store.install_maintenance_indexes(None).await?;
+        // Binge first: the version-2 watch-signal triggers read its tables.
+        store.install_binge_schema(None).await?;
+        store.install_watch_signal_schema(None).await?;
         Ok(store)
     }
 
@@ -2776,6 +2780,7 @@ impl HiqliteAuthStore {
                     self.install_playback_device_caps_schema(admission).await?;
                     self.install_hdr10plus_generated_schema(admission).await?;
                     self.install_hdr10plus_authored_schema(admission).await?;
+                    self.install_title_logos_schema(admission).await?;
                     self.install_fragment_index_fresh_schema(admission).await?;
                     self.install_subtitle_managed_schema(admission).await?;
                     self.install_subtitle_translation_schema(admission).await?;
@@ -2820,7 +2825,11 @@ impl HiqliteAuthStore {
                     self.install_subtitle_translation_indexes(admission).await?;
                     self.install_waiter_consumer_index(admission).await?;
                     self.install_dv_active_area_schema(admission).await?;
-                    return self.install_maintenance_indexes(admission).await;
+                    self.install_maintenance_indexes(admission).await?;
+                    // Binge first: the version-2 watch-signal triggers
+                    // read its tables.
+                    self.install_binge_schema(admission).await?;
+                    return self.install_watch_signal_schema(admission).await;
                 }
                 SchemaMigrationAction::MigrateFrom(AUTH_SCHEMA_MIGRATION_SOURCE) => {
                     let now = self.now()?;
@@ -4872,6 +4881,62 @@ impl HiqliteAuthStore {
         ))
     }
 
+    /// The title-logo extension: its table and marker. `None` when
+    /// none exist, `Some(true)` when all match exactly and the marker is
+    /// committed; a partial shape is refused.
+    async fn title_logos_shape(&self) -> Result<Option<bool>, StoreError> {
+        let expected = super::title_logos::schema_objects()?;
+        let names = super::title_logos::object_name_list();
+        // authority: the title-logo objects must match the committed extension exactly before the shape is trusted.
+        let installed=self.client().query_consistent_map::<RemoteShapeRow,_>("title_logos_shape", format!("SELECT name,COALESCE(sql,'') AS sql FROM sqlite_master WHERE name IN ({names}) ORDER BY name"),params!()).await?;
+        if installed.is_empty() {
+            return Ok(None);
+        }
+        if installed.len() != expected.len()
+            || installed
+                .iter()
+                .zip(&expected)
+                .any(|(row, (name, sql))| row.name != *name || row.sql != *sql)
+        {
+            return Err(StoreError::Migration(
+                "title logo extension has incompatible shape".into(),
+            ));
+        }
+        let marker = self
+            .client()
+            // authority: the committed marker closes the extension; shape alone is not admission.
+            .query_consistent_map::<CountRow, _>(
+                "title_logos_shape",
+                "SELECT count(*) AS count FROM title_logos_schema WHERE singleton=1 AND version>=1",
+                params!(),
+            )
+            .await?;
+        Ok(Some(matches!(marker.as_slice(),[row] if row.count==1)))
+    }
+
+    async fn install_title_logos_schema(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        match self.title_logos_shape().await? {
+            Some(true) => return Ok(()),
+            Some(false) => return Err(StoreError::Migration("title logo marker missing".into())),
+            None => {}
+        }
+        let raced=format!("SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM sqlite_master WHERE name IN ({})) THEN 1 ELSE json('title logo extension raced') END",super::title_logos::object_name_list());
+        let mut statements = vec![(raced, params!())];
+        statements.extend(super::title_logos::statements().map(|sql| (sql.to_owned(), params!())));
+        admit_schema_migration(admission)?;
+        let attempt = self.schema_migration_transaction(statements).await;
+        if self.title_logos_shape().await? == Some(true) {
+            return Ok(());
+        }
+        attempt?;
+        Err(StoreError::Migration(
+            "title logo extension did not settle".into(),
+        ))
+    }
+
     /// The fresh-index-files extension: its table, index, triggers and
     /// marker. `None` when none exist, `Some(true)` when all match exactly
     /// and the marker is committed; a partial shape is refused.
@@ -6505,6 +6570,175 @@ impl HiqliteAuthStore {
         Err(StoreError::Migration(
             "fragment publication trigger replacement did not settle".into(),
         ))
+    }
+
+    /// Watch signals (`watch_signal.rs`): the marker and outbox columns, the
+    /// per-user, per-show counter, the claim and purge indexes and the
+    /// triggers, as one versioned object set.
+    async fn install_watch_signal_schema(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        /// A node that keeps meeting a newer set says so once.
+        static NEWER_LOGGED: AtomicBool = AtomicBool::new(false);
+        self.install_object_set(
+            "watch_signal_schema_installed",
+            &super::watch_signal::SET,
+            &NEWER_LOGGED,
+            admission,
+        )
+        .await
+    }
+
+    /// Binge plans (`binge.rs`): the outbox's plan and consent columns, the
+    /// plan-show mirror, members, invitations, skips, holder refs and the
+    /// user-delete trigger, as one versioned object set.
+    async fn install_binge_schema(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        /// A node that keeps meeting a newer set says so once.
+        static NEWER_LOGGED: AtomicBool = AtomicBool::new(false);
+        self.install_object_set(
+            "binge_schema_installed",
+            &super::binge::SET,
+            &NEWER_LOGGED,
+            admission,
+        )
+        .await
+    }
+
+    /// One versioned object set (`object_set.rs`): its columns are added when
+    /// missing; each object is compared with its current text and created,
+    /// or dropped and created again, so a later release can change a trigger
+    /// body. Idempotent: a node that lost the race reads the committed shape
+    /// again and installs what is left.
+    async fn install_object_set(
+        &self,
+        method: &'static str,
+        set: &'static super::object_set::ObjectSet,
+        newer_logged: &'static AtomicBool,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        async fn present(
+            method: &'static str,
+            store: &HiqliteAuthStore,
+            set: &super::object_set::ObjectSet,
+        ) -> Result<Vec<String>, StoreError> {
+            Ok(store
+                .client()
+                // authority: the committed shape decides which columns are added.
+                .query_consistent_map::<super::jellyfin_watch::ColumnRow, _>(
+                    method,
+                    set.column_present_sql,
+                    params!(),
+                )
+                .await?
+                .into_iter()
+                .map(|row| row.name)
+                .collect())
+        }
+        /// `None` when a newer release installed a newer object set.
+        async fn object_plan(
+            method: &'static str,
+            store: &HiqliteAuthStore,
+            set: &super::object_set::ObjectSet,
+            newer_logged: &AtomicBool,
+        ) -> Result<Option<Vec<String>>, StoreError> {
+            let shapes = store
+                .client()
+                // authority: the committed object text decides what is created or replaced.
+                .query_consistent_map::<RemoteShapeRow, _>(method, set.shape_sql, params!())
+                .await?
+                .into_iter()
+                .map(|row| (row.name, row.sql))
+                .collect::<Vec<_>>();
+            let version = if shapes.iter().any(|(name, _)| name == set.marker_name) {
+                store
+                    .client()
+                    // authority: the committed object-set version decides whether this binary may replace it.
+                    .query_consistent_map::<CountRow, _>(method, set.version_sql, params!())
+                    .await?
+                    .first()
+                    .map_or(0, |row| row.count)
+            } else {
+                0
+            };
+            let plan = set.plan(&shapes, version)?;
+            if plan.is_none() && !newer_logged.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    set = set.label,
+                    installed = version,
+                    supported = set.version,
+                    "a newer release installed this object set; leaving it as it is"
+                );
+            }
+            Ok(plan)
+        }
+        fn settle(
+            result: Result<Vec<Result<usize, hiqlite::Error>>, StoreError>,
+        ) -> Result<(), StoreError> {
+            result.and_then(|rows| {
+                rows.into_iter()
+                    .collect::<Result<Vec<_>, _>>()
+                    .map(|_| ())
+                    .map_err(database_error)
+            })
+        }
+        admit_schema_migration(admission)?;
+        let columns = present(method, self, set).await?;
+        let missing = set
+            .columns
+            .iter()
+            .filter(|(table, column, _)| !columns.contains(&format!("{table}.{column}")))
+            .collect::<Vec<_>>();
+        let plan = object_plan(method, self, set, newer_logged)
+            .await?
+            .unwrap_or_default();
+        if missing.is_empty() && plan.is_empty() {
+            return Ok(());
+        }
+        // The guard goes first: a newer set installed since the version was
+        // read fails the whole transaction, and the re-read below then finds
+        // it and leaves it alone.
+        let mut statements: Vec<(Cow<'static, str>, hiqlite::Params)> = set
+            .guard
+            .iter()
+            .copied()
+            .chain(missing.iter().map(|(_, _, sql)| *sql))
+            .map(|sql| (Cow::Borrowed(sql), params!()))
+            .collect();
+        if let Some((column, backfill)) = set.backfill {
+            if missing.iter().any(|(_, missing, _)| *missing == column) {
+                statements.push((Cow::Borrowed(backfill), params!()));
+            }
+        }
+        statements.extend(plan.into_iter().map(|sql| (Cow::Owned(sql), params!())));
+        admit_schema_migration(admission)?;
+        let result = settle(self.schema_migration_transaction(statements).await);
+        if result.is_ok() || present(method, self, set).await?.len() != set.columns.len() {
+            return result;
+        }
+        // Another node won the race for the columns, or installed a newer
+        // set (the guard refused this plan; the re-read returns `None`, says
+        // so once and keeps running): finish the objects if any are left.
+        let plan = object_plan(method, self, set, newer_logged)
+            .await?
+            .unwrap_or_default();
+        if plan.is_empty() {
+            return Ok(());
+        }
+        admit_schema_migration(admission)?;
+        settle(
+            self.schema_migration_transaction(
+                set.guard
+                    .iter()
+                    .map(|sql| (*sql).to_owned())
+                    .chain(plan)
+                    .map(|sql| (sql, params!())),
+            )
+            .await,
+        )
     }
 
     /// `items.offloaded_at` and the triggers that clear it when a file
@@ -8302,6 +8536,15 @@ impl HiqliteAuthStore {
             ),
             ("DELETE FROM transcode_cache_recipes".to_owned(), params!()),
             ("DELETE FROM watched_outbox".to_owned(), params!()),
+            ("DELETE FROM watched_seq".to_owned(), params!()),
+            ("DELETE FROM binge_plan_show".to_owned(), params!()),
+            ("DELETE FROM binge_member".to_owned(), params!()),
+            ("DELETE FROM binge_join_queued".to_owned(), params!()),
+            ("DELETE FROM binge_start_intent".to_owned(), params!()),
+            ("DELETE FROM binge_invitation".to_owned(), params!()),
+            ("DELETE FROM binge_skip".to_owned(), params!()),
+            ("DELETE FROM binge_holder_ref".to_owned(), params!()),
+            ("DELETE FROM binge_holder_sent".to_owned(), params!()),
             ("DELETE FROM trakt_auth".to_owned(), params!()),
             ("DELETE FROM watch_state".to_owned(), params!()),
             ("DELETE FROM reading_state".to_owned(), params!()),
