@@ -500,10 +500,16 @@ final class TVPlaybackNavigationTests: TVNavigationTestCase {
         let library = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Shared fixture movies")).firstMatch
         reachForSetup(library, in: app, limit: 8)
         assertFocus(library, in: app, context: "Shared library source row")
+        // The library's card reads a few titles for its posters. Wait for that
+        // read, so the count below is the list's own and not a race with it.
+        let items = "/api/v1/shared/imports/11111111-1111-4111-8111-111111111111/libraries/1/items"
+        let previewed = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in server.requestCount(items) >= 1 }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [previewed], timeout: 10), .completed, app.debugDescription)
+        let before = server.requestCount(items)
         remote.press(.select)
         let refresh = app.buttons["Refresh list"]
         XCTAssertTrue(refresh.waitForExistence(timeout: 10), app.debugDescription)
-        XCTAssertEqual(server.requestCount("/api/v1/shared/imports/11111111-1111-4111-8111-111111111111/libraries/1/items"), 1)
+        XCTAssertEqual(server.requestCount(items), before + 1, "Opening a Shared library reads its list once")
         remote.press(.menu)
         assertFocus(library, in: app, context: "Shared list Back restores library row")
         remote.press(.menu)

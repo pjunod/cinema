@@ -3528,7 +3528,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-media-core/src/transcode/tests/chunk_01.rs" = 8
 "crates/plurxd-media-core/src/transcode/tests/chunk_02.rs" = 14
 "crates/plurxd-media-core/src/transcode/tests/chunk_04.rs" = 6
-"crates/plurxd-media-core/src/transcode/tests/chunk_05.rs" = 15
+# +1: the queued-links test joins one wait for its parked link.
+"crates/plurxd-media-core/src/transcode/tests/chunk_05.rs" = 16
 "crates/plurxd-media-core/src/transcode/tests/chunk_06.rs" = 27
 "crates/plurxd-media-core/src/transcode/tests/chunk_07.rs" = 7
 # Window projection owns its worker and scratch permits. Init publication
@@ -3547,7 +3548,9 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-media-core/src/vod/processed_terminal.rs" = 1
 "crates/plurxd-media-core/src/vod/resource_startup.rs" = 1
 "crates/plurxd-media-core/src/vod/retained.rs" = 8
-"crates/plurxd-media-core/src/vod/rolling_retained.rs" = 3
+# Queued retained links: finish() awaits one spawn_blocking that links what is
+# still queued, inside its existing two-second bound.
+"crates/plurxd-media-core/src/vod/rolling_retained.rs" = 4
 "crates/plurxd-media-core/src/vod/serve/delivery.rs" = 1
 "crates/plurxd-media-core/src/vod/serve/encoded_split.rs" = 2
 "crates/plurxd-media-core/src/vod/serve/end.rs" = 1
