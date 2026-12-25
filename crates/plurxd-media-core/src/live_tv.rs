@@ -2687,7 +2687,7 @@ impl LiveTvMetrics {
 
     fn orphans_prometheus(&self) -> String {
         format!(
-            "# HELP plurx_live_tv_orphans Ended Live TV sessions whose cleanup the owner is still retrying: process (FFmpeg exit unconfirmed; it keeps its encoder slot) or scratch (only the directory is left).\n\
+            "# HELP plurx_live_tv_orphans Ended Live TV sessions whose cleanup the owner is still retrying: process (FFmpeg exit unconfirmed; it keeps its encoder slot if it had one) or scratch (only the directory is left).\n\
              # TYPE plurx_live_tv_orphans gauge\n\
              plurx_live_tv_orphans{{kind=\"process\"}} {}\n\
              plurx_live_tv_orphans{{kind=\"scratch\"}} {}\n",

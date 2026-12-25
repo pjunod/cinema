@@ -3094,6 +3094,12 @@ async fn a_warm_restart_keeps_its_hardware_slot_from_a_competing_start() {
         !matches!(&competitor, Ok(admission) if admission.encoder == Encoder::Nvenc),
         "the slot is still the first viewer's"
     );
+    // Asked again now, the restart would be sent to software.
+    held.manager
+        .store
+        .put_settings(&[(keys::MAX_HW_SESSIONS, "0")])
+        .await
+        .expect("no hardware for new starts");
     held.finish().await.expect("restarted start");
     assert_eq!(held.encoder(), Encoder::Nvenc.label());
     assert_eq!(held.pools().0, 1);

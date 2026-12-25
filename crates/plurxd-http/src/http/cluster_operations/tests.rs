@@ -1714,6 +1714,30 @@ async fn an_unreaped_live_tv_copy_process_blocks_a_restart_but_not_a_maintenance
     assert!(drained(local_media_drain_snapshot(&state).await).drained);
 }
 
+/// A failed cleanup counts the orphan before its session leaves the map. Read
+/// the other way round, a handover between the two reads shows in neither.
+#[test]
+fn the_fenced_drain_snapshot_reads_sessions_before_owned_work() {
+    let fenced = include_str!("../cluster_operations.rs")
+        .split_once("async fn local_media_drain_snapshot_in_scope(")
+        .expect("drain snapshot")
+        .1
+        .split_once("fn media_drain_status(")
+        .expect("drain snapshot end")
+        .0
+        .split_once(".drain_status_with_owned_work(")
+        .expect("fenced reads")
+        .1;
+    assert!(
+        fenced
+            .find("local_media_sessions(state).await")
+            .expect("fenced session read")
+            < fenced
+                .find("local_owned_work_inventory(state, scope)")
+                .expect("fenced owned-work read")
+    );
+}
+
 #[test]
 fn an_older_peers_owned_work_without_the_live_tv_count_still_parses() {
     let mut wire = serde_json::to_value(OwnedWorkInventory::Known {
