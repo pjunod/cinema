@@ -940,7 +940,10 @@ def check_settled(film, before, answer, files, after, unaware=False):
 def library_removed(lab, films):
     """The library is removed while the first client publishes, so only a record
     of the lost conversion is left. The second client, whose cache is from
-    before, settles that: the film goes back to its path."""
+    before, settles that: the film goes back to its path.
+
+    Only the files are real. The driver calls `settle_lost_conversion` itself:
+    no library, database, trigger, lease or rest takes part."""
     first, second = lab.clients
     seen, steps, moving = {}, [], []
 
