@@ -1015,18 +1015,36 @@ pub(super) async fn settle_moves(
 
 /// Whether all that is left of moved films are settled names: each was seen
 /// under a name of its own since, so if it has none now, its user deleted it.
+/// It may have one again, if another node does not know yet that it lost its
+/// lease and rolled its publication back just now.
 pub(super) async fn was_deleted_by_its_user(
     paths: &ConversionPaths,
-    directory: &SecureDirectory,
+    file: &MediaFile,
+    scratch: &OwnedScratch,
 ) -> Result<bool, String> {
-    let directory = directory.clone();
-    Ok(left_behind(paths, &directory).await?.is_some()
-        && blocking("listing the working directory", move || {
-            Ok(!list(directory.raw_fd())?
-                .iter()
-                .any(|(name, _)| is_record(name) || name.starts_with(PARKED)))
-        })
-        .await?)
+    let films = Films::of(paths, file, scratch).await?;
+    blocking("looking for the name of a removed film", move || {
+        let names = list(films.scratch.raw_fd())?;
+        if names
+            .iter()
+            .any(|(name, _)| is_record(name) || name.starts_with(PARKED))
+        {
+            return Ok(false);
+        }
+        let settled: Vec<_> = names.iter().filter(|(name, _)| is_aside(name)).collect();
+        // A look at the library changes it, so only if it matters.
+        if settled.is_empty() {
+            return Ok(false);
+        }
+        let library = list(films.folder.raw_fd())?;
+        for (_, inode) in settled {
+            if films.in_library(&library, *inode)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    })
+    .await
 }
 
 /// Delete the files of a conversion that hold no original.

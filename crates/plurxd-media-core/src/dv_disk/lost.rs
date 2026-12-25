@@ -114,7 +114,7 @@ pub async fn settle_lost_conversion(
     if let Some(why) = orphan_may_hold_original(&paths, &scratch, &file.path, node_id, loss).await?
     {
         #[cfg(unix)]
-        if link_move::was_deleted_by_its_user(&paths, &scratch.directory).await?
+        if link_move::was_deleted_by_its_user(&paths, &file, &scratch).await?
             && original_in_scratch(&paths, &scratch.directory)
                 .await?
                 .is_none()
