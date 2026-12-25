@@ -4,9 +4,14 @@ Sections older than those above moved verbatim on 2026-09-24, 2026-09-25, 2026-0
 
 | First recorded | Effort | Now in |
 |---|---|---|
+| 2026-11-02 | Library worker driver; async Store refinement proof parked | [docs/cluster/STATUS-HISTORY.md](../cluster/STATUS-HISTORY.md) |
+| 2026-11-01 | CI fleet visibility (ci-fleet) | [docs/ci/STATUS-HISTORY.md](../ci/STATUS-HISTORY.md) |
 | 2026-11-03 | Enhanced playback preparation and web recovery | [docs/streaming/STATUS-HISTORY.md](../streaming/STATUS-HISTORY.md) |
 | 2026-11-02 | Playback startup, Resume and native callbacks | [docs/streaming/STATUS-HISTORY.md](../streaming/STATUS-HISTORY.md) |
 | 2026-10-26 | CM29 analytic gamut reconstruction | [docs/streaming/STATUS-HISTORY.md](../streaming/STATUS-HISTORY.md) |
+| 2026-10-22 | Rust admission refinement | [docs/cluster/STATUS-HISTORY.md](../cluster/STATUS-HISTORY.md) |
+| 2026-10-21 | Worker refinement | [docs/cluster/STATUS-HISTORY.md](../cluster/STATUS-HISTORY.md) |
+| 2026-10-21 | Operation progress | [docs/cluster/STATUS-HISTORY.md](../cluster/STATUS-HISTORY.md) |
 | 2026-11-17 | Web prepared-switch ownership | [docs/clients/STATUS-HISTORY.md](../clients/STATUS-HISTORY.md) |
 | 2026-11-09 | Cinema uses the system renderer | [docs/clients/STATUS-HISTORY.md](../clients/STATUS-HISTORY.md) |
 | 2026-10-26 | Linux player (Dolby Vision through plurx) | [docs/clients/STATUS-HISTORY.md](../clients/STATUS-HISTORY.md) |

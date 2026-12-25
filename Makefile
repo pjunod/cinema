@@ -1297,7 +1297,7 @@ cluster-harness-check: # Run replicated growth and topology harness contracts
 .PHONY: cluster-transport-recovery-contracts
 cluster-transport-recovery-contracts: # Run transport recovery schemas, validators, and focused regressions
 	test "$$(uname -s)" = Linux
-	PLURX_EXPECT_TEST_COUNT=85 \
+	PLURX_EXPECT_TEST_COUNT=86 \
 	  PLURX_EXPECT_TEST_NAMES='transport_recovery::tests::writer_exit_after_readiness_fails_the_recovery_promptly,transport_recovery::tests::two_early_acknowledgements_cannot_hide_a_long_recovery_gap,transport_recovery::tests::writer_must_cover_the_end_of_recovery,transport_recovery::tests::whole_recovery_duration_cannot_exceed_the_absolute_deadline,transport_recovery::tests::worst_transfer_duration_covers_the_complete_source_series,transport_recovery::tests::artifact_publication_replaces_stale_bytes_without_exposing_a_partial_result,transport_recovery::tests::owned_async_task_growth_has_no_resource_slack' \
 	  scripts/require-test-count $(CARGO) test --locked \
 	  -p plurx-cluster-check transport_recovery --lib
@@ -1742,6 +1742,7 @@ web-unit-check: ## Run every Node web and playback test (no browser)
 	@node tests/web/layout-containment.test.js
 	@node tests/web/calm-library.test.js
 	@node tests/web/page-read-budget.test.js
+	@node --test tests/web/curation-tags.test.js
 	@node --test tests/web/media-preparation.test.js
 	@node --test tests/web/binge-model.test.js tests/web/binge-strip.test.js tests/web/up-next.test.js
 	@node tests/web/theme-family.test.js
@@ -1754,6 +1755,8 @@ web-unit-check: ## Run every Node web and playback test (no browser)
 	@node --test tests/web/activity-gaps.test.js
 	# Activity → Watching: viewer's node → via → worker, and who asked whom.
 	@node --test tests/web/activity-cluster-path.test.js
+	# Activity → Watching: what is served over a share, once, with its title and viewer.
+	@node tests/web/activity-shares.test.js
 	# Activity → Starts: one row per create, the nodes that did not answer, Index now.
 	@node tests/web/activity-starts.test.js
 	# Every child process is listed with its priority class and a stop (P-02 §3.2).

@@ -109,13 +109,42 @@ pub const CARRIER_TABLE: &[CarrierCell] = &[
 /// fallback's FLAC or ALAC re-encode, brief 3.2 rank 3). A copied cell above
 /// does not qualify the encoded one: copying an ALAC source is rare, while a
 /// lossless re-encode would reach every TrueHD and DTS-HD MA title, so each
-/// cell here needs its own receipt in AUDIO-CARRIER-QUALIFICATION.md. None
-/// has one yet.
-pub const LOSSLESS_ENCODE_CELLS: &[(Packager, &str, &str, u32)] = &[];
+/// cell here needs its own receipt in AUDIO-CARRIER-QUALIFICATION.md. These
+/// cells are the only carriage gate on the encode: a packager with no copy
+/// cell for the codec still carries a qualified encode, and a cell here
+/// admits no source copy.
+pub const LOSSLESS_ENCODE_CELLS: &[(Packager, &str, &str, u32)] = &[
+    // FLAC beds on the muxed fMP4 remux, the route Apple sessions take:
+    // AVPlayer (tvOS 27, Apple TV 4K) receipt in AUDIO-CARRIER-QUALIFICATION.md,
+    // effort E-292F8E56AD. Bit-exact against the source decode.
+    (MuxedRemux, "flac", "7.1", 48_000),
+    (MuxedRemux, "flac", "5.1(side)", 48_000),
+];
 
 /// Each receipt covers one codec, speaker map and sample rate.
 pub fn carries_lossless_encode(packager: Packager, codec: &str, layout: &str, rate: u32) -> bool {
     LOSSLESS_ENCODE_CELLS.contains(&(packager, codec, layout, rate))
+}
+
+/// Packagers qualified to carry the server's object render
+/// (`plurx-object-render`: TrueHD Atmos objects rendered to channel PCM),
+/// keyed by its codec, speaker map and rate. This is a receipt about
+/// different bytes from both the copy table and
+/// [`LOSSLESS_ENCODE_CELLS`]: the PCM is produced outside FFmpeg and fed to
+/// the packager as its own input, so each cell needs its own receipt in
+/// AUDIO-CARRIER-QUALIFICATION.md. The rank also needs the player's
+/// declared `object_render_layouts`.
+pub const OBJECT_RENDER_CELLS: &[(Packager, &str, &str, u32)] = &[
+    // 7.1.4 ipcm on the muxed fMP4 remux, the route Apple sessions take:
+    // AVPlayer (tvOS 27, Apple TV 4K to Sonos Arc) receipt in
+    // AUDIO-CARRIER-QUALIFICATION.md, effort E-292F8E56AD.
+    (MuxedRemux, "pcm_s24le", "7.1.4", 48_000),
+];
+
+/// Each receipt covers one codec, speaker map and sample rate. The render
+/// reaches the producer as an inherited pipe, which only Unix hosts wire.
+pub fn carries_object_render(packager: Packager, codec: &str, layout: &str, rate: u32) -> bool {
+    cfg!(unix) && OBJECT_RENDER_CELLS.contains(&(packager, codec, layout, rate))
 }
 
 /// How `packager` carries `codec` (any case, surrounding space ignored).

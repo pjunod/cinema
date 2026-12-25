@@ -949,7 +949,7 @@ mod engine {
             "it resumed: {}",
             started.media_origin_seconds
         );
-        let zero = owner.caption_zero_90khz() as f64 / 90_000.0;
+        let zero = owner.range_zero_90khz().expect("a range has its own clock") as f64 / 90_000.0;
         assert!(
             (zero - (started.media_origin_seconds - lead)).abs() <= 0.003,
             "captions map onto {zero}, the media starts at {} less {lead}",

@@ -161,6 +161,9 @@ impl TranscodeManager {
         // Cues are cut against the media's clock; the session reports the
         // first picture, as every copy session does.
         context.media_origin_seconds = media_origin_ms as f64 / 1_000.0;
+        // The range keeps the source's clock. A retained copy tried first may
+        // have left its muxer's zero here.
+        context.film_zero_seconds = 0;
         let picture_lead_ms = range.picture_lead_ms();
         let media_origin_seconds = (media_origin_ms + picture_lead_ms) as f64 / 1_000.0;
         let height = file.height.unwrap_or(0);
@@ -241,6 +244,7 @@ pub async fn attach_test_local_rolling_range(
         .try_attach_local_rolling_range(LocalRollingStart {
             file,
             context: HlsContext {
+                film_zero_seconds: 10,
                 bandwidth: None,
                 file_id: file.id,
                 start_seconds,

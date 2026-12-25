@@ -586,6 +586,9 @@ fun PlayerScreen(
     }
     val progressiveCaptionIntent = remember(itemId, fileId) { ProgressiveCaptionIntent() }
     DisposableEffect(progressiveCaptionIntent) { onDispose { progressiveCaptionIntent.retire() } }
+    val captionScope = rememberCoroutineScope()
+    val deviceCaptions = remember(itemId, fileId) { DeviceCaptionSession(captionScope) }
+    DisposableEffect(deviceCaptions) { onDispose { deviceCaptions.retire() } }
     val subtitleTextIntent = remember(itemId, fileId) { SubtitleTextTranslationIntent() }
     // Identity and outstanding destination belong to the presentation. A
     // quality change replaces both the plan and Controller, but not the viewer
@@ -689,6 +692,7 @@ fun PlayerScreen(
                 retainedSubtitle = playbackSubtitle,
                 progressiveCaptionIntent = progressiveCaptionIntent,
                 subtitleTextIntent = subtitleTextIntent,
+                deviceCaptions = deviceCaptions,
                 onSubtitleChanged = { playbackSubtitle = it },
                 onStoredPlan = refresh@{ incumbent, choice, id, embeddedIndex ->
                     val previous = plan ?: return@refresh
@@ -842,6 +846,7 @@ private fun PlayerContent(
     retainedSubtitle: SubtitleChoice?,
     progressiveCaptionIntent: ProgressiveCaptionIntent,
     subtitleTextIntent: SubtitleTextTranslationIntent,
+    deviceCaptions: DeviceCaptionSession,
     onSubtitleChanged: (SubtitleChoice) -> Unit,
     onStoredPlan: suspend (Controller, AISubtitlePlayback, String?, Long?) -> Unit,
     onReload: (Long, String, PlaybackQuality) -> Unit,
@@ -887,11 +892,30 @@ private fun PlayerContent(
             retainedSubtitle = retainedSubtitle,
             progressiveCaptionIntent = progressiveCaptionIntent,
             subtitleTextIntent = subtitleTextIntent,
+            deviceCaptions = deviceCaptions,
             refreshStoredPlan = onStoredPlan,
             replan = onReload,
         )
     }
     SideEffect { controller.updatePresentationTarget(presentationTarget) }
+    LaunchedEffect(controller) { controller.configureDeviceCaptions() }
+    // Android asks every SpeechRecognizer caller for the microphone permission;
+    // ask only when the viewer chooses device captions, and say why if refused.
+    val microphonePermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) controller.startDeviceCaptions(deviceCaptions.languageAwaitingPermission, onSubtitleChanged)
+        else controller.showCaptionNotice(deviceCaptionPermissionNotice(
+            activity?.shouldShowRequestPermissionRationale(DeviceSpeechEngine.PERMISSION) != false))
+    }
+    // Captions are fetched and recognized only while they can be drawn.
+    DisposableEffect(playbackLifecycleOwner, deviceCaptions) {
+        val observer = LifecycleEventObserver { owner, _ ->
+            deviceCaptions.setStarted(owner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+        }
+        playbackLifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { playbackLifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     // The one surface, projected from the player by the presenter.
     val collectedSurface by controller.surface.collectAsStateWithLifecycle()
     // A plain local, because a delegated property cannot be smart-cast.
@@ -1847,9 +1871,11 @@ private fun PlayerContent(
             modifier = Modifier.fillMaxSize().padding(pictureInsets),
         )
 
-        if (!isInPip && controller.progressiveCaptions.text.isNotEmpty()) {
+        SideEffect { deviceCaptions.setPictureInPicture(isInPip) }
+        val drawnCaption = deviceCaptions.text.ifEmpty { controller.progressiveCaptions.text }
+        if (!isInPip && drawnCaption.isNotEmpty()) {
             Box(Modifier.fillMaxSize().padding(pictureInsets).padding(captionInsets).padding(horizontal = 24.dp, vertical = 48.dp)) {
-                Text(controller.progressiveCaptions.text, modifier = Modifier.align(Alignment.BottomCenter)
+                Text(drawnCaption, modifier = Modifier.align(Alignment.BottomCenter)
                     .background(Color.Black.copy(alpha = 0.75f)).padding(8.dp), color = Color.White,
                     textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                     style = MaterialTheme.typography.headlineSmall)
@@ -2150,6 +2176,35 @@ private fun PlayerContent(
                 selectedServerAudio = controller.selectedAudio,
                 selectedServerSubtitle = controller.selectedSubtitle,
                 progressiveCaptions = controller.progressiveCaptions,
+                deviceCaptions = deviceCaptions,
+                offersDeviceCaptions = controller.offersDeviceCaptions,
+                onDeviceCaptions = { picked ->
+                    val tap = deviceCaptionTap(deviceCaptions.selected, deviceCaptions.probed, deviceCaptions.support,
+                        picked, deviceCaptions.language, DeviceSpeechEngine.permitted(context))
+                    when (tap) {
+                        DeviceCaptionTap.Stop -> { deviceCaptions.deselect(); true }
+                        DeviceCaptionTap.Wait -> {
+                            controller.showCaptionNotice("Still checking what this device can do. Try again in a moment.")
+                            true
+                        }
+                        is DeviceCaptionTap.Explain -> { controller.showCaptionNotice(tap.reason); true }
+                        DeviceCaptionTap.AskLanguage -> {
+                            deviceCaptions.choosingLanguage = !deviceCaptions.choosingLanguage
+                            if (deviceCaptions.choosingLanguage) deviceCaptions.start()
+                            false
+                        }
+                        DeviceCaptionTap.RequestPermission, DeviceCaptionTap.Start -> {
+                            deviceCaptions.choosingLanguage = false
+                            if (tap == DeviceCaptionTap.Start) {
+                                controller.startDeviceCaptions(picked, onSubtitleChanged)
+                            } else {
+                                deviceCaptions.languageAwaitingPermission = picked
+                                microphonePermission.launch(DeviceSpeechEngine.PERMISSION)
+                            }
+                            true
+                        }
+                    }
+                },
                 onAISubtitles = { route, language -> onSubtitleChanged(SubtitleChoice(null)); controller.toggleAISubtitles(route, language, onSubtitleChanged) },
                 onServerAudio = {
                     onAudioChanged(it)
@@ -2984,9 +3039,10 @@ private fun playerPlaybackInfo(
     val selectedServerAudio = plan.audio.firstOrNull { it.index == playingAudio }
         ?: plan.audio.firstOrNull { it.default }
     val captions = controller.progressiveCaptions.selected
+    val deviceCaptioned = controller.deviceCaptionsSelected
     val burntSubtitle = plan.subtitles.firstOrNull { it.index == controller.selectedSubtitle }
         ?.takeIf { controller.deliveryMode == "transcode" && !it.text }
-    val selectedSubtitle = captions?.let {
+    val selectedSubtitle = if (deviceCaptioned) "Captions on this device" else captions?.let {
         "${if (it.task == "transcribe") "Generated captions" else "English translation"} (${it.spokenLanguage}) · ${controller.progressiveCaptions.status}"
     } ?: selectedSubtitleLabel(player, plan.subtitles, controller.selectedSubtitle).let { label ->
         controller.pgsOverlayStatus.label?.let { "$label · $it" } ?: label

@@ -10,7 +10,7 @@
 const SCRUB_SHEETS_KEPT=8;
 const SCRUB_RETRY_MS=10000;
 // An unfinished set grows while the server works on it.
-const SCRUB_REFRESH_MS=60000;
+const SCRUB_REFRESH_MS=15000;
 const SCRUB_SHEET_LIMIT=4*1024*1024;
 let SCRUB=null;
 

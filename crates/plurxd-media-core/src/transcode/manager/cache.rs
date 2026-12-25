@@ -879,6 +879,7 @@ impl TranscodeManager {
                 file_id: file.id,
                 start_seconds: 0.0,
                 media_origin_seconds: 0.0,
+                film_zero_seconds: 0,
                 codecs: cached_codecs.clone(),
                 supplemental_codecs: None,
                 frame_rate: frozen_video_frame_rate(cached_probe_json.as_deref()),

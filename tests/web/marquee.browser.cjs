@@ -119,18 +119,17 @@ test("the selection line opens the existing picker and follows its value",async(
  const browser=await chromium.launch({headless:true});
  try{
   const {page,errors,requests}=await fixture(browser);await page.goto("http://marquee.test/#/item/1");await page.waitForSelector(".mq-selection");
+  // The shell reads the recorder half a second after the page loads. Let that
+  // last startup read go out first, or a slow machine counts it below.
+  for(const deadline=Date.now()+15000;!requests.some(r=>r.key==="/dvr/overview");){assert.ok(Date.now()<deadline,"the shell read the recorder");await page.waitForTimeout(25);}
   assert.match(await page.locator(".mq-selection").innerText(),/Audio\s+Default · .*Subtitles\s+Default · Off/s);
-  // The item page sends its own late loads (picture facts, annotations, tags)
-  // as the line appears. Count only what follows them, without the 4 s poll.
-  const sent=()=>requests.filter(r=>r.key!=="/activity").length;
-  const settled=async()=>{let seen;do{seen=sent();await new Promise(resolve=>setTimeout(resolve,500));}while(seen!==sent());return seen;};
-  const before=await settled();
+  const before=requests.length;
   await page.locator(".mq-selection").click();
   assert.equal(await page.evaluate(()=>document.querySelector(".mq-tech").open&&document.activeElement.matches('.mq-tech .preplay select')),true,"picker opened and focused");
   await page.selectOption('select[id^="pp-s-"]',"-1");
   assert.match(await page.locator(".mq-selection").innerText(),/Subtitles\s+Off/);
   assert.equal(await page.evaluate(()=>!!PREPLAY&&Object.values(PREPLAY).some(s=>s&&s.subtitle===-1)),true,"the shared picker owns the choice");
-  assert.equal(await settled()-before<=1,true,"no fetch from the selection line itself");
+  assert.equal(requests.slice(before).filter(r=>r.key!=="/activity").length<=1,true,"no fetch from the selection line itself");
   assertClean(errors);
  }finally{await browser.close();}
 });

@@ -249,6 +249,11 @@ const _: () = assert!(migration_is(
     super::subtitle_translation_indexes::JOB_OPERATION_INDEX
 ));
 const WAITER_CONSUMER_INDEX_VERSION: i64 = 165;
+const HISTORY_SWEEP_V3_VERSION: i64 = 175;
+const _: () = assert!(migration_is(
+    HISTORY_SWEEP_V3_VERSION,
+    super::analysis_history_sweep::MIGRATION_V3
+));
 const _: () = assert!(migration_is(
     WAITER_CONSUMER_INDEX_VERSION,
     super::background_job_waiter_indexes::CONSUMER_INDEX
@@ -257,6 +262,10 @@ const MAINTENANCE_INDEXES_VERSION: i64 = 168;
 const _: () = assert!(migration_is(
     MAINTENANCE_INDEXES_VERSION,
     super::background_job_maintenance_indexes::SCHEMA
+));
+const _: () = assert!(migration_is(
+    super::reader_turns::SQLITE_INTRODUCED_SCHEMA,
+    super::reader_turns::SCHEMA
 ));
 const _: () = assert!(migration_is(
     JOB_RESOURCES_VERSION,
@@ -1615,6 +1624,12 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     // v174: watch-signal object set version 3: a `holder` only for a regular
     // episode, never a special Curator refuses.
     super::watch_signal::SQLITE_V3_MIGRATION,
+    // v175: repeats of a failed forced analysis go at its next run, and
+    // history for a removed node is no longer protected. After v160, which
+    // recreates the version 2 sweep trigger.
+    super::analysis_history_sweep::MIGRATION_V3,
+    // v176: kinds of background work take turns at a full disk's readers.
+    super::reader_turns::SCHEMA,
 ];
 
 /// Highest SQLite schema version this binary can read and migrate.
@@ -2370,6 +2385,9 @@ impl SqliteStore {
                     "terminal history sweep version 2 needs version 1 installed".into(),
                 ));
             }
+            if version == HISTORY_SWEEP_V3_VERSION {
+                super::analysis_history_sweep::verify_sqlite_at(&tx, 2)?;
+            }
             if version == ANALYSIS_HISTORY_SWEEP_VERSION
                 && super::analysis_history_sweep::sqlite_version(&tx)?.is_some()
             {
@@ -2381,7 +2399,10 @@ impl SqliteStore {
                 super::subtitle_translation_schema::verify_sqlite_at(&tx, version)?;
                 // Published v158 and v159 precede the identity table; a
                 // private native predecessor must have replayed both.
-                super::analysis_history_sweep::verify_sqlite(&tx)?;
+                super::analysis_history_sweep::verify_sqlite_at(
+                    &tx,
+                    super::analysis_history_sweep::BEFORE_DISPATCH,
+                )?;
                 if Self::later_run_index_count(&tx)? != 2 {
                     return Err(StoreError::Migration(
                         "Activity later-run indexes are missing".into(),
@@ -2426,7 +2447,10 @@ impl SqliteStore {
             ));
         }
         if version == HISTORY_SWEEP_V2_VERSION {
-            super::analysis_history_sweep::verify_sqlite(&tx)?;
+            super::analysis_history_sweep::verify_sqlite_at(&tx, 2)?;
+        }
+        if version == HISTORY_SWEEP_V3_VERSION {
+            super::analysis_history_sweep::verify_sqlite_at(&tx, 3)?;
         }
         if version == LATER_RUN_INDEXES_VERSION && Self::later_run_index_count(&tx)? != 2 {
             return Err(StoreError::Migration(
@@ -2636,6 +2660,7 @@ impl SqliteStore {
         super::dv_m7_attempts::verify_sqlite(conn)?;
         super::dv_m7_outcomes::verify_sqlite(conn)?;
         super::dv_active_area::verify_sqlite(conn)?;
+        super::reader_turns::verify_sqlite(conn)?;
         if !Self::native_authority_schema_exists(conn)? {
             return Err(StoreError::Migration(
                 "missing native storage identity schema".into(),

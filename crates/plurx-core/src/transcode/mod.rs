@@ -2913,7 +2913,11 @@ pub fn push_audio_delivery_args(
             sample_rate,
         } => {
             args.extend(["-c:a".into(), codec.clone()]);
-            let lossless = matches!(codec.as_str(), "flac" | "alac");
+            // PCM (the object render's rendered input, written as `ipcm`) and
+            // the lossless codecs have no target rate; the bitrate is only a
+            // planning budget.
+            let lossless = matches!(codec.as_str(), "flac" | "alac")
+                || codec == crate::playback::audio::OBJECT_RENDER_CODEC;
             if lossless || !legacy_copy_conversion {
                 args.extend(["-ac".into(), channels.to_string()]);
                 if let Some(layout) = layout {
@@ -2922,8 +2926,18 @@ pub fn push_audio_delivery_args(
             }
             // A lossless encoder has no target rate; its bitrate is only a
             // planning budget.
-            if lossless {
+            if codec == crate::playback::audio::OBJECT_RENDER_CODEC {
+                // 24-bit by codec; nothing to choose.
+            } else if lossless {
                 args.extend(["-bits_per_raw_sample:a".into(), "24".into()]);
+                // FLAC otherwise takes its block size from the decoder's
+                // frames: TrueHD's are 40 samples, and Apple's FLAC decoder
+                // refuses such a stream outright (AVFoundation -12848 on the
+                // Bedroom Apple TV, E-292F8E56AD). 4096 is the reference
+                // encoder's block at 48 kHz.
+                if codec == "flac" {
+                    args.extend(["-frame_size:a".into(), "4096".into()]);
+                }
             } else {
                 args.extend(["-b:a".into(), format!("{bitrate_kbps}k")]);
             }
@@ -2961,6 +2975,34 @@ fn copy_input_args(
         audio,
         CopyAudioOffsetMode::LegacySecondInput,
     )
+}
+
+/// The descriptor on which a producer receives the object render's PCM
+/// (`plurx-object-render`): raw s24le, 48 kHz, 7.1.4 in FFmpeg order, whose
+/// first frame is the source instant the producer's input seek names (the
+/// renderer applies the file's A/V offset itself). A producer that plans an
+/// object render without wiring this descriptor fails to open it, so an
+/// unwired path refuses rather than upmixing the bed. Descriptors 6 and 7 are
+/// the copy measurement outputs and 8 is a copy range child's HEVC source
+/// tap, so the render has its own descriptor and never collides with them.
+pub const OBJECT_RENDER_INPUT_FD: i32 = 9;
+
+/// Input options for the object render's PCM on [`OBJECT_RENDER_INPUT_FD`].
+pub fn object_render_input_args() -> Vec<String> {
+    use crate::playback::audio::{
+        OBJECT_RENDER_CHANNELS, OBJECT_RENDER_LAYOUT, OBJECT_RENDER_SAMPLE_RATE,
+    };
+    debug_assert_eq!(OBJECT_RENDER_CHANNELS, 12);
+    vec![
+        "-f".into(),
+        "s24le".into(),
+        "-sample_rate".into(),
+        OBJECT_RENDER_SAMPLE_RATE.to_string(),
+        "-ch_layout".into(),
+        OBJECT_RENDER_LAYOUT.into(),
+        "-i".into(),
+        format!("pipe:{OBJECT_RENDER_INPUT_FD}"),
+    ]
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3009,14 +3051,22 @@ fn copy_input_args_with_offset_mode(
     // correction as a filter on the one input instead: the second demuxer
     // read the whole source again — on NAS media, double the read traffic in
     // exactly the sessions that need the disk most (review §3.4).
-    let has_offset = source.audio_offset_ms != 0 && !source.audio_streams.is_empty();
+    // The object render is its own input: the renderer reads the source's
+    // objects and applies the file's offset, so neither a second source
+    // input nor an offset filter applies to it.
+    let object_render = audio.is_some_and(crate::playback::audio::AudioDelivery::is_object_render);
+    let has_offset =
+        source.audio_offset_ms != 0 && !source.audio_streams.is_empty() && !object_render;
     let copied_packet_offset = offset_mode == CopyAudioOffsetMode::SingleInputPacketTimestamps
         && has_offset
         && !transcode_audio
         && audio.is_none_or(|delivery| {
             !matches!(delivery.action, crate::playback::audio::AudioAction::None)
         });
-    let audio_input = if has_offset
+    let audio_input = if object_render {
+        args.extend(object_render_input_args());
+        1
+    } else if has_offset
         && !transcode_audio
         && offset_mode == CopyAudioOffsetMode::LegacySecondInput
     {
@@ -3054,6 +3104,8 @@ fn copy_input_args_with_offset_mode(
     args.push("0:v:0?".into());
     args.push("-map".into());
     match audio_index {
+        // The render input carries one stream, and it must be there.
+        _ if object_render => args.push(format!("{audio_input}:a:0")),
         Some(i) => args.push(format!("{audio_input}:a:{i}?")),
         None => args.push(format!("{audio_input}:a:0?")),
     }
@@ -3290,6 +3342,60 @@ enum CopyMp4Timeline {
     Rebased,
     /// Clocked companions compare exact samples and retain track start offsets.
     SourceClock,
+    /// [`Self::SourceClock`] with film time zero at a known output second.
+    FilmZeroAt(u32),
+}
+
+/// Where a rolling copy from the start of the film puts film time zero in its
+/// output, in seconds. `None` for a copy from anywhere else.
+///
+/// A film's first packets lie before its zero: B-frames decode ahead of the
+/// first picture and an AAC encoder primes its first packet. The muxer has to
+/// shift those onto a clock that starts at zero, by an amount its output does
+/// not show. Moving film zero further than any such packet reaches leaves it
+/// nothing to shift, so every sample's film time can be read from the output.
+///
+/// Ten seconds covers the deepest reorder H.264 and HEVC allow (16 pictures) at
+/// 2 fps. Copied sound moved earlier by a sync correction starts that much
+/// before zero, so it moves the point with it.
+pub fn rolling_copy_film_zero_seconds(source: &MediaFile, start_seconds: f64) -> Option<u32> {
+    const FILM_ZERO_SECONDS: u32 = 10;
+    if start_seconds > 0.0 || source.video_codec.is_none() {
+        return None;
+    }
+    let earlier_ms = u32::try_from(source.audio_offset_ms.min(0).unsigned_abs()).ok()?;
+    FILM_ZERO_SECONDS.checked_add(earlier_ms.div_ceil(1_000))
+}
+
+/// [`CopyMp4Timeline::FilmZeroAt`] for FFmpeg's own HLS muxer.
+///
+/// Its fragments start at zero whatever the output offset is, which it writes
+/// as an edit list that hls.js does not read. The nested MP4 muxer needs the
+/// pipe's options for the offset to reach the fragments.
+pub fn place_hls_film_zero(args: &mut Vec<String>, seconds: u32) {
+    const TIMELINE: &str =
+        "avoid_negative_ts=make_non_negative:movflags=+frag_discont:use_editlist=0";
+    place_film_zero(args, seconds);
+    // A repeated option replaces the first, so join the one TrueHD sets.
+    if let Some(at) = args.iter().position(|arg| arg == "-hls_segment_options") {
+        args[at + 1] = format!("{}:{TIMELINE}", args[at + 1]);
+    } else {
+        let output = args.len().saturating_sub(1);
+        args.splice(
+            output..output,
+            ["-hls_segment_options".to_owned(), TIMELINE.to_owned()],
+        );
+    }
+}
+
+/// Put film zero at `seconds` in an FFmpeg command whose last argument is its
+/// output.
+fn place_film_zero(args: &mut Vec<String>, seconds: u32) {
+    let output = args.len().saturating_sub(1);
+    args.splice(
+        output..output,
+        ["-output_ts_offset".to_owned(), seconds.to_string()],
+    );
 }
 
 /// One identity's output block of the index pipe, writing to `url`.
@@ -3341,7 +3447,7 @@ fn append_copy_mp4_output_with_timeline(
         // group, and retain one common track origin via the initial discont;
         // without discont, MOV independently rebases each track and loses its
         // A/V start offset. No sample or edit-list repair is needed in Rust.
-        CopyMp4Timeline::SourceClock => (
+        CopyMp4Timeline::SourceClock | CopyMp4Timeline::FilmZeroAt(_) => (
             "make_non_negative",
             "frag_keyframe+empty_moov+default_base_moof+delay_moov+frag_discont",
         ),
@@ -3361,6 +3467,9 @@ fn append_copy_mp4_output_with_timeline(
         .map(|s| s.to_string()),
     );
     args.push(url.to_owned());
+    if let CopyMp4Timeline::FilmZeroAt(seconds) = timeline {
+        place_film_zero(args, seconds);
+    }
 }
 
 /// Build ffmpeg args for a copy session that plurx segments itself.
@@ -3495,9 +3604,10 @@ fn copy_pipe_args_with_timeline(
 /// Fragment indexes, VOD generations, split renditions and `-copyts` picture
 /// clocks are cut or placed against the rebased timeline and must not use it.
 ///
-/// A copy from the start of the film keeps the rebased mux too. Its position is
-/// zero without a probe, which the selected Linux path may not run, and retained
-/// output is always produced and replayed from there.
+/// A copy from the start of the film also puts film zero at a known point
+/// ([`rolling_copy_film_zero_seconds`]). Its position is zero without a probe,
+/// which the selected Linux path may not run; the segmenter reads the rest from
+/// the output (`fmp4::Segmenter::placing_film_zero`).
 #[allow(clippy::too_many_arguments)]
 pub fn rolling_copy_pipe_args(
     source: &MediaFile,
@@ -3508,7 +3618,9 @@ pub fn rolling_copy_pipe_args(
     video: CopyVideoOptions,
     audio: Option<&crate::playback::audio::AudioDelivery>,
 ) -> Vec<String> {
-    let timeline = if rolling_copy_keeps_track_starts(source, start_seconds, audio) {
+    let timeline = if let Some(seconds) = rolling_copy_film_zero_seconds(source, start_seconds) {
+        CopyMp4Timeline::FilmZeroAt(seconds)
+    } else if rolling_copy_keeps_track_starts(source, start_seconds, audio) {
         CopyMp4Timeline::SourceClock
     } else {
         CopyMp4Timeline::Rebased
@@ -3525,8 +3637,8 @@ pub fn rolling_copy_pipe_args(
     )
 }
 
-/// Whether [`rolling_copy_pipe_args`] keeps each track's real start for these
-/// inputs. Whoever reports the session's position asks the same question.
+/// Whether [`rolling_copy_pipe_args`] keeps each track's real start after a
+/// seek to `start_seconds`. Whoever reports the session's position asks the same question.
 pub fn rolling_copy_keeps_track_starts(
     source: &MediaFile,
     start_seconds: f64,

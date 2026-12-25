@@ -9405,6 +9405,7 @@ impl JobManager {
             let cross_node = transcode.pretranscode_worker_idle();
             let now = clock_ms();
             let excluded = self.analysis_executor_exclusions(now);
+            let viewers_only = transcode.admissions().live_is_waiting();
             let request = match self
                 .store
                 .claim_analysis_request_for_capacity_in_mode(
@@ -9412,7 +9413,7 @@ impl JobManager {
                     engine.as_deref(),
                     now,
                     now.saturating_add(retry_policy.lease_ms),
-                    transcode.admissions().live_is_waiting(),
+                    viewers_only,
                     targeted_only,
                     cross_node,
                     &excluded,
@@ -9421,7 +9422,23 @@ impl JobManager {
                 .await
             {
                 Ok(Some(request)) => request,
-                Ok(None) => break,
+                // The claim took no background work, so ask for none.
+                Ok(None) if viewers_only => break,
+                Ok(None) => {
+                    let claimant = plurx_core::store::reader_turns::AnalysisClaimant {
+                        node_id: node_id.clone(),
+                        pipeline_version: engine.clone(),
+                        targeted_only,
+                        cross_node,
+                        excluded_video_identities: excluded,
+                        mode,
+                        now_ms: now,
+                    };
+                    if let Err(error) = self.store.want_reader_for_analysis(claimant).await {
+                        tracing::debug!(%error, "analysis reader want not recorded");
+                    }
+                    break;
+                }
                 Err(error) => {
                     tracing::warn!(%error, "claiming an analysis request");
                     break;
@@ -10600,9 +10617,20 @@ impl JobManager {
         tokio::pin!(hashing);
         let attested = tokio::select! {
             result = &mut hashing => {
-                result.map_err(|_| AnalysisResolutionError::Retry {
-                    code: "source_attestation_failed",
-                    charge_attempt: true,
+                result.map_err(|reason| {
+                    // The queue row keeps only the code; this is the one
+                    // place that says which read, check or checkpoint failed.
+                    tracing::warn!(
+                        request_id = %request.request_id,
+                        file_id = file.id,
+                        claim_lost = lost.is_cancelled(),
+                        %reason,
+                        "analysis source attestation failed"
+                    );
+                    AnalysisResolutionError::Retry {
+                        code: "source_attestation_failed",
+                        charge_attempt: true,
+                    }
                 })?
             }
             () = self.wait_for_cluster_fragment_index_stop(transcode, Some(request), lost, &attestation_budget) => {

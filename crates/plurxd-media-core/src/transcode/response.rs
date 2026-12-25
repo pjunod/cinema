@@ -39,17 +39,15 @@ impl MediaResponseOwner {
         }
     }
 
-    /// The media's decode clock at the playlist's start, in 90 kHz ticks: what
-    /// a WebVTT segment's `X-TIMESTAMP-MAP` is written in. Only a local copy
-    /// range keeps the source's clock; every other session starts at zero.
-    pub fn caption_zero_90khz(&self) -> u64 {
+    /// The source clock a local copy range keeps, at its playlist's start, in
+    /// 90 kHz ticks: what its WebVTT segments' `X-TIMESTAMP-MAP` is written in.
+    /// `None` for every other session (`HlsContext::film_zero_seconds`).
+    pub fn range_zero_90khz(&self) -> Option<u64> {
         #[cfg(unix)]
         if let MediaResponseOwnerKind::Rolling { session, .. } = &self.0 {
-            if let Some(range) = session.backing.local_range() {
-                return range.output_zero_90khz().unwrap_or(0);
-            }
+            return session.backing.local_range()?.output_zero_90khz();
         }
-        0
+        None
     }
 
     /// Structural identity of the exact attached presentation, not a request hint.
