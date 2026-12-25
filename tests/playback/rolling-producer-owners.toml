@@ -5426,7 +5426,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/developer.rs" = 5
 # direct_start_failure_tests.rs 7 -> 10: the owner-slot regression test bounds each release wait by
 # a 5 s timeout and polls at 5 ms, and lets the spawned reaper start (test-only, no production timer).
-"crates/plurxd-http/src/http/direct_start_failure_tests.rs" = 10
+"crates/plurxd-http/src/http/direct_start_failure_tests.rs" = 11
 # Bound the accepted-platform scheduling hint by the preparation store budget.
 "crates/plurxd-http/src/http/extract.rs" = 2
 "crates/plurxd-http/src/http/file_grants.rs" = 1
@@ -5464,7 +5464,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/hls/tests/cached_owner_delivery.rs" = 3
 "crates/plurxd-http/src/http/hls/tests/chunk_01.rs" = 18
 "crates/plurxd-http/src/http/hls/tests/chunk_02.rs" = 21
-"crates/plurxd-http/src/http/hls/tests/chunk_03.rs" = 23
+"crates/plurxd-http/src/http/hls/tests/chunk_03.rs" = 22
 "crates/plurxd-http/src/http/hls/tests/chunk_04.rs" = 16
 "crates/plurxd-http/src/http/hls/tests/chunk_05.rs" = 6
 # Overlapping creates hold the retry sleep inside the test timeout.

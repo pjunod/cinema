@@ -723,7 +723,9 @@ impl TicklessDirectPlay {
             let ticked = Arc::clone(&ticked);
             Box::new(move || ticked.notify_one())
         }));
-        ticked.notified().await;
+        tokio::time::timeout(Duration::from_secs(60), ticked.notified())
+            .await
+            .expect("the reap loop finishes its first pass");
         Self {
             runtime,
             manager,

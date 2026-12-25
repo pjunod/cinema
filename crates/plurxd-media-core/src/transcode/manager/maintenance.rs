@@ -838,7 +838,8 @@ impl TranscodeManager {
 
     /// The daemon's loop with no maintenance tick after its immediate first
     /// one, so whatever a test then sees reconciled was reconciled by a
-    /// wakeup, however long the host took over it.
+    /// wakeup. Work the daemon leaves to its tick, such as a settle that
+    /// returned an error, is never picked up here.
     #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
     pub async fn fixture_reap_loop_without_ticks(
         self: Arc<Self>,

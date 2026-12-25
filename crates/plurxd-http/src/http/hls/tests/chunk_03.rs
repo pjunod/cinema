@@ -3219,6 +3219,10 @@ async fn a_staged_successor_commits_into_a_usable_route() {
 
 #[tokio::test]
 async fn a_timed_out_settlement_finishes_detached_and_replays_durably() {
+    // Every wait inside an exchange is capped at four seconds whatever the
+    // caller's deadline, so this only keeps a stalled host from using up the
+    // deadline before the exchange starts waiting.
+    const ADMISSION_MS: i64 = 60_000;
     let dir = crate::test_tempdir().expect("state dir");
     let (fixture, session_id, route) = staging_fixture(dir.path()).await;
     fixture
@@ -3261,7 +3265,7 @@ async fn a_timed_out_settlement_finishes_detached_and_replays_durably() {
             &fixture.state,
             &route,
             request.clone(),
-            unix_ms().saturating_add(4_000),
+            unix_ms().saturating_add(ADMISSION_MS),
         )
         .await,
     )
@@ -3286,14 +3290,14 @@ async fn a_timed_out_settlement_finishes_detached_and_replays_durably() {
     let pause = pause_next_preparation_settlement(&fixture.state, &route.incarnation_id);
     let request_body =
         Bytes::from(serde_json::to_vec(&request).expect("serialize timed-out acknowledgement"));
-    // The request gets a whole exchange to be admitted. Once its settlement
-    // is held, the clock runs out for it instead of the test waiting.
+    // Once the settlement is held, the clock runs out for the request instead
+    // of the test waiting.
     let (failed, held) = tokio::join!(
         control_local_inner(
             &fixture.state,
             &route,
             request.clone(),
-            unix_ms().saturating_add(4_000),
+            unix_ms().saturating_add(ADMISSION_MS),
         ),
         async {
             let held = pause.reached().await;
@@ -3370,7 +3374,7 @@ async fn a_timed_out_settlement_finishes_detached_and_replays_durably() {
             fixture.state.clone(),
             session_id,
             request_body,
-            unix_ms().saturating_add(4_000),
+            unix_ms().saturating_add(ADMISSION_MS),
         )
         .await,
     )
