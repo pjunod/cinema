@@ -41,6 +41,7 @@ class MarkerChipPlacementTest {
     val compose = createAndroidComposeRule<ComponentActivity>()
 
     private var controls by mutableStateOf(true)
+    private var offered by mutableStateOf(false)
     private var marquee = false
     private var slot by mutableStateOf<Rect?>(null)
 
@@ -67,7 +68,7 @@ class MarkerChipPlacementTest {
                         Controls(
                             title = "The Causeway", overview = "A long story about the tide. ".repeat(20),
                             positionMs = 30_000, durationMs = 3_726_000, isPlaying = true, requestInitialFocus = false,
-                            markerAvailable = true, onMarkerSlot = { slot = it },
+                            markerAvailable = offered, onMarkerSlot = { slot = it },
                             onClose = {}, onPlayPause = {}, onSeekBack30 = {}, onSeekBack = {}, onSeekForward = {},
                             onSeekForward30 = {}, onScrub = {}, onScrubEnd = {}, onTracks = {}, onSettings = {},
                             onInfo = {}, onPip = {}, marquee = marquee,
@@ -85,6 +86,13 @@ class MarkerChipPlacementTest {
             }
         }
         compose.waitForIdle()
+        // With no offer the transport still says where the chip would go, and
+        // that is where it goes once one is made: an offer that starts with
+        // the controls hidden uses the place reported before.
+        val before = slot
+        offered = true
+        compose.waitForIdle()
+        assertEquals("the slot moved when the offer was made", before, slot)
         val open = chip()
         val reserved = compose.onNodeWithTag("marker-slot").fetchSemanticsNode().boundsInRoot
         assertTrue("$open is not at the end of $reserved", open.right == reserved.right)

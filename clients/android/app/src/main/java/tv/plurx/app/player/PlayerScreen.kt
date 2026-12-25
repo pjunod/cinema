@@ -1718,8 +1718,10 @@ private fun PlayerContent(
     }
     // Where the overlay transport keeps the chip, in root coordinates. It is
     // remembered while the controls are hidden so the chip does not move, and
-    // forgotten when the layout it was measured in changes.
-    var markerSlot by remember(stageNode?.width, stageNode?.height, stage) { mutableStateOf<ComposeRect?>(null) }
+    // forgotten when the layout changes with nothing on screen to measure it
+    // again. With the controls up the transport reports the new place itself.
+    var markerSlot by remember { mutableStateOf<ComposeRect?>(null) }
+    LaunchedEffect(stageNode?.width, stageNode?.height, stage) { if (!controlsVisible) markerSlot = null }
     var rootOrigin by remember { mutableStateOf(Offset.Zero) }
 
     // `reveal` and `close_menu` re-enter Controls from scratch, and Controls
@@ -2074,7 +2076,8 @@ private fun PlayerContent(
         // would be a focus target outside the panel (on a television, under it).
         val slot = markerSlot
         val overlayChip = !stage.docked && !shortOverlay
-        if (activeMarker != null && markerChipOnScreen(
+        // Not over the Up next card either: credits can still be offered at the end.
+        if (activeMarker != null && upNext == null && markerChipOnScreen(
                 isInPip, controlsVisible, markerLingering, panel, blockingFault != null, skipOffered, pendingMs != null,
             ) && (!overlayChip || slot != null)
         ) {
@@ -2654,17 +2657,20 @@ internal fun Controls(
                 )
             }
 
-            Column {
+            // Nothing at all without a timeline or an offer, as before: an
+            // empty child would still take the column's spacing.
+            if (durationMs > 0L || markerAvailable) Column {
                 // The chip's own row while offered, so it covers nothing. It
                 // reports its place either way (the timeline does not move), so
                 // an offer made with the controls hidden knows where to go.
+                // Not before the timeline exists: the place would be its own.
                 val density = LocalDensity.current
                 Spacer(
                     Modifier
                         .fillMaxWidth()
                         .height(if (markerAvailable) MarkerChipHeight else 0.dp)
                         .onGloballyPositioned {
-                            onMarkerSlot(markerSlotAbove(it.positionInRoot(), it.size, with(density) { MarkerChipHeight.toPx() }))
+                            if (durationMs > 0L) onMarkerSlot(markerSlotAbove(it.positionInRoot(), it.size, with(density) { MarkerChipHeight.toPx() }))
                         }
                         .testTag("marker-slot"),
                 )
