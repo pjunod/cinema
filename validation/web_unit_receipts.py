@@ -24,8 +24,8 @@ from validation.python_unit_receipts import IntegrityError, atomic_json, bounded
 WORKFLOW = '.github/workflows/main-fast-lane.yml'
 JOB = 'fast web syntax gate'
 # The origin job's runs_on as Forgejo's jobs API reports it: web_compile runs on the
-# static `general` runners, because its tsc install cannot leave a Firecracker guest.
-RUNS_ON = ['self-hosted', 'Linux', 'X64', 'lab', 'general']
+# light label class, in a one-job VM, and takes its tsc from the CI image's npm cache.
+RUNS_ON = ['ci-fleet-plurx-light-v1']
 COMMANDS = {
     'jsconfig-generated': ['node', 'tests/web/jsconfig-generated.test.js'],
     'player-typedef': ['node', 'tests/web/player-typedef.test.js'],
@@ -39,8 +39,10 @@ WRAPPED_JOB_SHA256 = 'b2de0a8b789cc74ba31cb8a4a88fe680dbb22827238267bc04128aa872
 # #2779 moved it to the ci-fleet-plurx-light-v1 class, where it could not install tsc.
 # It is back on `general` with its earlier runs-on and options; the only other
 # difference from 38a5236165d8 is a comment. Steps unchanged. Then the CI image pin
-# moved (2026-12-23); passes from the earlier image are not reused.
-CURRENT_JOB_SHA256 = 'a9e1e5035ca8f268793808749a0dee4ed4de55fb1b8ea2281457943c60d8ce6d'
+# moved (2026-12-23); passes from the earlier image are not reused. That image carries
+# tsc, so the job is back on the light class: only runs-on, the swap option and a
+# comment changed. Passes from `general` runners are not reused.
+CURRENT_JOB_SHA256 = '1e33dafd96c99c42d45bcda252794e5b4c7815347ff2abdffbc5779d5b49ba36'
 # `make web-unit-check` is pinned by recipe, not by file: validation/recipe_pins.py.
 # The exact pre-migration wrapper executed CI8682 originals but could not
 # recognize its own producer. Admit only those reviewed bytes, never an

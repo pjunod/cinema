@@ -119,6 +119,7 @@ APPLE_EXTERNAL_INPUTS = [
     'tests/playback/live-tv-start-cases.json', 'tests/playback/pgs-overlay-cases.json',
     'tests/playback/dvr-visibility-cases.json', 'tests/sharing/protocol-cases.json',
     'tests/contracts/binge/**',
+    'crates/plurxd-media-core/src/subtitle_models/self-test.wav',
 ]
 BUILD_SPECS = {
     # The Makefile is pinned by recipe in validation/recipe-pins, not here.
@@ -149,7 +150,10 @@ BUILD_SPECS = {
     # the phone Live TV journey can serve the bundled live stream that
     # plurx-tvOSUITests already carries. No script, flag, package or outside
     # path changes.
-    'clients/apple/project.yml': '28cd40562d042c1be44a6d99a08759bdac88c2e29212af40c77424a799a4ebfb',
+    # On-device captions bundle one fixed speech clip, the self-test input,
+    # from crates/plurxd-media-core into both app targets as a resource; it
+    # joins APPLE_EXTERNAL_INPUTS. No script, flag or package changes.
+    'clients/apple/project.yml': '662a75560f20e9b2edc8075b5828bafed079c54508165151792f65b0075fdcf0',
     'validation/apple_simulator_runtime.py': '76b4169a6c3dab2dbf32c28ee5f765f0c0b09a24ca9d83abce5cfa2e7ec95a32',
     'scripts/apple-tv-navigation-test': 'c758a25eb73a8991508d5ed165e615dd12c49b5e8edbb990f97826ddc1dc0b4e',
     'clients/server-tray/macos/Package.swift': '8e5ac76e4b9bece61bd85f3f92ecdceca2482bd99cfbd23bbdf4e0b6dee0c322',
@@ -202,7 +206,7 @@ def ci_producer(commit, current):
 # The reviewed input closure is unchanged by the generated positive integer
 # build counter. Actual input fingerprints and case compatibility still use
 # complete Git blobs, so this does not transfer passes between build numbers.
-APPLE_PROJECT_SHAPE = "91023d8e685100b356f706c124c275519420f1a556bb67e38db52446cd5fddc3"
+APPLE_PROJECT_SHAPE = "a3ab5a56842b915f0754d18cd7e38e11d0ea9ce842f29b47cc1ed50c5dca25dd"
 APPLE_BUILD_COUNTER = re.compile(rb'(?m)^(    CURRENT_PROJECT_VERSION: ")[1-9][0-9]*(")$')
 
 

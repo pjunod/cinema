@@ -2195,7 +2195,7 @@ fn served_packet_times(bytes: &[u8], track: &str) -> Vec<f64> {
         std::process::Command::new(ffprobe())
             .args(["-v", "error", "-select_streams", track])
             .args(["-show_entries", "packet=pts_time", "-of", "csv=p=0"])
-            .args(["-read_intervals", "%+2"])
+            .args(["-read_intervals", "%+5"])
             .arg(output.path()),
     );
     let mut times: Vec<f64> = String::from_utf8_lossy(&probe)
@@ -2308,8 +2308,16 @@ fn only_muxed_rolling_playback_leaves_the_rebased_timeline() {
     let rolling = |media: &MediaFile, start| {
         let args =
             rolling_copy_pipe_args(media, start, None, false, Pacing::unpaced(), video, None);
+        let film_zero = rolling_copy_film_zero_seconds(media, start);
         assert_eq!(
-            rolling_copy_keeps_track_starts(media, start, None),
+            args.windows(2)
+                .find(|pair| pair[0] == "-output_ts_offset")
+                .map(|pair| pair[1].clone()),
+            film_zero.map(|seconds| seconds.to_string()),
+            "the segmenter must be told the clock the command writes"
+        );
+        assert_eq!(
+            rolling_copy_keeps_track_starts(media, start, None) || film_zero.is_some(),
             negative_ts(&args) != "make_zero",
             "the reported position and the mux must agree"
         );
@@ -2333,13 +2341,214 @@ fn only_muxed_rolling_playback_leaves_the_rebased_timeline() {
         None,
     );
     assert_eq!(negative_ts(&shared), "make_zero");
-    assert_eq!(negative_ts(&rolling(&media, 0.0)), "make_zero");
+    assert_eq!(negative_ts(&rolling(&media, 0.0)), "make_non_negative");
     let muxed = rolling(&media, 30.0);
     assert_eq!(negative_ts(&muxed), "make_non_negative");
     assert!(muxed.iter().any(|arg| arg.ends_with("+frag_discont")));
 
+    // Sound moved three seconds earlier needs that much more room before zero.
+    let settled = rolling_copy_film_zero_seconds(&media, 0.0).expect("film zero");
+    media.audio_offset_ms = -2_500;
+    assert_eq!(
+        rolling_copy_film_zero_seconds(&media, 0.0),
+        Some(settled + 3)
+    );
+    media.audio_offset_ms = 0;
     media.audio_streams.clear();
     assert_eq!(negative_ts(&rolling(&media, 30.0)), "make_zero");
+    assert_eq!(negative_ts(&rolling(&media, 0.0)), "make_non_negative");
+    let shared = copy_pipe_args_with_audio_delivery(
+        &media,
+        0.0,
+        None,
+        false,
+        Pacing::unpaced(),
+        video,
+        None,
+    );
+    assert!(!shared.iter().any(|arg| arg == "-output_ts_offset"));
+}
+
+/// A copy from the start of the film, cut by the segmenter that serves it.
+///
+/// The first picture is at film zero for native players, whether the film opens
+/// with one or a recording's first keyframe comes seconds after its sound, and
+/// the lead tells hls.js where zero is. No track's first sample is stretched,
+/// apart from the picture held on purpose.
+#[test]
+fn a_copy_from_the_start_puts_the_first_picture_at_film_zero() {
+    use crate::fmp4::{CutPolicy, FragmentReader, Segmenter, Unit};
+    let dir = tempfile::tempdir().expect("work dir");
+    for late_seconds in [0, 3] {
+        let src = dir.path().join(format!("late-{late_seconds}.mkv"));
+        crate::testfixtures::run(
+            std::process::Command::new(ffmpeg())
+                .args(["-hide_banner", "-v", "error", "-y"])
+                .args(["-itsoffset", &late_seconds.to_string()])
+                .args([
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=192x108:rate=24:duration=8",
+                ])
+                .args(["-f", "lavfi", "-i", "sine=sample_rate=48000:duration=11"])
+                .args([
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-pix_fmt",
+                    "yuv420p",
+                ])
+                .args([
+                    "-g",
+                    "36",
+                    "-keyint_min",
+                    "36",
+                    "-sc_threshold",
+                    "0",
+                    "-bf",
+                    "2",
+                ])
+                .args(["-c:a", "eac3", "-b:a", "192k"])
+                .arg(&src),
+        );
+        let mut media = file(None);
+        media.path = src;
+        media.video_codec = Some("h264".into());
+        media.hdr = None;
+        media.audio_streams = vec![crate::domain::AudioStream {
+            index: 0,
+            codec: "eac3".into(),
+            channels: Some(1),
+            default: true,
+            ..Default::default()
+        }];
+        for (offset_ms, transcode_audio) in [(0, false), (0, true), (-2_500, false)] {
+            let case = format!("late {late_seconds}, offset {offset_ms}, aac {transcode_audio}");
+            media.audio_offset_ms = offset_ms;
+            let zero = rolling_copy_film_zero_seconds(&media, 0.0).expect("film zero");
+            let bytes = crate::testfixtures::run(std::process::Command::new(ffmpeg()).args(
+                rolling_copy_pipe_args(
+                    &media,
+                    0.0,
+                    None,
+                    transcode_audio,
+                    Pacing::unpaced(),
+                    CopyVideoOptions::new(false, false),
+                    None,
+                ),
+            ));
+            let mut reader = FragmentReader::new();
+            reader.push(&bytes);
+            let Some(Unit::Init(init)) = reader.next_unit().expect("init") else {
+                panic!("{case}: no init");
+            };
+            let mut served = init.bytes.clone();
+            let timescale = init.video().expect("video").timescale;
+            let mut segmenter =
+                Segmenter::new(init, CutPolicy::new(2, 2, usize::MAX, 15, timescale))
+                    .placing_film_zero(Some(zero));
+            while let Some(unit) = reader.next_unit().expect("fragment") {
+                if let Unit::Fragment(fragment) = unit {
+                    if let Some(published) = segmenter.push(fragment).expect("segment") {
+                        served.extend_from_slice(&published.segment.bytes);
+                    }
+                }
+            }
+            for published in segmenter.finish().expect("tail") {
+                served.extend_from_slice(&published.segment.bytes);
+            }
+            let pictures = served_packet_times(&served, "v:0");
+            let sounds = served_packet_times(&served, "a:0");
+            let zero = f64::from(zero);
+            assert!(
+                (pictures[0] - zero).abs() < 0.001,
+                "{case}: first picture at {}, film zero at {zero}",
+                pictures[0]
+            );
+            assert!(
+                (pictures[1] - zero - f64::from(late_seconds) - 1.0 / 24.0).abs() < 0.002,
+                "{case}: the second picture moved: {:?}",
+                &pictures[..3]
+            );
+            assert!(
+                sounds[1] - sounds[0] <= 0.035,
+                "{case}: a hole follows the first sound: {:?}",
+                &sounds[..3]
+            );
+            // Two B-frames decode two frames ahead; earlier sound may lead more.
+            let lead = f64::from(segmenter.picture_lead_ms().expect("lead")) / 1_000.0;
+            let expected = (2.0 / 24.0_f64).max(zero - sounds[0]);
+            assert!(
+                (lead - expected).abs() <= 0.002,
+                "{case}: lead {lead}, expected {expected}"
+            );
+        }
+    }
+}
+
+/// The retry writes HLS with FFmpeg's own muxer. Read its fragments rather than
+/// a probe's times: FFmpeg can hide the offset in an edit list, which hls.js
+/// does not apply and captions are not cut against.
+#[test]
+fn the_hls_retry_puts_film_zero_in_its_fragments() {
+    use crate::fmp4::{FragmentReader, Unit};
+    let mut media = file(None);
+    media.path = crate::testfixtures::source("h264");
+    media.video_codec = Some("h264".into());
+    media.hdr = None;
+    media.audio_streams = vec![crate::domain::AudioStream {
+        index: 0,
+        codec: "aac".into(),
+        channels: Some(2),
+        default: true,
+        ..Default::default()
+    }];
+    let zero = rolling_copy_film_zero_seconds(&media, 0.0).expect("film zero");
+    for truehd_options in [false, true] {
+        let dir = tempfile::tempdir().expect("work dir");
+        let mut args = hls_copy_args(
+            &media,
+            0.0,
+            None,
+            false,
+            Pacing::unpaced(),
+            false,
+            &dir.path().to_string_lossy(),
+        );
+        if truehd_options {
+            let output = args.len() - 1;
+            args.splice(
+                output..output,
+                ["-hls_segment_options".into(), "strict=experimental".into()],
+            );
+        }
+        place_hls_film_zero(&mut args, zero);
+        let options: Vec<_> = args
+            .windows(2)
+            .filter(|pair| pair[0] == "-hls_segment_options")
+            .map(|pair| pair[1].clone())
+            .collect();
+        assert_eq!(options.len(), 1, "a second one would replace the first");
+        assert_eq!(options[0].contains("strict=experimental"), truehd_options);
+        crate::testfixtures::run(std::process::Command::new(ffmpeg()).args(&args));
+        let mut reader = FragmentReader::new();
+        for name in ["init.mp4", "seg00000.m4s"] {
+            reader.push(&std::fs::read(dir.path().join(name)).expect("retry output"));
+        }
+        let Some(Unit::Init(init)) = reader.next_unit().expect("init") else {
+            panic!("no init");
+        };
+        let Some(Unit::Fragment(fragment)) = reader.next_unit().expect("fragment") else {
+            panic!("no fragment");
+        };
+        let video = init.video().expect("video");
+        assert!(init.tracks.iter().all(|track| !track.has_edit_list));
+        let track = fragment.track(video.id).expect("pictures");
+        let shown = track.base_decode_time as f64 + track.runs[0].samples[0].cto as f64;
+        assert!((shown / f64::from(video.timescale) - f64::from(zero)).abs() < 0.001);
+    }
 }
 
 /// Pacing flags are *input* options: they must land before their own `-i`,

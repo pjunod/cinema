@@ -651,6 +651,7 @@ mod finite_hevc_init_tests {
             file_id: file.id,
             start_seconds: 0.0,
             media_origin_seconds: 0.0,
+            film_zero_seconds: 0,
             codecs: crate::transcode::transcoded_hls_codecs_for_plan_for_test(&plan),
             codec_facts: Some(codec_facts),
             supplemental_codecs: None,
