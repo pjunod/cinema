@@ -3283,24 +3283,32 @@ async fn a_timed_out_settlement_finishes_detached_and_replays_durably() {
         committed_media_origin_ms: prepare_body["action"]["media_origin_ms"].as_i64(),
         first_frame_unix_ms: Some(unix_ms()),
     });
-    delay_next_preparation_settlement(
-        &fixture.state,
-        &route.incarnation_id,
-        Duration::from_millis(700),
-    );
+    let pause = pause_next_preparation_settlement(&fixture.state, &route.incarnation_id);
     let request_body =
         Bytes::from(serde_json::to_vec(&request).expect("serialize timed-out acknowledgement"));
-    let (failed_status, _) = control_body(
+    // The request gets a whole exchange to be admitted. Once its settlement
+    // is held, the clock runs out for it instead of the test waiting.
+    let (failed, held) = tokio::join!(
         control_local_inner(
             &fixture.state,
             &route,
             request.clone(),
-            unix_ms().saturating_add(500),
-        )
-        .await,
-    )
-    .await;
+            unix_ms().saturating_add(4_000),
+        ),
+        async {
+            let held = pause.reached().await;
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(4)).await;
+            tokio::time::resume();
+            held
+        }
+    );
+    let (failed_status, _) = control_body(failed).await;
     assert_eq!(failed_status, StatusCode::SERVICE_UNAVAILABLE);
+    // The request is over and its settlement has written nothing yet.
+    let (_, settlement) =
+        fixture_preparation_receipt(&route.incarnation_id, &staged.staged_incarnation_id)
+            .expect("the timed-out request's settlement outlives it");
     assert_eq!(
         fixture
             .state
@@ -3313,7 +3321,17 @@ async fn a_timed_out_settlement_finishes_detached_and_replays_durably() {
         route.incarnation_id
     );
 
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(held.is_held(), "the settlement was pending for that read");
+    held.release();
+    // Join the detached task itself, before any retry exists. The bound is a
+    // hang guard, not a latency budget.
+    settlement
+        .fixture_join_before(tokio::time::Instant::now() + Duration::from_secs(60))
+        .await;
+    assert!(
+        settlement.fixture_original_closed(),
+        "the detached settlement ends with a durable outcome"
+    );
     let committed_before_retry = fixture
         .state
         .store
