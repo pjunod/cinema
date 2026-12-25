@@ -18,8 +18,10 @@ died with its registers, then every other thread.
 
 Each frame ends with how it was found. `cfi` is exact. `stack-top`,
 `frame-pointer` and `scan` are guesses, made where a function has no frame
-information. A name of `??` with a module and offset is a private function of a
-stripped library: look the offset up in that library's debug symbols.
+information, and `cfi after a guess` is only as good as the guess above it. A
+thread's last line says whether the whole stack was read. A name of `??` with a
+module and offset has no symbol there, as a private function of a stripped
+library: look the offset up in that library's debug symbols.
 
 Test builds carry no debug information (`profile.test` in `Cargo.toml`), so a
 frame is a function name without a file and line. That includes SQLite's C

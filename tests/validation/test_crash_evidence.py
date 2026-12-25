@@ -182,10 +182,11 @@ class CrashEvidenceTests(unittest.TestCase):
         died, *others = output.getvalue().split("\nthread ")[1:]
         self.assertIn("(the one that died)", died)
         frames = re.findall(r"^  #\d+ .*", died, re.M)
-        self.assertFalse([frame for frame in frames if "[cfi" not in frame and "[registers" not in frame], frames)
+        self.assertFalse([frame for frame in frames if "[cfi," not in frame and "[registers" not in frame], frames)
         chain = [name for frame in frames for name in re.findall(r" (\w+)\+0x", frame)]
         ours = [name for name in chain if name in CRASH_C]
         self.assertEqual(ours, ["fault", "in_handler", "raise", "send_signal", "worker"], died)
+        self.assertIn("end: the outermost frame", died)
         self.assertTrue(any("other_thread" in other for other in others), output.getvalue())
 
 
@@ -236,6 +237,41 @@ class CoreUnwindTests(unittest.TestCase):
         for rip, cfa in ((0x1020, 0x7008), (0x102B, 0x7010)):
             registers[cu.RIP] = rip
             self.assertEqual(cu.evaluate(expression, registers, None), cfa)
+
+    def core(self, files, code=((0x1000, 0x2000),)):
+        core = cu.Core.__new__(cu.Core)
+        core.files, core.code, core.modules, core.missing, core.loads = files, list(code), [], [], []
+        return core
+
+    def library(self):
+        """A shared object with one executable segment: file offset and address 0x1000."""
+        header = cu.ELF_HEADER.pack(b"\x7fELF\x02\x01\x01" + b"\0" * 9, 3, cu.EM_X86_64, 1, 0, 64, 0, 0, 64, 56, 2, 64, 0, 0)
+        loads = [cu.PROGRAM_HEADER.pack(cu.PT_LOAD, flags, at, at, at, 0x1000, 0x1000, 0x1000)
+                 for flags, at in ((4, 0), (5, 0x1000))]
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name, "lib.so")
+        path.write_bytes((header + b"".join(loads)).ljust(0x2000, b"\0"))
+        return str(path)
+
+    def test_a_library_that_is_also_mapped_as_data_keeps_its_load_address(self):
+        # Rust's own backtrace printer maps each library whole, usually below the running copy.
+        name = self.library()
+        core = self.core([(0x10000, 0x12000, 0, name), (0x50000, 0x51000, 0, name), (0x51000, 0x52000, 0x1000, name)],
+                         code=[(0x51000, 0x52000)])
+        core.load_modules(None)
+        self.assertEqual([module.bias for module in core.modules], [0x50000], core.missing)
+
+    def test_frames_below_a_guess_are_not_called_exact(self):
+        core = self.core([])
+        steps = iter([([0] * 16 + [2], "scan", False), ([0] * 16 + [3], "cfi", False), None])
+        with mock.patch.object(core, "step", side_effect=lambda *_: next(steps)):
+            rows = list(core.frames(dict.fromkeys(cu.USER_REGISTERS, 1)))
+        self.assertEqual([row[2] for row in rows[:3]], ["registers", "scan", "cfi after a guess"])
+        self.assertIn("not the whole stack", rows[-1][2])
+
+    def test_a_stack_word_that_is_no_code_address_is_not_printed(self):
+        self.assertNotIn("73337263", self.core([]).line(2, (0x2121777073337263, 0x7000, "scan", False)))
 
     def test_signed_and_unsigned_leb128(self):
         self.assertEqual(cu.Reader(b"\xe5\x8e\x26").uleb(), 624485)

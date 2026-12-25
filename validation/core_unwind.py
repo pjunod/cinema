@@ -4,11 +4,13 @@
 
 The CI image has no debugger and its VMs cannot download one, so this reads
 what a debugger would: registers and memory from the core, call frame
-information (`.eh_frame`) and symbols from the program files on disk. It prints
-registers and addresses, never memory: a core holds the job's environment.
+information (`.eh_frame`) and symbols from the program files on disk. Of the
+core's contents it prints registers and code addresses only, because a core
+holds the job's environment.
 
 Every frame says how it was found: `cfi` is exact, `frame-pointer`, `stack-top`
-and `scan` are guesses made where a function has no frame information. Each
+and `scan` are guesses made where a function has no frame information, and
+`cfi after a guess` is only as good as the guess above it. Each
 frame keeps its module and offset, so any symbolizer can check it later.
 docs/ci/TEST-CRASH-EVIDENCE.md is the guide.
 """
@@ -31,6 +33,8 @@ SYMBOL = struct.Struct("<IBBHQQ")
 NOTE_HEADER = struct.Struct("<III")
 ET_CORE, EM_X86_64 = 4, 62
 PT_LOAD, PT_NOTE, PT_GNU_EH_FRAME = 1, 4, 0x6474E550
+# The signals whose siginfo carries the address at fault: SIGILL, SIGBUS, SIGFPE, SIGSEGV.
+FAULTS, SI_KERNEL = (4, 7, 8, 11), 128
 NT_PRSTATUS, NT_AUXV, NT_SIGINFO, NT_FILE = 1, 6, 0x53494749, 0x46494C45
 AT_ENTRY, AT_SYSINFO_EHDR = 9, 33
 MAX_NOTES_BYTES = 64 << 20
@@ -134,16 +138,23 @@ class Reader:
 class Module:
     """One mapped program file: its frame information and symbols, by its own addresses."""
 
-    def __init__(self, name, data, start, offset=0):
+    def __init__(self, name, data):
         self.name, self.data = name, data
         header = ELF_HEADER.unpack_from(data)
         if header[0][:6] != b"\x7fELF\x02\x01" or header[2] != EM_X86_64:
             raise ValueError("not an x86-64 ELF file")
         self.header, self.segments = header, program_headers(data, header)
         self.loads = [row for row in self.segments if row[0] == PT_LOAD]
-        self.bias = next(start - (row[3] & -PAGE) for row in self.loads if row[2] & -PAGE == offset)
+        self.bias = 0
         self._symbols = None
         self.frames = {}
+
+    def biases(self, start, offset):
+        """The load addresses that a mapping of this file at `start` from `offset` can stand for."""
+        return [start - (row[3] & -PAGE) for row in self.loads if row[2] & -PAGE == offset]
+
+    def code(self):
+        return next((row[3] for row in self.loads if row[1] & 1), None)
 
     def file_offset(self, address):
         for _kind, _flags, offset, virtual, _physical, size, _memory, _align in self.loads:
@@ -171,7 +182,7 @@ class Module:
                 rows = bytes(self.data[section[4]:section[4] + section[5] // SYMBOL.size * SYMBOL.size])
                 for name, info, _other, index, value, length in SYMBOL.iter_unpack(rows):
                     if info & 0xF in (2, 10) and index:  # STT_FUNC, STT_GNU_IFUNC
-                        found.setdefault(value, (length, strings + name))
+                        found[value] = max(found.get(value, (-1, 0)), (length, strings + name))
             self._symbols = sorted((value, *rest) for value, rest in found.items())
         return self._symbols
 
@@ -179,11 +190,12 @@ class Module:
         """`name+offset` of the function that holds `address`, or None."""
         rows = self.symbols()
         index = bisect_right(rows, address, key=lambda row: row[0]) - 1
-        if index < 0:
+        # A label inside a function can stand between it and the address.
+        held = next((row for row in reversed(rows[max(0, index - 15):index + 1])
+                     if address < row[0] + max(row[1], 1)), None)
+        if held is None:
             return None
-        value, length, name = rows[index]
-        if address >= value + max(length, 1):
-            return None
+        value, _length, name = held
         end = self.data.find(b"\0", name)
         return f"{os.fsdecode(bytes(self.data[name:end]))}+{address - value:#x}"
 
@@ -396,8 +408,10 @@ class Core:
         header = ELF_HEADER.unpack_from(self.data)
         if header[2] != EM_X86_64:
             raise ValueError("not an x86-64 core file")
-        self.loads = sorted((row[3], row[5], row[2]) for row in program_headers(self.data, header)
-                            if row[0] == PT_LOAD and row[5])
+        headers = [row for row in program_headers(self.data, header) if row[0] == PT_LOAD]
+        self.code = [(row[3], row[3] + row[6]) for row in headers if row[1] & 1]
+        self.truncated = any(row[2] + row[5] > len(self.data) for row in headers)
+        self.loads = sorted((row[3], row[5], row[2]) for row in headers if row[5])
         self.threads, self.fault, self.modules, self.missing = [], None, [], []
         files, extra = [], {}
         for kind, body in found:
@@ -415,27 +429,42 @@ class Core:
         self.load_modules(extra.get(AT_SYSINFO_EHDR))
 
     def load_modules(self, vdso):
-        first = {}
-        for start, _last, offset, name in files_in_order(self.files):
-            first.setdefault(name, (start, offset))
-        for name, (start, offset) in first.items():
+        mapped = {}
+        for start, _last, offset, name in self.files:
+            mapped.setdefault(name, []).append((start, offset))
+        for name, places in mapped.items():
             try:
                 with open(name, "rb") as file:
                     data = mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ)
                 if data[:4] != b"\x7fELF":
                     continue
-                if offset == 0:
-                    page = self.read(start, PAGE)
-                    if page and data[:len(page)] != page:
-                        raise ValueError("the file changed since the crash")
-                self.modules.append(Module(name, data, start, offset))
-            except (OSError, ValueError, StopIteration, struct.error) as error:
-                self.missing.append(f"{name}: {error or type(error).__name__}")
+                module = Module(name, data)
+                if module.code() is None:
+                    continue
+                # A file can also be mapped as plain data, as Rust's backtrace
+                # printer maps every library: the load address is the one that
+                # puts the file's code where the program had code.
+                bias = next((bias for start, offset in places for bias in module.biases(start, offset)
+                             if self.runs(bias + module.code())), None)
+                if bias is None:
+                    raise ValueError("mapped, but not as a program")
+                module.bias = bias
+                page = self.read(next(start for start, offset in places if bias in module.biases(start, offset)), PAGE)
+                if page.startswith(b"\x7fELF") and data[:len(page)] != page:
+                    raise ValueError("the file changed since the crash")
+                self.modules.append(module)
+            except (OSError, ValueError, struct.error) as error:
+                self.missing.append(f"{name}: {error}")
         if vdso:
             image = next((bytes(self.data[offset:offset + size]) for start, size, offset in self.loads
                           if start == vdso), None)
             if image:
-                self.modules.append(Module("[vdso]", image, vdso))
+                module = Module("[vdso]", image)
+                module.bias = module.biases(vdso, 0)[0]
+                self.modules.append(module)
+
+    def runs(self, address):
+        return any(first <= address < last for first, last in self.code)
 
     def read(self, address, count):
         """Up to `count` bytes that the core holds at `address`."""
@@ -458,7 +487,7 @@ class Core:
                 return module
         return None
 
-    def step(self, registers, exact):
+    def step(self, registers, exact, guessed=False):
         """(caller's registers, how they were found, whether this is a signal frame), or None at the end."""
         pc = registers[RIP]
         address = pc if exact else pc - 1
@@ -467,7 +496,10 @@ class Core:
             try:
                 row = module.row(address - module.bias)
                 if row and row[0] is not None:
-                    return self.apply(row, registers)
+                    found = self.apply(row, registers)
+                    # Below a guess, a row can be the wrong one: believe it only if it leads to code.
+                    if not guessed or found is None or self.module(found[0][RIP] - 1):
+                        return found
             except (ValueError, struct.error, IndexError, KeyError, TypeError):
                 pass
         return self.guess(registers, jumped=exact and module is None)
@@ -520,18 +552,34 @@ class Core:
         return None
 
     def frames(self, registers, limit=MAX_FRAMES):
-        """(address, stack pointer, how the frame was found, whether the address is exact) of each frame."""
+        """(address, stack pointer, how the frame was found, whether the address is exact) of each frame.
+
+        Then a last row, whose address is None and whose third field says why the thread ends there.
+        """
         current = [registers[name] for name in DWARF_REGISTERS]
-        how, exact = "registers", True
+        how, exact, guessed = "registers", True, False
         for _ in range(limit):
             yield current[RIP], current[RSP], how, exact
-            found = self.step(current, exact)
+            found = self.step(current, exact, guessed)
             if found is None or not found[0][RIP]:
+                module = self.module(current[RIP] if exact else current[RIP] - 1)
+                complete = module and not guessed and self.read(current[RSP], 8)
+                yield None, None, "the outermost frame" if complete else "no caller found: this is not the whole stack", True
                 return
             current, how, exact = found
+            if how != "cfi":
+                guessed = True
+            elif guessed:
+                how = "cfi after a guess"
+        yield None, None, f"stopped at {limit} frames: this is not the whole stack", True
 
     def line(self, number, frame):
         address, stack, how, exact = frame
+        if address is None:
+            return f"  end: {how}"
+        if how != "registers" and address >= PAGE and not any(row[0] <= address < row[1] for row in self.files) \
+                and self.module(address - 1) is None:
+            return f"  #{number:<3} an address outside every program file  [{how}, sp {stack:#x}]"  # it may be data
         return f"  #{number:<3} {address:#018x} {self.describe(address, exact)}  [{how}, sp {stack:#x}]"
 
     def describe(self, address, exact):
@@ -547,19 +595,21 @@ class Core:
         return f"{name or '??'} ({os.path.basename(module.name)}+{inside:#x})"
 
 
-def files_in_order(files):
-    return sorted(files, key=lambda row: (row[3], row[2], row[0]))
-
-
 def report(path):
+    """The report in parts, so that a reader stopped at its time limit has shown the threads it finished."""
     core = Core(path)
     lines = []
     if core.fault:
         number, code, address = core.fault
-        lines.append(f"signal {number}, code {code}, fault address {address:#x}")
+        # Any other signal's siginfo has the sender's process there.
+        where = f", fault address {address:#x}" if number in FAULTS and 0 < code < SI_KERNEL else ""
+        lines.append(f"signal {number}, code {code}{where}")
+    if core.truncated:
+        lines.append("the core file is cut short: memory is missing")
     lines += [f"no symbols: {reason}" for reason in core.missing]
     for index, (thread, registers) in enumerate(core.threads):
-        lines += ["", f"thread {thread}" + (" (the one that died)" if index == 0 else "")]
+        yield demangle("\n".join(lines) + "\n")
+        lines = ["", f"thread {thread}" + (" (the one that died)" if index == 0 else "")]
         if index == 0:
             for start in range(0, len(USER_REGISTERS), 4):
                 lines.append("  " + "  ".join(f"{name:>8} {registers[name]:#018x}"
@@ -576,7 +626,7 @@ def report(path):
             lines += [core.line(*each) for each in last]
         except Exception as error:  # noqa: BLE001 - one unreadable thread must not hide the others
             lines.append(f"  could not unwind further: {type(error).__name__}: {error}")
-    return demangle("\n".join(lines) + "\n")
+    yield demangle("\n".join(lines) + "\n")
 
 
 def demangle(text):
@@ -591,4 +641,5 @@ def demangle(text):
 
 
 if __name__ == "__main__":
-    sys.stdout.write(report(sys.argv[1]))
+    for part in report(sys.argv[1]):
+        print(part, end="", flush=True)
