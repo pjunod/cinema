@@ -3098,6 +3098,12 @@ async fn sharing_receiver_consumes_the_range_copy_start_the_source_published() {
     .await;
     assert!(renewed_since(before), "a playlist fetch renews the copy");
     let playlist = String::from_utf8(playlist.to_vec()).expect("playlist text");
+    // The receiver reads every playlist through this check before it relays it.
+    let resource = plurx_core::sharing_resources::SharingHlsResource::parse("index.m3u8")
+        .expect("media playlist");
+    plurx_core::sharing_resources::validate_sharing_playlist(&resource, playlist.as_bytes())
+        .expect("the receiver relays a playlist that names its picture lead");
+    assert!(playlist.contains("\n#PLURX-PICTURE-LEAD-MS:"), "{playlist}");
     let init = playlist
         .lines()
         .find_map(|line| line.strip_prefix("#EXT-X-MAP:URI=\""))
@@ -3158,6 +3164,10 @@ async fn sharing_receiver_consumes_the_range_copy_start_the_source_published() {
     // Apple and Android `bindInitial`): B's session, control and lease.
     assert!(!public.vod);
     assert!(public.media_origin_ms.is_some());
+    assert_eq!(
+        public.media_origin_ms, response.media_origin_ms,
+        "B forwards the first picture's film time as the Source named it"
+    );
     assert_eq!(public.session_id, receiver_session.to_string());
     let control = public.control.expect("B control bootstrap");
     assert_eq!(

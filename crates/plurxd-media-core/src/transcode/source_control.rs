@@ -579,8 +579,9 @@ impl SourceGrowingBacking {
         let files = self.production.files.lock().await;
         let range = crate::copyrange::ProducedRange::of(&files)
             .ok_or_else(|| growing_refused("origin", None))?;
-        let (start, end) = super::status::growing_range_bounds(Some(range))
-            .map_err(|_| growing_refused("range_bounds", None))?;
+        let (start, end) =
+            super::status::growing_range_bounds(Some(range), self.production.picture_lead_ms())
+                .map_err(|_| growing_refused("range_bounds", None))?;
         if target < start
             || target > end
             || (target == end && control.snapshot.seek_target_ms.is_some())

@@ -141,6 +141,9 @@ pub(crate) enum CopyMuxEvent {
         av_start: (u64, u32),
         /// How long after `av_start` the first picture is shown.
         picture_lead_ms: i64,
+        /// The same past the video track's own first decode time: what a
+        /// playlist that carries the video alone names.
+        video_lead_ms: i64,
     },
     Segment(ObservedCopySegment),
 }
@@ -877,6 +880,12 @@ impl ObservedCopyMux {
                         composition_offset,
                         timescale,
                         av_start,
+                    )?,
+                    video_lead_ms: super::census::picture_lead_ms(
+                        av_dts,
+                        composition_offset,
+                        timescale,
+                        (av_dts, timescale),
                     )?,
                 });
             }

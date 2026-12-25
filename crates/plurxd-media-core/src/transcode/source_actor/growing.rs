@@ -133,6 +133,11 @@ impl SourceCopyProductionFixture {
         (files.media_origin_ms(), (produced * 1000.0).round() as i64)
     }
 
+    /// How long after its origin the range's first picture is shown.
+    pub fn picture_lead_ms(&self) -> i64 {
+        self.0.picture_lead_ms()
+    }
+
     pub async fn wait_eligible(
         &self,
         requested_ms: i64,
@@ -303,7 +308,15 @@ impl SourceViewerActor {
                     .await
                     .split_playlist(role)
                     .ok_or(ended)?;
-                SourceResourcePayload::Playlist(playlist)
+                // hls.js takes its zero from the video rendition and places
+                // the audio against it.
+                SourceResourcePayload::Playlist(match role {
+                    SharingHlsRole::Video => crate::transcode::with_picture_lead(
+                        playlist,
+                        backing.production.video_lead_ms(),
+                    ),
+                    SharingHlsRole::Audio => playlist,
+                })
             }
             SharingHlsResourceKind::ChildInit { role } => {
                 let init = verifies(role).ok_or(unsupported)?;
@@ -327,7 +340,11 @@ impl SourceViewerActor {
                 if split.is_some() {
                     return Err(unsupported);
                 }
-                SourceResourcePayload::Playlist(backing.production.files.lock().await.playlist())
+                let playlist = backing.production.files.lock().await.playlist();
+                SourceResourcePayload::Playlist(crate::transcode::with_picture_lead(
+                    playlist,
+                    backing.production.picture_lead_ms(),
+                ))
             }
             SharingHlsResourceKind::Init
             | SharingHlsResourceKind::MediaSegment
@@ -1209,6 +1226,9 @@ impl TranscodeManager {
                     );
                     SourceWorkerError::copy_failure(&error)
                 })?;
+            // The range is measured from its earliest decode time; the session
+            // reports the first picture, as every copy session does.
+            let origin = origin + actual.production.picture_lead_ms();
             let split = actual.production.files.lock().await.seal_split();
             startup_stage = "growing.source_height";
             // A recipe naming a scan writes it into every relayed pair (a

@@ -398,7 +398,10 @@ impl SourceGrowingBacking {
             .ok_or(SourceWorkerError::Unavailable)?;
         let facts = plurx_core::fmp4::copy_video_sample_entry_facts(&init)
             .map_err(|_| SourceWorkerError::Unavailable)?;
-        let (start, end) = growing_range_bounds(crate::copyrange::ProducedRange::of(&files))?;
+        let (start, end) = growing_range_bounds(
+            crate::copyrange::ProducedRange::of(&files),
+            self.production.picture_lead_ms(),
+        )?;
         let bytes = files
             .segments()
             .iter()
@@ -498,14 +501,22 @@ impl SourceGrowingBacking {
 }
 
 /// The produced range a viewer may be inside, from the range's one
-/// produced-end figure ([`crate::copyrange::ProducedRange`]), so Status,
-/// control and Start never disagree about where production stands.
+/// produced-end figure ([`crate::copyrange::ProducedRange`]), so Status and
+/// control never disagree about where production stands. That figure, which
+/// Start waits on, is decode time. A viewer's position is presentation time:
+/// the last produced picture leaves the screen `picture_lead_ms` after it.
 #[cfg(unix)]
 pub(super) fn growing_range_bounds(
     range: Option<crate::copyrange::ProducedRange>,
+    picture_lead_ms: i64,
 ) -> Result<(i64, i64), SourceWorkerError> {
+    const MAX_SAFE: i64 = 9_007_199_254_740_991;
     range
         .and_then(|range| range.bounds_ms())
+        .and_then(|(start, end)| {
+            let shown = end.checked_add(picture_lead_ms)?;
+            (shown <= MAX_SAFE).then_some((start, shown))
+        })
         .ok_or(SourceWorkerError::Unavailable)
 }
 
@@ -523,16 +534,27 @@ mod growing_status_tests {
     #[test]
     fn growing_bounds_preserve_signed_origin_and_reject_overflow() {
         assert_eq!(
-            growing_range_bounds(range(-83, 1_000.0)).expect("negative preroll origin"),
+            growing_range_bounds(range(-83, 1_000.0), 0).expect("negative preroll origin"),
             (0, 917)
         );
         assert_eq!(
-            growing_range_bounds(range(5_400_000, 16_000.0)).expect("ninety-minute bounded range"),
+            growing_range_bounds(range(5_400_000, 16_000.0), 0)
+                .expect("ninety-minute bounded range"),
             (5_400_000, 5_416_000)
         );
-        assert!(growing_range_bounds(range(9_007_199_254_740_991, 1.0)).is_err());
-        assert!(growing_range_bounds(range(0, f64::INFINITY)).is_err());
-        assert!(growing_range_bounds(range(0, -1.0)).is_err());
-        assert!(growing_range_bounds(None).is_err());
+        assert!(growing_range_bounds(range(9_007_199_254_740_991, 1.0), 0).is_err());
+        assert!(growing_range_bounds(range(0, f64::INFINITY), 0).is_err());
+        assert!(growing_range_bounds(range(0, -1.0), 0).is_err());
+        assert!(growing_range_bounds(None, 0).is_err());
+        assert!(growing_range_bounds(range(9_007_199_254_740_990, 1.0), 1).is_err());
+    }
+    /// A player that has shown the last picture stands the picture lead past
+    /// the produced decode time, and control must still accept it there.
+    #[test]
+    fn growing_bounds_reach_the_last_pictures_end() {
+        assert_eq!(
+            growing_range_bounds(range(900, 3_000.0), 105).expect("a resumed range"),
+            (900, 4_005)
+        );
     }
 }

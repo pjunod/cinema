@@ -983,6 +983,28 @@ async fn actual_nonowner_forwarding(
             String::from_utf8_lossy(&playlist)
         );
         assert!(playlist.starts_with(b"#EXTM3U"));
+        if matches!(mode, SourceFixtureMode::RangeCopy) {
+            // The ingress is not the owner: the origin and the comment that
+            // corrects it for hls.js arrive as the owner's copy has them.
+            let production = owned
+                .actor
+                .growing_fixture()
+                .expect("the owner's growing copy")
+                .production();
+            let lead = production.picture_lead_ms();
+            assert!(lead > 0, "the fixture reorders its pictures");
+            let range_origin = production.origin_and_produced_ms().await.0;
+            assert_eq!(
+                decoded.response().media_origin_ms,
+                range_origin.map(|origin| origin + lead),
+                "the forwarded Start names the first picture's film time"
+            );
+            let playlist = String::from_utf8_lossy(&playlist);
+            assert!(
+                playlist.contains(&format!("\n#PLURX-PICTURE-LEAD-MS:{lead}\n")),
+                "{playlist}"
+            );
+        }
         recipe.as_object_mut().expect("object").remove("resource");
     }
     let natural_ack = scenario == ForwardingScenario::OwnerRestartNaturalAck;

@@ -66,10 +66,11 @@ impl CopyClockCensus {
             (0, 1),
         )
     }
-    /// A range's media origin: the film time a player puts at its own time
-    /// zero. A player places the first fragment's earliest decode time, over
+    /// A range's media origin: the film time hls.js puts at its own time
+    /// zero. It places the first fragment's earliest decode time, over
     /// all of its tracks, at the playlist's start (hls.js 1.6 sets `initPTS`
-    /// from it), and the playback output keeps the source's clock, so a
+    /// from it); a native player puts the first picture there instead,
+    /// [`picture_lead_ms`] later, and the playback output keeps the source's clock, so a
     /// seeked range's first fragment begins at its landing, not at zero. The
     /// origin is therefore the film time of that earliest decode time,
     /// `av_start` (ticks, in that track's timescale), not of decode time

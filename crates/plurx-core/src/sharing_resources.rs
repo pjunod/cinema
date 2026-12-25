@@ -835,6 +835,7 @@ mod tests {
         for (uri, playlist) in [
             ("master.m3u8", "#EXTM3U\n#EXT-X-VERSION:10\n#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"Français, SDH\",LANGUAGE=\"fr\",DEFAULT=NO,AUTOSELECT=YES,FORCED=NO,URI=\"subs/2/index.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,AVERAGE-BANDWIDTH=800000,CODECS=\"hvc1.2.4.L153.B0,mp4a.40.2\",SUPPLEMENTAL-CODECS=\"dvh1.08.06/db4h\",CLOSED-CAPTIONS=NONE,SUBTITLES=\"subs\"\nindex.m3u8\n"),
             ("index.m3u8", "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-MAP:URI=\"init-e2.mp4\"\n#EXT-X-START:TIME-OFFSET=0\n#EXTINF:6.0,\nseg00000.m4s\n#EXT-X-ENDLIST\n"),
+            ("index.m3u8", "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#PLURX-PICTURE-LEAD-MS:105\n#EXTINF:6.0,\nseg00000.m4s\n"),
             ("video.m3u8", "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXTINF:6.0,\nseg00000.ts\n"),
             ("subs/2/index.m3u8", "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:6.0,\nseg00000.vtt\n#EXT-X-ENDLIST\n"),
         ] {

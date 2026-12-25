@@ -107,7 +107,7 @@ mod landing_failure_tests {
 }
 
 /// What a range has produced, on the film's timeline: its origin (the film
-/// time a player puts at its own time zero, [`super::CopyClockCensus::range_origin_ms`])
+/// time of its earliest decode time, [`super::CopyClockCensus::range_origin_ms`])
 /// and the media committed after it. A seeked range's origin is its landing.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ProducedRange {
@@ -447,6 +447,8 @@ pub(crate) struct CopyRangeProduction {
     output_zero: std::sync::OnceLock<(u64, u32)>,
     /// How long after that start the first picture is shown, set with it.
     picture_lead_ms: std::sync::OnceLock<i64>,
+    /// How long after the video track's own start that is, set with it.
+    video_lead_ms: std::sync::OnceLock<i64>,
     /// The most this copy was charged. The mux owns the charge and the
     /// local generation retains it through physical settlement. The
     /// production itself only reads the peak.
@@ -527,6 +529,7 @@ impl CopyRangeProduction {
             wanted_ms: initial_anchor_ms,
             output_zero: std::sync::OnceLock::new(),
             picture_lead_ms: std::sync::OnceLock::new(),
+            video_lead_ms: std::sync::OnceLock::new(),
             bank: AsyncMutex::new(ReadBank {
                 rule,
                 startup_protected: false,
@@ -696,6 +699,11 @@ impl CopyRangeProduction {
     pub(crate) fn picture_lead_ms(&self) -> i64 {
         self.picture_lead_ms.get().copied().unwrap_or(0)
     }
+    /// [`Self::picture_lead_ms`] on a split session's video rendition, whose
+    /// media begins with the video's own first decode time.
+    pub(crate) fn video_lead_ms(&self) -> i64 {
+        self.video_lead_ms.get().copied().unwrap_or(0)
+    }
     pub(crate) fn is_live(&self) -> bool {
         !self.stop.is_cancelled() && self.failed().is_none()
     }
@@ -861,6 +869,7 @@ impl CopyRangeProduction {
                     timescale,
                     av_start,
                     picture_lead_ms,
+                    video_lead_ms,
                 } => {
                     census.verify_seek_landing(first_packet, self.wanted_ms)?;
                     files.set_origin(census.range_origin_ms(
@@ -872,6 +881,7 @@ impl CopyRangeProduction {
                     )?)?;
                     if self.output_zero.set(av_start).is_err()
                         || self.picture_lead_ms.set(picture_lead_ms).is_err()
+                        || self.video_lead_ms.set(video_lead_ms).is_err()
                     {
                         return Err("copy_init_contract_changed".into());
                     }

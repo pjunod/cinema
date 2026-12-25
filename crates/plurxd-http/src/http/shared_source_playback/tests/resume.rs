@@ -4,16 +4,26 @@ use super::*;
 use serde_json::json;
 use std::time::{Duration, Instant};
 
-/// What one resumed Start of the range fixture produced, read once its copy
-/// finished. The fixture is a 4 s title with a keyframe every second.
+/// What one Start of a range fixture produced, read once its copy finished.
+/// The generated fixtures are 4 s titles with a keyframe every second; the
+/// `closed-gop` one is 12 s with a keyframe every 1.75 s.
 #[derive(Debug)]
 struct Resumed {
     /// `media_origin_ms` as the Start response declared it.
     declared_origin_ms: i64,
     /// The origin the range itself holds.
     range_origin_ms: i64,
-    /// The first served sample's decode time on its own track's clock.
+    /// The first served fragment's earliest decode time over its tracks, in
+    /// the playlist that carries the picture: hls.js's zero.
     first_decode_ms: i64,
+    /// The first served picture's presentation time on the same clock:
+    /// AVPlayer's and Media3's zero.
+    first_picture_ms: i64,
+    /// The film time of the title's keyframe the Start lands on, read from
+    /// the title itself.
+    landing_ms: i64,
+    /// The media playlist's `#PLURX-PICTURE-LEAD-MS`, zero without one.
+    lead_ms: i64,
     /// The committed segments' durations, summed.
     produced_ms: i64,
     /// The produced end the read bank and the stall judgement read.
@@ -27,8 +37,8 @@ struct Resumed {
 /// Start the range fixture at `start_seconds` as a receiver does, wait for
 /// its copy to finish, and read where the range sits. `Err` is a refused
 /// Start, with its status and body.
-async fn resumed(start_seconds: f64) -> Result<Resumed, String> {
-    let mut fixture = real_source_start_fixture_with(SourceFixtureMode::RangeCopy, None).await;
+async fn resumed(mode: SourceFixtureMode, start_seconds: f64) -> Result<Resumed, String> {
+    let mut fixture = real_source_start_fixture_with(mode, None).await;
     fixture.keep_fixture_membership_stable().await;
     let mut recipe: Value = serde_json::from_slice(&fixture.request).expect("recipe");
     recipe["session"]["start"] = json!(start_seconds);
@@ -102,11 +112,24 @@ async fn resumed(start_seconds: f64) -> Result<Resumed, String> {
             let (origin, produced) = production.origin_and_produced_ms().await;
             (origin.expect("an origin"), produced)
         };
-        // The first sample a player is served: its decode time is where the
-        // playlist's own clock begins.
-        let (playlist, text) =
-            actual_range_resource(address, &operation, &fixture, &recipe, "index.m3u8").await;
-        let text = String::from_utf8(text.to_vec()).expect("playlist text");
+        // The playlist that carries the picture: a split session's is its
+        // master's video rendition.
+        let (mut playlist, text) = {
+            let uri = recipe["resource"].as_str().expect("playlist").to_owned();
+            actual_range_resource(address, &operation, &fixture, &recipe, &uri).await
+        };
+        let mut text = String::from_utf8(text.to_vec()).expect("playlist text");
+        if text.contains("#EXT-X-STREAM-INF") {
+            let uri = text
+                .lines()
+                .find(|line| line.starts_with("video/"))
+                .expect("the split master's video rendition")
+                .to_owned();
+            let (child, bytes) =
+                actual_range_resource(address, &operation, &fixture, &playlist, &uri).await;
+            playlist = child;
+            text = String::from_utf8(bytes.to_vec()).expect("child playlist text");
+        }
         let map = text
             .lines()
             .find_map(|line| line.strip_prefix("#EXT-X-MAP:URI=\""))
@@ -117,6 +140,11 @@ async fn resumed(start_seconds: f64) -> Result<Resumed, String> {
             .skip_while(|line| !line.starts_with("#EXTINF"))
             .nth(1)
             .expect("the playlist names a first segment");
+        // As the web player reads it (`hlsPictureLeadMs`).
+        let lead_ms = text
+            .lines()
+            .find_map(|line| line.strip_prefix("#PLURX-PICTURE-LEAD-MS:"))
+            .map_or(0, |lead| lead.parse().expect("a whole lead"));
         let mut reader = plurx_core::fmp4::FragmentReader::new();
         for uri in [map, first] {
             let (_, bytes) =
@@ -132,23 +160,36 @@ async fn resumed(start_seconds: f64) -> Result<Resumed, String> {
         else {
             panic!("the first segment is a fragment");
         };
-        let video = init.video().expect("video track");
         // Truncated, as the origin's own projection is.
-        let first_decode_ms = i64::try_from(
-            u128::from(
-                fragment
-                    .track(video.id)
-                    .expect("video fragment")
-                    .base_decode_time,
-            ) * 1000
-                / u128::from(video.timescale),
-        )
-        .expect("a decode time in range");
+        let ms = |ticks: i128, timescale: u32| {
+            i64::try_from(ticks * 1000 / i128::from(timescale)).expect("a time in range")
+        };
+        let first_decode_ms = fragment
+            .tracks
+            .iter()
+            .filter(|track| track.samples().next().is_some())
+            .map(|track| {
+                let timescale = init.track(track.track_id).expect("track").timescale;
+                ms(i128::from(track.base_decode_time), timescale)
+            })
+            .min()
+            .expect("a sample in the first fragment");
+        let video = init.video().expect("video track");
+        let picture = fragment.track(video.id).expect("video fragment");
+        let first_picture_ms = ms(
+            i128::from(picture.base_decode_time)
+                + i128::from(picture.samples().next().expect("a picture").cto),
+            video.timescale,
+        );
+        let landing_ms = landing_film_ms(&fixture, start_seconds).await;
         let duration_ms = start.duration_ms.expect("fixture duration");
         Ok(Resumed {
             declared_origin_ms: start.media_origin_ms.expect("signed bounded origin"),
             range_origin_ms,
             first_decode_ms,
+            first_picture_ms,
+            landing_ms,
+            lead_ms,
             produced_ms,
             produced_end_ms: production.produced_end().expect("a produced end"),
             tail: production
@@ -168,6 +209,103 @@ async fn resumed(start_seconds: f64) -> Result<Resumed, String> {
     observed
 }
 
+/// The film time of the last keyframe at or before `start_seconds`, as
+/// ffprobe shows it in the title, from the container's format start.
+async fn landing_film_ms(fixture: &RealSourceStartFixture, start_seconds: f64) -> i64 {
+    let file = fixture
+        .state
+        .store
+        .get_file(1)
+        .await
+        .expect("stored file")
+        .expect("the shared file");
+    let probe = tokio::process::Command::new(crate::ffmpeg::ffprobe_bin())
+        .args(["-v", "error", "-select_streams", "v:0"])
+        .args(["-skip_frame", "nokey"])
+        .args(["-show_entries", "frame=pts_time:format=start_time"])
+        .args(["-of", "json"])
+        .arg(&file.path)
+        .output()
+        .await
+        .expect("actual FFprobe");
+    assert!(probe.status.success());
+    let probe: Value = serde_json::from_slice(&probe.stdout).expect("probe JSON");
+    let seconds = |value: &Value| -> f64 {
+        value
+            .as_str()
+            .expect("a time")
+            .parse()
+            .expect("numeric time")
+    };
+    let zero = seconds(&probe["format"]["start_time"]);
+    let landing = probe["frames"]
+        .as_array()
+        .expect("keyframes")
+        .iter()
+        .map(|frame| seconds(&frame["pts_time"]) - zero)
+        .filter(|film| *film <= start_seconds + 0.001)
+        .fold(f64::NEG_INFINITY, f64::max);
+    (landing * 1000.0).round() as i64
+}
+
+/// What every player needs of a Start: the first picture's film time where
+/// AVPlayer and Media3 put zero, and the comment that takes hls.js, whose
+/// zero is the media's earliest decode time, to the same film time. Whole
+/// milliseconds are cut and rounded separately, hence the 1 ms.
+fn players_agree(resumed: &Resumed) -> Vec<&'static str> {
+    let mut wrong = Vec::new();
+    let near = |a: i64, b: i64| (a - b).abs() <= 1;
+    if !near(resumed.declared_origin_ms, resumed.landing_ms) {
+        wrong.push("AVPlayer and Media3 place their zero at another film time than its picture's");
+    }
+    let hlsjs_origin_ms = resumed.declared_origin_ms - resumed.lead_ms;
+    let picture_at_ms = resumed.first_picture_ms - resumed.first_decode_ms;
+    if !near(hlsjs_origin_ms + picture_at_ms, resumed.landing_ms) {
+        wrong.push("hls.js shows the first picture at another film time than its own");
+    }
+    wrong
+}
+
+/// A B-frame title's first picture is shown after the media's earliest
+/// decode time. Each Start names that picture's film time, and the playlist
+/// carries what hls.js needs to reach it: resumed, from the title's head, and
+/// with sound in its own rendition, where hls.js takes its zero from the
+/// video rendition alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_a_start_names_its_first_picture_to_every_player() {
+    let mut wrong = Vec::new();
+    for (mode, start) in [
+        (SourceFixtureMode::RangeBFrameCopy, 4.0),
+        (SourceFixtureMode::RangeBFrameCopy, 0.0),
+        (SourceFixtureMode::RangeSplitCopy, 2.5),
+    ] {
+        let resumed = Box::pin(resumed(mode, start))
+            .await
+            .unwrap_or_else(|error| panic!("{mode:?} at {start}: {error}"));
+        assert!(
+            resumed.first_picture_ms > resumed.first_decode_ms,
+            "the fixture reorders its pictures: {resumed:?}"
+        );
+        // Sound kept from before the picture begins the range. In a muxed
+        // playlist it is hls.js's zero too; in a split one the video is.
+        let range_lead_ms = resumed.landing_ms - resumed.range_origin_ms;
+        if matches!(mode, SourceFixtureMode::RangeSplitCopy) {
+            assert!(
+                resumed.first_picture_ms - resumed.first_decode_ms + 1 < range_lead_ms,
+                "the split fixture's sound begins before its video: {resumed:?}"
+            );
+        }
+        let mut found = players_agree(&resumed);
+        if resumed.lead_ms == 0 {
+            found.push("the playlist does not name the picture lead");
+        }
+        if !found.is_empty() {
+            wrong.push(format!("{mode:?} at {start}: {found:?}: {resumed:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// The Avatar resume of 2026-11-28 (Start at 17.897 s, segments logged from
 /// `media_start_ms=0`): a copy that seeks to its resume point produces from
 /// its landing keyframe, so the range's origin is that landing on the film's
@@ -178,7 +316,9 @@ async fn resumed(start_seconds: f64) -> Result<Resumed, String> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sharing_source_a_resumed_copy_measures_its_range_from_its_landing() {
     // The keyframe at 1 s is the landing; three seconds of media follow it.
-    let resumed = resumed(1.5).await.expect("a resume the title contains");
+    let resumed = resumed(SourceFixtureMode::RangeCopy, 1.5)
+        .await
+        .expect("a resume the title contains");
     let mut wrong = Vec::new();
     // The landing is the keyframe at or before the resume, never the head.
     // A reordered stream's first decode time leads its picture by its frame
@@ -187,16 +327,14 @@ async fn sharing_source_a_resumed_copy_measures_its_range_from_its_landing() {
     if !landing.contains(&resumed.range_origin_ms) {
         wrong.push("the range's origin is not its landing");
     }
-    if resumed.declared_origin_ms != resumed.range_origin_ms {
-        wrong.push("Start declared another origin than the range holds");
+    // The range measures production from its earliest decode time. The
+    // fixture's container starts at zero, its copy keeps the source's clock
+    // and carries video alone, so that decode time is the film time itself.
+    if resumed.range_origin_ms != resumed.first_decode_ms {
+        wrong.push("the range's origin is not the first served fragment's decode time");
     }
-    // A player puts the first served fragment's earliest decode time at its
-    // own zero, so that is the film time the origin must name. The fixture's
-    // container starts at zero, its copy keeps the source's clock and carries
-    // video alone, so that decode time is the film time itself.
-    if resumed.declared_origin_ms != resumed.first_decode_ms {
-        wrong.push("the origin is not the first served fragment's decode time");
-    }
+    // Start names the first picture instead: a native player's zero.
+    wrong.extend(players_agree(&resumed));
     // Everything after the landing was produced, so the range ends where
     // the film does.
     let film_end = resumed.duration_ms - 200..=resumed.duration_ms;
@@ -219,10 +357,13 @@ async fn sharing_source_a_resumed_copy_measures_its_range_from_its_landing() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sharing_source_a_resume_past_the_titles_middle_starts() {
     // The keyframe at 2 s is the landing; two seconds of media follow it.
-    let resumed = resumed(2.5).await.expect("a resume the title contains");
+    let resumed = resumed(SourceFixtureMode::RangeCopy, 2.5)
+        .await
+        .expect("a resume the title contains");
     assert!(
         (1_800..=2_000).contains(&resumed.range_origin_ms)
-            && resumed.declared_origin_ms == resumed.first_decode_ms,
+            && resumed.range_origin_ms == resumed.first_decode_ms
+            && players_agree(&resumed).is_empty(),
         "{resumed:?}"
     );
 }

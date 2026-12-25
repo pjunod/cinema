@@ -2493,7 +2493,8 @@ The response carries `session_id`, `playlist_url`, `duration_ms`,
   on the keyframe *before* `start_seconds`; an accurate transcode starts at
   the request.
 - hls.js instead calls the earliest packet zero. That is usually sound kept
-  from just before the first picture. The media playlist then carries the
+  from just before the first picture. With sound in its own rendition it is
+  the video rendition's earliest packet. The media playlist then carries the
   difference as a comment, `#PLURX-PICTURE-LEAD-MS:<ms>`, and a client built
   on hls.js subtracts it from `media_origin_ms`. The comment is absent when
   there is no difference, and on a session from 0:00 that FFmpeg muxes, where

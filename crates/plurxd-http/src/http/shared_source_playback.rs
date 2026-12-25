@@ -3437,6 +3437,10 @@ pub(crate) enum SourceFixtureMode {
     /// bounded ranges, so the Source runs its growing copy owner.
     RangeCopy,
     RangeSplitCopy,
+    /// The `closed-gop` media fixture through the same path: a 12 s HEVC
+    /// title with B-frames and AAC sound, a keyframe every 1.75 s. Its first
+    /// picture is shown after the media's earliest decode time.
+    RangeBFrameCopy,
     /// [`Self::RangeCopy`] in Matroska with two embedded SubRip tracks,
     /// started with native subtitles and the first track selected.
     RangeNativeCopy,
@@ -3837,6 +3841,7 @@ async fn build_real_source_start_fixture_with_custody(
         mode,
         SourceFixtureMode::RangeCopy
             | SourceFixtureMode::RangeSplitCopy
+            | SourceFixtureMode::RangeBFrameCopy
             | SourceFixtureMode::RangeNativeCopy
             | SourceFixtureMode::RangeAudioCopy
             | SourceFixtureMode::RangeDolbyVisionConverted
@@ -3854,7 +3859,8 @@ async fn build_real_source_start_fixture_with_custody(
     let audio = match mode {
         SourceFixtureMode::SplitCopy
         | SourceFixtureMode::SplitEncoded
-        | SourceFixtureMode::RangeSplitCopy => Some(("aac", 2)),
+        | SourceFixtureMode::RangeSplitCopy
+        | SourceFixtureMode::RangeBFrameCopy => Some(("aac", 2)),
         SourceFixtureMode::RangeAudioCopy | SourceFixtureMode::RangeWebNativeAudioCopy => {
             Some(("eac3", 6))
         }
@@ -4053,7 +4059,16 @@ async fn build_real_source_start_fixture_with_custody(
         }
         None => {}
     }
-    if let Some((codec, channels)) = audio.filter(|_| !split) {
+    let b_frames = matches!(mode, SourceFixtureMode::RangeBFrameCopy);
+    if b_frames {
+        // Already a scanned remux's shape: HEVC and AAC in Matroska.
+        let title = directory.path().join("closed-gop.mkv");
+        std::fs::copy(plurx_core::testfixtures::source("closed-gop"), &title)
+            .expect("B-frame Source");
+        std::fs::remove_file(&file).expect("generated fixture removed");
+        file = title;
+    }
+    if let Some((codec, channels)) = audio.filter(|_| !split && !b_frames) {
         // A remux's audio beside the video built above, in Matroska.
         let muxed = directory.path().join("remux.mkv");
         let result = tokio::process::Command::new(crate::ffmpeg::ffmpeg_bin())
@@ -4334,6 +4349,15 @@ async fn build_real_source_start_fixture_with_custody(
             )
             .await
             .expect("scanned H.264 profile");
+    }
+    if b_frames {
+        client
+            .execute(
+                "UPDATE files SET video_codec='hevc',video_profile='Main',width=640,height=360,duration_ms=12000 WHERE id=1",
+                hiqlite::params!(),
+            )
+            .await
+            .expect("scanned B-frame HEVC facts");
     }
     if let Some((codec, channels)) = audio {
         // The scan's container and audio facts for the generated remux.
