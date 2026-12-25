@@ -89,7 +89,9 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     // Fresh index files (E-D92D1C5E0C) check their shape and marker: two more.
     // Title logos check their shape and marker: two more.
     // The queue maintenance indexes check their committed statements.
-    ("hiqlite.rs", 127),
+    // `settings_with_prefix` lists the sharing key holder's share records,
+    // which its caller changes and removes: one more.
+    ("hiqlite.rs", 128),
     // Dispatch installation and lost-ack reconciliation share one catalog probe.
     ("hiqlite/dispatch_turns.rs", 1),
     // Two rating-cache reads and three person-owned list membership/page reads.

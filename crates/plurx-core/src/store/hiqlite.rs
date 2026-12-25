@@ -9594,12 +9594,12 @@ impl SettingsStore for HiqliteAuthStore {
         &self,
         prefix: &str,
     ) -> Result<std::collections::BTreeMap<String, String>, StoreError> {
-        // authority: the caller acts on, changes and removes these records.
         let sql = "SELECT key, value FROM settings \
                    WHERE key >= $1 AND key < $1 || char(1114111) ORDER BY key";
         validate_sql(sql)?;
         let rows = self
             .client()
+            // authority: the caller acts on, changes and removes these records.
             .query_consistent_map::<SettingEntryRow, _>(
                 "settings_with_prefix",
                 sql,
