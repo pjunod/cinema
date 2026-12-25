@@ -3791,3 +3791,53 @@ async fn a_lost_film_that_cannot_be_moved_is_read_only_once() {
     assert_eq!(std::fs::read(&source).expect("back"), b"profile seven");
     assert!(!paths.directory.exists());
 }
+
+/// The library shows the original again while its hidden names are looked at:
+/// another node, which does not know yet that it lost its lease, rolled back.
+/// Its user has not deleted it, so the record must not end with them.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_film_that_comes_back_meanwhile_was_not_deleted_by_its_user() {
+    let root = crate::test_tempdir().expect("library");
+    let source = root.path().join("movie.mkv");
+    std::fs::write(&source, b"profile seven").expect("source");
+    let file = media_file(source.clone());
+    let paths = ConversionPaths::for_file(&file).expect("paths");
+    prepare_fresh_directory(&paths, &file)
+        .await
+        .expect("scratch");
+    bind_test_replacement(&paths, &file, b"profile eight", true).await;
+    let settled = |name| paths.directory.join(format!(".plurx-settled-film-{name}"));
+    std::fs::rename(&source, settled("a")).expect("the original");
+    std::fs::rename(&paths.replacement, &source).expect("published");
+    std::fs::hard_link(&source, settled("b")).expect("the converted film");
+
+    let _refused = RefusedExclusiveRenames::below(root.path());
+    let links = LinkingFilesystem::below(root.path());
+    let (path, original, renamed) = (source.clone(), settled("a"), settled("c"));
+    links.meanwhile(0, move || {
+        std::fs::remove_file(&path).expect("taken from the path");
+        std::fs::hard_link(&original, &path).expect("rolled back");
+        // The settling node may look at this name before or after now.
+        std::fs::rename(&original, &renamed).expect("settled anew");
+    });
+    let library = [root.path().to_path_buf()];
+    let lost = LostConversion {
+        file_id: file.id,
+        source_path: &source,
+        library_paths: &library,
+        is_live: false,
+        has_guard: false,
+        away: None,
+    };
+    let loss = CancellationToken::new();
+    settle_lost_conversion(&lost, TEST_NODE_ID, &loss)
+        .await
+        .expect_err("not settled while its names change");
+    assert!(links.happened());
+    settle_lost_conversion(&lost, TEST_NODE_ID, &loss)
+        .await
+        .expect("settled");
+    assert_eq!(std::fs::read(&source).expect("film"), b"profile seven");
+    assert!(!paths.directory.exists());
+}

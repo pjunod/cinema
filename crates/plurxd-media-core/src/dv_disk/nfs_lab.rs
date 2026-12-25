@@ -93,7 +93,13 @@ async fn nfs_client() {
     match order["do"].as_str().expect("action") {
         "create" => {
             let (original, replacement) = test_dv_media();
-            let created = Conversion::create(folder.clone(), true, original, replacement).await;
+            let created = Conversion::create(
+                folder.clone(),
+                order["keep"] != false,
+                original,
+                replacement,
+            )
+            .await;
             let row = json!({
                 "size": created.file.size, "mtime": created.file.mtime, "bytes": created.bytes(),
             });
@@ -125,8 +131,18 @@ async fn nfs_client() {
             }));
         }
         "publish" => {
+            let film = attach(&folder);
+            // As a worker does: where films move by links, nothing deletes an
+            // original, whatever was chosen.
+            if film.manifest().await.keep_original == Some(false) {
+                let moves = how_films_move(&film.file, &loss).await.expect("moves");
+                assert_eq!(moves, FilmMoves::ByLinks);
+                keep_verified_original(&film.file, &loss)
+                    .await
+                    .expect("kept");
+            }
             interrupt(&films, &order, &loss);
-            let result = attach(&folder).publish_until(&loss).await;
+            let result = film.publish_until(&loss).await;
             say(json!({"not_reached": !films.happened(), "result": outcome(result)}));
         }
         // As the worker of the next pass, up to and after its commit.
@@ -140,6 +156,26 @@ async fn nfs_client() {
                 }
             }
             say(json!({"not_reached": !films.happened(), "result": outcome(result)}));
+        }
+        // As a pass does once the film's rows are gone, on a node that did not
+        // convert it.
+        "settle" => {
+            interrupt(&films, &order, &loss);
+            let film = attach(&folder);
+            let lost = LostConversion {
+                file_id: film.file.id,
+                source_path: &film.file.path,
+                library_paths: std::slice::from_ref(&folder),
+                is_live: false,
+                has_guard: false,
+                away: None,
+            };
+            let settled = settle_lost_conversion(&lost, "another node", &loss).await;
+            say(json!({
+                "not_reached": !films.happened(),
+                "settled": settled.is_ok(),
+                "why": settled.err().map(|left| left.why),
+            }));
         }
         "clean" => {
             interrupt(&films, &order, &loss);

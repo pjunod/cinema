@@ -224,6 +224,77 @@ class NfsLabTests(unittest.TestCase):
             with patch.object(LAB, "freed_own_name", return_value=True):
                 LAB.library_name_removed(lab, lambda _: film)
 
+    def removed_film(self, *folders):
+        film = Mock(original="old", replacement="new", folders=Mock(return_value=list(folders)))
+        film.name = "removed"
+        return film
+
+    def files(self, **films):
+        """`path`, `beside` and `hidden` as they are named in a library."""
+        names = {"path": "movie.mkv", "beside": "movie.mkv.p7.orig", "hidden": "s/source.p7.original",
+                 "record": "s/.plurx-move.1", "parked": "s/.plurx-parked-film-1"}
+        return {names[name]: {"sha256": sha256, "inode": sha256} for name, sha256 in films.items()}
+
+    def test_a_stop_is_recognised_by_what_is_on_the_server(self):
+        film = self.removed_film()
+        for files, found in (
+            (self.files(path="old"), set()),
+            (self.files(path="old", record="r"), {"recorded"}),
+            (self.files(path="old", hidden="old", record="r"), {"half moved"}),
+            (self.files(hidden="old", parked="old"), {"away"}),
+            (self.files(hidden="old", record="r"), {"away", "recorded"}),
+            (self.files(path="new", hidden="old"), {"converted"}),
+        ):
+            with self.subTest(files):
+                self.assertEqual(LAB.found_after_stop(film, files), found)
+        kept = [(what, True) for what in ("away", "recorded", "half moved", "converted", "settled", "reported")]
+        seen = dict.fromkeys([*kept, ("away", False), ("half moved", False)], 1)
+        self.assertEqual(LAB.never_stopped_so(seen), [])
+        self.assertEqual(LAB.never_stopped_so(seen | {("recorded", True): 0}), ["recorded, original kept"])
+        self.assertEqual(LAB.never_stopped_so(dict.fromkeys(kept, 1)),
+                         ["away, original discarded", "half moved, original discarded"])
+
+    def test_a_settled_film_is_the_right_one_and_leaves_nothing(self):
+        settled = {"settled": True, "why": None}
+        reported = {"settled": False, "why": "a film is at its path already, and more"}
+        away, old, new = self.files(hidden="old"), self.files(path="old"), self.files(path="new", beside="old")
+        converted = self.files(path="new", hidden="old")
+        for before, answer, after in ((away, settled, old), (old, settled, old), (converted, settled, new),
+                                      (converted, reported, converted)):
+            LAB.check_settled(self.removed_film(), before, answer, after, "a kill")
+        other = {"settled": False, "why": "it cannot be read"}
+        for case, (before, answer, after) in enumerate((
+            (away, settled, new), (away, settled, away), (away, reported, old), (old, settled, new),
+            (converted, settled, old), (converted, settled, converted), (converted, other, converted),
+            (converted, reported, new), (away, settled, old | self.files(parked="new")),
+        )):
+            with self.subTest(case), self.assertRaises(AssertionError):
+                LAB.check_settled(self.removed_film(), before, answer, after, "a kill")
+        with self.assertRaises(AssertionError):
+            LAB.check_settled(self.removed_film("/empty"), away, settled, old, "a kill")
+        # Only a node that did not know of its loss may still publish or go back.
+        for before, after in ((away, new), (converted, old)):
+            LAB.check_settled(self.removed_film(), before, settled, after, "a freeze", unaware=True)
+        with self.assertRaises(AssertionError):
+            LAB.check_settled(self.removed_film(), away, settled, converted, "a freeze", unaware=True)
+
+    def test_two_clients_that_were_never_at_work_at_once_prove_nothing(self):
+        def thaw(reached):
+            old = self.files(path="old")
+            film = self.removed_film()
+            film.folder, film.check, film.files = "/f", Mock(return_value=old), Mock(return_value=old)
+            running = Mock(expect=Mock(return_value={"pid": 1}), read=Mock(return_value=None))
+            settled = {"settled": True, "why": None}
+            second = Mock(do=Mock(return_value=settled))
+            lab = Mock(clients=(Mock(start=Mock(return_value=running)), second))
+            with patch.object(LAB, "interrupted", return_value=(reached, settled)), \
+                    redirect_stdout(io.StringIO()):
+                LAB.removed_and_thawed(lab, lambda _: film, [3, 4])
+
+        thaw(True)
+        with self.assertRaises(LAB.NotProven):
+            thaw(False)
+
     def test_whole_second_timestamps_are_recognised(self):
         def whole_seconds(path):
             facts = stat(path)

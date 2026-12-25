@@ -107,7 +107,7 @@ impl Conversion {
         .await
     }
 
-    async fn manifest(&self) -> ScratchOwner {
+    pub(super) async fn manifest(&self) -> ScratchOwner {
         require_owned_scratch(&self.paths, &self.file, None)
             .await
             .expect("owned scratch")
