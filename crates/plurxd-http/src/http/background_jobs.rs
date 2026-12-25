@@ -147,6 +147,9 @@ fn blocked_reason(facts: &BlockedFacts) -> String {
         "refused" => {
             format!("{node} turned it down twice ({detail}); it waits for another node to take it.")
         }
+        "holder_unreachable" => format!(
+            "It copies artwork that {node} holds, and {node} cannot be reached; it waits for that server."
+        ),
         _ => "It cannot start as things are.".to_owned(),
     }
 }
@@ -182,6 +185,10 @@ fn row_json(row: &JobListRow, now_ms: i64) -> Value {
     value["retry"] = json!(row.retry);
     value["blocked"] = json!(row.blocked.is_some());
     if let Some(facts) = &row.blocked {
+        // The server this row waits for, which the overview counts it under.
+        if facts.code == "holder_unreachable" {
+            value["waits_for_node"] = json!(facts.refused_by);
+        }
         value["reason"] = json!(blocked_reason(facts));
         value["refused_by"] = json!(facts.refused_by);
         value["suggested_node"] = json!(facts.suggested_node);
@@ -441,8 +448,16 @@ pub async fn overview(
     stranded
         .retain(|row| row["blocked"] == true && !blocked_rows.iter().any(|b| b["id"] == row["id"]));
     let stranded_total = i64::try_from(stranded.len()).unwrap_or(i64::MAX);
-    let waiting_on_nodes = waiting_on_nodes(&stranded, &not_serving);
+    let blocked_cut = blocked.total > i64::try_from(blocked.rows.len()).unwrap_or(i64::MAX);
     blocked_rows.extend(stranded);
+    let waiting_on_nodes = waiting_on_nodes(
+        &blocked_rows,
+        &not_serving,
+        roster
+            .as_ref()
+            .map_or(&[], |roster| roster.nodes.as_slice()),
+        blocked_cut,
+    );
     let node_counts = observation
         .nodes
         .iter()
@@ -772,10 +787,11 @@ async fn with_pinned_node(state: &AppState, mut outcome: Value) -> Result<Value,
 /// Queued rows pinned to a node that has stopped taking work (maintenance,
 /// or a learner that is not serving) are blocked: shown with a reason, the
 /// node that holds them up and a node that could take them. A row whose
-/// payload names its node (`node_bound`) cannot run anywhere else, so it is
-/// said to wait for that server, with why the server is not serving, and no
-/// other node is suggested. A node that left is already blocked by the store
-/// (`target_removed`).
+/// payload names its node (`node_bound`) cannot run anywhere else, so no
+/// other node is suggested. When that node takes no work at all the row waits
+/// for it (`waits_for_node`); when the node only does not run that kind of
+/// job, the row says so and waits for nothing. A node that left is already
+/// blocked by the store (`target_removed`).
 fn mark_stranded_pins(rows: &mut [Value], roster: Option<&[ClusterNodeRecord]>) {
     let Some(nodes) = roster else {
         return;
@@ -804,10 +820,17 @@ fn mark_stranded_pins(rows: &mut [Value], roster: Option<&[ClusterNodeRecord]>) 
                         && node_takes_work(other, kind).is_ok()
                 })
                 .map(|other| other.node_id.clone());
+            // Whether the node takes no work at all, or only not this kind.
+            let waits = bound && node_takes_work(node, None).is_err();
             row["blocked"] = json!(true);
-            row["reason"] = json!(if bound {
+            if waits {
+                row["waits_for_node"] = json!(target);
+            }
+            row["reason"] = json!(if waits {
+                format!("It can only run on that server, so it waits for it: {reason}")
+            } else if bound {
                 format!(
-                    "It belongs to one server's own copy of the media, so it waits for that server to serve again: {reason}"
+                    "It can only run on that server, which does not run this kind of job: {reason}"
                 )
             } else {
                 format!(
@@ -820,21 +843,57 @@ fn mark_stranded_pins(rows: &mut [Value], roster: Option<&[ClusterNodeRecord]>) 
     }
 }
 
-/// The node-bound rows among `stranded`, by the server they wait for:
-/// `count` rows, `more` when that server holds more queued rows than were
-/// read, and `reason`, why it is not serving. `not_serving` is each such
-/// node with its reason and whether its sample was cut short.
-fn waiting_on_nodes(stranded: &[Value], not_serving: &[(String, String, bool)]) -> Vec<Value> {
-    not_serving
-        .iter()
-        .filter_map(|(node_id, reason, more)| {
-            let count = stranded
+/// The blocked rows that wait for a server (`waits_for_node`), counted by
+/// that server, so one server that is down or not serving is one thing to
+/// know. `count` is those rows: `bound` of them can only run there, and
+/// `unreachable` of them copy what it holds. `reason` says why they wait, and
+/// `more` that the server may hold more than the rows read (`not_serving`
+/// is each node not taking work, why, and whether its sample was cut short;
+/// `blocked_cut`, whether the store's blocked page was).
+fn waiting_on_nodes(
+    blocked: &[Value],
+    not_serving: &[(String, String, bool)],
+    nodes: &[ClusterNodeRecord],
+    blocked_cut: bool,
+) -> Vec<Value> {
+    let mut waits: Vec<(&str, usize, usize)> = Vec::new();
+    for row in blocked {
+        let Some(node_id) = row["waits_for_node"].as_str() else {
+            continue;
+        };
+        let at = match waits.iter().position(|(id, _, _)| *id == node_id) {
+            Some(at) => at,
+            None => {
+                waits.push((node_id, 0, 0));
+                waits.len() - 1
+            }
+        };
+        if row["node_bound"] == true {
+            waits[at].1 += 1;
+        } else {
+            waits[at].2 += 1;
+        }
+    }
+    waits
+        .into_iter()
+        .map(|(node_id, bound, unreachable)| {
+            let stopped = not_serving.iter().find(|(id, _, _)| id == node_id);
+            let name = nodes
                 .iter()
-                .filter(|row| row["node_bound"] == true && row["refused_by"] == node_id.as_str())
-                .count();
-            (count > 0).then(
-                || json!({"node_id": node_id, "count": count, "more": more, "reason": reason}),
-            )
+                .find(|node| node.node_id == node_id && !node.hostname.is_empty())
+                .map_or(node_id, |node| node.hostname.as_str());
+            let reason = match stopped {
+                Some((_, reason, _)) => reason.clone(),
+                None => format!("{name} cannot be reached."),
+            };
+            json!({
+                "node_id": node_id,
+                "count": bound + unreachable,
+                "bound": bound,
+                "unreachable": unreachable,
+                "more": stopped.is_some_and(|(_, _, more)| *more) || (unreachable > 0 && blocked_cut),
+                "reason": reason,
+            })
         })
         .collect()
 }
@@ -2112,34 +2171,38 @@ mod placement_tests {
         assert_eq!(rows[1]["blocked"], false, "a working node's pin is fine");
     }
 
-    /// A job whose payload names its node cannot run elsewhere: it is said
-    /// to wait for that server, with why the server is not serving, no other
-    /// node is suggested, and the rows are counted once per server.
+    /// A job whose payload names its node cannot run elsewhere. While that
+    /// node takes no work it waits for it, with the reason, and is counted
+    /// once per server; when the node only does not run that kind of job the
+    /// row says that and is not counted as waiting. A job waiting for an
+    /// unreachable artwork holder is counted under the holder.
     #[test]
-    fn node_bound_jobs_wait_for_their_server_and_are_counted_by_it() {
+    fn jobs_that_wait_for_a_server_are_counted_by_it() {
         let nodes = vec![
             node("draining", "voter", true, true, true),
             node("voter", "voter", true, true, false),
+            node("learner", "learner", false, true, false),
         ];
-        let bound = |kind: &str| {
+        let bound = |kind: &str, target: &str| {
             json!({"state": "queued", "kind": kind, "blocked": false, "node_bound": true,
-                "target_node_id": "draining"})
+                "target_node_id": target})
         };
         let mut rows = vec![
-            bound("artifact_hydrate"),
-            bound("artifact_verify"),
+            bound("artifact_hydrate", "draining"),
+            bound("artifact_verify", "draining"),
             json!({"state": "queued", "kind": "library_scan", "blocked": false, "node_bound": false,
                 "target_node_id": "draining"}),
+            bound("library_scan", "learner"),
         ];
         mark_stranded_pins(&mut rows, Some(&nodes));
         for row in &rows[..2] {
             assert_eq!(row["blocked"], true);
             assert_eq!(row["refused_by"], "draining");
+            assert_eq!(row["waits_for_node"], "draining");
             assert_eq!(row["suggested_node"], serde_json::Value::Null, "{row}");
             let reason = row["reason"].as_str().expect("reason");
             assert!(
-                reason.contains("waits for that server to serve again")
-                    && reason.contains("draining is in maintenance"),
+                reason.contains("so it waits for it") && reason.contains("is in maintenance"),
                 "{reason}"
             );
             assert!(!reason.contains("another node"), "{reason}");
@@ -2148,7 +2211,27 @@ mod placement_tests {
             .as_str()
             .is_some_and(|reason| reason.contains("Run it on another node.")));
         assert_eq!(rows[2]["suggested_node"], "voter");
+        assert!(rows[2]["waits_for_node"].is_null());
+        // A serving learner never runs a library scan: nothing to wait for.
+        let reason = rows[3]["reason"].as_str().expect("reason");
+        assert!(
+            reason.contains("does not run this kind of job") && !reason.contains("waits"),
+            "{reason}"
+        );
+        assert!(rows[3]["waits_for_node"].is_null());
+        assert_eq!(rows[3]["suggested_node"], serde_json::Value::Null);
 
+        // The store's own blocked rows: one waiting for an unreachable holder,
+        // and a node-bound one blocked for another reason, which is neither
+        // counted nor hidden.
+        rows.push(
+            json!({"state": "queued", "kind": "artifact_hydrate", "blocked": true,
+            "node_bound": false, "refused_by": "voter", "waits_for_node": "voter"}),
+        );
+        rows.push(
+            json!({"state": "queued", "kind": "artifact_verify", "blocked": true,
+            "node_bound": true, "refused_by": "draining"}),
+        );
         let not_serving = vec![
             (
                 "draining".to_owned(),
@@ -2162,10 +2245,14 @@ mod placement_tests {
             ),
         ];
         assert_eq!(
-            waiting_on_nodes(&rows, &not_serving),
-            vec![json!({"node_id": "draining", "count": 2, "more": true,
-                "reason": "draining is in maintenance and is not taking new work."})],
-            "one entry per server that node-bound jobs wait for"
+            waiting_on_nodes(&rows, &not_serving, &nodes, false),
+            vec![
+                json!({"node_id": "draining", "count": 2, "bound": 2, "unreachable": 0, "more": true,
+                    "reason": "draining is in maintenance and is not taking new work."}),
+                json!({"node_id": "voter", "count": 1, "bound": 0, "unreachable": 1, "more": false,
+                    "reason": "voter cannot be reached."}),
+            ],
+            "one entry per server, counting exactly the rows marked as waiting for it"
         );
     }
 }

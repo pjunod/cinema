@@ -234,29 +234,33 @@ test("a file verdict is shown as settled, in plain tone, and offers no Retry", (
   assert.match(h.run(`activityJobActions(${j(failure)}, false)`), />Retry</);
 });
 
-test("jobs bound to a server that is not serving are one Needs attention line per server", () => {
-  const bound = (id, node) => ({id, kind: "artifact_hydrate", group: "prep", state: "queued", blocked: true, node_bound: true, target_node_id: node, refused_by: node,
-    reason: "It belongs to one server's own copy of the media, so it waits for that server to serve again: source is in maintenance and is not taking new work.", created_at_ms: 1});
+test("jobs that wait for one server are one Needs attention line per server", () => {
+  const bound = (id, node) => ({id, kind: "artifact_hydrate", group: "prep", state: "queued", blocked: true, node_bound: true, target_node_id: node, refused_by: node, waits_for_node: node,
+    reason: "It can only run on that server, so it waits for it: source is in maintenance and is not taking new work.", created_at_ms: 1});
   const pinned = {id: "p1", kind: "library_scan", group: "library", state: "queued", blocked: true, node_bound: false, target_node_id: NODE_B, refused_by: NODE_B, suggested_node: NODE_A,
     reason: "It is set to run on a node that is not taking work: source is in maintenance and is not taking new work. Run it on another node.", created_at_ms: 1};
-  const blocked = [bound("h1", NODE_B), bound("h2", NODE_B), bound("h3", NODE_B), pinned];
-  const waiting_on_nodes = [{node_id: NODE_B, count: 3, more: false, reason: "source is in maintenance and is not taking new work."}];
-  const h = load({clustered: true, local_node_id: NODE_A, node_hostnames: {[NODE_A]: "nas", [NODE_B]: "source"}},
-    {overview: overview({blocked, blocked_total: 4, waiting_on_nodes}), api: async () => ({jobs: [], total: 0, next_cursor: null})});
+  // Bound to the same server, but blocked for another reason: the server did
+  // not count it, so it keeps its own line.
+  const refused = {id: "r1", kind: "artifact_verify", group: "prep", state: "queued", blocked: true, node_bound: true, target_node_id: NODE_B, refused_by: NODE_B,
+    reason: "source turned it down twice (source_unreadable); it waits for another node to take it.", created_at_ms: 1};
+  const blocked = [bound("h1", NODE_B), bound("h2", NODE_B), bound("h3", NODE_B), pinned, refused];
+  const waiting_on_nodes = [{node_id: NODE_B, count: 3, bound: 3, unreachable: 0, more: false, reason: "source is in maintenance and is not taking new work."}];
+  const cluster = {clustered: true, local_node_id: NODE_A, node_hostnames: {[NODE_A]: "nas", [NODE_B]: "source"}};
+  const attention = (o) => JSON.parse(load(cluster, {overview: overview(o)}).run("JSON.stringify(activityAttentionItems(ACTIVITY_DATA.detail))"));
+  const h = load(cluster, {overview: overview({blocked, blocked_total: 5, waiting_on_nodes}), api: async () => ({jobs: [], total: 0, next_cursor: null})});
   const items = JSON.parse(h.run("JSON.stringify(activityAttentionItems(ACTIVITY_DATA.detail))"));
-  assert.deepEqual(items.map((i) => i.key), [`attn:waits:${NODE_B}`, "attn:blocked:p1"], "three bound jobs are one line; the movable pin keeps its own");
+  assert.deepEqual(items.map((i) => i.key), [`attn:waits:${NODE_B}`, "attn:blocked:p1", "attn:blocked:r1"],
+    "the three counted jobs are one line; every other blocked job keeps its own");
   const waits = items[0];
-  assert.equal(waits.t, "3 jobs wait for source to serve again");
-  assert.match(waits.s, /^source is in maintenance and is not taking new work\. They belong to that server’s own copy/);
-  assert.doesNotMatch(waits.t + waits.s + waits.acts, /another node|Run on/);
+  assert.equal(waits.t, "3 jobs wait for source");
+  assert.equal(waits.s, "source is in maintenance and is not taking new work. They can only run on that server.");
+  assert.doesNotMatch(waits.t + waits.s + waits.acts, /another node|Run on|serve again/);
   assert.match(items[1].acts, /Run on nas now/, "a job that can move still offers the move");
   // One job, and a sample the server cut short.
-  const one = (extra) => JSON.parse(load({clustered: true, local_node_id: NODE_A, node_hostnames: {[NODE_A]: "nas", [NODE_B]: "source"}},
-    {overview: overview({blocked: [bound("h1", NODE_B)], waiting_on_nodes: [{...waiting_on_nodes[0], count: 1, ...extra}]})})
-    .run("JSON.stringify(activityAttentionItems(ACTIVITY_DATA.detail))"))[0];
-  assert.equal(one({}).t, "1 job waits for source to serve again");
-  assert.match(one({}).s, /It belongs to that server’s own copy/);
-  assert.equal(one({count: 50, more: true}).t, "50 jobs or more wait for source to serve again");
+  const one = (extra) => attention({blocked: [bound("h1", NODE_B)], waiting_on_nodes: [{...waiting_on_nodes[0], count: 1, bound: 1, ...extra}]})[0];
+  assert.equal(one({}).t, "1 job waits for source");
+  assert.match(one({}).s, /It can only run on that server\.$/);
+  assert.equal(one({count: 50, bound: 50, more: true}).t, "50 jobs or more wait for source");
   // The rows stay reachable: Show them opens that server's queue in Work.
   h.run(`activityShowNodeQueue(${j(NODE_B)})`);
   const query = new URLSearchParams(h.run("activityWorkQuery()"));
@@ -267,9 +271,28 @@ test("jobs bound to a server that is not serving are one Needs attention line pe
   // A hydration handed back while its holder is down says what it waits for.
   assert.equal(h.run(`activityAttemptWords(${j({outcome: "yielded", error_code: "artwork_holder_unreachable"})}, ${j(blocked[0])}).reason`), "Waiting for the server that holds the artwork");
   // A bound row the server did not count (an older server) still shows by itself.
-  const old = JSON.parse(load({clustered: true, local_node_id: NODE_A, node_hostnames: {[NODE_A]: "nas", [NODE_B]: "source"}},
-    {overview: overview({blocked: [bound("h1", NODE_B)]})}).run("JSON.stringify(activityAttentionItems(ACTIVITY_DATA.detail))"));
-  assert.deepEqual(old.map((i) => i.key), ["attn:blocked:h1"]);
+  assert.deepEqual(attention({blocked: [bound("h1", NODE_B)]}).map((i) => i.key), ["attn:blocked:h1"]);
+});
+
+test("jobs waiting for an unreachable artwork holder are one line for that server, and each row says why", () => {
+  const waiting = (id) => ({id, kind: "artifact_hydrate", group: "prep", state: "queued", blocked: true, node_bound: false, refused_by: NODE_B, waits_for_node: NODE_B,
+    reason: `It copies artwork that ${NODE_B} holds, and ${NODE_B} cannot be reached; it waits for that server.`, not_before_ms: Date.now() + 60000, created_at_ms: 1});
+  const cluster = {clustered: true, local_node_id: NODE_A, node_hostnames: {[NODE_A]: "nas", [NODE_B]: "source"}};
+  const h = load(cluster, {overview: overview({blocked: [waiting("a1"), waiting("a2")], blocked_total: 2,
+    waiting_on_nodes: [{node_id: NODE_B, count: 2, bound: 0, unreachable: 2, more: false, reason: "source cannot be reached."}]}),
+    api: async () => ({jobs: [], total: 0, next_cursor: null})});
+  const items = JSON.parse(h.run("JSON.stringify(activityAttentionItems(ACTIVITY_DATA.detail))"));
+  assert.deepEqual(items.map((i) => [i.key, i.t, i.s]), [[`attn:waits:${NODE_B}`, "2 jobs wait for source", "source cannot be reached. They copy artwork that server holds."]]);
+  // Nothing pins these jobs to the holder, so Show them opens the blocked list.
+  assert.match(items[0].acts, /activityShowWork\("all","blocked"\)/);
+  // The queued row says why, not only when it is tried next, and offers no move.
+  assert.match(h.run(`activityJobProgressHtml(${j(waiting("a1"))})`), /cannot be reached; it waits for that server/);
+  assert.doesNotMatch(h.run(`activityJobActions(${j(waiting("a1"))}, true)`), /Run on/);
+  // Some of each on one server.
+  const mixed = JSON.parse(load(cluster, {overview: overview({blocked: [waiting("a1")],
+    waiting_on_nodes: [{node_id: NODE_B, count: 3, bound: 2, unreachable: 1, more: false, reason: "source is in maintenance and is not taking new work."}]})})
+    .run("JSON.stringify(activityAttentionItems(ACTIVITY_DATA.detail))"))[0];
+  assert.equal(mixed.s, "source is in maintenance and is not taking new work. 2 jobs can only run on that server; 1 job copies artwork that server holds.");
 });
 
 // ---- run, drain, pause ----------------------------------------------------------------

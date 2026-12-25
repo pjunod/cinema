@@ -905,9 +905,6 @@ pub fn summarize_activity(observation: &JobOverviewObservation) -> ActivitySumma
 
 /// Yield codes that say the node was interrupted or busy for the moment,
 /// not that it cannot run the job; they never make a job blocked.
-/// `artwork_holder_unreachable` is a hydration waiting for the peer that
-/// holds the bytes to serve again: that node's outage is reported as its
-/// own, and no other node can take a job bound to this node's copy.
 macro_rules! transient_yield_sql {
     ($code:literal) => {
         concat!(
@@ -915,7 +912,7 @@ macro_rules! transient_yield_sql {
             $code, " LIKE '%busy' OR ", $code,
             " IN ('lease_lost','pass_deadline','worker_retired','retention_capacity','waiting_for_playback_capacity',",
             "'awaiting_artifact_repair','cache_maintenance','source_changed','source_attestation_timeout',",
-            "'library_turn_limit','artwork_holder_unreachable'))"
+            "'library_turn_limit'))"
         )
     };
 }
@@ -936,6 +933,12 @@ const WAITING_ON_SQL: &str = r#"(SELECT scan.waiting_on FROM background_library_
 ///   `root_unreadable:<path>`; `detail` is the path).
 /// - `target_removed`: the job is pinned to a node membership has removed
 ///   (`refused_by` is that node).
+/// - `holder_unreachable`: its last attempt was handed back because the
+///   node that holds the artwork it copies could not be asked
+///   (`artwork_holder_unreachable`). `refused_by` is that holder, which the
+///   hand-back left in the job's checkpoint (`waiting_for_node`). The job is
+///   tried again on its own; it is blocked because it cannot finish until
+///   the holder answers.
 /// - `refused`: its last two attempts both yielded (a node-local refusal:
 ///   requeued without being charged) on the same node with the same code,
 ///   and that code is not a transient interruption. `refused_by` is that
@@ -949,6 +952,11 @@ pub(super) fn blocked_sql() -> String {
   WHEN job.target_node_id IS NOT NULL AND EXISTS (SELECT 1 FROM settings
       WHERE settings.key = 'internal.cluster_job_owner_removed.' || job.target_node_id)
     THEN json_object('code', 'target_removed', 'refused_by', job.target_node_id)
+  WHEN (SELECT latest.outcome = 'yielded' AND latest.error_code = 'artwork_holder_unreachable'
+      FROM background_job_attempts latest WHERE latest.job_id = job.id
+      ORDER BY latest.fence DESC LIMIT 1)
+    THEN json_object('code', 'holder_unreachable',
+      'refused_by', json_extract(job.checkpoint_json, '$.waiting_for_node'))
   ELSE (SELECT CASE WHEN facts.refused
       THEN json_object('code', 'refused', 'refused_by', facts.node_id, 'detail', facts.code,
         'suggested_node', (SELECT other.owner_node_id FROM background_job_attempts other
@@ -972,14 +980,15 @@ pub(super) fn kind_queue_sql() -> String {
     format!(
         r#"SELECT json_object('kind', kind, 'running', SUM(state IN ('running','cancelling')),
     'queued', SUM(state = 'queued'), 'blocked', SUM(blocked IS NOT NULL),
-    'failed_24h', SUM(state = 'failed'),
+    'failed_24h', SUM(state = 'failed' AND NOT {verdict}),
     'oldest_queued_ms', MIN(CASE WHEN state = 'queued' THEN created_at_ms END)) AS result_json
-FROM (SELECT job.kind, job.state, job.created_at_ms, {blocked} AS blocked
+FROM (SELECT job.kind, job.state, job.created_at_ms, job.last_error_code, {blocked} AS blocked
   FROM background_jobs job
   WHERE job.state IN ('queued','running','cancelling')
      OR (job.state = 'failed' AND job.updated_at_ms > json_extract($1, '$.failed_after_ms')))
 GROUP BY kind ORDER BY kind LIMIT 128"#,
         blocked = blocked_sql(),
+        verdict = file_verdict_sql!("kind", "last_error_code"),
     )
 }
 
@@ -1386,7 +1395,7 @@ pub struct JobListQuery {
 }
 
 /// Why a queued row cannot start: `code` is `root_unreadable`,
-/// `target_removed` or `refused` (see `blocked_sql`).
+/// `target_removed`, `holder_unreachable` or `refused` (see `blocked_sql`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockedFacts {
     pub code: String,

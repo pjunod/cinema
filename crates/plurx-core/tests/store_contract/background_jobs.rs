@@ -2340,6 +2340,14 @@ async fn file_verdicts_are_settled_outcomes_not_failure_causes() {
 
         // Only the failure of the run is a cause; no cause offers a retry.
         let observation = store.job_overview(now, None).await.expect("overview");
+        // The failed count agrees with the causes: verdicts are not in it.
+        let failed = observation
+            .kinds
+            .iter()
+            .filter(|kind| kind.failed_24h > 0)
+            .map(|kind| (kind.kind.as_str(), kind.failed_24h))
+            .collect::<Vec<_>>();
+        assert_eq!(failed, vec![("media_probe", 1)], "{backend}");
         let causes = observation
             .causes
             .iter()
@@ -2511,107 +2519,244 @@ async fn file_verdicts_are_settled_outcomes_not_failure_causes() {
     .await;
 }
 
-/// A job handed back twice by one node under one code is blocked as refused,
-/// unless the code says the node only waits: a hydration whose holder is
-/// unreachable (`artwork_holder_unreachable`) is not blocked. A requalify
-/// turn's hand-back (`title_qualification_continuation`) still is: a failing
-/// measurement can borrow the same job again, and the label is how that
-/// would be seen.
+/// `unsupported` is a verdict about the file only on an index build's
+/// request. A copy coordinator reads no file, so one that ended with that
+/// code is still a failure: counted, offered, and released by a retry.
 #[tokio::test]
-async fn a_hand_back_waiting_for_a_holder_is_not_a_refusal() {
+async fn a_copy_coordinator_ending_unsupported_is_still_released_by_a_retry() {
+    use plurx_core::store::analysis_coordination::{AnalysisCoordinationSource, STRANDED_CODE};
+    use plurx_core::store::NewAnalysisRequest;
+    const NODE: &str = "node-a";
     for_each_backend(|store, backend| async move {
-        let mut blocked = Vec::new();
-        for (index, code) in [
-            "artwork_holder_unreachable",
-            "title_qualification_continuation",
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let (_, file_id) = seed_file(&store, &format!("hand-back-{index}")).await;
-            let file = store.get_file(file_id).await.expect("file").expect("file");
-            let id = uuid::Uuid::new_v4().to_string();
-            let request = preparation_request_keyed(&file, &id, 1_000, format!("{index:064x}"));
-            let outcome = store.enqueue_job(request).await.expect("enqueue");
+        let (_, file_id) = seed_file(&store, "coordinator-unsupported").await;
+        let file = store.get_file(file_id).await.expect("file").expect("file");
+        let source = AnalysisCoordinationSource {
+            file_id: file.id,
+            source_size: file.size,
+            source_mtime: file.mtime,
+            origin_node_id: NODE.into(),
+            object_version: "object-version-1".into(),
+            video_identity: "0123456789abcdef".into(),
+            contract_version: 1,
+            requested_generation: "coordinator-unsupported-generation".into(),
+        };
+        let request = store
+            .enqueue_analysis_request(&NewAnalysisRequest {
+                request_id: "coordinator".into(),
+                file_id: source.file_id,
+                source_size: source.source_size,
+                source_mtime: source.source_mtime,
+                component: "fragment_index".into(),
+                pipeline_version: source.pipeline_marker(),
+                video_identity: source.video_marker(),
+                requested_generation: source.requested_generation.clone(),
+                priority: "normal".into(),
+                trigger: "background".into(),
+                force_rebuild: false,
+                target_node_id: NODE.into(),
+                not_before_ms: 1_000,
+                created_at_ms: 1_000,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: enqueue: {error}"));
+        store
+            .establish_analysis_coordination("coordinator", source.clone(), 1_000)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: establish: {error}"))
+            .unwrap_or_else(|| panic!("{backend}: a role"));
+        let claim = store
+            .claim_analysis_coordination("coordinator", source, NODE, request.fence, 1_001, 1_500)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: claim: {error}"))
+            .unwrap_or_else(|| panic!("{backend}: claimable"));
+        assert!(
+            store
+                .fail_analysis_request("coordinator", NODE, claim.fence, "unsupported", 1_010)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: fail: {error}")),
+            "{backend}"
+        );
+        let paged = store
+            .analysis_request_failures("unsupported", None, None, 100, None)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: page: {error}"));
+        assert_eq!(paged.len(), 1, "{backend}: still a failure cause");
+        let released = store
+            .retry_analysis_request_admin("coordinator", "coordinator-again", 2_000, None)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: retry: {error}"))
+            .unwrap_or_else(|| panic!("{backend}: the coordinator can be retried"));
+        assert_eq!(
+            (released.state.as_str(), released.last_error_code.as_str()),
+            ("cancelled", STRANDED_CODE),
+            "{backend}: the generation is released"
+        );
+    })
+    .await;
+}
+
+/// A hydration handed back because the node holding its artwork could not be
+/// asked is blocked from its first hand-back, under its own code and naming
+/// the holder its checkpoint carries: it is never shown as turned down by
+/// the node that ran it, and no other node is offered.
+#[tokio::test]
+async fn a_hand_back_waiting_for_a_holder_names_the_holder_it_waits_for() {
+    for_each_backend(|store, backend| async move {
+        let (_, file_id) = seed_file(&store, "holder-wait").await;
+        let file = store.get_file(file_id).await.expect("file").expect("file");
+        let id = uuid::Uuid::new_v4().to_string();
+        let outcome = store
+            .enqueue_job(preparation_request(&file, &id, 1_000))
+            .await
+            .expect("enqueue");
+        assert!(
+            matches!(outcome, EnqueueOutcome::Accepted { .. }),
+            "{backend}: {outcome:?}"
+        );
+        for attempt in 0..2_i64 {
+            let now_ms = 2_000 + attempt * 10_000;
+            let job = store.background_job(&id).await.expect("job").expect("job");
+            let ClaimOutcome::Claimed { job } = store
+                .claim_job(ClaimJob {
+                    job_id: id.clone(),
+                    expected_revision: job.revision,
+                    node_id: "node-a".into(),
+                    boot_id: uuid::Uuid::new_v4().to_string(),
+                    claim_id: uuid::Uuid::new_v4().to_string(),
+                    kind: JobKind::TranscodePrepare,
+                    payload_version: 1,
+                    now_ms,
+                    dispatched_at_ms: now_ms,
+                })
+                .await
+                .expect("claim")
+            else {
+                panic!("{backend}: attempt {attempt} not claimed")
+            };
             assert!(
-                matches!(outcome, EnqueueOutcome::Accepted { .. }),
-                "{backend}: {code}: {outcome:?}"
-            );
-            for attempt in 0..2_i64 {
-                let now_ms = 2_000 + attempt * 10_000;
-                let job = store.background_job(&id).await.expect("job").expect("job");
-                let ClaimOutcome::Claimed { job } = store
-                    .claim_job(ClaimJob {
-                        job_id: id.clone(),
-                        expected_revision: job.revision,
-                        node_id: "node-a".into(),
-                        boot_id: uuid::Uuid::new_v4().to_string(),
-                        claim_id: uuid::Uuid::new_v4().to_string(),
-                        kind: JobKind::TranscodePrepare,
-                        payload_version: 1,
-                        now_ms,
-                        dispatched_at_ms: now_ms,
+                store
+                    .settle_job(SettleJob {
+                        token: job.token.expect("token"),
+                        settlement: JobSettlement::Yield {
+                            error_code: Some("artwork_holder_unreachable".into()),
+                            checkpoint: Some(serde_json::json!({"waiting_for_node": "node-b"})),
+                            not_before_ms: now_ms + 1,
+                        },
+                        now_ms: now_ms + 1,
                     })
                     .await
-                    .expect("claim")
-                else {
-                    panic!("{backend}: {code} attempt {attempt} not claimed")
-                };
-                assert!(
-                    store
-                        .settle_job(SettleJob {
-                            token: job.token.expect("token"),
-                            settlement: JobSettlement::Yield {
-                                error_code: Some(code.into()),
-                                checkpoint: None,
-                                not_before_ms: now_ms + 1,
-                            },
-                            now_ms: now_ms + 1,
-                        })
-                        .await
-                        .expect("yield"),
-                    "{backend}: {code}"
-                );
-            }
-            blocked.push((id, code));
+                    .expect("yield"),
+                "{backend}"
+            );
+            let page = store
+                .list_job_rows(JobListQuery {
+                    state: Some(JobListState::Blocked),
+                    limit: 10,
+                    now_ms: now_ms + 2,
+                    ..Default::default()
+                })
+                .await
+                .expect("blocked rows");
+            let listed = page
+                .rows
+                .iter()
+                .map(|row| (row.job.id.clone(), row.blocked.clone().expect("facts")))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                listed,
+                vec![(
+                    id.clone(),
+                    BlockedFacts {
+                        code: "holder_unreachable".into(),
+                        detail: None,
+                        refused_by: Some("node-b".into()),
+                        suggested_node: None,
+                    }
+                )],
+                "{backend}: after hand-back {attempt}"
+            );
+        }
+        let attempts = store.job_attempts(&id).await.expect("attempts");
+        assert_eq!(
+            attempts
+                .iter()
+                .filter(|attempt| attempt.outcome.as_deref() == Some("yielded")
+                    && attempt.error_code.as_deref() == Some("artwork_holder_unreachable"))
+                .count(),
+            2,
+            "{backend}: each hand-back is an attempt the worker can count"
+        );
+        assert_eq!(
+            store
+                .background_job(&id)
+                .await
+                .expect("job")
+                .expect("job")
+                .yield_count,
+            0,
+            "{backend}: yield_count counts only compacted attempts"
+        );
+
+        // A requalify turn's hand-back is no such wait: the same node handing
+        // the job back twice in a row under it is still shown as turned down.
+        for attempt in 2..4_i64 {
+            let now_ms = 2_000 + attempt * 10_000;
+            let job = store.background_job(&id).await.expect("job").expect("job");
+            let ClaimOutcome::Claimed { job } = store
+                .claim_job(ClaimJob {
+                    job_id: id.clone(),
+                    expected_revision: job.revision,
+                    node_id: "node-a".into(),
+                    boot_id: uuid::Uuid::new_v4().to_string(),
+                    claim_id: uuid::Uuid::new_v4().to_string(),
+                    kind: JobKind::TranscodePrepare,
+                    payload_version: 1,
+                    now_ms,
+                    dispatched_at_ms: now_ms,
+                })
+                .await
+                .expect("claim")
+            else {
+                panic!("{backend}: attempt {attempt} not claimed")
+            };
+            assert!(
+                store
+                    .settle_job(SettleJob {
+                        token: job.token.expect("token"),
+                        settlement: JobSettlement::Yield {
+                            error_code: Some("title_qualification_continuation".into()),
+                            checkpoint: None,
+                            not_before_ms: now_ms + 1,
+                        },
+                        now_ms: now_ms + 1,
+                    })
+                    .await
+                    .expect("yield"),
+                "{backend}"
+            );
         }
         let page = store
             .list_job_rows(JobListQuery {
                 state: Some(JobListState::Blocked),
                 limit: 10,
-                now_ms: 30_000,
+                now_ms: 50_000,
                 ..Default::default()
             })
             .await
             .expect("blocked rows");
-        let listed = page
-            .rows
-            .iter()
-            .map(|row| {
-                let facts = row.blocked.as_ref().expect("blocked facts");
-                (
-                    row.job.id.as_str(),
-                    facts.code.as_str(),
-                    facts.detail.as_deref(),
-                    facts.refused_by.as_deref(),
-                )
-            })
-            .collect::<Vec<_>>();
+        let facts = page.rows[0].blocked.as_ref().expect("facts");
         assert_eq!(
-            listed,
-            vec![(
-                blocked[1].0.as_str(),
+            (
+                facts.code.as_str(),
+                facts.detail.as_deref(),
+                facts.refused_by.as_deref()
+            ),
+            (
                 "refused",
                 Some("title_qualification_continuation"),
                 Some("node-a")
-            )],
+            ),
             "{backend}"
-        );
-        let overview = store.job_overview(30_000, None).await.expect("overview");
-        assert_eq!(
-            overview.kinds.iter().map(|kind| kind.blocked).sum::<i64>(),
-            1,
-            "{backend}: the waiting hydration is not counted as blocked"
         );
     })
     .await;
@@ -2928,20 +3073,10 @@ async fn background_candidates_rotate_scopes_and_offer_lower_work_after_eight_co
 }
 
 fn preparation_request(file: &plurx_core::domain::MediaFile, id: &str, now_ms: i64) -> EnqueueJob {
-    preparation_request_keyed(file, id, now_ms, "a".repeat(64))
-}
-
-/// [`preparation_request`] under its own recipe key.
-fn preparation_request_keyed(
-    file: &plurx_core::domain::MediaFile,
-    id: &str,
-    now_ms: i64,
-    dedupe_key: String,
-) -> EnqueueJob {
     plurx_core::store::background_jobs_pretranscode::enqueue_request(
         &plurx_core::domain::NewPretranscodeJob {
             id: id.into(),
-            dedupe_key,
+            dedupe_key: "a".repeat(64),
             file_id: file.id,
             source_size: file.size,
             source_mtime: file.mtime,
