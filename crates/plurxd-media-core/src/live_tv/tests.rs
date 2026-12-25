@@ -83,6 +83,7 @@ async fn a_viewer_source_probe_still_gives_up_after_two_seconds() {
 
 use super::guide::LiveTvProgramme;
 use super::*;
+use plurx_core::transcode::EncoderCaps;
 
 /// How long a test waits on an event before calling it a hang. It is not
 /// a latency promise: a loaded runner can take seconds to schedule the
@@ -138,10 +139,19 @@ fn test_manager_and_transcode(
     root: &Path,
     system: SystemInfo,
 ) -> (Arc<LiveTvManager>, Arc<crate::transcode::TranscodeManager>) {
+    test_manager_with_encoders(root, system, EncoderCaps::default())
+}
+
+fn test_manager_with_encoders(
+    root: &Path,
+    system: SystemInfo,
+    encoders: EncoderCaps,
+) -> (Arc<LiveTvManager>, Arc<crate::transcode::TranscodeManager>) {
     test_manager_with_transcode(
         root,
         system,
         crate::serving_fence::ServingAuthority::always_ready(),
+        encoders,
     )
 }
 
@@ -149,15 +159,16 @@ fn test_manager_with_transcode(
     root: &Path,
     system: SystemInfo,
     serving: crate::serving_fence::ServingAuthority,
+    encoders: EncoderCaps,
 ) -> (Arc<LiveTvManager>, Arc<crate::transcode::TranscodeManager>) {
     use plurx_core::store::SqliteStore;
-    use plurx_core::transcode::{EncoderCaps, Pipeline};
+    use plurx_core::transcode::Pipeline;
 
     let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
     let transcode = Arc::new(crate::transcode::TranscodeManager::new(
         Arc::clone(&store),
         root.join("finite"),
-        EncoderCaps::default(),
+        encoders,
         Pipeline::Cpu,
     ));
     let manager = LiveTvManager::new(
@@ -332,8 +343,13 @@ async fn a_loss_inside_the_grace_keeps_the_session_and_refuses_requests_retryabl
     let root = crate::test_tempdir().expect("scratch root");
     let fence =
         crate::serving_fence::ServingFence::new(ReplicationMonitor::sqlite().metrics_handle());
-    let manager =
-        test_manager_with_transcode(root.path(), SystemInfo::default(), fence.authority()).0;
+    let manager = test_manager_with_transcode(
+        root.path(),
+        SystemInfo::default(),
+        fence.authority(),
+        EncoderCaps::default(),
+    )
+    .0;
     seed_test_config(&manager).await;
     let session = test_session(root.path().join("live-tv-serving-grace"), 1);
     manager
@@ -2314,6 +2330,24 @@ async fn start_path_fixture_for_node(
     lineup_gate: usize,
     node: &str,
 ) -> (Arc<LiveTvManager>, FixtureTuner) {
+    let (manager, _, tuner) =
+        start_path_fixture_with_encoders(root, ffmpeg, lineup_gate, node, EncoderCaps::default())
+            .await;
+    (manager, tuner)
+}
+
+#[cfg(unix)]
+async fn start_path_fixture_with_encoders(
+    root: &Path,
+    ffmpeg: &str,
+    lineup_gate: usize,
+    node: &str,
+    encoders: EncoderCaps,
+) -> (
+    Arc<LiveTvManager>,
+    Arc<crate::transcode::TranscodeManager>,
+    FixtureTuner,
+) {
     let ffmpeg_path = root.join("fake-ffmpeg");
     crate::write_test_executable(&ffmpeg_path, format!("#!/bin/sh\n{ffmpeg}\n"), 0o755);
     let ffprobe_path = root.join("fake-ffprobe");
@@ -2328,7 +2362,7 @@ async fn start_path_fixture_for_node(
         ffprobe: ffprobe_path.to_string_lossy().into_owned(),
         ..SystemInfo::default()
     };
-    let mut manager = test_manager_with_system(root, system);
+    let (mut manager, transcode) = test_manager_with_encoders(root, system, encoders);
     Arc::get_mut(&mut manager).expect("unique manager").node_id = node.into();
     seed_test_config(&manager).await;
     let (client, mut tuner) = fixture_tuner(lineup_gate).await;
@@ -2346,7 +2380,7 @@ async fn start_path_fixture_for_node(
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     }));
-    (manager, tuner)
+    (manager, transcode, tuner)
 }
 
 const PROBED_480: &str = r#"{"streams":[{"codec_type":"video","codec_name":"mpeg2video","width":720,"height":480,"field_order":"tt"},{"codec_type":"audio","codec_name":"ac3","channels":2}]}"#;
@@ -2911,6 +2945,376 @@ async fn a_warm_restart_holds_its_tuner_seat_through_a_slow_reap() {
         "the restart kept its tuner"
     );
     manager.shutdown().await.expect("shutdown");
+}
+
+/// A probe answer for one progressive picture with stereo AAC.
+fn probed(codec: &str, width: u16, height: u16, rate: u16) -> String {
+    serde_json::json!({"streams": [
+        {"codec_type": "video", "codec_name": codec, "profile": "High", "width": width,
+         "height": height, "field_order": "progressive", "pix_fmt": "yuv420p",
+         "avg_frame_rate": format!("{rate}/1")},
+        {"codec_type": "audio", "codec_name": "aac", "sample_rate": "48000", "channels": 2}
+    ]})
+    .to_string()
+}
+
+fn one_hardware_encoder() -> EncoderCaps {
+    EncoderCaps {
+        nvenc: true,
+        ..EncoderCaps::default()
+    }
+}
+
+/// A player that copies H.264 High up to 720p30 and takes 60 frames a second
+/// only as constrained baseline.
+fn h264_player() -> crate::live_tv_delivery::LivePlaybackRequest {
+    serde_json::from_value(serde_json::json!({
+        "v": 1,
+        "caps": {
+            "v": 2,
+            "video": [
+                {"codec": "h264", "profiles": ["high"], "max_width": 1280, "max_height": 720,
+                 "present": ["sdr"], "max_frame_rate": {"numerator": 30, "denominator": 1}},
+                {"codec": "h264", "profiles": ["constrainedbaseline"], "max_width": 1280,
+                 "max_height": 720, "present": ["sdr"]}
+            ],
+            "audio": ["aac"], "containers": ["mpegts"], "transports": ["hls"]
+        },
+        "hls_formats": [{"container": "mpegts", "video": "h264", "audio": "aac"}],
+        "video_limits": [
+            {"codec": "h264", "profile": "high", "max_width": 1280, "max_height": 720,
+             "max_frame_rate": {"num": 30, "den": 1}},
+            {"codec": "h264", "profile": "constrainedbaseline", "max_width": 1280,
+             "max_height": 720, "max_frame_rate": {"num": 60, "den": 1}}
+        ],
+        "audio_limits": [{"codec": "aac", "max_channels": 2}]
+    }))
+    .expect("player")
+}
+
+/// A warm start stopped between the reap of its wrong FFmpeg and its new plan.
+#[cfg(unix)]
+struct HeldWarmRestart {
+    manager: Arc<LiveTvManager>,
+    transcode: Arc<crate::transcode::TranscodeManager>,
+    start: tokio::task::JoinHandle<Result<LiveTvProvisional, LiveTvError>>,
+    _tuner: FixtureTuner,
+}
+
+#[cfg(unix)]
+impl HeldWarmRestart {
+    /// One hardware session and `threads` software threads. The channel was
+    /// last tuned as `cached` and now probes as `now`.
+    async fn new(
+        root: &Path,
+        encoders: EncoderCaps,
+        threads: &str,
+        playback: Option<crate::live_tv_delivery::LivePlaybackRequest>,
+        cached: &str,
+        now: &str,
+    ) -> Self {
+        let (manager, transcode, tuner) = start_path_fixture_with_encoders(
+            root,
+            &publishing_ffmpeg(root, false),
+            1,
+            "node-a",
+            encoders,
+        )
+        .await;
+        manager
+            .store
+            .put_settings(&[
+                (keys::MAX_HW_SESSIONS, "1"),
+                (keys::SW_POOL_THREADS, threads),
+            ])
+            .await
+            .expect("pool sizes");
+        std::fs::write(root.join("probe.json"), cached).expect("cached format");
+        watch_once_cold(&manager).await;
+        std::fs::write(root.join("probe.json"), now).expect("new format");
+        manager.hold_warm_restarts.send_replace(true);
+        let mut request = fixture_request(2);
+        request.playback = playback;
+        let start = spawn_start(&manager, request);
+        eventually("the warm start reaches its restart", || {
+            assert!(!start.is_finished(), "the warm start never disagreed");
+            manager.warm_restarts_held.load(Ordering::Acquire) > 0
+        })
+        .await;
+        Self {
+            manager,
+            transcode,
+            start,
+            _tuner: tuner,
+        }
+    }
+
+    /// (hardware slots, software threads) reserved now.
+    fn pools(&self) -> (usize, usize) {
+        let pool = self.transcode.original_legacy_drain_counts().0;
+        (pool.hardware_used, pool.software_used)
+    }
+
+    async fn finish(&mut self) -> Result<LiveTvProvisional, LiveTvError> {
+        self.manager.hold_warm_restarts.send_replace(false);
+        tokio::time::timeout(LIVE_TV_TEST_HANG_GUARD, &mut self.start)
+            .await
+            .expect("restart deadline")
+            .expect("restart task")
+    }
+
+    fn encoder(&self) -> String {
+        let rows = self.manager.activities();
+        assert_eq!(rows.len(), 1);
+        rows[0].encoder.clone()
+    }
+}
+
+/// With one hardware session allowed, the restart used to give its encoder
+/// back before asking for it again, and whoever asked in between had it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_warm_restart_keeps_its_hardware_slot_from_a_competing_start() {
+    let root = crate::test_tempdir().expect("root");
+    let mut held = HeldWarmRestart::new(
+        root.path(),
+        one_hardware_encoder(),
+        "16",
+        None,
+        PROBED_480,
+        PROBED_H264_180,
+    )
+    .await;
+    let competitor = held
+        .manager
+        .encoding
+        .admit_live_tv(1080, "h264", None, 720, false, Duration::ZERO)
+        .await;
+    assert!(
+        !matches!(&competitor, Ok(admission) if admission.encoder == Encoder::Nvenc),
+        "the slot is still the first viewer's"
+    );
+    held.finish().await.expect("restarted start");
+    assert_eq!(held.encoder(), Encoder::Nvenc.label());
+    assert_eq!(held.pools().0, 1);
+    drop(competitor);
+    held.manager.shutdown().await.expect("shutdown");
+    assert_eq!(held.pools(), (0, 0));
+}
+
+/// Same picture, other audio: the software ask is unchanged, so the threads
+/// stay with the viewer that holds them.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_warm_restart_with_the_same_ask_keeps_its_software_threads() {
+    let root = crate::test_tempdir().expect("root");
+    let stereo = PROBED_480;
+    let mono = PROBED_480.replace("\"channels\":2", "\"channels\":1");
+    let mut held = HeldWarmRestart::new(
+        root.path(),
+        EncoderCaps::default(),
+        "2",
+        None,
+        stereo,
+        &mono,
+    )
+    .await;
+    assert_eq!(held.pools(), (0, 2));
+    assert!(
+        held.manager
+            .encoding
+            .admit_live_tv(480, "mpeg2video", None, 480, false, Duration::ZERO)
+            .await
+            .is_err(),
+        "the pool is spent by the first viewer"
+    );
+    held.finish().await.expect("restarted start");
+    assert_eq!(held.pools(), (0, 2));
+    held.manager.shutdown().await.expect("shutdown");
+    assert_eq!(held.pools(), (0, 0));
+}
+
+/// Two threads were weighed for 480 lines. A 720-line picture weighs three,
+/// and the pool has only three: the old ones go back before the new ask.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_warm_restart_with_a_larger_picture_asks_again_at_the_new_weight() {
+    let root = crate::test_tempdir().expect("root");
+    let mut held = HeldWarmRestart::new(
+        root.path(),
+        EncoderCaps::default(),
+        "3",
+        None,
+        PROBED_480,
+        &probed("h264", 1280, 720, 30),
+    )
+    .await;
+    assert_eq!(held.pools(), (0, 2));
+    held.finish().await.expect("restarted start");
+    assert_eq!(held.pools(), (0, 3));
+    held.manager.shutdown().await.expect("shutdown");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_warm_restart_that_can_copy_gives_its_encoder_back() {
+    let root = crate::test_tempdir().expect("root");
+    let mut held = HeldWarmRestart::new(
+        root.path(),
+        one_hardware_encoder(),
+        "16",
+        Some(h264_player()),
+        &probed("mpeg2video", 1280, 720, 30),
+        &probed("h264", 1280, 720, 30),
+    )
+    .await;
+    assert_eq!(held.pools(), (1, 0));
+    held.finish().await.expect("restarted start");
+    assert_eq!(held.encoder(), "copy/remux");
+    assert_eq!(held.pools(), (0, 0));
+    held.manager.shutdown().await.expect("shutdown");
+}
+
+/// Constrained baseline is encoded in software, so a hardware slot is no use
+/// to it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_warm_restart_that_needs_constrained_baseline_gives_its_hardware_back() {
+    let root = crate::test_tempdir().expect("root");
+    let mut held = HeldWarmRestart::new(
+        root.path(),
+        one_hardware_encoder(),
+        "16",
+        Some(h264_player()),
+        &probed("mpeg2video", 1280, 720, 30),
+        &probed("mpeg2video", 1280, 720, 60),
+    )
+    .await;
+    assert_eq!(held.pools(), (1, 0));
+    held.finish().await.expect("restarted start");
+    assert_eq!(held.encoder(), Encoder::Software.label());
+    assert_eq!(held.pools(), (0, 3));
+    held.manager.shutdown().await.expect("shutdown");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_warm_restart_that_is_cancelled_or_fails_gives_its_encoder_back() {
+    for cancelled in [true, false] {
+        let root = crate::test_tempdir().expect("root");
+        let mut held = HeldWarmRestart::new(
+            root.path(),
+            one_hardware_encoder(),
+            "16",
+            None,
+            PROBED_480,
+            PROBED_H264_180,
+        )
+        .await;
+        assert_eq!(held.pools(), (1, 0));
+        let session = held
+            .manager
+            .registry
+            .lock()
+            .expect("registry")
+            .sessions
+            .values()
+            .next()
+            .cloned()
+            .expect("held session");
+        if cancelled {
+            session.cancel.cancel();
+        } else {
+            // The restart cannot empty its scratch directory.
+            std::fs::remove_dir_all(&session.directory).expect("scratch");
+            std::fs::write(&session.directory, b"not a directory").expect("obstruction");
+        }
+        assert!(held.finish().await.is_err());
+        eventually("the session leaves", || {
+            held.manager.activities().is_empty()
+        })
+        .await;
+        assert_eq!(held.pools(), (0, 0), "cancelled: {cancelled}");
+        assert_eq!(ffmpeg_spawns(root.path()).len(), 2, "nothing restarted");
+    }
+}
+
+/// The wrong FFmpeg's exit is not confirmed: it may still be encoding, so its
+/// admission stays with it instead of going to a replacement.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_warm_restart_without_a_confirmed_reap_leaves_the_encoder_with_the_old_process() {
+    let root = crate::test_tempdir().expect("root");
+    let (manager, transcode, _tuner) = start_path_fixture_with_encoders(
+        root.path(),
+        &publishing_ffmpeg(root.path(), false),
+        1,
+        "node-a",
+        one_hardware_encoder(),
+    )
+    .await;
+    let hardware = || transcode.original_legacy_drain_counts().0.hardware_used;
+    std::fs::write(root.path().join("probe.json"), PROBED_480).expect("probe answer");
+    watch_once_cold(&manager).await;
+    std::fs::write(root.path().join("probe.json"), PROBED_H264_180).expect("new format");
+    manager.withhold_reaps.store(true, Ordering::Release);
+    tokio::time::timeout(
+        LIVE_TV_TEST_HANG_GUARD,
+        manager.start_local(fixture_request(2)),
+    )
+    .await
+    .expect("start deadline")
+    .expect_err("the restart is refused");
+    eventually("the session leaves", || manager.activities().is_empty()).await;
+    assert_eq!(ffmpeg_spawns(root.path()).len(), 2, "nothing restarted");
+    assert_eq!(manager.unreaped_processes(), 1);
+    assert_eq!(hardware(), 1, "the unconfirmed process keeps its slot");
+    confirm_orphans(&manager).await;
+    assert_eq!(hardware(), 0);
+}
+
+/// Which held admissions cover which new ask. One that does not cover it is
+/// released by the refusal itself.
+#[test]
+fn only_a_pure_hardware_admission_covers_a_changed_ask() {
+    let asked = LiveAdmissionAsk {
+        source_height: 480,
+        codec: "mpeg2video".into(),
+        hdr: None,
+        target_height: 480,
+        constrained_baseline: false,
+    };
+    let taller = LiveAdmissionAsk {
+        source_height: 720,
+        target_height: 720,
+        ..asked.clone()
+    };
+    let baseline = LiveAdmissionAsk {
+        constrained_baseline: true,
+        ..asked.clone()
+    };
+    for (encoder, threads, wanted, covers) in [
+        (Encoder::Nvenc, None, Some(&asked), true),
+        (Encoder::Nvenc, None, Some(&taller), true),
+        (Encoder::Nvenc, None, Some(&baseline), false),
+        (Encoder::Nvenc, None, None, false),
+        // Hardware encode with reserved CPU for its decode.
+        (Encoder::Nvenc, Some(2), Some(&asked), true),
+        (Encoder::Nvenc, Some(2), Some(&taller), false),
+        (Encoder::Software, Some(2), Some(&asked), true),
+        (Encoder::Software, Some(2), Some(&taller), false),
+        (Encoder::Software, None, Some(&taller), false),
+        (Encoder::Software, Some(2), None, false),
+    ] {
+        let permit = Arc::new(());
+        let kept = CarriedAdmission {
+            asked: asked.clone(),
+            admission: LiveVideoAdmission::new(encoder, threads, Arc::clone(&permit)),
+        }
+        .covering(wanted);
+        assert_eq!(kept.is_some(), covers, "{encoder:?} {threads:?} {wanted:?}");
+        assert_eq!(Arc::strong_count(&permit), 1 + usize::from(covers));
+    }
 }
 
 /// Plan L-02 §5.3: the warm FFmpeg is fed from the tuner's first byte,
