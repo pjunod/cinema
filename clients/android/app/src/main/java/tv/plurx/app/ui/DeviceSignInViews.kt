@@ -72,6 +72,12 @@ internal fun DeviceSignInPanel(state: DeviceSignInState) {
                     textAlign = TextAlign.Center,
                 )
             }
+            DeviceSignInState.Retrying -> Text(
+                "No sign-in code right now. Trying again shortly.",
+                color = Muted,
+                style = MaterialTheme.typography.bodyMedium,
+                textAlign = TextAlign.Center,
+            )
             DeviceSignInState.Denied -> Text(
                 "The sign-in was declined on the other device.",
                 color = Muted,
@@ -204,10 +210,16 @@ internal fun DeviceSignInApprover(vm: AppViewModel, onClose: () -> Unit) {
         }
         is ApproverStep.Confirm -> {
             val claim = current.claim
-            val device = claim.device.trim().take(80).ifEmpty { "this device" }
+            val device = claim.device?.trim()?.take(80)?.takeIf { it.isNotEmpty() } ?: "this device"
             AlertDialog(
-                // Only the two buttons answer; a stray tap outside does not.
-                onDismissRequest = {},
+                // Leaving without an answer declines, so that the other
+                // device is not left waiting on this one.
+                onDismissRequest = {
+                    if (!busy) {
+                        vm.abandonDeviceSignIn(claim.id)
+                        close()
+                    }
+                },
                 title = { Text("Sign in $device?") },
                 text = {
                     Column(

@@ -498,12 +498,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 // A login is never retried at another node, so first find one
                 // that answers. The password goes only to the chosen address or
                 // a node on this cluster's own list, never to a discovered one.
-                if (!reachChosenCluster()) throw IOException("No node answered")
-                completeSignIn(api().login(LoginReq(username = user.trim(), password = pass)))
+                // Either answer is dropped if another sign-in or another
+                // server has overtaken it.
+                val reached = signIns.fence { reachChosenCluster() } ?: return@launch
+                if (!reached) throw IOException("No node answered")
+                val resp = signIns.fence { api().login(LoginReq(username = user.trim(), password = pass)) }
+                    ?: return@launch
+                completeSignIn(resp)
             } catch (_: IOException) {
-                val pin = Session.pinnedNode()
-                _authError.value = if (pin == null) "Couldn't reach ${serverName ?: origin}. Check this network and the server."
-                else "Couldn't reach ${pin.label}, the node this server is pinned to. Try again, or choose the server itself to use any node."
+                _authError.value = unreachableMessage()
             } catch (_: Exception) {
                 _authError.value = "Wrong username or password"
             } finally {
@@ -512,9 +515,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private val signIns = AuthGeneration()
+
+    private fun unreachableMessage(): String {
+        val pin = Session.pinnedNode()
+        return if (pin == null) "Couldn't reach ${serverName ?: origin}. Check this network and the server."
+        else "Couldn't reach ${pin.label}, the node this server is pinned to. Try again, or choose the server itself to use any node."
+    }
+
     /** Everything that follows the server handing over a token and its user,
      *  however the sign-in was proved. */
     private suspend fun completeSignIn(resp: LoginResp) {
+        signIns.advance()
         forgetDeviceSignIn()
         _authError.value = null
         invalidateLibraryPager()
@@ -559,7 +571,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val approved = awaitDeviceSignIn(
             resume = resume,
             start = ::startDeviceSignInRequest,
-            poll = { api().pollDeviceSignIn(it.id, DeviceSignInPollReq(it.secret)) },
+            // An approval that a password sign-in or a change of server has
+            // overtaken ends this wait.
+            poll = {
+                signIns.fence { api().pollDeviceSignIn(it.id, DeviceSignInPollReq(it.secret)) }
+                    ?: throw CancellationException("Sign-in superseded")
+            },
             keep = { pendingDeviceSignIn = it },
             show = { _deviceSignIn.value = it },
             now = SystemClock::elapsedRealtime,
@@ -568,7 +585,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         // The token exists now. Saving it belongs to the view model, so that a
         // screen going away cannot leave the sign-in half done.
         viewModelScope.launch {
-            if (_phase.value == Phase.NeedLogin) completeSignIn(approved)
+            if (_phase.value != Phase.NeedLogin) return@launch
+            try {
+                completeSignIn(approved)
+            } catch (_: IOException) {
+                // The session could not be saved. Whatever is asked next is
+                // asked signed out.
+                Session.token = null
+                _authError.value = unreachableMessage()
+            }
         }.join()
     }
 
@@ -594,8 +619,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         )
     }
 
-    internal suspend fun claimDeviceSignIn(code: String): DeviceSignInClaim =
-        api().claimDeviceSignIn(DeviceSignInClaimReq(code))
+    internal suspend fun claimDeviceSignIn(code: String): DeviceSignInClaim = claimOrDeny(
+        viewModelScope,
+        claim = { api().claimDeviceSignIn(DeviceSignInClaimReq(code)) },
+        deny = { decideDeviceSignIn(it, false) },
+    )
+
+    /** The approver walked away from a claimed request; best effort. */
+    internal fun abandonDeviceSignIn(id: String) {
+        viewModelScope.launch { catchingUnlessCancelled { decideDeviceSignIn(id, false) } }
+    }
 
     internal suspend fun decideDeviceSignIn(id: String, approve: Boolean) {
         val response = if (approve) api().approveDeviceSignIn(id) else api().denyDeviceSignIn(id)
@@ -783,6 +816,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * relaunch before the next login must not offer it to a different one.
      */
     fun changeServer() {
+        signIns.advance()
         tv.plurx.app.diagnostics.DiagnosticRuntime.signOut()
         invalidateLibraryPager()
         OfflineBooks.interruptProfile(serverInstanceId, currentUserId)
@@ -1581,6 +1615,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private suspend fun connectToOrigin(normalized: String, expecting: String? = null, pinLabel: String? = null) {
+        signIns.advance()
         invalidateLibraryPager()
         // In memory and on disk, the token travels with the origin: this
         // server has not authenticated us yet, so nothing may be sent as if

@@ -100,7 +100,8 @@ data class DeviceSignInClaimReq(val code: String)
 @Serializable
 data class DeviceSignInClaim(
     val id: String,
-    val device: String = "",
+    /** Null when the new device gave no label. */
+    val device: String? = null,
     val address: String = "",
     val same_network: Boolean = false,
     val expires_in: Long = 0,

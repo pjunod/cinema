@@ -366,9 +366,10 @@ fun LoginScreen(vm: AppViewModel, busy: Boolean, error: String?) {
         }
         TvTextButton(onClick = { vm.changeServer() }) { Text("Use a different server", color = Muted) }
         // Last, so the form's D-pad order is the same with or without it.
-        if (deviceSignIn == DeviceSignInState.Denied) {
+        val scanned = (deviceSignIn as? DeviceSignInState.Waiting)?.scanned == true
+        if (scanned || deviceSignIn == DeviceSignInState.Denied) {
             TvTextButton(onClick = {
-                // This button goes away with the refusal; leave focus behind.
+                // This button goes away with the old code; leave focus behind.
                 focus.moveFocus(FocusDirection.Up)
                 vm.retryDeviceSignIn()
                 codeRequest++
