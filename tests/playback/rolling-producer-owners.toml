@@ -8144,7 +8144,7 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 # The brokered packet probe test constructs an isolated test-process command
 # and the FFprobe command that the existing bounded runner owns.
 "crates/plurxd-media-core/src/ffmpeg/output_pipe.rs" = 1
-"crates/plurxd-media-core/src/ffmpeg/tests.rs" = 16
+"crates/plurxd-media-core/src/ffmpeg/tests.rs" = 17
 "crates/plurxd-media-core/src/ffmpeg_support.rs" = 3
 "crates/plurxd-media-core/src/fontenv.rs" = 1
 "crates/plurxd-media-core/src/fontenv_tests.rs" = 2
@@ -8204,6 +8204,7 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 "crates/plurxd-media-core/src/subtitles/stored_source_tests.rs" = 7
 "crates/plurxd-media-core/src/subtitles/tests.rs" = 2
 "crates/plurxd-media-core/src/test_files.rs" = 1
+"crates/plurxd-media-core/src/test_isolation.rs" = 1
 # One bounded FFmpeg preview uses the held source and picture-clock descriptor.
 "crates/plurxd-media-core/src/transcode/content_encoding.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/native_cra_resume.rs" = 1
@@ -8544,6 +8545,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-media-core/src/subtitles/stored_source_tests.rs" = 1
 "crates/plurxd-media-core/src/subtitles/tests.rs" = 1
 "crates/plurxd-media-core/src/test_files.rs" = 1
+"crates/plurxd-media-core/src/test_isolation.rs" = 1
 "crates/plurxd-media-core/src/transcode/adaptive_attempts.rs" = 2
 # The same scoped test thread, not a process.
 "crates/plurxd-media-core/src/transcode/adaptive_attempts/ownerless.rs" = 1
