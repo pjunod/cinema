@@ -73,6 +73,20 @@ async fn brokered_packet_probe_launches_with_a_bound_descriptor_manifest() {
             source_lifetime::launch_snapshot().unverified,
             before.unverified + 1
         );
+        let folded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = std::sync::Arc::clone(&folded);
+        let output = super::brokered_packet_probe(
+            &mut command,
+            Duration::from_secs(5),
+            4,
+            Some(Box::new(move |chunk| {
+                seen.lock().expect("fold").extend_from_slice(chunk);
+            })),
+        )
+        .await
+        .expect("folded brokered packet probe");
+        assert!(output.status.success() && output.stdout.is_empty());
+        assert_eq!(*folded.lock().expect("fold"), b"{\"packets\":[]}\n");
     }
 }
 

@@ -3,7 +3,7 @@
   "notes": [
     "Every typed `code` plurxd answers an API request with. A diagnostic `code` fact is one of these or a reserved value; anything else is refused.",
     "`unlisted` is a typed code this list does not have yet; `untyped` is a refusal with no typed code (a legacy `{error}` body, or none).",
-    "plurxd's tests refuse to send a typed code that is missing here (`http::error::ApiErrorCode`). Add the code to this list; scripts/diagnostics-codes --embed copies it into crates/plurxd/src/web/core/diagnostics-wire.js."
+    "plurxd's tests refuse to send a typed code that is missing here (`http::error::ApiErrorCode`). Add the code to this list; scripts/diagnostics-codes --embed copies it into the web, Apple and Android clients."
   ],
   "reserved": [
     "unlisted",

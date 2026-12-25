@@ -68,7 +68,11 @@ unchanged) takes the `units` branch instead of running a command:
    most 10 GiB and only what both of `scripts/ci-cache-prune`'s rules leave
    over: the 30 GiB budget less the rest of the runner root and room for the
    lane target's full 21 GiB, and free disk less the pruner's floor and the
-   job's own 25 GiB. The pruner removes it after the lane targets. Workspace checks
+   job's own 25 GiB. A CI Fleet cache disk large enough for two full lane
+   targets, the Cargo home and the cache sets the cache's room aside instead:
+   the job prunes the oldest lane targets only as far as the cache needs to
+   reach 10 GiB, and logs the grant and the disk size. The pruner removes the
+   cache after the lane targets. Workspace checks
    publish adoptable receipts and keep the wrapper-free policy of the lanes
    whose checks refuse `RUSTC_WRAPPER`. Job logs show the cache mode and
    compiler hit statistics;

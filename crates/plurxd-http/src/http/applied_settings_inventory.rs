@@ -44,7 +44,7 @@ const VIEW_READS: &[(&str, &str, usize, bool)] = &[
     ("media_pool.rs", "diagnostics", 2, true),
     // The cluster features report (`docs/cluster/CLUSTER-FEATURE-VISIBILITY.md`):
     // display only; no admission or placement decision reads it.
-    ("cluster_feature_facts.rs", "feature_toggles", 2, true),
+    ("cluster_feature_facts.rs", "feature_toggles", 1, true),
     // The playback request path: preference reads.
     ("http/chapter_thumbs.rs", "enabled", 1, true),
     ("http/scrub_previews.rs", "enabled", 1, true),
@@ -255,6 +255,13 @@ const HELPER_CALLERS: &[(&str, &str, &str, &str)] = &[
         "feature_toggles",
         "cluster_feature_facts.rs",
         "local_features",
+    ),
+    // The background sample the Store-free cluster status route reads.
+    (
+        "cluster_feature_facts.rs",
+        "feature_toggles",
+        "cluster_feature_facts.rs",
+        "sample_feature_toggles",
     ),
     (
         "http/hls/start_plan.rs",

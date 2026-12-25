@@ -4130,6 +4130,7 @@ fn source_native_presentation(
             file_id: file.id,
             start_seconds: 0.0,
             media_origin_seconds: 0.0,
+            film_zero_seconds: 0,
             codecs,
             supplemental_codecs: encoding.processed_dv_supplemental(),
             frame_rate: Some(
@@ -4167,6 +4168,7 @@ fn source_native_presentation(
             file_id: facts.file.id,
             start_seconds: 0.0,
             media_origin_seconds: 0.0,
+            film_zero_seconds: 0,
             codecs,
             supplemental_codecs,
             frame_rate: frozen_video_frame_rate(probe),

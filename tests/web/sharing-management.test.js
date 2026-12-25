@@ -394,6 +394,24 @@ test("sharing QR codes round trip the exact invitation including maximum capacit
  }
  assert.throws(()=>h.m.qrMatrix("https://other.example/"),/valid Cinema invitation/);
 });
+// tests/sharing/protocol-cases.json `invitation_qr`: the rows Swift and Kotlin read too, and Rust ties to the server's encoding.
+test("a scanned compact QR code restores the exact invitation text",async()=>{
+ const F=JSON.parse(fs.readFileSync("tests/sharing/protocol-cases.json","utf8")).invitation_qr,h=harness();h.c.btoa=btoa;await h.m.open("import");
+ const scan=text=>{h.m.state().editor.error="";h.m.qrFinish(h.m.qrBegin(),text);return h.m.state().editor;};
+ const vm1="cinema-connect-v1:AAAA",refused=text=>{assert.equal(scan(vm1).text,vm1);const e=scan(text);assert.match(e.error,/not a Cinema/);assert.equal(e.text,vm1);};
+ for(const row of F.accepted){
+  const qr=h.c.qrcodegen.QrCode.encodeBinary(Array.from(new TextEncoder().encode(row.qr)),h.c.qrcodegen.QrCode.Ecc.MEDIUM),width=(qr.size+8)*4,pixels=new Uint8ClampedArray(width*width*4).fill(255);
+  for(let y=0;y<width;y++)for(let x=0;x<width;x++)if(qr.getModule((x>>2)-4,(y>>2)-4))pixels.fill(0,(y*width+x)*4,(y*width+x)*4+3);
+  const read=h.c.jsQR(pixels,width,width).data;assert.equal(read,row.qr,row.id);
+  const e=scan(read);assert.equal(e.text,row.invitation,row.id);assert.equal(e.error,"");
+  assert.equal(scan(row.invitation).text,row.invitation,row.id);
+ }
+ for(const row of F.refused)refused(row.qr);
+ const sized=length=>{const [head,tail]=F.accepted[0].qr.split("\n");return head.slice(0,-1)+" ".repeat(length-F.accepted[0].qr.length)+"}\n"+tail;};
+ assert.match(scan(sized(2953)).text,/^cinema-connect-v1:/);assert.equal(h.m.state().editor.error,"");refused(sized(2954));
+ // Only a scan reads the compact form: pasted text and every request stay v1.
+ const before=h.requests.length;h.m.edit("text",F.accepted[0].qr);await h.m.save();assert.equal(h.requests.length,before);assert.match(h.m.state().editor.error,/valid Cinema invitation/);
+});
 test("a large invitation shows its dense QR code at a scannable size",()=>{
  const h=harness();
  for(const [length,dense] of [[600,false],[2800,true]]){

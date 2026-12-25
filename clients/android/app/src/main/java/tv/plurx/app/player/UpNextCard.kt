@@ -56,6 +56,7 @@ import tv.plurx.app.ui.AppViewModel
 import tv.plurx.app.ui.FormFactor
 import tv.plurx.app.ui.PlaybackTarget
 import tv.plurx.app.ui.UpNextTarget
+import tv.plurx.app.ui.upNextRefreshed
 import tv.plurx.app.ui.components.RequestInitialFocus
 import tv.plurx.app.ui.components.TvButton
 import tv.plurx.app.ui.components.TvTextButton
@@ -76,7 +77,11 @@ import tv.plurx.app.ui.theme.Muted
 //   Not available yet  searching, not aired, removed…: the reason, Skip, Close
 //   Waiting on group   the plan waits for someone: their names, Close
 //
-// The next episode is found by AppViewModel.upNext, as autoplay always did.
+// The next episode is found by AppViewModel.upNext, as autoplay always did. The
+// library learns of an episode only once its file is scanned, so the plan's own
+// list says when one before it, or after its last, is still on its way
+// (bingeUpNextMissing): the card then names that one, and becomes the library's
+// episode when it lands.
 // The card is drawn from the library at once; the binge read arrives beside
 // it, so playback never waits on Curator. While the card is up the plan and
 // the episode are re-read every 30 s, and "Almost ready" turns into "Ready"
@@ -103,15 +108,18 @@ internal fun upNextFacts(target: UpNextTarget): UpNextFacts = UpNextFacts(
     itemId = target.episode.id,
     playable = target.playback != null,
     offloaded = target.episode.offloaded,
+    missing = target.missing,
 )
 
 /**
  * A poll re-read the card's episode while Skip may have moved the card on:
  * the refreshed episode replaces the card's only if the card still shows the
  * episode the poll read ([readFor]); otherwise the poll would undo the Skip.
+ * An episode only the plan knew comes back under its own id once it lands,
+ * and one before the library's takes the card over from it.
  */
 internal fun upNextAfterRefresh(current: UpNextTarget, readFor: Long, refreshed: UpNextTarget): UpNextTarget =
-    if (current.episode.id == readFor && refreshed.episode.id == readFor) refreshed else current
+    if (current.episode.id == readFor && (current.missing || refreshed.missing || refreshed.episode.id == readFor)) refreshed else current
 
 /** The card's buttons, in drawn order, for keeping focus on one that is still there. */
 internal fun upNextKeys(state: UpNextState, skippable: Boolean): List<String> =
@@ -155,12 +163,8 @@ internal fun UpNextCard(
             var first = true
             while (true) {
                 try {
-                    if (!first) {
-                        val readFor = target.episode.id
-                        val refreshed = vm.upNextRefresh(target)
-                        target = upNextAfterRefresh(target, readFor, refreshed)
-                    }
-                    target.showId?.let { show ->
+                    val shown = target
+                    shown.showId?.let { show ->
                         // Drawn the moment it lands (an overtaken read is
                         // null); the names come after, so a newer read drawn
                         // while they load is never overwritten by this one.
@@ -169,6 +173,13 @@ internal fun UpNextCard(
                             if (read.waiting == "group") people = vm.bingePeople()
                         }
                     }
+                    // The library's episode was read just before the card
+                    // opened; one only the plan knows is checked at once.
+                    val library = if (first && !shown.missing) shown else vm.upNextLibrary(shown)
+                    val next = upNextRefreshed(status, vm.bingeViewer, shown, library)
+                    if (next != null) target = upNextAfterRefresh(target, shown.episode.id, next)
+                    // Nothing is coming after all: the episode ends as it would have.
+                    else if (target.episode.id == shown.episode.id && !busy) onClose()
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Exception) {
@@ -196,7 +207,7 @@ internal fun UpNextCard(
     }
 
     fun skip() {
-        if (busy) return
+        if (busy || target.missing) return
         busy = true
         error = null
         scope.launch {

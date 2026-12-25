@@ -127,6 +127,7 @@ api_bind = "0.0.0.0:32402"       # authenticated node-to-node requests
 advertise_host = ""              # empty keeps a never-joined voter on loopback
 join_url = ""                    # empty derives the public API URL above
 artwork_url = ""                 # empty derives a node-specific artwork URL
+client_url = ""                  # empty derives the origin given to clients
 join_token_file = ""             # absent bootstraps/reopens one voter
 trusted_network = ""             # required if transport is not TLS
 ```

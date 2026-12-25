@@ -432,6 +432,7 @@ pub(super) async fn exchange_custody(
         .media_sessions
         .receiver_forward_bounded(
             &authority.owner_node_id,
+            None,
             path,
             body,
             tokio::time::Instant::from_std(deadline),
@@ -687,6 +688,7 @@ async fn relay_operation_to_owner(
             .media_sessions
             .receiver_forward_stream(
                 &authority.owner_node_id,
+                authority.incarnation_id,
                 body,
                 tokio::time::Instant::from_std(deadline),
             )
@@ -698,6 +700,8 @@ async fn relay_operation_to_owner(
             .media_sessions
             .receiver_forward_bounded(
                 &authority.owner_node_id,
+                // Only an admitted operation is registered; an End is not.
+                guard.as_ref().map(|_| authority.incarnation_id),
                 CONTROL_PATH,
                 body,
                 tokio::time::Instant::from_std(deadline),

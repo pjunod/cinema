@@ -29,7 +29,9 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p target/validation
-          make cluster-store-check 2>&1 \
+          # The Store fixtures keep their databases when they fail, so they go in
+          # this job's workspace, never the host's /tmp.
+          python3 -m validation.job_scratch run -- make cluster-store-check 2>&1 \
             | tee target/validation/cluster-store-backstop.log
       - name: Record the complete Store result
         if: always()

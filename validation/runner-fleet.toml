@@ -310,16 +310,16 @@ labels = ["ci-nonvoter-heavy-amd64", "ci-nonvoter-compile-amd64", "ci-nonvoter-s
 #   (`publish-qualified-main.yml`, `ci-image.yml`, `rust-gate-image.yml`,
 #   `cinema-main-publish.yml`) are not pinned yet; that is a follow-up.
 # - `ci-nonvoter-heavy-amd64` is the multi-host heavy *test* pool: host-mode
-#   jobs, the browser jobs `web_layout`/`vod_web` and the other heavy test
-#   lanes. Any qualified carrier gives them the same reproducible box, so a
-#   held host no longer starves every heavy lane.
+#   jobs, the browser job `vod_web` and the other heavy test lanes. Any
+#   qualified carrier gives them the same reproducible box, so a held
+#   host no longer starves every heavy lane.
 #
 # How a host joins the heavy pool: a non-voter, Linux X64 runner with
 # `implicit_labels = false`, whose runner service runs inside a systemd slice
 # with exactly the contract bounds (host-mode jobs verify their own cgroup, not
 # a container, so the slice *is* the bound), that also carries
 # `ci-nonvoter-compile-amd64`. Then one green run of each lane class on it
-# (host-mode, and the browser jobs `web_layout` and `vod_web`) before its row is added
+# (host-mode, and the browser job `vod_web`) before its row is added
 # here — the same standing rule as for Store slots above. The release label is
 # never added with a pool carrier.
 [[runners]]

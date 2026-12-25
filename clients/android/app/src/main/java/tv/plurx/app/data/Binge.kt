@@ -560,7 +560,55 @@ data class UpNextFacts(
     val itemId: Long? = null,
     val playable: Boolean,
     val offloaded: Boolean = false,
+    /** Only the plan knows it: there is no item to skip yet. */
+    val missing: Boolean = false,
 )
+
+/** What the plan is getting now. */
+private val BINGE_FETCHING = setOf("downloading", "searching", "waiting_space")
+
+/** Whether Curator has the episode's file. */
+internal fun bingeOnDisk(entry: BingeEpisode?): Boolean = entry?.state == "ready" || entry?.state == "kept"
+
+/**
+ * The episode that comes after [after] in the plan and is not in the library
+ * yet, so the Up next card can name it: the library learns of an episode only
+ * once its file is scanned. Null when the library's own next is the answer.
+ *
+ * [library] is the library's next episode, or null at its end. When there is
+ * one, only an active member is told of an episode before it, and only of one
+ * the plan is getting now: anything else would hold up an episode that can
+ * play. One Curator already has on disk is never named, since a file holding
+ * two episodes is one item here, except [landing]: the missing episode the
+ * card already shows, whose file is on disk and about to be scanned. Episodes
+ * a member has watched or skipped (before their own next) are passed over.
+ */
+internal fun bingeUpNextMissing(
+    status: BingeStatus?,
+    viewer: BingeViewer,
+    after: BingeFrom?,
+    library: BingeFrom?,
+    landing: BingeFrom? = null,
+): BingeFrom? {
+    if (status == null || !status.supported || after == null || after.season <= 0) return null
+    if (library != null && library.season <= 0) return null
+    val active = bingeCanSkip(status, viewer)
+    if (library != null && !active) return null
+    val mine = if (bingeRole(status, viewer) == BingeRole.Member) bingeOwnMember(status, viewer) else null
+    if (active && mine != null && mine.next == null) return null // nothing left for them
+    val own = mine?.next
+    val order = compareBy<BingeFrom>({ it.season }, { it.episode })
+    return status.episodes.asSequence()
+        .filter {
+            if (bingeOnDisk(it)) BingeFrom(it.season, it.episode) == landing
+            else library == null || it.state in BINGE_FETCHING
+        }
+        .map { BingeFrom(it.season, it.episode) }
+        .filter { it.season > 0 && order.compare(it, after) > 0 }
+        .filter { own == null || order.compare(it, own) >= 0 }
+        .filter { library == null || order.compare(it, library) < 0 }
+        .minWithOrNull(order)
+}
 
 enum class UpNextState(val wire: String) { Ready("ready"), Almost("almost"), Unavailable("unavailable"), Group("group") }
 
@@ -585,7 +633,7 @@ internal fun bingeUpNextState(
     people: List<BingePerson> = emptyList(),
 ): UpNextView {
     val usable = status?.takeIf { it.supported }
-    val canSkip = usable != null && next.season > 0 && bingeCanSkip(usable, viewer)
+    val canSkip = usable != null && next.season > 0 && !next.missing && bingeCanSkip(usable, viewer)
     if (next.playable) return UpNextView(UpNextState.Ready, BingeCopy.text("upnext.kicker"), null, null, canSkip = false, countdown = true)
     val entry = if (usable != null && next.season > 0) bingeEpisodeState(usable, next.season, next.episode) else null
     val here = entry != null && (entry.state == "ready" || entry.state == "kept")

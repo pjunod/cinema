@@ -527,6 +527,7 @@ impl SourceViewerActor {
                             file_id: backing.file.id,
                             start_seconds: backing.request.start_seconds,
                             media_origin_seconds: origin,
+                            film_zero_seconds: 0,
                             codecs,
                             supplemental_codecs,
                             frame_rate: frozen_video_frame_rate(probe.as_deref()),

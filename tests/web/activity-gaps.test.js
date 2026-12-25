@@ -90,6 +90,29 @@ test("Retry all counts what it would retry and is absent at zero", () => {
   assert.equal((attention.match(/Retry all/g) || []).length, 1);
 });
 
+test("Needs attention counts the causes past the third and opens their groups in Work", () => {
+  const cause = (group, code, count) => ({group, kind: "x", code, count, retry_count: 0, request_only: 0, nodes: [], retryable: false, last_ms: Date.now()});
+  const causes = [cause("analysis", "a", 9), cause("analysis", "b", 8), cause("analysis", "c", 7), cause("analysis", "d", 6), cause("subtitles", "e", 5), cause("analysis", "f", 4)];
+  const items = (list) => JSON.parse(load({}, {overview: overview({causes: list})}).run("JSON.stringify(activityAttentionItems(ACTIVITY_DATA.detail))"));
+  const more = items(causes).find((i) => i.key === "attn:causes-more");
+  assert.equal(more.t, "And 3 more causes");
+  assert.match(more.s, /^15 failed jobs\./);
+  assert.equal((more.acts.match(/<button/g) || []).length, 2, "one button per group");
+  assert.equal(items(causes.slice(0, 4)).find((i) => i.key === "attn:causes-more").t, "And 1 more cause");
+  assert.equal(items(causes.slice(0, 3)).some((i) => i.key === "attn:causes-more"), false);
+  // The button opens that group's failures, where every cause is listed.
+  const h = load({}, {overview: overview({causes}), api: async () => ({jobs: [], total: 0, next_cursor: null})});
+  h.run("activityShowWork('analysis', 'failed')");
+  assert.equal(new URLSearchParams(h.run("activityWorkQuery()")).get("group"), "analysis");
+  assert.equal((h.run("activityCausesHtml('analysis', ACTIVITY_DATA.overview)").match(/class="act-cause"/g) || []).length, 5);
+});
+
+test("a superseded pipeline never tells the operator to retry", () => {
+  const info = JSON.parse(load().run('JSON.stringify(analysisErrorInfo("pipeline_superseded"))'));
+  assert.match(info.next, /^No action is needed/);
+  assert.doesNotMatch(info.next, /^Retry|then retry/i);
+});
+
 test("Retry all keeps asking from the server's cursor while it says there is more, even past a page of skips", async () => {
   const bodies = [];
   const h = load({}, {api: async (url, opts) => {

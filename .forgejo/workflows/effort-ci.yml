@@ -116,13 +116,13 @@ jobs:
     concurrency:
       group: python-unit-${{ github.repository }}-${{ github.ref }}
       cancel-in-progress: false
-    # History and bounded TLC share this job; use high-cpu general workers.
-    # Not in the light label class: validation.python_unit_receipts can stage NumPy
-    # from files.pythonhosted.org, which a guest's egress proxy does not list.
-    runs-on: [self-hosted, Linux, X64, lab, general, high-cpu]
+    # History and bounded TLC share this job, so it takes the light class's
+    # whole 3 vCPUs. validation.python_unit_receipts stages NumPy from the
+    # image's wheel; a guest's egress proxy refuses files.pythonhosted.org.
+    runs-on: [ci-fleet-plurx-light-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:0bceeb18293884dc3dd0fb4a8b1516d8083f69bdde97f7ad779c81d2945b34bc
-      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      options: --memory 7g --cpus 3 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
@@ -330,12 +330,12 @@ jobs:
     name: effort web static contracts
     needs: [scope, preflight]
     if: github.server_url != 'https://github.com' && (needs.scope.outputs.web_layout == 'true')
-    # Not in the light label class yet: the image now carries the pinned tsc that
-    # scripts/web-types installs, but its first run in a guest is still to be proven.
-    runs-on: [self-hosted, Linux, X64, lab, general]
+    # scripts/web-types installs its pinned tsc from the image's npm cache; a
+    # guest's egress proxy refuses registry.npmjs.org.
+    runs-on: [ci-fleet-plurx-light-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:0bceeb18293884dc3dd0fb4a8b1516d8083f69bdde97f7ad779c81d2945b34bc
-      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      options: --memory 7g --cpus 3 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}

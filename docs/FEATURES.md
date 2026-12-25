@@ -988,8 +988,9 @@ Content (**Libraries**, **Metadata**, **Live TV**); Playback (**Playback**,
 - **System:** versions and FFmpeg runtimes, transcoder and hardware
   acceleration, one **Resources** card (what this node admits against and
   why), playback performance, the live **log viewer**, and **HTTPS**.
-- **Cluster** appears only when clustering is configured; a standalone server
-  says "Clustering is not enabled".
+- **Cluster** holds the cluster's controls when clustering is configured; a
+  standalone server says "Clustering is not enabled" and holds only the public
+  address.
 - **Developer** holds only features not yet fully active or tested (today Mac
   video processing, Mac HEVC output, unverified HEVC copy), each stating what it
   waits on; its readiness checks are advisory and never block a switch
@@ -1028,8 +1029,8 @@ HTTP. Client trust and playback qualification remain open
 **What it does:** the same `plurxd` binary can run as a cluster of three or more
 nodes with no external database. Writes are replicated (Raft, embedded
 Hiqlite); every node serves reads, streams and transcodes; a standalone server
-uses plain SQLite and shows only "Clustering is not enabled" under Settings →
-Cluster. The cluster is supported, but it is the least-trodden path and
+uses plain SQLite, and its Settings → Cluster says "Clustering is not enabled"
+and holds only the public address and the switch that stops its redirect. The cluster is supported, but it is the least-trodden path and
 individual features are qualified on a small fleet.
 
 - **Cluster tab.** Settings → Cluster (admin only) shows state (Not clustered,
@@ -1041,6 +1042,9 @@ individual features are qualified on a small fleet.
   a refused action shows its blocker. Features that are on, refused or not
   applicable are listed per node, with a banner when an enabled feature refuses
   every request.
+- **One server to clients.** Apps and Plex-compatible clients see one server;
+  *Show individual nodes* reverses that. *Public address* gives the web app one
+  address ([operations](cluster/CLUSTER-IDENTITY-OPERATIONS.md)).
 - **Voters and learners.** Voters hold the quorum (three tolerate one failure;
   two voters are not redundancy). Learners replicate and relay but cannot vote
   or open a tuner.

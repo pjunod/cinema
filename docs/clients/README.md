@@ -131,6 +131,7 @@ player obeys, subtitles and overlays, layouts and themes.
 | [MERIDIAN-M0.md](MERIDIAN-M0.md) | Meridian M0 platform references, route/state-owner map, lifetime adapters, semantic tokens, toolchains and reproducible design gallery. | open |
 | [MERIDIAN-APPLE-STATE.md](MERIDIAN-APPLE-STATE.md) | Every Apple Meridian destination, implicit/bound stack, sheet/player lifetime, retained-host adapter and focused acceptance gap. | open |
 | [MERIDIAN-ANDROID-STATE.md](MERIDIAN-ANDROID-STATE.md) | Every Android Meridian destination, presentation/player lifetime, branch/selection migration and focused acceptance gap. | open |
+| [APPLE-UI-REDESIGN.md](APPLE-UI-REDESIGN.md) | What changed in the Apple Shared libraries, Live TV, phone tab bar and Settings screens, and why? Picture sizes, focus map, decisions and evidence. | built |
 | [MARQUEE-IMPLEMENTATION.md](MARQUEE-IMPLEMENTATION.md) | Marquee web/Apple/Android layout and theme: entry points, file ownership per task, acceptance and delivery ledger. | built |
 | [MARQUEE-DESIGN-CONTRACT.md](MARQUEE-DESIGN-CONTRACT.md) | What does Marquee look like? Identifiers, exact colours, navigation containers, components and screens, shared with Curator and Runner. | open |
 | [UI-DESIGN-REFERENCE.md](UI-DESIGN-REFERENCE.md) | What rules is every screen held to? Standing UI principles, platform numbers, anti-patterns and the pre-merge checklist. | live |

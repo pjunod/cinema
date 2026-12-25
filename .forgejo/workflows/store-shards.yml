@@ -321,7 +321,10 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p target/validation
-          scripts/require-test-count cargo test --locked -p plurx-core \
+          # The fixture keeps its databases when it fails, so they go in this
+          # job's workspace, never the host's /tmp.
+          python3 -m validation.job_scratch run -- \
+            scripts/require-test-count cargo test --locked -p plurx-core \
             --features cluster-read-cost-validation,hiqlite-contract-tests \
             --test schema_lineage_upgrade -- --test-threads=1 \
             2>&1 | tee target/validation/cluster-store-lineage.log
@@ -334,7 +337,10 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p target/validation
-          scripts/require-test-count python3 -m validation.coverage_profiles capture \
+          # The fixture keeps its databases when it fails, so they go in this
+          # job's workspace, never the host's /tmp.
+          python3 -m validation.job_scratch run -- \
+            scripts/require-test-count python3 -m validation.coverage_profiles capture \
             --work "$STORE_COVERAGE_WORK" -- test --locked -p plurx-core \
             --features cluster-read-cost-validation,hiqlite-contract-tests \
             --test schema_lineage_upgrade -- --test-threads=1 \

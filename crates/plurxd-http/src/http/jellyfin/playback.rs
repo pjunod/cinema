@@ -32,6 +32,11 @@ fn fingerprint(file: &MediaFile) -> Result<String, ApiError> {
     // and changes nothing on disk: it must not invalidate a negotiated play.
     let mut file = file.clone();
     file.hdr10plus_authored = None;
+    // Likewise the audio sample-entry label: the backfill adds it to a row
+    // from its saved probe, with the file untouched.
+    for audio in &mut file.audio_streams {
+        audio.sample_entry = None;
+    }
     serde_json::to_string(&file)
         .map(|json| plurx_core::auth::hash_token(&json))
         .map_err(|_| ApiError::ServiceUnavailable("source identity unavailable".into()))
@@ -920,12 +925,16 @@ async fn info(
         snapshot.probe_json.as_deref(),
         request.audio_stream_index,
     );
-    let direct = profiles(&request, &selected_file, &facts)
-        .iter()
-        .any(|profile| {
-            plurx_core::playback::decide(&selected_file, profile, &node).method
-                == plurx_core::playback::PlaybackMethod::DirectPlay
-        });
+    // `selected_file` keeps only the chosen audio track, and a direct play
+    // hands over all of them: a mislabelled track anywhere in the file
+    // refuses it, as `playback::evaluate` does for the whole file.
+    let direct = file.audio_sample_entry_contradiction().is_none()
+        && profiles(&request, &selected_file, &facts)
+            .iter()
+            .any(|profile| {
+                plurx_core::playback::decide(&selected_file, profile, &node).method
+                    == plurx_core::playback::PlaybackMethod::DirectPlay
+            });
     if let Some(index) = request.audio_stream_index {
         if index < 0
             || !source

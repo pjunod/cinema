@@ -242,6 +242,8 @@ impl FragmentIndexOutcome {
     /// Revision 5 reopens the F+ first-packet identity's own deadline and
     /// outside kills, which every earlier revision recorded as a terminal
     /// `index_completion_unverified`. They too are known only by their words.
+    /// Revision 6 reopens the packet probes that hit an output bound the EOF
+    /// probe no longer has, known by their words as well.
     ///
     /// The retry deadline alone never makes a row terminal. A retryable row
     /// past it is due: the window closes when an attempt after the deadline
@@ -269,6 +271,11 @@ impl FragmentIndexOutcome {
                 || self.reason.starts_with(
                     "F+ source packet identity: F+ first packet identity timed out after ",
                 ));
+        // The words of `HeldPacketProbeError::OutputLimit`.
+        let packet_probe_overflowed = self.typed_code
+            == Some(IndexFailureCode::IndexCompletionUnverified)
+            && self.typed_retryable == Some(false)
+            && self.reason == "packet probe exceeded its output bound";
         if matches!(self.refusal, IndexRefusal::Truncated { .. })
             && ((self.policy_revision < 3
                 && (self.typed_code == Some(IndexFailureCode::IndexBudgetExceeded)
@@ -278,7 +285,8 @@ impl FragmentIndexOutcome {
                             diagnostic.exit_category.as_deref() == Some("signal: 9 (SIGKILL)")
                         }))))
                 || (self.policy_revision < 4 && terminal_process_failure && probe_killed)
-                || (self.policy_revision < 5 && packet_identity_interrupted))
+                || (self.policy_revision < 5 && packet_identity_interrupted)
+                || (self.policy_revision < 6 && packet_probe_overflowed))
         {
             return IndexOutcomeState::Due;
         }
@@ -1762,6 +1770,23 @@ mod tests {
         other.reason =
             "F+ source packet identity: F+ first packet identity timed out after 30 seconds".into();
         assert_eq!(other.state(1_000), IndexOutcomeState::Terminal);
+    }
+
+    /// Seven 59.94 fps files with no duration tag were refused for good
+    /// because their tail listed more packets than one buffer held.
+    #[test]
+    fn a_revision_five_packet_probe_overflow_is_due_once() {
+        let mut row = outcome(Some(false), i64::MAX, 0);
+        row.typed_code = Some(IndexFailureCode::IndexCompletionUnverified);
+        row.policy_revision = 5;
+        row.reason = "packet probe exceeded its output bound".to_owned();
+        assert_eq!(row.state(1_000), IndexOutcomeState::Due);
+        row.policy_revision = INDEX_FAILURE_POLICY_REVISION;
+        assert_eq!(row.state(1_000), IndexOutcomeState::Terminal);
+        // What the packets themselves said stays terminal.
+        row.policy_revision = 5;
+        row.reason = "a selected-video EOF packet has no usable PTS".to_owned();
+        assert_eq!(row.state(1_000), IndexOutcomeState::Terminal);
     }
 
     #[test]

@@ -230,7 +230,7 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
     # stays on the two-carrier compile pool.
     HEAVY_CLASS_ROUTE = "[ci-fleet-plurx-heavy-v1]"
     HEAVY_CLASS_JOBS = frozenset({"check", "rust_compile", "cluster_daemon", "probe", "rust_units_baseline",
-                                  "worker_control_proof"})
+                                  "worker_control_proof", "web_layout"})
     COMPILE_ROUTE = "[ci-nonvoter-compile-amd64]"
     COMPILE_JOBS = frozenset({"rust_units_archive"})
     # Jobs that size Cargo from their verified container instead of pinning
@@ -251,7 +251,8 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
                            (".forgejo/workflows/rust-gate-image.yml", "probe"),
                            (".forgejo/workflows/main-fast-lane.yml", "worker_control_proof"),
                            (".forgejo/workflows/ci.yml", "check"),
-                           (".forgejo/workflows/ci.yml", "cluster_daemon")})
+                           (".forgejo/workflows/ci.yml", "cluster_daemon"),
+                           (".forgejo/workflows/ci.yml", "web_layout")})
     GATE_CAPS = {**CAPS, "--memory": "16g", "--memory-swap": "16g"}
     GATE_EFFECTIVE = {**EFFECTIVE, "memory.max": "17179869184"}
     # The Rust unit archive job has two routes, and a repository variable picks one: the compile

@@ -76,6 +76,8 @@ import tv.plurx.app.data.BingeViewer
 import tv.plurx.app.data.bingeQuietRefusal
 import tv.plurx.app.data.bingeRailCards
 import tv.plurx.app.data.bingeRefusal
+import tv.plurx.app.data.bingeOnDisk
+import tv.plurx.app.data.bingeUpNextMissing
 import tv.plurx.app.player.PlaybackClientLog
 import tv.plurx.app.player.postPlaybackClientLog
 import tv.plurx.app.player.normalizedPlaybackMethod
@@ -148,7 +150,68 @@ data class PlaybackTarget(val itemId: Long, val fileId: Long, val startMs: Long 
  * Up next card names it either way. `playback` is null when there is nothing
  * to play (offloaded, missing, not yet downloaded).
  */
-data class UpNextTarget(val episode: Item, val showId: Long?, val playback: PlaybackTarget?)
+data class UpNextTarget(
+    val episode: Item,
+    val showId: Long?,
+    val playback: PlaybackTarget?,
+    /** The episode just watched, which the plan's list is read from. */
+    val after: UpNextAfter? = null,
+    /** Only the plan knows this episode: [episode] stands in for one the library does not have yet. */
+    val missing: Boolean = false,
+    /** How many polls it has been on disk in Curator and not in the library. */
+    val landed: Int = 0,
+)
+
+/** Where the episode just watched sits. */
+data class UpNextAfter(val itemId: Long, val showId: Long?, val season: Int, val episode: Int)
+
+/** The library's answer to what follows an episode; [next] is null at its end. */
+data class UpNextLibrary(val after: UpNextAfter, val next: UpNextTarget?)
+
+/**
+ * The episode the card should offer: the one the plan is still fetching
+ * ([bingeUpNextMissing]), or the library's. Null when there is neither.
+ */
+internal fun upNextPlace(
+    status: BingeStatus?,
+    viewer: BingeViewer,
+    after: UpNextAfter?,
+    library: UpNextTarget?,
+    landing: BingeFrom? = null,
+): UpNextTarget? {
+    if (after == null) return library
+    val next = library?.let { BingeFrom(it.episode.season_number ?: 0, it.episode.episode_number ?: 0) }
+    val gap = bingeUpNextMissing(status, viewer, BingeFrom(after.season, after.episode), next, landing) ?: return library
+    // Never a server id, and stable for the episode.
+    val item = Item(
+        id = -(gap.season * 100_000L + gap.episode), kind = "episode", title = "",
+        season_number = gap.season, episode_number = gap.episode,
+    )
+    return UpNextTarget(item, after.showId, playback = null, after = after, missing = true)
+}
+
+/**
+ * How many polls the card keeps naming an episode Curator has on disk and the
+ * library still does not list. It is usually scanned within one; it never is
+ * when its file is filed under another episode.
+ */
+internal const val UP_NEXT_LANDING_POLLS = 4
+
+/**
+ * What the card shows after a poll of [shown]: [library] is the library's
+ * answer now. Null when nothing is coming after all.
+ */
+internal fun upNextRefreshed(status: BingeStatus?, viewer: BingeViewer, shown: UpNextTarget, library: UpNextTarget?): UpNextTarget? {
+    if (status == null) return library ?: shown
+    val at = BingeFrom(shown.episode.season_number ?: 0, shown.episode.episode_number ?: 0)
+    val onDisk = shown.missing && bingeOnDisk(status.episodes.firstOrNull { it.season == at.season && it.episode == at.episode })
+    val landed = shown.landed + if (onDisk) 1 else 0
+    val next = upNextPlace(status, viewer, shown.after, library, at.takeIf { shown.missing && landed <= UP_NEXT_LANDING_POLLS })
+    return if (next?.missing == true && next.episode.id == shown.episode.id) next.copy(landed = landed) else next
+}
+
+/** How long the end of the library's episodes waits for the plan's read. */
+private const val UP_NEXT_PLAN_WAIT_MS = 3_000L
 
 /** What the Home rail draws: the overview, the show items its cards open, and the names invitations carry. */
 data class BingeHome(
@@ -1146,10 +1209,27 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         api().markUnwatched(itemId).updated
     }
 
-    suspend fun nextEpisode(itemId: Long): PlaybackTarget? = upNext(itemId)?.playback
+    suspend fun nextEpisode(itemId: Long): PlaybackTarget? = libraryNext(itemId)?.next?.playback
 
-    /** The episode after [itemId] in its show, with its file when it has one; null at the end or for a non-episode. */
+    /**
+     * What the Up next card offers after [itemId]: the library's next episode,
+     * or one before it (or after its last) that the show's plan is still
+     * fetching. Null at the end or for a non-episode.
+     */
     suspend fun upNext(itemId: Long): UpNextTarget? {
+        val found = libraryNext(itemId) ?: return null
+        val status = found.after.showId?.let { show ->
+            // With an episode to show, the card reads the plan itself: it
+            // never waits. With none there is nothing else to draw, so this
+            // one read is worth a short wait.
+            if (found.next != null) bingeCached(show)
+            else withTimeoutOrNull(UP_NEXT_PLAN_WAIT_MS) { bingeShow(show) }
+        }
+        return upNextPlace(status, bingeViewer, found.after, found.next)
+    }
+
+    /** The episode after [itemId] in its show, with its file when it has one; null for a non-episode. */
+    suspend fun libraryNext(itemId: Long): UpNextLibrary? {
         val current = itemDetail(itemId)
         if (current.item.kind != "episode") return null
         val season = current.ancestors.lastOrNull() ?: return null
@@ -1170,14 +1250,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
 
-        val item = next ?: return null
+        val after = UpNextAfter(itemId, show?.id, current.item.season_number ?: 0, current.item.episode_number ?: 0)
+        val item = next ?: return UpNextLibrary(after, null)
         val detail = itemDetail(item.id)
         val file = detail.files.firstOrNull { it.available }
-        return UpNextTarget(detail.item, show?.id, file?.let { PlaybackTarget(detail.item.id, it.id) })
+        return UpNextLibrary(after, UpNextTarget(detail.item, show?.id, file?.let { PlaybackTarget(detail.item.id, it.id) }, after))
     }
 
-    /** Re-read the card's episode: its file may have landed since. */
-    suspend fun upNextRefresh(target: UpNextTarget): UpNextTarget {
+    /**
+     * The library's answer for the card's episode, read again: its file may
+     * have landed since. One only the plan knows is looked for from the
+     * episode just watched, since its item is new when it lands; null while
+     * the library still ends there.
+     */
+    suspend fun upNextLibrary(target: UpNextTarget): UpNextTarget? {
+        if (target.missing) return target.after?.let { libraryNext(it.itemId) }?.next
         val detail = itemDetail(target.episode.id)
         val file = detail.files.firstOrNull { it.available }
         return target.copy(episode = detail.item, playback = file?.let { PlaybackTarget(detail.item.id, it.id) })
