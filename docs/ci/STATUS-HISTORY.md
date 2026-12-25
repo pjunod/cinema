@@ -11,10 +11,9 @@ describes the state on the day it was written, and
 `tests/operations/test_status_pr_claims.py` keeps holding it to the same
 merged-pull-request rule it held in `STATUS.md`.
 
+## 2026-11-01 · CI fleet visibility (ci-fleet)
 
-## 2026-11-12 · Fast-lane throughput
-
-- **2026-11-12 · Fast-lane throughput:** [throughput](../ci/CI-THROUGHPUT.md), [Rust gate image](../ci/RUST-GATE-IMAGE.md). Owner Claude (claude-opus-5-5, session 01BCWLA2), PR #1550. A push cancels the PR's in-flight run; derivable paperwork (counters, Markdown host names, index rows) is committed by the lane; the Rust gate runs once in a pinned image at `-j4` (8.2 min on a lab1 guest, was 22-25). The high-CPU pool stays unused until its runners apply the job's CPU, PID and swap limits.
+- **2026-11-01 · CI fleet visibility (ci-fleet):** [repository, plan and usage](http://forge.lan:3000/noirr/ci-fleet) (moved out of plurx into its own repository after merging here). Owner Claude (claude-opus-5-5, session 01BCWL9y); [PR #1344](http://forge.lan:3000/noirr/plurx/pulls/1344). The forge records no placement and shows a job whose labels no runner carries as waiting forever: four Apple jobs asked for `xcode-27.1` after macb re-registered as `xcode-27.2`, and `general · ffmpeg-6` had 0 of 3 runners online. ci-fleet classifies every waiting job, shows pools, drift, placement (from line 1 of each job log) and per-host usage, and routes Drain/Start VM through the runner watchdog and Apple standby. Not deployed: Paul installs the collector on lab3 and the agents.
 
 
 ## Agent efficiency: smaller searches, a docs router, paperwork first
