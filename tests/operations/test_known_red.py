@@ -351,6 +351,7 @@ class KnownRedContractTest(unittest.TestCase):
             "a_local_range_reads_its_census_and_primary_under_one_custody",
             "a_dropped_local_range_releases_its_custody_and_leaves_its_files",
             "a_rolling_session_serves_and_retires_its_local_range",
+            "a_resumed_local_ranges_captions_use_its_media_clock",
             "a_local_range_runs_under_its_own_request_and_settles_to_nothing",
         )}
         range_tests = [item for item in ignored if item.identity in linux_ranges]
