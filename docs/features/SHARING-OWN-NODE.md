@@ -297,14 +297,20 @@ Tailscale app reached 114-168. A 71 Mbit/s film stalled. Two causes:
 - A pause longer than the retransmission timeout cut the rate. gVisor saw that
   the timeout was false, but only counted it.
 
-`deploy/packaging/tailscale-gvisor-wifi.patch` replaces the first with RFC 9406
-(HyStart++), which resumes when the delay falls back, and undoes the second as
-RFC 4015 describes. The same connection then ran at 68-305 Mbit/s and the film
-played through. On simulated steady links the typical rate was the same; about
-one 300 Mbit/s run in ten fell to 165. `TS_NETSTACK_ENABLE_RACK` made the real
-link slower. Only the macOS build carries the patch. The Linux packages and the
-Docker images use Tailscale's own programs, which have the same code, so a sender
-there is expected to be as slow towards a Wi-Fi viewer.
+`deploy/packaging/tailscale-gvisor-wifi.patch` makes a rise in delay start RFC
+9406's Conservative Slow Start, which resumes slow start when the delay falls
+back, and undoes the second as RFC 4015 describes. gVisor's other exit from slow
+start, on a long train of close acknowledgments, is kept: without it, simulated
+steady links with short queues ran about a quarter slower. In nine alternating
+runs each on the same connection, the median went from 43 to 202 Mbit/s. Runs
+still vary with the Wi-Fi: over 17 patched runs the slowest was 37. An earlier
+form of the patch played the film through; this form has not repeated that test.
+On simulated steady links the typical rate is about the same as unpatched.
+`TS_NETSTACK_ENABLE_RACK` made the real link slower.
+
+Only the macOS build carries the patch. The Linux packages and the Docker images
+use Tailscale's own programs, which have the same code, so a sender there is
+expected to be as slow towards a Wi-Fi viewer.
 
 **A child left behind.** Linux ends the child with its parent. macOS has no such
 rule, so before starting a node Cinema asks the control socket in its private
