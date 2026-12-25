@@ -3,8 +3,9 @@ import SwiftUI
 import VisionKit
 #endif
 
-/// The new device's offer beside the password form. Nothing here takes focus
-/// except the button that follows a decline.
+/// The new device's offer beside the password form. The only thing here that
+/// takes focus is the button for a new code, and it arrives after the form has
+/// focus.
 struct DeviceSignInPanel: View {
     @ObservedObject var controller: DeviceSignInController
 
@@ -41,6 +42,11 @@ struct DeviceSignInPanel: View {
             switch controller.state {
             case .hidden:
                 EmptyView()
+            case .retrying:
+                Text("Getting a sign-in code…")
+                    .font(.callout)
+                    .foregroundColor(Palette.muted)
+                    .multilineTextAlignment(.center)
             case .waiting(let link):
                 code(link)
                 Text("Open Cinema on a device that's signed in, go to Settings > Account > Sign in another device, and scan this code")
@@ -54,22 +60,27 @@ struct DeviceSignInPanel: View {
                     .font(.callout.weight(.semibold))
                     .foregroundColor(Palette.accent)
                     .multilineTextAlignment(.center)
+                newCodeButton
             case .denied:
                 Text("The sign-in was declined on your other device.")
                     .font(.callout)
                     .foregroundColor(Palette.muted)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
-                Button("Get a new code") { controller.retry() }
-                    #if os(tvOS)
-                    .buttonStyle(TVReadableButtonStyle(prominent: false))
-                    #else
-                    .buttonStyle(.bordered)
-                    .tint(Palette.accent)
-                    #endif
+                newCodeButton
             }
         }
         .frame(maxWidth: width)
+    }
+
+    private var newCodeButton: some View {
+        Button("Get a new code") { controller.retry() }
+            #if os(tvOS)
+            .buttonStyle(TVReadableButtonStyle(prominent: false))
+            #else
+            .buttonStyle(.bordered)
+            .tint(Palette.accent)
+            #endif
     }
 
     @ViewBuilder
@@ -115,6 +126,7 @@ struct DeviceSignInApprovalView: View {
     @State private var message: String?
     @State private var busy = false
     @State private var scanning = false
+    @State private var abandonment = DeviceSignInAbandonment()
 
     var body: some View {
         NavigationStack {
@@ -141,6 +153,9 @@ struct DeviceSignInApprovalView: View {
                 }
             }
         }
+        // Cancel and swipe-down both end here.
+        .onAppear { abandonment.opened() }
+        .onDisappear { abandonment.close() }
         .sheet(isPresented: $scanning) {
             QRCodeScannerView { payload in
                 scanning = false
@@ -228,10 +243,13 @@ struct DeviceSignInApprovalView: View {
         guard !busy else { return }
         busy = true
         message = nil
+        let api = model.requireAPI()
         Task {
             defer { busy = false }
             do {
-                claim = try await model.requireAPI().claimDeviceSignIn(code: code)
+                let found = try await api.claimDeviceSignIn(code: code)
+                claim = found
+                abandonment.claimed(decline: { try await api.denyDeviceSignIn(id: found.id) })
             } catch {
                 refused(error, step: .claim)
             }
@@ -242,14 +260,16 @@ struct DeviceSignInApprovalView: View {
         guard !busy else { return }
         busy = true
         message = nil
+        let api = model.requireAPI()
+        abandonment.answering()
         Task {
             defer { busy = false }
             do {
                 if approve {
-                    try await model.requireAPI().approveDeviceSignIn(id: claim.id)
+                    try await api.approveDeviceSignIn(id: claim.id)
                     outcome = "Approved. The other device is signing in."
                 } else {
-                    try await model.requireAPI().denyDeviceSignIn(id: claim.id)
+                    try await api.denyDeviceSignIn(id: claim.id)
                     outcome = "Not approved. The other device was not signed in."
                 }
             } catch {
@@ -257,6 +277,8 @@ struct DeviceSignInApprovalView: View {
                 if let status = (error as? APIError)?.httpStatus, status == 404 || status == 410 {
                     self.claim = nil
                     typed = ""
+                } else {
+                    abandonment.claimed(decline: { try await api.denyDeviceSignIn(id: claim.id) })
                 }
                 refused(error, step: .decide)
             }

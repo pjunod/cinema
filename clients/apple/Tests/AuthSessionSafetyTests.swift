@@ -515,6 +515,44 @@ final class AuthSessionSafetyTests: XCTestCase {
         }
     }
 
+    func testAPassingStartFailureIsRetriedWithBackoffUntilACodeArrives() async throws {
+        let unreachable: [AuthSessionHTTP.Answer] = [.http(429, "{}"), .failed(.notConnectedToInternet), .http(503, "{}")]
+        AuthSessionHTTP.configure(["/api/v1/server": .http(200, server), "/api/v1/auth/device-sign-ins": unreachable[0]])
+        try await withModel { model, _, _, _, _ in
+            await model.connect("https://saved.invalid")
+            var waits: [Int] = []
+            var states: [DeviceSignInController.State] = []
+            var controller: DeviceSignInController!
+            controller = DeviceSignInController(sleep: { [server, deviceStart] seconds in
+                waits.append(seconds)
+                states.append(controller.state)
+                guard seconds >= 30 else { return }
+                let next: AuthSessionHTTP.Answer = waits.count < unreachable.count
+                    ? unreachable[waits.count] : .http(201, deviceStart)
+                AuthSessionHTTP.replaceAnswers([
+                    "/api/v1/server": .http(200, server),
+                    "/api/v1/auth/device-sign-ins": next,
+                    "/api/v1/auth/device-sign-ins/request-1/poll": .http(200, #"{"status":"denied"}"#)
+                ])
+            })
+            await controller.run(model: model)
+            XCTAssertEqual(waits, [30, 60, 60, 2])
+            XCTAssertEqual(Array(states.prefix(3)), [.retrying, .retrying, .retrying])
+            XCTAssertEqual(controller.state, .denied)
+        }
+    }
+
+    func testLeavingDuringTheBackoffStopsAsking() async throws {
+        AuthSessionHTTP.configure(["/api/v1/server": .http(200, server), "/api/v1/auth/device-sign-ins": .http(500, "{}")])
+        try await withModel { model, _, _, _, _ in
+            await model.connect("https://saved.invalid")
+            let controller = DeviceSignInController(sleep: { _ in throw CancellationError() })
+            await controller.run(model: model)
+            XCTAssertEqual(controller.state, .retrying)
+            XCTAssertEqual(requestCount("/api/v1/auth/device-sign-ins"), 1)
+        }
+    }
+
     func testADeclinedDeviceSignInStopsUntilANewCodeIsAsked() async throws {
         AuthSessionHTTP.configure([
             "/api/v1/server": .http(200, server),

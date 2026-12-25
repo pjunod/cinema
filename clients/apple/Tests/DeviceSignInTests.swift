@@ -47,6 +47,15 @@ final class DeviceSignInLinkTests: XCTestCase {
         )
     }
 
+    func testAScannedLinkWithNoPortMeansTheWebPort() {
+        let link = "/#/link-device?code=K7QM2XRD&server=\(instance)"
+        XCTAssertEqual(ConnectionCode.origin(from: "http://media-box" + link), "http://media-box:80")
+        XCTAssertEqual(ConnectionCode.origin(from: "https://media-box" + link), "https://media-box")
+        XCTAssertEqual(ConnectionCode.origin(from: "http://media-box:32400" + link), "http://media-box:32400")
+        // A bare address keeps Cinema's default.
+        XCTAssertEqual(ConnectionCode.origin(from: "http://media-box"), "http://media-box:32400")
+    }
+
     func testRefusalsReadAsPlainSentences() {
         let message = DeviceSignInRefusal.message
         XCTAssertTrue(message(APIError.refused(status: 404, code: "sign_in_code_unknown", message: "x", positionMs: nil), .claim)
@@ -56,5 +65,39 @@ final class DeviceSignInLinkTests: XCTestCase {
         XCTAssertTrue(message(APIError.http(410), .decide).hasPrefix("That sign-in request expired"))
         XCTAssertTrue(message(APIError.http(404), .decide).hasPrefix("That sign-in request expired"))
         XCTAssertTrue(message(APIError.http(404), .claim).hasPrefix("This server can't"))
+    }
+}
+
+@MainActor
+final class DeviceSignInAbandonmentTests: XCTestCase {
+    private func decline(_ sent: XCTestExpectation) -> DeviceSignInAbandonment.Decline {
+        { sent.fulfill() }
+    }
+
+    func testClosingAnUnansweredClaimDeclinesItOnce() async {
+        let sent = expectation(description: "declined")
+        let abandonment = DeviceSignInAbandonment()
+        abandonment.claimed(decline: decline(sent))
+        abandonment.close()
+        abandonment.close()
+        await fulfillment(of: [sent], timeout: 2)
+    }
+
+    func testAClaimThatAnswersAfterTheSheetClosedIsStillDeclined() async {
+        let sent = expectation(description: "declined")
+        let abandonment = DeviceSignInAbandonment()
+        abandonment.close()
+        abandonment.claimed(decline: decline(sent))
+        await fulfillment(of: [sent], timeout: 2)
+    }
+
+    func testAnAnsweredClaimIsLeftAlone() async {
+        let sent = expectation(description: "not declined")
+        sent.isInverted = true
+        let abandonment = DeviceSignInAbandonment()
+        abandonment.claimed(decline: decline(sent))
+        abandonment.answering()
+        abandonment.close()
+        await fulfillment(of: [sent], timeout: 0.2)
     }
 }

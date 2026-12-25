@@ -11,7 +11,7 @@ enum ConnectionCode {
 
         // Another screen's sign-in code scanned before this device has a
         // server: the server it names is the useful part.
-        if let link = DeviceSignInLink.parse(candidate) { candidate = link.origin }
+        if let link = DeviceSignInLink.parse(candidate) { candidate = link.webOrigin }
 
         if let code = URLComponents(string: candidate), code.scheme?.lowercased() == "plurx" {
             guard code.host?.lowercased() == "connect",
