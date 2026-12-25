@@ -81,6 +81,8 @@ import tv.plurx.app.ui.components.imageUrl
 import tv.plurx.app.ui.components.itemResolutionFact
 import tv.plurx.app.ui.theme.Accent
 import tv.plurx.app.ui.theme.Muted
+import tv.plurx.app.ui.theme.Palette
+import tv.plurx.app.ui.theme.VideoChrome
 import tv.plurx.app.remote.*
 
 /** The "Group by" picker's place in the vertical D-pad chain. */
@@ -491,7 +493,8 @@ private fun CompactContinueHero(
         ) {
             Text(
                 "CONTINUE",
-                color = Accent,
+                // On the picture's black scrim in both modes, so Marquee takes its dark accent.
+                color = if (Palette.isMarquee) VideoChrome.accent else Accent,
                 fontSize = 10.sp,
                 fontWeight = FontWeight.Bold,
                 letterSpacing = 1.7.sp,
@@ -522,7 +525,7 @@ private fun CompactContinueHero(
             }
             if (progress > 0f) {
                 Box(Modifier.fillMaxWidth().height(3.dp).background(Color.White.copy(alpha = 0.2f))) {
-                    Box(Modifier.fillMaxWidth(progress).height(3.dp).background(Accent))
+                    Box(Modifier.fillMaxWidth(progress).height(3.dp).background(if (Palette.isMarquee) VideoChrome.accent else Accent))
                 }
             }
             Row(
@@ -530,13 +533,13 @@ private fun CompactContinueHero(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Row(
-                    Modifier.background(Accent, MaterialTheme.shapes.extraLarge)
+                    Modifier.background(Palette.accentFill, MaterialTheme.shapes.extraLarge)
                         .padding(horizontal = 14.dp, vertical = 9.dp),
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Icon(Icons.Filled.PlayArrow, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
-                    Text("Resume", color = Color.White, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+                    Icon(Icons.Filled.PlayArrow, contentDescription = null, tint = Palette.accentBadgeInk, modifier = Modifier.size(18.dp))
+                    Text("Resume", color = Palette.accentBadgeInk, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
                 }
                 compactTimeRemaining(item)?.let { remaining ->
                     Text(remaining, color = Color.White.copy(alpha = 0.58f), style = MaterialTheme.typography.labelSmall)

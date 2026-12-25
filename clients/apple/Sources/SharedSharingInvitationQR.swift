@@ -9,7 +9,9 @@ import AVFoundation
 
 /// QR transport contains the exact invitation, with no URL or network lookup.
 enum SharedSharingInvitationQR {
-    static let maximumQRBytes = 2_331 // Version 40, byte mode, M correction.
+    // Version 40, byte mode. An invitation for four serving nodes needs L correction; smaller ones keep M.
+    static let mediumQRBytes = 2_331
+    static let maximumQRBytes = 2_953
     static let maximumImageBytes = 10 * 1_024 * 1_024
 
     static func invitation(_ text: String) throws -> String {
@@ -28,7 +30,7 @@ enum SharedSharingInvitationQR {
               invitation.utf8.count <= maximumQRBytes else { return nil }
         let filter = CIFilter.qrCodeGenerator()
         filter.message = Data(invitation.utf8)
-        filter.correctionLevel = "M"
+        filter.correctionLevel = invitation.utf8.count > mediumQRBytes ? "L" : "M"
         guard let output = filter.outputImage,
               let code = CIContext().createCGImage(output, from: output.extent) else { return nil }
         // Preserve integer modules and a four-module white quiet zone in saved images.

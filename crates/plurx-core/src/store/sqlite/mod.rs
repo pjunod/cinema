@@ -1999,6 +1999,8 @@ impl SqliteStore {
         // Authored HDR10+ in Dolby Vision titles, the same additive shape. File
         // reads project it, so it is installed before the store is handed out.
         super::hdr10plus_authored::install_sqlite(&conn)?;
+        // Each movie and show's own artwork logo, the same additive shape.
+        super::title_logos::install_sqlite(&conn)?;
         // Files a scan published, ahead of index discovery's backlog: the
         // same additive extension shape.
         super::fragment_index_fresh::install_sqlite(&conn)?;

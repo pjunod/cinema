@@ -331,7 +331,7 @@
         "table": "review \u00a73 citation crates/plurx-core/src/store/hiqlite.rs:3585",
         "scope": "item",
         "item": "impl HiqliteAuthStore > fn migrate_schema",
-        "item_sha256": "99fe8e0cb8c6fec2f12b688f46e7e565db2e2e8bdace2ea98ab43351b0e6a568"
+        "item_sha256": "b66d4472be648060687b185067c1a3083448c886423b1eea30517e2600524e0e"
       },
       {
         "anchor": "impl QueueSql for HiqliteAuthStore {",
@@ -1803,7 +1803,7 @@
         "table": "Family dispatch: enqueue uses the lifecycle envelope",
         "scope": "item",
         "item": "const ENQUEUE_SQL",
-        "item_sha256": "1aee415583ead1922b817e27ab17384f5814b92be73b3b8d1fbd3b95a590d6bd"
+        "item_sha256": "792be0127542aa55d6f70f7237a6f26eed30fb962415c8d54b3006de9119405c"
       },
       {
         "anchor": "CREATE TRIGGER job_dispatch_background_job_enqueue_command\n",

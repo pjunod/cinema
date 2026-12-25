@@ -44,7 +44,9 @@ those tests in full. The main fast lane's own receipts do not read `ci.yml`.
 - An earlier pass still proves the same thing: add
   `--stands-for <DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE>` to the command and
   say why in the commit message. A runner, deadline or limit change may qualify
-  when the job itself verifies its new limit.
+  when the job itself verifies its new limit. This bullet decides, even if
+  commands changed: `ci.yml/apple` now checks receipts first, but runs the same
+  tests when it adopts nothing, and no Rust pass depends on it.
 - The change only moves the CI image: set `CI_IMAGE` and `CURRENT_JOB` in
   `workspace_rust_continuation.py` in the same change and keep `--stands-for`.
   The pin then says the recipe does what the baseline does on that image, and
@@ -62,7 +64,7 @@ those tests in full. The main fast lane's own receipts do not read `ci.yml`.
 |---|---|---|
 | `Makefile` | `apple-build`, `apple-tv-navigation-test`, the three `desktop-macos-*` rules, `web-unit-check`, every rule they depend on, and `_frame` | other plain rules, comments, help text, and plain `@node [--test] tests/{web,playback}/*.test.js` lines in `web-unit-check` |
 | `ci.yml` | `_head`, `scope`, `preflight`, `check`, `apple`, `pr_gate` | jobs with a marker file |
-| `main-fast-lane.yml` | `_head`, `paperwork`, `scope`, `structure`, `preflight`, `rust_units`, `promotion_gate`, `web_compile`, `apple_compile`, `rust_compile`, `rust_gate_reuse` | jobs with a marker file |
+| `main-fast-lane.yml` | `_head`, `paperwork`, `scope`, `structure`, `preflight`, `rust_units`, `promotion_gate`, `web_compile`, `apple_compile`, `apple_receipts`, `rust_compile`, `rust_gate_reuse` | jobs with a marker file |
 | `rust-units.yml` | `_head` and every job | none |
 | `rust_units.py`, `evidence.py`, `rust-unit-inputs.toml`, `nextest.toml`, `rust-toolchain.toml` | the whole file, `_file` | nothing |
 
