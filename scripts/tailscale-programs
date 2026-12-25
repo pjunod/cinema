@@ -73,12 +73,19 @@ def macos(output, work):
                                       stdout=subprocess.PIPE, timeout=600).stdout)
     if facts.get("Sum") != pin["macos"]["module_sum"]:
         raise ValueError("the Tailscale source differs from its pinned checksum")
-    subprocess.run([go, "install", "-trimpath", "-ldflags=-s -w",
+    # As in Tailscale's own build_dist.sh: without the stamps the programs
+    # report themselves as a broken build.
+    stamps = " ".join(f"-X tailscale.com/version.{name}={pin['version']}" for name in ("longStamp", "shortStamp"))
+    subprocess.run([go, "install", "-trimpath", f"-ldflags=-s -w {stamps}",
                     *(f"tailscale.com/cmd/{name}@v{pin['version']}" for name in PROGRAMS)],
                    cwd=work, env=env, check=True, timeout=1800)
     for name in PROGRAMS:
         shutil.copyfile(work / "path/bin" / name, output / name)
         (output / name).chmod(0o755)
+    reported = subprocess.run([output / "tailscale", "version"], env=env, check=True, timeout=60,
+                              stdout=subprocess.PIPE, text=True).stdout.splitlines()[0]
+    if reported != pin["version"]:
+        raise ValueError(f"the built tailscale reports version {reported}")
 
 
 def main():
