@@ -902,10 +902,10 @@ def found_after_stop(film, files):
     return found
 
 
-def settle(film, client, after):
+def settle(film, client, after, passes=3):
     """The passes for the record of a deleted film. It ends with the first
     that settles it: nobody looks at the folder any more after that."""
-    for _ in range(3):
+    for _ in range(passes):
         answer = client.do("settle", film.folder)
         files = film.check(f"{after}, settled")
         # A film that is in the way stays there, so another pass says the same.
@@ -1038,8 +1038,9 @@ def removed_and_thawed(lab, films, steps):
 
 def removed_and_replaced(lab, killed_at, steps):
     """The second client has seen that the path is empty. Then the first one's
-    user puts another film there. It is never replaced, and once it is gone the
-    old one goes back."""
+    user puts another film there. It is never replaced, and once it is deleted,
+    or moved to another folder, the old one goes back. What the second client
+    still remembers of the newer film must not decide that."""
     first, second = lab.clients
     digest, proven = hashlib.sha256(NEWER).hexdigest(), 0
     for step in steps:
@@ -1053,8 +1054,16 @@ def removed_and_replaced(lab, killed_at, steps):
         answer, files = settle(film, second, after)
         require(film_at_path(files) == digest, f"{film.name}: THE NEWER FILM WAS REPLACED: {answer}")
         require(not answer["settled"] and "a film is at its path already" in answer["why"], f"not reported: {answer}")
-        first.host.run(f"rm {path}")
-        answer, files = settle(film, second, f"{after}, and gone")
+        aside = shlex.quote(first.path(film.folder) + "-newer.mkv")
+        first.host.run(f"mv {path} {aside}" if proven % 2 else f"rm {path}")
+        # Alone, as the next passes could hide a wrong answer.
+        answer, files = settle(film, second, f"{after}, and gone", passes=1)
+        require("another film appeared" not in (answer["why"] or ""), f"{film.name}: A CACHE DECIDED: {answer}")
+        if not answer["settled"]:
+            answer, files = settle(film, second, f"{after}, and gone")
+        if proven % 2:
+            left = first.host.run(f"cat {aside} && rm {aside}")
+            require(left == NEWER.decode(), f"{film.name}: THE MOVED FILM CHANGED: {left!r}")
         check_settled(film, before, answer, files, after)
         proven += 1
     print(f"    {proven} times another film at the path")
