@@ -1,0 +1,8 @@
+# Shared screens faded text and drew white on gold, below 4.5:1 under Marquee.
+[[fixes]]
+id = "android.marquee-downgraded-facts-read"
+commits = ["db7fa36d2a2a529132a76ddb8e132dd0aa2aa482"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/theme/Theme.kt"
+source_anchor = "val accentBadgeInk"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/TrackListContrastTest.kt"
+test_anchor = "fun marqueesDowngradedFactsStillRead() {"

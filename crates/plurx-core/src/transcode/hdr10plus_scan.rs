@@ -96,12 +96,14 @@ pub struct PixelStart {
 
 /// The pixel read: full-range 10-bit planar R'G'B' (FFmpeg `gbrp10le`, so
 /// the planes are G, B, R), `size` per frame, on stdout. With `start`, it
-/// begins at that picture instead of the title's first.
+/// begins at that picture instead of the title's first. It decodes on
+/// `threads`, which its job must have claimed.
 pub fn proxy_decode_args(
     input: &str,
     stream: usize,
     size: (u32, u32),
     start: Option<PixelStart>,
+    threads: usize,
 ) -> Vec<String> {
     let (width, height) = size;
     let mut args: Vec<String> = ["-hide_banner", "-nostdin", "-loglevel", "error", "-copyts"]
@@ -122,6 +124,11 @@ pub fn proxy_decode_args(
     };
     args.extend(
         [
+            // Before `-i`: after it, `-threads` binds to the raw output.
+            "-filter_threads",
+            "1",
+            "-threads",
+            &threads.to_string(),
             "-i",
             input,
             "-map",

@@ -23,6 +23,7 @@ pub mod fragment_index_fresh;
 pub mod hdr10plus_authored;
 pub mod hdr10plus_generated;
 pub mod playback_device_caps;
+pub mod title_logos;
 pub use playback_device_caps::PlaybackDeviceCaps;
 pub mod playback_input_keys;
 pub use copy_index_v3::{
@@ -1558,6 +1559,8 @@ pub struct ArtworkInventoryItem {
     pub id: i64,
     pub poster_path: Option<String>,
     pub backdrop_path: Option<String>,
+    /// The title's artwork logo, from [`title_logos`].
+    pub logo_path: Option<String>,
 }
 
 /// One stored-probe row eligible for the sample-entry backfill.
@@ -3808,8 +3811,8 @@ pub trait MediaStore: Send + Sync + 'static {
     /// Every item that names at least one materialized artwork file.
     ///
     /// Cluster voters use this as a reconciliation inventory: item rows are
-    /// replicated, while the bytes named by `poster_path` and `backdrop_path`
-    /// remain node-local. This intentionally returns a narrow local projection
+    /// replicated, while the bytes named by `poster_path`, `backdrop_path` and
+    /// the title logo remain node-local. This intentionally returns a narrow local projection
     /// so a periodic node-local pass does not rendezvous at the leader or move
     /// complete catalogue rows.
     async fn items_with_artwork(&self) -> Result<Vec<ArtworkInventoryItem>, StoreError>;
@@ -3818,7 +3821,7 @@ pub trait MediaStore: Send + Sync + 'static {
         &self,
         after_item_id: i64,
         limit: i64,
-    ) -> Result<Vec<Item>, StoreError>;
+    ) -> Result<Vec<ArtworkInventoryItem>, StoreError>;
     /// Exact authority check immediately before orphan quarantine/removal.
     async fn artwork_filename_is_referenced(&self, filename: &str) -> Result<bool, StoreError>;
     /// Bounded batch authority snapshot for orphan prefiltering.
@@ -3826,6 +3829,26 @@ pub trait MediaStore: Send + Sync + 'static {
         &self,
         filenames: &[String],
     ) -> Result<Vec<String>, StoreError>;
+    /// The artwork file of a movie or show's own logo, for its current TMDB
+    /// id. `None` when it has none or has not been asked about.
+    async fn title_logo(&self, item_id: i64) -> Result<Option<String>, StoreError>;
+    /// Matched titles whose logo TMDB has not been asked for, newest first,
+    /// then those due to be asked again at `now`.
+    async fn title_logo_candidates(
+        &self,
+        now: i64,
+        limit: i64,
+    ) -> Result<Vec<title_logos::TitleLogoCandidate>, StoreError>;
+    /// Record what TMDB answered, only while the item still has the
+    /// candidate's TMDB id. Answers whether it was written.
+    async fn put_title_logo(
+        &self,
+        candidate: &title_logos::TitleLogoCandidate,
+        outcome: &title_logos::TitleLogoOutcome,
+        now: i64,
+    ) -> Result<bool, StoreError>;
+    /// Forget a logo whose file no node holds, so it is fetched again.
+    async fn forget_title_logo(&self, item_id: i64, filename: &str) -> Result<bool, StoreError>;
     /// One page of a library's grid, optionally narrowed to a single genre.
     ///
     /// The genre is matched against the item's stored list (migration v13),
@@ -8146,6 +8169,19 @@ impl CatalogueReader {
             }
         }
         self.authority.offloaded_leaf_counts(ids).await
+    }
+
+    /// A title's logo, from the bounded replica when it is proven fresh
+    /// enough, like the item read beside it.
+    pub async fn title_logo(&self, item_id: i64) -> Result<Option<String>, StoreError> {
+        #[cfg(feature = "hiqlite-store")]
+        if let Some(result) = self
+            .bounded(move |store| async move { store.local_title_logo(item_id).await })
+            .await
+        {
+            return Ok(result);
+        }
+        self.authority.title_logo(item_id).await
     }
 
     pub async fn get_item_children(&self, parent_id: i64) -> Result<Vec<Item>, StoreError> {
