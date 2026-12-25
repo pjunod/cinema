@@ -2214,24 +2214,76 @@ const PEER_POOL_IDLE_TIMEOUT: Duration = crate::cluster::timing::membership::PEE
 /// manager's behalf, and every clone of the manager shares it. A client built
 /// per caller is a connection pool per caller: nothing is reused, and each
 /// request pays a fresh TCP and TLS handshake.
+///
+/// Requests that register their connection with a playback assignment are the
+/// one exception, and use [`PeerHttpClient::custody_lane`].
 #[derive(Clone)]
-pub struct PeerHttpClient(Result<reqwest::Client, String>);
+pub struct PeerHttpClient {
+    shared: Result<reqwest::Client, String>,
+    custody: Arc<Mutex<BTreeMap<uuid::Uuid, CustodyLane>>>,
+}
+
+/// The connections of one playback assignment to its owner.
+struct CustodyLane {
+    client: reqwest::Client,
+    used: Instant,
+}
 
 impl PeerHttpClient {
     fn new() -> Self {
-        Self(
-            reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(PEER_CONNECT_TIMEOUT)
-                .pool_idle_timeout(PEER_POOL_IDLE_TIMEOUT)
-                .build()
-                .map_err(|error| error.to_string()),
-        )
+        Self {
+            shared: Self::pool(),
+            custody: Arc::default(),
+        }
     }
 
-    /// The pooled client, or why it could not be built.
-    pub fn into_result(self) -> Result<reqwest::Client, String> {
-        self.0
+    fn pool() -> Result<reqwest::Client, String> {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(PEER_CONNECT_TIMEOUT)
+            .pool_idle_timeout(PEER_POOL_IDLE_TIMEOUT)
+            .build()
+            .map_err(|error| error.to_string())
+    }
+
+    /// The shared pool, or why it could not be built.
+    pub fn shared(&self) -> Result<reqwest::Client, String> {
+        self.shared.clone()
+    }
+
+    /// The pool for requests whose connection the owner registers as a writer
+    /// of the assignment `incarnation`.
+    ///
+    /// The owner closes every registered connection when that assignment
+    /// retires, because retirement needs proof that the writers are gone. An
+    /// idle HTTP/1.1 connection closes without notice, so a request already
+    /// written to it is lost. In the shared pool that request could be any
+    /// other viewer's. Here it can only belong to the retired assignment.
+    ///
+    /// A lane unused for the idle timeout holds no idle connection worth
+    /// keeping, so it is dropped on the next lookup. Requests in flight keep
+    /// their own connection.
+    pub fn custody_lane(&self, incarnation: uuid::Uuid) -> Result<reqwest::Client, String> {
+        let now = Instant::now();
+        let mut lanes = self.custody.lock().expect("peer custody lanes");
+        // Refreshed before the sweep: `used` is the last lookup, so a lane whose
+        // last body streamed for longer may still hold a live connection.
+        if let Some(lane) = lanes.get_mut(&incarnation) {
+            lane.used = now;
+        }
+        lanes.retain(|_, lane| now.duration_since(lane.used) < PEER_POOL_IDLE_TIMEOUT);
+        if let Some(lane) = lanes.get(&incarnation) {
+            return Ok(lane.client.clone());
+        }
+        let client = Self::pool()?;
+        lanes.insert(
+            incarnation,
+            CustodyLane {
+                client: client.clone(),
+                used: now,
+            },
+        );
+        Ok(client)
     }
 }
 
