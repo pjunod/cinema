@@ -44,6 +44,32 @@ final class SharedSharingManagementTests: XCTestCase {
     private func exportWire() -> String { """
         {"exports":[{"grant":{"id":"\(uuid)","recipient_server_id":"\(server)","state":"pending","scope_generation":1,"credential_generation":1,"catalogue_generation":1,"mutation_generation":\(precise),"pending_expires_at_ms":1},"recipient_name":"Recipient B","invitation_id":"\(uuid)","claim_id":"\(epoch)","library_ids":["\(precise)"],"pairing_code":"1234567890abcdef"}],"next":null}
         """ }
+    private func connectionWire(_ outcome: String?) -> Data {
+        let rows = outcome.map { "[{\"ts_fqdn\":\"a.tail1.ts.net\",\"outcome\":\"\($0)\"}]" } ?? "null"
+        return Data("{\"network\":[{\"ts_fqdn\":\"a.tail1.ts.net\",\"invite_url\":\"https://login.tailscale.com/admin/invite/code\"}],\"connected\":false,\"acceptance\":\(rows)}".utf8)
+    }
+    func testOnlyAnExplicitImportAsksCinemaToAcceptAndEachOutcomeKeepsOrDropsItsLink() async throws {
+        let client = try client(), invitation = "cinema-connect-v1:AAAA"
+        SharedManagementHTTP.body = connectionWire("accepted")
+        let accepted = try await client.acceptConnection(invitation)
+        XCTAssertEqual(try requestJSON()["accept"], .bool(true)); XCTAssertTrue(accepted.unaccepted.isEmpty)
+        SharedManagementHTTP.body = connectionWire("different_account")
+        let refused = try await client.acceptConnection(invitation)
+        XCTAssertEqual(refused.unaccepted.count, 1)
+        XCTAssertTrue(try XCTUnwrap(refused.reasons(for: refused.unaccepted).first).contains("different Tailscale account"))
+        SharedManagementHTTP.body = connectionWire(nil)
+        let probed = try await client.connection(invitation, probe: true)
+        XCTAssertNil(try requestJSON()["accept"]); XCTAssertEqual(probed.unaccepted.count, 1); XCTAssertTrue(probed.reasons(for: probed.unaccepted).isEmpty)
+    }
+    func testAServerThatPredatesAcceptanceIsAskedAgainWithoutIt() async throws {
+        let client = try client()
+        SharedManagementHTTP.status = 400; SharedManagementHTTP.body = Data("{\"code\":\"sharing_invalid_request\",\"message\":\"Invalid\"}".utf8)
+        SharedManagementHTTP.beforeResponse = { [wire = connectionWire(nil)] in
+            if SharedManagementHTTP.requests.count == 2 { SharedManagementHTTP.status = 200; SharedManagementHTTP.body = wire }
+        }
+        let fallback = try await client.acceptConnection("cinema-connect-v1:AAAA")
+        XCTAssertEqual(SharedManagementHTTP.requests.count, 2); XCTAssertNil(try requestJSON()["accept"]); XCTAssertEqual(fallback.unaccepted.count, 1)
+    }
     func testSavedInvitationQRCodeRoundTripsExactPayload() throws {
         let invitation = "cinema-share-v1:" + String(repeating: "Ab09_-", count: 120)
         let image = try XCTUnwrap(SharedSharingInvitationQR.image(for: invitation))

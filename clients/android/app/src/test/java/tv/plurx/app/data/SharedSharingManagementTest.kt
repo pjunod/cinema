@@ -47,6 +47,24 @@ class SharedSharingManagementTest {
         requests.clear(); status = 409; body = """{"code":"sharing_conflict","message":"Refresh generation"}"""
         assertNotNull(runCatching { client.scope(row, emptyList()) }.exceptionOrNull()); assertEquals(1, requests.size)
     }
+    @Test fun onlyAnExplicitImportAsksCinemaToAcceptAndEachOutcomeKeepsOrDropsItsLink(): Unit = runBlocking {
+        val client = client(); val link = "https://login.tailscale.com/admin/invite/code"
+        fun reply(outcome: String?) = """{"network":[{"ts_fqdn":"a.tail1.ts.net","invite_url":"$link"}],"connected":false,"acceptance":${outcome?.let { """[{"ts_fqdn":"a.tail1.ts.net","outcome":"$it"}]""" }}}"""
+        body = reply("accepted"); val accepted = client.acceptConnection("cinema-connect-v1:AAAA")
+        assertEquals(JsonPrimitive(true), requestJSON()["accept"]); assertTrue(accepted.unaccepted.isEmpty())
+        body = reply("different_account"); val refused = client.acceptConnection("cinema-connect-v1:AAAA")
+        assertEquals(listOf(link), refused.unaccepted.map { it.url }); assertTrue(refused.reasons(refused.unaccepted).single().contains("different Tailscale account"))
+        body = reply(null); val probed = client.connection("cinema-connect-v1:AAAA", probe = true)
+        assertNull(requestJSON()["accept"]); assertEquals(1, probed.unaccepted.size); assertTrue(probed.reasons(probed.unaccepted).isEmpty())
+    }
+    @Test fun aServerThatPredatesAcceptanceIsAskedAgainWithoutIt(): Unit = runBlocking {
+        val client = client(); status = 400; body = """{"code":"sharing_invalid_request","message":"Invalid"}"""
+        beforeResponse = { if (requests.size == 2) { status = 200; body = """{"network":[],"connected":false}""" } }
+        client.acceptConnection("cinema-connect-v1:AAAA")
+        assertEquals(2, requests.size); assertNull(requestJSON()["accept"])
+        requests.clear(); beforeResponse = null; status = 503; body = """{"code":"sharing_unavailable","message":"Later"}"""
+        assertNotNull(runCatching { client.acceptConnection("cinema-connect-v1:AAAA") }.exceptionOrNull()); assertEquals(1, requests.size)
+    }
     @Test fun endpointAndAssignmentReadsFailClosedAndMutationBodyIsBounded(): Unit = runBlocking {
         val client = client()
         val endpoint = SharedSharingEndpoint("100.64.1.2", "fd7a:115c:a1e0::1", "cinema.example.ts.net", 8443, "a".repeat(64))

@@ -143,8 +143,11 @@ impl Account {
 /// The path with its IDs replaced, for logs.
 fn route_template(path: &str) -> String {
     let mut segments: Vec<&str> = path.split('/').collect();
-    if matches!(segments[0], "device" | "device-invites") && segments.len() > 1 {
+    if matches!(segments[0], "device" | "device-invites" | "users") && segments.len() > 1 {
         segments[1] = "{id}";
+    }
+    if matches!(segments[..], ["tailnet", _, "keys", _]) {
+        segments[3] = "{id}";
     }
     segments.join("/")
 }
@@ -395,6 +398,12 @@ struct Device {
     addresses: Vec<String>,
     #[serde(default)]
     is_external: bool,
+    /// The login of the user who owns an untagged device.
+    #[serde(default)]
+    user: String,
+    /// A tagged device belongs to its tags, not to a user.
+    #[serde(default)]
+    tags: Vec<String>,
 }
 /// The complete device listing of the key's tailnet; never a partial one.
 async fn devices(account: &Account) -> Result<Vec<Device>> {
@@ -1423,6 +1432,17 @@ fn issue_timeout(state: &AppState) -> Duration {
     let _ = state;
     ISSUE_TIMEOUT
 }
+/// The node whose key acts for this server, settling an open designation.
+async fn settled_holder(state: &AppState) -> Result<Option<String>> {
+    match designated(state).await? {
+        Some(holder) => Ok(Some(holder)),
+        None => {
+            // The first pass has not claimed yet.
+            settle_key(state).await.map_err(|failed| failed.code)?;
+            designated(state).await
+        }
+    }
+}
 async fn issue_inner(state: &AppState, invite: &Invitation, begun: &mut Begun) -> Result<Secret> {
     let deadline = tokio::time::Instant::now() + issue_timeout(state);
     // Nothing is created before the record, so this part may be cut short.
@@ -1808,13 +1828,7 @@ pub(crate) async fn run(state: AppState, stop: CancellationToken) {
 pub(crate) async fn issue(state: &AppState, invite: Invitation) -> Result<Secret> {
     let invitation_id = invite.id;
     let result = async {
-        let mut holder = designated(state).await?;
-        if holder.is_none() {
-            // The first pass has not claimed yet.
-            settle_key(state).await.map_err(|failed| failed.code)?;
-            holder = designated(state).await?;
-        }
-        match holder {
+        match settled_holder(state).await? {
             Some(holder) if holder != state.node_id => {
                 crate::sharing_handoff::issue(state, &holder, &invite).await
             }
@@ -2073,6 +2087,8 @@ mod tests {
             name: endpoint.ts_fqdn.clone(),
             addresses: vec![endpoint.ipv4.to_string()],
             is_external: false,
+            user: String::new(),
+            tags: Vec::new(),
         }];
         assert_eq!(
             select_devices(&rows, std::slice::from_ref(&endpoint)).expect("owned device"),
@@ -2095,6 +2111,8 @@ mod tests {
             name: name.into(),
             addresses: vec!["100.64.0.2".into()],
             is_external,
+            user: String::new(),
+            tags: Vec::new(),
         };
         let rows = vec![
             device("111", "nMember", "cinema-home-b.tail123.ts.net", false),
@@ -2155,3 +2173,5 @@ mod tests {
 
 #[cfg(test)]
 pub(crate) mod record_tests;
+
+pub(crate) mod accept;

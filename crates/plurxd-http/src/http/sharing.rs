@@ -1595,6 +1595,10 @@ struct ConnectionRequest {
     invitation: Secret,
     #[serde(default)]
     probe: bool,
+    /// The administrator chose to accept this invitation: accept its Tailscale
+    /// device shares with the saved API key. Never set by a repeated check.
+    #[serde(default)]
+    accept: bool,
 }
 async fn connection(
     _admin: AdminUser,
@@ -1611,7 +1615,7 @@ async fn connection(
     if invite.expires_at_ms > now.saturating_add(MAX_INVITATION_TTL_MS + 300_000) {
         return Err(invalid());
     }
-    let diagnosis = if request.probe {
+    let diagnosis = if request.probe || request.accept {
         let diagnosis =
             crate::sharing_diagnosis::diagnose(&state, &invite.endpoints, &invite.identity).await;
         crate::sharing_diagnosis::log(&diagnosis, "invitation", &invite.id);
@@ -1635,8 +1639,14 @@ async fn connection(
             "sharing connection could not be verified"
         );
     }
+    // A source that already answers needs nothing accepted.
+    let acceptance = if request.accept && !connected && !combined.network.is_empty() {
+        Some(crate::sharing_network::accept::accept(&state, invite.id, &combined.network).await)
+    } else {
+        None
+    };
     Ok(Json(
-        json!({"name":invite.name,"network":combined.network,"connected":connected,"connection_error":connection_error,"diagnosis":diagnosis}),
+        json!({"name":invite.name,"network":combined.network,"connected":connected,"connection_error":connection_error,"diagnosis":diagnosis,"acceptance":acceptance}),
     ))
 }
 fn legacy_code(outcome: &str) -> &'static str {

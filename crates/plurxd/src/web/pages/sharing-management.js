@@ -864,7 +864,7 @@ function sharingScheduleSetup(){
   },5000);
 }
 function sharingStopConnection(){const s=SHARING_MANAGEMENT;if(s?.connectionTimer!=null&&typeof clearTimeout==="function")clearTimeout(s.connectionTimer);if(s)s.connectionTimer=null;}
-function sharingEdit(key,value){sharingQRStop();const s=SHARING_MANAGEMENT,e=s?.editor;if(!e||e.busy||!sharingCurrent(s.capture))return;e[key]=value;if(key==="text"){sharingStopConnection();e.connection=null;e.connectionVerified=false;e.connectionAttempts=0;e.connectionError="";e.diagnosis=null;e.waitingConnection=false;}e.revision++;}
+function sharingEdit(key,value){sharingQRStop();const s=SHARING_MANAGEMENT,e=s?.editor;if(!e||e.busy||!sharingCurrent(s.capture))return;e[key]=value;if(key==="text"){sharingStopConnection();e.connection=null;e.connectionVerified=false;e.connectionAttempts=0;e.connectionError="";e.diagnosis=null;e.acceptance=null;e.waitingConnection=false;}e.revision++;}
 function sharingCloseEditor(){sharingQRStop();sharingStopConnection();const s=SHARING_MANAGEMENT;if(!s)return;if(s.editor?.returnInvite)return sharingReturnInvitation();s.revision++;s.editor=null;sharingPaint();}
 async function sharingCopyInvitation(){
   const s=SHARING_MANAGEMENT,invitation=s?.invitation;if(!invitation||!sharingCurrent(s.capture))return;
@@ -1017,8 +1017,12 @@ function sharingEditorHTML(e){
     }else{
       const form=sharingQRImportHTML(e)+(e.mode==="import"?sharingInput("Share name (optional)","name",e.name)+`<p class="hint">Use a name your household recognizes, such as Alex’s Cinema. Leave blank to use the Source Cinema’s name. You can rename it later; this name stays local to your Cinema.</p>`:"");
       const id=sharingIdentity(s.status),account=id?.login||id?.tailnet;
-      const guidance=e.connection?.length?`<p>Open the link below and accept the Tailscale share <strong>while signed in to ${account?"the Tailscale account "+esc(account):"the Tailscale account this Cinema server's host uses"}</strong> — that is the account this Cinema connects with. If your browser is signed in to Tailscale as someone else, for example the person who sent the invitation, sign out of Tailscale first or open the link in a private window. Then return here and keep this page open until the invitation is imported.</p>`:"";
-      content=e.connection?`<section class="sharing-progress"><h4>Connect to ${esc(e.sourceName||"the other Cinema")}</h4>${guidance}`+e.connection.map(row=>`<p><a href="${esc(row.invite_url)}" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">Authorize connection to ${esc(row.ts_fqdn)}</a></p>`).join("")+`<p role="status" aria-live="polite">${e.waitingConnection?"Checking the private connection automatically… ":""}${e.diagnosis?"":esc(e.connectionError||"")}</p>${e.diagnosis?sharingDiagnosisHTML(e.diagnosis):""}<p>No Cinema import is saved until this connection succeeds. Leaving this form cancels the attempt.</p></section><details><summary>Use a different invitation</summary>${form}</details>`:form;
+      // A share Cinema accepted needs no link while the connection comes up.
+      const handled=row=>e.waitingConnection&&SHARING_ACCEPTED.has(e.acceptance?.[row.ts_fqdn]);
+      const links=(e.connection||[]).filter(row=>!handled(row)),accepted=(e.connection||[]).filter(handled);
+      const reasons=[...new Set(links.map(row=>sharingAcceptanceReason(e.acceptance?.[row.ts_fqdn])).filter(Boolean))].map(text=>`<p>${esc(text)}</p>`).join("");
+      const guidance=accepted.map(row=>`<p>Cinema authorized the Tailscale connection to ${esc(row.ts_fqdn)} with the saved API key. Connecting can take a few seconds.</p>`).join("")+reasons+(!links.length?"":`<p>Open the link below and accept the Tailscale share <strong>while signed in to ${account?"the Tailscale account "+esc(account):"the Tailscale account this Cinema server's host uses"}</strong> — that is the account this Cinema connects with. If your browser is signed in to Tailscale as someone else, for example the person who sent the invitation, sign out of Tailscale first or open the link in a private window. Then return here and keep this page open until the invitation is imported.</p>`);
+      content=e.connection?`<section class="sharing-progress"><h4>Connect to ${esc(e.sourceName||"the other Cinema")}</h4>${guidance}`+links.map(row=>`<p><a href="${esc(row.invite_url)}" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">Authorize connection to ${esc(row.ts_fqdn)}</a></p>`).join("")+`<p role="status" aria-live="polite">${e.waitingConnection?"Checking the private connection automatically… ":""}${e.diagnosis?"":esc(e.connectionError||"")}</p>${e.diagnosis?sharingDiagnosisHTML(e.diagnosis):""}<p>No Cinema import is saved until this connection succeeds. Leaving this form cancels the attempt.</p></section><details><summary>Use a different invitation</summary>${form}</details>`:form;
     }
   }
   else if(e.mode==="approve")content=`<p>Compare the importing Cinema's pairing code and type it here. Approval is never automatic.</p>`+sharingInput("Pairing code","text",e.text);
@@ -1071,8 +1075,8 @@ async function sharingSave(){
       if(!e.networkStatus.configured)throw new Error("The save was confirmed, but no API key is available on this node. Refresh connections to check which node is serving this page.");
     }else if(mode==="import"||mode==="repair"){
       if(e.text.startsWith("cinema-connect-v1:")&&!e.connectionVerified){
-        const r=await sharingRequest("/sharing/connection",{method:"POST",body:{invitation:sharingInvitation(e.text),probe:true},capture:c});
-        e.connection=sharingNetworkRows(r.network);e.sourceName=typeof r.name==="string"?r.name:"";
+        const r=await sharingRequest("/sharing/connection",{method:"POST",body:{invitation:sharingInvitation(e.text),probe:true,...(mode==="import"?{accept:true}:{})},capture:c});
+        e.connection=sharingNetworkRows(r.network);e.acceptance=sharingAcceptance(r.acceptance,e.connection);e.sourceName=typeof r.name==="string"?r.name:"";
         e.connectionError=sharingConnectionMessage(r.connection_error);e.diagnosis=sharingDiagnosis(r.diagnosis);e.connectionAttempts=0;
         if(r.connected!==true){e.waitingConnection=true;return;}
         e.connectionVerified=true;
@@ -1148,6 +1152,29 @@ function sharingNetworkRows(rows){
   }
   return rows;
 }
+const SHARING_ACCEPTED=new Set(["accepted","already_shared"]);
+const SHARING_ACCEPTANCE_REASONS={
+  already_shared:"This Tailscale share was already accepted, but the other Cinema still does not answer. If another person in your tailnet accepted it, ask for a fresh invitation.",
+  accepted:"Cinema authorized this Tailscale connection, but the other Cinema still does not answer.",
+  no_key:"No Tailscale API key is saved, so Cinema can't authorize this connection for you.",
+  key_refused:"Tailscale refused the saved API key. It may have expired. Replace it under Tailscale account, or use the link.",
+  different_account:"The saved API key belongs to a different Tailscale account than the one this Cinema connects with, so Cinema did not use it.",
+  account_unconfirmed:"Cinema couldn't confirm that the saved API key and this Cinema's Tailscale device belong to the same user, so it did not use the key.",
+  not_connected:"This Cinema isn't connected to Tailscale yet, so it can't authorize the connection.",
+  refused:"Tailscale refused this share. It may have expired, been used already, or be meant for someone else. If the link doesn't work either, ask for a fresh invitation.",
+  unexpected_device:"The link shared a different device than the invitation names. Check with the other owner before continuing.",
+  holder_unreachable:"The server that keeps your Tailscale API key did not answer, so Cinema couldn't authorize this connection.",
+  holder_outdated:"The server that keeps your Tailscale API key runs an older Cinema version. Update it so Cinema can authorize connections for you.",
+  rate_limited:"Tailscale or the server that keeps the key is limiting requests. Wait a minute and try again, or use the link.",
+  unavailable:"Cinema couldn't reach Tailscale to authorize this connection.",
+  outcome_unknown:"Tailscale did not confirm whether it authorized this connection."
+};
+function sharingAcceptance(rows,network){
+  if(rows==null)return null;
+  if(!Array.isArray(rows)||rows.length!==network.length||rows.some((row,i)=>row?.ts_fqdn!==network[i].ts_fqdn||typeof row.outcome!=="string"))throw new Error("Invalid private connection response");
+  return Object.fromEntries(rows.map(row=>[row.ts_fqdn,row.outcome]));
+}
+function sharingAcceptanceReason(outcome){return outcome?(Object.hasOwn(SHARING_ACCEPTANCE_REASONS,outcome)?SHARING_ACCEPTANCE_REASONS[outcome]:"Cinema couldn't authorize this connection for you."):"";}
 function sharingConnectionMessage(code){
   const messages={
     sharing_peer_unavailable:"The other Cinema’s sharing listener is not reachable. Tailscale authorization alone does not verify it. Check Connection setup on both Cinema servers; the private listener and forwarding must be configured.",

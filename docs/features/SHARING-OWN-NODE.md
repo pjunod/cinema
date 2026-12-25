@@ -129,8 +129,8 @@ before anything else, and a node that does not hold the key answers 404 to
 everything but `node` (and `status`, which the designated node answers even
 when its key is unusable). Each member may make each kind of request at most
 once per interval (429 `sharing_handoff_rate_limited`): 20 s for `join`, `keep`
-and `remove`, 2 s for `issue` and `discard`, and no limit for `status` and
-`node`.
+and `remove`, 2 s for `issue`, `discard` and `accept`, and no limit for `status`,
+`node` and `accept_key`.
 
 | `op` | Who answers | What it does |
 |---|---|---|
@@ -140,6 +140,8 @@ and `remove`, 2 s for `issue` and `discard`, and no limit for `status` and
 | `issue` | Key holder | Creates an invitation's device shares and returns the combined invitation sealed to the member. The member sends a stand-in secret, never the real one |
 | `status` | Designated server | Returns the account status that every member's page shows |
 | `discard` | Key holder | Removes one stranded share record |
+| `accept_key` | Key holder | Returns a one-time public key for the member's next `accept`, valid for 60 s |
+| `accept` | Key holder | Accepts another Cinema's device shares, when the key's user owns the member's Tailscale device, and returns one outcome per share |
 | `node` | Every member | Reports its own name, Tailscale setup and device, and whether it holds a key; no sign-in link |
 
 `join`, `keep` and `remove` act only for the **requesting member's own device**.
@@ -147,6 +149,15 @@ and `remove`, 2 s for `issue` and `discard`, and no limit for `status` and
 with endpoints from its published addresses. `discard` is restricted to a
 stranded record: one awaiting cleanup that a fresh device listing shows the key
 cannot finish.
+
+`accept` names the asking member's own Tailscale device. Tailscale gives an
+accepted share to the key's user alone, so the holder reads the key's owner
+from Tailscale (`tailnet/-/keys/{id}`, then `users/{id}`) and accepts nothing
+unless that login owns the named, untagged, non-external device in its own
+listing. Whoever reads a link on a cleartext peer link could accept it instead,
+so the member first asks for a one-time X25519 key (`accept_key`) and seals the
+links to it. A holder from before these operations answers 400, and the member
+shows the links.
 
 The join key is sealed because the peer link may be cleartext on a trusted
 network: the member sends a one-time X25519 public key, the holder answers with

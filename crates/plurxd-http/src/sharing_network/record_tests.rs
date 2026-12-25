@@ -26,6 +26,11 @@ pub(crate) struct Api {
     keep_shares: bool,
     /// How long a created share takes to be answered.
     share_delay: std::time::Duration,
+    /// The login of the user who owns each key, when Tailscale tells.
+    pub(crate) logins: BTreeMap<&'static str, &'static str>,
+    /// Each link someone sent: the status its acceptance answers with, and the
+    /// device it really shares.
+    pub(crate) offers: BTreeMap<String, (u16, String)>,
     /// Runs when Tailscale has created a share, before it answers.
     on_share: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -110,8 +115,55 @@ async fn serve_api(api: Shared) -> String {
         api.lock().expect("api").calls.push("mint".into());
         Json(json!({"key":"tskey-auth-kExample-0123"}))
     }
+    async fn key(
+        State(api): State<Shared>,
+        headers: HeaderMap,
+    ) -> std::result::Result<Json<Value>, StatusCode> {
+        let mut api = api.lock().expect("api");
+        api.calls.push("key".into());
+        let known = api.logins.contains_key(bearer(&headers).as_str());
+        known
+            .then(|| Json(json!({"id":"account","userId":"uOwner"})))
+            .ok_or(StatusCode::NOT_FOUND)
+    }
+    async fn user(State(api): State<Shared>, headers: HeaderMap) -> Json<Value> {
+        let api = api.lock().expect("api");
+        Json(json!({"loginName":api.logins[bearer(&headers).as_str()]}))
+    }
+    async fn accept(
+        State(api): State<Shared>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> std::result::Result<Json<Value>, StatusCode> {
+        let mut api = api.lock().expect("api");
+        let link = body["invite"].as_str().expect("link").to_owned();
+        api.calls.push(format!("accept {link}"));
+        let key = bearer(&headers);
+        let login = api.logins[key.as_str()];
+        let offer = api.offers.get_mut(&link).ok_or(StatusCode::NOT_FOUND)?;
+        let (status, name) = offer.clone();
+        // A link works once.
+        offer.0 = 410;
+        if status == 410 {
+            return Err(StatusCode::GONE);
+        }
+        let mut shared = device("77", "x", "tail-x", "100.64.7.7");
+        shared["name"] = json!(name);
+        shared["isExternal"] = json!(true);
+        let listing = api.listings.get_mut(key.as_str()).expect("listing");
+        listing.push(shared);
+        if status != 200 {
+            return Err(StatusCode::from_u16(status).expect("status"));
+        }
+        Ok(Json(
+            json!({"device":{"fqdn":name},"acceptedBy":{"loginName":login}}),
+        ))
+    }
     let app = Router::new()
         .route("/tailnet/-/devices", get(listing))
+        .route("/tailnet/-/keys/{id}", get(key))
+        .route("/users/{id}", get(user))
+        .route("/device-invites/-/accept", post(accept))
         .route("/device-invites/{id}", get(invite).merge(delete(revoke)))
         .route("/device/{id}/device-invites", post(share))
         .route("/device/{id}", delete(remove_device))

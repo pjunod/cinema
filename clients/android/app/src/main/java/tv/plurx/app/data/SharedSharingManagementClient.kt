@@ -79,9 +79,46 @@ internal class SharedSharingManagementClient private constructor(private val aut
         return json.decodeFromJsonElement<SharedSharingInvitation>(wire).also { id(it.id); invitation(it.invitation) }
     }
     data class NetworkShare(val fqdn: String, val url: String)
-    data class Connection(val shares: List<NetworkShare>, val connected: Boolean)
-    suspend fun connection(value: String, probe: Boolean = false): Connection {
-        val wire = request("sharing/connection", "POST", buildJsonObject { put("invitation", invitation(value)); put("probe", probe) }).jsonObject
+    /** What Cinema did with one Tailscale share and its saved API key. */
+    data class ShareOutcome(val fqdn: String, val outcome: String) {
+        val accepted: Boolean get() = outcome == "accepted" || outcome == "already_shared"
+        val reason: String get() = when (outcome) {
+            "accepted" -> "Cinema authorized this Tailscale connection, but the other Cinema still does not answer."
+            "already_shared" -> "This Tailscale share was already accepted, but the other Cinema still does not answer. If another person in your tailnet accepted it, ask for a fresh invitation."
+            "no_key" -> "No Tailscale API key is saved, so Cinema can’t authorize this connection for you."
+            "key_refused" -> "Tailscale refused the saved API key. It may have expired. Replace it, or use the link."
+            "different_account" -> "The saved API key belongs to a different Tailscale account than the one this Cinema connects with, so Cinema did not use it."
+            "account_unconfirmed" -> "Cinema couldn’t confirm that the saved API key and this Cinema’s Tailscale device belong to the same user, so it did not use the key."
+            "not_connected" -> "This Cinema isn’t connected to Tailscale yet, so it can’t authorize the connection."
+            "refused" -> "Tailscale refused this share. It may have expired, been used already, or be meant for someone else. If the link doesn’t work either, ask for a fresh invitation."
+            "unexpected_device" -> "The link shared a different device than the invitation names. Check with the other owner before continuing."
+            "holder_unreachable" -> "The server that keeps your Tailscale API key did not answer, so Cinema couldn’t authorize this connection."
+            "holder_outdated" -> "The server that keeps your Tailscale API key runs an older Cinema version. Update it so Cinema can authorize connections for you."
+            "rate_limited" -> "Tailscale or the server that keeps the key is limiting requests. Wait a minute and try again, or use the link."
+            "unavailable" -> "Cinema couldn’t reach Tailscale to authorize this connection."
+            "outcome_unknown" -> "Tailscale did not confirm whether it authorized this connection."
+            else -> "Cinema couldn’t authorize this connection for you."
+        }
+    }
+    data class Connection(val shares: List<NetworkShare>, val connected: Boolean, val acceptance: List<ShareOutcome> = emptyList()) {
+        /** The shares that still need their link opened by hand. */
+        val unaccepted: List<NetworkShare> get() = shares.filter { share -> acceptance.none { it.fqdn == share.fqdn && it.accepted } }
+        /** Why Cinema did not authorize these shares itself, each reason once. */
+        fun reasons(links: List<NetworkShare>): List<String> =
+            acceptance.filter { row -> links.any { it.fqdn == row.fqdn } }.map { it.reason }.distinct()
+    }
+    /** Check an invitation the administrator just accepted, letting Cinema
+     *  authorize its Tailscale shares. A server from before that refuses the
+     *  request; it is then asked as before and the links are used. */
+    suspend fun acceptConnection(value: String): Connection {
+        val body = buildJsonObject { put("invitation", invitation(value)); put("probe", true); put("accept", true) }
+        val wire = try { request("sharing/connection", "POST", body) }
+        catch (refused: RefusalException) { if (refused.status != 400) throw refused; return connection(value) }
+        return parseConnection(wire.jsonObject)
+    }
+    suspend fun connection(value: String, probe: Boolean = false): Connection =
+        parseConnection(request("sharing/connection", "POST", buildJsonObject { put("invitation", invitation(value)); put("probe", probe) }).jsonObject)
+    private fun parseConnection(wire: JsonObject): Connection {
         val shares = wire.getValue("network").jsonArray.map { item ->
             val row = item.jsonObject
             val url = row.getValue("invite_url").jsonPrimitive.content
@@ -89,7 +126,10 @@ internal class SharedSharingManagementClient private constructor(private val aut
             NetworkShare(row.getValue("ts_fqdn").jsonPrimitive.content, url)
         }
         require(shares.size <= 4 && shares.map { it.fqdn }.toSet().size == shares.size)
-        return Connection(shares, wire.getValue("connected").jsonPrimitive.boolean)
+        val acceptance = wire["acceptance"]?.takeUnless { it == JsonNull }?.jsonArray.orEmpty().map { item ->
+            ShareOutcome(item.jsonObject.getValue("ts_fqdn").jsonPrimitive.content, item.jsonObject.getValue("outcome").jsonPrimitive.content)
+        }
+        return Connection(shares, wire.getValue("connected").jsonPrimitive.boolean, acceptance)
     }
     suspend fun authorizeNetwork(token: String) {
         require(request("sharing/network-authorization", "PUT", buildJsonObject { put("token", token) }).jsonObject.getValue("configured").jsonPrimitive.boolean)

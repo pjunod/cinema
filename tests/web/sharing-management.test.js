@@ -501,6 +501,31 @@ test("combined invitation waits for private consent then imports once automatica
  assert.equal(requests.filter(r=>r.path.endsWith("/sharing/imports")).length,1);
  assert.equal(m.state().editor.text,"");
 });
+const consent=(outcome,connected=false)=>reply({network:[{ts_fqdn:"source.tail123.ts.net",invite_url:"https://login.tailscale.com/admin/invite/consent_123"}],connected,acceptance:outcome?[{ts_fqdn:"source.tail123.ts.net",outcome}]:null});
+test("an import Cinema authorizes itself shows no link, and only the explicit import asks for it",async()=>{
+ const timers=[];let probes=0;
+ const {c,m,requests,element}=harness(async(path)=>path.endsWith("/sharing/connection")?(++probes===1?consent("accepted"):consent(null,true)):reply(imported()));
+ c.setTimeout=fn=>{timers.push(fn);return timers.length;};c.clearTimeout=()=>{};
+ await m.open("import");m.edit("text","cinema-connect-v1:AAAA");await m.save();
+ assert.doesNotMatch(element.innerHTML,/admin\/invite/);assert.match(element.innerHTML,/Cinema authorized the Tailscale connection to source/);
+ await timers.shift()();
+ const checks=requests.filter(r=>r.path.endsWith("/sharing/connection")).map(r=>JSON.parse(r.options.body).accept);
+ assert.deepEqual(checks,[true,undefined]);assert.equal(requests.filter(r=>r.path.endsWith("/sharing/imports")).length,1);
+});
+test("a share Cinema could not authorize names the reason and keeps the link",async()=>{
+ for(const [outcome,text] of [["no_key",/No Tailscale API key is saved/],["different_account",/different Tailscale account/],["refused",/expired, been used already/],["something_new",/couldn.{1,6}t authorize this connection/]]){
+  const {c,m,element}=harness(async()=>consent(outcome));c.setTimeout=()=>1;c.clearTimeout=()=>{};
+  await m.open("import");m.edit("text","cinema-connect-v1:AAAA");await m.save();
+  assert.match(element.innerHTML,text);assert.match(element.innerHTML,/Authorize connection to source/);
+ }
+});
+test("an authorized share that never connects brings its link back",async()=>{
+ const timers=[];let probes=0;const {c,m,element}=harness(async()=>++probes===1?consent("already_shared"):consent(null));
+ c.setTimeout=fn=>{timers.push(fn);return timers.length;};c.clearTimeout=()=>{};
+ await m.open("import");m.edit("text","cinema-connect-v1:AAAA");await m.save();assert.doesNotMatch(element.innerHTML,/admin\/invite/);
+ for(let i=0;i<10;i++)await timers.shift()();
+ assert.match(element.innerHTML,/already accepted/);assert.match(element.innerHTML,/Authorize connection to source/);
+});
 test("combined invitation never resumes after authorization changes",async()=>{
  const timers=[];
  const {c,m,requests}=harness(async()=>reply({network:[{ts_fqdn:"source.tail123.ts.net",invite_url:"https://login.tailscale.com/admin/invite/consent_123"}],connected:false}));
