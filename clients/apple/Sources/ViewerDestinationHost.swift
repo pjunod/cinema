@@ -182,6 +182,27 @@ extension HomeTab {
         case .settings: return "gearshape"
         }
     }
+    /// A phone's tab bar holds five. Past that the system folds the rest into
+    /// a "More" list, which buried Search and Settings two taps down.
+    static let phoneBarLimit = 5
+
+    /// The destinations with no entry of their own in a phone's bar; the gear
+    /// on Home and Libraries opens them. Empty while everything fits.
+    static func behindPhoneGear(visible: [HomeTab]) -> [HomeTab] {
+        guard visible.count > phoneBarLimit else { return [] }
+        return visible.filter { [.recordings, .downloads, .settings].contains($0) }
+    }
+
+    /// What a phone's bar shows. A destination opened from the gear is shown
+    /// while it is selected, because a tab with no entry cannot be selected;
+    /// it takes Channels' place, so the bar stays at five and keeps Search.
+    static func phoneBar(visible: [HomeTab], selection: HomeTab) -> [HomeTab] {
+        let behind = behindPhoneGear(visible: visible)
+        var bar = visible.filter { !behind.contains($0) || $0 == selection }
+        if bar.count > phoneBarLimit { bar.removeAll { $0 == .libraryChannels } }
+        return bar
+    }
+
     static var viewerTabs: [HomeTab] {
         #if os(iOS)
         return [.home, .libraries, .liveTv, .recordings, .libraryChannels, .search, .downloads, .settings]
@@ -475,6 +496,16 @@ struct SwiftUIViewerDestinationHost: View {
     let header: AnyView
 
     @StateObject private var nativeChrome = SwiftUITabChromeState()
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+
+    /// On a phone's native bar only five destinations have an entry. The
+    /// other screens stay in the tab view and keep their state.
+    private func offPhoneBar(_ tab: HomeTab) -> Bool {
+        horizontalSizeClass == .compact && layout != .meridian
+            && !HomeTab.phoneBar(visible: visibleTabs, selection: selection).contains(tab)
+    }
+    #endif
 
     private var configuration: SwiftUITabChromeConfiguration {
         SwiftUITabChromeConfiguration(layout: layout,
@@ -584,7 +615,7 @@ struct SwiftUIViewerDestinationHost: View {
                 .badge(tab == .recordings ? recordingsAttention : 0)
                 // Hide only native tab entries; SwiftUI retains their content
                 // state while Meridian supplies its own destination controls.
-                .hidden(layout == .meridian && tab != selection)
+                .hidden((layout == .meridian && tab != selection) || offPhoneBar(tab))
                 #endif
             }
         }

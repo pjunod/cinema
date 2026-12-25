@@ -32,6 +32,62 @@ extension HomeTab {
     }
 }
 
+#if os(iOS)
+/// The gear on a phone's Home and Libraries: Downloads, Recordings and
+/// Settings, which have no entry of their own in the five-tab bar.
+struct PhoneGearMenu: View {
+    @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var remoteNavigation: RemoteNavigationCoordinator
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @ObservedObject private var dvr = DvrController.shared
+
+    private var destinations: [HomeTab] {
+        HomeTab.behindPhoneGear(visible: HomeTab.viewerTabs.filter { $0.isVisible(model.features) })
+    }
+
+    /// Whether this screen carries the gear: a phone whose bar is full.
+    static func isShown(model: AppModel, sizeClass: UserInterfaceSizeClass?) -> Bool {
+        sizeClass == .compact && model.layout != .meridian
+            && !HomeTab.behindPhoneGear(visible: HomeTab.viewerTabs.filter { $0.isVisible(model.features) }).isEmpty
+    }
+
+    private var attention: Int {
+        model.features.recordings ? (dvr.overview?.counts.attention ?? 0) : 0
+    }
+
+    var body: some View {
+        if PhoneGearMenu.isShown(model: model, sizeClass: horizontalSizeClass) {
+            Menu {
+                ForEach(destinations, id: \.self) { tab in
+                    Button {
+                        remoteNavigation.selectedTab = tab
+                        remoteNavigation.synchronizeRoute()
+                    } label: {
+                        Label(tab == .recordings && attention > 0 ? "Recordings · \(attention)" : tab.title,
+                              systemImage: tab.symbol)
+                    }
+                }
+            } label: {
+                Image(systemName: "gearshape.fill")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(Palette.onBg)
+                    .frame(width: 44, height: 44)
+                    .background(Palette.surface, in: Circle())
+                    .overlay(alignment: .topTrailing) {
+                        if attention > 0 {
+                            Circle().fill(StatusPalette.color(.danger)).frame(width: 10, height: 10)
+                                .accessibilityHidden(true)
+                        }
+                    }
+            }
+            .accessibilityLabel(attention > 0 ? "Settings and more, \(attention) recordings need attention"
+                                              : "Settings and more")
+            .accessibilityIdentifier("phone-gear")
+        }
+    }
+}
+#endif
+
 struct HomeView: View {
     @EnvironmentObject var model: AppModel
     @EnvironmentObject private var playback: RemotePlaybackAdapter
@@ -502,6 +558,9 @@ private struct HomeDashboard: View {
                     .font(.system(.caption, design: .monospaced))
                     .foregroundColor(Palette.muted)
             }
+            #if os(iOS)
+            PhoneGearMenu().alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 10 }
+            #endif
         }
         .padding(.horizontal, screenHPad)
         .padding(.top, 16)
@@ -738,6 +797,16 @@ private struct LibrariesDashboard: View {
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 12) {
+                #if os(iOS)
+                if phoneTitled {
+                    HStack {
+                        Text("Libraries").font(.largeTitle.bold()).foregroundStyle(Palette.onBg)
+                        Spacer()
+                        PhoneGearMenu()
+                    }
+                    .padding(.horizontal, screenHPad).padding(.top, 8)
+                }
+                #endif
                 if model.features.sharedLibraries {
                     SharedLibrariesEntry().padding(.horizontal, screenHPad).padding(.top, 12)
                 }
@@ -808,9 +877,18 @@ private struct LibrariesDashboard: View {
         groupingMenu = remoteNavigation.activeScope == "libraries:grouping"
     }
 
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    /// A phone's Libraries has its own title row, which carries the gear.
+    private var phoneTitled: Bool { PhoneGearMenu.isShown(model: model, sizeClass: horizontalSizeClass) }
+    private var headingTitle: String { phoneTitled ? "On this server" : "Libraries" }
+    #else
+    private let headingTitle = "Libraries"
+    #endif
+
     private var libraryHeading: some View {
         HStack {
-            Text("Libraries")
+            Text(headingTitle)
                 #if os(tvOS)
                 .font(.system(size: 30, weight: .semibold))
                 #else

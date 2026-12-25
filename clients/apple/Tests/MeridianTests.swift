@@ -39,8 +39,13 @@ final class MeridianTests: XCTestCase {
             // a pushed detail in this secondary UIWindow. Match the native
             // control while requiring identical state and visibility below.
             let nativeDisappearances = try checkPersistentHost(nativeBaseline: true)
-            XCTAssertEqual(hostDisappearances, nativeDisappearances,
-                "The shell must preserve the native tab's appearance lifecycle")
+            // The check ends at phone width in Standard, leaving Settings. On
+            // a phone Settings is behind the gear: it has a place in the bar
+            // only while it is open, so leaving it takes it off the bar and
+            // its screen is told it disappeared, once. Its stack and state are
+            // kept, which the check above has already required.
+            XCTAssertEqual(hostDisappearances, nativeDisappearances + 1,
+                "Leaving a gear destination on a phone hides it exactly once")
         } else {
             XCTAssertEqual(hostDisappearances, 1, "The legacy container forwards disappearance")
         }
