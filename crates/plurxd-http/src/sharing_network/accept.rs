@@ -12,6 +12,8 @@ use tokio::time::{timeout_at, Instant};
 
 /// Checking the account and accepting every share, in all.
 const ACCEPT_TIMEOUT: Duration = Duration::from_secs(22);
+/// Settling which node holds the key.
+const HOLDER_TIMEOUT: Duration = Duration::from_secs(10);
 /// Then finding out what a refusal or a lost answer left behind.
 const RECHECK_TIMEOUT: Duration = Duration::from_secs(6);
 
@@ -33,7 +35,8 @@ pub(crate) enum Outcome {
     NotConnected,
     /// Tailscale refused this share: expired, used, or not for this user.
     Refused,
-    /// The link was for another device than the invitation said.
+    /// Tailscale accepted the link, but for another device than the invitation
+    /// said.
     UnexpectedDevice,
     HolderUnreachable,
     /// The node holding the key runs a release that cannot accept shares.
@@ -81,7 +84,9 @@ pub(crate) async fn accept(
                 ts_fqdn: own.dns_name,
                 ipv4: own.ipv4,
             };
-            match settled_holder(state).await {
+            let limit = Instant::now() + HOLDER_TIMEOUT;
+            let holder = timeout_at(limit, settled_holder(state)).await;
+            match holder.unwrap_or(Err(UNAVAILABLE)) {
                 Err(_) => Err(Outcome::Unavailable),
                 Ok(None) => Err(Outcome::NoKey),
                 Ok(Some(holder)) if holder != state.node_id => {
@@ -162,11 +167,13 @@ async fn authorized(
         .iter()
         .find(|d| !d.is_external && d.name == recipient.ts_fqdn && d.addresses.contains(&address))
         .ok_or(Outcome::DifferentAccount)?;
-    if own.user.is_empty() || !own.tags.is_empty() {
-        return Err(Outcome::AccountUnconfirmed);
-    }
+    let tagged = own.tags.as_ref().is_some_and(|tags| !tags.is_empty());
+    let user = own.user.as_deref().filter(|user| !user.is_empty());
+    let user = user
+        .filter(|_| !tagged)
+        .ok_or(Outcome::AccountUnconfirmed)?;
     let login = key_login(&account).await?;
-    if !login.eq_ignore_ascii_case(&own.user) {
+    if !login.eq_ignore_ascii_case(user) {
         return Err(Outcome::DifferentAccount);
     }
     Ok((account, login))

@@ -65,21 +65,19 @@ internal fun SharedSharingManagementScreen(onBack: () -> Unit) {
         if (!secrets.accepts(revision)) return false
         if (!connection.connected && connection.shares.isNotEmpty()) {
             val authorize = "Authorize the private connection using the importing Cinema server's Tailscale account. Import continues automatically."
-            networkLinks = first.unaccepted; networkReasons = first.reasons(networkLinks); networkWaiting = true
-            message = if (networkLinks.isEmpty()) "Cinema authorized the Tailscale connection with the saved API key. Import continues automatically." else authorize
+            networkLinks = first.links; networkReasons = first.reasons(late = false); networkWaiting = true
+            message = if (networkLinks.isEmpty()) "Connecting to the other Cinema. Import continues automatically." else authorize
             repeat(100) { attempt ->
-                // An accepted share connects within seconds. After that the
-                // links are the fallback.
-                if (attempt == 10 && networkLinks.size < first.shares.size) {
-                    networkLinks = first.shares; networkReasons = first.reasons(networkLinks); message = authorize
-                }
+                // An accepted share connects within seconds. After that, say
+                // what to check.
+                if (attempt == 10) networkReasons = first.reasons(late = true)
                 delay(3000)
                 if (!networkWaiting || !secrets.accepts(revision)) return false
                 connection = client.connection(value, probe = true)
                 if (connection.connected) { networkWaiting = false; networkLinks = emptyList(); return true }
             }
             networkWaiting = false; networkLinks = emptyList()
-            error("Private connection is not ready. Finish Tailscale authorization and retry this invitation.")
+            error(if (first.links.isEmpty()) "The other Cinema did not answer. Check that it is running, then retry this invitation" else "Private connection is not ready. Finish Tailscale authorization and retry this invitation.")
         }
         return secrets.accepts(revision)
     }
@@ -111,7 +109,7 @@ internal fun SharedSharingManagementScreen(onBack: () -> Unit) {
             } }) { Text("Connect Tailscale account") }
             if (networkWaiting) {
                 networkReasons.forEach { Text(it) }
-                Text(if (networkLinks.isEmpty()) "Cinema authorized the Tailscale connection with the saved API key. Connecting can take a few seconds." else "Authorize with the Tailscale account used by the importing Cinema server. Import continues automatically.")
+                Text(if (networkLinks.isEmpty()) (if (networkReasons.isEmpty()) "Cinema authorized the Tailscale connection with the saved API key. " else "") + "Import continues automatically when it can connect." else "Authorize with the Tailscale account used by the importing Cinema server. Import continues automatically.")
                 networkLinks.forEach { share -> TextButton(onClick = { uriHandler.openUri(share.url) }) { Text("Authorize connection to ${share.fqdn}") } }
                 TextButton(onClick = { networkWaiting = false; networkLinks = emptyList() }) { Text("Cancel connection") }
             }

@@ -238,6 +238,7 @@ impl Cluster {
             api: Some(self.base.clone()),
             clustered: Some(clustered),
             issue_timeout: None,
+            member_reply: None,
             members: Vec::new(),
         };
         state
@@ -1328,7 +1329,8 @@ async fn unfinishable_records_cost_one_listing_until_the_recheck() {
 async fn unknown_and_unreadable_records_are_shown_and_can_be_discarded() {
     let cluster = Cluster::new().await;
     let a = cluster.node("node-a", true);
-    let b = cluster.node("node-b", true);
+    // Its own name: discards are limited per member across the test process.
+    let b = cluster.node("node-discard", true);
     joined(&b, &a);
     authorize(&a, KEY_A).await.expect("holder");
     let unknown = record(Some("tail-a.ts.net"), Some("11"), vec![]);

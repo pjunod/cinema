@@ -64,7 +64,7 @@ struct SharedSharingManagementView: View {
                     if let invitationId { Button("Cancel this invitation", role: .destructive) { confirmation = .cancel(invitationId) }.disabled(busy) }
                     if networkWaiting {
                         ForEach(networkReasons, id: \.self) { Text($0).font(.caption) }
-                        Text(networkLinks.isEmpty ? "Cinema authorized the Tailscale connection with the saved API key. Import continues automatically when it can connect." : "Authorize with the Tailscale account used by the importing Cinema server. Import continues automatically when it can connect.").font(.caption)
+                        Text(networkLinks.isEmpty ? (networkReasons.isEmpty ? "Cinema authorized the Tailscale connection with the saved API key. " : "") + "Import continues automatically when it can connect." : "Authorize with the Tailscale account used by the importing Cinema server. Import continues automatically when it can connect.").font(.caption)
                         ForEach(networkLinks, id: \.tsFqdn) { share in
                             if let url = URL(string: share.inviteUrl) { Link("Authorize connection to \(share.tsFqdn)", destination: url) }
                         }
@@ -312,21 +312,18 @@ struct SharedSharingManagementView: View {
                 var connection = first
                 guard secrets.accepts(request.revision) else { return }
                 if !connection.connected && !connection.network.isEmpty {
-                    networkLinks = first.unaccepted; networkReasons = first.reasons(for: networkLinks); networkWaiting = true
+                    networkLinks = first.links; networkReasons = first.reasons(late: false); networkWaiting = true
                     message = networkLinks.isEmpty ? "Connecting to the other Cinema." : "Waiting for private connection authorization."
                     for attempt in 0..<100 {
                         // An accepted share connects within seconds. After
-                        // that the links are the fallback.
-                        if attempt == 10, networkLinks.count < first.network.count {
-                            networkLinks = first.network; networkReasons = first.reasons(for: networkLinks)
-                            message = "Waiting for private connection authorization."
-                        }
+                        // that, say what to check.
+                        if attempt == 10 { networkReasons = first.reasons(late: true) }
                         try await Task.sleep(for: .seconds(3))
                         guard networkWaiting, secrets.accepts(request.revision) else { return }
                         connection = try await client.connection(request.invitation, probe: true)
                         if connection.connected { break }
                     }
-                    guard connection.connected else { throw SharedSharingManagementError.invalid("Private connection is not ready. Finish Tailscale authorization and retry this invitation.") }
+                    guard connection.connected else { throw SharedSharingManagementError.invalid(first.links.isEmpty ? "The other Cinema did not answer. Check that it is running, then retry this invitation" : "Private connection is not ready. Finish Tailscale authorization and retry this invitation.") }
                 }
             }
             guard secrets.accepts(request.revision) else { return }

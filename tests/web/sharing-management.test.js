@@ -519,12 +519,17 @@ test("a share Cinema could not authorize names the reason and keeps the link",as
   assert.match(element.innerHTML,text);assert.match(element.innerHTML,/Authorize connection to source/);
  }
 });
-test("an authorized share that never connects brings its link back",async()=>{
+test("an authorized share that never connects says what to check instead of offering its used link",async()=>{
  const timers=[];let probes=0;const {c,m,element}=harness(async()=>++probes===1?consent("already_shared"):consent(null));
  c.setTimeout=fn=>{timers.push(fn);return timers.length;};c.clearTimeout=()=>{};
  await m.open("import");m.edit("text","cinema-connect-v1:AAAA");await m.save();assert.doesNotMatch(element.innerHTML,/admin\/invite/);
  for(let i=0;i<10;i++)await timers.shift()();
- assert.match(element.innerHTML,/already accepted/);assert.match(element.innerHTML,/Authorize connection to source/);
+ assert.match(element.innerHTML,/already accepted/);assert.doesNotMatch(element.innerHTML,/admin\/invite/);
+});
+test("a link that added another device is reported and not offered again",async()=>{
+ const {c,m,element}=harness(async()=>consent("unexpected_device"));c.setTimeout=()=>1;c.clearTimeout=()=>{};
+ await m.open("import");m.edit("text","cinema-connect-v1:AAAA");await m.save();
+ assert.match(element.innerHTML,/added a different device/);assert.doesNotMatch(element.innerHTML,/admin\/invite/);
 });
 test("combined invitation never resumes after authorization changes",async()=>{
  const timers=[];

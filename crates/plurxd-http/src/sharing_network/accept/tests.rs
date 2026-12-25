@@ -175,6 +175,54 @@ async fn a_member_without_the_key_accepts_through_its_holder() {
     assert!(!crate::sharing_network::record_tests::keyed(&member));
 }
 
+async fn through_holder(names: [&str; 2]) -> (Cluster, AppState) {
+    let cluster = Cluster::new().await;
+    let holder = cluster.node(names[0], true);
+    let member = cluster.node(names[1], true);
+    connects(&cluster, &member, "member", "100.64.1.9", LOGIN);
+    authorize(&holder, KEY_A).await.expect("key");
+    joined(&member, &holder);
+    cluster.calls();
+    (cluster, member)
+}
+fn answers(
+    member: &AppState,
+    answer: fn(&str, crate::sharing::MemberReply) -> Option<crate::sharing::MemberReply>,
+) {
+    let mut fixture = member.sharing.network_fixture.lock().expect("fixture");
+    fixture.member_reply = Some(answer);
+}
+
+#[tokio::test]
+async fn a_holders_lost_answer_is_unknown_and_never_reported_as_not_accepted() {
+    let (cluster, member) = through_holder(["lost-a", "lost-b"]).await;
+    answers(&member, |op, reply| (op != "accept").then_some(reply));
+    let share = offered(&cluster, "one", 200);
+    assert_eq!(outcome(&member, &share).await, Outcome::Unknown);
+    assert_eq!(accepts(&cluster), 1);
+}
+
+#[tokio::test]
+async fn a_holder_that_predates_acceptance_is_named_and_sent_no_links() {
+    let (cluster, member) = through_holder(["old-a", "old-b"]).await;
+    answers(&member, |op, _| {
+        assert_eq!(op, "accept_key");
+        let refusal = json!({"code":"sharing_handoff_invalid_request"});
+        Some((axum::http::StatusCode::BAD_REQUEST, refusal))
+    });
+    let share = offered(&cluster, "one", 200);
+    assert_eq!(outcome(&member, &share).await, Outcome::HolderOutdated);
+    assert_eq!(accepts(&cluster), 0);
+}
+
+#[test]
+fn a_device_listing_with_null_owner_fields_still_reads() {
+    let mut row = device("1", "a", "tail-a", "100.64.1.1");
+    row["user"] = Value::Null;
+    row["tags"] = Value::Null;
+    assert!(serde_json::from_value::<Device>(row).is_ok());
+}
+
 #[test]
 fn only_a_personal_api_key_names_its_own_id() {
     assert_eq!(

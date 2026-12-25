@@ -86,6 +86,8 @@ const STATUS_AGE: Duration = Duration::from_secs(10);
 const NODE_CONCURRENCY: usize = 8;
 /// How long a member has to use a one-time key it asked for.
 const SHARE_KEY_AGE: Duration = Duration::from_secs(60);
+/// Unused one-time keys kept per member: enough for several open pages.
+const SHARE_KEYS: usize = 4;
 /// Which Tailscale device is each node's own, by node ID: cluster state that
 /// only the current holder changes, so the next holder can act on it too.
 const DEVICE_PREFIX: &str = "sharing.network.device.";
@@ -117,7 +119,7 @@ impl Op {
         match self {
             Op::Join | Op::Keep | Op::Remove => Some(REQUEST_INTERVAL),
             Op::Issue | Op::Discard | Op::Accept => Some(OWNER_INTERVAL),
-            // No Tailscale call, and only this member's own last key is kept.
+            // No Tailscale call, and only a member's own last keys are kept.
             Op::AcceptKey => None,
             Op::Status | Op::Node => None,
         }
@@ -423,6 +425,19 @@ async fn call(
             .cloned();
         if let Some(member) = member {
             let (status, reply) = act(&member, &state.node_id, &body).await;
+            let answer = state
+                .sharing
+                .network_fixture
+                .lock()
+                .expect("fixture")
+                .member_reply;
+            let (status, reply) = match answer {
+                Some(answer) => {
+                    let name = json!(op);
+                    answer(name.as_str().unwrap_or_default(), (status, reply))?
+                }
+                None => (status, reply),
+            };
             return Some((status, serde_json::to_vec(&reply).expect("reply")));
         }
     }
@@ -623,34 +638,48 @@ pub(crate) async fn discard(state: &AppState, holder: &str, invitation: uuid::Uu
     result
 }
 
-/// The one-time keys this node, as holder, gave members to seal links to.
-/// One per member, used once.
-fn share_openers() -> &'static Mutex<HashMap<String, (Opener, Instant)>> {
-    static OPENERS: OnceLock<Mutex<HashMap<String, (Opener, Instant)>>> = OnceLock::new();
+/// The one-time keys this node, as holder, gave members to seal links to, by
+/// member and public key, oldest first. Each is used once.
+fn share_openers() -> &'static Mutex<Vec<(String, Opener, Instant)>> {
+    static OPENERS: OnceLock<Mutex<Vec<(String, Opener, Instant)>>> = OnceLock::new();
     OPENERS.get_or_init(Default::default)
 }
 
 fn offer_share_key(member: &str) -> Result<ShareKey> {
     let opener = Opener::new()?;
     let public_key = STANDARD.encode(&opener.public);
-    let now = Instant::now();
     let mut openers = share_openers()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    openers.retain(|_, (_, at)| now.duration_since(*at) < SHARE_KEY_AGE);
-    openers.insert(member.to_owned(), (opener, now));
+    openers.retain(|(_, _, at)| at.elapsed() < SHARE_KEY_AGE);
+    if openers.iter().filter(|(of, ..)| of == member).count() >= SHARE_KEYS {
+        if let Some(oldest) = openers.iter().position(|(of, ..)| of == member) {
+            openers.remove(oldest);
+        }
+    }
+    openers.push((member.to_owned(), opener, Instant::now()));
     Ok(ShareKey { public_key })
 }
 
-/// The links a member sealed, each checked as strictly as in an invitation.
-fn open_shares(member: &str, holder: &str, sealed: &Sealed) -> Result<Vec<NetworkShare>> {
+/// The links a member sealed to `public`, each checked as strictly as in an
+/// invitation.
+fn open_shares(
+    member: &str,
+    holder: &str,
+    public: &[u8],
+    sealed: &Sealed,
+) -> Result<Vec<NetworkShare>> {
     const INVALID: &str = "sharing_invalid_request";
-    let opener = share_openers()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .remove(member)
-        .filter(|(_, at)| at.elapsed() < SHARE_KEY_AGE);
-    let (opener, _) = opener.ok_or(INVALID)?;
+    let opener = {
+        let mut openers = share_openers()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        openers.retain(|(_, _, at)| at.elapsed() < SHARE_KEY_AGE);
+        let offered = openers
+            .iter()
+            .position(|(of, opener, _)| of == member && opener.public == public);
+        openers.remove(offered.ok_or(INVALID)?).1
+    };
     let text = opener
         .open(&SHARES, sealed, member, holder)
         .map_err(|_| INVALID)?;
@@ -701,13 +730,18 @@ pub(crate) async fn accept(
     let text = Secret::from_cleartext(text);
     let request = Request {
         invitation_id: Some(invitation),
+        public_key: Some(key.public_key),
         shares: Some(seal(&SHARES, &text, &public, &state.node_id, holder).map_err(unusable)?),
         recipient: Some(recipient),
         ..Request::new(Op::Accept)
     };
     let (_, body) = ask(state, Some(holder), &request, TIMEOUT, HOLDER_UNREACHABLE)
         .await
-        .map_err(accept_failure)?;
+        .map_err(|code| match code {
+            // It answered a moment ago, so it may have accepted them.
+            HOLDER_UNREACHABLE => Outcome::Unknown,
+            other => accept_failure(other),
+        })?;
     let outcomes: Vec<ShareOutcome> =
         serde_json::from_slice(&body).map_err(|_| Outcome::Unknown)?;
     let asked = shares.iter().map(|share| &share.ts_fqdn);
@@ -1030,7 +1064,9 @@ async fn act(state: &AppState, member: &str, body: &[u8]) -> (StatusCode, Value)
             let (Some(recipient), Some(sealed)) = (request.recipient, request.shares) else {
                 return refusal(StatusCode::BAD_REQUEST, "sharing_handoff_invalid_request");
             };
-            let shares = match open_shares(member, &state.node_id, &sealed) {
+            let public = request.public_key.as_deref().and_then(member_public_key);
+            let public = public.unwrap_or_default();
+            let shares = match open_shares(member, &state.node_id, &public, &sealed) {
                 Ok(shares) => shares,
                 Err(code) => return refusal(failure_status(code), code),
             };
@@ -1120,7 +1156,8 @@ impl Request {
             Op::Join => named == (Some(true), None, None, false),
             Op::Keep | Op::Remove => named == (None, Some(true), None, false),
             Op::Issue => named == (Some(true), None, Some(true), false),
-            Op::Discard | Op::Accept => named == (None, None, None, true),
+            Op::Discard => named == (None, None, None, true),
+            Op::Accept => named == (Some(true), None, None, true),
             Op::Status | Op::Node | Op::AcceptKey => named == (None, None, None, false),
         }
     }
@@ -1451,19 +1488,30 @@ mod tests {
         let sealed = |member: &str, url: &str| {
             let key = offer_share_key(member).expect("key").public_key;
             let public = member_public_key(&key).expect("public key");
-            seal(&SHARES, &links(url), &public, member, "holder").expect("seal")
+            let reply = seal(&SHARES, &links(url), &public, member, "holder").expect("seal");
+            (public, reply)
+        };
+        let open = |member: &str, (public, reply): &(Vec<u8>, Sealed)| {
+            open_shares(member, "holder", public, reply).map(|shares| shares[0].invite_url.clone())
         };
         let good = "https://login.tailscale.com/admin/invite/code";
-        let reply = sealed("seal-b", good);
-        assert!(!reply.sealed.contains("code"));
-        assert!(open_shares("seal-c", "holder", &reply).is_err());
-        assert_eq!(
-            open_shares("seal-b", "holder", &reply).expect("opens")[0].invite_url,
-            good
-        );
-        assert!(open_shares("seal-b", "holder", &reply).is_err(), "used");
+        let first = sealed("seal-b", good);
+        // Another page of the same member asks before the first one is used.
+        let second = sealed("seal-b", good);
+        assert!(open("seal-c", &first).is_err());
+        assert_eq!(open("seal-b", &first).as_deref(), Ok(good));
+        assert_eq!(open("seal-b", &second).as_deref(), Ok(good));
+        assert!(open("seal-b", &first).is_err(), "used");
         let elsewhere = sealed("seal-b", "https://example.com/admin/invite/code");
-        assert!(open_shares("seal-b", "holder", &elsewhere).is_err());
+        assert!(open("seal-b", &elsewhere).is_err());
+        let oldest = sealed("seal-b", good);
+        for _ in 0..SHARE_KEYS {
+            sealed("seal-b", good);
+        }
+        assert!(
+            open("seal-b", &oldest).is_err(),
+            "only the last keys are kept"
+        );
     }
 
     #[test]
@@ -1506,7 +1554,7 @@ mod tests {
         let id = "8ab154b2-8186-4e80-9a04-7eacb3425a18";
         let accept = |extra: &str| {
             parse(format!(
-                r#"{{"op":"accept","invitation_id":"{id}","shares":{{"public_key":"{key}","sealed":"x"}}{extra}}}"#
+                r#"{{"op":"accept","invitation_id":"{id}","public_key":"{key}","shares":{{"public_key":"{key}","sealed":"x"}}{extra}}}"#
             ))
         };
         let recipient = r#","recipient":{"ts_fqdn":"b.tail-a.ts.net","ipv4":"100.64.1.9"}"#;

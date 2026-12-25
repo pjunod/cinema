@@ -5241,11 +5241,13 @@ device shares, and `acceptance` lists one `ts_fqdn` and `outcome` per share;
 otherwise `acceptance` is null. The key is used only when Tailscale reports
 that its user also owns the device this server connects with. `accepted` and
 `already_shared` need no further consent: probe again until the source
-answers. For any other outcome the share's `network` link is the way to accept
-it by hand: `no_key`, `key_refused`, `different_account`,
+answers. `unexpected_device` means Tailscale accepted the link for another
+device than the invitation named; its link is used too. After
+`outcome_unknown` the link may be used. For any other outcome the share's
+`network` link is the way to accept it by hand: `no_key`, `key_refused`, `different_account`,
 `account_unconfirmed`, `not_connected`, `refused` (expired, used or meant for
-another user), `unexpected_device`, `holder_unreachable`, `holder_outdated`,
-`rate_limited`, `unavailable` or `outcome_unknown`. Without `accept`, nothing
+another user), `holder_unreachable`, `holder_outdated`, `rate_limited` or
+`unavailable`. Without `accept`, nothing
 is ever accepted. A release that predates the field answers
 `400 sharing_invalid_request`.
 

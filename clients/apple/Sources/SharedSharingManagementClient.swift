@@ -112,15 +112,15 @@ struct SharedSharingManagementClient {
         var accepted: Bool { ["accepted", "already_shared"].contains(outcome) }
         var reason: String {
             switch outcome {
-            case "accepted": return "Cinema authorized this Tailscale connection, but the other Cinema still does not answer."
-            case "already_shared": return "This Tailscale share was already accepted, but the other Cinema still does not answer. If another person in your tailnet accepted it, ask for a fresh invitation."
+            case "accepted": return "Cinema authorized this Tailscale connection, but the other Cinema still does not answer. Check that it is running with sharing turned on."
+            case "already_shared": return "This Tailscale share was already accepted, but the other Cinema still does not answer. Check that it is running. If another person in your tailnet accepted the share, ask for a fresh invitation."
             case "no_key": return "No Tailscale API key is saved, so Cinema can’t authorize this connection for you."
             case "key_refused": return "Tailscale refused the saved API key. It may have expired. Replace it, or use the link."
             case "different_account": return "The saved API key belongs to a different Tailscale account than the one this Cinema connects with, so Cinema did not use it."
             case "account_unconfirmed": return "Cinema couldn’t confirm that the saved API key and this Cinema’s Tailscale device belong to the same user, so it did not use the key."
             case "not_connected": return "This Cinema isn’t connected to Tailscale yet, so it can’t authorize the connection."
             case "refused": return "Tailscale refused this share. It may have expired, been used already, or be meant for someone else. If the link doesn’t work either, ask for a fresh invitation."
-            case "unexpected_device": return "The link shared a different device than the invitation names. Check with the other owner before continuing."
+            case "unexpected_device": return "The invitation’s link added a different device to your Tailscale network than the one it names. Check with the other owner, and remove that device in Tailscale if you don’t recognize it."
             case "holder_unreachable": return "The server that keeps your Tailscale API key did not answer, so Cinema couldn’t authorize this connection."
             case "holder_outdated": return "The server that keeps your Tailscale API key runs an older Cinema version. Update it so Cinema can authorize connections for you."
             case "rate_limited": return "Tailscale or the server that keeps the key is limiting requests. Wait a minute and try again, or use the link."
@@ -132,14 +132,16 @@ struct SharedSharingManagementClient {
     }
     struct Connection: Decodable {
         let network: [NetworkShare]; let connected: Bool; let acceptance: [ShareOutcome]?
-        /// The shares that still need their link opened by hand.
-        var unaccepted: [NetworkShare] {
-            network.filter { share in !(acceptance ?? []).contains { $0.tsFqdn == share.tsFqdn && $0.accepted } }
+        /// The shares whose link may still work. A link Tailscale accepted,
+        /// even for another device, works only once.
+        var links: [NetworkShare] {
+            network.filter { share in !(acceptance ?? []).contains { $0.tsFqdn == share.tsFqdn && ($0.accepted || $0.outcome == "unexpected_device") } }
         }
-        /// Why Cinema did not authorize these shares itself, each reason once.
-        func reasons(for shares: [NetworkShare]) -> [String] {
+        /// Why shares are not connected, each reason once. An accepted share
+        /// has one only when the other Cinema is `late` to answer.
+        func reasons(late: Bool) -> [String] {
             var seen = Set<String>()
-            return (acceptance ?? []).filter { row in shares.contains { $0.tsFqdn == row.tsFqdn } }.map(\.reason).filter { seen.insert($0).inserted }
+            return (acceptance ?? []).filter { late || !$0.accepted }.map(\.reason).filter { seen.insert($0).inserted }
         }
     }
     /// Check an invitation the administrator just accepted, letting Cinema

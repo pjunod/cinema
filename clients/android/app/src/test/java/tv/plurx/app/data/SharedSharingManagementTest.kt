@@ -51,11 +51,14 @@ class SharedSharingManagementTest {
         val client = client(); val link = "https://login.tailscale.com/admin/invite/code"
         fun reply(outcome: String?) = """{"network":[{"ts_fqdn":"a.tail1.ts.net","invite_url":"$link"}],"connected":false,"acceptance":${outcome?.let { """[{"ts_fqdn":"a.tail1.ts.net","outcome":"$it"}]""" }}}"""
         body = reply("accepted"); val accepted = client.acceptConnection("cinema-connect-v1:AAAA")
-        assertEquals(JsonPrimitive(true), requestJSON()["accept"]); assertTrue(accepted.unaccepted.isEmpty())
+        assertEquals(JsonPrimitive(true), requestJSON()["accept"]); assertTrue(accepted.links.isEmpty())
+        assertTrue(accepted.reasons(late = false).isEmpty()); assertEquals(1, accepted.reasons(late = true).size)
+        body = reply("unexpected_device"); val unexpected = client.acceptConnection("cinema-connect-v1:AAAA")
+        assertTrue(unexpected.links.isEmpty()); assertEquals(1, unexpected.reasons(late = false).size)
         body = reply("different_account"); val refused = client.acceptConnection("cinema-connect-v1:AAAA")
-        assertEquals(listOf(link), refused.unaccepted.map { it.url }); assertTrue(refused.reasons(refused.unaccepted).single().contains("different Tailscale account"))
+        assertEquals(listOf(link), refused.links.map { it.url }); assertTrue(refused.reasons(late = false).single().contains("different Tailscale account"))
         body = reply(null); val probed = client.connection("cinema-connect-v1:AAAA", probe = true)
-        assertNull(requestJSON()["accept"]); assertEquals(1, probed.unaccepted.size); assertTrue(probed.reasons(probed.unaccepted).isEmpty())
+        assertNull(requestJSON()["accept"]); assertEquals(1, probed.links.size); assertTrue(probed.reasons(late = true).isEmpty())
     }
     @Test fun aServerThatPredatesAcceptanceIsAskedAgainWithoutIt(): Unit = runBlocking {
         val client = client(); status = 400; body = """{"code":"sharing_invalid_request","message":"Invalid"}"""

@@ -52,14 +52,18 @@ final class SharedSharingManagementTests: XCTestCase {
         let client = try client(), invitation = "cinema-connect-v1:AAAA"
         SharedManagementHTTP.body = connectionWire("accepted")
         let accepted = try await client.acceptConnection(invitation)
-        XCTAssertEqual(try requestJSON()["accept"], .bool(true)); XCTAssertTrue(accepted.unaccepted.isEmpty)
+        XCTAssertEqual(try requestJSON()["accept"], .bool(true)); XCTAssertTrue(accepted.links.isEmpty)
+        XCTAssertTrue(accepted.reasons(late: false).isEmpty); XCTAssertEqual(accepted.reasons(late: true).count, 1)
+        SharedManagementHTTP.body = connectionWire("unexpected_device")
+        let unexpected = try await client.acceptConnection(invitation)
+        XCTAssertTrue(unexpected.links.isEmpty); XCTAssertEqual(unexpected.reasons(late: false).count, 1)
         SharedManagementHTTP.body = connectionWire("different_account")
         let refused = try await client.acceptConnection(invitation)
-        XCTAssertEqual(refused.unaccepted.count, 1)
-        XCTAssertTrue(try XCTUnwrap(refused.reasons(for: refused.unaccepted).first).contains("different Tailscale account"))
+        XCTAssertEqual(refused.links.count, 1)
+        XCTAssertTrue(try XCTUnwrap(refused.reasons(late: false).first).contains("different Tailscale account"))
         SharedManagementHTTP.body = connectionWire(nil)
         let probed = try await client.connection(invitation, probe: true)
-        XCTAssertNil(try requestJSON()["accept"]); XCTAssertEqual(probed.unaccepted.count, 1); XCTAssertTrue(probed.reasons(for: probed.unaccepted).isEmpty)
+        XCTAssertNil(try requestJSON()["accept"]); XCTAssertEqual(probed.links.count, 1); XCTAssertTrue(probed.reasons(late: true).isEmpty)
     }
     func testAServerThatPredatesAcceptanceIsAskedAgainWithoutIt() async throws {
         let client = try client()
@@ -68,7 +72,7 @@ final class SharedSharingManagementTests: XCTestCase {
             if SharedManagementHTTP.requests.count == 2 { SharedManagementHTTP.status = 200; SharedManagementHTTP.body = wire }
         }
         let fallback = try await client.acceptConnection("cinema-connect-v1:AAAA")
-        XCTAssertEqual(SharedManagementHTTP.requests.count, 2); XCTAssertNil(try requestJSON()["accept"]); XCTAssertEqual(fallback.unaccepted.count, 1)
+        XCTAssertEqual(SharedManagementHTTP.requests.count, 2); XCTAssertNil(try requestJSON()["accept"]); XCTAssertEqual(fallback.links.count, 1)
     }
     func testSavedInvitationQRCodeRoundTripsExactPayload() throws {
         let invitation = "cinema-share-v1:" + String(repeating: "Ab09_-", count: 120)

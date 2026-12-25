@@ -400,10 +400,10 @@ struct Device {
     is_external: bool,
     /// The login of the user who owns an untagged device.
     #[serde(default)]
-    user: String,
+    user: Option<String>,
     /// A tagged device belongs to its tags, not to a user.
     #[serde(default)]
-    tags: Vec<String>,
+    tags: Option<Vec<String>>,
 }
 /// The complete device listing of the key's tailnet; never a partial one.
 async fn devices(account: &Account) -> Result<Vec<Device>> {
@@ -2087,8 +2087,8 @@ mod tests {
             name: endpoint.ts_fqdn.clone(),
             addresses: vec![endpoint.ipv4.to_string()],
             is_external: false,
-            user: String::new(),
-            tags: Vec::new(),
+            user: None,
+            tags: None,
         }];
         assert_eq!(
             select_devices(&rows, std::slice::from_ref(&endpoint)).expect("owned device"),
@@ -2111,8 +2111,8 @@ mod tests {
             name: name.into(),
             addresses: vec!["100.64.0.2".into()],
             is_external,
-            user: String::new(),
-            tags: Vec::new(),
+            user: None,
+            tags: None,
         };
         let rows = vec![
             device("111", "nMember", "cinema-home-b.tail123.ts.net", false),
