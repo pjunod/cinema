@@ -1538,6 +1538,283 @@ async fn dead_analysis_failures_leave_needs_attention_everywhere() {
     .await;
 }
 
+/// An administrator's retry of a failed copy coordinator copies nothing: no
+/// claim accepts a coordinator without its role. It releases the generation
+/// with a full attempt budget, so the request the origin node's worker makes
+/// when the source is next asked for is queued, takes the role and is claimed
+/// through the coordination protocol. A coordinator whose source revision is
+/// gone is neither listed nor retried.
+#[tokio::test]
+async fn an_admin_retry_frees_a_failed_copy_coordinator_for_a_fresh_one() {
+    use plurx_core::store::analysis_coordination::{AnalysisCoordinationSource, STRANDED_CODE};
+    use plurx_core::store::NewAnalysisRequest;
+    const NODE: &str = "node-a";
+    const CODE: &str = "copy_publication_retry";
+    for_each_backend(|store, backend| async move {
+        let (_, file_id) = seed_file(&store, "coordinator-retry").await;
+        let (_, gone_id) = seed_file(&store, "coordinator-retry-gone").await;
+        let file = store.get_file(file_id).await.expect("file").expect("file");
+        let gone = store.get_file(gone_id).await.expect("gone").expect("gone");
+        let source = |file: &plurx_core::domain::MediaFile| AnalysisCoordinationSource {
+            file_id: file.id,
+            source_size: file.size,
+            source_mtime: file.mtime,
+            origin_node_id: NODE.into(),
+            object_version: "object-version-1".into(),
+            video_identity: "0123456789abcdef".into(),
+            contract_version: 1,
+            requested_generation: "coordinator-retry-generation".into(),
+        };
+        let earlier_generation =
+            |file: &plurx_core::domain::MediaFile| AnalysisCoordinationSource {
+                requested_generation: "coordinator-retry-earlier".into(),
+                ..source(file)
+            };
+        // What the copy-analysis worker does for a source it is asked for.
+        let coordinate = |id: &'static str, source: AnalysisCoordinationSource, at: i64| {
+            let store = std::sync::Arc::clone(&store);
+            async move {
+                let request = store
+                    .enqueue_analysis_request(&NewAnalysisRequest {
+                        request_id: id.into(),
+                        file_id: source.file_id,
+                        source_size: source.source_size,
+                        source_mtime: source.source_mtime,
+                        component: "fragment_index".into(),
+                        pipeline_version: source.pipeline_marker(),
+                        video_identity: source.video_marker(),
+                        requested_generation: source.requested_generation.clone(),
+                        priority: "normal".into(),
+                        trigger: "background".into(),
+                        force_rebuild: false,
+                        target_node_id: NODE.into(),
+                        not_before_ms: at,
+                        created_at_ms: at,
+                    })
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: enqueue {id}: {error}"));
+                assert_eq!(
+                    (request.request_id.as_str(), request.state.as_str()),
+                    (id, "queued"),
+                    "{backend}: {id} is a new queued coordinator"
+                );
+                let role = store
+                    .establish_analysis_coordination(id, source.clone(), at)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: establish {id}: {error}"))
+                    .unwrap_or_else(|| panic!("{backend}: {id} has a role"));
+                assert_eq!(role.request_id, id, "{backend}: {id} owns the role");
+                let claim = store
+                    .claim_analysis_coordination(id, source, NODE, request.fence, at + 1, at + 500)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: claim {id}: {error}"))
+                    .unwrap_or_else(|| panic!("{backend}: {id} is claimable"));
+                (request, claim)
+            }
+        };
+        let listed = |at: i64| {
+            let store = std::sync::Arc::clone(&store);
+            async move {
+                let counted: i64 = store
+                    .job_overview(at, None)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: overview: {error}"))
+                    .causes
+                    .iter()
+                    .map(|cause| cause.count)
+                    .sum();
+                let mut paged = store
+                    .analysis_request_failures(CODE, None, None, 100, None)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: page: {error}"))
+                    .into_iter()
+                    .map(|failure| failure.request_id)
+                    .collect::<Vec<_>>();
+                paged.sort();
+                let mut reopenable = store
+                    .reopenable_analysis_requests(None, None, 100, None)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: reopenable: {error}"))
+                    .into_iter()
+                    .map(|row| row.request_id)
+                    .collect::<Vec<_>>();
+                reopenable.sort();
+                assert_eq!(counted, paged.len() as i64, "{backend}: counted and paged");
+                (paged, reopenable)
+            }
+        };
+
+        // The source failed under an earlier generation too. The later
+        // failure stands for both in Needs attention.
+        let (_, claim) = coordinate("earlier", earlier_generation(&file), 500).await;
+        assert!(
+            store
+                .fail_analysis_request("earlier", NODE, claim.fence, CODE, 510)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: fail earlier: {error}")),
+            "{backend}"
+        );
+        // An earlier coordinator spent an attempt and was retired as stranded
+        // by a restart; its replacement inherits that attempt, then fails.
+        let (_, _) = coordinate("first", source(&file), 1_000).await;
+        let running = store
+            .analysis_request("first")
+            .await
+            .expect("first")
+            .expect("first");
+        assert!(
+            store
+                .retry_analysis_request(&running, CODE, 1_010, 1_020, true)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: charge first: {error}")),
+            "{backend}"
+        );
+        assert!(
+            store
+                .retire_queued_analysis_coordination("first", 1_030)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: strand first: {error}")),
+            "{backend}"
+        );
+        let (inherited, claim) = coordinate("failed", source(&file), 2_000).await;
+        assert_eq!(inherited.attempts, 1, "{backend}: the attempt is handed on");
+        assert!(
+            store
+                .fail_analysis_request("failed", NODE, claim.fence, CODE, 2_010)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: fail: {error}")),
+            "{backend}"
+        );
+        let (_, claim) = coordinate("gone", source(&gone), 3_000).await;
+        assert!(
+            store
+                .fail_analysis_request("gone", NODE, claim.fence, CODE, 3_010)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: fail gone: {error}")),
+            "{backend}"
+        );
+        let ids = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            listed(4_000).await,
+            (
+                ids(&["failed", "gone"]),
+                ids(&["earlier", "failed", "gone"])
+            ),
+            "{backend}"
+        );
+
+        store
+            .upsert_file(
+                gone.item_id,
+                gone.path.to_str().expect("path"),
+                gone.size + 1,
+                gone.mtime + 1,
+                &Default::default(),
+            )
+            .await
+            .expect("replace the source");
+        assert_eq!(
+            listed(4_100).await,
+            (ids(&["failed"]), ids(&["earlier", "failed"])),
+            "{backend}: gone is dead"
+        );
+        assert!(
+            store
+                .retry_analysis_request_admin("gone", "gone-again", 4_200, None)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: retry gone: {error}"))
+                .is_none(),
+            "{backend}: a dead coordinator is not retried"
+        );
+        let untouched = store
+            .analysis_request("gone")
+            .await
+            .expect("gone")
+            .expect("gone");
+        assert_eq!(
+            (untouched.state.as_str(), untouched.last_error_code.as_str()),
+            ("failed", CODE),
+            "{backend}"
+        );
+
+        let before = store.analysis_requests(100).await.expect("requests").len();
+        let released = store
+            .retry_analysis_request_admin("failed", "failed-again", 5_000, None)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: retry: {error}"))
+            .unwrap_or_else(|| panic!("{backend}: a failed coordinator can be retried"));
+        assert_eq!(
+            (
+                released.request_id.as_str(),
+                released.state.as_str(),
+                released.last_error_code.as_str(),
+                released.attempts,
+            ),
+            ("failed", "cancelled", STRANDED_CODE, 0),
+            "{backend}: the generation is released, not copied"
+        );
+        assert_eq!(
+            store.analysis_requests(100).await.expect("requests").len(),
+            before,
+            "{backend}: no role-less copy was queued"
+        );
+        assert!(
+            store
+                .analysis_request("failed-again")
+                .await
+                .expect("successor")
+                .is_none(),
+            "{backend}"
+        );
+        assert_eq!(
+            listed(5_100).await,
+            (Vec::new(), Vec::new()),
+            "{backend}: the earlier generation's failure does not take its place"
+        );
+        for id in ["earlier", "first"] {
+            let row = store.analysis_request(id).await.expect(id).expect(id);
+            assert_eq!(
+                (
+                    row.state.as_str(),
+                    row.last_error_code.as_str(),
+                    row.attempts
+                ),
+                ("cancelled", STRANDED_CODE, 0),
+                "{backend}: {id} hands no attempt on"
+            );
+        }
+        assert!(
+            store
+                .retry_analysis_request_admin("failed", "failed-twice", 5_200, None)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: retry twice: {error}"))
+                .is_none(),
+            "{backend}: a released coordinator has nothing to retry"
+        );
+
+        // The source is asked for again: the same generation is coordinated
+        // afresh, with every attempt left, and claimed through the protocol.
+        let (fresh, claim) = coordinate("fresh", source(&file), 6_000).await;
+        assert_eq!(fresh.attempts, 0, "{backend}: the attempt budget is reset");
+        let claimed = store
+            .analysis_request("fresh")
+            .await
+            .expect("fresh")
+            .expect("fresh");
+        assert_eq!(
+            (
+                claimed.state.as_str(),
+                claimed.owner_node_id.as_str(),
+                claimed.fence,
+                claimed.attempts,
+            ),
+            ("running", NODE, claim.fence, 1),
+            "{backend}"
+        );
+    })
+    .await;
+}
+
 /// The Activity page's later-run, request-failure and continuation reads on
 /// both backends: a retry is the cancelled job's latest run, a failed
 /// analysis request that never had a job is listed for a cause retry until a

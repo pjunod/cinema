@@ -1520,3 +1520,70 @@ async fn a_draining_analysis_group_still_takes_the_copy_index_publisher() {
         "{outcome:?}"
     );
 }
+
+/// A failed coordinator stops needing attention once a readable copy index
+/// serves its source: another generation published it, so the failed one has
+/// nothing left to build. It is no longer counted, reopened or retried.
+#[tokio::test]
+async fn a_failed_coordinator_whose_source_is_served_needs_no_attention() {
+    let fixture = fixture(true).await;
+    let store = &fixture.store;
+    let mut other = source();
+    other.requested_generation = "d".repeat(64);
+    let failed = queued(store, 'd', NODE, NOW + 10).await;
+    let claim = store
+        .claim_analysis_coordination(&failed, other, NODE, 0, NOW + 20, NOW + 600_000)
+        .await
+        .expect("claim")
+        .expect("the other generation's claim");
+    assert!(store
+        .fail_analysis_request(
+            &failed,
+            NODE,
+            claim.fence,
+            "copy_publication_retry",
+            NOW + 30
+        )
+        .await
+        .expect("fail"));
+    let counted = |at: i64| async move {
+        store
+            .job_overview(at, None)
+            .await
+            .expect("overview")
+            .causes
+            .iter()
+            .map(|cause| cause.count)
+            .sum::<i64>()
+    };
+    let reopenable = || async {
+        store
+            .reopenable_analysis_requests(None, None, 100, None)
+            .await
+            .expect("reopenable")
+            .into_iter()
+            .map(|row| row.request_id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(counted(NOW + 40).await, 1, "a retry could still help");
+
+    published(&fixture, &artifact('8', '9')).await;
+
+    assert_eq!(counted(NOW + 50).await, 0, "the source is served");
+    assert!(reopenable().await.is_empty());
+    assert!(store
+        .retry_analysis_request_admin(&failed, "served-again", NOW + 60, None)
+        .await
+        .expect("retry")
+        .is_none());
+    let row = store
+        .analysis_request(&failed)
+        .await
+        .expect("request")
+        .expect("row");
+    assert_eq!(
+        (row.state.as_str(), row.last_error_code.as_str()),
+        ("failed", "copy_publication_retry"),
+        "a served coordinator is left as history"
+    );
+}

@@ -1610,6 +1610,7 @@ impl ClusterFragmentIndexStore for SqliteStore {
         let live = super::super::live_engine_targets_param(live_engines);
         let actionable =
             super::super::fragment_index_cluster::analysis_failure_actionable_sql("original", "?4");
+        let coordinator = super::super::analysis_coordination::PIPELINE_PREFIX;
         let request_id = request_id.to_owned();
         let requested_generation = requested_generation.to_owned();
         self.with_conn(move |conn| {
@@ -1638,15 +1639,26 @@ impl ClusterFragmentIndexStore for SqliteStore {
                    FROM analysis_requests original
                   WHERE original.request_id = ?3
                     AND original.state IN ('failed', 'cancelled')
+                    -- A coordinator's generation is released below instead.
+                    AND original.pipeline_version NOT GLOB '{coordinator}*'
                     AND {actionable}
                  ON CONFLICT DO NOTHING"
                 ),
                 params![requested_generation, now_ms, request_id, live],
             )?;
+            let mut released = 0;
+            for sql in super::super::fragment_index_cluster::release_terminal_coordinator_sql() {
+                released = transaction.execute(&sql, params![now_ms, request_id, live])?;
+            }
+            let returned = if released == 1 {
+                &request_id
+            } else {
+                &requested_generation
+            };
             let request = transaction
                 .query_row(
                     &format!("SELECT {REQUEST_COLS} FROM analysis_requests WHERE request_id = ?1"),
-                    params![requested_generation],
+                    params![returned],
                     request_from_row,
                 )
                 .optional()?;

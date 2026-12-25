@@ -1207,7 +1207,12 @@ pub async fn reopen(
             continue;
         };
         files.insert(request.file_id);
-        reopened.push(reopen_row_value(&request, Some(&retried.request_id)));
+        // A copy coordinator is released, not copied: it has no successor
+        // until its source is next asked for, and the store returns the row
+        // itself.
+        let successor =
+            (retried.request_id != request.request_id).then_some(retried.request_id.as_str());
+        reopened.push(reopen_row_value(&request, successor));
     }
 
     if !dry_run && !reopened.is_empty() {

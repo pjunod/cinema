@@ -67,7 +67,9 @@ index engine than the one it names and no reporting node runs that one, its
 target node was removed from the cluster, its source revision is no longer in
 the catalog, or it ended as `pipeline_superseded`, `source_superseded`,
 `source_changed` or `source_deleted`. A retry copies the request, so it would
-only fail the same way. The rows stay in the analysis history as expected, and
+only fail the same way. A failed copy-index coordinator (`coordination-contract`
+pipeline) is skipped too once a readable copy index serves its source: another
+generation published it. The rows stay in the analysis history as expected, and
 `plurx_analysis_queue_failed_by_code` still counts them, so that metric can
 exceed Needs attention. An idle node running the named engine may take the
 request, so any such node keeps the failure here. A target that is offline or
@@ -75,6 +77,22 @@ restarting keeps its failures here, whatever other nodes run, and so does a
 request that names no target. While the worker inventory is unknown (no
 successful read in the last 90 seconds) no engine is treated as retired, so the
 count can rise until the next read.
+
+### Retrying a copy-index coordinator
+
+A coordinator is worked only by the copy-analysis worker of its origin node,
+through the coordination claim, for a title that worker has been asked for. A
+copy of its row would have no role and no claim would accept it, so the single
+Retry, **Retry all** and `analysis/reopen` do not copy a failed coordinator.
+They release it: the request ends as canceled with `coordination_stranded` and
+no attempts, which frees its generation, and the worker makes a new coordinator
+with a full attempt limit the next time the title is played as a copy. The
+source's other failed coordinators, the same work under earlier generations,
+are released with it. Nothing is queued until then, the failure leaves Needs attention at once, the response
+returns the request itself, and `analysis/reopen` reports its `successor_id` as
+`null`. A coordinator that was already released, or that joined another
+coordinator for the same source, is history: it is listed as expected and
+offered no retry.
 
 The `analysis/reopen` response says what stopped it.
 `skipped_unavailable` counts rows whose

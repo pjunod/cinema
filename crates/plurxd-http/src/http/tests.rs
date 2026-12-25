@@ -10029,6 +10029,189 @@ async fn fail_index_request(
         .expect("fail"));
 }
 
+/// One copy coordinator for the file's video `video_identity` that its origin
+/// node claimed through the coordination protocol and failed with `code`.
+async fn fail_copy_coordinator(
+    state: &AppState,
+    file: &plurx_core::domain::MediaFile,
+    id: &str,
+    video_identity: &str,
+    code: &str,
+    now_ms: i64,
+) -> plurx_core::store::analysis_coordination::AnalysisCoordinationSource {
+    let generation = format!("generation-{id}");
+    let source = plurx_core::store::analysis_coordination::AnalysisCoordinationSource {
+        file_id: file.id,
+        source_size: file.size,
+        source_mtime: file.mtime,
+        origin_node_id: state.node_id.clone(),
+        object_version: "object-version-1".into(),
+        video_identity: video_identity.into(),
+        contract_version: 1,
+        requested_generation: generation.clone(),
+    };
+    let request = state
+        .store
+        .enqueue_analysis_request(&plurx_core::store::NewAnalysisRequest {
+            request_id: id.into(),
+            file_id: file.id,
+            source_size: file.size,
+            source_mtime: file.mtime,
+            component: "fragment_index".into(),
+            pipeline_version: source.pipeline_marker(),
+            video_identity: source.video_marker(),
+            requested_generation: generation,
+            priority: "normal".into(),
+            trigger: "background".into(),
+            force_rebuild: false,
+            target_node_id: state.node_id.clone(),
+            not_before_ms: now_ms,
+            created_at_ms: now_ms,
+        })
+        .await
+        .expect("coordinator request");
+    assert_eq!(request.request_id, id);
+    state
+        .store
+        .establish_analysis_coordination(id, source.clone(), now_ms)
+        .await
+        .expect("establish")
+        .expect("role");
+    let claim = state
+        .store
+        .claim_analysis_coordination(
+            id,
+            source.clone(),
+            &state.node_id,
+            request.fence,
+            now_ms + 1,
+            now_ms + 30_000,
+        )
+        .await
+        .expect("claim")
+        .expect("claimed");
+    assert!(state
+        .store
+        .fail_analysis_request(id, &state.node_id, claim.fence, code, now_ms + 2)
+        .await
+        .expect("fail"));
+    source
+}
+
+/// The single retry, "Retry all" and the bulk reopen each release a failed
+/// copy coordinator instead of queueing a copy no claim accepts: the cause
+/// empties, no request is created, and the reopen reports no successor.
+#[tokio::test]
+async fn retries_release_a_failed_copy_coordinator_and_queue_no_copy() {
+    const CODE: &str = "copy_publication_retry";
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    let seeded = seed_content(&state).await;
+    let file = state
+        .store
+        .get_file(seeded.file)
+        .await
+        .expect("read file")
+        .expect("file");
+    let start_ms = crate::state::clock_ms() - 10_000;
+    // "Retry all" acts on a cause, so its coordinator has one of its own.
+    const OTHER: &str = "copy_gap_fill_retry";
+    for (step, (id, code)) in [("single", CODE), ("all", OTHER), ("reopened", CODE)]
+        .into_iter()
+        .enumerate()
+    {
+        let now_ms = start_ms + 1_000 * i64::try_from(step).expect("step");
+        // One video identity each: each is a source of its own.
+        fail_copy_coordinator(&state, &file, id, &format!("{step:016x}"), code, now_ms).await;
+    }
+    let count = |overview: &serde_json::Value| {
+        [CODE, OTHER].map(|code| {
+            overview_cause(overview, "analysis", code)
+                .map_or(json!(0), |cause| cause["count"].clone())
+        })
+    };
+    let (_, overview) = call(&app, get("/api/v1/cluster/jobs/overview", Some(&admin))).await;
+    assert_eq!(count(&overview), [json!(2), json!(1)], "{overview}");
+
+    let (status, body) = call(
+        &app,
+        post(
+            "/api/v1/analysis/jobs/single/retry",
+            Some(&admin),
+            json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["job_id"], "single", "the request itself: {body}");
+    let (status, body) = call(
+        &app,
+        post(
+            "/api/v1/analysis/reopen",
+            Some(&admin),
+            json!({"dry_run": false, "last_error_code": CODE}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["reopened"], 1, "{body}");
+    assert_eq!(
+        (
+            &body["rows"][0]["request_id"],
+            &body["rows"][0]["successor_id"]
+        ),
+        (&json!("reopened"), &json!(null)),
+        "{body}"
+    );
+    let (status, body) = call(
+        &app,
+        post(
+            "/api/v1/cluster/jobs/retry-cause",
+            Some(&admin),
+            json!({"group": "analysis", "code": OTHER}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        (&body["retried"], &body["skipped"]),
+        (&json!(1), &json!(0)),
+        "{body}"
+    );
+
+    let (_, overview) = call(&app, get("/api/v1/cluster/jobs/overview", Some(&admin))).await;
+    assert_eq!(count(&overview), [json!(0), json!(0)], "{overview}");
+    let requests = state.store.analysis_requests(20).await.expect("requests");
+    assert_eq!(requests.len(), 3, "no copy was queued");
+    for request in &requests {
+        assert_eq!(
+            (
+                request.state.as_str(),
+                request.last_error_code.as_str(),
+                request.attempts
+            ),
+            (
+                "cancelled",
+                plurx_core::store::analysis_coordination::STRANDED_CODE,
+                0
+            ),
+            "{}",
+            request.request_id
+        );
+    }
+    // A released coordinator has nothing left to retry.
+    let (status, body) = call(
+        &app,
+        post(
+            "/api/v1/analysis/jobs/single/retry",
+            Some(&admin),
+            json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+}
+
 /// A node that is offline reports no engine, which says nothing about its
 /// failures: "Retry all" and the single retry still act on them. A failure
 /// whose own target reports another engine is refused by both.

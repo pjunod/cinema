@@ -3869,7 +3869,7 @@ The preparation status read and the enhancement Prepare request require an authe
 | GET | `/api/v1/analysis/jobs` | Keyset history page with server-side filter and search |
 | GET | `/api/v1/analysis/jobs/{id}` | One job's exact durable state and attempt history |
 | DELETE | `/api/v1/analysis/jobs/{id}` | Cooperative cancellation |
-| POST | `/api/v1/analysis/jobs/{id}/retry` | Creates a successor for one terminal job |
+| POST | `/api/v1/analysis/jobs/{id}/retry` | Creates a successor for one terminal job. A failed copy-index coordinator is released for its origin node to coordinate again instead, and is itself returned ([JOB-SERVICE](features/JOB-SERVICE.md#retrying-a-copy-index-coordinator)) |
 | POST | `/api/v1/analysis/reopen` | Bulk reopen; **dry-run by default**; optional `last_error_code` (one of the bounded `plurx_analysis_queue_failed_by_code` codes) selects one cause |
 | POST | `/api/v1/analysis/reconcile` | Preview and replace obsolete unfinished requests; **dry-run by default** |
 | PUT | `/api/v1/files/{id}/timeline-annotations/{kind}` | Writes a durable manual boundary |
