@@ -2025,9 +2025,10 @@ impl TranscodeManager {
 
     /// Make the pictures that run beside the heavy lane leave, for a job that
     /// just got the lane: it may need every thread, or time what it plays.
-    /// They stay away until the answer is dropped, which is after the job took
+    /// They stay away until the permit is dropped, which is after the job took
     /// its capacity. Answers at once when none run. They leave within a tenth
-    /// of a second, or after a second more if the storage keeps a frame.
+    /// of a second, or after a second more if the storage keeps a frame, so
+    /// `None` is for a node too busy to notice, and the job then tries anyway.
     async fn pictures_aside(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
         self.pictures_asked_aside.send_modify(|n| *n += 1);
         let _asked = HeavyTurnWait(&self.pictures_asked_aside);
@@ -2290,6 +2291,10 @@ impl TranscodeManager {
         // All direct, title and FIFO source paths converge here before native
         // work; a heavy permit alone cannot cross the restart barrier.
         let restart_admission = self.serving_authority.try_restart_admission().await?;
+        // No reason to stop pictures for a job that something else keeps out.
+        if self.admissions.in_use_beside_companions() != (0, 0) {
+            return None;
+        }
         let _aside = self.pictures_aside().await;
         if !self.pretranscode_worker_idle() {
             return None;
