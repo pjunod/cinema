@@ -94,8 +94,8 @@ impl SourceViewerPayload {
         }
         let since = |at: Instant| now.saturating_duration_since(at);
         let (kind, idle) = if self.direct {
-            let last = current.direct_activity.max(current.last_body_closed);
-            (SourceSharedKind::Direct, last.map_or(Duration::ZERO, since))
+            let idle = current.direct_activity.map_or(Duration::ZERO, since);
+            (SourceSharedKind::Direct, idle)
         } else {
             match &current.backing {
                 #[cfg(unix)]

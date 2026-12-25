@@ -1,7 +1,0 @@
-[[fixes]]
-id = "apple.growing-start-matches-display"
-commits = ["0a9977672fe34a4b285bb3e2ca33dcf5cdcde5ac"]
-source = "clients/apple/Sources/PlayerController.swift"
-source_anchor = "self.applyDisplayCriteria(for: item, generation: self.openGeneration)"
-test = "clients/apple/Tests/PlayerOperationOwnershipTests.swift"
-test_anchor = "func testGrowingStartMatchesTheDisplayOnceItsItemIsReady()"

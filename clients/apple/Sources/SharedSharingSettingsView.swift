@@ -6,15 +6,25 @@ struct SharedSharingSettingsView: View {
     @State private var busy = false
     var body: some View {
         Form {
-            Section("Libraries") { SharedLibrariesEntry() }
             SharedSharingEnableSection()
-            Section("Server status") {
-                ForEach(Array(summaries.enumerated()), id: \.offset) { _, row in LabeledContent(row.0, value: row.1) }
-                ForEach(errors, id: \.self) { Text($0).foregroundStyle(.secondary) }
-                Button("Refresh status") { Task { await load() } }.disabled(busy)
+            Section {
+                SharedLibrariesEntry(card: false)
+                NavigationLink { SharedSharingManagementView() } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Servers and invitations")
+                        Text("Invite a server, use an invitation, choose who can watch").font(.caption).opacity(0.75)
+                    }
+                }
             }
-            Section("Management") { NavigationLink("Manage invitations and Sources") { SharedSharingManagementView() } }
+            Section {
+                SettingsDisclosure("Details") {
+                    ForEach(Array(summaries.enumerated()), id: \.offset) { _, row in LabeledContent(row.0, value: row.1) }
+                    ForEach(errors, id: \.self) { Text($0).foregroundStyle(Palette.muted) }
+                    Button { Task { await load() } } label: { Label("Refresh", systemImage: "arrow.clockwise") }.disabled(busy)
+                }
+            }
         }
+        .cinemaForm()
         .navigationTitle("Sharing")
         .task { await load() }
     }
@@ -29,15 +39,15 @@ struct SharedSharingSettingsView: View {
                         for key in ["listener", "serve", "outbound", "topology_qualification"] {
                             summaries.append((key.replacingOccurrences(of: "_", with: " ").capitalized, object[key]?.string ?? "Unknown"))
                         }
-                        summaries.append(("Observation", "This server node"))
+                        
                     } else if case .array(let rows) = object[kind] {
                         for value in rows {
                             guard let entry = value.object else { continue }
                             let summary = entry[kind == "imports" ? "import" : "grant"]?.object ?? entry
-                            summaries.append((kind == "imports" ? (summary["source_name"]?.string ?? "Shared Source") : "Export",
-                                              summary["state"]?.string ?? "Unknown"))
+                            summaries.append((kind == "imports" ? (summary["source_name"]?.string ?? "Another server") : "Shared out",
+                                              SharedSharingCopy.state(summary["state"]?.string ?? "").label))
                         }
-                        if rows.isEmpty { summaries.append((kind.capitalized, "None")) }
+                        if rows.isEmpty { summaries.append((kind == "imports" ? "Shared with this server" : "Shared out", "None")) }
                     }
                 } catch { errors.append("\(kind.capitalized): \(error.localizedDescription)") }
             }
@@ -49,18 +59,18 @@ struct SharedSharingEnableSection: View {
     @State private var draft = SharedSharingDraft()
     @State private var busy = false
     @State private var saved: Bool?
-    @State private var message = "Loading saved sharing choice…"
+    @State private var message = "Loading the saved setting…"
     var body: some View {
         Section("Shared libraries") {
-            Toggle("Enable Shared libraries", isOn: Binding(get: { draft.enabled }, set: { draft.choose($0) }))
+            Toggle("Shared libraries", isOn: Binding(get: { draft.enabled }, set: { draft.choose($0) }))
                 .accessibilityIdentifier("sharing-enabled-choice")
-            if let saved { Text(saved ? "Saved choice: Enabled" : "Saved choice: Disabled").font(.caption) }
+            Text("Watch libraries other servers share with this one, and share this server's libraries with them.").font(.caption).foregroundStyle(Palette.muted)
+            if let saved, saved != draft.enabled { Text(saved ? "Currently on. Save to turn it off." : "Currently off. Save to turn it on.").font(.caption) }
             SettingsDisclosure("Details") {
-                Text("Source-labelled browsing and Shared playback are implemented. Readiness never changes your selection or prevents Save.").font(.caption)
-                Text(message).font(.caption).accessibilityIdentifier("sharing-settings-status")
-                Button("Reload saved choice") { Task { await load() } }.disabled(busy)
+                                Text(message).font(.caption).accessibilityIdentifier("sharing-settings-status")
+                Button("Reload the saved setting") { Task { await load() } }.disabled(busy)
             }
-            Button("Save sharing choice") { Task { await save() } }.disabled(busy)
+            Button("Save") { Task { await save() } }.disabled(busy)
                 .accessibilityIdentifier("sharing-enabled-save")
         }
         .task { await load() }
@@ -70,15 +80,15 @@ struct SharedSharingEnableSection: View {
         let revision = draft.revision
         do {
             let client = try SharedLibraryClient(); let value = try await client.settings(); try client.requireCurrent()
-            saved = value; draft.received(value, requestedAt: revision); message = "Saved choice loaded."
-        } catch { message = "Saved choice unavailable: \(error.localizedDescription). Choose a value and Save to set it explicitly." }
+            saved = value; draft.received(value, requestedAt: revision); message = "The saved setting is loaded."
+        } catch { message = "The saved setting couldn't be read: \(error.localizedDescription). Choose on or off and Save to set it." }
     }
     private func save() async {
         busy = true; defer { busy = false }
         let value = draft.enabled; let revision = draft.revision
         do {
             let client = try SharedLibraryClient(); let result = try await client.save(enabled: value); try client.requireCurrent()
-            saved = result; draft.received(result, requestedAt: revision); message = "Sharing choice saved."
+            saved = result; draft.received(result, requestedAt: revision); message = "Saved."
         } catch { message = error.localizedDescription }
     }
 }

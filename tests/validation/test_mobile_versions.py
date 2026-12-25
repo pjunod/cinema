@@ -35,17 +35,17 @@ def versions(**changes) -> MobileVersions:
         android_runs_build_number=True,
         apple_name="0.2.2",
         apple_build=APPLE_PLACEHOLDER_BUILD,
-        apple_marketing_references=2,
-        apple_build_references=2,
-        apple_stamp_phases=2,
-        apple_runs_build_number=2,
+        apple_marketing_references=3,
+        apple_build_references=3,
+        apple_stamp_phases=3,
+        apple_runs_build_number=3,
     )
     return dataclasses.replace(good, **changes)
 
 
-def apple_project(build: int = 1, name: str = "0.2.2", *, stamps: int = 2) -> str:
+def apple_project(build: int = 1, name: str = "0.2.2", *, stamps: int = 3) -> str:
     targets = []
-    for index, target in enumerate(("ios", "tvos")):
+    for index, target in enumerate(("ios", "tvos", "top-shelf")):
         targets.append(
             f'''  {target}:
 {STAMP if index < stamps else ""}    info:
@@ -130,7 +130,7 @@ class MobileVersionCase(unittest.TestCase):
         self.assertIn("do not bump it", errors[0])
 
     def test_each_apple_target_must_stamp_the_derived_build_number(self):
-        for changes in ({"apple_stamp_phases": 1}, {"apple_runs_build_number": 1}):
+        for changes in ({"apple_stamp_phases": 2}, {"apple_runs_build_number": 2}):
             with self.subTest(changes):
                 errors = validate_versions(versions(**changes))
 
@@ -139,7 +139,7 @@ class MobileVersionCase(unittest.TestCase):
 
     def test_both_targets_still_stamp_the_version_references(self):
         errors = validate_versions(
-            versions(apple_marketing_references=1, apple_build_references=1)
+            versions(apple_marketing_references=2, apple_build_references=2)
         )
 
         self.assertEqual(len(errors), 2)
@@ -151,7 +151,7 @@ class MobileVersionCase(unittest.TestCase):
             "clients/android/app/build.gradle.kts": android_gradle(),
         }
         self.assertEqual(validate_versions(read_versions(files.__getitem__)), ())
-        files["clients/apple/project.yml"] = apple_project(stamps=1)
+        files["clients/apple/project.yml"] = apple_project(stamps=2)
         self.assertTrue(validate_versions(read_versions(files.__getitem__)))
         files["clients/apple/project.yml"] = apple_project()
         files["clients/android/app/build.gradle.kts"] = android_gradle("210")

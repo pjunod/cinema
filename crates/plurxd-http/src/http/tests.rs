@@ -1710,6 +1710,13 @@ fn learner_route_matrix_admits_only_bounded_reads_and_node_local_media() {
     ] {
         assert!(!learner_route_eligible(&Method::GET, &path), "{path}");
     }
+    let packets = crate::copy_analysis::packet_peers::peer_path(&contract_key);
+    assert!(learner_route_eligible(&Method::GET, &packets));
+    assert!(!learner_route_eligible(&Method::POST, &packets));
+    assert!(!learner_route_eligible(
+        &Method::GET,
+        &format!("{packets}/extra")
+    ));
     // The prefix admits exactly one key and nothing deeper or emptier.
     for path in [
         crate::fragment_index_cluster::PEER_PATH_PREFIX,
@@ -2272,6 +2279,7 @@ fn bounded_catalogue_handler_inventory_keeps_reads_and_mutations_separate() {
             "get_file_probe_json",
             "watch_summary",
             "display_settings",
+            "title_logo",
         ],
     );
     // The cluster-artefact fallback is a catalogue read too (drill F5,
@@ -2459,6 +2467,9 @@ fn bounded_catalogue_handler_inventory_keeps_reads_and_mutations_separate() {
             // holders and in-flight attempt directories during cache GC.
             "sweep_derived_orphans:store.artwork_locations",
             "sweep_derived_orphans:store.background_job",
+            // A logo whose file is gone: compare-and-delete on its exact name,
+            // so the title logo pass fetches it again.
+            "forget_lost_logo:store.forget_title_logo",
             "materialize_once:store.items_with_artwork_page",
         ],
     );
@@ -6857,6 +6868,305 @@ async fn present_nodes_saves_is_public_and_leaves_a_standalone_identity_alone() 
     }
 }
 
+/// A browser's page load at `host`: its status and where it was sent.
+async fn page_load(app: &Router, uri: &str, host: &str) -> (StatusCode, Option<String>) {
+    let request = Request::builder()
+        .uri(uri)
+        .header("host", host)
+        .header("accept", "text/html,application/xhtml+xml,*/*;q=0.8")
+        .body(Body::empty())
+        .expect("request");
+    let response = app.clone().oneshot(request).await.expect("response");
+    let location = response
+        .headers()
+        .get("location")
+        .map(|value| value.to_str().expect("location").to_owned());
+    if location.is_some() {
+        assert_eq!(response.headers()["cache-control"], "no-store", "{uri}");
+    }
+    (response.status(), location)
+}
+
+/// `cluster.public_url` is stored canonically, refused only when it is not an
+/// address, cleared by an empty value, and public only while it is set.
+#[tokio::test]
+async fn public_url_is_validated_canonical_public_and_clearable() {
+    let (app, state) = test_app_with_state();
+    let admin = setup_admin(&app).await;
+    let save = |value: &str| {
+        put(
+            "/api/v1/settings",
+            Some(&admin),
+            json!({"cluster_public_url": value, "server_name": format!("at {value}")}),
+        )
+    };
+    let (_, info) = call(&app, get("/api/v1/server", None)).await;
+    assert!(info.get("public_url").is_none(), "{info}");
+
+    let (status, saved) = call(&app, save(" HTTPS://Cinema.Example:443/ ")).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["cluster_public_url"], "https://cinema.example");
+    let (_, info) = call(&app, get("/api/v1/server", None)).await;
+    assert_eq!(info["public_url"], "https://cinema.example", "{info}");
+
+    for refused in ["cinema.example", "https://cinema.example/web"] {
+        let (status, body) = call(&app, save(refused)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}: {body}");
+        // Refused before the first write, so no other field was saved.
+        let (_, info) = call(&app, get("/api/v1/server", None)).await;
+        assert_eq!(info["public_url"], "https://cinema.example");
+        assert_eq!(info["name"], "at  HTTPS://Cinema.Example:443/");
+    }
+
+    let (status, saved) = call(&app, save("")).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["cluster_public_url"], "");
+    let (_, info) = call(&app, get("/api/v1/server", None)).await;
+    assert!(info.get("public_url").is_none(), "{info}");
+    // What a save would refuse is not shown as an address either.
+    state
+        .store
+        .put_setting(
+            plurx_core::store::keys::CLUSTER_PUBLIC_URL,
+            "cinema.example",
+        )
+        .await
+        .expect("invalid value");
+    let (_, settings) = call(&app, get("/api/v1/settings", Some(&admin))).await;
+    assert_eq!(settings["cluster_public_url"], "");
+    let (status, _) = call(&app, save("")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        state
+            .store
+            .get_setting(plurx_core::store::keys::CLUSTER_PUBLIC_URL)
+            .await
+            .expect("setting")
+            .as_deref(),
+        Some("")
+    );
+}
+
+#[tokio::test]
+async fn page_loads_follow_the_public_url_until_nodes_are_shown() {
+    use plurx_core::store::keys;
+    let (app, state) = test_app_with_state();
+    let node = "10.42.0.3:32400";
+    let served = (StatusCode::OK, None);
+    let sent = |path: &str| {
+        (
+            StatusCode::FOUND,
+            Some(format!("https://cinema.example{path}")),
+        )
+    };
+    assert_eq!(page_load(&app, "/", node).await, served);
+
+    state
+        .store
+        .put_setting(keys::CLUSTER_PUBLIC_URL, "https://cinema.example")
+        .await
+        .expect("public address");
+    assert_eq!(page_load(&app, "/", node).await, sent("/"));
+    assert_eq!(
+        page_load(&app, "/library/7/list?sort=added&x=a%20b", node).await,
+        sent("/library/7/list?sort=added&x=a%20b")
+    );
+    // On this port `/web/index.html` is the web app too, not a Jellyfin answer.
+    assert_eq!(
+        page_load(&app, "/web/index.html", node).await,
+        sent("/web/index.html")
+    );
+    for path in ["/", "/web/index.html"] {
+        let head = Request::builder()
+            .method("HEAD")
+            .uri(path)
+            .header("host", node)
+            .header("accept", "text/html")
+            .body(Body::empty())
+            .expect("request");
+        let response = app.clone().oneshot(head).await.expect("response");
+        assert!(response.headers().get("location").is_none(), "HEAD {path}");
+    }
+    assert_eq!(page_load(&app, "/", "cinema.example").await, served);
+    assert_eq!(
+        page_load(&app, "/some/page", "cinema.example:32400").await,
+        served
+    );
+
+    // Even a request that looks like a page load gets its own answer anywhere
+    // but the web app's document.
+    for path in [
+        "/api/v1/server",
+        "/api/v1/settings",
+        "/api/v1/hls/session/index.m3u8",
+        "/api/nothing",
+        "/local/nothing",
+        "/assets/app.css",
+        "/assets/nothing.js",
+        "/manifest.webmanifest",
+        "/icons/icon-192.png",
+        "/healthz",
+        "/metrics",
+        "/identity",
+        "/library/sections",
+        "/library/parts/1/2/file.mkv",
+        "/photo/:/transcode",
+        "/jellyfin/System/Info/Public",
+        "/jellyfin/nothing",
+        "/download/plurx-android.apk",
+    ] {
+        let (status, location) = page_load(&app, path, node).await;
+        assert_eq!(location, None, "{path}");
+        assert_ne!(status, StatusCode::FOUND, "{path}");
+    }
+    let mut post = post("/some/page", None, json!({}));
+    post.headers_mut()
+        .insert("accept", "text/html".parse().expect("accept"));
+    post.headers_mut()
+        .insert("host", node.parse().expect("host"));
+    let response = app.clone().oneshot(post).await.expect("response");
+    assert!(response.headers().get("location").is_none());
+
+    for (switch, expected) in [("1", served.clone()), ("0", sent("/"))] {
+        state
+            .store
+            .put_setting(keys::CLUSTER_PRESENT_NODES, switch)
+            .await
+            .expect("switch");
+        assert_eq!(page_load(&app, "/", node).await, expected, "{switch}");
+    }
+    state
+        .store
+        .put_setting(keys::CLUSTER_PUBLIC_URL, "")
+        .await
+        .expect("clear");
+    assert_eq!(page_load(&app, "/", node).await, served);
+}
+
+/// The page is what an admin needs when the store is in trouble.
+#[tokio::test]
+async fn an_unreadable_public_url_serves_the_page_here() {
+    let dir = crate::test_tempdir().expect("database directory");
+    let db = dir.path().join("plurx.db");
+    let store = Arc::new(SqliteStore::open(&db).expect("store"));
+    let state = test_state_with_store(store, "test-node".into());
+    let app = router(state.clone());
+    state
+        .store
+        .put_setting(
+            plurx_core::store::keys::CLUSTER_PUBLIC_URL,
+            "https://cinema.example",
+        )
+        .await
+        .expect("public address");
+    assert_eq!(page_load(&app, "/", "10.42.0.3").await.0, StatusCode::FOUND);
+    rusqlite::Connection::open(&db)
+        .expect("fixture connection")
+        .execute_batch("ALTER TABLE settings RENAME TO settings_gone")
+        .expect("break the settings table");
+    assert!(
+        state
+            .applied
+            .setting(plurx_core::store::keys::CLUSTER_PUBLIC_URL)
+            .await
+            .is_err(),
+        "the read this test is about fails"
+    );
+    for path in ["/", "/some/page"] {
+        assert_eq!(
+            page_load(&app, path, "10.42.0.3").await,
+            (StatusCode::OK, None),
+            "{path}"
+        );
+    }
+}
+
+/// The check names what answered at the saved address, for an admin only, and
+/// a save never waits for it or depends on it.
+#[tokio::test]
+async fn the_public_url_check_reports_who_answers() {
+    use std::future::IntoFuture;
+    let (app, _state) = test_app_with_state();
+    let admin = setup_admin(&app).await;
+    let path = "/api/v1/settings/public-url";
+    assert_eq!(
+        call(&app, get(path, None)).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (status, check) = call(&app, get(path, Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(check, json!({"url": null, "answer": null}));
+
+    let listen = || async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let url = format!("http://{}", listener.local_addr().expect("address"));
+        (listener, url)
+    };
+    let (this, this_url) = listen().await;
+    let (other, other_url) = listen().await;
+    let (closed, closed_url) = listen().await;
+    drop(closed);
+    // A proxy that sends its node's own address as `Host`: the API answers,
+    // and every page load is sent back to the proxy.
+    let (rewriting, rewriting_url) = listen().await;
+    let node = app.clone();
+    let rewriting_app = Router::new().fallback(move |mut request: Request<Body>| {
+        let node = node.clone();
+        async move {
+            request
+                .headers_mut()
+                .insert("host", "10.42.0.3:32400".parse().expect("host"));
+            node.oneshot(request).await
+        }
+    });
+    // An address that moves its visitors to this server under the same host
+    // name, and one that moves them to it under another.
+    let moved = |to: String| {
+        Router::new().fallback(move |uri: axum::http::Uri| async move {
+            axum::response::Redirect::temporary(&format!("{to}{uri}"))
+        })
+    };
+    let (same_host, same_host_url) = listen().await;
+    let same_host_app = moved(this_url.clone());
+    let (elsewhere, elsewhere_url) = listen().await;
+    let elsewhere_app = moved(this_url.replace("127.0.0.1", "localhost"));
+    let other_app = Router::new().fallback(|| async { "a router's own page" });
+    let checks = async {
+        for (url, answer) in [
+            (&this_url, "this_server"),
+            (&other_url, "another_server"),
+            (&closed_url, "no_answer"),
+            (&rewriting_url, "redirect_loop"),
+            (&same_host_url, "this_server"),
+            (&elsewhere_url, "another_server"),
+        ] {
+            let (status, saved) = call(
+                &app,
+                put(
+                    "/api/v1/settings",
+                    Some(&admin),
+                    json!({"cluster_public_url": url}),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{saved}");
+            let (status, check) = call(&app, get(path, Some(&admin))).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(check, json!({"url": url, "answer": answer}));
+        }
+    };
+    tokio::select! {
+        _ = axum::serve(this, app.clone()).into_future() => panic!("the server stopped"),
+        _ = axum::serve(other, other_app).into_future() => panic!("the other server stopped"),
+        _ = axum::serve(rewriting, rewriting_app).into_future() => panic!("the proxy stopped"),
+        _ = axum::serve(same_host, same_host_app).into_future() => panic!("the redirect stopped"),
+        _ = axum::serve(elsewhere, elsewhere_app).into_future() => panic!("the redirect stopped"),
+        () = checks => {}
+    }
+}
+
 /// Readiness is advisory. Malformed or public addresses still refuse,
 /// and stale generations return 409. But "the tuner did not answer just now" is a thing the operator is
 /// *told*, not a thing they are held to — a feature nobody can switch on
@@ -7712,9 +8022,12 @@ async fn a_signed_in_reader_is_told_the_node_hostname_and_a_label_from_it() {
     let mut state = test_state_without_router();
     state.server_name = "plurx".into();
     state.node_hostname = Some("lab6".into());
+    // An advertised address alone does not make a server a cluster member.
+    state.cluster_advertisement = true;
     let app = router(state);
 
     let (_, public) = call(&app, get("/api/v1/server", None)).await;
+    assert_eq!(public["cluster_enabled"], true, "{public}");
     assert!(public.get("hostname").is_none(), "{public}");
     assert_eq!(
         call(&app, get("/api/v1/server/node", None)).await.0,
@@ -7724,7 +8037,10 @@ async fn a_signed_in_reader_is_told_the_node_hostname_and_a_label_from_it() {
     let token = setup_admin(&app).await;
     let (status, node) = call(&app, get("/api/v1/server/node", Some(&token))).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(node, json!({"hostname": "lab6", "display_name": "lab6"}));
+    assert_eq!(
+        node,
+        json!({"hostname": "lab6", "display_name": "lab6", "cluster_member": false})
+    );
 
     // A chosen name is kept; the hostname still says which machine.
     let (status, _) = call(
@@ -7740,7 +8056,7 @@ async fn a_signed_in_reader_is_told_the_node_hostname_and_a_label_from_it() {
     let (_, node) = call(&app, get("/api/v1/server/node", Some(&token))).await;
     assert_eq!(
         node,
-        json!({"hostname": "lab6", "display_name": "Living Room"})
+        json!({"hostname": "lab6", "display_name": "Living Room", "cluster_member": false})
     );
 
     let (_, system) = call(&app, get("/api/v1/system", Some(&token))).await;
@@ -9302,6 +9618,14 @@ async fn retry_of_an_analysis_build_reuses_its_request_on_a_live_target() {
     let local = crate::ffmpeg::fragment_index_engine_digest().await;
     let (failed, identity) =
         failed_request_build(&app, &admin, &state, &file, &local, &state.node_id).await;
+    // Hold the lane: a retry starts this node's worker, and a request it
+    // claimed before the cancel below would keep the source reserved.
+    let pause = plurx_core::store::background_jobs::job_pause_key(Some("analysis"));
+    state
+        .store
+        .put_setting(&pause, "true")
+        .await
+        .expect("pause");
     let click = uuid::Uuid::new_v4().to_string();
     let retry = |job: &str, click: &str| {
         post(
@@ -9348,6 +9672,7 @@ async fn retry_of_an_analysis_build_reuses_its_request_on_a_live_target() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{cancelled}");
+    state.store.put_setting(&pause, "false").await.expect("run");
     let (orphaned, _) =
         failed_request_build(&app, &admin, &state, &file, &local, "node-removed").await;
     let (status, body) = call(&app, retry(&orphaned, &uuid::Uuid::new_v4().to_string())).await;
@@ -19806,6 +20131,61 @@ async fn a_japanese_dub_respects_the_preferred_audio_on_every_surface() {
         "a live session disagreed with the advertised default about an \
              uppercase tag: session chose {session_audio:?}"
     );
+}
+
+/// The logo is an addition to a movie or show's detail: named like its other
+/// artwork, and no key at all where there is none.
+#[tokio::test]
+async fn item_detail_carries_the_title_logo_when_there_is_one() {
+    use plurx_core::domain::{ItemKind, MetadataPatch};
+    use plurx_core::store::title_logos::{TitleLogoCandidate, TitleLogoOutcome};
+
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    let seeded = seed_content(&state).await;
+    for (item_id, kind, tmdb_id) in [
+        (seeded.movie, ItemKind::Movie, 949),
+        (seeded.show, ItemKind::Show, 1399),
+    ] {
+        state
+            .store
+            .apply_metadata(
+                item_id,
+                &MetadataPatch {
+                    tmdb_id: Some(tmdb_id),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("match");
+        let uri = format!("/api/v1/items/{item_id}");
+        let (status, detail) = call(&app, get(&uri, Some(&admin))).await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert!(detail["item"].get("logo").is_none(), "{detail}");
+
+        let filename = format!("{item_id}-logo-c0123456789abcdef.png");
+        assert!(state
+            .store
+            .put_title_logo(
+                &TitleLogoCandidate {
+                    item_id,
+                    kind,
+                    tmdb_id,
+                },
+                &TitleLogoOutcome::Stored(filename.clone()),
+                1,
+            )
+            .await
+            .expect("logo"));
+        let (status, detail) = call(&app, get(&uri, Some(&admin))).await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        let item = &detail["item"];
+        assert_eq!(
+            item["logo"],
+            format!("/api/v1/images/{filename}?v={}", item["updated_at"]),
+            "{detail}"
+        );
+    }
 }
 
 #[tokio::test]

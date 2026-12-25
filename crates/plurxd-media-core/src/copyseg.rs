@@ -3785,6 +3785,53 @@ mod tests {
         (dir, outcome)
     }
 
+    /// The rolling session asks for the copy's sample order itself, so this
+    /// reads the order off the segments it published.
+    #[tokio::test]
+    async fn a_rolling_copy_publishes_its_sound_ahead_of_its_pictures() {
+        let limits = Limits {
+            floor_seconds: 3,
+            first_floor_seconds: 1,
+            max_bytes: 48_000_000,
+            max_seconds: 15,
+            target_seconds: 16,
+            publish_gate_secs: 0,
+        };
+        let (dir, outcome) = session("clean-cra", limits).await;
+        let Outcome::Completed(counts) = outcome else {
+            panic!("{outcome:?}");
+        };
+        let init = std::fs::read(dir.path().join("init.mp4")).expect("init");
+        let mut both = 0;
+        for index in 0..counts.segments {
+            let mut reader = FragmentReader::new();
+            reader.push(&init);
+            reader.push(
+                &std::fs::read(dir.path().join(format!("seg{index:05}.m4s"))).expect("segment"),
+            );
+            let Some(fmp4::Unit::Init(init)) = reader.next_unit().expect("init parses") else {
+                panic!("init");
+            };
+            let audio = init
+                .tracks
+                .iter()
+                .find(|track| track.kind == TrackKind::Audio)
+                .expect("the fixture has sound")
+                .id;
+            let video = init.video().expect("video").id;
+            let Some(fmp4::Unit::Fragment(fragment)) = reader.next_unit().expect("segment parses")
+            else {
+                panic!("fragment");
+            };
+            if let (Some(audio), Some(video)) = (fragment.track(audio), fragment.track(video)) {
+                assert_eq!(audio.runs[0].data_offset, fragment.mdat_payload.start);
+                assert!(video.runs[0].data_offset > audio.runs[0].data_offset);
+                both += 1;
+            }
+        }
+        assert!(both >= 2, "{counts:?}");
+    }
+
     #[test]
     fn shared_structural_hevc_refusal_uses_the_bounded_legacy_retry() {
         let outcome = hevc_promotion_failure(

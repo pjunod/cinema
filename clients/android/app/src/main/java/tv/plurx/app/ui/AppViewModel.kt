@@ -117,6 +117,8 @@ data class HomeState(
     val favorites: List<Item> = emptyList(),
     val libraries: List<Library> = emptyList(),
     val libraryItems: Map<Long, List<Item>> = emptyMap(),
+    /** Each library's whole size, from the same response as its preview. */
+    val libraryTotals: Map<Long, Int> = emptyMap(),
     /** The reader's custom-tags Home layout; null until it lands or when the server has none. */
     val homeRows: HomeRows? = null,
     /** The Binging rail; null when the person has no plan or invitation, or binge is off or failed. */
@@ -559,14 +561,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     val previews = libs.map { lib ->
                         lib.id to async {
                             catchingUnlessCancelled {
-                                api().libraryItems(lib.id, limit = 24, sort = "added").items
-                            }.getOrDefault(emptyList())
+                                api().libraryItems(lib.id, limit = LIBRARY_PREVIEW_LIMIT, sort = "added")
+                            }.getOrNull()
                         }
                     }
                     _home.value = _home.value.copy(hubs = hubs.await(), watchlist = watchlist.await(), favorites = favorites.await(), loading = false)
-                    previews.forEach { (id, items) ->
+                    previews.forEach { (id, preview) ->
+                        val page = preview.await()
                         _home.value = _home.value.copy(
-                            libraryItems = _home.value.libraryItems + (id to items.await()),
+                            // A failed refresh keeps what the card already shows.
+                            libraryItems = _home.value.libraryItems + (id to (page?.items ?: _home.value.libraryItems[id].orEmpty())),
+                            // A response without a total decodes as 0: not a size to show over its own items.
+                            libraryTotals = if (page == null || page.total < page.items.size) _home.value.libraryTotals else _home.value.libraryTotals + (id to page.total),
                             loading = false,
                         )
                     }

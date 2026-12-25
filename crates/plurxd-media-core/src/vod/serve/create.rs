@@ -2040,12 +2040,18 @@ impl VodServe {
         }
         // Sharing may return an existing rendition and discard this Recipe.
         // Issued proof compatibility belongs to this incoming resolved request.
-        let incoming_logical = Some(crate::vodserve::retained_manifest::LogicalOutput::resolve(
+        let audio_excluded = !prepared.split_soundtracks.is_empty() && prepared.encoding.is_none();
+        let logical = crate::vodserve::retained_manifest::LogicalOutput::resolve(
             req,
             prepared.encoding.as_deref(),
             file,
             video,
-        ));
+        );
+        let incoming_logical = Some(if audio_excluded {
+            logical.without_soundtrack()
+        } else {
+            logical
+        });
         // A split copy binds its shared video to the exact source revision its
         // soundtracks are prepared from, so the family can prove one source.
         let source_object_version = match source_object_version {
@@ -2083,7 +2089,7 @@ impl VodServe {
             file: file.clone(),
             audio_index: req.audio_index,
             aac,
-            audio_excluded: !prepared.split_soundtracks.is_empty() && prepared.encoding.is_none(),
+            audio_excluded,
             audio_delivery: prepared
                 .encoding
                 .as_ref()

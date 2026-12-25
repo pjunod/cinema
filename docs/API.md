@@ -29,7 +29,7 @@ This file is the specification in the meantime, written by reading the routers
 and the handlers on 2026-09-07. Where a plan document and the code disagreed,
 the code won and the disagreement is recorded in §23.
 
-As of 2026-12-20, Cinema has 514 routes declared by the ordinary listener's
+As of 2026-12-25, Cinema has 516 routes declared by the ordinary listener's
 assembled router. The ordinary HTTP listener (`:32400` by default) and optional
 HTTPS listener (`:32443`, off by default) serve the identical five surfaces
 below. HTTPS requires restart and explicit client trust.
@@ -38,7 +38,7 @@ Sharing uses a separate private TLS listener with its own peer credentials
 API is the only one under a version prefix, and §7-§18 state that prefix once
 per section rather than repeating it in every row.
 
-plurx has 514 routes across the registered routers.
+plurx has 516 routes across the registered routers.
 
 A test keeps that number and this inventory honest:
 `tests/operations/test_api_doc_routes.py` parses the router and fails the
@@ -407,7 +407,7 @@ families. No `/api/v1/cluster/*` path matches either.
 |---|---|---|---|
 | GET | `/api/v1/server` | public | Identity, version, and whether first-run setup is required |
 | GET | `/api/v1/server/discovery` | public | Store-free `{ "advertise": bool }`: standalone/voter true, learner/absent false; available through learner, maintenance and fenced admission, with `Cache-Control: no-store` |
-| GET | `/api/v1/server/node` | bearer | The answering node's `hostname` and the `display_name` clients show for this server |
+| GET | `/api/v1/server/node` | bearer | The answering node's `hostname`, the `display_name` clients show for this server, and `cluster_member` |
 | POST | `/api/v1/setup` | public, only while zero users exist | Creates the first admin and returns a token |
 | POST | `/api/v1/auth/login` | public | Verifies credentials, mints a token |
 | POST | `/api/v1/auth/logout` | bearer | Deletes this token's digest, cluster-wide |
@@ -447,7 +447,8 @@ Fields: `name`, `version` (bare semver, which is what clients compare), `build`
 `cluster_advertisement`, `present_nodes` (the replicated
 `cluster.present_nodes` switch, default `false`: whether Plex clients are
 shown each cluster node instead of one server; it has no effect on a server
-outside a cluster), `uptime_seconds`, `setup_required`, `android_app`,
+outside a cluster), `public_url` (the replicated `cluster.public_url`, the one
+address for the web app; absent when none is set), `uptime_seconds`, `setup_required`, `android_app`,
 `playback_auto_abr` (always `true`: adaptive Auto is always on),
 `display_mode_match` (the replicated Android-TV cadence switch; missing storage
 is `false`). Also `decoder_compaction_contract`, `display_aware_auto_protocol`
@@ -461,7 +462,9 @@ ships under a new token.
 `GET /api/v1/server/node` (signed in) names the machine: `hostname` (the
 answering node's short hostname, the name the cluster roster shows; absent
 when it has none) and `display_name` — the operator's chosen name, else the
-hostname, else `name`. It is a separate route because a hostname is not for
+hostname, else `name`. `cluster_member` is true while the node is a member of a
+cluster, by the rule that decides whether Plex-compatible clients may be shown
+it; the web app names the node in its header only then. It is a separate route because a hostname is not for
 an unauthenticated caller. `GET /api/v1/system` (admin) carries both too.
 
 ### 4.2 `POST /api/v1/setup`
@@ -620,6 +623,7 @@ No secret and no digest beyond an eight-character fingerprint is ever in it.
 |---|---|---|---|
 | GET | `/api/v1/settings` | admin | Full settings snapshot; capacity provenance includes a separate atomic revision snapshot |
 | PUT | `/api/v1/settings` | admin | Partial update; returns the new full snapshot |
+| GET | `/api/v1/settings/public-url` | admin | Asks the saved public address, from this node and for at most 5 s, whether it answers as this server; advisory |
 | GET | `/api/v1/maintenance` | admin | This node's id, hostname and platform, and each Maintenance job's last run (`probe_retry`, `artwork_retry`, `transcode_cleanup` (this node), `scan_on_startup`, `cache_produce`): `started_at`, `finished_at` (null while running), `trigger`, `node_id`, a per-job `result` or an `error` |
 | POST | `/api/v1/maintenance/jobs/{job}/run` | admin | Run now for `probe_retry`, `artwork_retry` or `transcode_cleanup`: 202 with the started run; 409 when it is already running or this node may not take the cluster-wide lease; 404 for any other job |
 | PUT | `/api/v1/settings/transcode-capacity` | admin | Explicit Automatic/limit choices in one revision-CAS transaction; returns settings, or 409 on stale form/unavailable schema |
@@ -752,6 +756,19 @@ These observations never reject a saved choice.
 as `cluster.present_nodes` and reported to every client as `present_nodes` on
 `GET /api/v1/server` (§4). On, each cluster member presents its node id to Plex
 clients instead of the cluster id. Saving it never depends on readiness.
+
+`cluster_public_url` is an admin-writable string (default `""`), stored as
+`cluster.public_url` and reported to every client as `public_url` on
+`GET /api/v1/server` (§4). It must be an absolute `http` or `https` origin with
+no path, query, fragment or user information, else 400; it is stored in
+canonical form, and an empty value clears it. While it is set and
+`cluster_present_nodes` is off, a browser page load of the web app on any other
+host name answers 302 to the same path there. No API route is redirected.
+`GET /api/v1/settings/public-url` answers `{"url", "answer"}` for the saved
+address: `this_server`, `redirect_loop` (this server, but its page is redirected
+back to the same address, because a proxy does not pass the original `Host`),
+`another_server` or `no_answer`, and both null when none is set. It follows
+redirects only to the same host name. It is advice only and no save depends on it.
 
 `hevc_unverified_copy` is an admin-writable boolean (default `false`). It
 allows new HEVC copy starts without configuration proof, including rolling and
@@ -1735,6 +1752,11 @@ On a local miss the node fetches from a reachable peer voter and atomically
 materializes the file: 8 concurrent materializations process-wide, 3 peers
 raced, a 3-second total budget. Exhausting that budget is
 503 `artwork_response_capacity`; a filename absent everywhere is 404.
+
+A movie or show's `GET /api/v1/items/{id}` may carry `item.logo`, a URL of the
+same form for the title's own artwork logo: a PNG with transparency, which every
+`size` keeps. The key is absent when there is none, on every other kind, and in
+listings.
 
 `GET /api/v1/items/{id}/photo` serves the thumbnail for `?size=thumb` and the
 original bytes with range support otherwise. When enrichment has not produced
@@ -5025,6 +5047,7 @@ streaming, and refuses a response signed for the wrong node or nonce.
 | GET | `/internal/media/scrub-previews/{file_id}/{generation}/{sheet}` | — | One of this node's sheets as JPEG. Signed cluster read request; at most four at a time per peer and eight in all, else 429 |
 | GET | `/internal/media/fragment-index/{cache_key}` | — | Streams the verified local fragment index |
 | GET | `/internal/media/copy-index-v3/{source_key}/{blob_sha256}` | — | Streams the variant a readable v3 copy-index head points at, when this node holds it, verified against its variant row by size and SHA-256. Signed cluster read request, the fragment-index read permits (four per node, two per peer) and the 32 MiB blob bound apply. A quarantined, superseded or unknown variant is a plain 404; only a 404 whose body is `copy-index-v3-variant-absent` says this node lacks the bytes, and only that lets the caller retire this node as a holder. The source video is never opened. |
+| GET | `/internal/media/soundtrack-packets/{demand}` | — | The finished soundtrack packet proof this node holds for one demand key: 64 hex characters of witness, then the proof. Verified against its receipt before it is sent. Signed cluster read request; four responses per node at a time, else 429, and a 32 MiB bound. 404 when this node holds none. The source is never opened and no work starts. |
 | GET | `/internal/media/subtitle-source/{file_id}/{ordinal}/{format}` | — | Streams a verified local subtitle-source representation (`sup`, `webvtt`, or `matroska`) named by this node's manifest. Requires a signed cluster read request and the subtitle-cluster-sources switch; returns 404 for a missing or corrupt object so the caller can try another published holder. The source video is never opened. |
 | POST | `/internal/media/subtitle-range` | Range identity (file ID, stamp, ordinal, anchor, span and sampled source attestation) | Produces one indexed Matroska text playback window. Exact signed request and response; 4 KiB request body, 8 MiB VTT bound, two workers per node and one per requesting peer, 25 s worker deadline. Source is resolved from the catalog and checked before and after extraction. Partial ranges never become whole-track publications. |
 | POST | `/_internal/v1/live-tv/snapshot` | 16 KiB | Tuner readiness and lineup for the current generation |
