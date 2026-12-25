@@ -4988,10 +4988,16 @@ pub trait CurationStore: Send + Sync + 'static {
     ) -> Result<Option<crate::curation::Tag>, StoreError>;
     /// Deletes the tag with its memberships and rejections.
     async fn delete_tag(&self, id: i64) -> Result<bool, StoreError>;
-    /// Moves `from`'s memberships and rejections onto `into`, then deletes
-    /// `from`, in one transaction. Rows that named `from` are rewritten by
-    /// the caller.
-    async fn merge_tags(&self, from: i64, into: i64) -> Result<bool, StoreError>;
+    /// Applies `rows` (the rows that named `from`, rewritten by the caller),
+    /// moves `from`'s memberships and rejections onto `into`, then deletes
+    /// `from`, in one transaction.
+    async fn merge_tags(
+        &self,
+        from: i64,
+        into: i64,
+        rows: &[crate::curation::RowRewrite],
+        at_ms: i64,
+    ) -> Result<bool, StoreError>;
     /// The viewer-visible tags on one item, ascending.
     async fn item_tag_ids(&self, viewer: i64, item_id: i64) -> Result<Vec<i64>, StoreError>;
     /// Remove then add memberships of one tag, in one transaction. Items that
@@ -4999,6 +5005,16 @@ pub trait CurationStore: Send + Sync + 'static {
     async fn set_tag_members(
         &self,
         tag_id: i64,
+        add: &[i64],
+        remove: &[i64],
+        by: i64,
+        source: crate::curation::TagSource,
+        at_ms: i64,
+    ) -> Result<(), StoreError>;
+    /// Take tags off one item and put others on it, in one transaction.
+    async fn set_item_tags(
+        &self,
+        item_id: i64,
         add: &[i64],
         remove: &[i64],
         by: i64,

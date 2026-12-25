@@ -193,9 +193,7 @@ class OperationsContractCase(unittest.TestCase):
                 'wal_scratch="$(mktemp -d -- "$workspace/.plurx-cluster-wal.XXXXXXXX")"',
                 'export TMPDIR="$wal_scratch"',
                 """trap 'rm -rf --one-file-system -- "$wal_scratch"' EXIT""",
-                'if [ "$RETAIN_WAL_UNITS" = true ]; then',
-                "  python3 -m validation.qualification_unit_continuation --compile-units wal",
-                "else", "  make cluster-wal-check", "fi",
+                "make cluster-wal-check",
             ],
         )
 
@@ -3294,8 +3292,6 @@ assert.equal(context.ACT_TIMER, null);
             self.assertIn("scripts/require-test-count", command)
         wal_run = workflow_step_blocks(jobs["cluster_wal"])["Run exact Hiqlite and WAL recovery regressions"]
         self.assert_wal_run_uses_workspace_scratch(wal_run)
-        self.assertIn("RETAIN_WAL_UNITS: ${{ needs.scope.outputs.retain_wal_units }}", wal_run)
-        self.assertIn("PLURX_RETAINED_UNITS: ${{ needs.scope.outputs.retained_units }}", wal_run)
         wal_commands = make_dry_run_commands("cluster-wal-check")
         self.assertTrue(
             all("scripts/require-test-count" in command for command in wal_commands),
@@ -3623,13 +3619,8 @@ assert.equal(context.ACT_TIMER, null);
             [
                 "set -euo pipefail",
                 "mkdir -p target/validation",
-                'if [ "$RETAIN_STORE_UNITS" = true ]; then',
-                '  echo "command=python3 -m validation.qualification_unit_continuation --compile-units store_contract" >> "$GITHUB_OUTPUT"',
-                "  python3 -m validation.qualification_unit_continuation --compile-units store_contract 2>&1 | tee target/validation/cluster-store.log",
-                "else",
-                '  echo "command=make cluster-store-check" >> "$GITHUB_OUTPUT"',
-                "  make cluster-store-check 2>&1 | tee target/validation/cluster-store.log",
-                "fi",
+                'echo "command=make cluster-store-check" >> "$GITHUB_OUTPUT"',
+                "make cluster-store-check 2>&1 | tee target/validation/cluster-store.log",
             ],
         )
 
@@ -3668,12 +3659,7 @@ assert.equal(context.ACT_TIMER, null);
                 "{",
                 '  if [ "$RUN_CLUSTER_AUTH" = true ]; then',
                 "    make hiqlite-vendor-clippy",
-                '    if [ "$RETAIN_TOPOLOGY_UNITS" = true ]; then',
-                "      python3 -m validation.qualification_unit_continuation --compile-units topology",
-                "      make cluster-harness-nonunit-check",
-                "    else",
-                "      make cluster-harness-check",
-                "    fi",
+                "    make cluster-harness-check",
                 "  fi",
                 '  if [ "$RUN_HIQLITE_SPIKE" = true ]; then',
                 "    cargo clippy --locked --manifest-path "
@@ -3692,16 +3678,10 @@ assert.equal(context.ACT_TIMER, null);
             topology_receipt,
         )
         self.assertIn('--result "$LANE_RESULT"', topology_receipt)
-        self.assertIn("RETAIN_TOPOLOGY_UNITS: ${{ needs.scope.outputs.retain_topology_units }}", topology_receipt)
         self.assertIn(
             '          if [ "$RUN_CLUSTER_AUTH" = true ]; then\n'
             '            receipt+=(--command "make hiqlite-vendor-clippy")\n'
-            '            if [ "$RETAIN_TOPOLOGY_UNITS" = true ]; then\n'
-            '              receipt+=(--command "python3 -m validation.qualification_unit_continuation --compile-units topology")\n'
-            '              receipt+=(--command "make cluster-harness-nonunit-check")\n'
-            '            else\n'
-            '              receipt+=(--command "make cluster-harness-check")\n'
-            '            fi\n'
+            '            receipt+=(--command "make cluster-harness-check")\n'
             '          fi\n',
             topology_receipt,
         )
@@ -4107,7 +4087,6 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("mode=promotion", scope)
         self.assertIn('if [ "$binding_schema" = 1 ]', scope)
         self.assertIn('[ -z "$PREDECESSOR_RUN" ]', scope)
-        self.assertIn('[ "$RETAIN_STORE_UNITS" != true ]', scope)
         self.assertIn("official-image|promotion) echo \"store_shard_timeout=175\"", scope)
         self.assertIn("execution_mode != 'promotion'", jobs["cluster_store_legacy"])
         self.assertIn("execution_mode == 'promotion'", jobs["cluster_store_shards"])
@@ -4778,20 +4757,12 @@ assert.equal(context.ACT_TIMER, null);
         self.assertEqual(workflow_step_literal(contract_run, "run"), [
             "set -euo pipefail", "mkdir -p target/validation", "{",
             '  test "$(uname -s)" = Linux',
-            '  if [ "$RETAIN_TRANSPORT_UNITS" = true ]; then',
-            "    python3 -m validation.qualification_unit_continuation --compile-units transport",
-            "  else", "    make cluster-transport-recovery-contracts", "  fi",
+            "  make cluster-transport-recovery-contracts",
             "} 2>&1 | tee target/validation/cluster-transport-recovery-contracts.log",
         ])
-        self.assertIn("PLURX_RETAINED_UNITS: ${{ needs.scope.outputs.retained_units }}", contract_run)
         receipt = workflow_step_blocks(recovery)["Record the transport recovery lane result"]
-        self.assertIn("RETAIN_TRANSPORT_UNITS: ${{ needs.scope.outputs.retain_transport_units }}", receipt)
         self.assertEqual(workflow_step_literal(receipt, "run"), [
             'set -euo pipefail',
-            'unit_command="make cluster-transport-recovery-contracts"',
-            'if [ "$RETAIN_TRANSPORT_UNITS" = true ]; then',
-            '  unit_command="python3 -m validation.qualification_unit_continuation --compile-units transport"',
-            'fi',
             'python3 -m validation.ci_lane_receipt \\',
             '  --output target/validation/cluster-transport-recovery-receipt.json \\',
             '  --log target/validation/cluster-transport-recovery.log \\',
@@ -4799,7 +4770,7 @@ assert.equal(context.ACT_TIMER, null);
             '  --evidence-validator "$EVIDENCE_VALIDATOR" \\',
             '  --lane cluster-transport-recovery \\',
             '  --result "$LANE_RESULT" \\',
-            '  --command "$unit_command" \\',
+            '  --command "make cluster-transport-recovery-contracts" \\',
             '  --command "make cluster-transport-recovery-voter-check" \\',
             '  --command "make cluster-transport-recovery-learner-check" \\',
             '  --command "transport-recovery-assemble"',
