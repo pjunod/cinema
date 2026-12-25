@@ -357,14 +357,15 @@ async fn wrong_codes_are_limited_per_account() {
         ))
         .await
         .expect("throttled claim");
-    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-    let retry_after: u64 = response.headers()[header::RETRY_AFTER]
+    let (response, body) = response.into_parts();
+    assert_eq!(response.status, StatusCode::TOO_MANY_REQUESTS);
+    let retry_after: u64 = response.headers[header::RETRY_AFTER]
         .to_str()
         .expect("retry-after")
         .parse()
         .expect("seconds");
     assert!((1..=600).contains(&retry_after), "{retry_after}");
-    let body = response.into_body().collect().await.expect("body");
+    let body = body.collect().await.expect("body");
     let body: Value = serde_json::from_slice(&body.to_bytes()).expect("JSON");
     assert_eq!(body["code"], "sign_in_code_backoff");
     // Another account is not held back, and it is still held by the first.
