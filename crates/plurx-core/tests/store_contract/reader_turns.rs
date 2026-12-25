@@ -359,8 +359,6 @@ async fn a_soundtrack_check_gets_a_turn_at_a_full_disk_on_every_backend() {
             token = renew(store, token, now).await;
             assert!(want(store, &next_check, now).await, "{backend}: {now}");
         }
-        now += 20_000;
-        let token = renew(store, token, now).await;
         release(store, token, now).await;
         let last_build = queue(store, JobKind::FragmentIndexBuild, disk, START).await;
         assert!(
@@ -370,6 +368,46 @@ async fn a_soundtrack_check_gets_a_turn_at_a_full_disk_on_every_backend() {
         assert!(
             claim(store, &next_check, now + 1).await.is_some(),
             "{backend}: the next check"
+        );
+    })
+    .await;
+}
+
+/// A check that starts to wait is level with the least-served waiting group,
+/// not owed everything that was read before it came.
+#[tokio::test]
+async fn a_soundtrack_check_is_not_owed_the_past_on_every_backend() {
+    for_each_backend(|store, backend| async move {
+        let disk = film(&store, "soundtrack-level").await;
+        let store = store.as_ref();
+        let build = queue(store, JobKind::FragmentIndexBuild, disk, START).await;
+        let levels = queue(store, JobKind::DvLevelsScan, disk, START).await;
+        let next_build = queue(store, JobKind::FragmentIndexBuild, disk, START).await;
+        let next_levels = queue(store, JobKind::DvLevelsScan, disk, START).await;
+        let check = queue(store, JobKind::AudioPacketPrepare, disk, START).await;
+        let mut now = START;
+        // The builds read for 20 s and Dolby Vision then for 60 s.
+        for (running, waiting, turns) in [(&build, &next_levels, 1), (&levels, &next_build, 3)] {
+            let mut token = claim(store, running, now).await.expect("reader");
+            for _ in 0..turns {
+                assert!(want(store, waiting, now).await, "{backend}: {now}");
+                now += WANT_REFRESH_MS;
+                token = renew(store, token, now).await;
+            }
+            if turns == 3 {
+                assert!(want(store, &check, now).await, "{backend}");
+                assert!(want(store, waiting, now).await, "{backend}");
+            }
+            release(store, token, now).await;
+            now += 1;
+        }
+        assert!(
+            claim(store, &next_levels, now).await.is_none(),
+            "{backend}: Dolby Vision read more than both"
+        );
+        assert!(
+            claim(store, &next_build, now).await.is_some(),
+            "{backend}: the check does not go before the builds for what they read earlier"
         );
     })
     .await;

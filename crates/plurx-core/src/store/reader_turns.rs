@@ -272,8 +272,8 @@ pub(crate) fn wanted_keys_cte(group: &str, node: &str, now: &str) -> String {
 }
 
 /// A soundtrack check reads from `key` now. Another does not ask for the
-/// reader meanwhile, so between two checks that had to ask, a group that
-/// waits gets its turn.
+/// reader meanwhile, so nothing is kept for it when the first one ends. It
+/// may still take a free reader first, as output preparation always could.
 pub(crate) fn soundtrack_check_reads(key: &str, now: &str) -> String {
     format!(
         "EXISTS(SELECT 1 FROM source_leases held,json_each(held.resource_keys_json) held_key
@@ -293,8 +293,8 @@ pub(crate) fn starts_uncharged_wait(key: &str, group: &str, now: &str) -> String
 }
 
 /// Put each uncharged group that starts to wait level with the least-served
-/// group already waiting, or with the holder when none is. The holder's next
-/// charge then makes it the newcomer's turn. Left at zero, the newcomer would
+/// group already waiting, or with the most-served one when none is (as a rule
+/// the holder). The next charge then makes it the newcomer's turn. Left at zero, the newcomer would
 /// pull every other group down to the same [`MAX_LEAD_MS`] and so erase
 /// their turns among themselves.
 fn join_level_sql() -> String {
@@ -309,8 +309,7 @@ fn join_level_sql() -> String {
               WHERE other.resource_key=json_extract(join_.value,'$.key') AND other.grp!=json_extract(join_.value,'$.grp')),
            0)
          FROM json_each($1,'$.joins') join_ WHERE 1
-         ON CONFLICT(resource_key,grp) DO UPDATE SET served_ms=excluded.served_ms
-         RETURNING json_quote(resource_key) AS result_json"
+         ON CONFLICT(resource_key,grp) DO UPDATE SET served_ms=excluded.served_ms"
     )
 }
 
@@ -348,31 +347,24 @@ pub(super) async fn record<T: QueueSql + ?Sized>(
             .collect::<Vec<_>>()
     };
     let (wants, joins) = (rows(false), rows(true));
-    store
-        .queue_sql(
-            "INSERT INTO reader_turn_wants(resource_key,grp,wanted_at_ms)
+    // One transaction: a want without its level counts as zero until it lapses.
+    // The want is first, since a charge clears the levels of an unwanted key.
+    let mut statements = vec![(
+        "INSERT INTO reader_turn_wants(resource_key,grp,wanted_at_ms)
              SELECT json_extract(want.value,'$.key'),json_extract(want.value,'$.grp'),json_extract($1,'$.now_ms')
              FROM json_each($1,'$.wants') want WHERE 1
              ON CONFLICT(resource_key,grp) DO UPDATE SET wanted_at_ms=excluded.wanted_at_ms
-               WHERE excluded.wanted_at_ms>reader_turn_wants.wanted_at_ms
-             RETURNING json_quote(resource_key) AS result_json"
-                .to_owned(),
-            encode(&serde_json::json!({"wants": wants, "now_ms": now_ms}))?,
-            true,
-            true,
-        )
-        .await?;
-    // After the want: a charge clears the levels of a key nobody wants.
+               WHERE excluded.wanted_at_ms>reader_turn_wants.wanted_at_ms"
+            .to_owned(),
+        encode(&serde_json::json!({"wants": wants, "now_ms": now_ms}))?,
+    )];
     if !joins.is_empty() {
-        store
-            .queue_sql(
-                join_level_sql(),
-                encode(&serde_json::json!({"joins": joins, "now_ms": now_ms}))?,
-                true,
-                true,
-            )
-            .await?;
+        statements.push((
+            join_level_sql(),
+            encode(&serde_json::json!({"joins": joins, "now_ms": now_ms}))?,
+        ));
     }
+    store.queue_transaction(statements).await?;
     Ok(true)
 }
 
@@ -616,14 +608,13 @@ mod tests {
 
         disk.want("soundtracks");
         disk.conn
-            .query_row(
+            .execute(
                 &join_level_sql(),
                 [serde_json::json!({
                     "now_ms": disk.now,
                     "joins": [{"key": DISK, "grp": "soundtracks"}],
                 })
                 .to_string()],
-                |_| Ok(()),
             )
             .expect("join");
         assert_eq!(disk.served("soundtracks"), analysis, "level with who waits");

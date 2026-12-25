@@ -76,15 +76,22 @@ installed triggers do not know that group, so it is never charged and its
 claims are never refused. The rules that keep it from taking more than a turn
 are therefore on the asking side:
 
-- **Who asks.** The worker looks for checks that wait only when its listing is
-  empty and its node could start one now. The job must be due, unpaused and
-  meant for this node.
+- **Who asks.** Only the node a check is meant for, when the check is due and
+  unpaused. It asks also while its own background slot is taken, because the
+  job in that slot may be the one that holds the reader. It then queues for
+  the slot and renews its want every 20 s, so the end of that job hands it
+  both. A want is written only while the reader is taken, so a node that
+  cannot use the reader in time keeps it idle for at most 60 s before other
+  work gets it.
 - **Level.** When the group starts to wait on a key, it joins at the charge of
-  the least-served group already waiting there, or of the holder when none
-  waits. Refreshing the want does not move it. The group ahead reads first and
-  is charged, and then it is the check's turn. Joining at zero would hold every
+  the least-served group already waiting there, or of the most-served group
+  when none waits. Refreshing the want does not move it. Once the groups at
+  that level have read and been charged, it is the check's turn at the latest.
+  The want and the level are one transaction. Joining at zero would hold every
   other group at the same 30-minute cap and erase their turns among themselves.
-- **One at a time.** No check asks while another check reads from the key.
+- **One at a time.** No check asks while another check reads from the key, so
+  nothing is kept for a second one when the first ends. A second one may still
+  win a free reader first, as output preparation always could.
 
 A check is not sliced, so it holds the reader for one read of the file, within
 the job's own wall limit.
@@ -130,7 +137,7 @@ the HDR10+ extension.
   service is charged by time; the cap; expiry of a want; a viewer's claim; a
   second key; no want from paused or not-due work.
 - A soundtrack check gets a turn, one at a time, and the other groups keep
-  theirs; its worker asks on a full disk, but not while its node is busy.
+  theirs; its worker asks on a full disk, also while its node's slot is taken.
 - The verdict and the claim agree on `turn`.
 - A refit past its slice yields only with a new scene kept and another
   group's turn due.

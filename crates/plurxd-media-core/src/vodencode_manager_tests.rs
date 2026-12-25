@@ -2093,10 +2093,9 @@ async fn audio_packet_preparation_reuses_only_the_complete_held_soundtrack() {
     .is_none());
     assert!(polled.load(std::sync::atomic::Ordering::SeqCst));
     let forbidden = |_| async { panic!("verified prepared evidence must not start another packet census") };
-    // Other background work holds the disk's only reader, so the worker asks
-    // for the next turn: after a refused claim where the listing offers the
-    // job anyway (SQLite), and by looking for it where it does not (a
-    // cluster's replica).
+    // Other background work holds the disk's only reader, and this node's slot
+    // is taken, as when one job holds both. The worker asks for the next turn
+    // while it queues for the slot.
     let reader = hold_the_only_reader(&store, file_id).await;
     let turns = || rusqlite::Connection::open(&db).expect("open fixture");
     let asked = || {
@@ -2109,30 +2108,35 @@ async fn audio_packet_preparation_reuses_only_the_complete_held_soundtrack() {
             .expect("wants")
             > 0
     };
-    work_one(
-        Arc::clone(&store),
-        Arc::new(UnclusteredJobAuthority),
-        &manager,
-        "packet-node",
-    )
-    .await
-    .expect("a full disk is not an error");
-    assert!(asked(), "the refused claim asks");
+    let busy = manager.admit_fragment(1).await.expect("idle heavy slot");
+    assert!(!manager.soundtrack_may_start());
+    let (worked, ()) = tokio::join!(
+        work_one(
+            Arc::clone(&store),
+            Arc::new(UnclusteredJobAuthority),
+            &manager,
+            "packet-node",
+        ),
+        async {
+            let asked_in_time = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while !asked() {
+                    tokio::task::yield_now().await;
+                }
+            });
+            asked_in_time.await.expect("a check on a busy node asks");
+            drop(busy);
+        }
+    );
+    worked.expect("a full disk is not an error");
+    assert!(manager.soundtrack_may_start(), "the slot is given back");
     turns()
         .execute("DELETE FROM reader_turn_wants", [])
         .expect("forget the want");
-    want_soundtrack_reader(store.as_ref(), &UnclusteredJobAuthority, "other-node")
-        .await
-        .expect("look for checks");
+    let look = |node| want_soundtrack_reader(store.as_ref(), &UnclusteredJobAuthority, node);
+    assert!(!look("other-node").await.expect("look for checks"));
     assert!(!asked(), "the check is meant for another node");
-    want_soundtrack_reader(store.as_ref(), &UnclusteredJobAuthority, "packet-node")
-        .await
-        .expect("look for checks");
-    assert!(asked(), "the worker finds the waiting check");
-    let busy = manager.admit_fragment(1).await.expect("idle heavy slot");
-    assert!(!manager.soundtrack_may_start(), "a busy node does not ask");
-    drop(busy);
-    assert!(manager.soundtrack_may_start());
+    assert!(look("packet-node").await.expect("look for checks"));
+    assert!(asked());
     let settled = store
         .settle_job(plurx_core::store::background_jobs::SettleJob {
             token: reader,
