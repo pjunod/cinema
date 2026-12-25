@@ -29,6 +29,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 
 from validation.custody_filesystem import require_custody_filesystem
 
@@ -39,6 +40,8 @@ UNLOCKED_PREFIX = '.plurx-cluster-scratch-new.'
 LOCK = 'lock'
 # The runner's host executor checks a job out at <work>/<random>/hostexecutor.
 HOST_WORKSPACE = 'hostexecutor'
+# How long processes that are already ending may take to let go of the lock.
+EXIT_SECONDS = 5
 
 
 def report(message):
@@ -115,6 +118,26 @@ def sweep(workspace):
     return removed
 
 
+def remove_own(directory):
+    """Remove this job's scratch, unless something it started still runs.
+
+    The command can end before its descendants, as when a stop reaches only it.
+    Scratch they still use goes with the workspace, or in a later sweep.
+    """
+    deadline = time.monotonic() + EXIT_SECONDS
+    while (descriptor := lock_if_dead(directory)) is None:
+        if not directory.exists():
+            return  # another job's sweep was faster
+        if time.monotonic() >= deadline:
+            report(f'kept {directory}: a process of this job is still running')
+            return
+        time.sleep(0.05)
+    try:
+        remove(directory)
+    finally:
+        os.close(descriptor)
+
+
 def create(workspace):
     """Make locked scratch. Returns its directory and the lock's descriptor."""
     fresh = Path(tempfile.mkdtemp(prefix=UNLOCKED_PREFIX, dir=workspace))
@@ -151,8 +174,8 @@ def run(command, workspace):
         with forwarded_signals(process):
             status = process.wait()
     finally:
-        remove(directory)
         os.close(descriptor)
+        remove_own(directory)
     return status if status >= 0 else 128 - status
 
 

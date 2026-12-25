@@ -69,7 +69,8 @@ On x1e `/tmp` is a tmpfs, so 2.7 G of leftovers counted as memory. On
 
 [`validation/job_scratch.py`](../../validation/job_scratch.py) now runs the voter and
 learner roles, the lineage job and the Store backstop. It points `TMPDIR` at `.plurx-cluster-scratch.*` in the job's
-workspace, refuses a tmpfs, and deletes the directory when the command ends.
+workspace, refuses a tmpfs, and deletes the directory when the command and
+everything it started have ended.
 After a cancel the runner deletes it with the workspace.
 
 If the runner itself is killed, its workspaces stay, and the janitor does not

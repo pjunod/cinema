@@ -65,6 +65,11 @@ class JobScratchCase(unittest.TestCase):
         with contextlib.suppress(ProcessLookupError, PermissionError):
             os.killpg(group, signal.SIGKILL)
 
+    @staticmethod
+    def kill(process):
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(process, signal.SIGKILL)
+
     def wait_for(self, condition):
         deadline = time.monotonic() + 20
         while not condition():
@@ -109,6 +114,28 @@ class JobScratchCase(unittest.TestCase):
         self.assertTrue((directory / 'tmp/db').exists())
         os.kill(command, signal.SIGKILL)
         self.wait_for(lambda: self.sweep(self.second) or not self.scratch(self.first))
+        self.assertEqual(self.scratch(self.first), [])
+
+    def test_the_job_itself_keeps_scratch_that_a_leftover_process_still_uses(self):
+        # The command ends and leaves a process behind, as when a stop reaches
+        # a shell but not the program it runs.
+        pid = self.first / 'pid'
+        script = (f'import os, pathlib, subprocess; {WRITE_A_DATABASE}; '
+                  'child = subprocess.Popen(["sleep", "60"], close_fds=False); '
+                  f'pathlib.Path({str(pid)!r}).write_text(str(child.pid))')
+        with mock.patch.object(job_scratch, 'EXIT_SECONDS', 0.2):
+            self.assertEqual(self.run_quietly([sys.executable, '-c', script], self.first), 0)
+        leftover = int(pid.read_text())
+        self.addCleanup(self.kill, leftover)
+        (directory,) = self.first.glob('.plurx-cluster-scratch.*')
+        self.assertTrue((directory / 'tmp/db').exists())
+        self.kill(leftover)
+        self.wait_for(lambda: self.sweep(self.second) or not self.scratch(self.first))
+        self.assertEqual(self.scratch(self.first), [])
+
+    def test_the_job_waits_for_a_process_that_is_ending(self):
+        script = 'import subprocess; subprocess.Popen(["sleep", "0.5"], close_fds=False)'
+        self.assertEqual(self.run_quietly([sys.executable, '-c', script], self.first), 0)
         self.assertEqual(self.scratch(self.first), [])
 
     def test_the_coverage_capture_passes_the_lock_on_to_cargo(self):
