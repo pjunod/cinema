@@ -3244,7 +3244,10 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 # job_manager.rs 26 -> 27 (#2710 authored HDR10+): run_due_jobs spawns the
 # catalogue:hdr10plus-authored walk beside the HDR10+ frame walk; it runs under
 # the same JobManager lifetime and holds its own walk lease. No process.
-"crates/plurxd-app/src/job_manager.rs" = 27
+# 27 -> 28 (stranded Dolby Vision films): settling a lost conversion watches
+# its file and slot leases, as a cleanup pass does, and aborts the watcher
+# when it returns. No process.
+"crates/plurxd-app/src/job_manager.rs" = 28
 "crates/plurxd-app/src/library_search.rs" = 6
 "crates/plurxd-app/src/library_search/semantic.rs" = 3
 "crates/plurxd-app/src/library_search/semantic_work.rs" = 1
@@ -3254,6 +3257,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-app/src/sharing_asset_client.rs" = 1
 "crates/plurxd-app/src/sharing_client.rs" = 4
 "crates/plurxd-app/src/sharing_playback_client.rs" = 3
+# Stranded films, test-only: the joined runs of a publication stopped at each step.
+"crates/plurxd-app/src/state/dv_lost_tests.rs" = 1
 "crates/plurxd-app/src/state/store_metrics_tests.rs" = 1
 "crates/plurxd-app/src/state/tests.rs" = 17
 # Two awaited blocking owners scan the held spool and materialize verified fragments.
@@ -3401,6 +3406,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 # Main 7dfcde82b merge: the effort's admitted opener jobs plus main's media-pool fence test task (4 -> 5).
 "crates/plurxd-media-core/src/dv_disk.rs" = 16
 "crates/plurxd-media-core/src/dv_disk/exclusive_rename.rs" = 1
+# Whether the folder of a lost film is gone: one awaited look at the directory, bounded by its call. No process.
+"crates/plurxd-media-core/src/dv_disk/lost.rs" = 1
 "crates/plurxd-media-core/src/dv_disk/publication_tests.rs" = 1
 "crates/plurxd-media-core/src/dv_disk/tests.rs" = 3
 "crates/plurxd-media-core/src/dv_runtime.rs" = 2

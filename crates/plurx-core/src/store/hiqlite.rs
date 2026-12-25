@@ -6476,7 +6476,7 @@ impl HiqliteAuthStore {
     async fn has_dv_lost_conversions_schema(&self) -> Result<bool, StoreError> {
         let rows = self
             .client()
-            // authority: verify the committed outcome table and file trigger before levels publications write it.
+            // authority: verify the committed record table and its delete triggers before any deletion relies on them.
             .query_consistent_map::<RemoteShapeRow, _>(
                 "dv_lost_conversions_schema",
                 super::dv_lost_conversions::SHAPE_SQL,
