@@ -98,6 +98,8 @@ pub(crate) struct OwnNode {
     /// No new auth key is minted before this, after a failed join.
     pub(crate) join_after: Option<Instant>,
     pub(crate) join_backoff: Duration,
+    /// Whether a node left by an earlier process has been looked for.
+    settled: bool,
 }
 
 /// Whether the child had to be started now, or was already running.
@@ -118,6 +120,7 @@ impl OwnNode {
             expiry_attempt: None,
             join_after: None,
             join_backoff: JOIN_RETRY_MIN,
+            settled: false,
         }
     }
     pub(crate) fn directory(&self) -> &Path {
@@ -173,6 +176,7 @@ impl OwnNode {
                     .to_owned()
             })?;
         stop_leftover(&self.socket()).await?;
+        self.settled = true;
         let mut command = tokio::process::Command::new(program);
         command
             .arg("--tun=userspace-networking")
@@ -210,6 +214,14 @@ impl OwnNode {
         self.started = None;
         self.restart_after = None;
         self.backoff = RESTART_MIN;
+    }
+    /// Stop the child, and once per run also a node that an earlier process
+    /// left online.
+    pub(crate) async fn settle(&mut self) {
+        self.stop();
+        if !self.settled {
+            self.settled = stop_leftover(&self.socket()).await.is_ok();
+        }
     }
     /// Whether the SOCKS port is served by this child and nothing else.
     pub(crate) fn owns_socks(&mut self) -> bool {

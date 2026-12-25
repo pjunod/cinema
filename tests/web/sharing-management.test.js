@@ -957,11 +957,23 @@ test("the connection choice appears only where there is one and never before a c
  const put=h.requests.find(r=>r.options.method==="PUT");
  assert.equal(put.path,"/api/v1/sharing/route");assert.equal(put.options.body,'{"route":"own_node"}');
 });
+test("a switch in progress blocks nothing and cancelling it does not claim a lost connection",()=>{
+ const h=harness(async()=>reply({})),now=Date.now();
+ const setup={state:"node_sign_in_required",own_node:true,route:"own_node",switching:true,checked_at_ms:now};
+ const m=h.c.sharingTailscaleModel({...readyStatus(now),host_setup:setup});
+ assert.equal(m.blocked,false);assert.match(m.title,/Moving/);assert.ok(m.steps.length,"the sign-in steps stay");
+ assert.equal(h.c.sharingTailscaleModel({...readyStatus(now),host_setup:{...setup,switching:false}}).blocked,true);
+ const s=h.m.state();s.status={...readyStatus(now),host_setup:setup};h.c.sharingConfirm("route","host");
+ const html=h.c.sharingRouteHTML(s);assert.match(html,/nobody needs a new link/);assert.doesNotMatch(html,/lose the connection/);
+});
 test("a new device link is offered for Cinema's own device and only a Tailscale invite link is shown",async()=>{
  let url="https://login.tailscale.com/admin/invite/abc123";
  const h=harness(async path=>/device-links$/.test(path)?reply({shares:[{ts_fqdn:"cinema-own.tail1.ts.net",invite_url:url}],accepted:[]}):listReply(path)||reply({}));
  const s=h.m.state(),id=s.exports[0].grant.id;
+ // Going back to the computer's Tailscale needs new links as well.
  s.status={...readyStatus(),host_setup:{state:"ready",route:"host"}};
+ assert.equal(h.c.sharingOffersDeviceLinks(s),true);
+ s.status.host_setup={state:"ready",route:"own_node",own_node:true,switching:true};
  assert.equal(h.c.sharingOffersDeviceLinks(s),false);
  s.status.host_setup={state:"ready",route:"own_node",own_node:true};
  assert.equal(h.c.sharingOffersDeviceLinks(s),true);

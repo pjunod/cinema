@@ -1644,6 +1644,10 @@ async fn remove_own_node(
     {
         return Err(failure(StatusCode::CONFLICT, "sharing_own_node_enabled"));
     }
+    // Right after a switch back the node still runs until the next pass.
+    if !chosen && state.sharing.status().host_setup.route != Some(state.sharing.route().0) {
+        return Err(failure(StatusCode::CONFLICT, "sharing_own_node_enabled"));
+    }
     let directory = state.sharing.own_node_directory();
     let device = crate::sharing_host::read_json(&directory.join("device.json"))
         .ok()

@@ -54,6 +54,13 @@ impl Saved {
         from_host: true,
         joining: true,
     };
+    /// The same choice once Cinema's own node carries sharing.
+    pub(crate) fn joined(self) -> Self {
+        Self {
+            joining: false,
+            ..self
+        }
+    }
     pub(crate) fn route(self) -> Route {
         match self.route {
             SavedRoute::Host => Route::Host,

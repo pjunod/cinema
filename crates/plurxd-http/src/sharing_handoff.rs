@@ -470,6 +470,8 @@ fn reply_code(body: &[u8]) -> &'static str {
         "sharing_network_not_stranded",
         "sharing_invalid_request",
         "sharing_not_found",
+        "sharing_endpoints_unavailable",
+        "sharing_generation_conflict",
     ];
     KNOWN
         .iter()

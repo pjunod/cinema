@@ -5268,7 +5268,8 @@ readiness and does not prove reachability from another Cinema. States distinguis
 service or manual private forwarding. `route` is `host`, `own_node` or `unresolved` (the saved
 choice could not be read, and nothing is dialled), `container: true` marks a
 container, which has no choice, `own_node_available: true` an installation that
-carries Cinema's own Tailscale, `switching: true` a switch whose new device is
+carries Cinema's own Tailscale, `own_node_kept: true` a server that went back to
+the host's Tailscale and still holds its own device's sign-in, `switching: true` a switch whose new device is
 not ready yet, and `retiring` the host's old address while it is still
 published. `own_node: true` marks
 Cinema's own Tailscale device ([own node](features/SHARING-OWN-NODE.md)):

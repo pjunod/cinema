@@ -182,6 +182,10 @@ pub(crate) struct SetupStatus {
     /// Cinema was installed with its own Tailscale programs.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub own_node_available: bool,
+    /// The host's Tailscale carries sharing, and this server still holds the
+    /// sign-in of an own node it used before.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub own_node_kept: bool,
     /// The address this server had on its host's Tailscale, still published
     /// until the owner retires it.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -259,7 +263,7 @@ fn bounded_label(value: Option<&str>) -> Option<String> {
 }
 impl SetupState {
     fn status(self) -> SetupStatus {
-        SetupStatus { state: self, detail: String::new(), checked_at_ms: Some(clock_ms()), tailscale_online: None, tailscale: None, sign_in_url: None, key_expiry: None, own_node: false, container: false, route: None, switching: false, own_node_available: false, retiring: None, legacy_host_component: false, message: match self {
+        SetupStatus { state: self, detail: String::new(), checked_at_ms: Some(clock_ms()), tailscale_online: None, tailscale: None, sign_in_url: None, key_expiry: None, own_node: false, container: false, route: None, switching: false, own_node_available: false, own_node_kept: false, retiring: None, legacy_host_component: false, message: match self {
             Self::Pending => "Setting up the private connection…",
             Self::Disabled => "Sharing is disabled.",
             Self::Ready => "Private host setup is configured. Pair another Cinema to verify the connection.",
@@ -981,14 +985,14 @@ fn retiring_key(node: &str) -> String {
 const RETIRING_PREFIX: &str = "sharing.endpoint.retiring.";
 pub(crate) async fn retiring(
     state: &AppState,
-) -> Result<Option<String>, plurx_core::store::StoreError> {
+) -> Result<Option<String>, plurx_core::error::StoreError> {
     state.store.get_setting(&retiring_key(&state.node_id)).await
 }
 /// The addresses a new invitation carries: all but the retiring ones.
 pub(crate) async fn invitation_endpoints(
     state: &AppState,
     endpoints: Vec<Endpoint>,
-) -> Result<Vec<Endpoint>, plurx_core::store::StoreError> {
+) -> Result<Vec<Endpoint>, plurx_core::error::StoreError> {
     let retiring = state.store.settings_with_prefix(RETIRING_PREFIX).await?;
     Ok(without_retiring(endpoints, |name| {
         retiring.iter().any(|(_, value)| value == name)
@@ -1062,8 +1066,16 @@ pub(crate) async fn choose_route(state: &AppState, own_node: bool) -> Result<(),
         if !crate::sharing_node::available() {
             return Err("sharing_own_node_unavailable");
         }
-        Saved::SWITCHED
+        if route == Route::Unresolved && state.sharing.own_node_directory().join("state").exists() {
+            // The node was in use before the choice became unreadable. The
+            // host's address may be retired, so the host carries nothing.
+            Saved::SWITCHED.joined()
+        } else {
+            Saved::SWITCHED
+        }
     } else {
+        // This device is in use again: shares made from now on are live.
+        crate::sharing_network::unretire_device(state).await?;
         // The old address is still published when it was never retired: it
         // simply stays, and the own node's goes. Otherwise the host's
         // address replaces the own node's when it is published.
@@ -1115,21 +1127,35 @@ pub(crate) async fn retire_host_address(state: &AppState) -> Result<(), &'static
     }
     unpublish(state, std::slice::from_ref(&old)).await?;
     let directory = state.sharing.host_directory();
-    if directory.join("serve-owned.json").exists() {
-        let program = tailscale_program().map_err(|_| "sharing_route_host_unavailable")?;
-        native_setup_with_program(
-            &directory,
-            false,
-            None,
-            &mut None,
-            true,
-            &Cli::host(&program),
-        )
-        .await
-        .map_err(|error| {
-            tracing::warn!(state = ?error.state, detail = %error.detail, "the host's old sharing forward could not be removed");
-            "sharing_route_host_unavailable"
-        })?;
+    let owned = directory.join("serve-owned.json");
+    if owned.exists() {
+        let gone = match tailscale_program() {
+            // Tailscale was uninstalled, and its rule with it.
+            Err(_) => true,
+            Ok(program) => {
+                match native_setup_with_program(
+                    &directory,
+                    false,
+                    None,
+                    &mut None,
+                    true,
+                    &Cli::host(&program),
+                )
+                .await
+                {
+                    Ok(_) => false,
+                    // Somebody replaced the rule: it is not Cinema's to remove.
+                    Err(error) if error.state == SetupState::PortConflict => true,
+                    Err(error) => {
+                        tracing::warn!(state = ?error.state, detail = %error.detail, "the host's old sharing forward could not be removed");
+                        return Err("sharing_route_host_unavailable");
+                    }
+                }
+            }
+        };
+        if gone && owned.exists() {
+            std::fs::remove_file(&owned).map_err(|_| "sharing_route_storage_unavailable")?;
+        }
     }
     crate::sharing_network::retire_device(state, &old).await?;
     crate::sharing_route::save(state.sharing.data_directory(), Saved::OWN)
@@ -1167,28 +1193,30 @@ async fn publish_endpoint(state: &AppState, address: &HostAddress, from_host: bo
                 "This server's old address could not be kept in the store.",
             )
         };
-        old = retiring(state).await.map_err(unsaved)?;
-        if old.is_none() {
-            // The certificate is the same one, so this is the address the
-            // host's Tailscale gave this server. Recorded before the new one
-            // is published, so no pass can take it for a stale address.
-            old = replaced_address(&published, &endpoint);
-            if let Some(old) = &old {
-                state
-                    .store
-                    .put_setting(&retiring_key(&state.node_id), old)
-                    .await
-                    .map_err(unsaved)?;
-            }
-        }
+        let recorded = retiring(state).await.map_err(unsaved)?;
+        // The certificate is the same one, so this is the address the host's
+        // Tailscale gave this server.
+        old = recorded
+            .clone()
+            .or_else(|| replaced_address(&published, &endpoint));
         if old.is_some()
             && published.len() >= 4
             && !published.iter().any(|e| e.ts_fqdn == endpoint.ts_fqdn)
         {
             return Err(Failure::new(
                 SetupState::Unavailable,
-                "This Cinema already publishes four addresses, so the new one cannot be added beside the old one. Remove another server's address first.",
+                "This Cinema already publishes four addresses, so this server's new one cannot be added beside its old one. Keep using this computer's Tailscale, or try again when fewer servers share.",
             ));
+        }
+        // Recorded before the new address is published, so no pass can take
+        // the old one for a stale address; and only once the new one fits, so
+        // invitations never leave out this server's only address.
+        if let (None, Some(old)) = (&recorded, &old) {
+            state
+                .store
+                .put_setting(&retiring_key(&state.node_id), old)
+                .await
+                .map_err(unsaved)?;
         }
     }
     // A Cinema can advertise four ingress hosts. Preserve that selection on
@@ -1256,7 +1284,7 @@ async fn own_node_setup(
     if !enabled {
         // Offline while sharing is off; the device and its Serve rule stay
         // in the node's state for the next enable.
-        node.stop();
+        node.settle().await;
         return Ok(None);
     }
     let running = node
@@ -1646,24 +1674,37 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken, native_man
             let mut seen = NodeSeen::default();
             // While a switch waits for Cinema's own node, the host keeps
             // carrying sharing exactly as before.
+            // The old address keeps its Serve rule until it is retired, and
+            // loses it like any other while sharing is off.
             let mut carried = None;
-            if route == Route::OwnNode && saved.joining && enabled {
-                carried =
-                    match host_pass(&state, &shutdown, enabled, native_managed, &mut None).await {
-                        Ok(address) => address,
-                        Err(_) => None,
-                    };
+            let old = if saved.from_host {
+                retiring(&state).await.ok().flatten()
+            } else {
+                None
+            };
+            if route == Route::OwnNode
+                && saved.from_host
+                && (saved.joining || !enabled || old.is_some())
+            {
+                let mut seen = None;
+                // As on the host route, an address whose inbound side is not
+                // ready still carries what this server dials.
+                carried = host_pass(&state, &shutdown, enabled, native_managed, &mut seen)
+                    .await
+                    .ok()
+                    .flatten()
+                    .or(seen);
             }
             let result: Setup<Option<HostAddress>> = match route {
                 Route::Unresolved => {
-                    node.stop();
+                    node.settle().await;
                     Err(Failure::new(
                         SetupState::Unavailable,
                         "This server's saved sharing connection could not be read. Choose it again under Sharing.",
                     ))
                 }
                 Route::Host => {
-                    node.stop();
+                    node.settle().await;
                     host_pass(&state, &shutdown, enabled, native_managed, &mut discovered).await
                 }
                 Route::OwnNode => {
@@ -1694,10 +1735,7 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken, native_man
             };
             let mut joining = saved.joining;
             if joining && setup == SetupState::Ready {
-                let joined = crate::sharing_route::Saved {
-                    joining: false,
-                    ..saved
-                };
+                let joined = saved.joined();
                 match crate::sharing_route::save(state.sharing.data_directory(), joined) {
                     Ok(()) => {
                         joining = false;
@@ -1736,8 +1774,12 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken, native_man
             observation.route = Some(route);
             observation.switching = joining;
             observation.own_node_available = crate::sharing_node::available();
+            observation.own_node_kept = route == Route::Host
+                && !container
+                && state.sharing.own_node_directory().join("state").exists();
             if saved.from_host {
-                observation.retiring = retiring(&state).await.ok().flatten();
+                // Read again: this pass may have published the new address.
+                observation.retiring = retiring(&state).await.ok().flatten().or(old);
             }
             observation.legacy_host_component = legacy;
             observation.sign_in_url = seen.sign_in_url;
@@ -2242,10 +2284,7 @@ esac
         assert!(host(&manager));
         assert_eq!(manager.carrier(), Route::Host);
         assert!(manager.own_node_socket().is_none());
-        manager.set_route(Saved {
-            joining: false,
-            ..Saved::SWITCHED
-        });
+        manager.set_route(Saved::SWITCHED.joined());
         // From here on the host is no fallback.
         assert!(matches!(manager.egress(), PinnedEgress::LocalAddress(ip) if ip.is_unspecified()));
         manager.observe_host_setup(

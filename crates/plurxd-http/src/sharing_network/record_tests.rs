@@ -1446,6 +1446,16 @@ async fn retiring_a_device_ends_its_shares_and_keeps_the_grant_and_the_new_share
     let a = cluster.node("node-a", false);
     let invitation = switched(&a, &cluster).await;
     reshare(&a, invitation).await.expect("links");
+    let manifest = a
+        .store
+        .sharing_endpoint_manifest()
+        .await
+        .expect("manifest")
+        .expect("published");
+    a.store
+        .set_sharing_endpoint_manifest(manifest.revision, vec![manifest.endpoints[1].clone()])
+        .await
+        .expect("unpublished");
     retire_device(&a, "cinema.tail-a.ts.net")
         .await
         .expect("retired");
@@ -1465,4 +1475,47 @@ async fn retiring_a_device_ends_its_shares_and_keeps_the_grant_and_the_new_share
     // Done once: the next pass asks Tailscale for nothing.
     cleanup(&a).await.expect("idle pass");
     assert!(cluster.calls().is_empty());
+}
+
+#[tokio::test]
+async fn a_device_in_use_again_keeps_its_shares_despite_an_old_retirement() {
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", false);
+    switched(&a, &cluster).await;
+    // Retired while nothing could process it, then published again.
+    retire_device(&a, "cinema.tail-a.ts.net")
+        .await
+        .expect("retired");
+    cleanup(&a).await.expect("pass");
+    assert!(!cluster
+        .calls()
+        .iter()
+        .any(|call| call.starts_with("delete")));
+    assert_eq!(
+        jobs(&a).await.expect("records")[0].shares,
+        [share("11", "500")]
+    );
+    assert!(a
+        .store
+        .settings_with_prefix(RETIRED_PREFIX)
+        .await
+        .expect("settings")
+        .is_empty());
+}
+
+#[tokio::test]
+async fn a_retirement_without_a_key_is_no_failure() {
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", false);
+    retire_device(&a, "cinema.tail-a.ts.net")
+        .await
+        .expect("retired");
+    assert!(cleanup(&a).await.is_ok());
+    unretire_device(&a).await.expect("back in use");
+    assert!(a
+        .store
+        .settings_with_prefix(RETIRED_PREFIX)
+        .await
+        .expect("settings")
+        .is_empty());
 }

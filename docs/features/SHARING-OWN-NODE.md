@@ -300,8 +300,11 @@ directory which process answers, and ends it if it is a `tailscaled`.
 4. The owner ends the old connection: the address is unpublished, Cinema's Serve
    rule is removed from the host, and the host device's shares end.
 
-A Cinema that already publishes four addresses refuses the new one until an
-address is removed. Until step 4 the owner can go back with nothing lost.
+A Cinema that already publishes four addresses cannot add the new one, so this
+server stays on the host's Tailscale. Until step 4 the owner can go back with
+nothing lost. After it, going back needs a new device link for each share again.
+In a cluster, update the server that keeps the API key before switching another:
+an older one cannot create device links.
 
 ## 6. Migration for existing host-worker installs
 

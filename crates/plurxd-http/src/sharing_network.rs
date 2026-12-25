@@ -1565,8 +1565,15 @@ pub(crate) async fn cleanup(state: &AppState) -> std::result::Result<(), Failed>
             set_swept(state, Swept::default());
             return Ok(());
         }
-        end_retired(state, &mut used).await?;
-        sweep(state, &mut used).await
+        // Without the key nothing can be ended here; the marker waits for one.
+        let retired = if authorization_path(state)?.exists() {
+            end_retired(state, &mut used).await
+        } else {
+            Ok(())
+        };
+        // One share that cannot be ended must not keep the others.
+        let rest = sweep(state, &mut used).await;
+        retired.and(rest)
     }
     .await;
     result.map_err(|code| match &used {
@@ -1584,6 +1591,14 @@ pub(crate) async fn retire_device(state: &AppState, name: &str) -> Result<()> {
         .await
         .map_err(|_| AUTHORITY)
 }
+/// This server's host device is in use again, so its shares stay.
+pub(crate) async fn unretire_device(state: &AppState) -> Result<()> {
+    state
+        .store
+        .delete_settings(&[&format!("{RETIRED_PREFIX}{}", state.node_id)])
+        .await
+        .map_err(|_| AUTHORITY)
+}
 /// End the recorded shares of retired devices. Their grants live on, reached
 /// through each server's current device.
 async fn end_retired(state: &AppState, used: &mut Option<Account>) -> Result<()> {
@@ -1597,7 +1612,24 @@ async fn end_retired(state: &AppState, used: &mut Option<Account>) -> Result<()>
     }
     let account = &*used.insert(account(state).await?);
     let rows = devices(account).await?;
+    let published = state
+        .store
+        .sharing_endpoint_manifest()
+        .await
+        .map_err(|_| AUTHORITY)?
+        .map(|manifest| manifest.endpoints)
+        .unwrap_or_default();
     for (key, name) in retired {
+        // A retired address is unpublished first, so a published one is back
+        // in use and its shares are live.
+        if published.iter().any(|endpoint| endpoint.ts_fqdn == name) {
+            state
+                .store
+                .delete_settings(&[&key])
+                .await
+                .map_err(|_| AUTHORITY)?;
+            continue;
+        }
         for mut job in records(state).await?.jobs {
             let mut index = 0;
             while index < job.shares.len() {
