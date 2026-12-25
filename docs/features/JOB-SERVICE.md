@@ -190,19 +190,12 @@ server restarted). The restarted worker's self-install pass makes its own
 operations again for the new boot. An Install or Verify an administrator
 asked for is not made again by itself; it is run again from Settings.
 
-### A re-qualification whose measurement fails
+### A title scan handed back as a continuation
 
 A node's stale-FEL pass gives each stale title a `Requalify` turn, which
 measures this node's verdict under the title's one `dv_title_scan` job: its
 own reopen, or a queued job for no node in particular, which it borrows and
-hands back (`title_qualification_continuation`). When the measurement ends
-in an error of its own (not a stop asked of it), the attempt is charged as
-`fel_qualification_failed` with the reason in the log, so the job reaches
-its attempt limit and fails as a cause in Needs attention; while that failed
-job stands for the title's revision, the sweep does not reopen it. Before, the job
-was handed back uncharged, the title stayed stale, and the node took the
-same job again after every six-hour retry with nothing to show for it. A
-turn that stored a verdict, found nothing due or busy, or was interrupted is
-still handed back uncharged, and the same node handing a job back twice in a
-row under that code is still shown as turned down: a busy measurement slot
-can repeat without a bound this page could prove.
+hands back (`title_qualification_continuation`). The same node handing a job
+back twice in a row under that code is still shown as turned down, because a
+viewer's playback turn uses the same code whatever its result. The job ends
+only when a maintenance turn runs its own work.
