@@ -282,7 +282,7 @@ test("binge forgets one person's plans before another person's first read", asyn
   assert.match(end, /bingeRetire\(\)/, "sign-out retires binge");
   assert.equal((auth.match(/if\(typeof bingeRetire==="function"\)bingeRetire\(\);\n  TOKEN=r\.token;/g) || []).length, 1,
     "the shared sign-in step retires the previous person's binge state");
-  assert.equal((auth.match(/await completeSignIn\(r\);/g) || []).length, 2,
+  assert.equal((auth.match(/await signInWith\(/g) || []).length, 2,
     "setup and password sign-in both finish through it");
 });
 

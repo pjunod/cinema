@@ -1,7 +1,7 @@
 "use strict";
 // Sign a new device in from a signed-in one (docs/features/DEVICE-SIGN-IN.md).
 // Both halves live here: the panel on the sign-in screen (new device) and the
-// #/link-device page (approver). The request's secret stays in memory only.
+// #/link-device page (approver). The request's secret is kept for this tab only.
 
 // Codes use 8 of these; `-` and spaces are only how people type them.
 function linkDeviceCode(value){ return String(value??"").toUpperCase().replace(/[\s-]/g,""); }
@@ -27,22 +27,45 @@ function deviceSignInNext(reply,error,outlived){
 }
 
 // ---- new device -----------------------------------------------------------
-// One request at a time, kept across repaints of the sign-in screen: boot can
-// paint it twice, and every start counts against the server's per-address cap.
-let DEVICE_SIGN_IN=null;
+// One request at a time, kept across repaints of the sign-in screen and across
+// a reload of this tab: every start counts against the server's per-address cap.
+let DEVICE_SIGN_IN=null, DEVICE_SIGN_IN_UNSUPPORTED=false;
+const DEVICE_SIGN_IN_KEY="plurx_device_signin";
 function deviceSignInStop(){
   const job=DEVICE_SIGN_IN;DEVICE_SIGN_IN=null;
   if(job) clearTimeout(job.timer);
 }
+function deviceSignInJob(fields){
+  return {status:"starting",id:"",secret:"",code:"",interval:2,deadline:0,busy:false,timer:null,delay:0,retryAt:0,...fields};
+}
+// sessionStorage only: the secret redeems a sign-in, so it goes with the tab.
+function deviceSignInSave(job){
+  try{ sessionStorage.setItem(DEVICE_SIGN_IN_KEY,JSON.stringify({id:job.id,secret:job.secret,code:job.code,interval:job.interval,deadline:job.deadline})); }catch(e){ void e; }
+}
+function deviceSignInForget(){ try{ sessionStorage.removeItem(DEVICE_SIGN_IN_KEY); }catch(e){ void e; } }
+function deviceSignInSaved(now){
+  try{
+    const v=JSON.parse(sessionStorage.getItem(DEVICE_SIGN_IN_KEY));
+    if(v&&v.id&&v.secret&&v.code&&v.deadline>now) return deviceSignInJob({status:"pending",id:v.id,secret:v.secret,code:v.code,interval:Math.max(1,Number(v.interval)||2),deadline:v.deadline});
+  }catch(e){ void e; }
+  deviceSignInForget();
+  return null;
+}
+// A start that failed for now is asked again after 30 s, then every 60 s.
+function deviceSignInRetryDelay(previous){ return previous?60000:30000; }
 // Beside the password form, never inside it.
 function deviceSignInShow(){
+  if(DEVICE_SIGN_IN_UNSUPPORTED) return;
   const center=document.querySelector("#app .center"); if(!center) return;
   center.classList.add("with-device");
   const panel=document.createElement("section");
   panel.id="device-signin";panel.className="card auth devicesignin";
   panel.innerHTML=`<h2>Sign in with another device</h2><div id="device-signin-body"></div>`;
   center.appendChild(panel);
-  if(DEVICE_SIGN_IN) deviceSignInPaint(DEVICE_SIGN_IN); else void deviceSignInStart();
+  if(DEVICE_SIGN_IN){ deviceSignInPaint(DEVICE_SIGN_IN); return; }
+  const saved=deviceSignInSaved(Date.now());
+  if(!saved){ void deviceSignInStart(); return; }
+  DEVICE_SIGN_IN=saved;deviceSignInPaint(saved);deviceSignInSchedule(saved);
 }
 function deviceSignInHide(){
   deviceSignInStop();
@@ -60,7 +83,8 @@ function deviceSignInPaint(job){
   body.innerHTML=`<p class="muted">Scan with your phone, or in ${APP_NAME} on a signed-in device choose <b>Sign in another device</b> and type the code.</p>
     <canvas id="device-signin-qr" role="img" aria-label="QR code to sign in this device"></canvas>
     <p class="devicecode">${esc(linkDeviceCodeText(job.code))}</p>
-    <p role="status">${job.status==="scanned"?"Confirm on your other device":"Waiting for your other device…"}</p>`;
+    <p role="status">${job.status==="scanned"?"Confirm on your other device":"Waiting for your other device…"}</p>
+    ${job.status==="scanned"?'<button type="button" onclick="deviceSignInStart()">New code</button>':""}`;
   deviceSignInDraw(/** @type {HTMLCanvasElement} */(document.getElementById("device-signin-qr")),url);
 }
 // The white quiet zone is part of the code, in every theme.
@@ -72,21 +96,40 @@ function deviceSignInDraw(canvas,text){
   for(let y=0;y<qr.size;y++)for(let x=0;x<qr.size;x++)if(qr.getModule(x,y))ctx.fillRect((x+4)*scale,(y+4)*scale,scale,scale);
 }
 async function deviceSignInStart(){
-  deviceSignInStop();
-  const job={status:"starting",id:"",secret:"",code:"",interval:2,deadline:0,busy:false,timer:null};
+  deviceSignInStop();deviceSignInForget();
+  const job=deviceSignInJob({});
   DEVICE_SIGN_IN=job;deviceSignInPaint(job);
+  await deviceSignInRequest(job);
+}
+async function deviceSignInRequest(job){
+  if(DEVICE_SIGN_IN!==job||job.busy) return;
+  clearTimeout(job.timer);job.busy=true;
   try{
     const r=await api("/auth/device-sign-ins",{method:"POST",body:{device:"Web"}});
+    job.busy=false;
     if(DEVICE_SIGN_IN!==job) return;
-    Object.assign(job,{status:"pending",id:r.id,secret:r.secret,code:r.code,
+    Object.assign(job,{status:"pending",id:r.id,secret:r.secret,code:r.code,delay:0,
       interval:Math.max(1,Number(r.interval)||2),deadline:Date.now()+(Number(r.expires_in)||300)*1000});
+    deviceSignInSave(job);
     deviceSignInPaint(job);
     deviceSignInSchedule(job);
   }catch(e){
-    // An older node (404), a busy server (429) or no answer: the password form
-    // is the whole sign-in screen, as it always was.
-    if(DEVICE_SIGN_IN===job) deviceSignInHide();
+    job.busy=false;
+    if(DEVICE_SIGN_IN!==job) return;
+    // An older server has no such route: the password form is the whole
+    // screen. Anything else (busy, offline, 5xx) is worth asking again.
+    if(e.status===404){ DEVICE_SIGN_IN_UNSUPPORTED=true; deviceSignInHide(); return; }
+    job.delay=deviceSignInRetryDelay(job.delay);job.retryAt=Date.now()+job.delay;
+    deviceSignInRetry(job);
   }
+}
+function deviceSignInRetry(job){
+  clearTimeout(job.timer);
+  if(DEVICE_SIGN_IN!==job||document.hidden) return;
+  job.timer=setTimeout(()=>{
+    if(DEVICE_SIGN_IN!==job) return;
+    if(document.getElementById("device-signin")) void deviceSignInRequest(job); else deviceSignInStop();
+  },Math.max(0,job.retryAt-Date.now()));
 }
 // A hidden tab does not poll; visibilitychange picks the request up again.
 function deviceSignInSchedule(job){
@@ -99,13 +142,15 @@ async function deviceSignInPoll(job){
   // The panel is gone, so the screen was left.
   if(!document.getElementById("device-signin")){ deviceSignInStop(); return; }
   let reply=null,error=null;
+  const generation=AUTH_GENERATION;
   job.busy=true;
   try{ reply=await api(`/auth/device-sign-ins/${encodeURIComponent(job.id)}/poll`,{method:"POST",body:{secret:job.secret}}); }
   catch(e){ error=e; }
   job.busy=false;
   if(DEVICE_SIGN_IN!==job) return;
   const next=deviceSignInNext(reply,error,Date.now()>=job.deadline);
-  if(next==="approved"){ deviceSignInStop(); await completeSignIn(reply); return; }
+  if(next==="approved"){ deviceSignInStop(); deviceSignInForget(); await completeSignIn(reply,generation); return; }
+  if(next==="restart"||next==="denied") deviceSignInForget();
   if(next==="restart"){
     // One interval of quiet first, so a server that keeps saying so is not hammered.
     job.timer=setTimeout(()=>{ if(DEVICE_SIGN_IN!==job) return;
@@ -118,7 +163,9 @@ async function deviceSignInPoll(job){
 document.addEventListener("visibilitychange",()=>{
   const job=DEVICE_SIGN_IN; if(!job) return;
   clearTimeout(job.timer);
-  if(!document.hidden&&(job.status==="pending"||job.status==="scanned")) void deviceSignInPoll(job);
+  if(document.hidden) return;
+  if(job.status==="pending"||job.status==="scanned") void deviceSignInPoll(job);
+  else if(job.status==="starting"&&job.delay&&!job.busy) deviceSignInRetry(job);
 });
 
 // ---- approver -------------------------------------------------------------
@@ -130,6 +177,19 @@ function linkDeviceProblem(error){
   if(error.status===404) return "That code isn't waiting for anyone. Check it, or get a new code on the other device.";
   return error.message;
 }
+// A claimed request left undecided would hold the other device on "Confirm on
+// your other device" until it expired, so leaving the question answers no.
+let LINK_DEVICE_CLAIM=null;
+function linkDeviceDeny(id){
+  if(!TOKEN) return;   // a sign-out ends the claim by itself
+  // keepalive: this has to survive the page going away.
+  api(`/auth/device-sign-ins/${encodeURIComponent(id)}/deny`,{method:"POST",keepalive:true}).catch(()=>{});
+}
+function linkDeviceRelease(){
+  const id=LINK_DEVICE_CLAIM;LINK_DEVICE_CLAIM=null;
+  if(id) linkDeviceDeny(id);
+}
+window.addEventListener("pagehide",linkDeviceRelease);
 async function viewLinkDevice(generation){
   layoutChrome("home",`<div class="adminwrap"><section class="card linkdevice"><h1>Sign in another device</h1><div id="link-device"></div></section></div>`);
   const link=linkDeviceParse(location.hash);
@@ -152,7 +212,7 @@ function linkDeviceForm(generation,code,problem){
     button.disabled=true;error.textContent="";
     try{
       const request=await api("/auth/device-sign-ins/claim",{method:"POST",body:{code:typed}});
-      if(generation===PAGE_RENDER_GENERATION) linkDeviceConfirm(generation,request);
+      if(generation===PAGE_RENDER_GENERATION) linkDeviceConfirm(generation,request); else linkDeviceDeny(request.id);
     }catch(e){
       if(generation===PAGE_RENDER_GENERATION){ error.textContent=linkDeviceProblem(e); button.disabled=false; }
     }
@@ -167,17 +227,21 @@ function linkDeviceConfirmHtml(request){
 function linkDeviceConfirm(generation,request){
   const box=document.getElementById("link-device"); if(!box) return;
   box.innerHTML=linkDeviceConfirmHtml(request);
+  LINK_DEVICE_CLAIM=request.id;
   const buttons=/** @type {NodeListOf<HTMLButtonElement>} */(box.querySelectorAll("[data-link]"));
   buttons.forEach(button=>{ button.onclick=async()=>{
     const approve=button.dataset.link==="approve";
     buttons.forEach(other=>{ other.disabled=true; });
+    LINK_DEVICE_CLAIM=null;
     try{
       await api(`/auth/device-sign-ins/${encodeURIComponent(request.id)}/${approve?"approve":"deny"}`,{method:"POST"});
       if(generation!==PAGE_RENDER_GENERATION) return;
       box.innerHTML=`<p role="status">${approve?`Approved. ${esc(request.device||"The other device")} will finish signing in shortly.`:"Not approved. The other device was not signed in."}</p><button type="button" class="ghost" onclick="location.hash='#/'">Done</button>`;
     }catch(e){
-      if(generation!==PAGE_RENDER_GENERATION) return;
-      if(e.status===404||e.status===410){ linkDeviceForm(generation,"",linkDeviceProblem({status:410})); return; }
+      const gone=e.status===404||e.status===410;
+      if(generation!==PAGE_RENDER_GENERATION){ if(!gone) linkDeviceDeny(request.id); return; }
+      if(gone){ linkDeviceForm(generation,"",linkDeviceProblem({status:410})); return; }
+      LINK_DEVICE_CLAIM=request.id;
       document.getElementById("link-error").textContent=e.message;
       buttons.forEach(other=>{ other.disabled=false; });
     }

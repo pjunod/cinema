@@ -166,13 +166,25 @@ function postLoginHash(hash){
 }
 // Every way in (setup, password, another device) finishes here, on the answer
 // shape `{token, user}`.
-async function completeSignIn(r){
-  deviceSignInStop();
+// `generation` is the one the request was sent under: a slower sign-in that
+// lands after another finished must not replace its session.
+async function completeSignIn(r,generation){
+  if(generation!==AUTH_GENERATION) return false;
+  deviceSignInStop();deviceSignInForget();
   if(typeof sharedArtworkRetire==="function")sharedArtworkRetire();
   if(typeof sharedDecisionRetire==="function")sharedDecisionRetire();
   if(typeof bingeRetire==="function")bingeRetire();
   TOKEN=r.token; AUTH_GENERATION++; AUTH_NOTICE=""; localStorage.setItem("plurx_token",TOKEN); ME=r.user;
   refreshClientErrorReporterAuth(); await Promise.all([loadFeatures(),loadServerNode()]); location.hash=postLoginHash(location.hash); render();
+  return true;
+}
+// The password forms' way in. A late refusal is dropped too, once signed in; a
+// wrong password also moves the generation (api() ends the empty session), so
+// the test is the bearer, not the generation alone.
+async function signInWith(request){
+  const generation=AUTH_GENERATION;
+  try{ await completeSignIn(await request(),generation); }
+  catch(e){ if(generation===AUTH_GENERATION||!TOKEN) throw e; }
 }
 // The first account, and the one place a typo is unrecoverable from inside the
 // product: there is no other admin to reset it and no email to recover to. A
@@ -191,8 +203,7 @@ function renderSetup(){
       if(u.value.trim()==="") throw new Error("Pick a username.");
       if(p.value.length<8) throw new Error("Password must be at least 8 characters.");
       if(p.value!==p2.value){ p2.value=""; p2.focus(); throw new Error("Those two passwords don't match. Try again."); }
-      const r=await api("/setup",{method:"POST",body:{username:u.value.trim(),password:p.value}});
-      await completeSignIn(r);
+      await signInWith(()=>api("/setup",{method:"POST",body:{username:u.value.trim(),password:p.value}}));
     });
   markBootReady();
 }
@@ -210,8 +221,7 @@ function renderLogin(){
        <p>The code contains only the server address. Sign in inside the app with your usual account.</p>
      </details>`,
     "Sign in", async()=>{
-      const r=await api("/auth/login",{method:"POST",body:{username:u.value.trim(),password:p.value,device:"Web"}});
-      await completeSignIn(r);
+      await signInWith(()=>api("/auth/login",{method:"POST",body:{username:u.value.trim(),password:p.value,device:"Web"}}));
     },false);
   deviceSignInShow();
   markBootReady();

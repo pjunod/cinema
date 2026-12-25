@@ -61,6 +61,7 @@ async function render(){
     clearAutoplayNextPreparation();
   const generation=++PAGE_RENDER_GENERATION;
   CinemaRemote.clear();
+  if(typeof linkDeviceRelease==="function")linkDeviceRelease();
   cinemaRemoteRouteChanged();
   if(typeof sharedArtworkRetire==="function")sharedArtworkRetire(true);
   if(typeof sharedDecisionRetire==="function")sharedDecisionRetire();
