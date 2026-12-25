@@ -1405,6 +1405,7 @@ fn analysis_filter_code(filter: AnalysisHistoryFilter) -> i64 {
         AnalysisHistoryFilter::Attention => 2,
         AnalysisHistoryFilter::Ready => 3,
         AnalysisHistoryFilter::Expected => 4,
+        AnalysisHistoryFilter::Counted => 5,
     }
 }
 
@@ -3103,6 +3104,7 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
         let component = component.map(str::to_owned);
         let error_code = error_code.map(str::to_owned);
         let live = super::live_engine_targets_param(live_engines);
+        let stands = super::fragment_index_cluster::reopen_successor_stands_sql();
         let actionable =
             super::fragment_index_cluster::analysis_failure_actionable_sql("terminal", "$3");
         Ok(self
@@ -3132,7 +3134,8 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
                              AND successor.pipeline_version = terminal.pipeline_version
                              AND successor.video_identity = terminal.video_identity
                              AND successor.target_node_id = terminal.target_node_id
-                             AND successor.state IN ('queued','running','submitted','ready'))
+                             AND successor.state IN ('queued','running','submitted','ready')
+                         AND {stands})
                       ORDER BY terminal.updated_at_ms, terminal.request_id LIMIT $4"
                 ),
                 params!(component, error_code, live, limit),
@@ -3751,6 +3754,7 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
             row_key: String::new(),
         });
         let canonical = super::fragment_index_cluster::analysis_canonical_cte("$1");
+        let counted = super::background_jobs_observation::counted_request_failures_sql("$1");
         let sql = format!(
             "{canonical}, matching AS (
                SELECT * FROM classified
@@ -3758,7 +3762,8 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
                   OR ($2 = 1 AND disposition IN ('working', 'automatic'))
                   OR ($2 = 2 AND disposition = 'attention')
                   OR ($2 = 3 AND disposition = 'ready')
-                  OR ($2 = 4 AND disposition IN ('expected', 'unsupported')))
+                  OR ($2 = 4 AND disposition IN ('expected', 'unsupported'))
+                      OR ($2 = 5 AND request_id IN ({counted})))
                   AND ($3 = '' OR LOWER(title) LIKE $3 ESCAPE '\\'
                     OR CAST(file_id AS TEXT) LIKE $3 ESCAPE '\\'
                     OR LOWER(row_key) LIKE $3 ESCAPE '\\'

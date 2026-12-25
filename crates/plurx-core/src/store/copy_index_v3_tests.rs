@@ -1521,31 +1521,14 @@ async fn a_draining_analysis_group_still_takes_the_copy_index_publisher() {
     );
 }
 
-/// A failed coordinator stops needing attention once a readable copy index
-/// serves its source: another generation published it, so the failed one has
-/// nothing left to build. It is no longer counted, reopened or retried.
+/// A failed coordinator needs no attention once the head serves the very
+/// generation it coordinated: it is no longer counted, reopened or retried.
+/// A failed coordinator of another generation of the same source is not
+/// served by that head, and a retry still releases it.
 #[tokio::test]
-async fn a_failed_coordinator_whose_source_is_served_needs_no_attention() {
+async fn a_failed_coordinator_whose_generation_is_published_needs_no_attention() {
     let fixture = fixture(true).await;
     let store = &fixture.store;
-    let mut other = source();
-    other.requested_generation = "d".repeat(64);
-    let failed = queued(store, 'd', NODE, NOW + 10).await;
-    let claim = store
-        .claim_analysis_coordination(&failed, other, NODE, 0, NOW + 20, NOW + 600_000)
-        .await
-        .expect("claim")
-        .expect("the other generation's claim");
-    assert!(store
-        .fail_analysis_request(
-            &failed,
-            NODE,
-            claim.fence,
-            "copy_publication_retry",
-            NOW + 30
-        )
-        .await
-        .expect("fail"));
     let counted = |at: i64| async move {
         store
             .job_overview(at, None)
@@ -1565,25 +1548,89 @@ async fn a_failed_coordinator_whose_source_is_served_needs_no_attention() {
             .map(|row| row.request_id)
             .collect::<Vec<_>>()
     };
-    assert_eq!(counted(NOW + 40).await, 1, "a retry could still help");
+    let state = |id: String| async move {
+        let row = store
+            .analysis_request(&id)
+            .await
+            .expect("request")
+            .expect("row");
+        (row.state, row.last_error_code)
+    };
+    let failed_as = ("failed".to_owned(), "copy_publication_retry".to_owned());
 
+    // The fixture's coordinator publishes its generation and ends ready.
+    // Once the history sweep has removed that request, a later coordinator
+    // of the same generation can be made, and here it fails.
     published(&fixture, &artifact('8', '9')).await;
-
-    assert_eq!(counted(NOW + 50).await, 0, "the source is served");
+    sql(&fixture)
+        .execute(
+            "DELETE FROM analysis_requests WHERE request_id = ?1 AND state = 'ready'",
+            [&fixture.claim.request_id],
+        )
+        .expect("sweep the publisher's coordinator");
+    let served = queued(store, 'c', NODE, NOW + 11).await;
+    let claim = store
+        .claim_analysis_coordination(&served, source(), NODE, 0, NOW + 13, NOW + 600_000)
+        .await
+        .expect("claim")
+        .expect("the published generation's later claim");
+    assert!(store
+        .fail_analysis_request(
+            &served,
+            NODE,
+            claim.fence,
+            "copy_publication_retry",
+            NOW + 15
+        )
+        .await
+        .expect("fail the later coordinator"));
+    assert_eq!(counted(NOW + 16).await, 0, "its generation is published");
     assert!(reopenable().await.is_empty());
     assert!(store
-        .retry_analysis_request_admin(&failed, "served-again", NOW + 60, None)
+        .retry_analysis_request_admin(&served, "served-again", NOW + 17, None)
         .await
         .expect("retry")
         .is_none());
-    let row = store
-        .analysis_request(&failed)
+    assert_eq!(state(served.clone()).await, failed_as);
+
+    // Another generation of the same source fails afterwards: the head was
+    // not published at it, so it is counted and a retry releases it.
+    let mut other = source();
+    other.requested_generation = "d".repeat(64);
+    let failed = queued(store, 'd', NODE, NOW + 20).await;
+    let claim = store
+        .claim_analysis_coordination(&failed, other, NODE, 0, NOW + 25, NOW + 600_000)
         .await
-        .expect("request")
-        .expect("row");
+        .expect("claim")
+        .expect("the other generation's claim");
+    assert!(store
+        .fail_analysis_request(
+            &failed,
+            NODE,
+            claim.fence,
+            "copy_publication_retry",
+            NOW + 30
+        )
+        .await
+        .expect("fail"));
     assert_eq!(
-        (row.state.as_str(), row.last_error_code.as_str()),
-        ("failed", "copy_publication_retry"),
+        counted(NOW + 40).await,
+        1,
+        "the head serves the generation it was published at, and no other"
+    );
+    assert_eq!(reopenable().await, vec![failed.clone()]);
+    let released = store
+        .retry_analysis_request_admin(&failed, "other-again", NOW + 50, None)
+        .await
+        .expect("retry")
+        .expect("another generation's failure is a retry's to release");
+    assert_eq!(
+        (released.state.as_str(), released.last_error_code.as_str()),
+        ("cancelled", "coordination_stranded")
+    );
+    assert_eq!(
+        state(served).await,
+        failed_as,
         "a served coordinator is left as history"
     );
 }

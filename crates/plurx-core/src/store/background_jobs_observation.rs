@@ -1148,14 +1148,13 @@ LIMIT json_extract($1, '$.cause_limit')"#
 /// later request superseded ([`SUPERSEDING_RUN_STATES_SQL`]: it succeeded,
 /// or failed and is counted itself) are left out, and so is one that running
 /// again could not help ([`analysis_failure_actionable_sql`], against the live
-/// engine digest of each reporting node in `$.live_engines`).
+/// engine digest of each reporting node in `live`, the placeholder or
+/// expression for that JSON object).
 ///
 /// [`analysis_failure_actionable_sql`]: super::fragment_index_cluster::analysis_failure_actionable_sql
-fn request_failures_cte() -> String {
-    let actionable = super::fragment_index_cluster::analysis_failure_actionable_sql(
-        "request",
-        "json_extract($1, '$.live_engines')",
-    );
+fn request_failures_cte(live: &str) -> String {
+    let actionable =
+        super::fragment_index_cluster::analysis_failure_actionable_sql("request", live);
     format!(
         r#"failed_request AS (
   SELECT request.request_id, request.file_id, request.source_size, request.source_mtime,
@@ -1187,10 +1186,23 @@ fn request_failures_cte() -> String {
     )
 }
 
+/// Where the overview's statements read the live engines from their one
+/// JSON parameter.
+const OVERVIEW_LIVE_ENGINES: &str = "json_extract($1, '$.live_engines')";
+
+/// The request ids [`request_causes_sql`] counts, as a subquery for the
+/// analysis history's `counted` filter, so a list of a cause's requests
+/// holds exactly the requests the cause counts. `live` is the history
+/// statement's placeholder for the live engines.
+pub(super) fn counted_request_failures_sql(live: &str) -> String {
+    let failures = request_failures_cte(live);
+    format!("WITH {failures} SELECT request_id FROM request_failure")
+}
+
 /// [`request_failures_cte`] by component and code, as request-only
 /// [`FailureCause`] rows.
 pub(super) fn request_causes_sql() -> String {
-    let failures = request_failures_cte();
+    let failures = request_failures_cte(OVERVIEW_LIVE_ENGINES);
     format!(
         r#"WITH {failures}
 SELECT json_object('kind', component, 'code', code, 'count', COUNT(*), 'last_ms', MAX(updated_at_ms),
@@ -1206,7 +1218,7 @@ LIMIT json_extract($1, '$.cause_limit')"#
 /// later request, oldest first, strictly after the keyset `$.after`; with
 /// `$.node_id`, only requests for that target node.
 pub(super) fn request_failures_page_sql() -> String {
-    let failures = request_failures_cte();
+    let failures = request_failures_cte(OVERVIEW_LIVE_ENGINES);
     format!(
         r#"WITH {failures}
 SELECT json_object('request_id', request_id, 'updated_at_ms', updated_at_ms) AS result_json

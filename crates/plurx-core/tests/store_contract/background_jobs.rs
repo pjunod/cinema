@@ -1538,6 +1538,369 @@ async fn dead_analysis_failures_leave_needs_attention_everywhere() {
     .await;
 }
 
+/// A healthy copy index that reader observations contradict is repaired by a
+/// coordinator of its repair generation, which first quarantines the head.
+/// When that coordinator fails before the quarantine, the head is still
+/// healthy and published, but not at the generation the failure was for: the
+/// failure stays in Needs attention and a retry releases its generation, so
+/// a fresh coordinator can quarantine the head.
+#[tokio::test]
+async fn a_failed_repair_coordinator_of_a_healthy_head_stays_listed_and_retryable() {
+    use plurx_core::store::analysis_coordination::{
+        AnalysisCoordinationClaim, AnalysisCoordinationSource, STRANDED_CODE,
+    };
+    use plurx_core::store::{
+        AnalysisHistoryFilter, AnalysisHistoryQuery, CopyIndexV3Artifact, CopyIndexV3HeadState,
+        FragmentIndexOutputIdentity, FragmentIndexSourceObservation, NewAnalysisRequest,
+    };
+    const NODE: &str = "node-a";
+    const NAMESPACE: &str = "contract-catalogue";
+    const CODE: &str = "copy_quarantine_retry";
+    const NOW: i64 = 1_000_000;
+    for_each_backend(|store, backend| async move {
+        let (_, file_id) = seed_file(&store, "coordinator-repair").await;
+        let file = store.get_file(file_id).await.expect("file").expect("file");
+        let source_sha256 = "5".repeat(64);
+        store
+            .record_fragment_index_source(&FragmentIndexSourceObservation {
+                node_id: NODE.into(),
+                file_id,
+                object_version: "hevc-full-v1:dev:1:ino:2".into(),
+                source_size: file.size,
+                source_mtime: file.mtime,
+                source_sha256: source_sha256.clone(),
+                observed_at_ms: NOW,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: source receipt: {error}"));
+        let normal = AnalysisCoordinationSource {
+            file_id,
+            source_size: file.size,
+            source_mtime: file.mtime,
+            origin_node_id: NODE.into(),
+            object_version: "dev:1:ino:2".into(),
+            video_identity: "ab".repeat(16),
+            contract_version: plurx_core::store::FRAGMENT_INDEX_CONTRACT,
+            requested_generation: "c".repeat(64),
+        };
+        let coordinate = |id: &'static str, source: AnalysisCoordinationSource, at: i64| {
+            let store = std::sync::Arc::clone(&store);
+            async move {
+                let request = store
+                    .enqueue_analysis_request(&NewAnalysisRequest {
+                        request_id: id.into(),
+                        file_id: source.file_id,
+                        source_size: source.source_size,
+                        source_mtime: source.source_mtime,
+                        component: "fragment_index".into(),
+                        pipeline_version: source.pipeline_marker(),
+                        video_identity: source.video_marker(),
+                        requested_generation: source.requested_generation.clone(),
+                        priority: "normal".into(),
+                        trigger: "background".into(),
+                        force_rebuild: false,
+                        target_node_id: NODE.into(),
+                        not_before_ms: at,
+                        created_at_ms: at,
+                    })
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: enqueue {id}: {error}"));
+                assert_eq!(
+                    request.request_id, id,
+                    "{backend}: {id} is a new coordinator"
+                );
+                store
+                    .establish_analysis_coordination(id, source.clone(), at)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: establish {id}: {error}"))
+                    .unwrap_or_else(|| panic!("{backend}: {id} has a role"));
+                store
+                    .claim_analysis_coordination(
+                        id,
+                        source,
+                        NODE,
+                        request.fence,
+                        at + 1,
+                        at + 600_000,
+                    )
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: claim {id}: {error}"))
+                    .unwrap_or_else(|| panic!("{backend}: {id} is claimable"))
+            }
+        };
+        // Everything Needs attention and its actions read: the overview's
+        // count, the page Retry all walks, the history list of exactly the
+        // counted requests, and what a bulk reopen offers.
+        let listed = |at: i64| {
+            let store = std::sync::Arc::clone(&store);
+            async move {
+                let counted: i64 = store
+                    .job_overview(at, None)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: overview: {error}"))
+                    .causes
+                    .iter()
+                    .map(|cause| cause.count)
+                    .sum();
+                let paged = store
+                    .analysis_request_failures(CODE, None, None, 100, None)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: page: {error}"))
+                    .into_iter()
+                    .map(|failure| failure.request_id)
+                    .collect::<Vec<_>>();
+                let history = store
+                    .analysis_history(
+                        &AnalysisHistoryQuery {
+                            limit: 100,
+                            cursor: None,
+                            filter: AnalysisHistoryFilter::Counted,
+                            search: String::new(),
+                            states: Vec::new(),
+                            now_ms: at,
+                        },
+                        None,
+                    )
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: history: {error}"))
+                    .rows
+                    .into_iter()
+                    .map(|row| row.request_id)
+                    .collect::<Vec<_>>();
+                let reopenable = store
+                    .reopenable_analysis_requests(None, None, 100, None)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: reopenable: {error}"))
+                    .into_iter()
+                    .map(|row| row.request_id)
+                    .collect::<Vec<_>>();
+                (counted, paged, history, reopenable)
+            }
+        };
+        let ids = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+
+        // The normal generation is built and published.
+        let claim: AnalysisCoordinationClaim = coordinate("normal", normal.clone(), NOW).await;
+        let head = store
+            .ensure_copy_index_v3_head(NAMESPACE, normal.clone(), claim.clone(), NOW + 2)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: head: {error}"))
+            .unwrap_or_else(|| panic!("{backend}: a seeded head"));
+        assert_eq!(head.state, CopyIndexV3HeadState::Pending, "{backend}");
+        let output_contract_sha256 = "a".repeat(64);
+        let artifact = CopyIndexV3Artifact {
+            blob_sha256: "1".repeat(64),
+            contract_key: plurx_core::store::cluster_fragment_index_v3_key(
+                NAMESPACE,
+                file_id,
+                &source_sha256,
+                &FragmentIndexOutputIdentity {
+                    contract_version: plurx_core::store::FRAGMENT_INDEX_CONTRACT,
+                    keyframe_table_sha256: output_contract_sha256.clone(),
+                },
+            )
+            .expect("contract key"),
+            catalog_namespace: NAMESPACE.into(),
+            file_id,
+            source_sha256: source_sha256.clone(),
+            contract_version: plurx_core::store::FRAGMENT_INDEX_CONTRACT,
+            output_contract_sha256,
+            init_contract_sha256: "7".repeat(64),
+            bytes: 4096,
+            built_by_node_id: NODE.into(),
+            built_at_ms: NOW,
+            producer_engine_sha256: "e".repeat(64),
+        };
+        let job_id = uuid::Uuid::new_v4().to_string();
+        let dedupe = "d".repeat(64);
+        let outcome = store
+            .enqueue_job(EnqueueJob {
+                id: job_id.clone(),
+                payload: plurx_core::store::copy_index_v3_publish_payload(
+                    &claim,
+                    &normal,
+                    &artifact,
+                    head.head_epoch,
+                )
+                .expect("payload"),
+                dedupe_key: dedupe.clone(),
+                priority: 1,
+                not_before_ms: NOW + 3,
+                now_ms: NOW + 3,
+                request: JobRequest {
+                    scope: "copy-index-v3".into(),
+                    request_id: dedupe.clone(),
+                    request_digest: dedupe,
+                    consumer_kind: "copy_index_v3".into(),
+                    consumer_ref: claim.request_id.clone(),
+                    target_node_id: None,
+                    deadline_ms: Some(NOW + 600_000),
+                    retain_identity: false,
+                },
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: enqueue publisher: {error}"));
+        assert!(
+            matches!(outcome, EnqueueOutcome::Accepted { .. }),
+            "{backend}: {outcome:?}"
+        );
+        let job = store
+            .background_job(&job_id)
+            .await
+            .expect("job")
+            .expect("publisher row");
+        let token = match store
+            .claim_job(ClaimJob {
+                job_id,
+                expected_revision: job.revision,
+                node_id: NODE.into(),
+                boot_id: uuid::Uuid::new_v4().to_string(),
+                claim_id: uuid::Uuid::new_v4().to_string(),
+                kind: JobKind::FragmentIndexPublish,
+                payload_version: 1,
+                now_ms: NOW + 3,
+                dispatched_at_ms: NOW + 3,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: claim publisher: {error}"))
+        {
+            ClaimOutcome::Claimed { job } => job.token.expect("token"),
+            other => panic!("{backend}: publisher not claimed: {other:?}"),
+        };
+        let outcome = store
+            .publish_copy_index_v3(PublishCopyIndexV3 {
+                token,
+                claim: claim.clone(),
+                source: normal.clone(),
+                artifact: artifact.clone(),
+                expected_head_epoch: head.head_epoch,
+                now_ms: NOW + 4,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: publish: {error}"));
+        assert!(
+            matches!(outcome, JobPublishOutcome::Published { .. }),
+            "{backend}: {outcome:?}"
+        );
+        // The publication ended its coordinator as ready, in one transaction.
+        let ready = store
+            .analysis_request("normal")
+            .await
+            .expect("normal")
+            .expect("normal");
+        assert_eq!(ready.state, "ready", "{backend}");
+        assert_eq!(
+            listed(NOW + 6).await,
+            (0, ids(&[]), ids(&[]), ids(&[])),
+            "{backend}: nothing failed yet"
+        );
+
+        // Readers contradict the published index. The repair generation's
+        // coordinator fails before it quarantines the head.
+        let key = plurx_core::store::copy_index_v3_source_key(NAMESPACE, &normal).expect("key");
+        let epoch = head.head_epoch + 1;
+        let repair = AnalysisCoordinationSource {
+            requested_generation: plurx_core::store::copy_index_v3_rebuild_generation(
+                &key,
+                &artifact.blob_sha256,
+                epoch,
+            )
+            .expect("repair generation"),
+            ..normal.clone()
+        };
+        let claim = coordinate("repair", repair.clone(), NOW + 10).await;
+        assert!(
+            store
+                .fail_analysis_request("repair", NODE, claim.fence, CODE, NOW + 20)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: fail repair: {error}")),
+            "{backend}"
+        );
+        let healthy = store
+            .copy_index_v3_head(&key)
+            .await
+            .expect("head")
+            .expect("head");
+        assert_eq!(
+            (
+                healthy.state,
+                healthy.published_generation.as_deref(),
+                healthy.desired_generation.as_str()
+            ),
+            (
+                CopyIndexV3HeadState::Healthy,
+                Some(normal.requested_generation.as_str()),
+                normal.requested_generation.as_str()
+            ),
+            "{backend}: the contradicted head is still the published one"
+        );
+        assert_eq!(
+            listed(NOW + 30).await,
+            (1, ids(&["repair"]), ids(&["repair"]), ids(&["repair"])),
+            "{backend}: the head does not serve the repair generation"
+        );
+        let failed = store
+            .analysis_request("repair")
+            .await
+            .expect("repair")
+            .expect("repair");
+        let released = store
+            .retry_analysis_request_admin("repair", "repair-again", NOW + 40, None)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: retry repair: {error}"))
+            .unwrap_or_else(|| panic!("{backend}: the failed repair can be retried"));
+        assert_eq!(
+            (
+                released.request_id.as_str(),
+                released.state.as_str(),
+                released.last_error_code.as_str(),
+                released.attempts,
+                released.fence,
+            ),
+            ("repair", "cancelled", STRANDED_CODE, 0, failed.fence + 1),
+            "{backend}: released as a strand is, behind a new fence"
+        );
+        assert_eq!(
+            listed(NOW + 50).await,
+            (0, ids(&[]), ids(&[]), ids(&[])),
+            "{backend}: nothing is left to retry"
+        );
+
+        // The repair generation is free: a fresh coordinator takes it and
+        // quarantines the contradicted head.
+        let claim = coordinate("repair-fresh", repair.clone(), NOW + 60).await;
+        assert!(
+            store
+                .quarantine_copy_index_v3_head(QuarantineCopyIndexV3Head {
+                    catalog_namespace: NAMESPACE.into(),
+                    source: repair.clone(),
+                    claim,
+                    expected_epoch: epoch,
+                    bad_blob_sha256: artifact.blob_sha256.clone(),
+                    code: "row_mismatch".into(),
+                    now_ms: NOW + 70,
+                })
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: quarantine: {error}")),
+            "{backend}: the fresh coordinator quarantines the head"
+        );
+        let quarantined = store
+            .copy_index_v3_head(&key)
+            .await
+            .expect("head")
+            .expect("head");
+        assert_eq!(
+            (quarantined.state, quarantined.desired_generation.as_str()),
+            (
+                CopyIndexV3HeadState::Quarantined,
+                repair.requested_generation.as_str()
+            ),
+            "{backend}"
+        );
+    })
+    .await;
+}
+
 /// An administrator's retry of a failed copy coordinator copies nothing: no
 /// claim accepts a coordinator without its role. It releases the generation
 /// with a full attempt budget, so the request the origin node's worker makes

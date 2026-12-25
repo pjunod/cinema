@@ -2068,6 +2068,10 @@ pub enum AnalysisHistoryFilter {
     Attention,
     Ready,
     Expected,
+    /// The failed requests the job overview counts under its request-only
+    /// causes: failures that never had a job, that running again could
+    /// help, and that no later request for the same work superseded.
+    Counted,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2357,28 +2361,62 @@ pub(crate) fn analysis_failure_actionable_sql(row: &str, live: &str) -> String {
 /// `row`, that leaves nothing to run again. Either its generation is already
 /// free or held elsewhere (it was retired as stranded, which enqueue replaces
 /// when the source is next asked for, or it joined another coordinator for
-/// the same source), or a readable copy index already serves its source:
-/// another generation published it. The head is matched on what the request
-/// row itself records (file revision, origin node, contract and video
-/// identity).
+/// the same source), or the copy index it was to build is the one readers
+/// are served.
+///
+/// Served means the head of the request's own source (matched through its
+/// role row on file revision, origin node, object version, contract and
+/// video identity) is readable as `CopyIndexV3Variant::readable` defines it
+/// (healthy, published at its desired generation, its artifact row present)
+/// and was published at the generation this request coordinates. Only the
+/// guarded publication sets `published_generation`, and only to the
+/// generation of the coordinator it ran under, so the equality says that
+/// this very work was published. A request for any other generation is not
+/// served by the head: in particular the repair generation adopted against a
+/// contradicted healthy head, whose coordinator failed before it could
+/// quarantine that head, stays a failure a retry can help. A generation is
+/// derived from the head's source key, which covers the catalogue namespace
+/// the role row does not record. A request without a role row is not known
+/// to be served.
 fn copy_coordinator_settled_sql(row: &str) -> String {
     let coordinator = super::analysis_coordination::PIPELINE_PREFIX;
-    let video = super::analysis_coordination::VIDEO_PREFIX;
     let stranded = super::analysis_coordination::STRANDED_CODE;
     format!(
         "({row}.component = 'fragment_index' \
           AND {row}.pipeline_version GLOB '{coordinator}*' \
           AND (COALESCE({row}.last_error_code, '') IN ('{stranded}', 'coordination_joined') \
-            OR EXISTS (SELECT 1 FROM copy_index_v3_heads head \
-              WHERE head.file_id = {row}.file_id \
-                AND head.source_size = {row}.source_size \
-                AND head.source_mtime = {row}.source_mtime \
-                AND head.origin_node_id = {row}.target_node_id \
-                AND {row}.pipeline_version = '{coordinator}' || head.contract_version \
-                AND {row}.video_identity = \
-                  '{video}' || head.contract_version || ':' || head.raw_video_identity \
+            OR EXISTS (SELECT 1 FROM analysis_coordination_roles role \
+              JOIN copy_index_v3_heads head ON head.file_id = role.file_id \
+                AND head.origin_node_id = role.origin_node_id \
+                AND head.object_version = role.object_version \
+                AND head.source_size = role.source_size \
+                AND head.source_mtime = role.source_mtime \
+                AND head.raw_video_identity = role.video_identity \
+                AND head.contract_version = role.contract_version \
+              JOIN copy_index_v3_artifacts artifact \
+                ON artifact.contract_key = head.contract_key \
+                AND artifact.blob_sha256 = head.blob_sha256 \
+              WHERE role.request_id = {row}.request_id \
                 AND head.state = 'healthy' \
-                AND head.published_generation = head.desired_generation)))"
+                AND head.published_generation = head.desired_generation \
+                AND head.published_generation = role.requested_generation)))"
+    )
+}
+
+/// Part of the bulk reopen's rule for what already stands for a terminal
+/// request (`successor` for `terminal`, both `analysis_requests` rows of one
+/// source): a ready copy coordinator of another generation, made before
+/// `terminal` ended, does not. It published the index that a later
+/// generation was then asked to repair, so it says nothing about that
+/// repair's failure, which [`copy_coordinator_settled_sql`] keeps
+/// actionable.
+pub(crate) fn reopen_successor_stands_sql() -> String {
+    let coordinator = super::analysis_coordination::PIPELINE_PREFIX;
+    format!(
+        "NOT (terminal.pipeline_version GLOB '{coordinator}*' \
+          AND successor.state = 'ready' \
+          AND successor.requested_generation <> terminal.requested_generation \
+          AND successor.created_at_ms < terminal.updated_at_ms)"
     )
 }
 
@@ -2399,15 +2437,17 @@ fn copy_coordinator_settled_sql(row: &str) -> String {
 /// requests on to that coordinator, so the first statement clears those of
 /// the source's earlier ones and the release itself leaves none: the new
 /// coordinator starts with a full attempt budget. The second statement
-/// releases the source's other failed coordinators with it. They are the same
-/// work under other generations, and a failure that this one had replaced in
-/// Needs attention would otherwise take its place there.
+/// releases the source's other failed coordinators that a retry could help
+/// with it. They are the same work under other generations, and a failure
+/// that this one had replaced in Needs attention would otherwise take its
+/// place there.
 ///
 /// Nothing is touched unless the request is a terminal coordinator that
 /// running again could help ([`analysis_failure_actionable_sql`]: not already
 /// stranded or joined to another coordinator, not already served, its source
 /// still in the catalog), and no request whose role still names a physical
-/// custody is released.
+/// custody is released. A release advances the fence, as every other
+/// retirement of a coordinator does, so no earlier claim on the row holds.
 ///
 /// [`STRANDED_CODE`]: super::analysis_coordination::STRANDED_CODE
 pub(crate) fn release_terminal_coordinator_sql() -> [String; 3] {
@@ -2440,8 +2480,9 @@ pub(crate) fn release_terminal_coordinator_sql() -> [String; 3] {
         releasable("original")
     );
     let release = format!(
-        "UPDATE analysis_requests SET state = 'cancelled', cancel_requested = 1, \
-            last_error_code = '{stranded}', attempts = 0, updated_at_ms = $1"
+        "UPDATE analysis_requests SET state = 'cancelled', fence = fence + 1, \
+            cancel_requested = 1, last_error_code = '{stranded}', attempts = 0, \
+            updated_at_ms = $1"
     );
     [
         format!(
@@ -2454,7 +2495,8 @@ pub(crate) fn release_terminal_coordinator_sql() -> [String; 3] {
                 AND NOT EXISTS (SELECT 1 FROM analysis_coordination_roles role \
                   WHERE role.request_id = analysis_requests.request_id \
                     AND role.active_custody_id IS NOT NULL) \
-                AND {same_source}"
+                AND {same_source} AND {}",
+            analysis_failure_actionable_sql("analysis_requests", "$3")
         ),
         format!("{release} WHERE {}", releasable("analysis_requests")),
     ]
