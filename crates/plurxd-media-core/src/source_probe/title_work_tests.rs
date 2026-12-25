@@ -1716,6 +1716,40 @@ async fn interrupted_title_scan_yields_without_charging_but_storage_and_refusal_
     ));
 }
 
+/// A `Requalify` turn whose measurement ended in an error is a charged
+/// attempt under its own code, backed off like any other, so the job reaches
+/// its attempt limit and fails where it is seen. Every other turn, and a turn
+/// whose measurement stored a verdict, had nothing due or was interrupted
+/// (no error is reported for those), is not charged here.
+#[test]
+fn a_requalify_turn_whose_measurement_failed_is_charged_under_its_own_code() {
+    let job = ("job", 2);
+    let charged = requalify_failure_settlement(true, Some("renderer exited 1"), job, 1_000)
+        .expect("a failed measurement is charged");
+    assert!(
+        matches!(&charged, JobSettlement::Retry { error_code, not_before_ms }
+            if error_code == "fel_qualification_failed" && *not_before_ms >= 121_000),
+        "{charged:?}"
+    );
+    assert!(requalify_failure_settlement(true, None, job, 1_000).is_none());
+    assert!(
+        requalify_failure_settlement(false, Some("renderer exited 1"), job, 1_000).is_none(),
+        "a title job's own work keeps the plain conversion when its measurement fails"
+    );
+    // The hand-back of a turn that did measure stays uncharged.
+    let source = include_str!("title_work.rs");
+    let charged = source
+        .find("Ok(TitleAcquisition::Complete(_)) if requalify_failed.is_some()")
+        .expect("the charged arm");
+    let handed_back = source
+        .find("(verdict_only && !pending_here).then(|| verdict_only_yield")
+        .expect("the uncharged hand-back");
+    assert!(
+        charged < handed_back,
+        "a failed measurement is settled before the hand-back is considered"
+    );
+}
+
 #[tokio::test]
 async fn native_prewarm_precedes_the_whole_title_scan() {
     use std::sync::atomic::{AtomicBool, Ordering};

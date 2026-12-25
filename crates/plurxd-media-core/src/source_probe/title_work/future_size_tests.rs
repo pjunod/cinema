@@ -68,6 +68,7 @@ fn source_probe_job_futures_stay_within_budget() {
                     unreachable!(),
                     unreachable!(),
                     unreachable!(),
+                    unreachable!(),
                 )
             }),
         ),
