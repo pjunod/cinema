@@ -19,11 +19,21 @@ function sharingQRBegin(){
 function sharingQRCurrent(job){
   return SHARING_QR_JOB===job&&SHARING_MANAGEMENT===job.state&&job.state.editor===job.editor&&job.editor.revision===job.revision&&!job.editor.busy&&!job.editor.saved&&sharingCurrent(job.state.capture);
 }
+// The QR-only compact form carries the JSON inside a cinema-connect-v1 text without its two base64 layers:
+// "cinema-connect-qr1:" + invitation JSON + newline + network JSON, printable ASCII. A scan restores the v1
+// text; the v1 checks here and on the server stay the authority. The cap is what one QR code can hold.
+function sharingQRInvitation(text){
+  if(typeof text!=="string"||!text.startsWith("cinema-connect-qr1:"))return sharingInvitation(text);
+  const parts=text.length<=2953&&/^cinema-connect-qr1:(\{[ -~]*\})\n(\[\{[ -~]*\}\])$(?![\s\S])/.exec(text);
+  if(!parts)throw new Error("This QR code is not a Cinema sharing invitation.");
+  const encode=value=>btoa(value).replaceAll("+","-").replaceAll("/","_").replace(/=+$/,"");
+  return sharingInvitation("cinema-connect-v1:"+encode(`{"version":1,"invitation":"cinema-share-v1:${encode(parts[1])}","network":${parts[2]}}`));
+}
 function sharingQRFinish(job,text,error=""){
   if(!sharingQRCurrent(job))return;
   const e=job.editor;
   if(text!==null){
-    try{sharingEdit("text",sharingInvitation(text));e.qrNotice="Invitation read. Choose Import invitation, then follow the connection and pairing steps.";e.error="";}
+    try{sharingEdit("text",sharingQRInvitation(text));e.qrNotice="Invitation read. Choose Import invitation, then follow the connection and pairing steps.";e.error="";}
     catch{e.error="This QR code is not a Cinema sharing invitation.";}
   }else if(error)e.error=error;
   sharingQRStop();sharingPaint();

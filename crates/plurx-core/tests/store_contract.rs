@@ -16865,6 +16865,102 @@ async fn fresh_bootstrap_matches_the_migration_chain_from_a_frozen_v42_tree() {
     );
 }
 
+/// Rust's default thread stack, which test threads and Tokio workers get
+/// unless `RUST_MIN_STACK` or a builder says otherwise.
+#[cfg(feature = "hiqlite-contract-tests")]
+const DEFAULT_THREAD_STACK: usize = 2 * 1024 * 1024;
+
+/// An unoptimized build gives every `.await` in a function its own stack
+/// slots for the future it awaits (two copies of it), and a store call's
+/// future is 5 to 14 KB. `migrate_schema` awaits in some seventy migration
+/// branches and, like fresh bootstrap, listed fifty schema installers one by
+/// one. One poll of it came to need 1.5 MB of stack, and starting a store on
+/// a default thread overflowed it; bootstrap needed 0.7 MB.
+///
+/// The installer and settlement futures awaited there are now erased
+/// (`CURRENT_SCHEMA_INSTALLERS`, `settle_migration_attempt`, as
+/// `schema_migration_transaction` already was), so they no longer sit in
+/// those frames. This polls a fresh bootstrap, an open at the current marker
+/// and the whole chain from the frozen schema-42 tree on a thread whose stack
+/// is set explicitly to the default size, so the `RUST_MIN_STACK` the test
+/// lanes export cannot hide a regression. The deepest of the three took
+/// 1.1 MB when this was written; the current-marker open did not fit before.
+///
+/// A stack overflow in this test (the process aborts, naming the thread
+/// `schema-default-stack`) means concrete futures are again awaited directly
+/// in a function with many steps. Erase them like their neighbours; do not
+/// raise the stack.
+#[cfg(feature = "hiqlite-contract-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn schema_bootstrap_and_migration_fit_a_default_thread_stack() {
+    let _case = HIQLITE_CASE.lock().await;
+    let fresh = ContractCluster::start().await;
+    let fresh_client = Client::remote(
+        fresh.addresses.clone(),
+        true,
+        true,
+        CONTRACT_API_SECRET.to_owned(),
+        false,
+        None,
+    )
+    .await
+    .expect("connect fresh default-stack client");
+    let fresh_telemetry = fresh._root.path().join("default-stack-fresh-telemetry.db");
+
+    let frozen = ContractCluster::start().await;
+    let frozen_client = Client::remote(
+        frozen.addresses.clone(),
+        true,
+        true,
+        CONTRACT_API_SECRET.to_owned(),
+        false,
+        None,
+    )
+    .await
+    .expect("connect frozen default-stack client");
+    for result in frozen_client
+        .batch(FROZEN_V42_SCHEMA)
+        .await
+        .expect("submit frozen schema-42 tree")
+    {
+        result.expect("load frozen schema-42 tree");
+    }
+    let frozen_telemetry = frozen._root.path().join("default-stack-chain-telemetry.db");
+
+    let runtime = tokio::runtime::Handle::current();
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("schema-default-stack".to_owned())
+            .stack_size(DEFAULT_THREAD_STACK)
+            .spawn_scoped(scope, || {
+                runtime.block_on(async {
+                    drop(
+                        HiqliteAuthStore::bootstrap(
+                            fresh_client.clone(),
+                            CONTRACT_INSTANCE_ID,
+                            &fresh_telemetry,
+                        )
+                        .await
+                        .expect("bootstrap on a default stack"),
+                    );
+                    drop(
+                        HiqliteAuthStore::open_or_migrate(fresh_client.clone(), &fresh_telemetry)
+                            .await
+                            .expect("open the current schema on a default stack"),
+                    );
+                    drop(
+                        HiqliteAuthStore::open_or_migrate(frozen_client.clone(), &frozen_telemetry)
+                            .await
+                            .expect("migrate the frozen schema-42 tree on a default stack"),
+                    );
+                });
+            })
+            .expect("spawn the default-stack thread")
+            .join()
+            .expect("schema bootstrap and migration on a default stack");
+    });
+}
+
 #[cfg(feature = "hiqlite-contract-tests")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn replicated_v23_store_migrates_the_conversion_ledger_on_daemon_open() {
