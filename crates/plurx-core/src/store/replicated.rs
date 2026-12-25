@@ -1034,6 +1034,15 @@ pub const SQLITE_TRANSACTION_SITES: &[SqliteTransactionSite] = &[
         mechanism: TransactionMechanism::RusqliteTransaction,
         shape: TransactionShape::ReadBranchWrite,
     },
+    // Unlinks an unused guard from its row and deletes it. The predicates own
+    // all branching, as in the replicated twin.
+    SqliteTransactionSite {
+        module: "dv_conversion.rs",
+        method: "retire_dv_recovery_guard_intent",
+        is_async: true,
+        mechanism: TransactionMechanism::RusqliteTransaction,
+        shape: TransactionShape::VerbatimBatch,
+    },
     // The recording-event, subject-write and content-analysis-repair boundaries.
     // Each one pairs a durable write with the event or receipt that explains it,
     // which is the whole reason they are transactions rather than two writes.
@@ -1721,7 +1730,9 @@ mod tests {
         // Native Source startup checks the layout before publishing authority.
         // Retiring stranded subtitle requests bumps the repair epoch and
         // cancels the rows in one batch (`retire_stranded_subtitle_requests`).
-        assert_eq!(methods.len(), 126);
+        // Retiring an unused Dolby Vision recovery guard unlinks its row and
+        // deletes the guard in one batch (`retire_dv_recovery_guard_intent`).
+        assert_eq!(methods.len(), 127);
     }
 
     mod source_inventory {
