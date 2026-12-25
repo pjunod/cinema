@@ -63,6 +63,7 @@ import tv.plurx.app.ui.theme.Accent
 import tv.plurx.app.ui.theme.Muted
 import tv.plurx.app.ui.theme.SurfaceHi
 import tv.plurx.app.ui.theme.Outline
+import tv.plurx.app.ui.theme.Palette
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -124,6 +125,7 @@ internal fun PosterCard(
     onClick: () -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
+    val palette = Palette
     val badges = posterBadgeMetrics(width)
     val focusRing = tvFocusGradient()
     val marqueeFocus = LocalTvFocusStyle.current == TvFocusStyle.Marquee
@@ -137,7 +139,7 @@ internal fun PosterCard(
             .width(width)
             .scale(scale)
             // Offloaded: the files are gone, the title stays — dimmed, not hidden.
-            .then(if (item.offloaded) Modifier.alpha(0.5f) else Modifier)
+            .then(if (item.offloaded && !palette.isMarquee) Modifier.alpha(0.5f) else Modifier)
             .onFocusChanged { focused = it.isFocused }
             // One focus target, not two. `clickable` already delegates a
             // focusable node, so the trailing `focusable()` was a second focus
@@ -168,7 +170,11 @@ internal fun PosterCard(
                     },
                 )
         ) {
-            NetworkImage(imageUrl(if (landscape) item.backdrop ?: item.poster else item.poster), Modifier.fillMaxSize())
+            NetworkImage(
+                imageUrl(if (landscape) item.backdrop ?: item.poster else item.poster),
+                // Marquee dims the picture alone, so the badge and title still read.
+                Modifier.fillMaxSize().then(if (item.offloaded && palette.isMarquee) Modifier.alpha(0.5f) else Modifier),
+            )
             if (item.hasOffloadedLeaves) {
                 Text(
                     if (item.offloaded) "Offloaded" else "${item.rollup?.offloaded ?: 0} offloaded",
@@ -197,12 +203,12 @@ internal fun PosterCard(
                     if (watched) {
                         Text(
                             "✓",
-                            color = Color.White,
+                            color = palette.accentBadgeInk,
                             fontWeight = FontWeight.Bold,
                             style = if (badges.compact) MaterialTheme.typography.labelSmall else LocalTextStyle.current,
                             modifier = Modifier
                                 .testTag("poster-watched")
-                                .background(Accent, MaterialTheme.shapes.small)
+                                .background(palette.accentFill, MaterialTheme.shapes.small)
                                 .padding(horizontal = horizontalPadding, vertical = 2.dp),
                         )
                     }

@@ -63,6 +63,7 @@ import tv.plurx.app.ui.theme.Muted
 import tv.plurx.app.ui.components.TvButton
 import tv.plurx.app.ui.components.TvOutlinedButton
 import tv.plurx.app.ui.components.TvTextButton
+import tv.plurx.app.ui.theme.Palette
 
 private const val LocalNetworkPermission = "android.permission.ACCESS_LOCAL_NETWORK"
 internal val AuthTextEditingKey = SemanticsPropertyKey<Boolean>("AuthTextEditing")
@@ -257,7 +258,7 @@ fun ConnectScreen(vm: AppViewModel, busy: Boolean, error: String?) {
                     CircularProgressIndicator(
                         Modifier.padding(2.dp),
                         strokeWidth = 2.dp,
-                        color = androidx.compose.ui.graphics.Color.White,
+                        color = Palette.accentBadgeInk,
                     )
                 } else {
                     Text("Connect")
@@ -332,7 +333,7 @@ fun LoginScreen(vm: AppViewModel, busy: Boolean, error: String?) {
             enabled = !busy && user.isNotBlank() && pass.isNotBlank(),
             modifier = Modifier.fillMaxWidth(),
         ) {
-            if (busy) CircularProgressIndicator(Modifier.padding(2.dp), strokeWidth = 2.dp, color = androidx.compose.ui.graphics.Color.White)
+            if (busy) CircularProgressIndicator(Modifier.padding(2.dp), strokeWidth = 2.dp, color = Palette.accentBadgeInk)
             else Text("Sign in")
         }
         TvTextButton(onClick = { vm.changeServer() }) { Text("Use a different server", color = Muted) }

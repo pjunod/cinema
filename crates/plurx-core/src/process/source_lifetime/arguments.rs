@@ -1,5 +1,6 @@
 //! Audited argument grammars, not source-confinement capabilities.
 use super::descriptors::InheritedFd;
+use crate::transcode::dv_processing as dv;
 #[cfg(unix)]
 use std::fs::File;
 use std::io;
@@ -67,10 +68,13 @@ impl ArgumentProfile {
                 let separate = args.get(20) == Some(&"--enhancement-track");
                 if args.len() != if separate { 22 } else { 20 }
                     || args[9] != "bt2020-pq-master-clip"
-                    || !matches!(args[14], "fel" | "base-rpu")
                     || !matches!(
-                        args[17],
-                        "pq-bilinear-rgb48-v1" | "pq-bilinear-yuv420p10-v1"
+                        (args[14], args[17]),
+                        ("fel", dv::FEL_RGB48_EXPORT | dv::FEL_YUV420P10_EXPORT)
+                            | (
+                                "base-rpu",
+                                dv::BASE_RGB48_EXPORT | dv::BASE_YUV420P10_EXPORT
+                            )
                     )
                     || args[18] != "--held-source-origin"
                 {
@@ -315,7 +319,7 @@ mod tests {
             "fel",
             "1920",
             "1080",
-            "pq-bilinear-rgb48-v1",
+            "pq-ccm001-rgb48-v1",
             "--held-source-origin",
             "0/1",
         ]
@@ -358,6 +362,10 @@ mod tests {
             (15, "1921"),
             (14, "unknown"),
             (17, "movie=source.mkv"),
+            // Each mode has its own exports: FEL is never composed bilinearly,
+            // and a base-layer picture has nothing to compose.
+            (17, "pq-bilinear-rgb48-v1"),
+            (14, "base-rpu"),
         ] {
             let mut bad = args.clone();
             bad[index] = value;

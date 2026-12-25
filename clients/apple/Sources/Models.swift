@@ -142,6 +142,8 @@ struct Item: Codable, Identifiable, Hashable {
     var overview: String?
     var poster: String?
     var backdrop: String?
+    /// The title's own artwork logo, on a movie or show's detail response.
+    var logo: String? = nil
     var seasonNumber: Int?
     var episodeNumber: Int?
     var showTitle: String?

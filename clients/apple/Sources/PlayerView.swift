@@ -305,7 +305,7 @@ struct PlayerMetadataBadgeView: View {
                     Text(mark)
                 }
             }
-            .opacity(badge.dimmed ? PlayerMetadataBadgeMetrics.dimmedOpacity : 1)
+            .opacity(badge.dimmed ? Palette.textOpacity(PlayerMetadataBadgeMetrics.dimmedOpacity) : 1)
             if let renderedMark = badge.renderedMark {
                 Text("→ \(renderedMark)")
             }
@@ -1142,6 +1142,7 @@ struct PlayerView: View {
                 }
             }
         }
+        .marqueeDarkGround()
         .diagnosticReportHost(owner: "player")
         .remoteScope(remoteScope)
         .background(RemoteOwnedPresentationProbe(navigation: remoteNavigation, token: remoteOwner, scope: remoteScope))
@@ -2208,7 +2209,7 @@ struct PlayerView: View {
         return VStack(spacing: 10) {
             Text(message)
                 .font(.system(.caption, design: .monospaced))
-                .foregroundColor(.white)
+                .foregroundColor(Palette.accentInk)
             if !actions.isEmpty {
                 HStack(spacing: 12) {
                     ForEach(actions, id: \.self) { action in
@@ -2317,14 +2318,14 @@ struct PlayerView: View {
             Button("Try Again") {
                 controller.retryAfterPlaybackFailure()
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(.accentProminent)
             .tint(Palette.accent)
             #if os(tvOS)
             .focused($focusedControl, equals: .retry)
             #endif
         case .signIn:
             Button("Sign In") { signInAfterPlaybackFailure() }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.accentProminent)
                 .tint(Palette.accent)
                 #if os(tvOS)
                 .focused($focusedControl, equals: .signIn)
@@ -3443,6 +3444,7 @@ private struct PlayerChrome: View {
             })
                 .padding(16)
                 .frame(minWidth: 260, maxWidth: 340, alignment: .leading)
+                .ownGround()
                 .presentationCompactAdaptation(.popover)
         }
         #else
@@ -3475,7 +3477,7 @@ private struct PlayerChrome: View {
         .buttonStyle(TVReadableButtonStyle(prominent: true))
         .focused($focusedControl, equals: .marker)
         #else
-        .buttonStyle(.borderedProminent)
+        .buttonStyle(.accentProminent)
         .tint(Palette.accent)
         #endif
         .onAppear { controller.reportMarkerOffer(marker) }
@@ -3679,6 +3681,7 @@ private struct PlayerChrome: View {
             }
             .padding(48)
             .buttonStyle(TVReadableButtonStyle(prominent: false))
+            .ownGround()
             .diagnosticReportHost(owner: "player-more")
         }
         #endif
@@ -3708,7 +3711,7 @@ private struct PlayerChrome: View {
             // The name outranks the value: if the row is short of width, the
             // value truncates and the control keeps saying what it is.
             Text(name).layoutPriority(1)
-            Text(value).opacity(0.62)
+            Text(value).opacity(Palette.textOpacity(0.62))
         }
     }
     #endif
@@ -4175,7 +4178,7 @@ private struct PlayerOptionMenuControl: View {
         }
         .accessibilityLabel(accessibilityLabel)
         .popover(isPresented: isPresented, arrowEdge: .bottom) {
-            panel
+            panel.ownGround()
         }
     }
 

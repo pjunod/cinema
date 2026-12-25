@@ -29,6 +29,9 @@ import tv.plurx.app.data.AudioStream
 import tv.plurx.app.data.AudioTrack
 import tv.plurx.app.data.DynamicRange
 import tv.plurx.app.data.MediaFileDto
+import tv.plurx.app.data.ThemeId
+import tv.plurx.app.ui.theme.Palette
+import tv.plurx.app.ui.theme.viewerColors
 import kotlin.math.min
 
 internal enum class MediaFactKind {
@@ -81,11 +84,17 @@ internal fun MediaFactChip(fact: MediaFact, ground: Color, modifier: Modifier = 
     // A downgraded chip keeps its border and dims its content — the same "off"
     // treatment as the web player's `.vbadge.off`, so the row reads at a glance
     // as "these are lit, that one isn't".
-    val alpha = if (fact.state == FactState.Downgraded) 0.45f else 1f
-    val color = fact.brandColor(lightGround = ground.luminance() > 0.5f).copy(alpha = alpha)
+    // Marquee marks it with its muted text colour and no wash: a 45 % fade is about 2:1.
+    val off = fact.state == FactState.Downgraded
+    val lightGround = ground.luminance() > 0.5f
+    val marqueeOff = off && Palette.isMarquee
+    val color = when {
+        marqueeOff -> viewerColors(ThemeId.Marquee, dark = !lightGround).muted
+        else -> fact.brandColor(lightGround).copy(alpha = if (off) 0.45f else 1f)
+    }
     Row(
         modifier = modifier
-            .background(color.copy(alpha = 0.12f), CircleShape)
+            .background(color.copy(alpha = if (marqueeOff) 0f else 0.12f), CircleShape)
             .border(0.5.dp, color.copy(alpha = 0.5f), CircleShape)
             .padding(horizontal = 7.dp, vertical = 3.dp)
             .clearAndSetSemantics { contentDescription = fact.accessibilityLabel },

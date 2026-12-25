@@ -84,6 +84,7 @@ mod applied_route_inventory;
 #[cfg(test)]
 mod applied_settings_inventory;
 pub(crate) mod plex_census;
+mod public_url;
 pub(crate) use plex_census::PlexCensus;
 #[cfg(test)]
 use plex_census::PLEX_OUTCOMES;
@@ -721,6 +722,7 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/server/node"
         | crate::discovery::PATH
         | "/api/v1/settings"
+        | "/api/v1/settings/public-url"
         | "/api/v1/maintenance"
         | "/api/v1/maintenance/jobs/{job}/run"
         | "/api/v1/ai-subtitles/settings"
@@ -1700,6 +1702,7 @@ pub fn router(state: AppState) -> Router {
         .route("/me", get(auth::me))
         .route("/features", get(system::features))
         .route("/settings", get(system::get_settings))
+        .route("/settings/public-url", get(public_url::check))
         .route("/maintenance", get(maintenance::status))
         .route("/system/https", get(https_admin::get))
         .route("/system/https/certificate", get(https_admin::certificate))
@@ -3432,6 +3435,8 @@ fn safe_trace_target(uri: &Uri) -> String {
 /// Root path: Plex clients get the capabilities container; browsers get the app.
 async fn root_dispatch(
     state: State<AppState>,
+    method: Method,
+    uri: Uri,
     headers: axum::http::HeaderMap,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
@@ -3445,6 +3450,9 @@ async fn root_dispatch(
         // is not façade traffic and must not be counted as any.
         census.record(PLEX_ROOT_HANDLER, plex_outcome(response.status()));
         response
+    } else if let Some(redirect) = public_url::page_redirect(&state, &method, &uri, &headers).await
+    {
+        redirect
     } else {
         web::index().await.into_response()
     }
