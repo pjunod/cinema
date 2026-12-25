@@ -3094,7 +3094,7 @@ assert.equal(context.ACT_TIMER, null);
         )
         gate = makefile.split("\nfast-rust-gate:", 1)[1].split("\n\n", 1)[0]
         self.assertIn("$(CARGO) clippy --locked -p plurxd --all-targets -- -D warnings", gate)
-        self.assertIn("$(CARGO) clippy --workspace --locked --all-targets --features plurxd/cluster -- -D warnings", gate)
+        self.assertIn("$(CARGO) clippy --workspace --locked --all-targets --features plurxd/cluster-integration-tests -- -D warnings", gate)
         self.assertIn("standalone-graph-check", gate)
         self.assertIn("$(MAKE) hiqlite-vendor-clippy", gate)
         self.assertNotIn("check --workspace", gate)
@@ -3760,6 +3760,36 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("""read -r magic filesystem < <(stat -f -c '%t %T' -- "$scratch")""", commands)
         self.assertIn("  ef53|58465342|9123683e|2fc12fc1) ;;", commands)
         self.assertEqual(commands[-1], 'TMPDIR="$scratch" make cluster-daemon-check')
+
+    def test_cluster_databases_stay_in_job_owned_scratch(self):
+        # A cancel kills these jobs outright, so whatever they had put in the
+        # host's /tmp stayed there: 2.7 GB on a host whose /tmp is memory.
+        scratch = "python3 -m validation.job_scratch run -- "
+        ci = workflow_job_blocks(".forgejo/workflows/ci.yml")
+        store = workflow_job_blocks(".forgejo/workflows/store-shards.yml")
+        backstop = workflow_job_blocks(".forgejo/workflows/cluster-store-backstop.yml")
+        for job, name, command in (
+            (ci["cluster_transport_recovery_voter"], "Run 20 voter snapshot recovery cycles",
+             "make cluster-transport-recovery-voter-check"),
+            (ci["cluster_transport_recovery_learner"], "Run 20 learner snapshot recovery cycles",
+             "make cluster-transport-recovery-learner-check"),
+            (store["lineage"], "Verify the full schema-lineage bridge",
+             "scripts/require-test-count cargo test"),
+            (store["lineage"], "Verify the full schema-lineage bridge and record its profiles",
+             "scripts/require-test-count python3 -m validation.coverage_profiles capture"),
+            (backstop["cluster-store-backstop"], "Run the complete Store inventory without sharding",
+             "make cluster-store-check"),
+        ):
+            with self.subTest(step=name):
+                step = workflow_step_blocks(job)[name]
+                lines = [line.strip() for line in workflow_step_literal(step, "run")
+                         if not line.lstrip().startswith("#")]
+                commands = " ".join(lines).replace("\\ ", "")
+                self.assertEqual(commands.count(command), 1)
+                self.assertIn(scratch + command, commands)
+                # A pipe to tee must still report the command's own failure.
+                self.assertIn("set -euo pipefail", lines)
+                self.assertNotIn("TMPDIR", step)
 
     def test_debug_fixture_checks_use_the_rust_test_stack(self):
         jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")

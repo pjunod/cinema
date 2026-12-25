@@ -24,7 +24,10 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 
-const RGB48_EXPORT: &str = "pq-bilinear-rgb48-v1";
+/// The reconstruction's own picture, before the served encode.
+const FEL_RGB48_EXPORT: &str = plurx_core::transcode::dv_processing::FEL_RGB48_EXPORT;
+/// The EL-dropped picture: base layer plus RPU, nothing composed.
+const BASE_RGB48_EXPORT: &str = plurx_core::transcode::dv_processing::BASE_RGB48_EXPORT;
 const YUV420P10_EXPORT: &str = q::FelRecipeOutput::EXPORT;
 /// One render, encode or decode of one 2 s window. A 4K FEL window renders in
 /// well under 30 s on the measured worker; a stuck child must not hold the
@@ -316,10 +319,10 @@ impl From<&str> for WindowError {
 /// The renderer's refusals of a picture's Dolby Vision content
 /// (`require_content` in `tools/dv_processing/fel_renderer.h`), as its last
 /// `Probe failed: ` line names them. Any other exit-1 line (allocation,
-/// output, GPU) is a failure of the attempt, which is retried; so is a CCM
-/// 001 composition refusal, whose text comes from the composer and is not
-/// listed here. Every literal `require_content` message must be listed (see
-/// the test `every_renderer_content_refusal_is_listed`).
+/// output, GPU) is a failure of the attempt, which is retried. The `CCM 001
+/// composition: ` reasons are the parameter checks in `fel_compose.h`; its GPU
+/// failures begin the same way, so each reason is matched whole. Every such
+/// message must be listed (see `every_renderer_content_refusal_is_listed`).
 pub(crate) const RENDERER_CONTENT_REFUSALS: &[&str] = &[
     "bounded fresh decoder-attached RPU bytes",
     "parsed RPU header",
@@ -346,6 +349,16 @@ pub(crate) const RENDERER_CONTENT_REFUSALS: &[&str] = &[
     "raw and decoded FEL color offsets agree",
     "raw and decoded FEL color matrices agree",
     "unsupported source color matrix/offset subset",
+    "CCM 001 composition: bit depths outside clause 5.3.2",
+    "CCM 001 composition: coefficient_log2_denom outside clause 5.3.2",
+    "CCM 001 composition: pivot count",
+    "CCM 001 composition: pivots outside the BL code range",
+    "CCM 001 composition: decreasing pivots",
+    "CCM 001 composition: mapping method or order",
+    "CCM 001 composition: coefficient outside clause 5.3.3's range",
+    "CCM 001 composition: nlq_offset outside clause 5.3.4",
+    "CCM 001 composition: NLQ parameter range",
+    "CCM 001 composition: LINEAR_DZ with one partition only",
 ];
 const RPU_PARSER_REFUSAL: &str = "RPU parser rejected input";
 
@@ -422,7 +435,15 @@ async fn measure_window(
         .prefix("dv-fel-qualify-")
         .tempdir_in(sample.runtime_cache)
         .map_err(|e| e.to_string())?;
-    let reference = render(sample, window, "fel", RGB48_EXPORT, scratch.path(), None).await?;
+    let reference = render(
+        sample,
+        window,
+        "fel",
+        FEL_RGB48_EXPORT,
+        scratch.path(),
+        None,
+    )
+    .await?;
     // The letterbox of the window's brightest picture: a fade-in's first
     // frame says nothing about it.
     let Some(region) = q::brightest(&reference).and_then(q::active_region) else {
@@ -432,7 +453,7 @@ async fn measure_window(
         sample,
         window,
         "base-rpu",
-        RGB48_EXPORT,
+        BASE_RGB48_EXPORT,
         scratch.path(),
         None,
     )
@@ -1695,6 +1716,14 @@ mod tests {
                 Some(exited(1)),
                 "Probe failed: fresh P7 FEL profile with more\n",
             ),
+            (
+                Some(exited(1)),
+                "Probe failed: CCM 001 composition shader dispatch\n",
+            ),
+            (
+                Some(exited(1)),
+                "Probe failed: CCM 001 composition: mapping table upload\n",
+            ),
             (Some(exited(2)), "Probe failed: fresh P7 FEL profile\n"),
             (Some(exited(0)), "Probe failed: fresh P7 FEL profile\n"),
             (
@@ -1713,8 +1742,8 @@ mod tests {
     }
 
     /// The renderer's literal `require_content` messages, each call's last
-    /// argument: every one must be a listed refusal, and every listed refusal
-    /// one of them.
+    /// argument, and the composer's parameter checks, which one call passes on:
+    /// every one must be a listed refusal, and every listed refusal one of them.
     #[test]
     fn every_renderer_content_refusal_is_listed() {
         let header = include_str!("../../../../tools/dv_processing/fel_renderer.h");
@@ -1748,6 +1777,18 @@ mod tests {
         assert_eq!(
             dynamic, 1,
             "only the CCM 001 composer's own reason is dynamic"
+        );
+        let composer = include_str!("../../../../tools/dv_processing/fel_compose.h");
+        let checks = composer
+            .split_once("fel_compose_check(const")
+            .and_then(|(_, rest)| rest.split_once("return fel_compose_check(p);"))
+            .expect("the composer's parameter checks")
+            .0;
+        found.extend(
+            checks
+                .split("return \"")
+                .skip(1)
+                .filter_map(|rest| rest.split('"').next()),
         );
         let listed: std::collections::BTreeSet<&str> =
             RENDERER_CONTENT_REFUSALS.iter().copied().collect();
@@ -2154,7 +2195,7 @@ mod tests {
             &clock,
             ((1001, 24000), (49049, 24000)),
             "base-rpu",
-            RGB48_EXPORT,
+            BASE_RGB48_EXPORT,
         );
         assert_eq!(
             args,
@@ -3811,7 +3852,7 @@ mod tests {
             sample,
             sample.clock.window_at(0)?,
             "fel",
-            RGB48_EXPORT,
+            FEL_RGB48_EXPORT,
             sample.runtime_cache,
             None,
             stage,
@@ -4036,7 +4077,7 @@ while True:
                     dir.path().join("helper.pid").exists(),
                     dir.path().join("reads").exists(),
                     dir.path().join("consumer.pid").exists(),
-                    std::fs::read_to_string(dir.path().join("fel-pq-bilinear-rgb48-v1.log"))
+                    std::fs::read_to_string(dir.path().join("fel-pq-ccm001-rgb48-v1.log"))
                         .unwrap_or_else(|error| format!("unavailable: {error}")),
                 )
             };

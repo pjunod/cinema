@@ -2003,6 +2003,7 @@ contract = "Every file of the shipped web app — a shell of markup and tags plu
 paths = [
   "clients/desktop-remote/**",
   "docs/brand/tokens.css",
+  "crates/plurxd-http/src/http/public_url.rs",
   "crates/plurxd-http/src/http/web.rs",
   "crates/plurxd/src/web/**",
   "docs/features/SETTINGS-NAVIGATION-AND-DEVELOPER-STATUS.md",
