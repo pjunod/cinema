@@ -541,7 +541,7 @@ async fn request_predecessor_handoff(
     if refusal.over_budget {
         return Err("over_budget");
     }
-    if refusal.pool.background_active {
+    if refusal.pool.preempting_background_active {
         return Err("background_owner");
     }
     if refusal.pool.live_waiting > 0 {
