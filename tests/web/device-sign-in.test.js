@@ -147,7 +147,7 @@ async function main() {
   const session = new Function(
     `let AUTH_GENERATION=0, TOKEN=null, AUTH_NOTICE="", ME=null; const location={hash:""};
      const localStorage={setItem(){}}; const deviceSignInStop=()=>{}, deviceSignInForget=()=>{}, render=()=>{};
-     const refreshClientErrorReporterAuth=()=>{}, loadFeatures=async()=>{}, postLoginHash=()=>"#/";
+     const refreshClientErrorReporterAuth=()=>{}, loadFeatures=async()=>{}, loadServerNode=async()=>{}, postLoginHash=()=>"#/";
      ${source}
      return {signInWith, completeSignIn, token:()=>TOKEN, bump:()=>{AUTH_GENERATION++;}};`,
   )();
