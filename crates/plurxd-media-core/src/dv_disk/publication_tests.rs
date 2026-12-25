@@ -1003,6 +1003,75 @@ async fn no_outdated_answer_costs_the_original() {
     }
 }
 
+/// The next node's client still answers as before the move, for its listings
+/// until the node itself changes the folder, and for the film's old name after
+/// that as well. It finishes the move all the same.
+#[tokio::test]
+async fn another_node_finishes_a_move_that_its_client_has_not_seen() {
+    let mut opened_a_gone_name = 0;
+    for step in 0.. {
+        let conversion = Conversion::new(true).await;
+        let by_links = conversion.by_links();
+        let original = inode(&conversion.source);
+        let loss = CancellationToken::new();
+        by_links.filesystem.stop_after(step, &loss);
+        let _ = conversion.publish_until(&loss).await;
+        if !by_links.filesystem.take_over() {
+            break;
+        }
+        let case = format!("stopped at step {step}");
+        let old = &by_links.filesystem;
+        if !conversion.source.exists() || inode(&conversion.source) != original {
+            opened_a_gone_name += usize::from(!conversion.source.exists());
+            let now = conversion.originals()[0].clone();
+            old.remember_until_own_change(&conversion.source, Some(&now));
+        }
+        for prefix in [".plurx-move.", ".plurx-parked-", ".plurx-settled-"] {
+            for name in conversion.in_scratch(prefix) {
+                old.remember_until_own_change(&name, None);
+            }
+        }
+        for name in [
+            &conversion.paths.staged_original,
+            &conversion.paths.retained_original,
+        ] {
+            if name.exists() {
+                old.remember_until_own_change(name, None);
+            }
+        }
+        let none = CancellationToken::new();
+        finish_interrupted_move(&conversion.file, &none)
+            .await
+            .expect(&case);
+        assert!(conversion.in_scratch(".plurx-move.").is_empty(), "{case}");
+        // The library is read in another way from here on.
+        old.forget();
+        let outcome = conversion.take_over().await.expect(&case);
+        conversion.finish(true, outcome, &case).await;
+    }
+    assert!(opened_a_gone_name >= 3, "{opened_a_gone_name}");
+}
+
+/// A node died between the two halves of its change of a folder.
+#[tokio::test]
+async fn a_leftover_folder_change_holds_nothing_and_goes_away() {
+    let conversion = Conversion::new(true).await;
+    let _by_links = conversion.by_links();
+    let name = format!(".plurx-renewal-{}", uuid::Uuid::new_v4());
+    let leftovers = [&conversion.root, &conversion.paths.directory].map(|path| path.join(&name));
+    for leftover in &leftovers {
+        std::fs::write(leftover, b"").expect("leftover");
+    }
+    // Only names that this code makes are its to delete.
+    let foreign = conversion.root.join(".plurx-renewal-notes");
+    std::fs::write(&foreign, b"notes").expect("foreign");
+    let outcome = conversion.publish().await.expect("published");
+    assert!(!leftovers.iter().any(|leftover| leftover.exists()));
+    assert!(foreign.exists());
+    std::fs::remove_file(foreign).expect("foreign");
+    conversion.finish(true, outcome, "a leftover").await;
+}
+
 /// A parked name is deleted only if the server counts another link, and the
 /// library has it under the film's or the original's name.
 #[tokio::test]
@@ -1043,33 +1112,59 @@ async fn a_parked_original_is_deleted_only_beside_another_name_in_the_library() 
     }
 }
 
-/// The cache still leads to the original, but the user has put a new film there.
+/// The user puts a new film at the path after the original got its second name.
+/// Whatever the cache still says of the path, the new film stays there.
 #[tokio::test]
 async fn a_film_put_there_during_a_move_by_links_is_put_back() {
-    let conversion = Conversion::new(true).await;
-    let by_links = conversion.by_links();
-    let loss = CancellationToken::new();
-    // The film has its second name, and still its first.
-    by_links.filesystem.stop_after(1, &loss);
-    let _ = conversion.publish_until(&loss).await;
-    assert!(by_links.filesystem.take_over());
-    assert_eq!(conversion.originals().len(), 2);
-    std::fs::remove_file(&conversion.source).expect("removed");
-    std::fs::write(&conversion.source, b"a new film").expect("new film");
-    let staged = &conversion.paths.staged_original;
-    by_links
-        .filesystem
-        .remember(&conversion.source, Some(staged), false);
-
-    let error = finish_interrupted_move(&conversion.file, &CancellationToken::new())
-        .await
-        .expect_err("replaced");
-    assert!(error.contains("put back"), "{error}");
-    assert_eq!(
-        std::fs::read(&conversion.source).expect("film"),
-        b"a new film"
-    );
-    assert_eq!(std::fs::read(staged).expect("staged"), conversion.original);
+    for case in ["old until its own change", "old for good", "after the look"] {
+        let conversion = Conversion::new(true).await;
+        let by_links = conversion.by_links();
+        let staged = &conversion.paths.staged_original;
+        let replace = {
+            let source = conversion.source.clone();
+            move || {
+                std::fs::remove_file(&source).expect("removed");
+                std::fs::write(&source, b"a new film").expect("new film");
+            }
+        };
+        let result = if case == "after the look" {
+            by_links.filesystem.meanwhile(2, replace);
+            conversion.publish().await.map(|_| ())
+        } else {
+            let loss = CancellationToken::new();
+            // The film has its second name, and still its first.
+            by_links.filesystem.stop_after(1, &loss);
+            let _ = conversion.publish_until(&loss).await;
+            assert!(by_links.filesystem.take_over());
+            assert_eq!(conversion.originals().len(), 2);
+            replace();
+            if case == "old for good" {
+                by_links
+                    .filesystem
+                    .remember(&conversion.source, Some(staged), false);
+            } else {
+                by_links
+                    .filesystem
+                    .remember_until_own_change(&conversion.source, Some(staged));
+            }
+            finish_interrupted_move(&conversion.file, &CancellationToken::new()).await
+        };
+        match (case, result) {
+            ("old until its own change", result) => result.expect("the listing says it"),
+            ("old for good", Err(error)) => {
+                assert!(
+                    error.contains("does not lead to the listed file"),
+                    "{error}"
+                );
+            }
+            (_, Err(error)) => assert!(error.contains("put back"), "{error}"),
+            (_, Ok(())) => panic!("{case}: went on"),
+        }
+        let film = std::fs::read(&conversion.source).expect("film");
+        assert_eq!(film, b"a new film", "{case}");
+        let kept = std::fs::read(staged).expect("staged");
+        assert_eq!(kept, conversion.original, "{case}");
+    }
 }
 
 /// Two names of one film are a move only if a move was recorded.
@@ -1419,7 +1514,8 @@ async fn an_outdated_name_settles_no_film() {
         conversion.publish_until(&loss).await.expect_err("stopped");
         assert!(by_links.filesystem.take_over());
         by_links.filesystem.forget();
-        assert!(!conversion.source.exists(), "taken");
+        // Where the listing is right, the film was put back before the stop.
+        assert_eq!(conversion.source.exists(), linked_elsewhere, "taken");
         let _ = std::fs::remove_file(elsewhere);
         let outcome = conversion.take_over().await.expect("published");
         conversion.finish(true, outcome, "put back").await;
@@ -1612,6 +1708,7 @@ async fn an_answer_that_got_lost_costs_no_film() {
         ("link", libc::EEXIST),
         ("rename", libc::EIO),
         ("rename", libc::ENOENT),
+        ("renewal", libc::EACCES),
     ] {
         for after in 0.. {
             let case = format!("{operation} {after}, error {error}");
@@ -1624,6 +1721,10 @@ async fn an_answer_that_got_lost_costs_no_film() {
             if operation == "rename" && lost {
                 assert!(published.is_ok(), "{case}: the new listing shows it");
                 assert!(conversion.in_scratch(".plurx-move.").is_empty(), "{case}");
+            }
+            if operation == "renewal" && lost {
+                let is_published = matches!(published, Ok(PublicationOutcome::Published(_)));
+                assert!(!is_published, "{case}: went on by an old listing");
             }
             by_links.filesystem.forget();
             let outcome = match published {

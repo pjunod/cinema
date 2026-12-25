@@ -140,6 +140,18 @@ impl LinkingFilesystem {
     /// Until `forget`, looking up `name` finds the file that `now` is in truth,
     /// or nothing; so does listing its folder, if `listings` are old as well.
     pub fn remember(&self, name: &Path, now: Option<&Path>, listings: bool) {
+        self.remember_until(name, now, listings, false);
+    }
+
+    /// As an NFSv3 client whose directory's time did not change: also a listing
+    /// is old, until this node itself changes the folder. The next one is right,
+    /// and so is then what a name that it has leads to. A name that it does not
+    /// have still opens the file that `now` is, until `forget`.
+    pub fn remember_until_own_change(&self, name: &Path, now: Option<&Path>) {
+        self.remember_until(name, now, true, true);
+    }
+
+    fn remember_until(&self, name: &Path, now: Option<&Path>, listings: bool, own_change: bool) {
         use std::os::fd::OwnedFd;
         let split = |path: &Path| {
             (
@@ -165,6 +177,7 @@ impl LinkingFilesystem {
                 name: folder.join(name),
                 now,
                 listings,
+                own_change,
             })
         });
     }
@@ -245,6 +258,8 @@ pub(super) mod links {
         pub(super) name: PathBuf,
         pub(super) now: Option<(OwnedFd, CString)>,
         pub(super) listings: bool,
+        /// The next listing after a change by this node is right.
+        pub(super) own_change: bool,
     }
 
     pub(super) struct Folder {
@@ -403,12 +418,26 @@ pub(super) mod links {
         .flatten()
     }
 
+    pub(in super::super) fn renewed(directory: i32) -> io::Result<()> {
+        within(directory, |folder, path| {
+            let here = |stale: &&mut Stale| stale.own_change && stale.name.parent() == Some(path);
+            for stale in folder.stale.iter_mut().filter(here) {
+                stale.listings = false;
+            }
+        })
+        .map(|_| ())
+    }
+
     pub(in super::super) fn listed(
         directory: i32,
         names: &mut Vec<(String, u64)>,
     ) -> io::Result<()> {
         within(directory, |folder, path| {
             use std::os::unix::fs::MetadataExt;
+            folder.stale.retain(|stale| {
+                let is_listed = names.iter().any(|(name, _)| path.join(name) == stale.name);
+                !(stale.own_change && !stale.listings && is_listed)
+            });
             for stale in folder.stale.iter().filter(|stale| stale.listings) {
                 if stale.name.parent() != Some(path) {
                     continue;

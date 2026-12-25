@@ -166,11 +166,16 @@ async fn nfs_client() {
             let parent = directory(&folder);
             let mut seen: Vec<(String, u64)> = Vec::new();
             let mut listings = 0_u64;
+            let list = if order["renew"] == true {
+                link_move::lab::names
+            } else {
+                link_move::lab::names_without_renewal
+            };
             let time = Duration::from_millis(order["milliseconds"].as_u64().expect("time"));
             say(json!({"watching": true}));
             let started = std::time::Instant::now();
             while started.elapsed() < time {
-                let names = link_move::lab::names(parent.as_raw_fd()).expect("listing");
+                let names = list(parent.as_raw_fd()).expect("listing");
                 listings += 1;
                 let mut names = names.into_iter().map(|(name, _)| name);
                 if let Some(name) = names.find(|name| name.starts_with("tick-")) {

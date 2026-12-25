@@ -7,6 +7,15 @@
 //! the way, so whatever a client's cache answers, a film keeps a link. What is
 //! cached can be wrong here: another node may have moved the film since.
 //!
+//! Asking the server for a directory's attributes does not make its client
+//! read the directory again if the other node's change left its time as it was,
+//! and NFSv3 has nothing else to tell by. Seen with a real client: the old
+//! listing, and the old answer for a name, then stay for good. A change by
+//! this node itself always makes it read again, so every listing here follows
+//! one ([`renew`]). Even then a name that was moved away can still be opened.
+//! So only such a listing says whether a name exists and which file it leads
+//! to, and what is opened by the name must be that file ([`find`]).
+//!
 //! The move is recorded before its link. Only that record says after a stop
 //! that two names are one unfinished move; equal inodes never do.
 //!
@@ -30,6 +39,11 @@ const SETTLED: &str = ".plurx-settled-";
 const RECORD: &str = ".plurx-move.";
 const RECORD_DRAFT: &str = ".plurx-move-draft.";
 const MAX_RECORD_BYTES: u64 = 4096;
+/// An empty file that only exists to change its directory; see [`renew`].
+const RENEWAL: &str = ".plurx-renewal-";
+/// How often a name is listed again if it leads to another file by the time
+/// that it is opened.
+const FINDS: usize = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Facts {
@@ -114,9 +128,10 @@ fn origin(in_scratch: bool, name: &str) -> &'static str {
     }
 }
 
-/// Asking for the directory's attributes first lets the client notice that
-/// what it remembers of its names is out of date.
+/// Open what a name leads to. The answer can be outdated in every way; on its
+/// own it says nothing about the name.
 fn open(directory: i32, name: &CString) -> io::Result<Option<OwnedFd>> {
+    // Enough for NFSv4, whose server counts a directory's changes.
     fresh(directory)?;
     let looked_up = seam::look_up(directory, name)?;
     let Some((directory, name)) = &looked_up else {
@@ -135,20 +150,82 @@ fn open(directory: i32, name: &CString) -> io::Result<Option<OwnedFd>> {
     }
 }
 
-/// The file behind a name. Its facts are current; that the name still leads to
-/// it is not certain.
-fn look(directory: i32, name: &CString) -> io::Result<Option<Facts>> {
+/// The file behind a name, if it can be opened and is the listed one. `None`
+/// does not say that there is no such name; [`find`] does.
+fn open_listed(
+    names: &[(String, u64)],
+    directory: i32,
+    name: &CString,
+) -> io::Result<Option<(OwnedFd, Facts)>> {
+    let Some(inode) = listed(names, &name.to_string_lossy()) else {
+        return Ok(None);
+    };
     let Some(file) = open(directory, name)? else {
         return Ok(None);
     };
     match fresh(file.as_raw_fd()) {
         Err(error) if error.raw_os_error() == Some(libc::ESTALE) => Ok(None),
-        facts => facts.map(Some),
+        Err(error) => Err(error),
+        Ok(facts) => Ok((facts.inode == inode).then_some((file, facts))),
     }
 }
 
-/// The names in a directory and the inode of each.
+/// The file behind a name. `None` if a new listing does not have the name.
+fn find(directory: i32, name: &CString) -> io::Result<Option<(OwnedFd, Facts)>> {
+    for _ in 0..FINDS {
+        let names = list(directory)?;
+        if listed(&names, &name.to_string_lossy()).is_none() {
+            return Ok(None);
+        }
+        // Another node can have changed the name since the listing.
+        if let Some(found) = open_listed(&names, directory, name)? {
+            return Ok(Some(found));
+        }
+    }
+    Err(io::Error::other(format!(
+        "{} is listed, but does not lead to the listed file",
+        name.to_string_lossy()
+    )))
+}
+
+/// Whether a name leads to this file.
+fn leads_to(directory: i32, name: &CString, inode: u64) -> io::Result<bool> {
+    Ok(find(directory, name)?.is_some_and(|(_, there)| there.inode == inode))
+}
+
+/// Change a directory on NFS, so that its client reads it again. Not by its
+/// mode: the library may belong to another user, and that can clear the
+/// set-group-ID bit. The name is only for this, so any node may delete it.
+fn renew(directory: i32) -> io::Result<()> {
+    if !seam::allowed(directory)? {
+        return Ok(());
+    }
+    let name = c(&format!("{RENEWAL}{}", uuid::Uuid::new_v4()))?;
+    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC;
+    let raw = unsafe { libc::openat(directory, name.as_ptr(), flags, 0o600) };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // Closed first, or the client would only hide it.
+    drop(unsafe { OwnedFd::from_raw_fd(raw) });
+    seam::answer(directory, "renewal", unlink(directory, &name))?;
+    seam::renewed(directory)
+}
+
+/// Whether this is the name of a file that [`renew`] made.
+fn is_renewal(name: &str) -> bool {
+    name.strip_prefix(RENEWAL)
+        .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+}
+
+/// The names in a directory and the inode of each, as they are on the server.
 fn list(directory: i32) -> io::Result<Vec<(String, u64)>> {
+    renew(directory)?;
+    read(directory)
+}
+
+/// What the client says are the names in a directory.
+fn read(directory: i32) -> io::Result<Vec<(String, u64)>> {
     fresh(directory)?;
     let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
     let raw = unsafe { libc::openat(directory, c".".as_ptr(), flags) };
@@ -187,6 +264,15 @@ fn list(directory: i32) -> io::Result<Vec<(String, u64)>> {
     unsafe { libc::closedir(stream) };
     result?;
     seam::listed(directory, &mut names)?;
+    // What a node left that died in between. Where it cannot be deleted, it
+    // still is nothing that anybody asks for.
+    names.retain(|(name, _)| {
+        let is_renewal = is_renewal(name);
+        if is_renewal {
+            let _ = c(name).and_then(|name| unlink(directory, &name));
+        }
+        !is_renewal
+    });
     Ok(names)
 }
 
@@ -269,10 +355,10 @@ fn rename_aside(scratch: i32, from: &str, to: &str) -> io::Result<bool> {
 /// parked, for a later pass.
 fn settle(scratch: i32, name: &str) -> io::Result<()> {
     let names = list(scratch)?;
-    let (Some(inode), Some(facts)) = (listed(&names, name), look(scratch, &c(name)?)?) else {
+    let Some((_, facts)) = open_listed(&names, scratch, &c(name)?)? else {
         return Ok(());
     };
-    if facts.inode == inode && facts.links > names_aside(&names, inode) {
+    if facts.links > names_aside(&names, facts.inode) {
         rename_aside(scratch, name, &name.replacen(PARKED, SETTLED, 1))?;
     }
     Ok(())
@@ -314,9 +400,9 @@ fn park(this: &Move, loss: &CancellationToken) -> io::Result<io::Result<()>> {
     // have published at the old name. The lease is asked last: the look waits
     // for the server.
     cancelled(loss)?;
-    match look(from, from_name)? {
+    match find(from, from_name)? {
         None => return Ok(Ok(())),
-        Some(there) if there.inode != inode => {
+        Some((_, there)) if there.inode != inode => {
             return Ok(Err(io::Error::other(
                 "the film was replaced while it was moved; the newer one was left there",
             )))
@@ -335,18 +421,15 @@ fn park(this: &Move, loss: &CancellationToken) -> io::Result<io::Result<()>> {
         (None, Ok(())) => return Err(io::Error::other("the parked film cannot be found")),
     };
     let is_it = found == inode;
-    if is_it && look(this.to, this.to_name)?.is_some_and(|there| there.inode == inode) {
-        // The count of links that settling needs may include some elsewhere, so
-        // a listing must show the new name as well.
-        let to_name = this.to_name.to_string_lossy();
-        if listed(&list(this.to)?, &to_name) == Some(inode) {
-            settle(scratch, &parked)?;
-        }
+    // The count of links that settling needs may include some elsewhere, so
+    // the new name itself must be seen.
+    if is_it && leads_to(this.to, this.to_name, inode)? {
+        settle(scratch, &parked)?;
         return Ok(Ok(()));
     }
     // Another node or a user had put a film there. It goes back unless there
     // is another one again; either way it keeps this name.
-    let other = open(scratch, &parked_name)?.ok_or(io::ErrorKind::NotFound)?;
+    let (other, _) = find(scratch, &parked_name)?.ok_or(io::ErrorKind::NotFound)?;
     let back = link(&other, scratch, &parked_name, from, from_name);
     if matches!(back, Ok(true)) {
         settle(scratch, &parked)?;
@@ -404,7 +487,8 @@ fn write_record(scratch: i32, record: &MoveRecord) -> io::Result<CString> {
 
 fn read_record(scratch: i32, name: &CString) -> io::Result<Option<MoveRecord>> {
     use std::io::Read;
-    // The name of a finished record may still be cached; its file has no link.
+    // Another node may have cleared it since it was listed, and its name still
+    // be cached; its file has no link.
     let Some(file) = open(scratch, name)? else {
         return Ok(None);
     };
@@ -448,6 +532,9 @@ pub(super) fn link_move(
     to_name: &CString,
     loss: &CancellationToken,
 ) -> io::Result<bool> {
+    // By name, although that can be outdated: the marker is there before the
+    // first move and until the last, and never in a library. A wrong `false`
+    // only refuses the move.
     let marker = c(SCRATCH_OWNER_FILE)?;
     let from_scratch = raw_child_exists(from, &marker)?;
     let to_scratch = raw_child_exists(to, &marker)?;
@@ -485,7 +572,7 @@ pub(super) fn link_move(
     )?;
     seam::step(scratch)?;
     // This node may have been stopped, and another have moved the film since.
-    let is_there = look(from, from_name)?.is_some_and(|there| there.inode == before.inode);
+    let is_there = leads_to(from, from_name, before.inode)?;
     if let Err(error) = cancelled(loss).and_then(|()| {
         is_there
             .then_some(())
@@ -497,10 +584,14 @@ pub(super) fn link_move(
     let linked = link(&held, from, from_name, to, to_name)?;
     seam::step(scratch)?;
     let after = fresh(held.as_raw_fd())?;
-    let there = look(to, to_name)?.is_some_and(|there| there.inode == before.inode);
+    let at_new_name = find(to, to_name)?.map(|(_, there)| there.inode);
+    let there = at_new_name == Some(before.inode);
     if !linked && !there && after.links == before.links {
         clear_record(scratch, &record)?;
-        return Ok(false);
+        // Taken by whom? The refusal may have come from a cache.
+        return at_new_name.map(|_| false).ok_or_else(|| {
+            io::Error::other("the film's new name was refused as taken, but is not listed")
+        });
     }
     // A repeated request finds the name that its first copy made. Without
     // proof of a new link the record stays, for the next pass to finish.
@@ -567,11 +658,11 @@ impl Films {
     }
 
     /// Whether the library has a film under its own or the original's name, by
-    /// a listing and by the name itself.
+    /// this new listing and by the name itself.
     fn in_library(&self, library: &[(String, u64)], inode: u64) -> io::Result<bool> {
         for name in [&self.film, &self.retained] {
             if listed(library, name) == Some(inode)
-                && look(self.folder.raw_fd(), &c(name)?)?.is_some_and(|there| there.inode == inode)
+                && open_listed(library, self.folder.raw_fd(), &c(name)?)?.is_some()
             {
                 return Ok(true);
             }
@@ -654,8 +745,8 @@ impl Films {
             }
             seam::step(scratch)?;
             let claimed_name = c(&claimed)?;
-            let held = open(scratch, &claimed_name)?.ok_or(io::ErrorKind::NotFound)?;
-            if fresh(held.as_raw_fd())?.inode != *inode {
+            let (held, facts) = find(scratch, &claimed_name)?.ok_or(io::ErrorKind::NotFound)?;
+            if facts.inode != *inode {
                 return Err(io::Error::other("a parked name led to another film"));
             }
             let mut is_back = false;
@@ -718,17 +809,12 @@ impl Films {
         let side = |in_scratch| if in_scratch { scratch } else { folder };
         let (from, to) = (side(record.from_scratch), side(record.to_scratch));
         let (from_name, to_name) = (c(&record.from)?, c(&record.to)?);
-        let is_it = |facts: Option<Facts>| facts.is_some_and(|facts| facts.inode == record.inode);
-        let film = open(from, &from_name)?;
-        let before = match &film {
-            Some(film) => Some(fresh(film.as_raw_fd())?),
-            None => None,
-        };
-        if let (Some(film), Some(before)) = (&film, before.filter(|film| is_it(Some(*film)))) {
+        let film = find(from, &from_name)?.filter(|(_, facts)| facts.inode == record.inode);
+        if let Some((film, before)) = &film {
             cancelled(loss)?;
             let linked = link(film, from, &from_name, to, &to_name)?;
             seam::step(scratch)?;
-            if !linked && !is_it(look(to, &to_name)?) {
+            if !linked && !leads_to(to, &to_name, record.inode)? {
                 // Another file has the new name, so the move never happened.
                 return if fresh(film.as_raw_fd())?.links == before.links {
                     Ok(Ok(()))
@@ -757,7 +843,7 @@ impl Films {
         }
         // The move ended, or another node went on from there: then the film
         // has some name here, if only a parked one, which is dealt with next.
-        if is_it(look(to, &to_name)?)
+        if leads_to(to, &to_name, record.inode)?
             || list(scratch)?
                 .iter()
                 .any(|(_, inode)| *inode == record.inode)
@@ -800,21 +886,19 @@ impl Films {
         for (name, _) in names.iter().filter(|(name, _)| is_aside(name)) {
             // Asked again for each: another node may be cleaning up as well.
             let names = list(scratch)?;
-            let Some(inode) = listed(&names, name) else {
-                continue;
-            };
-            let aside = names_aside(&names, inode);
             let library = list(folder)?;
             let name = c(name)?;
             // Closed again before the name goes, or the client would only hide it.
-            let Some(facts) = look(scratch, &name)?.filter(|facts| facts.inode == inode) else {
+            let Some(facts) = open_listed(&names, scratch, &name)?.map(|(_, facts)| facts) else {
                 continue;
             };
+            let inode = facts.inode;
+            let aside = names_aside(&names, inode);
             // If every cleaner deletes a different one of them, a link is left.
             let has_another = facts.links > aside && self.in_library(&library, inode)?;
             let is_replaced = self.replacement == Some(inode)
-                && listed(&library, &self.film).is_some_and(|there| there != inode)
-                && look(folder, &c(&self.film)?)?.is_some_and(|there| there.inode != inode);
+                && open_listed(&library, folder, &c(&self.film)?)?
+                    .is_some_and(|(_, there)| there.inode != inode);
             cancelled(loss)?;
             if has_another || is_replaced {
                 seam::step(scratch)?;
@@ -999,8 +1083,7 @@ pub(super) fn probe(
     film: &CString,
 ) -> io::Result<bool> {
     let tried = (|| {
-        let held = open(folder, outside)?.ok_or(io::ErrorKind::NotFound)?;
-        let before = fresh(held.as_raw_fd())?;
+        let (held, before) = find(folder, outside)?.ok_or(io::ErrorKind::NotFound)?;
         let linked = link(&held, folder, outside, directory, inside)?;
         let again = link(&held, folder, outside, directory, inside)?;
         let after = fresh(held.as_raw_fd())?;
@@ -1071,6 +1154,9 @@ mod seam {
     pub(super) fn look_up(directory: i32, name: &CString) -> io::Result<Option<(i32, &CString)>> {
         Ok(Some((directory, name)))
     }
+    pub(super) fn renewed(_: i32) -> io::Result<()> {
+        Ok(())
+    }
     pub(super) fn listed(_: i32, _: &mut Vec<(String, u64)>) -> io::Result<()> {
         Ok(())
     }
@@ -1099,6 +1185,12 @@ pub(super) mod lab {
 
     pub(in super::super) fn names(directory: i32) -> io::Result<Vec<(String, u64)>> {
         list(directory)
+    }
+
+    pub(in super::super) fn names_without_renewal(
+        directory: i32,
+    ) -> io::Result<Vec<(String, u64)>> {
+        read(directory)
     }
 
     pub(in super::super) fn link_held(
