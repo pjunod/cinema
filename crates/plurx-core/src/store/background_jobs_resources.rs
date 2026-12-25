@@ -259,24 +259,24 @@ pub(crate) fn analysis_blocks(resource: &str, now: &str) -> String {
         preparation_blocks(resource, now)
     )
 }
-/// What keeps an idle reader away: playback, viewer preparation, a read some
-/// viewer waits for, and a root or limited domain whose maintenance slots are
-/// all held. Queued maintenance does not: a busy library always has some, and
+/// What keeps an idle reader away, besides [`viewer_demand`]: playback, viewer
+/// preparation, and a root or limited domain whose maintenance slots are all
+/// held. Queued maintenance does not: a busy library always has some, and
 /// a job takes its slot beside the idle reader, which then leaves if that was
 /// the last one. Another idle reader is refused at registration only
 /// ([`idle_reader_present`]), so two of them never stop each other.
 fn idle_blocks(resource: &str, now: &str) -> String {
     let node = "json_extract($1,'$.lease.owner_node_id')";
     format!(
-        "({resource} LIKE 'source_io%' AND ({} OR {} OR {}))",
+        "({resource} LIKE 'source_io%' AND ({} OR {}))",
         analysis_blocks(resource, now),
-        viewer_demand(resource),
         super::source_leases::maintenance_reader(resource, node, now),
     )
 }
 /// A viewer waits for an analysis or a job on this root that has not ended,
 /// whether or not it holds the source now: it may be what a sweep displaced.
-/// Driven from the few waiters, never from the queue.
+/// This reads every live waiter, also those of queued maintenance, so it
+/// belongs in a read ([`viewer_waits`]), never in a write every node repeats.
 fn viewer_demand(resource: &str) -> String {
     let live = live_job_interest!(
         "demanded.id",
@@ -308,16 +308,35 @@ fn is_scrub_read(owner: &BackgroundSourceOwner) -> bool {
     matches!(owner, BackgroundSourceOwner::ReadAttestation { lease, .. }
         if lease.resource.starts_with("scrub-read:"))
 }
-/// What stops a scrub read: playback, a read some viewer waits for, and any
-/// other viewer preparation.
+/// What stops a scrub read, besides [`viewer_demand`]: playback and any other
+/// viewer preparation.
 fn scrub_read_blocks(resource: &str, now: &str) -> String {
     format!(
-        "({resource} LIKE 'source_io%' AND ({} OR {} OR EXISTS(SELECT 1 FROM source_leases prep JOIN source_lease_effective_resources prep_key ON prep_key.lease_id=prep.lease_id
+        "({resource} LIKE 'source_io%' AND ({} OR EXISTS(SELECT 1 FROM source_leases prep JOIN source_lease_effective_resources prep_key ON prep_key.lease_id=prep.lease_id
            WHERE prep.owner_kind='lease' AND prep.phase!='paused' AND prep.work_id NOT LIKE 'scrub-read:%' AND prep.expires_at_ms>{now}
              AND (prep_key.resource_key={resource} OR prep_key.resource_key='source_io' OR {resource}='source_io'))))",
         foreground_blocks(resource, now),
-        viewer_demand(resource),
     )
+}
+/// The preview sweep, in either class, gives way to [`viewer_demand`].
+fn is_sweep(owner: &BackgroundSourceOwner) -> bool {
+    matches!(owner, BackgroundSourceOwner::IdleReader { .. }) || is_scrub_read(owner)
+}
+/// Whether [`viewer_demand`] stops this owner now. A sweep asks before each
+/// write that would let it read. A viewer who starts to wait after the answer
+/// is seen by the sweep's next look (`background_may_continue`), like one who
+/// starts to wait after the write.
+async fn viewer_waits<T: QueueSql>(
+    store: &T,
+    owner: &BackgroundSourceOwner,
+    body: &serde_json::Value,
+) -> Result<bool, StoreError> {
+    if !is_sweep(owner) {
+        return Ok(false);
+    }
+    let resources = background_owner_resources(owner);
+    let rows = store.queue_sql(format!("SELECT 'true' AS result_json WHERE EXISTS(SELECT 1 FROM ({resources}) resource WHERE resource.resource_key LIKE 'source_io%' AND {})", viewer_demand("resource.resource_key")),encode(body)?,false,true).await?;
+    Ok(!rows.is_empty())
 }
 /// Another live idle reader is on this root: one per root across the cluster.
 fn idle_reader_present(resource: &str, now: &str) -> String {
@@ -329,7 +348,8 @@ fn idle_reader_present(resource: &str, now: &str) -> String {
 }
 /// What stops this background owner's source service: foreground playback
 /// for every owner, live viewer preparation for analysis and jobs, and what
-/// [`scrub_read_blocks`] and [`idle_blocks`] add for the preview sweep.
+/// [`scrub_read_blocks`] and [`idle_blocks`] add for the preview sweep. Not
+/// the whole rule for the sweep: a gate must also ask [`viewer_waits`].
 fn background_blocks(owner: &BackgroundSourceOwner, resource: &str, now: &str) -> String {
     if matches!(owner, BackgroundSourceOwner::IdleReader { .. }) {
         idle_blocks(resource, now)
@@ -634,6 +654,11 @@ pub(super) async fn background_may_continue<T: QueueSql>(
         "resource.resource_key",
         "json_extract($1,'$.now_ms')",
     );
+    let blocked = if is_sweep(&owner) {
+        format!("({blocked} OR {})", viewer_demand("resource.resource_key"))
+    } else {
+        blocked
+    };
     let mut body =
         serde_json::to_value(owner).map_err(|error| StoreError::Task(error.to_string()))?;
     body["now_ms"] = now_ms.into();
@@ -2903,6 +2928,15 @@ mod source_tests {
     #[tokio::test]
     async fn the_sweep_leaves_when_a_viewer_waits_for_an_analysis() {
         let store = fixture();
+        set_readers(&store, 2);
+        let idle = idle_reader(&store, 0);
+        assert!(register_background_custody(&store, idle.clone(), 999)
+            .await
+            .expect("idle admission")
+            .is_some());
+        assert!(background_may_continue(&store, idle.clone(), 999)
+            .await
+            .expect("idle authority"));
         let pictures = preparation(&store, "scrub-read:worker:0");
         assert!(register_background_custody(&store, pictures.clone(), 1000)
             .await
@@ -2916,8 +2950,11 @@ mod source_tests {
         assert!(!background_may_continue(&store, pictures.clone(), 1002)
             .await
             .expect("pictures authority"));
+        assert!(!background_may_continue(&store, idle.clone(), 1002)
+            .await
+            .expect("idle authority"));
         assert!(
-            register_background_custody(&store, idle_reader(&store, 0), 1002)
+            register_background_custody(&store, idle_reader(&store, 1), 1002)
                 .await
                 .expect("idle admission")
                 .is_none()
@@ -2928,6 +2965,81 @@ mod source_tests {
                 .expect("pictures authority"),
             "a viewer who gave up holds nothing back"
         );
+    }
+    /// Runs on a [`SourceSql`] and keeps each statement and whether it writes.
+    struct Recorded(SourceSql, Mutex<Vec<(bool, String)>>);
+    #[async_trait]
+    impl QueueSql for Recorded {
+        async fn queue_transaction(
+            &self,
+            statements: Vec<(String, String)>,
+        ) -> Result<(), StoreError> {
+            self.1
+                .lock()
+                .expect("statements")
+                .extend(statements.iter().map(|(sql, _)| (true, sql.clone())));
+            self.0.queue_transaction(statements).await
+        }
+        async fn queue_sql(
+            &self,
+            sql: String,
+            body: String,
+            mutation: bool,
+            authoritative: bool,
+        ) -> Result<Vec<String>, StoreError> {
+            self.1
+                .lock()
+                .expect("statements")
+                .push((mutation, sql.clone()));
+            self.0.queue_sql(sql, body, mutation, authoritative).await
+        }
+    }
+    /// Every node repeats a write, so none may look through the live waiters
+    /// for a waiting viewer. The sweep asks in a read and still stays away.
+    #[tokio::test]
+    async fn no_write_of_the_sweep_looks_for_waiting_viewers() {
+        let store = Recorded(fixture(), Mutex::default());
+        let sweep = [
+            preparation(&store.0, "scrub-read:worker:0"),
+            idle_reader(&store.0, 0),
+        ];
+        for owner in &sweep {
+            let receipt = register_background_custody(&store, owner.clone(), 1000)
+                .await
+                .expect("admission")
+                .expect("nobody waits");
+            claim_background_service(&store, owner.clone(), 1001)
+                .await
+                .expect("service");
+            assert!(release_background_custody(&store, receipt, 1002)
+                .await
+                .expect("release"));
+        }
+        store.0 .0.lock().expect("connection").execute_batch("INSERT INTO analysis_requests(request_id,state,updated_at_ms,file_id,component) VALUES('awaited','queued',1000,1,'fragment_index');
+            INSERT INTO background_job_waiters(request_scope,request_id,state,job_id,deadline_ms) VALUES('playback-analysis','viewer','pending','awaited',5000);").expect("awaited analysis");
+        let writes = |looking: bool| {
+            let marker = "background_job_waiters viewer CROSS JOIN";
+            assert!(viewer_demand("root").contains(marker));
+            let statements = store.1.lock().expect("statements");
+            statements
+                .iter()
+                .filter(|(writes, sql)| *writes && (!looking || sql.contains(marker)))
+                .count()
+        };
+        let before = writes(false);
+        assert_eq!(before, 6, "each registered, asked for service and left");
+        for owner in &sweep {
+            assert!(register_background_custody(&store, owner.clone(), 1003)
+                .await
+                .expect("admission")
+                .is_none());
+            assert!(claim_background_service(&store, owner.clone(), 1003)
+                .await
+                .expect("service")
+                .is_none());
+        }
+        assert_eq!(writes(false), before, "a refused sweep writes nothing");
+        assert_eq!(writes(true), 0, "no write looks for viewers");
     }
     #[tokio::test]
     async fn an_idle_reader_yields_to_playback() {
@@ -3836,6 +3948,9 @@ pub(super) async fn register_background_custody<T: QueueSql>(
     if !existing.is_empty() {
         return Ok(token(existing));
     }
+    if viewer_waits(store, &owner, &body).await? {
+        return Ok(None);
+    }
     let (kind, work, fence, node, expiry) = match &owner {
         BackgroundSourceOwner::ReadAttestation { .. }
         | BackgroundSourceOwner::IdleReader { .. } => {
@@ -4097,6 +4212,9 @@ async fn claim_background_service_inner<T: QueueSql>(
     if let Some(phase) = exact_phase {
         body["custody_id"] = phase.custody.custody_id.clone().into();
         body["phase_sequence"] = phase.phase_sequence.into();
+    }
+    if viewer_waits(store, &owner, &body).await? {
+        return Ok(None);
     }
     let command_table = store.source_service_command_table().await?;
     let sql = background_service_sql(&owner, exact_phase.is_some(), command_table);
