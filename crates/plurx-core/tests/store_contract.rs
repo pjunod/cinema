@@ -15750,6 +15750,22 @@ async fn replicated_v5_store_migrates_atomically_through_v11_on_daemon_open() {
                 hiqlite::params!(),
             ),
             ("DROP TABLE dv_recovery_guards", hiqlite::params!()),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_library_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_item_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_file_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TABLE IF EXISTS dv_lost_conversions",
+                hiqlite::params!(),
+            ),
             ("DROP TABLE dv_conversions", hiqlite::params!()),
             // The Dolby Vision columns are v19's, so a fixture claiming an
             // earlier version has to give them back. Every fixture here is
@@ -16933,6 +16949,22 @@ async fn replicated_v23_store_migrates_the_conversion_ledger_on_daemon_open() {
                 hiqlite::params!(),
             ),
             ("DROP TABLE dv_recovery_guards", hiqlite::params!()),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_library_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_item_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_file_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TABLE IF EXISTS dv_lost_conversions",
+                hiqlite::params!(),
+            ),
             ("DROP TABLE dv_conversions", hiqlite::params!()),
             (
                 "CREATE TABLE dv_conversions (
@@ -18059,6 +18091,22 @@ async fn replicated_v6_store_migrates_atomically_to_v11_on_daemon_open() {
                 hiqlite::params!(),
             ),
             ("DROP TABLE dv_recovery_guards", hiqlite::params!()),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_library_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_item_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_file_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TABLE IF EXISTS dv_lost_conversions",
+                hiqlite::params!(),
+            ),
             ("DROP TABLE dv_conversions", hiqlite::params!()),
             (
                 "ALTER TABLE files DROP COLUMN dv_profile",
@@ -18262,6 +18310,22 @@ async fn replicated_v7_store_migrates_atomically_to_v11_on_daemon_open() {
                 hiqlite::params!(),
             ),
             ("DROP TABLE dv_recovery_guards", hiqlite::params!()),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_library_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_item_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_file_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TABLE IF EXISTS dv_lost_conversions",
+                hiqlite::params!(),
+            ),
             ("DROP TABLE dv_conversions", hiqlite::params!()),
             (
                 "ALTER TABLE files DROP COLUMN dv_profile",
@@ -18451,6 +18515,22 @@ async fn replicated_v8_store_migrates_exactly_to_v11_on_daemon_open() {
                 hiqlite::params!(),
             ),
             ("DROP TABLE dv_recovery_guards", hiqlite::params!()),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_library_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_item_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_file_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TABLE IF EXISTS dv_lost_conversions",
+                hiqlite::params!(),
+            ),
             ("DROP TABLE dv_conversions", hiqlite::params!()),
             (
                 "ALTER TABLE files DROP COLUMN dv_profile",
@@ -18644,6 +18724,22 @@ async fn replicated_v9_store_migrates_exactly_to_v11_on_daemon_open() {
                 hiqlite::params!(),
             ),
             ("DROP TABLE dv_recovery_guards", hiqlite::params!()),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_library_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_item_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_file_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TABLE IF EXISTS dv_lost_conversions",
+                hiqlite::params!(),
+            ),
             ("DROP TABLE dv_conversions", hiqlite::params!()),
             (
                 "ALTER TABLE files DROP COLUMN dv_profile",
@@ -18916,6 +19012,22 @@ async fn replicated_v10_store_migrates_exactly_to_current_on_daemon_open() {
                 hiqlite::params!(),
             ),
             ("DROP TABLE dv_recovery_guards", hiqlite::params!()),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_library_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_item_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_file_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TABLE IF EXISTS dv_lost_conversions",
+                hiqlite::params!(),
+            ),
             ("DROP TABLE dv_conversions", hiqlite::params!()),
             (
                 "ALTER TABLE files DROP COLUMN dv_profile",
@@ -19148,6 +19260,22 @@ async fn replicated_v11_and_v12_migrations_are_atomic_restartable_and_stepwise()
                 hiqlite::params!(),
             ),
             ("DROP TABLE dv_recovery_guards", hiqlite::params!()),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_library_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_item_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_file_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TABLE IF EXISTS dv_lost_conversions",
+                hiqlite::params!(),
+            ),
             ("DROP TABLE dv_conversions", hiqlite::params!()),
             (
                 "ALTER TABLE files DROP COLUMN dv_profile",
@@ -19378,6 +19506,22 @@ async fn replicated_v11_and_v12_migrations_are_atomic_restartable_and_stepwise()
                 hiqlite::params!(),
             ),
             ("DROP TABLE dv_recovery_guards", hiqlite::params!()),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_library_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_item_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_file_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TABLE IF EXISTS dv_lost_conversions",
+                hiqlite::params!(),
+            ),
             ("DROP TABLE dv_conversions", hiqlite::params!()),
             (
                 "ALTER TABLE files DROP COLUMN dv_profile",
@@ -19900,6 +20044,22 @@ async fn replicated_analysis_schema_bootstrap_and_stale_marker_retries_are_idemp
                 hiqlite::params!(),
             ),
             ("DROP TABLE dv_recovery_guards", hiqlite::params!()),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_library_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_item_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TRIGGER IF EXISTS dv_lost_conversions_file_delete",
+                hiqlite::params!(),
+            ),
+            (
+                "DROP TABLE IF EXISTS dv_lost_conversions",
+                hiqlite::params!(),
+            ),
             ("DROP TABLE dv_conversions", hiqlite::params!()),
             ("DROP TABLE media_session_preparations", hiqlite::params!()),
             (
