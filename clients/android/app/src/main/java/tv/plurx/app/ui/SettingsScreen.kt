@@ -58,6 +58,7 @@ import tv.plurx.app.ui.components.TvIconButton
 import tv.plurx.app.ui.components.tvFocusRing
 import tv.plurx.app.ui.theme.Muted
 import kotlinx.coroutines.launch
+import androidx.compose.runtime.saveable.rememberSaveable
 
 private val LANGS = listOf(
     "eng" to "English", "jpn" to "Japanese", "spa" to "Spanish", "fre" to "French",
@@ -298,6 +299,14 @@ fun SettingsScreen(
                 Text("Release startup profile", style = MaterialTheme.typography.bodyLarge)
                 Text(profileStatus, style = MaterialTheme.typography.bodySmall, color = Muted)
             }
+
+            // Still being built, so it sits under a Developer heading. It
+            // reports and measures; nothing here turns captions on or off.
+            SettingsSection("Developer", null) {
+                var deviceCaptionsOpen by rememberSaveable { mutableStateOf(false) }
+                PreferenceAction("On-device captions", onClick = { deviceCaptionsOpen = !deviceCaptionsOpen })
+                if (deviceCaptionsOpen) DeviceCaptionDeveloperRows()
+            }
         }
     }
 }
@@ -355,9 +364,12 @@ private fun PreparedReplacementEnable(
         // no switch here, nothing reads these back, and a condition that is not
         // met never blocks a quality change or the handoff above.
         advice.switch?.let { measured ->
-            LabeledValueRow("Frames at the switch", measured.frames)
-            LabeledValueRow("Audio at the switch", measured.audio)
-            LabeledValueRow("Tap to new quality", measured.visibleIn)
+            // A reading recorded with its window still open has nothing to say
+            // about what it lacks: that is pending, not "Not measured".
+            fun row(value: String?) = value ?: "Not measured".takeIf { measured.settled }
+            row(measured.frames)?.let { LabeledValueRow("Frames at the switch", it) }
+            row(measured.audio)?.let { LabeledValueRow("Audio at the switch", it) }
+            row(measured.visibleIn)?.let { LabeledValueRow("Tap to new quality", it) }
         }
         Text(
             "Measuring the switch — what it needs, and what it cannot have:",
@@ -445,7 +457,7 @@ private fun LabeledValueRow(label: String, value: String) {
  * colour, the one convention this app has for an irreversible action.
  */
 @Composable
-private fun PreferenceAction(label: String, destructive: Boolean = false, onClick: () -> Unit) {
+internal fun PreferenceAction(label: String, destructive: Boolean = false, onClick: () -> Unit) {
     Row(
         Modifier
             .fillMaxWidth()

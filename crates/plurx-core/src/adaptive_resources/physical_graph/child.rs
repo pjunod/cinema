@@ -121,6 +121,51 @@ impl GraphChild {
         }
     }
 
+    /// Read this child's exit without reaping it. The pid and its process
+    /// group stay reserved, so signalling, the original wait and every
+    /// closure check that follows that wait are unchanged. `None` while it
+    /// runs, and also once the original wait has consumed it.
+    #[cfg(target_os = "linux")]
+    pub(super) fn peek_exit(&self) -> io::Result<Option<std::process::ExitStatus>> {
+        use std::os::unix::process::ExitStatusExt;
+        let Some(pid) = self.id() else {
+            return Ok(None);
+        };
+        loop {
+            // SAFETY: `information` is a valid, zeroed out-parameter.
+            let mut information = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
+            // SAFETY: the un-reaped child still owns `pid`; WNOWAIT leaves it
+            // waitable for its original owner.
+            let result = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pid as libc::id_t,
+                    &mut information,
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            };
+            if result != 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error);
+            }
+            // SAFETY: waitid succeeded, so these are its child-exit fields.
+            if unsafe { information.si_pid() } == 0 {
+                return Ok(None);
+            }
+            // SAFETY: as above.
+            let status = unsafe { information.si_status() };
+            let raw = match information.si_code {
+                libc::CLD_EXITED => (status & 0xff) << 8,
+                libc::CLD_DUMPED => status | 0x80,
+                _ => status,
+            };
+            return Ok(Some(std::process::ExitStatus::from_raw(raw)));
+        }
+    }
+
     pub(super) async fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
         match &mut self.backend {
             Backend::Legacy(child) => child.wait().await,

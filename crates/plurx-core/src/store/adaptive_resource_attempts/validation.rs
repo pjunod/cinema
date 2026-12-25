@@ -13,6 +13,8 @@ use super::{
 
 pub enum TransactionFault {
     LostAcknowledgement,
+    /// The transport failed: the caller cannot know whether it was submitted.
+    Transport,
     FinalAssertion,
     BeforeCommit {
         submitted: Arc<Notify>,
@@ -36,8 +38,16 @@ impl<B: Backend> Backend for Fault<'_, B> {
     async fn attempt_read(&self, sql: String) -> Result<Vec<String>, StoreError> {
         self.store.attempt_read(sql).await
     }
-    async fn attempt_transaction(&self, mut sql: Vec<String>) -> Result<(), StoreError> {
+    async fn attempt_transaction(
+        &self,
+        mut sql: super::transactions::Statements,
+    ) -> Result<(), StoreError> {
         match &self.fault {
+            TransactionFault::Transport => {
+                return Err(StoreError::Database(
+                    "contract transport failure with an unknown outcome".into(),
+                ));
+            }
             TransactionFault::FinalAssertion => sql.push(schema::assertion("0")),
             TransactionFault::BeforeCommit { submitted, release } => {
                 submitted.notify_one();
@@ -76,6 +86,14 @@ pub async fn prepared_hiqlite(
     fault: TransactionFault,
 ) -> Result<AttemptMutation, StoreError> {
     transactions::prepared(&Fault { store, fault }, input).await
+}
+
+pub async fn fence_hiqlite(
+    store: &crate::store::HiqliteAuthStore,
+    input: &AttemptFence,
+    fault: TransactionFault,
+) -> Result<AttemptMutation, StoreError> {
+    transactions::fence(&Fault { store, fault }, input).await
 }
 
 pub async fn adopt_hiqlite(

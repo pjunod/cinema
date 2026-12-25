@@ -66,6 +66,11 @@ impl crate::fragment_admission::SubtitleCapacity for TranscodeManager {
         TranscodeManager::admit_viewer_text(self, cancel).await
     }
 
+    fn note_viewer_text(&self) {
+        self.viewer_text_asked
+            .send_replace(Some(std::time::Instant::now()));
+    }
+
     async fn admit_background_progressive_speech_queued(
         &self,
         cancel: &tokio_util::sync::CancellationToken,
@@ -302,13 +307,13 @@ impl TranscodeManager {
             macos_video_probe,
             hooks: crate::seam_hooks::HookSlot::new(&NoopTranscodeManagerHooks),
             decode_facts: Arc::new(crate::decode_facts::DecodeFactCache::new()),
-            decode_probe_identity: None,
+            decode_probe_identity: Default::default(),
             #[cfg(unix)]
             proven_packets: Default::default(),
             candidate_production_proofs: Arc::new(
                 crate::vodencode::CandidateProductionProofs::default(),
             ),
-            #[cfg(any(target_os = "linux", test))]
+            #[cfg(any(target_os = "linux", test, feature = "test-support"))]
             processed_candidate_hints: super::manager_candidates::ProcessedCandidateHints::default(
             ),
             #[cfg(target_os = "linux")]
@@ -371,6 +376,7 @@ impl TranscodeManager {
             interactive_library_waiters: tokio::sync::watch::Sender::new(0),
             playback_qualification_waiters: tokio::sync::watch::Sender::new(0),
             progressive_speech_waiters: tokio::sync::watch::Sender::new(0),
+            viewer_text_asked: tokio::sync::watch::Sender::new(None),
             offline_waiting: AtomicBool::new(false),
             dv_strippable: false,
             dv_convertible: false,
@@ -380,7 +386,7 @@ impl TranscodeManager {
             dovi_passthrough_qsv: false,
             hdr10_passthrough: false,
             hdr10_passthrough_qsv: false,
-            hdr10_passthrough_vaapi: false,
+            hdr10_passthrough_vaapi: AtomicBool::new(false),
             dovi_proofs: DoviProofs::default(),
             cached_limits: std::sync::RwLock::new(None),
             playlist_wait_override_ms: std::sync::atomic::AtomicU64::new(0),
@@ -429,9 +435,49 @@ impl TranscodeManager {
         self
     }
 
-    pub fn with_hdr10_passthrough_vaapi(mut self, proved: bool) -> Self {
-        self.hdr10_passthrough_vaapi = proved;
+    pub fn with_hdr10_passthrough_vaapi(self, proved: bool) -> Self {
+        self.hdr10_passthrough_vaapi
+            .store(proved, std::sync::atomic::Ordering::Release);
         self
+    }
+
+    /// Whether this node has proved the VA-API Main10 encode, by now.
+    pub fn hdr10_passthrough_vaapi(&self) -> bool {
+        self.hdr10_passthrough_vaapi
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Whether this VA-API node lacks the Main10 proof and its probe may run
+    /// again (`ffmpeg::hdr10_passthrough_vaapi_due` paces the retries).
+    #[cfg(target_os = "linux")]
+    pub(crate) fn hdr10_passthrough_vaapi_recheck_due(&self) -> bool {
+        self.caps.vaapi
+            && !self.hdr10_passthrough_vaapi()
+            && crate::ffmpeg::hdr10_passthrough_vaapi_due(self.caps.vaapi_hdr_policy)
+    }
+
+    /// Ask again for that proof. Once held it is kept.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn recheck_hdr10_passthrough_vaapi(&self) {
+        if crate::ffmpeg::has_hdr10_passthrough_vaapi(self.caps.vaapi_hdr_policy).await {
+            self.hdr10_passthrough_vaapi_proved();
+            tracing::info!(
+                target: "plurxd::transcode",
+                "ffmpeg proved the VA-API Main10 encode after an earlier failure"
+            );
+        }
+    }
+
+    /// This node can now measure FEL: its last stale-FEL pass, if it ran while
+    /// it could not, listed nothing, so the next is due at once.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn hdr10_passthrough_vaapi_proved(&self) {
+        self.hdr10_passthrough_vaapi
+            .store(true, std::sync::atomic::Ordering::Release);
+        *self
+            .fel_stale_pass_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     /// The tallest frame this node can actually encode HDR10 at, or 0.
@@ -460,7 +506,7 @@ impl TranscodeManager {
 
     pub fn hdr10_ceiling_with_preference(&self, preference: &str) -> i64 {
         match self.encoder_for_preference(preference) {
-            Encoder::Vaapi if self.hdr10_passthrough_vaapi => HDR10_HEIGHT,
+            Encoder::Vaapi if self.hdr10_passthrough_vaapi() => HDR10_HEIGHT,
             _ if !self.hdr10_passthrough => 0,
             Encoder::Qsv if self.hdr10_passthrough_qsv => HDR10_4K_HEIGHT,
             Encoder::Qsv | Encoder::Software => HDR10_HEIGHT,
@@ -513,10 +559,18 @@ impl TranscodeManager {
     }
 
     pub fn with_decode_probe(
-        mut self,
+        self,
         identity: Option<crate::decode_facts::DecodeProbeIdentity>,
     ) -> Self {
-        self.decode_probe_identity = identity;
+        let binding = identity.map(crate::system_info::DecodeProbeBinding::bound);
+        self.with_decode_probe_binding(binding.unwrap_or_default())
+    }
+
+    pub fn with_decode_probe_binding(
+        mut self,
+        binding: crate::system_info::DecodeProbeBinding,
+    ) -> Self {
+        self.decode_probe_identity = binding;
         self
     }
 
@@ -861,6 +915,25 @@ impl TranscodeManager {
     /// fontconfig rebuild its cache on every spawn.
     pub fn runtime_cache_dir(&self) -> &std::path::Path {
         self.runtime_cache.as_path()
+    }
+
+    /// Prepare the evidence copies of `file`'s audio are verified with.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn prepare_copied_audio_fixture(&self, file: &plurx_core::domain::MediaFile) {
+        self.vod.prepare_copied_audio_fixture(file).await;
+    }
+
+    /// How this node asks another member for a derived object, when clustered.
+    #[cfg(unix)]
+    pub(crate) fn cluster_peers(
+        &self,
+    ) -> Option<(
+        &crate::cluster::calls::PeerTransport,
+        &crate::cluster::Directory,
+    )> {
+        self.subtitle_calls
+            .as_ref()
+            .zip(self.subtitle_directory.as_ref())
     }
 
     pub fn cache_location(&self) -> Option<(&std::path::Path, &str)> {
@@ -1829,14 +1902,49 @@ impl TranscodeManager {
         self.admit_source_work(1).await
     }
 
+    /// Soundtrack preparation waits for the next heavy turn. A single try at
+    /// the slot keeps losing to a producer that re-takes it after each yield.
+    /// It leaves the turns to a text translation a viewer is watching: one
+    /// preparation can read a whole file, and the next cues wait on the slot.
+    #[cfg(unix)]
+    pub(crate) async fn admit_split_truehd(&self) -> Option<FragmentAdmission> {
+        if self.viewer_text_recent() {
+            return None;
+        }
+        let heavy = self.queued_maintenance_turn().await?;
+        if self.viewer_text_recent() {
+            return None;
+        }
+        self.admit_source_work_with_heavy(1, heavy).await
+    }
+
+    /// A watched text translation asked for a slice within the last minute.
+    #[cfg(unix)]
+    fn viewer_text_recent(&self) -> bool {
+        self.viewer_text_asked
+            .borrow()
+            .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(60))
+    }
+
+    /// Whether soundtrack preparation running since `started` must give its
+    /// turn back: to a viewer, or to a watched text translation that has
+    /// asked for a slice while this preparation held the slot.
+    #[cfg(unix)]
+    pub(crate) fn soundtrack_must_yield(
+        &self,
+        admission: &FragmentAdmission,
+        started: std::time::Instant,
+    ) -> bool {
+        self.fragment_must_yield(admission)
+            || self
+                .viewer_text_asked
+                .borrow()
+                .is_some_and(|at| at > started)
+    }
+
     /// The standalone subtitle pass probes and decodes with one configured
     /// codec thread. The same heavy lane and idle policy still cover its
     /// wider source, parser, and native costs.
-    #[cfg(unix)]
-    pub(crate) async fn admit_split_truehd(&self) -> Option<FragmentAdmission> {
-        self.admit_source_work(1).await
-    }
-
     pub async fn admit_subtitle_source(&self) -> Option<FragmentAdmission> {
         self.admit_source_work(1).await
     }
@@ -1904,6 +2012,84 @@ impl TranscodeManager {
     pub(crate) async fn playback_qualification_requested(&self) {
         let mut waiters = self.playback_qualification_waiters.subscribe();
         let _ = waiters.wait_for(|count| *count > 0).await;
+    }
+
+    /// The scrub preview sweep decodes one frame at a time on one thread, and
+    /// only on a node with nothing else to do.
+    pub(crate) async fn admit_scrub_previews(&self) -> Option<FragmentAdmission> {
+        self.admit_source_work(1).await
+    }
+
+    /// A turn on the heavy lane for the pictures of a video somebody opened,
+    /// behind the job that has it, for at most `wait`. It stops no job. The
+    /// turn holds no capacity, so no stream waits for it.
+    pub(crate) async fn wanted_scrub_previews_turn(
+        &self,
+        wait: Duration,
+    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        if self.wanted_scrub_previews_must_wait() {
+            return None;
+        }
+        tokio::time::timeout(wait, self.queued_maintenance_turn())
+            .await
+            .ok()?
+    }
+
+    /// Pictures for a video somebody opened, beside whatever that viewer or
+    /// another one is playing. One thread of companion work: it takes only a
+    /// thread nobody holds, never delays a start that fits beside it, and
+    /// leaves as soon as one does not fit.
+    pub(crate) async fn admit_wanted_scrub_previews(
+        &self,
+        heavy: tokio::sync::OwnedSemaphorePermit,
+    ) -> Option<FragmentAdmission> {
+        let restart_admission = self.serving_authority.try_restart_admission().await?;
+        let hardware_max = self.max_hw_sessions().await;
+        let software_budget = self.software_budget().await;
+        if self.wanted_scrub_previews_must_wait() {
+            return None;
+        }
+        self.admissions
+            .try_admit_bundle(
+                hardware_max,
+                software_budget,
+                &TranscodeResourceEstimate {
+                    hardware_slot: false,
+                    cpu_threads: 1,
+                    decoder_threads: None,
+                },
+                Priority::Companion,
+            )
+            .map(|permit| {
+                FragmentAdmission::admitted(
+                    restart_admission,
+                    permit,
+                    heavy,
+                    1,
+                    // Yields to a start that lacks capacity, not to playback.
+                    /* playback_qualification */
+                    true,
+                    // A qualification a viewer waits for goes first.
+                    /* maintenance */
+                    true,
+                    /* coexist */ false,
+                )
+            })
+    }
+
+    /// Whether the pictures of an opened video have to leave, or stay away.
+    /// Nobody waits for them, so one refused stream is enough, also a stream
+    /// that asked once and did not queue.
+    pub(crate) fn wanted_scrub_previews_must_wait(&self) -> bool {
+        self.admissions.background_paused()
+            || self.admissions.live_capacity_is_waiting()
+            || self
+                .admissions
+                .refused_beside_companion_within(Duration::from_secs(10))
+            || *self.playback_qualification_waiters.borrow() > 0
+            || self
+                .offline_waiting
+                .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// The title scanner has one software decoder thread and never uses a GPU.
@@ -1985,11 +2171,15 @@ impl TranscodeManager {
 
     /// An F+ curve fit decodes and composes both layers of a whole title on
     /// the CPU with an explicit thread count, and reserves exactly what it
-    /// measured (`threads`), on the one heavy lane. It coexists with live
-    /// sessions: it is admitted while the reservation fits beside them and
-    /// no viewer waits, and it yields only when a viewer waits for capacity
-    /// or an offline download does (decision F), or exact playback qualification
-    /// needs the lane; an existing playing session alone does not preempt it.
+    /// measured (`threads`), on the one heavy lane. As background work it
+    /// starts only while no live session holds a permit and no viewer waits,
+    /// and it yields as soon as a start registers, an offline download waits
+    /// (decision F) or exact playback qualification needs the lane. That is
+    /// deliberate: a fit runs for minutes, no viewer waits for its result, and
+    /// it resumes at its last whole scene, so it never takes CPU from a
+    /// playing session. Companion admission would, and is for work a current
+    /// viewer is waiting on. `coexist` lets it run beside other background
+    /// permits.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) async fn admit_dv_refit(&self, threads: usize) -> Option<FragmentAdmission> {
         let restart_admission = self.serving_authority.try_restart_admission().await?;

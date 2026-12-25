@@ -1,0 +1,111 @@
+{
+  "now": 1765600000,
+  "viewer": {"is_admin": false},
+  "shows": {
+    "show-open": {
+      "role": "outsider", "join_kind": "join", "member_state": null, "can_end": false, "can_skip": false,
+      "state_line": "Open binge · anyone can join", "waiting_line": "Waiting for someone to join", "pause": null,
+      "up_next": {"next": {"season": 1, "episode": 7, "playable": false}, "state": "almost", "line": "Almost ready", "reason": null, "can_skip": false}
+    },
+    "show-open-joining": {
+      "role": "asked", "join_kind": "join", "member_state": null, "can_end": false, "can_skip": false,
+      "state_line": "Binging · keeping 3 episodes ready", "waiting_line": null, "pause": null,
+      "up_next": {"next": {"season": 1, "episode": 8, "playable": false}, "state": "almost", "line": "Almost ready · 62%", "reason": null, "can_skip": false}
+    },
+    "show-none": {
+      "role": "no_plan", "join_kind": "ask", "member_state": null, "can_end": false, "can_skip": false,
+      "state_line": null, "waiting_line": null, "pause": null,
+      "up_next": {"next": {"season": 1, "episode": 1, "playable": true}, "state": "ready", "line": "Up next", "reason": null, "can_skip": false}
+    },
+    "show-member-active": {
+      "role": "member", "join_kind": "ask", "member_state": "active", "can_end": false, "can_skip": true,
+      "state_line": "Binging · keeping 3 episodes ready", "waiting_line": null,
+      "pause": "You'll stop holding episodes in 2 days",
+      "badges": {
+        "1:4": "Removed after watching", "1:5": "Kept a little longer", "1:6": "Kept for sam and others",
+        "1:7": "Ready", "1:8": "Downloading 62%", "1:9": "Searching", "1:10": "Not downloaded yet",
+        "2:1": "Airs Jan 8, 2027", "1:11": null
+      },
+      "up_next": {"next": {"season": 1, "episode": 8, "playable": false}, "state": "almost", "line": "Almost ready · 62%", "reason": null, "can_skip": true}
+    },
+    "show-member-paused": {
+      "role": "member", "join_kind": "ask", "member_state": "paused", "can_end": false, "can_skip": false,
+      "state_line": "Binging · keeping 3 episodes ready", "waiting_line": null,
+      "pause": "You're paused. Pick up at S1 E3?",
+      "up_next": {"next": {"season": 1, "episode": 9, "playable": false}, "state": "unavailable", "line": "Not available yet", "reason": "Searching", "can_skip": false}
+    },
+    "show-outsider": {
+      "role": "outsider", "join_kind": "ask", "member_state": null, "can_end": false, "can_skip": false,
+      "state_line": "Binging · keeping 3 episodes ready", "waiting_line": null, "pause": null,
+      "up_next": {"next": {"season": 2, "episode": 1, "playable": false}, "state": "unavailable", "line": "Not available yet", "reason": "Airs Jan 8, 2027", "can_skip": false}
+    },
+    "show-invited": {
+      "role": "invited", "join_kind": "ask", "member_state": null, "can_end": false, "can_skip": false,
+      "state_line": "Waiting for Paul to approve", "waiting_line": "Waiting for approval", "pause": null,
+      "up_next": {"next": {"season": 1, "episode": 1, "playable": true}, "state": "ready", "line": "Up next", "reason": null, "can_skip": false}
+    },
+    "show-start-accepted": {
+      "role": "starting", "join_kind": "ask", "member_state": null, "can_end": true, "can_skip": false,
+      "state_line": "Waiting for Paul to approve", "waiting_line": "Waiting for approval", "pause": null,
+      "up_next": {"next": {"season": 1, "episode": 1, "playable": false}, "state": "unavailable", "line": "Not available yet", "reason": "Searching", "can_skip": false}
+    },
+    "show-waiting-group-outsider": {
+      "role": "outsider", "join_kind": "ask", "member_state": null, "can_end": false, "can_skip": false,
+      "state_line": "Binging · keeping 3 episodes ready", "waiting_line": "Waiting for sam to catch up", "pause": null,
+      "up_next": {"next": {"season": 1, "episode": 10, "playable": false}, "state": "unavailable", "line": "Not available yet", "reason": "Not downloaded yet", "can_skip": false}
+    },
+    "show-starting": {
+      "role": "starting", "join_kind": "ask", "member_state": null, "can_end": false, "can_skip": false,
+      "state_line": null, "waiting_line": null, "pause": null,
+      "up_next": {"next": {"season": 1, "episode": 1, "playable": false}, "state": "unavailable", "line": "Not available yet", "reason": "The file for this episode is missing.", "can_skip": false}
+    },
+    "show-waiting-group": {
+      "role": "member", "join_kind": "ask", "member_state": "active", "can_end": false, "can_skip": true,
+      "state_line": "Binging · keeping 3 episodes ready", "waiting_line": "Waiting for sam to catch up",
+      "pause": "You'll stop holding episodes in 2 days",
+      "up_next": {"next": {"season": 1, "episode": 10, "playable": false}, "state": "group", "line": "Waiting for sam to catch up", "reason": null, "can_skip": false}
+    },
+    "show-pending-approval": {
+      "role": "member", "join_kind": "ask", "member_state": "active", "can_end": true, "can_skip": true,
+      "state_line": "Waiting for Paul to approve", "waiting_line": "Waiting for approval", "pause": null,
+      "up_next": {"next": {"season": 1, "episode": 1, "playable": false}, "state": "unavailable", "line": "Not available yet", "reason": "Searching", "can_skip": true}
+    },
+    "show-unsupported": {
+      "role": "off", "join_kind": "ask", "member_state": null, "can_end": false, "can_skip": false,
+      "state_line": null, "waiting_line": null, "pause": null,
+      "up_next": {"next": {"season": 1, "episode": 2, "playable": false, "offloaded": true}, "state": "unavailable", "line": "Not available yet", "reason": "Removed after watching", "can_skip": false}
+    }
+  },
+  "up_next_missing": [
+    {"name": "the library ends: the plan's next", "show": "show-member-active", "after": {"season": 1, "episode": 7}, "library": null, "missing": {"season": 1, "episode": 8}},
+    {"name": "the library has a gap the plan is filling", "show": "show-member-active", "after": {"season": 1, "episode": 8}, "library": {"season": 1, "episode": 10}, "missing": {"season": 1, "episode": 9}},
+    {"name": "the library's own next", "show": "show-member-active", "after": {"season": 1, "episode": 8}, "library": {"season": 1, "episode": 9}, "missing": null},
+    {"name": "one on disk that the library passed over shares a file", "show": "show-member-active", "after": {"season": 1, "episode": 6}, "library": {"season": 1, "episode": 8}, "missing": null},
+    {"name": "the next season, not aired", "show": "show-member-active", "after": {"season": 1, "episode": 10}, "library": null, "missing": {"season": 2, "episode": 1}},
+    {"name": "the end of the show", "show": "show-member-active", "after": {"season": 2, "episode": 1}, "library": null, "missing": null},
+    {"name": "episodes before their own next are passed over", "show": "show-member-active", "after": {"season": 1, "episode": 4}, "library": null, "missing": {"season": 1, "episode": 8}},
+    {"name": "someone outside the plan is told at the end", "show": "show-outsider", "after": {"season": 1, "episode": 10}, "library": null, "missing": {"season": 2, "episode": 1}},
+    {"name": "but not of a gap", "show": "show-outsider", "after": {"season": 1, "episode": 8}, "library": {"season": 1, "episode": 10}, "missing": null},
+    {"name": "a special has no place in the plan", "show": "show-member-active", "after": {"season": 0, "episode": 1}, "library": null, "missing": null},
+    {"name": "no plan", "show": "show-none", "after": {"season": 1, "episode": 1}, "library": null, "missing": null},
+    {"name": "no binge", "show": "show-unsupported", "after": {"season": 1, "episode": 1}, "library": null, "missing": null},
+    {"name": "on disk and not scanned yet, while the card names it", "show": "show-member-active", "after": {"season": 1, "episode": 6}, "library": {"season": 1, "episode": 8}, "landing": {"season": 1, "episode": 7}, "missing": {"season": 1, "episode": 7}},
+    {"name": "landing at the library's end", "show": "show-member-active", "after": {"season": 1, "episode": 6}, "library": null, "landing": {"season": 1, "episode": 7}, "missing": {"season": 1, "episode": 7}},
+    {"name": "at the end, one on disk that the card never named shares a file", "show": "show-member-active", "after": {"season": 1, "episode": 6}, "library": null, "missing": {"season": 1, "episode": 8}},
+    {"name": "a gap the plan is not getting does not hold up the library's next", "show": "show-member-active", "after": {"season": 1, "episode": 9}, "library": {"season": 2, "episode": 1}, "missing": null},
+    {"name": "a paused member is not told of a gap", "show": "show-member-paused", "after": {"season": 1, "episode": 8}, "library": {"season": 1, "episode": 10}, "missing": null}
+  ],
+  "errors": [
+    {"op": "start", "status": 409, "code": "plan_exists", "mode": "toast", "text": "This show already has a binge. You can join it from the show's page."},
+    {"op": "start", "status": 409, "code": "upgrading", "mode": "inline", "text": "The server is being upgraded. Try again in a few minutes."},
+    {"op": "join", "status": 409, "code": "already_starting", "mode": "inline", "text": "Your binge for this show is still being set up. Try again shortly."},
+    {"op": "accept", "status": 409, "code": "no_open_plan", "mode": "inline", "text": "The binge hasn't opened yet. Try again shortly."},
+    {"op": "join", "status": 409, "code": "no_open_plan", "mode": "toast", "text": "The binge hasn't opened yet. Try again shortly."},
+    {"op": "decline", "status": 409, "code": "not_pending", "mode": "toast", "text": "This invitation was already answered or has expired."},
+    {"op": "accept", "status": 404, "code": null, "mode": "toast", "text": "This invitation was already answered or has expired."},
+    {"op": "leave", "status": 403, "code": "not_a_member", "mode": "toast", "text": "You can't do that for this binge."},
+    {"op": "end", "status": 403, "code": null, "mode": "toast", "text": "You can't do that for this binge."},
+    {"op": "start", "status": 502, "code": "curator_unreachable", "mode": "inline", "text": "Curator can't be reached right now. Try again."},
+    {"op": "start", "status": 0, "code": null, "mode": "inline", "text": "Something went wrong. Try again."}
+  ]
+}

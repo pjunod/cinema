@@ -22,7 +22,7 @@ fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(90)
 }
 
-fn complete_output_plan() -> SoftwareAvcPumpPlan {
+pub(super) fn complete_output_plan() -> SoftwareAvcPumpPlan {
     let grid = crate::transcode::VodFrameGrid::new(24, 1).expect("canonical software grid");
     let plan = SegmentPlan {
         version: SEGPLAN_VERSION,
@@ -479,7 +479,7 @@ async fn bounded_native_indexed_s_startup_disposes_without_serving() {
         let (runtime, output) =
             produce_native_indexed_s(std::path::Path::new(&root), &delegated).await;
         drop(output);
-        let selection = select_indexed_s_for_exit(&runtime);
+        let selection = select_retained_s_for_exit(&runtime);
         assert!(matches!(
             &selection.original,
             RetainedExitOriginal::Book { .. }
@@ -689,7 +689,6 @@ async fn bounded_native_indexed_s_startup_disposes_without_serving() {
 async fn bounded_native_indexed_s_disposes_after_a_reboot() {
     use crate::adaptive_resources::runtime::finite_vod::RetainedExitOriginal;
     use crate::adaptive_resources::runtime::operations::finite_retained_exit::RetainedExitRecord;
-    use crate::resource_custody::{BootIdentity, InstallationContext};
 
     const PREVIOUS_OWNER_DIR: &str = "PLURX_TEST_INDEXED_REBOOT_PREVIOUS_OWNER_DIR";
     let delegated = std::path::PathBuf::from(
@@ -699,7 +698,7 @@ async fn bounded_native_indexed_s_disposes_after_a_reboot() {
         let (runtime, output) =
             produce_native_indexed_s(std::path::Path::new(&root), &delegated).await;
         drop(output);
-        let selection = select_indexed_s_for_exit(&runtime);
+        let selection = select_retained_s_for_exit(&runtime);
         assert!(matches!(
             &selection.original,
             RetainedExitOriginal::Book { .. }
@@ -742,6 +741,15 @@ async fn bounded_native_indexed_s_disposes_after_a_reboot() {
         "indexed output never uses the legacy directory"
     );
 
+    assert_next_boot_disposes(root.path(), &native_child).await;
+}
+
+/// Starts the next daemon on a later kernel boot over `root`, where an earlier
+/// owner retained `output`, encoded or indexed: startup removes that output
+/// and settles its custody without ever importing it for serving.
+async fn assert_next_boot_disposes(root: &std::path::Path, output: &std::path::Path) {
+    use crate::resource_custody::{BootIdentity, InstallationContext};
+
     // The next daemon runs on a later kernel boot of the same node: the same
     // node and cluster, a different known boot id. Same-boot exit proof is
     // impossible; the reboot itself ended every process of the old boot.
@@ -749,13 +757,16 @@ async fn bounded_native_indexed_s_disposes_after_a_reboot() {
         "finite-cleanup-node".into(),
         "finite-cleanup-cluster".into(),
     );
+    // The encoded fixture's earlier owner ran in this process, whose recorded
+    // identity a new daemon never repeats.
+    current.owner_id = uuid::Uuid::new_v4();
     let BootIdentity::Known { value, .. } = &mut current.os_boot else {
-        panic!("the isolated environment reports its Linux boot id");
+        panic!("Linux reports its boot id");
     };
     *value = uuid::Uuid::new_v4();
     let runtime = NodeResourceRuntime::open_with_rendition_root(
-        super::super::tests::options(root.path(), current.clone(), InstallationContext::Existing),
-        root.path().join("renditions"),
+        super::super::tests::options(root, current.clone(), InstallationContext::Existing),
+        root.join("renditions"),
     )
     .expect("startup after a reboot opens");
     assert!(
@@ -763,25 +774,25 @@ async fn bounded_native_indexed_s_disposes_after_a_reboot() {
         "output from an earlier boot is never imported for serving"
     );
     assert!(
-        !native_child.exists(),
+        !output.exists(),
         "startup removed the earlier boot's output"
     );
     assert!(
-        root.path().join("renditions").is_dir(),
+        root.join("renditions").is_dir(),
         "the configured root stays"
     );
     let accounting = runtime.accounting().unwrap();
     assert_eq!(accounting.unknown_held, 0);
     assert_eq!(accounting.used, ResourceVector::default());
     assert!(!runtime.has_unreconciled_custody());
-    assert!(!runtime.protects_output_path(&native_child));
+    assert!(!runtime.protects_output_path(output));
     runtime
         .finish_daemon_startup()
         .await
         .expect("daemon startup has nothing left to reconcile after a reboot");
     {
         let database = rusqlite::Connection::open_with_flags(
-            root.path().join("resource-custody/obligations.sqlite3"),
+            root.join("resource-custody/obligations.sqlite3"),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )
         .unwrap();
@@ -809,8 +820,8 @@ async fn bounded_native_indexed_s_disposes_after_a_reboot() {
     current.owner_id = uuid::Uuid::new_v4();
     // History validation accepts the boot-ended settlement on every reopen.
     let again = NodeResourceRuntime::open_with_rendition_root(
-        super::super::tests::options(root.path(), current, InstallationContext::Existing),
-        root.path().join("renditions"),
+        super::super::tests::options(root, current, InstallationContext::Existing),
+        root.join("renditions"),
     )
     .expect("the next startup validates the boot-ended settlement");
     again
@@ -820,8 +831,56 @@ async fn bounded_native_indexed_s_disposes_after_a_reboot() {
     assert_eq!(again.accounting().unwrap().used, ResourceVector::default());
 }
 
-#[cfg(target_arch = "x86_64")]
-fn select_indexed_s_for_exit(
+/// The encoded producer needs no delegated cgroup root, so unlike its indexed
+/// counterpart the ordinary Linux lane runs this.
+#[tokio::test]
+async fn encoded_s_disposes_after_a_reboot() {
+    use crate::adaptive_resources::runtime::finite_vod::RetainedExitOriginal;
+    use crate::adaptive_resources::runtime::operations::finite_retained_exit::RetainedExitRecord;
+
+    let fixture = OriginalOutput::produced().await;
+    assert!(fixture.output.has_encoded_process_metadata());
+    let retained = fixture
+        .owner
+        .retire_output(deadline())
+        .await
+        .expect("same encoded output holds S");
+    let OriginalOutput {
+        runtime,
+        owner,
+        preparation,
+        output,
+        root,
+        ..
+    } = fixture;
+    drop((retained, output, owner, preparation));
+    let selection = select_retained_s_for_exit(&runtime);
+    assert!(matches!(
+        &selection.original,
+        RetainedExitOriginal::Book { .. }
+    ));
+    runtime
+        .finish_retained_shutdown(&mut RetainedExitRecord::new(selection), deadline())
+        .await
+        .expect("previous owner parks the original S through checked closure");
+    Arc::try_unwrap(runtime)
+        .ok()
+        .expect("the previous owner is gone")
+        .drain()
+        .expect("previous owner's journal worker joined");
+
+    let encoded_child = root.path().join("renditions/original-finite");
+    assert!(
+        std::fs::read_dir(&encoded_child)
+            .expect("the previous owner retained the output")
+            .next()
+            .is_some(),
+        "the retained output holds published files"
+    );
+    assert_next_boot_disposes(root.path(), &encoded_child).await;
+}
+
+fn select_retained_s_for_exit(
     runtime: &NodeResourceRuntime,
 ) -> crate::adaptive_resources::runtime::finite_vod::RetainedExitSelection {
     runtime.begin_finite_shutdown_exit().unwrap();

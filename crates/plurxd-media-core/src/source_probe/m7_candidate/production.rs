@@ -27,7 +27,7 @@ use plurx_core::{
     },
     store::dv_m7_attempts::{M7CandidateIntent, M7CandidateLedger, M7CandidateReservation},
     transcode::{
-        dv_m7_receipt::M7SourceProbe,
+        dv_m7_receipt::{M7ReceiptError, M7SourceProbe},
         dv_m7_scoring::capture::{
             AuthoringFrameBinding, CaptureLayout, CaptureRole, FrameEvidence,
         },
@@ -67,6 +67,8 @@ pub(in crate::source_probe) enum PrepareError {
     Authority(&'static str),
     #[error("NP1 preparation failed: {0}")]
     Execution(String),
+    #[error("NP1 source probe: {0}")]
+    SourceProbe(M7ReceiptError),
     #[error("NP1 preparation cancelled")]
     Cancelled,
     #[error("NP1 did not land a rate-only candidate: {0:?}")]
@@ -163,7 +165,8 @@ pub(in crate::source_probe) async fn prepare_authored(
     }
 
     let scope = super::super::m7_title::candidate_scope(context, title);
-    let probe = M7SourceProbe::from_probe_json(&context.demand.probe_json).map_err(execution)?;
+    let probe = M7SourceProbe::from_probe_json(&context.demand.probe_json)
+        .map_err(PrepareError::SourceProbe)?;
     let mut ledger = context
         .fence
         .m7_candidate_slots(&probe, &scope)

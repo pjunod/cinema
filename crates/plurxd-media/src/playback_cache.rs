@@ -1006,6 +1006,12 @@ impl PlaybackCacheBudget {
         })
     }
 
+    /// The ceiling of the last inventory. For an owner's own `candidates`,
+    /// which runs inside a budget operation and so cannot start another.
+    pub fn last_known_ceiling(&self) -> u64 {
+        self.lock().ceiling
+    }
+
     pub async fn ceiling_bytes(self: &Arc<Self>) -> io::Result<u64> {
         let _operation = self.operation().await?;
         self.refresh(false).await?;

@@ -942,6 +942,7 @@ async fn hls_codec_metadata_matches_copy_and_audio_conversion() {
     file.hdr = Some("dolby_vision".into());
     file.audio_streams = vec![AudioStream {
         stream_id: None,
+        sample_entry: None,
         commentary: false,
         descriptions: false,
         profile: None,
@@ -1434,8 +1435,7 @@ async fn install_seeded_served_playlist_snapshot(
         raw,
         Some(first_segment),
         Some(last_segment),
-        session.takeover.as_ref(),
-    )
+        session.takeover.as_ref(), 0)
     .expect("seeded served playlist");
     session.publication.lock().await.served = Some(ServedPlaylistSnapshot {
         raw: Arc::from(raw),

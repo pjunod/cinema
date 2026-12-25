@@ -1,5 +1,7 @@
 //! Atomic write-ahead transitions and strict full-accounting reconstruction.
 mod assets;
+#[cfg(any(target_os = "linux", test))]
+pub(in crate::resource_custody) mod container_exit;
 mod direct_exit;
 mod inventory;
 mod live_typed_settlement;
@@ -1009,11 +1011,37 @@ pub(super) fn fingerprint(command: &Command) -> Result<String, CustodyError> {
             }
         }),
     };
-    let bytes = serde_json::to_vec(&value).map_err(|_| codec::invalid())?;
+    request_digest(&value)
+}
+
+fn request_digest(request: &serde_json::Value) -> Result<String, CustodyError> {
+    let bytes = serde_json::to_vec(request).map_err(|_| codec::invalid())?;
     if bytes.len() > 1024 * 1024 {
         return Err(codec::invalid());
     }
     Ok(hex::encode(Sha256::digest(bytes)))
+}
+
+/// The append-only row of one operation, in the transaction of its effects.
+fn insert_operation(
+    tx: &Transaction<'_>,
+    operation: Uuid,
+    fingerprint: &str,
+    result: &DiskResult,
+) -> Result<(), CustodyError> {
+    tx.execute(
+        "INSERT INTO operations VALUES(?1,?2,?3)",
+        params![
+            operation.as_bytes(),
+            codec::encode(&fingerprint)?,
+            codec::encode(result)?
+        ],
+    )?;
+    let schema_version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if schema_version >= 6 {
+        membership::insert(tx, operation, result)?;
+    }
+    Ok(())
 }
 
 fn next_sequence(tx: &Transaction<'_>) -> Result<i64, CustodyError> {
@@ -1147,18 +1175,7 @@ pub(super) fn execute(
                 recovery_r::adopt(&tx, &storage.witness, owner, operation.id, proof)?
             }
         };
-        tx.execute(
-            "INSERT INTO operations VALUES(?1,?2,?3)",
-            params![
-                operation.id.as_bytes(),
-                codec::encode(&fingerprint)?,
-                codec::encode(&result)?
-            ],
-        )?;
-        let schema_version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if schema_version >= 6 {
-            membership::insert(&tx, operation.id, &result)?;
-        }
+        insert_operation(&tx, operation.id, &fingerprint, &result)?;
         result
     };
     // Errors before COMMIT are a rollback (Transaction's drop performs it).

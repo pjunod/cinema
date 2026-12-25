@@ -11,12 +11,20 @@ use crate::adaptive_resources::runtime::copy_vod::{
     CopyCleanupCustody, CopyCleanupHoldDiagnostic, CopyCleanupHoldReason, CopyCloseClaim,
     CopyPipeCommand,
 };
+use crate::adaptive_resources::runtime::operations::bootstrap::RollingSegmentSlot;
 use std::process::Stdio;
 #[cfg(all(test, feature = "fixtures"))]
 #[path = "copy_vod/stage_fixture.rs"]
 mod stage_fixture;
 #[cfg(all(test, feature = "fixtures"))]
 pub(in crate::adaptive_resources::runtime) use stage_fixture::CopyStartFixtureStage;
+#[cfg(all(
+    test,
+    feature = "fixtures",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[path = "copy_vod/container_restart_tests.rs"]
+mod container_restart_tests;
 #[cfg(all(test, feature = "fixtures"))]
 #[path = "copy_vod/physical_tests.rs"]
 mod physical_tests;
@@ -256,6 +264,34 @@ impl NodeResourceRuntime {
         waiter.wait(deadline).await.map_err(Into::into)
     }
 
+    /// Read the original root's exit status, if it has one, for actor
+    /// classification only. The original join still waits for and settles it.
+    #[cfg(target_os = "linux")]
+    pub(in crate::adaptive_resources::runtime) async fn peek_copy_root_exit(
+        &self,
+        owner: &OwnedPreparation,
+        index: usize,
+    ) -> Result<Option<std::process::ExitStatus>, OperationError> {
+        self.validate_preparation(owner)?;
+        let bundle = owner.state.lock().await;
+        let role = bundle.roles.get(index).ok_or(OperationError::State)?;
+        let copy = role.copy_vod.as_ref().ok_or(OperationError::State)?;
+        if role.refunded || !copy.entered {
+            return Err(OperationError::State);
+        }
+        let root = role
+            .roots
+            .get(&copy.root_member)
+            .copied()
+            .ok_or(OperationError::State)?;
+        role.graph
+            .as_ref()
+            .ok_or(OperationError::State)?
+            .peek_root_exit(root)
+            .await
+            .map_err(Into::into)
+    }
+
     pub(in crate::adaptive_resources::runtime) async fn validate_copy_sources(
         &self,
         owner: &OwnedPreparation,
@@ -361,6 +397,28 @@ impl NodeResourceRuntime {
         Ok(())
     }
 
+    /// Wait for the operation that made `copy_segment_slot_ready` answer
+    /// `Busy`, settling it when its client has gone: nobody else would, and
+    /// the producer would sit behind it until its progress deadline. False
+    /// means this asset's slot is not what holds the producer.
+    pub(in crate::adaptive_resources::runtime) async fn settle_copy_segment_slot(
+        &self,
+        owner: &OwnedPreparation,
+        index: usize,
+        member: Uuid,
+        deadline: Instant,
+    ) -> Result<bool, OperationError> {
+        self.validate_preparation(owner)?;
+        let bundle = owner.state.lock().await;
+        let role = bundle.roles.get(index).ok_or(OperationError::State)?;
+        let Some(progress) = super::bootstrap::io_slot_held(role, member) else {
+            return Ok(false);
+        };
+        self.wait_for_io_slot(bundle, index, member, progress, deadline)
+            .await?;
+        Ok(true)
+    }
+
     /// Read-only candidate check. The durable queue repeats its checks under
     /// this same bundle lock; this predicate never grants native entry.
     pub(in crate::adaptive_resources::runtime) async fn copy_segment_slot_ready(
@@ -369,7 +427,7 @@ impl NodeResourceRuntime {
         index: usize,
         member: Uuid,
         bytes: u64,
-    ) -> Result<bool, OperationError> {
+    ) -> Result<RollingSegmentSlot, OperationError> {
         self.validate_preparation(owner)?;
         let bundle = owner.state.lock().await;
         let role = bundle.roles.get(index).ok_or(OperationError::State)?;
@@ -390,39 +448,22 @@ impl NodeResourceRuntime {
             return Err(OperationError::State);
         }
         if role.transition.is_some() {
-            return Ok(false);
+            return Ok(RollingSegmentSlot::Busy);
         }
-        let ready = role
+        let slot = role
             .bootstrap
             .get(&member)
             .ok_or(OperationError::State)?
             .rolling_segment_slot_ready(bytes)?;
-        #[cfg(all(test, feature = "fixtures"))]
-        let full_file_window = role.typed_members.as_ref().is_some_and(|plans| {
-            plans.iter().any(|plan| match plan {
-                v2::MemberPlan::ScratchAssetsV3 { slot, plan }
-                    if slot.member_id.uuid() == member =>
-                {
-                    role.bootstrap
-                        .get(&member)
-                        .and_then(|b| b.fold())
-                        .is_some_and(|fold| {
-                            fold.state().asset.totals.resident_file_objects
-                                >= plan.limits.resident_file_objects
-                        })
-                }
-                _ => false,
-            })
-        });
         drop(bundle);
         #[cfg(all(test, feature = "fixtures"))]
-        if !ready && full_file_window {
+        if slot == RollingSegmentSlot::WindowFull {
             // The original sink registered progress.notified BEFORE this
             // actual fold preflight. No fabricated window counter or task.
             self.fixture_copy_stage(CopyStartFixtureStage::OutputWindowFull)
                 .await;
         }
-        Ok(ready)
+        Ok(slot)
     }
 
     pub(in crate::adaptive_resources::runtime) fn mark_copy_admission_failed(

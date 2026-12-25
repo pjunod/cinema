@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+use super::test_support::adaptive_prepare_fixture;
 pub(super) use super::test_support::valid_start_request;
 use super::*;
 use std::convert::Infallible;
@@ -318,67 +320,6 @@ async fn takeover_clock_guard_skips_routes_owned_by_an_unobserved_learner() {
     .await
     .expect("an off switch is an answer, not an error");
     assert!(scanned.is_none());
-}
-
-#[cfg(target_os = "linux")]
-fn adaptive_prepare_fixture(worker_node_id: String) -> AdaptiveAttemptPrepareV1 {
-    use plurx_core::store::adaptive_resource_attempts::{
-        AttemptClaim, AttemptKey, MutationContext, RequestBinding, RequestKey,
-    };
-    let mut recipe = valid_start_request();
-    let request_key = RequestKey {
-        request_id: uuid::Uuid::new_v4().to_string(),
-        request_incarnation_id: uuid::Uuid::new_v4(),
-    };
-    let intent_digest = recipe
-        .adaptive_root_intent_digest(request_key.request_incarnation_id)
-        .expect("legacy root intent");
-    let claim = AttemptClaim {
-        context: MutationContext {
-            operation_id: uuid::Uuid::new_v4(),
-            expected_request_sequence: 0,
-            expected_attempt_sequence: 0,
-            now_ms: unix_ms(),
-        },
-        binding: RequestBinding {
-            version: 1,
-            key: request_key.clone(),
-            principal: recipe.principal.clone(),
-            request_fingerprint: "a".repeat(64),
-            playback_id: recipe.request.playback_id.clone(),
-            recovery_epoch: uuid::Uuid::new_v4(),
-            planning_generation: 1,
-            planning_source_digest: "b".repeat(64),
-            source_scope: None,
-            settings_digest: "c".repeat(64),
-            intent_digest,
-            original_deadline_ms: unix_ms().saturating_add(60_000),
-            expected_predecessor_incarnation_id: None,
-            expected_predecessor_owner_epoch: None,
-            expected_desired_revision: None,
-        },
-        key: AttemptKey {
-            request: request_key,
-            attempt_id: uuid::Uuid::new_v4(),
-            route_incarnation_id: uuid::Uuid::parse_str(&recipe.incarnation_id).expect("route"),
-            session_id: uuid::Uuid::new_v4(),
-            worker_node_id,
-            owner_epoch: 1,
-            ordinal: 1,
-        },
-        worker_instance_id: uuid::Uuid::new_v4(),
-        serving_generation: 0,
-        domains: vec!["processing:test-node".into()],
-    };
-    claim
-        .validate()
-        .expect("well-formed control claim; not a native permit");
-    AdaptiveAttemptPrepareV1 {
-        purpose: AdaptivePreparePurpose::Create,
-        version: ADAPTIVE_ATTEMPT_VERSION,
-        claim,
-        recipe,
-    }
 }
 
 #[cfg(target_os = "linux")]

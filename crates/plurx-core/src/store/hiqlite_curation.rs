@@ -2,8 +2,9 @@
 //! backend. The statements are `curation_sql`'s, shared with SQLite.
 //!
 //! Reads are local replica reads (`query_map`): curation is a person's own
-//! taste, the write path already holds a read-your-writes floor for the
-//! tables it touched, and Home must not cost a quorum round trip per row.
+//! taste, and Home must not cost a quorum round trip per row. The reads that
+//! follow a person's own change still have to show it, so every write here
+//! goes through [`HiqliteAuthStore::curation_applied`] before it is answered.
 
 use async_trait::async_trait;
 use hiqlite::macros::params;
@@ -13,8 +14,8 @@ use super::curation_sql::{self as q, Arg};
 use super::hiqlite::{database_error, HiqliteAuthStore};
 use super::CurationStore;
 use crate::curation::{
-    Grant, HomeLayout, IdPage, NewTag, RowSpec, RuleQuery, SavedRow, Suggestion, SuggestionPage,
-    Tag, TagEdit, TagSource,
+    Grant, HomeLayout, IdPage, NewTag, RowRewrite, RowSpec, RuleQuery, SavedRow, Suggestion,
+    SuggestionPage, Tag, TagEdit, TagSource,
 };
 use crate::error::StoreError;
 
@@ -57,14 +58,6 @@ impl From<&mut Row<'_>> for SavedRowRow {
                     updated_at_ms: row.get("updated_at_ms"),
                 }),
         )
-    }
-}
-
-struct IdRow(i64);
-
-impl From<&mut Row<'_>> for IdRow {
-    fn from(row: &mut Row<'_>) -> Self {
-        Self(row.get("id"))
     }
 }
 
@@ -145,34 +138,15 @@ fn settled(results: Vec<Result<usize, hiqlite::Error>>) -> Result<Vec<usize>, St
 }
 
 impl HiqliteAuthStore {
-    async fn curation_tag_by_id(
-        &self,
-        method: &'static str,
-        id: i64,
-    ) -> Result<Option<Tag>, StoreError> {
-        Ok(self
-            .client()
-            .query_map::<TagRow, _>(method, q::TAG_BY_ID, params!(id))
-            .await
-            .map_err(database_error)?
-            .into_iter()
-            .next()
-            .map(|row| row.0))
-    }
-
-    async fn curation_row_by_id(
-        &self,
-        method: &'static str,
-        id: i64,
-    ) -> Result<Option<SavedRow>, StoreError> {
-        Ok(self
-            .client()
-            .query_map::<SavedRowRow, _>(method, q::ROW_BY_ID, params!(id))
-            .await
-            .map_err(database_error)?
-            .into_iter()
-            .next()
-            .and_then(|row| row.0))
+    /// Hold a committed curation write's answer until this node's replica has
+    /// applied it: the client's next request here is a local read of what it
+    /// just changed. A follower commits through the leader and applies a
+    /// little later. The write is already durable, so a replica that does not
+    /// catch up in time is logged and the write still answers.
+    async fn curation_applied(&self, method: &'static str) {
+        if let Err(error) = self.client().catch_up_local_replica(method).await {
+            tracing::warn!(method, %error, "curation write answered before this replica applied it");
+        }
     }
 }
 
@@ -216,6 +190,7 @@ impl CurationStore for HiqliteAuthStore {
                 .await
                 .map_err(database_error)?;
         }
+        self.curation_applied("set_user_grant").await;
         Ok(())
     }
 
@@ -231,13 +206,20 @@ impl CurationStore for HiqliteAuthStore {
     }
 
     async fn curation_tag(&self, id: i64) -> Result<Option<Tag>, StoreError> {
-        self.curation_tag_by_id("curation_tag", id).await
+        Ok(self
+            .client()
+            .query_map::<TagRow, _>("curation_tag", q::TAG_BY_ID, params!(id))
+            .await
+            .map_err(database_error)?
+            .into_iter()
+            .next()
+            .map(|row| row.0))
     }
 
     async fn create_tag(&self, tag: &NewTag, at_ms: i64) -> Result<Option<Tag>, StoreError> {
         let returned = self
             .client()
-            .execute_returning_map::<_, IdRow>(
+            .execute_returning_map::<_, TagRow>(
                 "create_tag",
                 q::INSERT_TAG,
                 params!(
@@ -254,14 +236,16 @@ impl CurationStore for HiqliteAuthStore {
         let Some(row) = returned.into_iter().next() else {
             return Ok(None);
         };
-        let id = row.map_err(database_error)?.0;
-        self.curation_tag_by_id("create_tag", id).await
+        let tag = row.map_err(database_error)?.0;
+        self.curation_applied("create_tag").await;
+        Ok(Some(tag))
     }
 
     async fn update_tag(&self, id: i64, edit: &TagEdit) -> Result<Option<Tag>, StoreError> {
         let terms = edit.suggest_terms.as_ref().map(encode).transpose()?;
-        self.client()
-            .execute(
+        let returned = self
+            .client()
+            .execute_returning_map::<_, TagRow>(
                 "update_tag",
                 q::UPDATE_TAG,
                 params!(
@@ -276,31 +260,50 @@ impl CurationStore for HiqliteAuthStore {
             )
             .await
             .map_err(database_error)?;
-        self.curation_tag_by_id("update_tag", id).await
+        let tag = returned
+            .into_iter()
+            .next()
+            .transpose()
+            .map_err(database_error)?
+            .map(|row| row.0);
+        self.curation_applied("update_tag").await;
+        Ok(tag)
     }
 
     async fn delete_tag(&self, id: i64) -> Result<bool, StoreError> {
-        Ok(self
+        let changed = self
             .client()
             .execute("delete_tag", q::DELETE_TAG, params!(id))
             .await
-            .map_err(database_error)?
-            > 0)
+            .map_err(database_error)?;
+        self.curation_applied("delete_tag").await;
+        Ok(changed > 0)
     }
 
-    async fn merge_tags(&self, from: i64, into: i64) -> Result<bool, StoreError> {
-        let results = self
-            .client()
-            .txn(
-                "merge_tags",
-                [
-                    (q::MERGE_MEMBERS, params!(into, from)),
-                    (q::MERGE_REJECTIONS, params!(into, from)),
-                    (q::DELETE_TAG, params!(from)),
-                ],
-            )
-            .await?;
-        Ok(settled(results)?.last().copied().unwrap_or(0) > 0)
+    async fn merge_tags(
+        &self,
+        from: i64,
+        into: i64,
+        rows: &[RowRewrite],
+        at_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let mut statements = Vec::with_capacity(rows.len() + 3);
+        for row in rows {
+            statements.push(match &row.spec {
+                Some(spec) => (
+                    q::UPDATE_ROW,
+                    params!(row.title.clone(), encode(spec)?, at_ms, row.id),
+                ),
+                None => (q::DELETE_ROW, params!(row.id)),
+            });
+        }
+        statements.push((q::MERGE_MEMBERS, params!(into, from)));
+        statements.push((q::MERGE_REJECTIONS, params!(into, from)));
+        statements.push((q::DELETE_TAG, params!(from)));
+        let results = self.client().txn("merge_tags", statements).await?;
+        let changed = settled(results)?;
+        self.curation_applied("merge_tags").await;
+        Ok(changed.last().copied().unwrap_or(0) > 0)
     }
 
     async fn item_tag_ids(&self, viewer: i64, item_id: i64) -> Result<Vec<i64>, StoreError> {
@@ -337,6 +340,36 @@ impl CurationStore for HiqliteAuthStore {
             )
             .await?;
         settled(results)?;
+        self.curation_applied("set_tag_members").await;
+        Ok(())
+    }
+
+    async fn set_item_tags(
+        &self,
+        item_id: i64,
+        add: &[i64],
+        remove: &[i64],
+        by: i64,
+        source: TagSource,
+        at_ms: i64,
+    ) -> Result<(), StoreError> {
+        if add.is_empty() && remove.is_empty() {
+            return Ok(());
+        }
+        let item = ids_json(&[item_id]);
+        let mut statements = Vec::with_capacity(add.len() + remove.len());
+        for tag_id in remove {
+            statements.push((q::REMOVE_MEMBERS, params!(*tag_id, item.clone())));
+        }
+        for tag_id in add {
+            statements.push((
+                q::ADD_MEMBERS,
+                params!(*tag_id, by, at_ms, source.as_str(), item.clone()),
+            ));
+        }
+        let results = self.client().txn("set_item_tags", statements).await?;
+        settled(results)?;
+        self.curation_applied("set_item_tags").await;
         Ok(())
     }
 
@@ -421,6 +454,7 @@ impl CurationStore for HiqliteAuthStore {
             )
             .await?;
         settled(results)?;
+        self.curation_applied("set_suggestion_rejections").await;
         Ok(())
     }
 
@@ -456,7 +490,14 @@ impl CurationStore for HiqliteAuthStore {
     }
 
     async fn curation_row(&self, id: i64) -> Result<Option<SavedRow>, StoreError> {
-        self.curation_row_by_id("curation_row", id).await
+        Ok(self
+            .client()
+            .query_map::<SavedRowRow, _>("curation_row", q::ROW_BY_ID, params!(id))
+            .await
+            .map_err(database_error)?
+            .into_iter()
+            .next()
+            .and_then(|row| row.0))
     }
 
     async fn rows_naming_tag(&self, tag_id: i64) -> Result<Vec<SavedRow>, StoreError> {
@@ -480,22 +521,22 @@ impl CurationStore for HiqliteAuthStore {
     ) -> Result<SavedRow, StoreError> {
         let returned = self
             .client()
-            .execute_returning_map::<_, IdRow>(
+            .execute_returning_map::<_, SavedRowRow>(
                 "create_row",
                 q::INSERT_ROW,
                 params!(owner_user_id, title.to_owned(), encode(spec)?, by, at_ms),
             )
             .await
             .map_err(database_error)?;
-        let id = returned
+        let row = returned
             .into_iter()
             .next()
             .ok_or_else(|| StoreError::Database("row insert returned nothing".into()))?
             .map_err(database_error)?
-            .0;
-        self.curation_row_by_id("create_row", id)
-            .await?
-            .ok_or_else(|| StoreError::Database("created row vanished".into()))
+            .0
+            .ok_or_else(|| StoreError::Database("created row unreadable".into()))?;
+        self.curation_applied("create_row").await;
+        Ok(row)
     }
 
     async fn update_row(
@@ -505,7 +546,7 @@ impl CurationStore for HiqliteAuthStore {
         spec: &RowSpec,
         at_ms: i64,
     ) -> Result<bool, StoreError> {
-        Ok(self
+        let changed = self
             .client()
             .execute(
                 "update_row",
@@ -513,17 +554,19 @@ impl CurationStore for HiqliteAuthStore {
                 params!(title.to_owned(), encode(spec)?, at_ms, id),
             )
             .await
-            .map_err(database_error)?
-            > 0)
+            .map_err(database_error)?;
+        self.curation_applied("update_row").await;
+        Ok(changed > 0)
     }
 
     async fn delete_row(&self, id: i64) -> Result<bool, StoreError> {
-        Ok(self
+        let changed = self
             .client()
             .execute("delete_row", q::DELETE_ROW, params!(id))
             .await
-            .map_err(database_error)?
-            > 0)
+            .map_err(database_error)?;
+        self.curation_applied("delete_row").await;
+        Ok(changed > 0)
     }
 
     async fn home_layout(&self, user_id: i64) -> Result<Option<HomeLayout>, StoreError> {
@@ -561,6 +604,7 @@ impl CurationStore for HiqliteAuthStore {
                     .map_err(database_error)?;
             }
         }
+        self.curation_applied("put_home_layout").await;
         Ok(())
     }
 }

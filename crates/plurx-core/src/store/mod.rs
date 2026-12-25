@@ -23,6 +23,7 @@ pub mod fragment_index_fresh;
 pub mod hdr10plus_authored;
 pub mod hdr10plus_generated;
 pub mod playback_device_caps;
+pub mod title_logos;
 pub use playback_device_caps::PlaybackDeviceCaps;
 pub mod playback_input_keys;
 pub use copy_index_v3::{
@@ -77,8 +78,13 @@ mod hiqlite_sharing;
 pub use classification::ClassificationStore;
 mod tmdb_match;
 pub use tmdb_match::TmdbMatchChange;
+mod audio_sample_entry_backfill;
 mod downloaded_subtitles;
 mod dv_conversion;
+pub use audio_sample_entry_backfill::{
+    audio_sample_entry_backfill_page, AudioSampleEntryBackfillCursor, AudioSampleEntryBackfillPage,
+    AudioSampleEntryBackfillPort,
+};
 mod field_order_backfill;
 pub use field_order_backfill::{
     field_order_backfill_page, FieldOrderBackfillPage, FieldOrderBackfillPort,
@@ -107,9 +113,12 @@ pub use downloaded_subtitles::{
 pub use file_grants::{FileGrant, FileGrantStore, NewFileGrant, FILE_GRANTS_SCHEMA};
 pub mod access_tokens;
 pub use access_tokens::AccessTokenStore;
+pub mod binge;
+pub use binge::BingeStore;
 pub(crate) mod analysis_history_sweep;
 pub(crate) mod apply_indexes;
 mod background_job_dispatch;
+mod background_job_maintenance_indexes;
 mod background_job_waiter_indexes;
 pub mod delegation;
 #[cfg(feature = "hiqlite-store")]
@@ -177,6 +186,9 @@ mod sqlite;
 mod telemetry;
 mod timeline_annotations;
 
+// Only the replicated (hiqlite-store) install plans an object set.
+#[cfg_attr(not(feature = "hiqlite-store"), allow(dead_code))]
+pub(crate) mod object_set;
 pub(crate) mod offload;
 mod publication;
 mod scan_identity_repair;
@@ -345,6 +357,7 @@ mod subtitle_text_translation_schema;
 mod subtitle_translation_indexes;
 mod subtitle_translation_schema;
 mod subtitle_translation_tracks;
+pub(crate) mod watch_signal;
 pub mod watched_drain;
 
 #[cfg(feature = "hiqlite-contract-tests")]
@@ -1550,6 +1563,8 @@ pub struct ArtworkInventoryItem {
     pub id: i64,
     pub poster_path: Option<String>,
     pub backdrop_path: Option<String>,
+    /// The title's artwork logo, from [`title_logos`].
+    pub logo_path: Option<String>,
 }
 
 /// One stored-probe row eligible for the sample-entry backfill.
@@ -1576,6 +1591,22 @@ pub struct DvPacketSampleCandidate {
     pub mtime: i64,
     pub scanned_at: i64,
     pub probe_json: String,
+}
+
+/// One probed row as the audio sample-entry backfill reads it: the stored
+/// probe document and the audio streams the scan that stored it wrote.
+///
+/// The source identity, the probe snapshot and the audio document itself all
+/// fence the update, so a concurrent rescan, a replacement, or any other
+/// writer of the audio column cannot be overwritten from an older read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredAudioStreams {
+    pub id: i64,
+    pub path: String,
+    pub size: i64,
+    pub mtime: i64,
+    pub probe_json: String,
+    pub audio_streams: String,
 }
 
 /// One exact stored-probe snapshot eligible for the field-order backfill.
@@ -2191,6 +2222,13 @@ pub(crate) fn live_engines_param(live: Option<&LiveAnalysisEngines>) -> Option<S
     live.map(|live| serde_json::to_string(&live.digests()).unwrap_or_else(|_| "[]".to_owned()))
 }
 
+/// The JSON-object parameter both backends bind where a rule asks what a
+/// request's own target runs: node id to digest, or NULL when the inventory
+/// is unknown.
+pub(crate) fn live_engine_targets_param(live: Option<&LiveAnalysisEngines>) -> Option<String> {
+    live.map(|live| serde_json::to_string(&live.engines).unwrap_or_else(|_| "{}".to_owned()))
+}
+
 /// Shared SQL for the pre-worker request half of [`AnalysisQueueHealth`] and
 /// the failed-by-code breakdown. `{now}` is Unix seconds and `{live}` the
 /// nullable JSON array of live engine digests; each backend substitutes its
@@ -2393,6 +2431,15 @@ pub mod keys {
     /// Startup is always advisory because this replicated key is unreadable
     /// until the store is open.
     pub const CLUSTER_CLOCK_GUARD_ENFORCED: &str = "cluster.clock_guard_enforced";
+    /// Whether Plex-family clients see each cluster node instead of the one
+    /// server they form. Read with `stored_switch(.., false)`, so missing is
+    /// off: every member presents the cluster id. A server outside a cluster
+    /// presents its own id either way.
+    pub const CLUSTER_PRESENT_NODES: &str = "cluster.present_nodes";
+    /// The one address people use for the web app, as a canonical http(s)
+    /// origin. Missing or empty means there is none. It names an address; a
+    /// shared name or a proxy makes it resolve.
+    pub const CLUSTER_PUBLIC_URL: &str = "cluster.public_url";
     /// Stable unique id for this logical server. Generated on first startup,
     /// immutable thereafter; in a cluster it identifies the *cluster*, not a
     /// node (REQ-HA-5: one logical identity).
@@ -2442,6 +2489,15 @@ pub mod keys {
     /// from the URL/key pair, because reading Curator's calendar and sending
     /// it your household's viewing history are very different consents.
     pub const MONARR_WATCHED_SYNC: &str = "monarr.watched_sync";
+    /// Rises by one, in the same transaction, every time
+    /// [`MONARR_WATCHED_SYNC`] changes value (absent is 0). It is part of
+    /// every binge `holder_ref`, so a holder's ref rotates with the setting
+    /// and cannot be tied to the same person's named events after it.
+    pub const BINGE_WATCH_SYNC_EPOCH: &str = "binge.watch_sync_epoch";
+    /// The binge `holder_ref` HMAC key: 32 random bytes, hex, generated once
+    /// by whichever node needs it first and replicated. Never logged, never
+    /// in SQL text, never sent.
+    pub const BINGE_HOLDER_KEY: &str = "binge.holder_key";
     /// Preferred default audio language (ISO 639 code, e.g. "eng").
     pub const AUDIO_LANG: &str = "playback.audio_lang";
     /// Preferred default subtitle language (ISO 639 code, e.g. "eng").
@@ -2603,6 +2659,10 @@ pub mod keys {
     /// Make a chapter thumbnail on request and keep it in the runtime
     /// cache. On by default; off answers the route 404 and extracts nothing.
     pub const CHAPTER_THUMBNAILS: &str = "playback.chapter_thumbnails";
+    /// Make scrub preview sets while the node is idle and show them on seek
+    /// bars. On by default; off makes none and the manifest says there are
+    /// none.
+    pub const SCRUB_PREVIEWS: &str = "playback.scrub_previews";
     /// VOD availability kill switch. Absent/on accepts immutable VOD session
     /// creation; `0` refuses it. It never selects the removed live HLS path.
     pub const VOD_PRESENTATION: &str = "playback.vod_presentation";
@@ -2827,6 +2887,14 @@ pub mod keys {
     pub const JOB_FIELD_ORDER_BACKFILL_DONE: &str = "jobs.field_order_backfilled_v2";
     /// Node-local strictly-after cursor for the field-order backfill.
     pub const JOB_FIELD_ORDER_BACKFILL_CURSOR: &str = "jobs.field_order_backfill_v2_cursor";
+    /// Set after the bounded stored-probe walk has given every probed
+    /// ISO-BMFF audio stream the sample-entry label its retained document
+    /// carries (`AudioStream::sample_entry`). The scanner writes the label
+    /// for new and changed files; this covers an unchanged library.
+    pub const JOB_AUDIO_SAMPLE_ENTRY_BACKFILL_DONE: &str = "jobs.audio_sample_entry_backfilled";
+    /// Node-local strictly-after cursor for the audio sample-entry backfill.
+    pub const JOB_AUDIO_SAMPLE_ENTRY_BACKFILL_CURSOR: &str =
+        "jobs.audio_sample_entry_backfill_cursor";
     pub const JOB_LUMINANCE_BACKFILL_DONE: &str = "jobs.luminance_backfilled";
     pub const JOB_LUMINANCE_BACKFILL_CURSOR: &str = "jobs.luminance_backfill_cursor";
     /// Set after every HDR row the stored-document backfill left `none` has
@@ -3782,8 +3850,8 @@ pub trait MediaStore: Send + Sync + 'static {
     /// Every item that names at least one materialized artwork file.
     ///
     /// Cluster voters use this as a reconciliation inventory: item rows are
-    /// replicated, while the bytes named by `poster_path` and `backdrop_path`
-    /// remain node-local. This intentionally returns a narrow local projection
+    /// replicated, while the bytes named by `poster_path`, `backdrop_path` and
+    /// the title logo remain node-local. This intentionally returns a narrow local projection
     /// so a periodic node-local pass does not rendezvous at the leader or move
     /// complete catalogue rows.
     async fn items_with_artwork(&self) -> Result<Vec<ArtworkInventoryItem>, StoreError>;
@@ -3792,7 +3860,7 @@ pub trait MediaStore: Send + Sync + 'static {
         &self,
         after_item_id: i64,
         limit: i64,
-    ) -> Result<Vec<Item>, StoreError>;
+    ) -> Result<Vec<ArtworkInventoryItem>, StoreError>;
     /// Exact authority check immediately before orphan quarantine/removal.
     async fn artwork_filename_is_referenced(&self, filename: &str) -> Result<bool, StoreError>;
     /// Bounded batch authority snapshot for orphan prefiltering.
@@ -3800,6 +3868,26 @@ pub trait MediaStore: Send + Sync + 'static {
         &self,
         filenames: &[String],
     ) -> Result<Vec<String>, StoreError>;
+    /// The artwork file of a movie or show's own logo, for its current TMDB
+    /// id. `None` when it has none or has not been asked about.
+    async fn title_logo(&self, item_id: i64) -> Result<Option<String>, StoreError>;
+    /// Matched titles whose logo TMDB has not been asked for, newest first,
+    /// then those due to be asked again at `now`.
+    async fn title_logo_candidates(
+        &self,
+        now: i64,
+        limit: i64,
+    ) -> Result<Vec<title_logos::TitleLogoCandidate>, StoreError>;
+    /// Record what TMDB answered, only while the item still has the
+    /// candidate's TMDB id. Answers whether it was written.
+    async fn put_title_logo(
+        &self,
+        candidate: &title_logos::TitleLogoCandidate,
+        outcome: &title_logos::TitleLogoOutcome,
+        now: i64,
+    ) -> Result<bool, StoreError>;
+    /// Forget a logo whose file no node holds, so it is fetched again.
+    async fn forget_title_logo(&self, item_id: i64, filename: &str) -> Result<bool, StoreError>;
     /// One page of a library's grid, optionally narrowed to a single genre.
     ///
     /// The genre is matched against the item's stored list (migration v13),
@@ -4109,6 +4197,23 @@ pub trait MediaStore: Send + Sync + 'static {
         candidate: &MissingFieldOrder,
         field_order: &str,
     ) -> Result<bool, StoreError>;
+    /// Probed ISO-BMFF rows whose stored audio document carries no
+    /// `sample_entry` yet, strictly after `after_id` in ascending id order,
+    /// for the bounded audio sample-entry backfill. A labelled row leaves the
+    /// list, so walking it again is cheap; a row whose saved probe has no
+    /// usable tag stays in it, and the page steps over it by id.
+    async fn files_with_stored_audio_streams(
+        &self,
+        after_id: i64,
+        limit: i64,
+    ) -> Result<Vec<StoredAudioStreams>, StoreError>;
+    /// Replace the audio stream document only while the row is still the
+    /// exact source, probe snapshot and audio document returned above.
+    async fn set_file_audio_streams(
+        &self,
+        candidate: &StoredAudioStreams,
+        audio_streams: &str,
+    ) -> Result<bool, StoreError>;
     /// HDR rows whose additive luminance columns have not been classified.
     /// The same identity projection as the codec-tag backfill keeps the
     /// subsequent write fenced to this exact stored probe snapshot.
@@ -4315,8 +4420,8 @@ pub trait MediaStore: Send + Sync + 'static {
     ///
     /// Monotonic for one revision: an `inconclusive` record is refused (and
     /// the answer is `false`) over a record for the same revision, size and
-    /// mtime that is conclusive, or inconclusive after at least as many
-    /// index attempts. Census runs on two nodes are not serialised, so a
+    /// mtime that is conclusive, or inconclusive from a newer reader or from
+    /// the same reader after at least as many index attempts. Census runs on two nodes are not serialised, so a
     /// start that stalled must not undo another node's verdict.
     async fn merge_file_probe_hevc_parameter_sets(
         &self,
@@ -4362,6 +4467,13 @@ pub trait MediaStore: Send + Sync + 'static {
     async fn files_missing_audio_equivalence(
         &self,
         after_id: i64,
+        limit: i64,
+    ) -> Result<Vec<MediaFile>, StoreError>;
+    /// One page of probed video files with a known duration, newest id first:
+    /// what the scrub preview sweep walks. `before_id` is exclusive.
+    async fn video_files_before(
+        &self,
+        before_id: i64,
         limit: i64,
     ) -> Result<Vec<MediaFile>, StoreError>;
     /// One page, by id, of Dolby Vision HEVC sources (the title-scan
@@ -4867,10 +4979,16 @@ pub trait CurationStore: Send + Sync + 'static {
     ) -> Result<Option<crate::curation::Tag>, StoreError>;
     /// Deletes the tag with its memberships and rejections.
     async fn delete_tag(&self, id: i64) -> Result<bool, StoreError>;
-    /// Moves `from`'s memberships and rejections onto `into`, then deletes
-    /// `from`, in one transaction. Rows that named `from` are rewritten by
-    /// the caller.
-    async fn merge_tags(&self, from: i64, into: i64) -> Result<bool, StoreError>;
+    /// Applies `rows` (the rows that named `from`, rewritten by the caller),
+    /// moves `from`'s memberships and rejections onto `into`, then deletes
+    /// `from`, in one transaction.
+    async fn merge_tags(
+        &self,
+        from: i64,
+        into: i64,
+        rows: &[crate::curation::RowRewrite],
+        at_ms: i64,
+    ) -> Result<bool, StoreError>;
     /// The viewer-visible tags on one item, ascending.
     async fn item_tag_ids(&self, viewer: i64, item_id: i64) -> Result<Vec<i64>, StoreError>;
     /// Remove then add memberships of one tag, in one transaction. Items that
@@ -4878,6 +4996,16 @@ pub trait CurationStore: Send + Sync + 'static {
     async fn set_tag_members(
         &self,
         tag_id: i64,
+        add: &[i64],
+        remove: &[i64],
+        by: i64,
+        source: crate::curation::TagSource,
+        at_ms: i64,
+    ) -> Result<(), StoreError>;
+    /// Take tags off one item and put others on it, in one transaction.
+    async fn set_item_tags(
+        &self,
+        item_id: i64,
         add: &[i64],
         remove: &[i64],
         by: i64,
@@ -5076,6 +5204,23 @@ pub struct OutboxEntry {
     /// Lease deadline for the worker that fetched this row. A stale worker's
     /// settlement is ignored after another voter reclaims the delivery.
     pub claim_until: i64,
+    /// The local user a watch signal is about (`None` for a row written
+    /// before signals carried one, a `holder`, which keeps its person in a
+    /// column only the claim and the user-delete cleanup read, or a
+    /// detached `binge_leave`). The drain adds the user's wire id from it
+    /// when the body has none yet.
+    pub user_ref: Option<i64>,
+    /// A row about a show with an open binge plan: a transport error or a
+    /// 5xx never fails it (docs/features/PIPELINE-CONTRACT-BINGE.md).
+    pub plan_show: bool,
+    /// When the row was queued (Unix seconds). A normal row that Curator
+    /// keeps answering busy is failed a day after this.
+    pub created_at: i64,
+    /// Why the row may be sent: `setting` ("Send watch state to Curator",
+    /// re-checked at delivery), `member` (an active plan member's own show),
+    /// `anonymous` (a `holder`, which names no one; the drain never adds a
+    /// user id to it) or `action` (the person's own plan action).
+    pub consent: String,
 }
 
 /// The outbox for watched notifications (master plan §11.1).
@@ -7142,6 +7287,7 @@ pub trait Store:
     + PlaybackHandoffStore
     + DelegationStore
     + AccessTokenStore
+    + BingeStore
     + RemoteStore
     + InvitationStore
     + PlaybackTelemetryStore
@@ -7207,6 +7353,7 @@ impl<T> Store for T where
         + PlaybackHandoffStore
         + DelegationStore
         + AccessTokenStore
+        + BingeStore
         + RemoteStore
         + InvitationStore
         + PlaybackTelemetryStore
@@ -8094,6 +8241,19 @@ impl CatalogueReader {
             }
         }
         self.authority.offloaded_leaf_counts(ids).await
+    }
+
+    /// A title's logo, from the bounded replica when it is proven fresh
+    /// enough, like the item read beside it.
+    pub async fn title_logo(&self, item_id: i64) -> Result<Option<String>, StoreError> {
+        #[cfg(feature = "hiqlite-store")]
+        if let Some(result) = self
+            .bounded(move |store| async move { store.local_title_logo(item_id).await })
+            .await
+        {
+            return Ok(result);
+        }
+        self.authority.title_logo(item_id).await
     }
 
     pub async fn get_item_children(&self, parent_id: i64) -> Result<Vec<Item>, StoreError> {

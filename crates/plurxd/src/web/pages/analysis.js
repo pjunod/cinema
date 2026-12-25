@@ -16,7 +16,7 @@ function analysisErrorInfo(code){
     source_superseded:["Source changed after this request","The catalog now points at a newer version of the file.","Queue a fresh analysis for the current file.","warn"],
     source_changed:["Source changed during analysis","The file changed while the index was being built, so the result was discarded.","Wait for the file copy or replacement to finish, then retry.","warn"],
     source_deleted:["Source was removed","The catalog file was deleted while analysis was pending.","No action is needed unless the deletion was unexpected.","warn"],
-    pipeline_superseded:["Analysis pipeline changed","The server’s index pipeline changed while this job was running.","Retry to build with the current pipeline.","warn"],
+    pipeline_superseded:["Analysis pipeline changed","The server’s index pipeline changed while this job was running.","No action is needed: the current pipeline queues its own analysis of the file, and running this one again would end the same way.","warn"],
     invalid_cache_identity:["Invalid cache identity","The server could not derive a safe content-addressed key for this source.","Inspect server logs; retry after correcting the source metadata.","bad"],
     queue_write_failed:["Queue update failed","The analysis request could not be handed to the shared index queue.","Check database or cluster health; the request will retry automatically.","bad"],
     queue_full_or_busy:["Analysis queue is busy","The shared index queue could not accept another handoff yet.","No action is needed; this request retries automatically.","warn"],
@@ -212,17 +212,21 @@ function dvrPaintGlobal(){
   const value=DVR_SHARED.overview, fresh=dvrOverviewFresh(value,DVR_SHARED.receivedAt);
   const unavailable=!fresh;
   const text=dvrIndicatorText(value,fresh);
-  mount.className=`dvr-global${text?" on":""}${unavailable?" unavailable":""}`;
+  // Unread, unlike merely old between two slow idle polls: nobody knows
+  // whether something records, so the pill beside this must not say "Idle".
+  const unread=!value||DVR_SHARED.failures>0||value.availability==="unavailable"||value.availability==="partial"&&value.observation_age_ms==null;
+  mount.className=`dvr-global${text?" on":""}${unavailable?" unavailable":""}${unread?" unread":""}`;
   mount.innerHTML=text?`<span class="rec-dot"></span><span>${esc(text)}</span>`:"";
   mount.title=value&&value.observation_age_ms!=null?`DVR observed ${Math.round(value.observation_age_ms/1000)} seconds ago`:"DVR status";
 }
 function dvrPollDelay(){
   const value=DVR_SHARED.overview,counts=value&&value.counts||{};
+  if(!value&&!DVR_SHARED.failures)return 500; // never read: every navigation restarts this timer
   const active=["recording","starting","reconnecting","finishing","unconfirmed"].some(key=>Number(counts[key])>0);
   const backoff=Math.min(30000,5000*Math.pow(2,Math.min(DVR_SHARED.failures,3)));
   if(active)return Math.max(5000,backoff);
-  const start=value&&Number(value.next_capture_start);
-  const base=Number.isFinite(start)?Math.max(1000,Math.min(30000,start*1000-Date.now())):30000;
+  const start=Number(value&&value.next_capture_start)||0; // null when nothing is scheduled
+  const base=start?Math.max(1000,Math.min(30000,start*1000-Date.now())):30000;
   return Math.max(base,backoff);
 }
 function dvrSchedulePoll(){

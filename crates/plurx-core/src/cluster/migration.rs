@@ -1085,7 +1085,7 @@ async fn join_fresh_store(
             identity.clone(),
             local,
             configured_join_url(config)?,
-            configured_artwork_url(config)?,
+            configured_http_origins(config)?,
             JoinSecrets {
                 raft: secrets.raft,
                 api: secrets.api,
@@ -3456,7 +3456,7 @@ async fn open_active_store_with_key(
             identity.clone(),
             membership_file.local,
             configured_join_url(config)?,
-            configured_artwork_url(config)?,
+            configured_http_origins(config)?,
             JoinSecrets {
                 raft: secrets.raft,
                 api: secrets.api,
@@ -5123,6 +5123,29 @@ fn configured_artwork_url(config: &Config) -> Result<String, StoreError> {
             config.server.bind.port()
         )
     ))
+}
+
+/// Both HTTP origins this node publishes at startup. HTTPS settings apply
+/// only at a restart, so the client origin holds for the whole process.
+#[cfg(feature = "hiqlite-store")]
+fn configured_http_origins(
+    config: &Config,
+) -> Result<super::membership::NodeHttpOrigins, StoreError> {
+    let client = config
+        .published_client_origin(std::env::var(crate::config::https::HTTPS_REDIRECT_PORT_ENV))
+        .map_err(|error| StoreError::Migration(error.to_string()))?;
+    let advertise_host = config.cluster.advertise_host.trim();
+    if client.is_none() && !advertise_host.is_empty() {
+        tracing::warn!(
+            advertise_host,
+            "cluster.advertise_host does not form an http(s) origin, so clients are not told \
+             about this node; correct it or set cluster.client_url"
+        );
+    }
+    Ok(super::membership::NodeHttpOrigins {
+        artwork: configured_artwork_url(config)?,
+        client,
+    })
 }
 
 #[cfg(feature = "hiqlite-store")]

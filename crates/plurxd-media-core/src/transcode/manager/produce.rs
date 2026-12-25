@@ -240,8 +240,8 @@ impl TranscodeManager {
                 "selected fixture application capacity overflow",
             )
         })?;
-        runtime
-            .refresh_admission_capacity(deadline)
+        let (_, sample) = runtime
+            .refresh_admission_capacity_held(deadline)
             .await
             .map_err(|error| {
                 SelectedStaticResolverTestError::before_owner(format!(
@@ -260,6 +260,7 @@ impl TranscodeManager {
         let mut owner = runtime
             .prepare_fixed_planning_probe(probe, deadline)
             .map_err(|error| SelectedStaticResolverTestError::before_owner(error.to_string()))?;
+        drop(sample);
         let application = match owner.take_application_lease(application_bytes) {
             Ok(application) => application,
             Err(error) => {
@@ -828,7 +829,9 @@ impl TranscodeManager {
                 &file.audio_streams,
                 &file.audio_equivalence,
                 selected_audio,
-                &claim.profile(),
+                // A stored output never carries the live object render: a
+                // session that plays the render has no copy to prepare.
+                &claim.profile_without_object_render(),
                 claim.muxed_copy_route(),
                 file.audio_offset_ms,
             ))
@@ -1050,7 +1053,7 @@ impl TranscodeManager {
             &file.audio_streams,
             &file.audio_equivalence,
             selected_audio,
-            &claim.profile(),
+            &claim.profile_without_object_render(),
             claim.muxed_copy_route(),
             intent.audio_offset_ms,
         );

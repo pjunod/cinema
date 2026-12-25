@@ -93,11 +93,11 @@ pub(crate) mod tests {
         .await;
     }
 
-    #[tokio::test]
-    async fn active_sessions_do_not_refuse_an_eligible_media_offer() {
+    async fn offering_worker(
+        root: &std::path::Path,
+    ) -> (crate::state::AppState, crate::media_pool::MediaOfferRequest) {
         let mut state = crate::http::source_actor_test_state();
-        let root = crate::test_tempdir().expect("offer fixture");
-        let source = root.path().join("source.mkv");
+        let source = root.join("source.mkv");
         std::fs::write(&source, b"source presence fixture").expect("source fixture");
         let file_id = super::seed_file_with_probe_at(
             &state.store,
@@ -121,12 +121,19 @@ pub(crate) mod tests {
         assert!(state.availability.is_present(file_id, &source).await);
         let manager = super::media_offer_manager_for_test(
             std::sync::Arc::clone(&state.store),
-            root.path().join("scratch"),
+            root.join("scratch"),
         );
         state.replace_transcode_for_test(manager);
         let request =
             crate::media_pool::MediaOfferRequest::new(&file, 720, 0, None, None, false, false)
                 .expect("valid offer request");
+        (state, request)
+    }
+
+    #[tokio::test]
+    async fn active_sessions_do_not_refuse_an_eligible_media_offer() {
+        let root = crate::test_tempdir().expect("offer fixture");
+        let (state, request) = offering_worker(root.path()).await;
 
         let idle = crate::media_pool::local_offer(
             &crate::media_pool::MediaPoolDeps::from(&state),
@@ -158,6 +165,72 @@ pub(crate) mod tests {
             crate::media_pool::local_snapshot(&crate::media_pool::MediaPoolDeps::from(&state))
                 .await;
         assert_eq!(crate::media_pool::placement_refusal(&snapshot), None);
+    }
+
+    /// A drain refuses new placement and advertises no worker. Cancelling the
+    /// drain returns the same worker to the pool.
+    #[tokio::test]
+    async fn a_draining_worker_offers_nothing_until_its_drain_is_cancelled() {
+        let root = crate::test_tempdir().expect("offer fixture");
+        let (state, request) = offering_worker(root.path()).await;
+        let deps = crate::media_pool::MediaPoolDeps::from(&state);
+        let offer = async || crate::media_pool::local_offer(&deps, &request).await;
+        assert!(offer().await.eligible);
+
+        let expiry = u64::try_from(crate::media_sessions::unix_ms()).expect("clock") + 60_000;
+        let token = state
+            .cluster
+            .operations()
+            .prepare_restart_fence(expiry)
+            .await
+            .expect("restart drain");
+        let draining = offer().await;
+        assert!(!draining.eligible);
+        assert_eq!(draining.refusal_code.as_deref(), Some("serving_fenced"));
+        assert!(draining.whole_planner_quote.is_none());
+        assert!(crate::media_pool::local_snapshot(&deps)
+            .await
+            .adaptive_worker_quote
+            .is_none());
+
+        state
+            .cluster
+            .operations()
+            .cancel_outage_fence(token, 0)
+            .await;
+        assert!(offer().await.eligible);
+    }
+
+    /// Two nodes that disagree about the request, or about the file behind it,
+    /// place nothing on each other.
+    #[tokio::test]
+    async fn a_worker_refuses_an_offer_from_another_protocol_or_file_revision() {
+        let root = crate::test_tempdir().expect("offer fixture");
+        let (state, request) = offering_worker(root.path()).await;
+        let deps = crate::media_pool::MediaPoolDeps::from(&state);
+        let mut other_protocol = request.clone();
+        other_protocol.protocol_version += 1;
+        let file = state
+            .store
+            .get_file(request.file_id)
+            .await
+            .expect("file read")
+            .expect("file");
+        let rebuilt = |edit: fn(&mut plurx_core::domain::MediaFile)| {
+            let mut file = file.clone();
+            edit(&mut file);
+            crate::media_pool::MediaOfferRequest::new(&file, 720, 0, None, None, false, false)
+                .expect("valid offer request")
+        };
+        for (request, refusal) in [
+            (other_protocol, "invalid_request"),
+            (rebuilt(|file| file.mtime += 1), "stale_source"),
+            (rebuilt(|file| file.id += 1_000), "file_missing"),
+        ] {
+            let offer = crate::media_pool::local_offer(&deps, &request).await;
+            assert!(!offer.eligible, "{refusal}");
+            assert_eq!(offer.refusal_code.as_deref(), Some(refusal));
+        }
     }
 
     /// Use the real lower admission path while the first scratch grant is held.

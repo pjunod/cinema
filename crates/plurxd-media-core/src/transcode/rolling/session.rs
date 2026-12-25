@@ -221,6 +221,10 @@ pub(super) struct Session {
     /// fallback to the requested start is not, and a sample-exact consumer
     /// (the speaker sidecar) refuses it.
     pub(super) media_origin_exact: bool,
+    /// How long after the output's earliest packet the first picture is shown.
+    /// A native HLS player calls that picture zero and hls.js that packet, so
+    /// the playlist tells the web player this difference.
+    pub(super) picture_lead_ms: i64,
     /// The create's pinned source object version
     /// (`SessionRequest::speaker_atmos_source`), bound once after start by
     /// the request that owns this session. Unset means no speaker sidecar.
@@ -237,10 +241,9 @@ pub(super) struct Session {
     /// not always what was asked for. A transcode seeks accurately and starts
     /// exactly at `start_seconds`; a copy session seeks with
     /// `-noaccurate_seek` and therefore begins at the keyframe before it, up
-    /// to a full GOP earlier. Anything that maps a source timestamp onto this
-    /// session's timeline has to subtract THIS, not the request — subtitle
-    /// cues did the latter and led the picture by up to six seconds on 4K
-    /// film GOPs.
+    /// to a full GOP earlier. This is the picture a native player shows at its
+    /// local zero, and what clients add to their position. Subtitle cues are
+    /// cut against the output's own zero instead: `HlsContext`'s origin.
     pub(super) media_origin_seconds: f64,
     /// RFC 6381 sample types present in the primary HLS rendition. A native
     /// subtitle master must advertise these; omitting or abbreviating the
@@ -992,6 +995,40 @@ impl Session {
         });
     }
 
+    /// The writer's own playlist, from the output that owns it: a selected
+    /// core copy keeps its playlist in core and never writes it to `dir`.
+    /// Reading that one charges a response buffer, which clients can briefly
+    /// use up, so it is retried: this answer decides whether a film finished.
+    pub(super) async fn produced_playlist(&self, deadline: Instant) -> Option<Vec<u8>> {
+        #[cfg(target_os = "linux")]
+        if self.selected_core_copy {
+            loop {
+                let output = self
+                    .core_copy
+                    .lock()
+                    .await
+                    .as_ref()
+                    .map(|owner| owner.output())?;
+                match output.produced_playlist_buffer(deadline).await {
+                    Ok(bytes) => return bytes.map(|bytes| bytes.to_vec()),
+                    Err(_) if self.control.is_retired() || Instant::now() >= deadline => {
+                        return None;
+                    }
+                    Err(_) => {}
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        if self.selected_core_copy || Instant::now() >= deadline {
+            return None;
+        }
+        plurx_core::transcode::manifest::read_bounded_playlist(&self.dir, "index.m3u8")
+            .await
+            .ok()
+            .flatten()
+    }
+
     pub(super) async fn publication_cycle(&self, session_id: &str) -> Result<(), String> {
         self.publication_cycle_at(session_id, Instant::now()).await
     }
@@ -1578,6 +1615,7 @@ impl Session {
                 Some(first_segment),
                 (selected_last < last_segment).then_some(selected_last),
                 self.takeover.as_ref(),
+                self.picture_lead_ms,
             )
             .ok_or_else(|| {
                 "rolling snapshot could not retain a complete media window".to_owned()
@@ -1590,6 +1628,7 @@ impl Session {
             Some(first_segment),
             (selected_last < last_segment).then_some(selected_last),
             self.takeover.as_ref(),
+            self.picture_lead_ms,
         )
         .ok_or_else(|| "rolling snapshot could not retain a complete media window".to_owned())?;
         #[cfg(target_os = "linux")]

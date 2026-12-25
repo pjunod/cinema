@@ -9,6 +9,43 @@ use plurx_core::store::Store;
 
 include!("startup_fixtures.rs");
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn macos_startup_publishes_ffprobe_identity_after_discovery_finishes() {
+    use std::time::Duration;
+
+    let temp = crate::test_tempdir().expect("fixture directory");
+    let executable = temp.path().join("ffprobe");
+    crate::write_test_executable(
+        &executable,
+        "#!/bin/sh\nprintf 'ffprobe version fixture\n'\n",
+        0o755,
+    );
+    let identity = crate::decode_facts::DecodeProbeIdentity::discover_fixture(
+        executable.to_str().expect("fixture path"),
+    )
+    .await
+    .expect("fixture identity");
+    let digest = identity.build_digest().to_owned();
+    let (finish, wait_for_finish) = tokio::sync::oneshot::channel();
+    let binding = tokio::time::timeout(
+        Duration::from_secs(5),
+        start_decode_probe_discovery(async move {
+            wait_for_finish.await.expect("allow discovery to finish");
+            Ok(identity)
+        }),
+    )
+    .await
+    .expect("startup returned while discovery is pending");
+    assert_eq!(binding.status().reason, Some("discovering"));
+
+    finish.send(()).expect("discovery is still running");
+    let identity = tokio::time::timeout(Duration::from_secs(5), binding.settled())
+        .await
+        .expect("late identity published");
+    assert_eq!(identity.expect("bound identity").build_digest(), digest);
+}
+
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[test]
 fn daemon_allocator_preserves_explicit_glibc_arena_settings() {
@@ -1865,8 +1902,7 @@ fn the_system_record_reports_the_encoder_the_probe_selected() {
         caps.clone(),
         Measured {
             ffmpeg_version: Some("ffmpeg version 7.1.1".to_owned()),
-            ffprobe_build_digest: Some("a".repeat(64)),
-            decode_probe_identity: None,
+            decode_probe_identity: DecodeProbeBinding::default(),
             measured_decoders:
                 plurx_core::transcode::decoder_inventory::MeasuredDecoders::from_measured(&[
                     (
@@ -2095,6 +2131,26 @@ fn cluster_and_wal_commands_keep_credentials_and_mutation_out_of_argv() {
     ));
     assert!(Cli::try_parse_from(["plurxd", "cluster", "status", "--token", "secret"]).is_err());
 
+    for (flags, shown) in [(&[][..], false), (&["--show-nodes"][..], true)] {
+        let cli = Cli::try_parse_from(
+            ["plurxd", "cluster", "clear-public-url"]
+                .into_iter()
+                .chain(flags.iter().copied()),
+        )
+        .expect("clear public URL command");
+        let Some(Command::Cluster {
+            command:
+                ClusterCommand::ClearPublicUrl {
+                    server, show_nodes, ..
+                },
+        }) = cli.command
+        else {
+            panic!("not the clear-public-url command");
+        };
+        assert_eq!(server, "http://127.0.0.1:32400");
+        assert_eq!(show_nodes, shown);
+    }
+
     let wal = Cli::try_parse_from([
         "plurxd",
         "wal",
@@ -2106,6 +2162,64 @@ fn cluster_and_wal_commands_keep_credentials_and_mutation_out_of_argv() {
     .expect("WAL recovery plan command");
     assert!(matches!(wal.command, Some(Command::Wal { .. })));
     assert!(Cli::try_parse_from(["plurxd", "wal", "apply-plan"]).is_err());
+}
+
+/// The recovery command sends the admin token on only to this machine's own
+/// https address.
+#[test]
+fn the_recovery_command_follows_only_this_machines_own_https_redirect() {
+    let path = "/api/v1/settings";
+    for (server, location, followed) in [
+        (
+            "http://127.0.0.1:32400",
+            Some("https://127.0.0.1:32443/api/v1/settings"),
+            true,
+        ),
+        (
+            "http://localhost:32400",
+            Some("https://localhost/api/v1/settings"),
+            true,
+        ),
+        (
+            "http://[::1]:32400",
+            Some("https://[::1]:32443/api/v1/settings"),
+            true,
+        ),
+        ("http://127.0.0.1:32400", None, false),
+        ("http://127.0.0.1:32400", Some("/api/v1/settings"), false),
+        (
+            "http://127.0.0.1:32400",
+            Some("http://127.0.0.1:32443/api/v1/settings"),
+            false,
+        ),
+        (
+            "http://127.0.0.1:32400",
+            Some("https://cinema.example/api/v1/settings"),
+            false,
+        ),
+        (
+            "http://127.0.0.1:32400",
+            Some("https://127.0.0.1:32443/other"),
+            false,
+        ),
+        (
+            "http://10.42.0.3:32400",
+            Some("https://10.42.0.3:32443/api/v1/settings"),
+            false,
+        ),
+        (
+            "https://127.0.0.1:32443",
+            Some("https://127.0.0.1:32444/api/v1/settings"),
+            false,
+        ),
+    ] {
+        let asked = cluster_api_url(server, path).expect("server");
+        assert_eq!(
+            own_https_url(&asked, location).is_some(),
+            followed,
+            "{server} -> {location:?}"
+        );
+    }
 }
 
 #[cfg(unix)]
