@@ -3209,6 +3209,10 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 # its `Running` drop guard clears the registration on completion or panic. Two
 # spawn_blocking calls read and remove the evidence file. The test spawns one
 # task it joins.
+# Seek bar pictures of an opened film: +1 production task in http/scrub_previews.rs.
+# It asks which node makes the set, so the player's answer does not wait for it.
+# `may_place` limits it to one per film and WANTED_MAX films at a time, and each
+# peer call has a deadline. It owns no process, source or lease.
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 8
 "crates/plurx-core/src/process/bounded/pause.rs" = 2
@@ -3330,6 +3334,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 # The fixture runs the superseded direct-source reconciler.
 "crates/plurxd-http/src/http/remote/tests.rs" = 3
 "crates/plurxd-http/src/http/scan.rs" = 3
+"crates/plurxd-http/src/http/scrub_previews.rs" = 1
 "crates/plurxd-http/src/http/shared_artwork.rs" = 4
 # Fixture-only server for authorized finite and growing split child
 # requests.
@@ -5291,6 +5296,11 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # before staging. A timeout stages as before; it owns no task, timer task, retry or process.
 # Viewer AI subtitle quick wins (#2721): worker.rs extracts the existing loop wait into idle(), whose new wake test adds a test-only deadline (+1); subtitle_translation_tests.rs +1 test-only 5 ms sleep in the cue-lease reuse test. No production timer, task or process: http/subtitle_translation_tests.rs 1 -> 2, subtitle_translation_app/worker.rs 1 -> 2.
 # Remux beside a yielding finite trial (Linux): test-only bounds and short polls around awaited futures; none outlives its test.
+# Seek bar pictures of an opened film: +7. http/scrub_previews.rs +1, the 2 s bound
+# on listing the peers to ask. sweep.rs +2, the 5 s limit on holding the heavy
+# lane inside the run's select and the 1 s bound on opening the file.
+# construct.rs +1, the caller's bound on waiting for the heavy lane. sweep_tests.rs
+# +3, two test deadlines and a 20 ms poll. No timer task.
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 8
 "crates/plurx-core/src/process/bounded/pause.rs" = 18
@@ -5464,7 +5474,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/remote/live_fixture.rs" = 2
 "crates/plurxd-http/src/http/remote/owner.rs" = 4
 "crates/plurxd-http/src/http/remote/tests.rs" = 3
-"crates/plurxd-http/src/http/scrub_previews.rs" = 1
+"crates/plurxd-http/src/http/scrub_previews.rs" = 2
 "crates/plurxd-http/src/http/scrub_previews/tests.rs" = 1
 "crates/plurxd-http/src/http/shared_artwork.rs" = 4
 "crates/plurxd-http/src/http/shared_library.rs" = 9
@@ -5597,8 +5607,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/prodrun/physical/tests.rs" = 3
 "crates/plurxd-media-core/src/producer_spawn.rs" = 3
 "crates/plurxd-media-core/src/scratch_put.rs" = 12
-"crates/plurxd-media-core/src/scrub_previews/sweep.rs" = 5
-"crates/plurxd-media-core/src/scrub_previews/sweep_tests.rs" = 4
+"crates/plurxd-media-core/src/scrub_previews/sweep.rs" = 7
+"crates/plurxd-media-core/src/scrub_previews/sweep_tests.rs" = 7
 "crates/plurxd-media-core/src/shared_cache.rs" = 12
 "crates/plurxd-media-core/src/sharing_connection_custody.rs" = 1
 "crates/plurxd-media-core/src/source_custody.rs" = 6
@@ -5642,7 +5652,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/transcode/local_direct.rs" = 2
 "crates/plurxd-media-core/src/transcode/manager/cache.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/candidates.rs" = 5
-"crates/plurxd-media-core/src/transcode/manager/construct.rs" = 3
+"crates/plurxd-media-core/src/transcode/manager/construct.rs" = 4
 "crates/plurxd-media-core/src/transcode/manager/control.rs" = 2
 "crates/plurxd-media-core/src/transcode/manager/create.rs" = 11
 "crates/plurxd-media-core/src/transcode/manager/describe.rs" = 2
