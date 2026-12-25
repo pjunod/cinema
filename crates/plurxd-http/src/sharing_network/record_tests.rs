@@ -1354,15 +1354,13 @@ async fn a_silent_holder_is_not_a_missing_key_and_a_failure_refreshes_the_status
 /// A grant whose recipient reaches this server's old device `11`, while the
 /// server now publishes device `12` beside it.
 async fn switched(a: &AppState, cluster: &Cluster) -> Uuid {
-    let mut listing = cluster.api.lock().expect("api");
-    listing.listings.insert(
+    cluster.api.lock().expect("api").listings.insert(
         KEY_A,
         vec![
             device("11", "cinema", "tail-a", "100.64.1.2"),
             device("12", "cinema-own", "tail-a", "100.64.1.3"),
         ],
     );
-    drop(listing);
     authorize(a, KEY_A).await.expect("key");
     let invite = open_invitation(a).await;
     let mut own = invite.endpoints[0].clone();
