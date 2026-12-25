@@ -2408,6 +2408,10 @@ pub mod keys {
     /// off: every member presents the cluster id. A server outside a cluster
     /// presents its own id either way.
     pub const CLUSTER_PRESENT_NODES: &str = "cluster.present_nodes";
+    /// The one address people use for the web app, as a canonical http(s)
+    /// origin. Missing or empty means there is none. It names an address; a
+    /// shared name or a proxy makes it resolve.
+    pub const CLUSTER_PUBLIC_URL: &str = "cluster.public_url";
     /// Stable unique id for this logical server. Generated on first startup,
     /// immutable thereafter; in a cluster it identifies the *cluster*, not a
     /// node (REQ-HA-5: one logical identity).
