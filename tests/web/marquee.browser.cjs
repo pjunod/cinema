@@ -120,13 +120,17 @@ test("the selection line opens the existing picker and follows its value",async(
  try{
   const {page,errors,requests}=await fixture(browser);await page.goto("http://marquee.test/#/item/1");await page.waitForSelector(".mq-selection");
   assert.match(await page.locator(".mq-selection").innerText(),/Audio\s+Default · .*Subtitles\s+Default · Off/s);
-  const before=requests.length;
+  // The item page sends its own late loads (picture facts, annotations, tags)
+  // as the line appears. Count only what follows them, without the 4 s poll.
+  const sent=()=>requests.filter(r=>r.key!=="/activity").length;
+  const settled=async()=>{let seen;do{seen=sent();await new Promise(resolve=>setTimeout(resolve,500));}while(seen!==sent());return seen;};
+  const before=await settled();
   await page.locator(".mq-selection").click();
   assert.equal(await page.evaluate(()=>document.querySelector(".mq-tech").open&&document.activeElement.matches('.mq-tech .preplay select')),true,"picker opened and focused");
   await page.selectOption('select[id^="pp-s-"]',"-1");
   assert.match(await page.locator(".mq-selection").innerText(),/Subtitles\s+Off/);
   assert.equal(await page.evaluate(()=>!!PREPLAY&&Object.values(PREPLAY).some(s=>s&&s.subtitle===-1)),true,"the shared picker owns the choice");
-  assert.equal(requests.filter(r=>r.at>=0).length-before<=1,true,"no fetch from the selection line itself");
+  assert.equal(await settled()-before<=1,true,"no fetch from the selection line itself");
   assertClean(errors);
  }finally{await browser.close();}
 });
