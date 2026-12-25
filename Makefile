@@ -1742,6 +1742,7 @@ web-unit-check: ## Run every Node web and playback test (no browser)
 	@node tests/web/layout-containment.test.js
 	@node tests/web/calm-library.test.js
 	@node tests/web/page-read-budget.test.js
+	@node --test tests/web/curation-tags.test.js
 	@node --test tests/web/media-preparation.test.js
 	@node --test tests/web/binge-model.test.js tests/web/binge-strip.test.js tests/web/up-next.test.js
 	@node tests/web/theme-family.test.js
@@ -1754,6 +1755,8 @@ web-unit-check: ## Run every Node web and playback test (no browser)
 	@node --test tests/web/activity-gaps.test.js
 	# Activity → Watching: viewer's node → via → worker, and who asked whom.
 	@node --test tests/web/activity-cluster-path.test.js
+	# Activity → Watching: what is served over a share, once, with its title and viewer.
+	@node tests/web/activity-shares.test.js
 	# Activity → Starts: one row per create, the nodes that did not answer, Index now.
 	@node tests/web/activity-starts.test.js
 	# Every child process is listed with its priority class and a stop (P-02 §3.2).

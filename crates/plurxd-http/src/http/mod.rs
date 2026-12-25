@@ -45,6 +45,7 @@ pub(crate) mod ai_subtitles;
 pub(crate) mod subtitle_translation;
 // Activity controls (activity redesign)
 pub(crate) mod activity_controls;
+mod activity_shared;
 mod binge;
 mod fix_match;
 pub(crate) mod hls;
@@ -851,6 +852,7 @@ fn http_route_group(path: &str) -> usize {
         | "/internal/media/copy-index-v3/{source_key}/{blob_sha256}"
         | "/internal/media/soundtrack-packets/{demand}"
         | "/internal/media/scrub-previews/{file_id}"
+        | "/internal/media/scrub-previews/{file_id}/make"
         | "/internal/media/scrub-previews/{file_id}/{generation}/{sheet}"
         | "/internal/media/subtitle-source/{file_id}/{ordinal}/{format}" => 7,
         crate::diagnostics::PEER_PATH
@@ -2831,6 +2833,10 @@ pub fn router(state: AppState) -> Router {
             get(scrub_previews::peer_manifest),
         )
         .route(
+            "/internal/media/scrub-previews/{file_id}/make",
+            post(scrub_previews::peer_make).layer(DefaultBodyLimit::max(0)),
+        )
+        .route(
             "/internal/media/scrub-previews/{file_id}/{generation}/{sheet}",
             get(scrub_previews::peer_sheet),
         )
@@ -3222,6 +3228,7 @@ fn learner_route_eligible(method: &Method, path: &str) -> bool {
             });
     if (method == Method::GET && transcode_copies::route_eligible(path))
         || (method == Method::GET && scrub_previews::peer_route_eligible(path))
+        || (method == Method::POST && scrub_previews::peer_make_eligible(path))
         || fragment_index_read
         || copy_index_read
         || soundtrack_packets_read

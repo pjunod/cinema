@@ -705,6 +705,7 @@ const CURATION_METHODS: &[&str] = &[
     "merge_tags",
     "item_tag_ids",
     "set_tag_members",
+    "set_item_tags",
     "rule_items",
     "tag_suggestions",
     "set_suggestion_rejections",
@@ -14581,7 +14582,8 @@ async fn extension_shape(client: &Client, sql: &str) -> Vec<(String, String)> {
 #[cfg(feature = "hiqlite-contract-tests")]
 async fn replicated_dispatch_drops(client: &Client) -> Vec<String> {
     use queue_fixture::source_extensions_fixture::{
-        dispatch_fixture_empty_queries, dispatch_fixture_rewind, DISPATCH_FIXTURE_SHAPE_SQL,
+        dispatch_fixture_empty_queries, dispatch_fixture_rewind, history_sweep_v3_rewind,
+        DISPATCH_FIXTURE_SHAPE_SQL,
     };
     let shape = extension_shape(client, DISPATCH_FIXTURE_SHAPE_SQL).await;
     if !shape.iter().any(|(name, _)| {
@@ -14600,7 +14602,20 @@ async fn replicated_dispatch_drops(client: &Client) -> Vec<String> {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].value, 0, "command family must be empty");
     }
-    drops
+    // History sweep version 3 is installed after dispatch, and installing
+    // dispatch recreates the version 2 trigger. A catalogue without dispatch
+    // is therefore at version 2, unless an earlier step removed the sweep.
+    let sweep = extension_shape(client, HISTORY_SWEEP_SHAPE_SQL).await;
+    if !sweep
+        .iter()
+        .any(|(name, _)| name == "analysis_history_sweep_schema")
+    {
+        return drops;
+    }
+    require_replicated_fixture_marker(client, "analysis_history_sweep_schema", 3).await;
+    let mut rewind = history_sweep_v3_rewind();
+    rewind.extend(drops);
+    rewind
 }
 
 #[cfg(feature = "hiqlite-contract-tests")]
@@ -16636,7 +16651,54 @@ async fn replicated_history_sweep_and_refit_v2_upgrade_in_place() {
         fresh_refit
     );
     require_replicated_fixture_marker(&client, "background_dv_refit_schema", 2).await;
+    require_replicated_fixture_marker(&client, "analysis_history_sweep_schema", 3).await;
+
+    // A version 2 cluster, whose trigger command dispatch recreated, reaches
+    // the same shape and drops its stored repeats of a failed forced run.
+    let mut rewind = queue_fixture::source_extensions_fixture::history_sweep_v3_rewind();
+    for (id, updated) in [("repeat-1", 1), ("repeat-2", 2), ("repeat-3", 3)] {
+        rewind.push(format!(
+            "INSERT INTO analysis_requests(request_id,file_id,source_size,source_mtime,component,pipeline_version,\
+               requested_generation,force_rebuild,target_node_id,state,not_before_ms,created_at_ms,updated_at_ms) \
+             VALUES('{id}',{file_id},10000,1,'fragment_index','repeat','{id}',1,'node-b','failed',1,1,{updated})"
+        ));
+    }
+    client
+        .txn(
+            rewind
+                .into_iter()
+                .map(|sql| (sql, hiqlite::params!()))
+                .collect::<Vec<_>>(),
+        )
+        .await
+        .expect("version 2 fixture")
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .expect("atomic version 2 fixture");
     require_replicated_fixture_marker(&client, "analysis_history_sweep_schema", 2).await;
+    let (first, second) = tokio::try_join!(
+        HiqliteAuthStore::open_or_migrate(client.clone(), &telemetry),
+        HiqliteAuthStore::open_or_migrate(client.clone(), &peer),
+    )
+    .expect("concurrent starts settle version 3");
+    drop((first, second));
+    assert_eq!(
+        extension_shape(&client, HISTORY_SWEEP_SHAPE_SQL).await,
+        fresh_sweep
+    );
+    require_replicated_fixture_marker(&client, "analysis_history_sweep_schema", 3).await;
+    let repeats: Vec<I64Value> = client
+        .query_consistent_map(
+            "SELECT count(*) + 10 * sum(request_id = 'repeat-3') AS value FROM analysis_requests WHERE request_id GLOB 'repeat-*'",
+            hiqlite::params!(),
+        )
+        .await
+        .expect("remaining repeats");
+    assert_eq!(
+        repeats.iter().map(|row| row.value).collect::<Vec<_>>(),
+        [11],
+        "only the newest repeat is left"
+    );
 
     // The upgraded trigger sweeps: the older of two ready requests with one
     // identity goes when the newer one, 30 days on, transitions.
@@ -24171,7 +24233,11 @@ fn contract_inventory_matches_every_store_method() {
     // are named in `MEDIA_METHODS` and covered on both backends by
     // `audio_sample_entry_backfill_writes_are_exactly_fenced`.
     // No new trait or supertrait of `Store`.
-    assert_eq!(declared.len(), 712, "review the Store method count");
+    // 712 -> 713: `set_item_tags` applies one title's tag checklist, adds and
+    // removes together, in one transaction. Named in CURATION_METHODS, covered
+    // on both backends by curation_contract_runs_through_dyn_store.
+    // No new trait or supertrait of `Store`.
+    assert_eq!(declared.len(), 713, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
@@ -27383,14 +27449,17 @@ async fn fragment_index_attempt_history_survives_every_charged_attempt() {
         // The history reaches the operator through the same page the Analysis
         // view reads.
         let page = store
-            .analysis_history(&AnalysisHistoryQuery {
-                limit: 50,
-                cursor: None,
-                filter: AnalysisHistoryFilter::All,
-                search: String::new(),
-                states: Vec::new(),
-                now_ms: now,
-            })
+            .analysis_history(
+                &AnalysisHistoryQuery {
+                    limit: 50,
+                    cursor: None,
+                    filter: AnalysisHistoryFilter::All,
+                    search: String::new(),
+                    states: Vec::new(),
+                    now_ms: now,
+                },
+                None,
+            )
             .await
             .unwrap_or_else(|error| panic!("{backend}: history page: {error}"));
         let row = page
@@ -28195,14 +28264,17 @@ async fn analysis_history_contract_runs_through_dyn_store() {
         );
 
         let history = store
-            .analysis_history(&AnalysisHistoryQuery {
-                limit: 10,
-                cursor: None,
-                filter: AnalysisHistoryFilter::All,
-                search: String::new(),
-                states: Vec::new(),
-                now_ms: 0,
-            })
+            .analysis_history(
+                &AnalysisHistoryQuery {
+                    limit: 10,
+                    cursor: None,
+                    filter: AnalysisHistoryFilter::All,
+                    search: String::new(),
+                    states: Vec::new(),
+                    now_ms: 0,
+                },
+                None,
+            )
             .await
             .unwrap_or_else(|error| panic!("{backend}: read canonical history: {error}"));
         assert_eq!(history.filtered_total, 2, "backend {backend}");
@@ -28224,39 +28296,45 @@ async fn analysis_history_contract_runs_through_dyn_store() {
         assert_eq!(new.action, "none", "backend {backend}");
 
         let published = store
-            .analysis_history(&AnalysisHistoryQuery {
-                limit: 10,
-                cursor: None,
-                filter: AnalysisHistoryFilter::All,
-                search: String::new(),
-                states: vec!["published".to_owned()],
-                now_ms: 22,
-            })
+            .analysis_history(
+                &AnalysisHistoryQuery {
+                    limit: 10,
+                    cursor: None,
+                    filter: AnalysisHistoryFilter::All,
+                    search: String::new(),
+                    states: vec!["published".to_owned()],
+                    now_ms: 22,
+                },
+                None,
+            )
             .await
             .unwrap_or_else(|error| panic!("{backend}: filter published history: {error}"));
         assert_eq!(published.filtered_total, 1, "backend {backend}");
         assert_eq!(published.rows[0].request_id, "analysis-history-old");
 
         let past_end = store
-            .analysis_history(&AnalysisHistoryQuery {
-                limit: 10,
-                cursor: Some(AnalysisHistoryCursor {
-                    sort_rank: 6,
-                    updated_at_ms: 0,
-                    row_key: "past-the-retained-tail".to_owned(),
-                }),
-                filter: AnalysisHistoryFilter::All,
-                search: String::new(),
-                states: Vec::new(),
-                now_ms: 0,
-            })
+            .analysis_history(
+                &AnalysisHistoryQuery {
+                    limit: 10,
+                    cursor: Some(AnalysisHistoryCursor {
+                        sort_rank: 6,
+                        updated_at_ms: 0,
+                        row_key: "past-the-retained-tail".to_owned(),
+                    }),
+                    filter: AnalysisHistoryFilter::All,
+                    search: String::new(),
+                    states: Vec::new(),
+                    now_ms: 0,
+                },
+                None,
+            )
             .await
             .unwrap_or_else(|error| panic!("{backend}: read valid empty tail page: {error}"));
         assert!(past_end.rows.is_empty(), "backend {backend}");
         assert_eq!(past_end.filtered_total, 2, "backend {backend}");
 
         let summary = store
-            .analysis_status_summary()
+            .analysis_status_summary(None)
             .await
             .unwrap_or_else(|error| panic!("{backend}: compact summary: {error}"));
         assert_eq!(summary.total, 2, "backend {backend}");
@@ -29305,7 +29383,7 @@ async fn analysis_admin_control_and_publish_fence_run_through_dyn_store() {
         );
 
         let retried = store
-            .retry_analysis_request_admin(&request_id, "admin-retry-generation", 12)
+            .retry_analysis_request_admin(&request_id, "admin-retry-generation", 12, None)
             .await
             .unwrap_or_else(|error| panic!("{backend}: retry canceled analysis: {error}"))
             .unwrap_or_else(|| panic!("{backend}: retried request remains visible"));
@@ -31334,14 +31412,17 @@ async fn foreground_demand_promotes_an_existing_structural_job_through_dyn_store
         assert_eq!(promoted.not_before_ms, 400, "backend {backend}");
         assert_eq!(promoted.created_at_ms, 400, "backend {backend}");
         let history = store
-            .analysis_history(&AnalysisHistoryQuery {
-                limit: 10,
-                cursor: None,
-                filter: AnalysisHistoryFilter::All,
-                search: String::new(),
-                states: Vec::new(),
-                now_ms: 500,
-            })
+            .analysis_history(
+                &AnalysisHistoryQuery {
+                    limit: 10,
+                    cursor: None,
+                    filter: AnalysisHistoryFilter::All,
+                    search: String::new(),
+                    states: Vec::new(),
+                    now_ms: 500,
+                },
+                None,
+            )
             .await
             .unwrap_or_else(|error| panic!("{backend}: read promoted history: {error}"));
         let promoted_history = history
@@ -32387,6 +32468,7 @@ async fn exact_terminal_analysis_is_not_automatically_reopened_through_dyn_store
                 &request.request_id,
                 "admin-retry-terminal-generation",
                 1_011,
+                None,
             )
             .await
             .unwrap_or_else(|error| panic!("{backend}: retry terminal identity: {error}"))
@@ -32825,6 +32907,101 @@ async fn requeue_through_the_no_holder_arm_preserves_exhausted_lease_terminality
     .await;
 }
 
+/// Two copy-video recipes of one file fail for good. Repeated admin retries
+/// leave one failed retry each, and discovery still gets each recipe's own
+/// failed request back instead of queueing it again.
+#[tokio::test]
+async fn failed_analysis_retries_leave_every_recipe_marker_through_dyn_store() {
+    for_each_backend(|store, backend| async move {
+        store
+            .put_setting(plurx_core::store::keys::JOB_SOURCE_READERS_PER_ROOT, "16")
+            .await
+            .expect("source readers per root");
+        let (_, file_id) = seed_file(&store, "analysis-retry-markers").await;
+        let request = |recipe: &str, pass: i64| NewAnalysisRequest {
+            request_id: format!("marker-{recipe}-{pass}"),
+            file_id,
+            source_size: 10_000,
+            source_mtime: 1,
+            component: "fragment_index".to_owned(),
+            pipeline_version: "analysis-pipeline-v1".to_owned(),
+            video_identity: format!("recipe-{recipe}"),
+            requested_generation: format!("generation-{recipe}"),
+            priority: "normal".to_owned(),
+            trigger: "background".to_owned(),
+            force_rebuild: false,
+            target_node_id: "analysis-node".to_owned(),
+            not_before_ms: 10,
+            created_at_ms: 10,
+        };
+        let fail_next = |expected: String, now: i64| {
+            let store = Arc::clone(&store);
+            async move {
+                let claim = store
+                    .claim_analysis_request("analysis-node", now, now + 5)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: claim: {error}"))
+                    .unwrap_or_else(|| panic!("{backend}: nothing to claim for {expected}"));
+                assert_eq!(claim.request_id, expected, "{backend}");
+                assert!(store
+                    .fail_analysis_request(
+                        &claim.request_id,
+                        &claim.owner_node_id,
+                        claim.fence,
+                        "unsupported",
+                        now + 1,
+                    )
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: fail: {error}")));
+            }
+        };
+        let mut now = 10;
+        for recipe in ["x", "y"] {
+            store
+                .enqueue_analysis_request(&request(recipe, 0))
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: enqueue {recipe}: {error}"));
+            fail_next(format!("marker-{recipe}-0"), now).await;
+            now += 10;
+        }
+        for pass in 1..=3_i64 {
+            for recipe in ["x", "y"] {
+                let retry = format!("retry-{recipe}-{pass}");
+                store
+                    .retry_analysis_request_admin(&format!("marker-{recipe}-0"), &retry, now, None)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: retry: {error}"))
+                    .unwrap_or_else(|| panic!("{backend}: {retry} was refused"));
+                fail_next(retry, now).await;
+                now += 10;
+            }
+        }
+        for recipe in ["x", "y"] {
+            for pass in 1..=3_i64 {
+                assert_eq!(
+                    store
+                        .analysis_request(&format!("retry-{recipe}-{pass}"))
+                        .await
+                        .unwrap_or_else(|error| panic!("{backend}: read retry: {error}"))
+                        .is_some(),
+                    pass == 3,
+                    "{backend}: retry {recipe}-{pass}"
+                );
+            }
+            let found = store
+                .enqueue_analysis_request(&request(recipe, 9))
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: rediscover {recipe}: {error}"));
+            assert_eq!(
+                (found.request_id, found.state),
+                (format!("marker-{recipe}-0"), "failed".to_owned()),
+                "{backend}: the surviving failure answers discovery"
+            );
+        }
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn analysis_admin_retry_resets_attempt_budget_through_dyn_store() {
     for_each_backend(|store, backend| async move {
@@ -32892,7 +33069,7 @@ async fn analysis_admin_retry_resets_attempt_budget_through_dyn_store() {
         assert_eq!(failed.last_error_code, "attempt_limit", "backend {backend}");
 
         let retried = store
-            .retry_analysis_request_admin(&request_id, "attempt-budget-v2", now + 1)
+            .retry_analysis_request_admin(&request_id, "attempt-budget-v2", now + 1, None)
             .await
             .unwrap_or_else(|error| panic!("{backend}: admin retry: {error}"))
             .unwrap_or_else(|| panic!("{backend}: retried request retained"));
@@ -32993,6 +33170,7 @@ async fn analysis_admin_retry_queues_only_its_forced_generation_through_dyn_stor
                 &request.request_id,
                 "analysis-retry-forced-generation",
                 20,
+                None,
             )
             .await
             .unwrap_or_else(|error| panic!("{backend}: create forced retry: {error}"))
@@ -39499,8 +39677,8 @@ async fn home_preview_contract_runs_through_dyn_store() {
 #[tokio::test]
 async fn curation_contract_runs_through_dyn_store() {
     use plurx_core::curation::{
-        Grant, HomeEntry, HomeLayout, NewTag, RowSort, RowSpec, RuleQuery, TagEdit, TagSource,
-        Term, Unwatched,
+        Grant, HomeEntry, HomeLayout, NewTag, RowRewrite, RowSort, RowSpec, RuleQuery, TagEdit,
+        TagSource, Term, Unwatched,
     };
     use plurx_core::{metadata::classification, store::classification::Record};
     for_each_backend(|store, backend| async move {
@@ -40257,9 +40435,62 @@ async fn curation_contract_runs_through_dyn_store() {
             )
             .await
             .expect("tag");
+        // One title's checklist: off and on together.
+        store
+            .set_item_tags(
+                salt,
+                &[household.id],
+                &[other_tag.id],
+                owner.id,
+                TagSource::Manual,
+                401,
+            )
+            .await
+            .expect("checklist");
+        let on = store.item_tag_ids(other.id, salt).await.expect("ids");
+        assert_eq!(on, vec![household.id], "{backend}");
+        store
+            .set_item_tags(
+                salt,
+                &[other_tag.id],
+                &[household.id],
+                owner.id,
+                TagSource::Manual,
+                401,
+            )
+            .await
+            .expect("checklist back");
+        let naming = RowSpec {
+            all_of: vec![Term::Tag(other_tag.id)],
+            ..Default::default()
+        };
+        let kept = store
+            .create_row(None, "Kept", &naming, owner.id, 401)
+            .await
+            .expect("row");
+        let dropped = store
+            .create_row(None, "Dropped", &naming, owner.id, 401)
+            .await
+            .expect("row");
+        let swapped = RowSpec {
+            all_of: vec![Term::Tag(household.id)],
+            ..Default::default()
+        };
+        let rewrites = [
+            RowRewrite {
+                id: kept.id,
+                title: kept.title.clone(),
+                spec: Some(swapped.clone()),
+            },
+            RowRewrite {
+                id: dropped.id,
+                title: dropped.title.clone(),
+                spec: None,
+            },
+        ];
         assert!(
             store
-                .merge_tags(other_tag.id, household.id)
+                .merge_tags(other_tag.id, household.id, &rewrites, 402)
                 .await
                 .expect("merge"),
             "{backend}"
@@ -40282,6 +40513,18 @@ async fn curation_contract_runs_through_dyn_store() {
             4,
             "{backend}"
         );
+
+        let row = store
+            .curation_row(kept.id)
+            .await
+            .expect("row")
+            .expect("kept");
+        assert_eq!((row.spec, row.updated_at_ms), (swapped, 402), "{backend}");
+        assert!(
+            store.curation_row(dropped.id).await.expect("row").is_none(),
+            "{backend}"
+        );
+        assert!(store.delete_row(kept.id).await.expect("tidy"), "{backend}");
 
         // Archive and cascades.
         let archived = store

@@ -1883,10 +1883,13 @@ mod tests {
             // v174 replaces two watch-signal triggers. The shared binge v3
             // rewind steps it back first.
             "INSERT INTO watch_signal_schema(singleton, version) VALUES (1, 3)",
-            // v175 adds the device sign-in requests. The shared watch-signal
+            // v175 adds the history sweep's version 3 rules; the source-tail
+            // rewind restores the version-2 trigger and marker.
+            "INSERT INTO analysis_history_sweep_schema (singleton, version) VALUES (1, 3)",
+            // v176 adds the device sign-in requests. The shared history sweep
             // v3 rewind drops them first.
             "CREATE TABLE IF NOT EXISTS device_sign_ins_schema",
-            // v176 adds the nearby-prompt opt-ins. The shared device sign-in
+            // v177 adds the nearby-prompt opt-ins. The shared device sign-in
             // rewind drops them first.
             "CREATE TABLE IF NOT EXISTS device_sign_in_nearby",
         ];

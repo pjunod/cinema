@@ -10398,9 +10398,20 @@ impl JobManager {
         tokio::pin!(hashing);
         let attested = tokio::select! {
             result = &mut hashing => {
-                result.map_err(|_| AnalysisResolutionError::Retry {
-                    code: "source_attestation_failed",
-                    charge_attempt: true,
+                result.map_err(|reason| {
+                    // The queue row keeps only the code; this is the one
+                    // place that says which read, check or checkpoint failed.
+                    tracing::warn!(
+                        request_id = %request.request_id,
+                        file_id = file.id,
+                        claim_lost = lost.is_cancelled(),
+                        %reason,
+                        "analysis source attestation failed"
+                    );
+                    AnalysisResolutionError::Retry {
+                        code: "source_attestation_failed",
+                        charge_attempt: true,
+                    }
                 })?
             }
             () = self.wait_for_cluster_fragment_index_stop(transcode, Some(request), lost, &attestation_budget) => {

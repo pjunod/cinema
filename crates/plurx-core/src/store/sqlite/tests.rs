@@ -908,10 +908,11 @@ async fn v6_rebuild_preserves_everything() {
     // version 3).
     // v174 sends holders only for regular episodes (watch-signal object set
     // version 3).
-    // v175 keeps requests to sign in a new device from a signed-in one.
-    // v176 records which of them nearby signed-in devices are offered.
+    // v175 drops repeats of a failed forced analysis at its next run.
+    // v176 keeps requests to sign in a new device from a signed-in one.
+    // v177 records which of them nearby signed-in devices are offered.
     assert_eq!(
-        version, 176,
+        version, 177,
         "a new migration must be a deliberate bump, not a surprise — \
              the list is append-only and every entry is one somebody shipped"
     );

@@ -284,6 +284,10 @@ const LUMINANCE_SCHEMA_MIGRATION_SOURCE: i64 = FIELD_ORDER_SCHEMA_VERSION;
 /// learner admission" and must not.
 pub const AUTH_LEARNER_PROTOCOL: i64 = 5;
 
+/// How often [`TimedClient::catch_up_local_replica`] looks at the applied index.
+const LOCAL_CATCH_UP_POLL: Duration = Duration::from_millis(5);
+/// Its limit: short enough to leave the request that wrote room to answer.
+const LOCAL_CATCH_UP_LIMIT: Duration = Duration::from_secs(2);
 const STORE_TIMEOUT: Duration = crate::cluster::timing::store::STORE_TIMEOUT;
 const AUTHORITY_READ_TIMEOUT_RETRY_DELAY: Duration =
     crate::cluster::timing::store::AUTHORITY_READ_TIMEOUT_RETRY_DELAY;
@@ -1617,6 +1621,44 @@ impl TimedClient {
         }
     }
 
+    /// Wait until this process's replica has applied everything the cluster had
+    /// committed when the call began, so a local read that follows sees every
+    /// write acknowledged before it. A client without a replica here has
+    /// nothing to wait for.
+    pub(super) async fn catch_up_local_replica(
+        &self,
+        method: &'static str,
+    ) -> Result<(), StoreError> {
+        if !self.has_local_replica() {
+            return Ok(());
+        }
+        let mark = self
+            .inner()
+            .local_db_applied_mark()
+            .map_err(database_error)?;
+        time_store_operation(
+            &STORE_OPERATION_METRICS,
+            StoreOperationClass::AuthorityRead,
+            method,
+            async {
+                tokio::time::timeout(
+                    LOCAL_CATCH_UP_LIMIT,
+                    timeout_store(async {
+                        let committed = self.inner().db_quorum_watermark().await?.committed_index;
+                        while mark.applied_index() < committed {
+                            tokio::time::sleep(LOCAL_CATCH_UP_POLL).await;
+                        }
+                        Ok::<_, hiqlite::Error>(())
+                    }),
+                )
+                .await
+                .unwrap_or_else(|_| Err(StoreError::Database(REPLICATED_STORE_TIMEOUT.to_owned())))
+            },
+            |()| true,
+        )
+        .await
+    }
+
     #[cfg(target_os = "linux")]
     pub(super) fn dvr_trial_membership(&self) -> Option<hiqlite::LocalDbRaftMetrics> {
         match &self.inner {
@@ -2743,12 +2785,24 @@ impl HiqliteAuthStore {
         |store, admission, _| Box::pin(store.install_dv_m7_outcome_schema(admission)),
         |store, admission, _| Box::pin(store.install_dv_m7_supersession_schema(admission)),
         |store, admission, _| Box::pin(store.install_apply_indexes_schema(admission)),
-        |store, admission, _| Box::pin(store.install_analysis_history_sweep_schema(admission)),
+        |store, admission, _| {
+            Box::pin(store.install_analysis_history_sweep_schema(
+                admission,
+                super::analysis_history_sweep::BEFORE_DISPATCH,
+            ))
+        },
         |store, admission, _| Box::pin(store.install_later_run_indexes(admission)),
         // The lease expand replaces the resource views the managed v7 step
         // and the analysis source scope installed above it.
         |store, admission, fresh| Box::pin(store.install_source_leases_schema(admission, fresh)),
         |store, admission, _| Box::pin(store.install_background_job_dispatch(admission)),
+        // Dispatch recreates the version 2 sweep trigger, so version 3 follows.
+        |store, admission, _| {
+            Box::pin(store.install_analysis_history_sweep_schema(
+                admission,
+                super::analysis_history_sweep::VERSION,
+            ))
+        },
         |store, admission, _| Box::pin(store.install_dvr_recording_airing_index(admission)),
         |store, admission, _| Box::pin(store.install_subtitle_translation_indexes(admission)),
         |store, admission, _| Box::pin(store.install_waiter_consumer_index(admission)),
@@ -5803,47 +5857,49 @@ impl HiqliteAuthStore {
             .into_iter()
             .map(|r| (r.name, r.sql))
             .collect::<Vec<_>>();
-        let version = super::analysis_history_sweep::version(&shape)?;
-        if let Some(version) = version {
-            let rows = self
-                .client()
-                // authority: admission must observe the committed marker and cursor paired with the shape.
-                .query_consistent_map::<CountRow, _>(
-                    "analysis_history_sweep_schema_version",
-                    super::analysis_history_sweep::MARKER_SQL,
-                    params!(),
-                )
-                .await?;
-            if !matches!(rows.as_slice(), [row] if row.count == version) {
-                return Err(StoreError::Migration(
-                    "terminal history sweep marker or cursor missing".into(),
-                ));
-            }
+        if super::analysis_history_sweep::version(&shape)?.is_none() {
+            return Ok(None);
         }
-        Ok(version)
+        // The marker and cursor tables exist, so both facts can come from one
+        // statement: a peer's upgrade may have committed since the read above.
+        let rows = self
+            .client()
+            // authority: admission must observe the committed marker and cursor paired with the shape.
+            .query_consistent_map::<MarkedShapeRow, _>(
+                "analysis_history_sweep_schema_version",
+                super::analysis_history_sweep::snapshot_sql(),
+                params!(),
+            )
+            .await?;
+        let marker = rows.first().map_or(0, |row| row.marker);
+        let shape = rows
+            .into_iter()
+            .map(|r| (r.name, r.sql))
+            .collect::<Vec<_>>();
+        super::analysis_history_sweep::marked_version(&shape, marker)
     }
 
     /// Terminal analysis history swept behind a replicated cursor. It
     /// replaces the trigger the frozen ladder's v47 step published, under
-    /// the same name; version 2 carries the whole retention rule.
+    /// the same name; version 2 carries the whole retention rule, and version
+    /// 3 installs only once command dispatch has recreated version 2.
     async fn install_analysis_history_sweep_schema(
         &self,
         admission: SchemaMigrationAdmission<'_>,
+        target: i64,
     ) -> Result<(), StoreError> {
         admit_schema_migration(admission)?;
         let current = self.analysis_history_sweep_schema_version().await?;
-        if current == Some(super::analysis_history_sweep::VERSION) {
+        if current >= Some(target) {
             return Ok(());
         }
-        let statements = super::analysis_history_sweep::migration_statements(current)
+        let statements = super::analysis_history_sweep::migration_statements(current, target)
             .into_iter()
             .map(|sql| (sql, params!()))
             .collect::<Vec<_>>();
         admit_schema_migration(admission)?;
         let result = self.schema_migration_transaction(statements).await;
-        if self.analysis_history_sweep_schema_version().await?
-            == Some(super::analysis_history_sweep::VERSION)
-        {
+        if self.analysis_history_sweep_schema_version().await? >= Some(target) {
             return Ok(());
         }
         result?;
@@ -11613,6 +11669,23 @@ fn sharing_lineage_is_ambiguous(version: i64, sharing_objects: i64) -> bool {
 struct RemoteShapeRow {
     name: String,
     sql: String,
+}
+
+/// A catalogue row beside its extension's marker, read in one statement.
+struct MarkedShapeRow {
+    name: String,
+    sql: String,
+    marker: i64,
+}
+
+impl From<&mut Row<'_>> for MarkedShapeRow {
+    fn from(row: &mut Row<'_>) -> Self {
+        Self {
+            name: row.get("name"),
+            sql: row.get("sql"),
+            marker: row.get("marker"),
+        }
+    }
 }
 
 fn baseline_sharing_statements(schema: &str) -> Vec<&str> {

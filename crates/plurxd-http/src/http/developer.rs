@@ -3256,9 +3256,8 @@ async fn scrub_previews(state: &AppState) -> DeveloperEnableItem {
         Some((file, ready, total)) => {
             format!("Working on file {file}: {ready} of {total} tiles are ready.")
         }
-        None => {
-            "No set is being made now; the sweep only runs while this server is idle.".to_owned()
-        }
+        None => "No set is being made now. Videos nobody opened wait until this server is idle."
+            .to_owned(),
     };
     let waiting = match counts.waiting {
         None => "",

@@ -268,6 +268,6 @@ device. The right pick opens the same approval step a scanned code opens.
 ### Storage
 
 `device_sign_in_nearby (sign_in_id, closed_at)` sits beside `device_sign_ins`
-(SQLite v176 and an idempotent hiqlite install) and its rows go with their
+(SQLite v177 and an idempotent hiqlite install) and its rows go with their
 requests. A row is written with the request, and only when the server can
 prompt for it; `closed_at` is set by the first wrong number.

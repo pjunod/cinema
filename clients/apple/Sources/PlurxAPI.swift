@@ -283,22 +283,13 @@ struct PlurxAPI {
         using session: URLSession? = nil
     ) async throws -> T {
         let authorization = Session.shared.playbackAuthorization
-        let diagnosticOwner = req.value(forHTTPHeaderField: "Authorization") == authorization.token.map { "Bearer " + $0 }
-        let diagnosticStart = ProcessInfo.processInfo.systemUptime
-        let path = req.url?.path ?? ""
-        let diagnosticRoute = path.contains("/auth/") ? "auth" : path.contains("/diagnostics/") ? "diagnostics" : path.contains("/sessions") || path.contains("/decision") ? "playback" : "browse"
-        func observe(_ status: Int, failure: String? = nil) {
-            guard diagnosticOwner, Session.shared.playbackAuthorization.generation == authorization.generation else { return }
-            var facts: [String: DiagnosticFact] = ["route": .text(diagnosticRoute), "method": .text(req.httpMethod ?? "GET"), "status": .number(UInt64(max(0, status))),
-                "duration_ms": .number(UInt64(min(604_800_000, max(0, (ProcessInfo.processInfo.systemUptime - diagnosticStart) * 1000))))]
-            if let failure { facts["failure"] = .text(failure) }
-            DiagnosticRecorder.shared.record("network", "request", facts, generation: authorization.generation)
-        }
+        let owned = req.value(forHTTPHeaderField: "Authorization") == authorization.token.map { "Bearer " + $0 }
+        let observed = DiagnosticRequest(req, generation: owned ? authorization.generation : nil)
         let data: Data
         let resp: URLResponse
         do { (data, resp) = try await ReadAfterHTTP.shared.data(for: req, using: session ?? self.session) }
-        catch { observe(0, failure: "network"); throw Self.transportError(from: error, origin: origin) }
-        observe((resp as? HTTPURLResponse)?.statusCode ?? 0)
+        catch { observed.unanswered(error); throw Self.transportError(from: error, origin: origin) }
+        observed.answered((resp as? HTTPURLResponse)?.statusCode ?? 0, body: data)
         try Self.check(resp, data: data)
         return try Self.decoder.decode(T.self, from: data)
     }
@@ -835,8 +826,14 @@ struct PlurxAPI {
     func prepareHlsStartup(fileId: Int, body: CreateSessionRequest) async throws {
         let context = try PlaybackFileContext.local(fileId)
         var request = try jsonRequest(try context.apiPath("hls/prepare-startup"), body: body)
+        let generation = Session.shared.playbackAuthorization.generation
         Session.shared.authorize(&request)
-        let (data, response) = try await ReadAfterHTTP.shared.data(for: request, using: preparationSession)
+        let observed = DiagnosticRequest(request, generation: generation)
+        let data: Data
+        let response: URLResponse
+        do { (data, response) = try await ReadAfterHTTP.shared.data(for: request, using: preparationSession) }
+        catch { observed.unanswered(error); throw error }
+        observed.answered((response as? HTTPURLResponse)?.statusCode ?? 0, body: data)
         try Self.check(response, data: data)
     }
 

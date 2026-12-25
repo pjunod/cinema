@@ -209,8 +209,8 @@ const SQLITE_SOURCES: &[(&str, &str)] = &[
 
 /// The shared store modules a replicated slice splices `const` SQL from.
 ///
-/// `hiqlite_fragment_index_cluster.rs` builds its history statements around
-/// `ANALYSIS_CANONICAL_CTE`, which lives in `fragment_index_cluster.rs`. Without
+/// `hiqlite_fragment_index_cluster.rs` builds its enqueue statements around
+/// `SUBTITLE_SOURCE_READY_UNCOVERED`, which lives in `fragment_index_cluster.rs`. Without
 /// these, such a statement resolves to a neutral token, stops looking like a
 /// statement, and is never judged.
 const SHARED_CONSTANT_SOURCES: &[(&str, &str)] = &[
@@ -1106,6 +1106,35 @@ fn store_sql_helper_call(expression: &str) -> Option<String> {
                 .captures(expression)
                 .expect("stranded SQL helper takes one literal placeholder");
             Some(super::fragment_index_cluster::analysis_request_stranded_sql(&captures[1]))
+        }
+        "analysis_canonical_cte" => {
+            static CALL: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+            let call = CALL.get_or_init(|| {
+                regex::Regex::new(r#"^(?:[A-Za-z_][A-Za-z0-9_]*::)*analysis_canonical_cte\(\s*"([?$][1-9][0-9]*)"\s*\)$"#)
+                    .expect("analysis history helper grammar")
+            });
+            let captures = call
+                .captures(expression)
+                .expect("analysis history helper takes one literal placeholder");
+            Some(super::fragment_index_cluster::analysis_canonical_cte(
+                &captures[1],
+            ))
+        }
+        "analysis_failure_actionable_sql" => {
+            static CALL: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+            let call = CALL.get_or_init(|| {
+                regex::Regex::new(r#"^(?:[A-Za-z_][A-Za-z0-9_]*::)*analysis_failure_actionable_sql\(\s*"([a-z_]+)"\s*,\s*"([?$][1-9][0-9]*)"\s*,?\s*\)$"#)
+                    .expect("actionable failure helper grammar")
+            });
+            let captures = call
+                .captures(expression)
+                .expect("actionable failure helper takes a row alias and one literal placeholder");
+            Some(
+                super::fragment_index_cluster::analysis_failure_actionable_sql(
+                    &captures[1],
+                    &captures[2],
+                ),
+            )
         }
         "analysis_source_capacity_clause"
         | "analysis_file_turn_clause"
@@ -2341,7 +2370,10 @@ fn is_sqlite_candidate(text: &str) -> bool {
 // 107 -> 108: media::video_files_before (scrub preview sweep) prepares its
 // ?1/?2 page SELECT, then binds exactly [before_id, limit] in the following
 // query_map call, the same shape as its files_missing_* siblings.
-const EXPECTED_UNCHECKED_SQLITE_ARITY: usize = 108;
+// 108 -> 109: analysis_history's CTE is now a censused helper, so its page
+// query is judged at all; before, the imported constant hid it. It prepares
+// ?1..?9 and binds exactly nine values in the following query_map call.
+const EXPECTED_UNCHECKED_SQLITE_ARITY: usize = 109;
 
 #[test]
 fn every_sqlite_placeholder_and_local_binding_arity_is_valid() {
