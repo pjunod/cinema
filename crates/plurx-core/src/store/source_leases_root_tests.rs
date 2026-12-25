@@ -1505,3 +1505,90 @@ async fn the_preview_sweep_makes_way_only_on_the_root_a_viewer_waits_for() {
         .await
         .expect("pictures authority"));
 }
+
+/// The pictures of an opened film are read while its stream is well ahead, and
+/// not while it is not. Everything else keeps waiting for a proven pause.
+#[tokio::test]
+async fn pictures_are_read_beside_a_stream_that_is_well_ahead() {
+    use super::super::background_jobs_resources::{
+        background_may_continue, register_background_custody, release_background_custody,
+        BackgroundSourceOwner,
+    };
+
+    let store = roots_store(&["/media/a"], &[(1, "/media/a/film.mkv")]).await;
+    let reader = |class: &str| {
+        let resource = format!("{class}:node-a:0");
+        let lease = crate::cluster::coordination::Lease {
+            resource: resource.clone(),
+            owner_node_id: "node-a".into(),
+            fence: 1,
+            revision: 1,
+            expires_at_unix_ms: 60_000,
+        };
+        let owner = BackgroundSourceOwner::ReadAttestation {
+            lease,
+            file_id: 1,
+            source_size: 100,
+            source_mtime: 1,
+        };
+        (resource, owner)
+    };
+    let (pictures_lease, pictures) = reader("scrub-read");
+    let (other_lease, other) = reader("subtitle-read-attest");
+    for resource in [pictures_lease, other_lease] {
+        sql(
+            &store,
+            &format!("INSERT INTO job_leases(resource,owner_node_id,fence,revision,expires_at_ms,updated_at_ms) VALUES('{resource}','node-a',1,1,60000,1000)"),
+        )
+        .await;
+    }
+    sql(
+        &store,
+        "INSERT INTO source_leases(lease_id,owner_kind,work_id,fence,node_id,owner_json,resource_keys_json,phase,projection_json,started_at_ms,renewed_at_ms,expires_at_ms)
+         VALUES('stream','playback','stream',1,'node-a','{}',(SELECT json_group_array(resource_key) FROM source_lease_file_resources WHERE file_id=1),'startup','{}',1000,1000,40000)",
+    )
+    .await;
+    let stream = |phase: &str, lead: &str, observed: i64| {
+        format!("UPDATE source_leases SET phase='{phase}',projection_json='{{\"source_quiescent\":false,\"contiguous_lead_ms\":{lead},\"low_ms\":48000,\"high_ms\":80000,\"observed_at_ms\":{observed}}}' WHERE lease_id='stream'")
+    };
+    for (phase, lead, observed, now, may) in [
+        ("startup", "null", 1_000, 1_001, false),
+        ("refill", "null", 1_000, 1_001, false),
+        ("refill", "48000", 1_000, 1_001, false),
+        ("refill", "48001", 1_000, 1_001, true),
+        ("refill", "90000", 1_000, 15_999, true),
+        // Nobody looked for a while, so the buffer may be gone.
+        ("refill", "90000", 1_000, 16_000, false),
+        ("cleanup_pending", "90000", 1_000, 1_001, false),
+        // The stream's server went away without saying that it stopped.
+        ("refill", "90000", 39_999, 40_001, false),
+    ] {
+        let case = format!("{phase}, {lead} ahead, seen {observed}, now {now}");
+        sql(&store, &stream(phase, lead, observed)).await;
+        let registered = register_background_custody(&store, pictures.clone(), now)
+            .await
+            .expect("pictures admission");
+        assert_eq!(registered.is_some(), may, "{case}");
+        assert!(
+            register_background_custody(&store, other.clone(), now)
+                .await
+                .expect("admission")
+                .is_none(),
+            "{case}: no other read"
+        );
+        let Some(registered) = registered else {
+            continue;
+        };
+        // A run that began beside it ends when the buffer runs low.
+        assert!(background_may_continue(&store, pictures.clone(), now)
+            .await
+            .expect("pictures authority"));
+        sql(&store, &stream(phase, "47999", now)).await;
+        assert!(!background_may_continue(&store, pictures.clone(), now)
+            .await
+            .expect("pictures authority"));
+        assert!(release_background_custody(&store, registered, now)
+            .await
+            .expect("release"));
+    }
+}

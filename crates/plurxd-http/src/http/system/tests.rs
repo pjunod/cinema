@@ -216,6 +216,7 @@ fn partial_coverage_preserves_legacy_settings_facts_and_reports_the_enabled_poli
 
 fn test_delivery(method: &'static str, started_unix: i64) -> Delivery {
     Delivery {
+        shared: None,
         stop_kind: None,
         stop_id: None,
         vod_observation: None,
@@ -364,6 +365,7 @@ fn clustered_activity_attributes_answered_rows_and_names_missing_nodes() {
                         workers: None,
                         node_id: "node-b".to_owned(),
                         deliveries: vec![ActivityDelivery {
+                            shared: None,
                             stop_id: None,
                             vod_observation: None,
                             method: "direct".to_owned(),
@@ -510,6 +512,42 @@ fn source_processed_stop_selects_only_the_answered_owner() {
     let missing =
         PeerActivityRead::Peers(vec![("source-node".into(), PeerActivityOutcome::TimedOut)].into());
     assert!(source_processed_owner(&missing, &id).is_err());
+}
+
+/// A shared stream with no processed work is in no `source_processed` list;
+/// its Stop still finds the node from the delivery row that names it.
+#[test]
+fn a_shared_streams_stop_finds_its_node_from_the_delivery_row() {
+    let id = format!("source-s-{}", "a".repeat(64));
+    let snapshot: crate::http::internal_activity::ActivitySnapshot =
+        serde_json::from_value(serde_json::json!({
+            "node_id": "source-node",
+            "deliveries": [{
+                "method": "direct", "user": "Shared viewer", "title": "Shared playback",
+                "file_id": 0, "item_id": 0, "started_unix": 100, "idle_seconds": 0,
+                "delivered_bytes": null, "delivered_bps": null,
+                "shared": {
+                    "stop_id": id, "title": "The film", "file_id": 7, "item_id": 9, "recipient_name": "Riley",
+                    "viewer": "3F9A000000000001", "open": true
+                }
+            }]
+        }))
+        .expect("Source activity snapshot");
+    let row = ClusterDelivery::peer(snapshot.deliveries[0].clone(), "source-node".into());
+    assert_eq!(row.stop_kind, Some("shared"));
+    assert_eq!(row.stop_id.as_deref(), Some(id.as_str()));
+    assert_eq!((row.file_id, row.item_id), (7, 9));
+    let member = finish_shared_rows(vec![row], false).remove(0);
+    assert!(member.shared.is_none() && member.stop_kind.is_none() && member.stop_id.is_none());
+    assert_eq!((member.file_id, member.item_id), (0, 0));
+    let peers = PeerActivityRead::Peers(
+        vec![(
+            "source-node".into(),
+            PeerActivityOutcome::Answered(Box::new(snapshot)),
+        )]
+        .into(),
+    );
+    assert_eq!(source_processed_owner(&peers, &id), Ok(Some("source-node")));
 }
 
 #[test]

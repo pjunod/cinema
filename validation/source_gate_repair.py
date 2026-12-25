@@ -3,6 +3,7 @@
 import base64
 import binascii
 import io
+import copy
 import json
 import os
 from pathlib import Path
@@ -26,6 +27,34 @@ ANDROID_COMPILE_TASKS = (
 )
 ANDROID_VERIFY_ERROR = "ModuleNotFoundError: No module named 'tomllib'"
 TASK_HEADER = re.compile(r'received task ([1-9]\d*) of job ([\w-]+), triggered by event: workflow_dispatch\b')
+
+
+class CachedReadAPI:
+    """Reuse one run's immutable evidence reads within the existing API budget."""
+    def __init__(self, api):
+        self.api = api
+        self.cache = {}
+
+    def __getattr__(self, name):
+        return getattr(self.api, name)
+
+    def read(self, method, path, query=None, field=None):
+        if path.startswith('/branches/'):
+            return getattr(self.api, method)(path, query)
+        key = (method, path, json.dumps(query, sort_keys=True), field)
+        if key not in self.cache:
+            call = getattr(self.api, method)
+            self.cache[key] = call(path, query, field=field) if method == 'pages' else call(path, query)
+        return copy.deepcopy(self.cache[key])
+
+    def get(self, path, query=None):
+        return self.read('get', path, query)
+
+    def bytes(self, path, query=None):
+        return self.read('bytes', path, query)
+
+    def pages(self, path, query=None, field=None):
+        return self.read('pages', path, query, field)
 
 
 def execution_log(api, job, key):
@@ -983,7 +1012,6 @@ def require_gate_pointer(pull, run):
 
 def repair_result(api, repo, pull, binding, value, root, run):
     from validation import qualification
-    from validation.publish_cinema_main import CachedReadAPI
     from validation import source_gate_landing as landing
     from validation import workspace_rust_continuation as workspace
 

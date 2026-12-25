@@ -54,6 +54,8 @@ waits for wants the source. Queued maintenance does not refuse it. Only one exis
 video a viewer opened, the sweep reads as viewer preparation instead (resource
 `scrub-read:<node>:0`): maintenance yields to it, it yields to every other
 viewer read, and other preparations are admitted as if it were not there.
+It alone may also read beside a stream in `refill` that was seen in the last
+15 s with more than its low mark buffered.
 
 The expanded lease catalog is forward-only. The origin/main binary at
 32fa rejects its rewritten pause/resume SQL during the exact

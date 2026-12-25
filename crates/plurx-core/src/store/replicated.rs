@@ -166,7 +166,8 @@ pub const SQLITE_TRANSACTION_SITES: &[SqliteTransactionSite] = &[
         mechanism: TransactionMechanism::RusqliteTransaction,
         shape: TransactionShape::BatchWrite,
     },
-    // Memberships and rejections move before the merged tag goes.
+    // Rows are rewritten, and memberships and rejections move, before the
+    // merged tag goes.
     SqliteTransactionSite {
         module: "curation.rs",
         method: "merge_tags",
@@ -178,6 +179,14 @@ pub const SQLITE_TRANSACTION_SITES: &[SqliteTransactionSite] = &[
     SqliteTransactionSite {
         module: "curation.rs",
         method: "set_tag_members",
+        is_async: true,
+        mechanism: TransactionMechanism::RusqliteTransaction,
+        shape: TransactionShape::BatchWrite,
+    },
+    // One title's checklist comes off and goes on in one boundary.
+    SqliteTransactionSite {
+        module: "curation.rs",
+        method: "set_item_tags",
         is_async: true,
         mechanism: TransactionMechanism::RusqliteTransaction,
         shape: TransactionShape::BatchWrite,
@@ -1723,7 +1732,8 @@ mod tests {
         // Playback handoff redemption adds one fixed claim/mint batch.
         // Node removal retires the removed node's analysis requests and their
         // attempts in one batch (`retire_analysis_requests_for_node`).
-        // Curation adds three: tag merge, bulk membership, suggestion rejections.
+        // Curation adds four: tag merge, bulk membership, one title's checklist,
+        // suggestion rejections.
         // Adaptive resources add three: the attempt authority's read snapshot
         // and statement batch, and the guarded resource-capacity update.
         // Enhancement admin priority adds one atomic catalogue check and install.
@@ -1732,7 +1742,7 @@ mod tests {
         // cancels the rows in one batch (`retire_stranded_subtitle_requests`).
         // Retiring an unused Dolby Vision recovery guard unlinks its row and
         // deletes the guard in one batch (`retire_dv_recovery_guard_intent`).
-        assert_eq!(methods.len(), 127);
+        assert_eq!(methods.len(), 128);
     }
 
     mod source_inventory {

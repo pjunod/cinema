@@ -666,7 +666,13 @@ async fn bounded_native_indexed_s_startup_disposes_without_serving() {
             "one durable cleanup adoption preceded the close"
         );
     }
-    drop(runtime);
+    // Join the journal worker: a plain drop leaves SQLite's last close, which
+    // removes the WAL files, racing the reopen.
+    Arc::try_unwrap(runtime)
+        .ok()
+        .expect("the previous owner is gone")
+        .drain()
+        .expect("previous owner's journal worker joined");
 
     // The next daemon is a new process: reopening under the identity this one
     // already recorded must conflict.
@@ -814,7 +820,11 @@ async fn assert_next_boot_disposes(root: &std::path::Path, output: &std::path::P
             .unwrap();
         assert_eq!(holders, 0, "no same-boot adoption was needed");
     }
-    runtime.drain().expect("the daemon's journal is closed");
+    // Join the journal worker: a plain drop leaves SQLite's last close, which
+    // removes the WAL files, racing the reopen.
+    runtime
+        .drain()
+        .expect("rebooted owner's journal worker joined");
 
     // The next daemon is a new process: reopening under the identity this one
     // already recorded must conflict.

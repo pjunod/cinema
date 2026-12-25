@@ -16,9 +16,9 @@
 use std::collections::VecDeque;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use plurx_core::domain::MediaFile;
 use serde::{Deserialize, Serialize};
@@ -46,6 +46,11 @@ const MANIFEST: &str = "set.json";
 const WANTED_MAX: usize = 64;
 /// How often serving a set moves it up the eviction order.
 const TOUCH_EVERY: Duration = Duration::from_secs(60);
+/// A set that got a sheet this recently is being worked on. A run writes one
+/// every few seconds and the longest pause between runs is 30 s.
+const GROWING_MS: i64 = 90 * 1000;
+/// How often one open video may look for a node to make its pictures.
+const PLACE_EVERY: Duration = Duration::from_secs(10);
 /// A sheet is about 200 KB; anything near this is not one of ours.
 pub const MAX_SHEET_BYTES: usize = 4 * 1024 * 1024;
 
@@ -149,6 +154,13 @@ pub struct HeldSet {
     pub manifest: Manifest,
     /// Milliseconds since the last sheet was added.
     pub idle_ms: i64,
+}
+
+impl HeldSet {
+    /// Unfinished, and somebody is adding to it.
+    pub fn growing(&self) -> bool {
+        !self.manifest.complete() && self.idle_ms < GROWING_MS
+    }
 }
 
 pub fn valid_generation(value: &str) -> bool {
@@ -284,6 +296,12 @@ pub struct ScrubPreviews {
     sheets_served: AtomicU64,
     building: Mutex<Option<(i64, u32, u32)>>,
     waiting: Mutex<Option<Waiting>>,
+    /// The files being made for viewers, between their runs too.
+    engaged: Mutex<Vec<i64>>,
+    /// The sweep holds this node's background lane now.
+    running: AtomicBool,
+    /// Videos a node was looked for lately, and when.
+    placed: Mutex<VecDeque<(i64, Instant)>>,
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -301,6 +319,9 @@ impl ScrubPreviews {
             sheets_served: AtomicU64::new(0),
             building: Mutex::new(None),
             waiting: Mutex::new(None),
+            engaged: Mutex::default(),
+            running: AtomicBool::new(false),
+            placed: Mutex::default(),
         })
     }
 
@@ -345,6 +366,32 @@ impl ScrubPreviews {
         wanted.push_back(file_id);
         drop(wanted);
         self.wake.notify_one();
+    }
+
+    /// Whether to look for a node to make this file's pictures now. A player
+    /// asks again while a set is unfinished, and each look asks other nodes.
+    pub fn may_place(&self, file_id: i64) -> bool {
+        let mut placed = locked(&self.placed);
+        placed.retain(|(_, at)| at.elapsed() < PLACE_EVERY);
+        if placed.len() >= WANTED_MAX || placed.iter().any(|(id, _)| *id == file_id) {
+            return false;
+        }
+        placed.push_back((file_id, Instant::now()));
+        true
+    }
+
+    /// Whether this node could start on a video now without running beside a
+    /// viewer or behind another job. What the sweep does for nobody in
+    /// particular makes way, so it does not count.
+    pub fn is_free_for(&self, transcode: &crate::transcode::TranscodeManager, file: i64) -> bool {
+        let engaged = locked(&self.engaged).clone();
+        if !engaged.is_empty() {
+            return engaged.contains(&file);
+        }
+        if locked(&self.wanted).iter().any(|id| *id != file) {
+            return false;
+        }
+        self.running.load(Ordering::Relaxed) || transcode.fragment_worker_may_start()
     }
 
     fn next_wanted(&self) -> Option<i64> {
