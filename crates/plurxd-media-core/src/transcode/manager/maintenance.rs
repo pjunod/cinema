@@ -828,7 +828,32 @@ impl TranscodeManager {
         self: Arc<Self>,
         #[cfg(target_os = "linux")] compact_source_starts: Box<dyn Fn() + Send + Sync>,
     ) {
-        let mut ticker = tokio::time::interval(FLOW_CONTROL_REPAIR_INTERVAL);
+        self.reap_loop_every(
+            FLOW_CONTROL_REPAIR_INTERVAL,
+            #[cfg(target_os = "linux")]
+            compact_source_starts,
+        )
+        .await;
+    }
+
+    /// The daemon's loop with no maintenance tick after its immediate first
+    /// one, so whatever a test then sees reconciled was reconciled by a
+    /// wakeup, however long the host took over it.
+    #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+    pub async fn fixture_reap_loop_without_ticks(
+        self: Arc<Self>,
+        compact_source_starts: Box<dyn Fn() + Send + Sync>,
+    ) {
+        self.reap_loop_every(Duration::from_secs(24 * 60 * 60), compact_source_starts)
+            .await;
+    }
+
+    async fn reap_loop_every(
+        self: Arc<Self>,
+        tick: Duration,
+        #[cfg(target_os = "linux")] compact_source_starts: Box<dyn Fn() + Send + Sync>,
+    ) {
+        let mut ticker = tokio::time::interval(tick);
         #[cfg(target_os = "linux")]
         let application_release = self.vod.finite_close_progress_signal();
         #[cfg(not(target_os = "linux"))]

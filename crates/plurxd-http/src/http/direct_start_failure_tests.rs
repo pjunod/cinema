@@ -642,9 +642,9 @@ async fn local_direct_play_prepares_on_the_real_node_runtime() {
 /// 15-second maintenance tick (two ticks to free one), so a player asking
 /// for ranges faster than about two a second held them all and the next
 /// range got 503 "every owner slot is held" (seen live in production). With the
-/// daemon's maintenance loop running, finished ranges must give their slots
-/// back within moments, and more ranges than there are slots must open one
-/// after another.
+/// daemon's maintenance loop running but never ticking, finished ranges must
+/// still give their slots back, and more ranges than there are slots must open
+/// one after another.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn finished_direct_ranges_free_their_owner_slots_without_waiting_for_the_tick() {
     use plurx_core::adaptive_resources::runtime::direct_source::DirectSourceBinding;
@@ -715,7 +715,8 @@ async fn finished_direct_ranges_free_their_owner_slots_without_waiting_for_the_t
         Some(Arc::clone(&runtime)),
     );
     let manager = Arc::clone(&state.transcode);
-    let reaper = tokio::spawn(Arc::clone(&manager).reap_loop(Box::new(|| {})));
+    let reaper =
+        tokio::spawn(Arc::clone(&manager).fixture_reap_loop_without_ticks(Box::new(|| {})));
     // Let the loop take its immediate first tick, so every slot freed below
     // is freed by a wakeup and not by a tick.
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -734,7 +735,10 @@ async fn finished_direct_ranges_free_their_owner_slots_without_waiting_for_the_t
     let released = |what: String| {
         let manager = Arc::clone(&manager);
         async move {
-            tokio::time::timeout(Duration::from_secs(5), async {
+            // No tick can free a slot here, so this bound is only a hang
+            // guard: a settle writes the durable ledger, and a stalled host
+            // can hold one write for many seconds.
+            tokio::time::timeout(Duration::from_secs(60), async {
                 while manager.fixture_local_direct_custody() != (0, 0) {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
@@ -742,8 +746,8 @@ async fn finished_direct_ranges_free_their_owner_slots_without_waiting_for_the_t
             .await
             .unwrap_or_else(|_| {
                 panic!(
-                    "{what} still held 5 s after finishing: (active, settling) = {:?}; \
-                     the maintenance tick is 15 s",
+                    "{what} still held 60 s after finishing: (active, settling) = {:?}; \
+                     no wakeup freed it",
                     manager.fixture_local_direct_custody()
                 )
             });
