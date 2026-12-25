@@ -4297,7 +4297,9 @@ impl TranscodeManager {
             // or stored-account probe can authorize the foreign descriptor.
             (evidence.document().to_owned(), None)
         } else {
-            let probe = async {
+            // Boxed: `OnceCell::get_or_try_init` keeps this future three times
+            // over in its own, and that 45 KB sat in every future above it.
+            let probe = Box::pin(async {
                 let held_plan_handle = source.handle.try_clone().map(Arc::new).map_err(|error| {
                     vod_refusal_error(
                         "vod_source_rescan_required",
@@ -4331,7 +4333,7 @@ impl TranscodeManager {
                         None,
                     ),
                 })
-            };
+            });
             // Every soundtrack of one split copy start holds the same source
             // revision: one held verification serves them all.
             let shared = req
