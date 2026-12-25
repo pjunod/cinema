@@ -83,12 +83,14 @@ test('a sweep along the bar loads one sheet at a time and then only the last pla
   release();h.hold=null;await settle();
   assert.deepEqual(h.requests.map(url=>url.split('/').pop()),['0','28']);
 });
-test('a server without tiles leaves the time alone and is not asked again for a minute',async()=>{
+test('a server without tiles leaves the time alone and is not asked again at once',async()=>{
   const h=harness({...MANIFEST,ready_tiles:0,tile_width:0,tile_height:0});
   for(const s of [1,2,3]){h.show(s);await settle();}
   assert.deepEqual(h.requests,['/files/7/scrub-previews']);
   assert.equal(h.nodes.pseektip.hidden,false);assert.equal(h.nodes.pseektipart.hidden,true);
-  h.clock.ms=60000;h.show(4);await settle();
+  h.clock.ms=14999;h.show(4);await settle();
+  assert.equal(h.requests.length,1);
+  h.clock.ms=15000;h.show(4);await settle();
   assert.equal(h.requests.length,2,'an unfinished set may have grown');
 });
 test('a sheet that fails is left alone for a while',async()=>{

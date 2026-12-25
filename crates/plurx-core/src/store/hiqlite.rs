@@ -284,6 +284,10 @@ const LUMINANCE_SCHEMA_MIGRATION_SOURCE: i64 = FIELD_ORDER_SCHEMA_VERSION;
 /// learner admission" and must not.
 pub const AUTH_LEARNER_PROTOCOL: i64 = 5;
 
+/// How often [`TimedClient::catch_up_local_replica`] looks at the applied index.
+const LOCAL_CATCH_UP_POLL: Duration = Duration::from_millis(5);
+/// Its limit: short enough to leave the request that wrote room to answer.
+const LOCAL_CATCH_UP_LIMIT: Duration = Duration::from_secs(2);
 const STORE_TIMEOUT: Duration = crate::cluster::timing::store::STORE_TIMEOUT;
 const AUTHORITY_READ_TIMEOUT_RETRY_DELAY: Duration =
     crate::cluster::timing::store::AUTHORITY_READ_TIMEOUT_RETRY_DELAY;
@@ -1615,6 +1619,44 @@ impl TimedClient {
             #[cfg(test)]
             TimedClientInner::Disconnected | TimedClientInner::InjectedConsistentRead(_) => false,
         }
+    }
+
+    /// Wait until this process's replica has applied everything the cluster had
+    /// committed when the call began, so a local read that follows sees every
+    /// write acknowledged before it. A client without a replica here has
+    /// nothing to wait for.
+    pub(super) async fn catch_up_local_replica(
+        &self,
+        method: &'static str,
+    ) -> Result<(), StoreError> {
+        if !self.has_local_replica() {
+            return Ok(());
+        }
+        let mark = self
+            .inner()
+            .local_db_applied_mark()
+            .map_err(database_error)?;
+        time_store_operation(
+            &STORE_OPERATION_METRICS,
+            StoreOperationClass::AuthorityRead,
+            method,
+            async {
+                tokio::time::timeout(
+                    LOCAL_CATCH_UP_LIMIT,
+                    timeout_store(async {
+                        let committed = self.inner().db_quorum_watermark().await?.committed_index;
+                        while mark.applied_index() < committed {
+                            tokio::time::sleep(LOCAL_CATCH_UP_POLL).await;
+                        }
+                        Ok::<_, hiqlite::Error>(())
+                    }),
+                )
+                .await
+                .unwrap_or_else(|_| Err(StoreError::Database(REPLICATED_STORE_TIMEOUT.to_owned())))
+            },
+            |()| true,
+        )
+        .await
     }
 
     #[cfg(target_os = "linux")]

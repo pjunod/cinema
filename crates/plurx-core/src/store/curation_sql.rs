@@ -58,17 +58,30 @@ pub(crate) const TAG_BY_ID: &str = concat!(
     tag_cols!(),
     " FROM library_curation_tags t WHERE t.id = $1"
 );
+/// The columns of `tag_cols!`, in its order, as a tag write returns them. A
+/// write answers with its own row: reading it back from a replica that has not
+/// applied the write yet would miss a tag that exists.
+macro_rules! returning_tag {
+    ($count:literal) => {
+        concat!(
+            " RETURNING id, name, owner_user_id, color, suggest_terms, archived_at_ms, \
+             created_by, created_at_ms, ",
+            $count,
+            " AS item_count"
+        )
+    };
+}
 /// `ON CONFLICT DO NOTHING` + `RETURNING`: no row back means a tag with that
 /// key already exists in that scope, which the caller reports as such.
-pub(crate) const INSERT_TAG: &str = "INSERT INTO library_curation_tags(name, name_key, owner_user_id, color, suggest_terms, created_by, created_at_ms) \
-     VALUES($1, $2, $3, $4, '[]', $5, $6) ON CONFLICT DO NOTHING RETURNING id";
+pub(crate) const INSERT_TAG: &str = concat!("INSERT INTO library_curation_tags(name, name_key, owner_user_id, color, suggest_terms, created_by, created_at_ms) \
+     VALUES($1, $2, $3, $4, '[]', $5, $6) ON CONFLICT DO NOTHING", returning_tag!("0"));
 /// Each optional field is `NULL` to leave it alone; `$5` says whether the
 /// archive stamp is being set (to `$6`, which may itself be `NULL`).
-pub(crate) const UPDATE_TAG: &str = "UPDATE library_curation_tags SET \
+pub(crate) const UPDATE_TAG: &str = concat!("UPDATE library_curation_tags SET \
      name = COALESCE($1, name), name_key = COALESCE($2, name_key), color = COALESCE($3, color), \
      suggest_terms = COALESCE($4, suggest_terms), \
      archived_at_ms = CASE WHEN $5 THEN $6 ELSE archived_at_ms END \
-     WHERE id = $7";
+     WHERE id = $7", returning_tag!("(SELECT count(*) FROM library_curation_item_tags c WHERE c.tag_id = library_curation_tags.id)"));
 pub(crate) const DELETE_TAG: &str = "DELETE FROM library_curation_tags WHERE id = $1";
 /// Merge `$2` into `$1`: memberships and rejections move (the target's own
 /// rows win a collision), then the source goes, cascading what is left.
@@ -150,7 +163,8 @@ pub(crate) const ROWS_NAMING_TAG: &str = "SELECT id, owner_user_id, title, spec,
        UNION ALL SELECT 1 FROM json_each(r.spec, '$.none_of') g WHERE json_extract(g.value, '$.tag') = $1) \
      ORDER BY id";
 pub(crate) const INSERT_ROW: &str = "INSERT INTO library_curation_rows(owner_user_id, title, spec, created_by, created_at_ms, updated_at_ms) \
-     VALUES($1, $2, $3, $4, $5, $5) RETURNING id";
+     VALUES($1, $2, $3, $4, $5, $5) \
+     RETURNING id, owner_user_id, title, spec, created_by, created_at_ms, updated_at_ms";
 pub(crate) const UPDATE_ROW: &str =
     "UPDATE library_curation_rows SET title = $1, spec = $2, updated_at_ms = $3 WHERE id = $4";
 pub(crate) const DELETE_ROW: &str = "DELETE FROM library_curation_rows WHERE id = $1";
