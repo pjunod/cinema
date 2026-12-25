@@ -905,6 +905,9 @@ pub fn summarize_activity(observation: &JobOverviewObservation) -> ActivitySumma
 
 /// Yield codes that say the node was interrupted or busy for the moment,
 /// not that it cannot run the job; they never make a job blocked.
+/// `artwork_holder_unreachable` is a hydration waiting for the peer that
+/// holds the bytes to serve again: that node's outage is reported as its
+/// own, and no other node can take a job bound to this node's copy.
 macro_rules! transient_yield_sql {
     ($code:literal) => {
         concat!(
@@ -912,7 +915,7 @@ macro_rules! transient_yield_sql {
             $code, " LIKE '%busy' OR ", $code,
             " IN ('lease_lost','pass_deadline','worker_retired','retention_capacity','waiting_for_playback_capacity',",
             "'awaiting_artifact_repair','cache_maintenance','source_changed','source_attestation_timeout',",
-            "'library_turn_limit'))"
+            "'library_turn_limit','artwork_holder_unreachable'))"
         )
     };
 }

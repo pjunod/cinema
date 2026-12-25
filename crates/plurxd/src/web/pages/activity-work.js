@@ -501,6 +501,7 @@ const ACTIVITY_YIELD_REASONS={
   cache_maintenance:"Waited for cache maintenance",source_changed:"The source file changed",
   foreground_preempted:"Gave way to someone pressing play",preempted:"Gave way to more urgent work",
   worker_interrupted:"Its worker was interrupted",worker_retired:"Its worker was replaced",
+  artwork_holder_unreachable:"Waiting for the server that holds the artwork",
   source_registration_unavailable:"The source wasn’t registered yet",refit_interrupted:"Dolby Vision refit was interrupted",
   levels_preempted:"Gave way to playback while measuring levels",levels_source_interrupted:"Lost the source while measuring levels",
   title_interrupted:"Title pass was interrupted",title_yielded_to_probe:"Title pass gave way to a library scan",title_yielded_to_own_playback:"Title pass restarted for a viewer of this title",title_yielded_to_playback_title:"Title pass gave way to a title a viewer is waiting for",title_playback_released:"Its viewer left before the title pass finished",title_source_interrupted:"Lost the source during the title pass",
