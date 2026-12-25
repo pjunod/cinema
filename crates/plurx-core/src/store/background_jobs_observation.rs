@@ -905,6 +905,9 @@ pub fn summarize_activity(observation: &JobOverviewObservation) -> ActivitySumma
 
 /// Yield codes that say the node was interrupted or busy for the moment,
 /// not that it cannot run the job; they never make a job blocked.
+/// `title_qualification_continuation` is here because a title turn hands
+/// back under it only after storing its verdict or finding nothing due
+/// (`hand_back_code` in the title worker): the job waits for its own work.
 macro_rules! transient_yield_sql {
     ($code:literal) => {
         concat!(
@@ -912,7 +915,7 @@ macro_rules! transient_yield_sql {
             $code, " LIKE '%busy' OR ", $code,
             " IN ('lease_lost','pass_deadline','worker_retired','retention_capacity','waiting_for_playback_capacity',",
             "'awaiting_artifact_repair','cache_maintenance','source_changed','source_attestation_timeout',",
-            "'library_turn_limit'))"
+            "'library_turn_limit','title_qualification_continuation'))"
         )
     };
 }
@@ -941,7 +944,8 @@ const WAITING_ON_SQL: &str = r#"(SELECT scan.waiting_on FROM background_library_
 ///   the holder answers.
 /// - `refused`: its last two attempts both yielded (a node-local refusal:
 ///   requeued without being charged) on the same node with the same code,
-///   and that code is not a transient interruption. `refused_by` is that
+///   and that code is neither a transient interruption nor a title turn's
+///   settled hand-back. `refused_by` is that
 ///   node, `detail` the code, `suggested_node` the newest other node that
 ///   succeeded a job of the same kind in the last 30 minutes.
 pub(super) fn blocked_sql() -> String {
