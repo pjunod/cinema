@@ -5,26 +5,55 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 
 /**
- * Whether this controller has presented a frame, and the opening's time to
- * first frame (Health, "Started in").
+ * The start of this controller's playback, in one place: when the opening
+ * began, whether a frame has been presented, and how long that took (Health,
+ * "Started in"). The header's Starting state and its elapsed time read the same
+ * record, so the two cannot disagree.
+ *
+ * The opening is when the start was asked for, or failing that the first
+ * attempt. A repair before the first frame (the
+ * untunnelled retry, a fallback, a failover) begins another telemetry attempt
+ * but not another opening: the viewer has been waiting since the first one.
+ * A seek before the first frame, or a later attempt still carrying one, leaves
+ * the start with no time to report.
  *
  * Media3 fires onRenderedFirstFrame on every in-place seek too (its renderer
  * resets the first-frame state on a position reset), and after a surface
- * re-attach; the telemetry measures no time for those. Once a frame has been
- * presented it stays presented, and a later unmeasured first frame never
- * erases the opening's measurement.
+ * re-attach or a reopened stream. Once a frame has been presented it stays
+ * presented, and nothing later changes the opening's time.
  */
 internal class FirstFrameRecord {
+    private var openedAtMs: Long? = null
+    private var attempted = false
+    private var seekedBeforeFirstFrame = false
     var presented: Boolean by mutableStateOf(false)
         private set
     var timeToFirstFrameMs: Long? by mutableStateOf(null)
         private set
 
-    /** A frame reached the surface; [measuredMs] is null when the telemetry declined to measure it. */
-    fun rendered(measuredMs: Long?) {
-        presented = true
-        if (measuredMs != null) timeToFirstFrameMs = measuredMs
+    /** The start was asked for; only the first call counts. */
+    fun opened(atMs: Long) {
+        if (!presented && openedAtMs == null) openedAtMs = atMs
     }
+
+    /** A playback attempt began; the first is the opening's own, whatever it carries. */
+    fun attempt(atMs: Long, seekPending: Boolean) {
+        if (presented) return
+        opened(atMs)
+        if (attempted && seekPending) seekedBeforeFirstFrame = true
+        attempted = true
+    }
+
+    /** A frame reached the surface. */
+    fun rendered(atMs: Long) {
+        if (presented) return
+        presented = true
+        if (!seekedBeforeFirstFrame) timeToFirstFrameMs = openedAtMs?.let { (atMs - it).coerceAtLeast(0) }
+    }
+
+    /** How long the viewer has waited so far; null once started. */
+    fun startingElapsedMs(nowMs: Long): Long? =
+        openedAtMs?.takeIf { !presented }?.let { (nowMs - it).coerceAtLeast(0) }
 }
 
 /** The panel's phase for the library player (design §2.7). */

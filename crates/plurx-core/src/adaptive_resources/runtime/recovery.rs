@@ -4,6 +4,8 @@
 #![cfg(target_os = "linux")]
 
 mod producer;
+#[cfg(test)]
+mod startup_tests;
 pub(super) use producer::RecoveredProducerNativeParts;
 pub(super) use producer::RecoveryRAdoption;
 pub(crate) use producer::{ImportedActiveR, NativeActiveRImportProof, RecoveredRAuthority};
@@ -1150,11 +1152,13 @@ impl NodeResourceRuntime {
     /// rendition namespace. This query keeps all original charges and grants
     /// no capability to reopen or remove scratch.
     pub fn has_unreconciled_custody_outside_rolling_copy_quarantine(&self) -> bool {
-        let root = self
-            .rendition_root
+        self.has_unreconciled_custody_outside_quarantine(self.canonical_rendition_root())
+    }
+
+    fn canonical_rendition_root(&self) -> Option<&Path> {
+        self.rendition_root
             .as_deref()
-            .filter(|_| self.rendition_root_is_canonical);
-        self.has_unreconciled_custody_outside_quarantine(root)
+            .filter(|_| self.rendition_root_is_canonical)
     }
 
     fn has_unreconciled_custody_outside_quarantine(&self, quarantine_root: Option<&Path>) -> bool {
@@ -1164,17 +1168,88 @@ impl NodeResourceRuntime {
         if state.invalid || state.native_overage_fenced || state.any_support() {
             return true;
         }
-        let active: Vec<_> = self
-            .recovered_bindings
-            .iter()
-            .filter_map(|(id, binding)| {
-                state
-                    .entries
-                    .contains_key(&binding.reservation)
-                    .then_some(*id)
-            })
-            .collect();
+        let active = self.active_recovered(&state, |_| true);
         drop(state);
+        self.any_unadopted(&active, quarantine_root)
+    }
+
+    /// Whether nothing of an earlier daemon instance can still run or hold
+    /// capacity: all its processes are proven to have ended, and no custody it
+    /// recorded is still charged here, unless this instance has adopted it.
+    /// An extinct rolling copy in the quarantine stays charged but does not
+    /// count, as in the query above: it never belongs to an attempt.
+    /// `false` also covers an instance this node never recorded and one whose
+    /// processes might survive, as after a crash outside a container.
+    pub fn previous_instance_settled(&self, instance: Uuid) -> bool {
+        if instance == self.owner.owner_id || !self.journal.previous_instance_exited(instance) {
+            return false;
+        }
+        self.previous_custody_settled(instance)
+    }
+
+    /// The custody half of [`Self::previous_instance_settled`]. What this
+    /// instance adopted has a durable holder of its own and stays charged
+    /// here, so it no longer belongs to the earlier instance.
+    fn previous_custody_settled(&self, instance: Uuid) -> bool {
+        let recovered = &self.recovered;
+        let recorded = recovered
+            .obligations
+            .iter()
+            .map(|record| (record.owner_id, record.obligation_id));
+        let r_holders = recovered
+            .recovered_r_holders
+            .iter()
+            .map(|holder| (holder.current_owner_id, holder.obligation_id));
+        let s_holders = recovered
+            .recovered_s_holders
+            .iter()
+            .map(|holder| (holder.current_owner_id, holder.obligation_id));
+        let named: BTreeSet<Uuid> = recorded
+            .chain(r_holders)
+            .chain(s_holders)
+            .filter(|(owner, _)| *owner == instance)
+            .map(|(_, obligation)| obligation)
+            .collect();
+        let Ok(state) = self.ledger.inner.lock() else {
+            return false;
+        };
+        if state.invalid {
+            return false;
+        }
+        let active = self.active_recovered(&state, |id| named.contains(&id));
+        drop(state);
+        !self.any_unadopted(&active, self.canonical_rendition_root())
+    }
+
+    #[cfg(feature = "fixtures")]
+    pub fn previous_custody_settled_for_test(&self, instance: Uuid) -> bool {
+        self.previous_custody_settled(instance)
+    }
+
+    /// The instances holding retained S that an earlier instance produced.
+    #[cfg(feature = "fixtures")]
+    pub fn recovered_s_owners_for_test(&self) -> Vec<Uuid> {
+        self.recovered
+            .recovered_s_holders
+            .iter()
+            .map(|holder| holder.current_owner_id)
+            .collect()
+    }
+
+    /// The selected restored obligations that the ledger still charges.
+    fn active_recovered(&self, state: &State, select: impl Fn(Uuid) -> bool) -> Vec<Uuid> {
+        self.recovered_bindings
+            .iter()
+            .filter(|(id, binding)| {
+                select(**id) && state.entries.contains_key(&binding.reservation)
+            })
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// Whether any of these charged obligations has no committed adoption by
+    /// this instance, outside the optional canonical quarantine.
+    fn any_unadopted(&self, active: &[Uuid], quarantine_root: Option<&Path>) -> bool {
         let Ok(adoptions) = self.recovered_adoptions.lock() else {
             return true;
         };

@@ -15,7 +15,13 @@ enum Phase: Equatable {
 /// request, image, and media URL at once.
 @MainActor
 final class AppModel: ObservableObject {
-    @Published var phase: Phase = .loading
+    @Published var phase: Phase = .loading {
+        didSet {
+            #if os(tvOS)
+            shareSignInWithTopShelf()
+            #endif
+        }
+    }
     @Published var busy = false
     @Published var authError: String?
 
@@ -26,6 +32,16 @@ final class AppModel: ObservableObject {
     /// The reader's lists, newest first; empty hides their Home rows.
     @Published var watchlist: [Item] = []
     @Published var favorites: [Item] = []
+    /// Everything on the reader's watchlist, not only what its Home row shows.
+    @Published private(set) var watchlistIDs: Set<Int> = []
+    private var watchlistBusy: Set<Int> = []
+    /// Bumped by every list change and read; an answer older than the latest is dropped.
+    private var listRevision = 0
+    /// A title's watched state changed here. Screens that hold their own copy
+    /// of the title take the new state from it instead of waiting for a reload.
+    let titleChanges = PassthroughSubject<Item, Never>()
+    /// Why the last long-press action did not happen; shown once at the root.
+    @Published var titleActionError: String?
     @Published var comingSoon: [ComingSoonEntry] = []
     @Published var libraries: [Library] = []
     @Published var libraryPreviews: [Int: [Item]] = [:]
@@ -58,6 +74,8 @@ final class AppModel: ObservableObject {
     /// rest of AppModel.
     let discovery: ServerDiscovery
 
+    /// The node serving this session. It moves when another node of the same
+    /// cluster takes over; `identityOrigin` does not.
     private(set) var origin: String
     private(set) var username: String?
     private(set) var userId: Int?
@@ -70,7 +88,17 @@ final class AppModel: ObservableObject {
     private let settings: SettingsStore
     private let makeAPI: (String) -> PlurxAPI
     private let findSavedServers: (() async -> [DiscoveredServer])?
+    private let resolveServer: ((DiscoveredServer) async throws -> String)?
+    /// Node labels learned while signed in, kept for the picker after leaving
+    /// a server. In memory only: the saved copy goes with the server.
+    private var knownNodes: [String: [ClusterNode]] = [:]
+    private var originMoveObserver: UUID?
     private let logoutRequest: ((String, String) async throws -> Void)?
+    #if os(tvOS)
+    var topShelf = TopShelfPublisher()
+    /// A title chosen on the home screen, held until the app can open it.
+    @Published private(set) var topShelfRequest: TopShelfLink?
+    #endif
     private var authenticationGeneration: UInt64 = 0
     private var transientAuthentication = false
     #if DEBUG
@@ -82,18 +110,20 @@ final class AppModel: ObservableObject {
     private var logoutTask: Task<Void, Never>?
     private struct HomeLoadOwner: Equatable {
         let generation: UInt64
-        let origin: String
-        let token: String?
+        /// Changes with the account or server, not with the node serving it.
+        let authorization: UInt64
     }
     private var homeLoadOwner: HomeLoadOwner?
 
     init(startServices: Bool = true, settings: SettingsStore = SettingsStore(),
          makeAPI: @escaping (String) -> PlurxAPI = { PlurxAPI(origin: $0) },
          findSavedServers: (() async -> [DiscoveredServer])? = nil,
+         resolveServer: ((DiscoveredServer) async throws -> String)? = nil,
          logoutRequest: ((String, String) async throws -> Void)? = nil) {
         self.settings = settings
         self.makeAPI = makeAPI
         self.findSavedServers = findSavedServers
+        self.resolveServer = resolveServer
         self.logoutRequest = logoutRequest
         discovery = ServerDiscovery()
         origin = settings.origin
@@ -113,6 +143,9 @@ final class AppModel: ObservableObject {
         libraryGrouping = settings.libraryGrouping
         offlineQuality = settings.offlineQuality
         offlineNetwork = settings.offlineNetwork
+        originMoveObserver = Session.shared.observeOriginMoves { [weak self] previous, current in
+            self?.followOrigin(from: previous, to: current)
+        }
         #if DEBUG
         // Simulator visual evidence uses the shipping shell and owners without
         // contacting a server or touching a viewer's media. Release has no seam.
@@ -146,9 +179,18 @@ final class AppModel: ObservableObject {
         }
     }
 
+    deinit { if let originMoveObserver { Session.shared.removeOriginMoveObserver(originMoveObserver) } }
+
+    /// Keys what is stored for this account, and the identity of the screens
+    /// that show it, so a change of node neither loses nor rebuilds them.
+    var identityOrigin: String {
+        let saved = transientAuthentication ? "" : settings.identityOrigin
+        return saved.isEmpty ? origin : saved
+    }
+
     var diagnosticNamespace: String {
         guard let userId, let instance = settings.instanceId,
-              let identity = RemoteSecretStorage.scopedIdentity(origin: origin, instance: instance, userID: userId) else { return "anonymous" }
+              let identity = RemoteSecretStorage.scopedIdentity(origin: identityOrigin, instance: instance, userID: userId) else { return "anonymous" }
         return String(identity.dropFirst("origin-v1:".count))
     }
 
@@ -173,7 +215,8 @@ final class AppModel: ObservableObject {
         // proxy cannot be reached: the resulting playback would be unshaped.
         let acceptance = testAcceptanceLaunch ?? PlaybackAcceptanceLaunch.current()
         transientAuthentication = acceptance != nil
-        let savedOrigin = acceptance?.requestedOrigin ?? settings.origin
+        let pin = acceptance == nil ? settings.pinInForce : nil
+        let savedOrigin = acceptance?.requestedOrigin ?? pin?.url ?? settings.origin
         let savedToken: String?
         let expectedInstance: String?
         if acceptance != nil {
@@ -191,7 +234,8 @@ final class AppModel: ObservableObject {
             expectedInstance = settings.instanceId
         }
         #else
-        let savedOrigin = settings.origin
+        let pin = settings.pinInForce
+        let savedOrigin = pin?.url ?? settings.origin
         let savedToken = settings.token
         let expectedInstance = settings.instanceId
         #endif
@@ -237,6 +281,8 @@ final class AppModel: ObservableObject {
 
         guard generation == authenticationGeneration else { return }
         Session.shared.setCredentials(origin: savedOrigin, token: nil)
+        configureCluster(id: expectedInstance)
+        Session.shared.pin(pin)
         origin = savedOrigin
         api = makeAPI(savedOrigin)
 
@@ -253,7 +299,16 @@ final class AppModel: ObservableObject {
                 phase = .needLogin
             } catch {
                 guard generation == authenticationGeneration else { return }
-                authError = ServerTrust.shared.failureMessage(for: savedOrigin) ?? error.localizedDescription
+                let changed = ServerTrust.shared.failureMessage(for: savedOrigin)
+                if !transientAuthentication, await mayUseAnyNode(generation: generation) {
+                    standDown(to: savedOrigin)
+                    showReconnectFailure(searching: true)
+                    if await recoverSavedSession(from: savedOrigin, token: nil, generation: generation) { return }
+                    guard ownsRecovery(generation) else { return }
+                }
+                guard generation == authenticationGeneration else { return }
+                if changed == nil, !transientAuthentication, settings.pinInForce != nil { return showPinnedFailure() }
+                authError = changed ?? error.localizedDescription
                 phase = .reconnectFailed
             }
             return
@@ -265,22 +320,44 @@ final class AppModel: ObservableObject {
             origin = resolved
             api = makeAPI(resolved)
             Session.shared.setCredentials(origin: resolved, token: nil)
+            var serving = resolved
             // A saved address can now name another server. Prove the saved
             // instance without credentials before sending its bearer there.
             if let expected = expectedInstance, !expected.isEmpty {
                 let server = try await requireAPI().serverInfo()
                 guard generation == authenticationGeneration else { return }
-                guard server.instanceId?.caseInsensitiveCompare(expected) == .orderedSame else {
+                guard Session.shared.recordProof(resolved, instanceId: server.instanceId, clusterId: expected) else {
+                    // The address was given to something else. The cluster may
+                    // still be answering at its other nodes.
+                    if !transientAuthentication, await mayUseAnyNode(generation: generation) {
+                        standDown(to: savedOrigin)
+                        showReconnectFailure(searching: true)
+                        if await recoverSavedSession(from: savedOrigin, token: savedToken, generation: generation) { return }
+                        guard ownsRecovery(generation) else { return }
+                    }
+                    guard generation == authenticationGeneration else { return }
                     authError = "This address no longer identifies your saved server. Your sign-in is still saved."
                     phase = .reconnectFailed
                     return
                 }
+                if !transientAuthentication {
+                    guard let allowed = await honourPin(server, at: resolved) else {
+                        guard generation == authenticationGeneration else { return }
+                        showPinnedFailure()
+                        return
+                    }
+                    guard generation == authenticationGeneration else { return }
+                    serving = allowed
+                }
             }
             verifiedSavedOrigin = true
-            if !transientAuthentication && resolved != savedOrigin {
-                settings.setServer(origin: resolved, instanceId: settings.instanceId, token: savedToken)
+            if !transientAuthentication && serving != settings.origin {
+                settings.setServer(origin: serving, instanceId: settings.instanceId, token: savedToken)
             }
-            Session.shared.setCredentials(origin: resolved, token: savedToken)
+            origin = serving
+            api = makeAPI(serving)
+            Session.shared.setCredentials(origin: serving, token: savedToken)
+            installSavedNodes()
             let me = try await requireAPI().me()
             guard generation == authenticationGeneration else { return }
             username = me.username
@@ -322,20 +399,15 @@ final class AppModel: ObservableObject {
                 return
             }
             #endif
-            // Discovery may probe several unavailable hosts. Keep recovery
-            // controls on screen while this attempt searches the network.
+            // A pinned server has one node, and it did not answer.
+            guard await mayUseAnyNode(generation: generation) else { return }
+            // This may probe several unavailable hosts. Keep recovery
+            // controls on screen while it searches the network.
+            standDown(to: savedOrigin)
             showReconnectFailure(searching: true)
-            let recovered = await rediscoverSavedServer(
-                expectedInstanceId: settings.instanceId,
-                savedOrigin: savedOrigin,
-                generation: generation
-            )
-            guard generation == authenticationGeneration, phase == .reconnectFailed else { return }
-            if let recovered {
-                await retrySavedSession(at: recovered, token: savedToken, generation: generation)
-            } else {
-                showReconnectFailure()
-            }
+            if await recoverSavedSession(from: savedOrigin, token: savedToken, generation: generation) { return }
+            guard ownsRecovery(generation) else { return }
+            showReconnectFailure()
         }
     }
 
@@ -346,9 +418,110 @@ final class AppModel: ObservableObject {
         await bootstrap()
     }
 
-    func connect(_ raw: String) async {
+    /// Connect to a picker row. The row is the cluster, so any of its nodes
+    /// will do: each is asked, without credentials, until one answers with the
+    /// row's cluster id. Naming a node instead pins the saved server to it, and
+    /// choosing the row again unpins it. Returns the last address tried.
+    ///
+    /// Anyone on the network can announce a cluster id. Addresses this app got
+    /// from the cluster itself therefore go before any that were only
+    /// announced, and an announced one is asked who it is before it is treated
+    /// as chosen (`connect`, which may enrol its certificate).
+    @discardableResult
+    func connect(to cluster: DiscoveredCluster, node: DiscoveredServer? = nil) async -> String? {
+        var generation = beginAuthentication()
+        authError = nil
+        busy = true
+        defer { if generation == authenticationGeneration { busy = false } }
+        var tried: String?
+        /// Nil when a newer sign-in took over.
+        func attempt(_ address: String) async -> Bool? {
+            tried = address
+            let connected = await connect(address, expecting: cluster.clusterId, pinLabel: node.map { discovery.label(of: $0) })
+            // `connect` is an authentication of its own; adopt it unless
+            // another one began meanwhile.
+            guard authenticationGeneration == generation &+ 1 else { return nil }
+            generation = authenticationGeneration
+            busy = !connected
+            return connected
+        }
+        if node == nil, let clusterId = cluster.clusterId {
+            for held in heldNodes(of: clusterId) {
+                // The short probe first, so a dead one does not cost a full timeout.
+                let proof = await makeAPI(held.url).clusterProof()
+                guard generation == authenticationGeneration else { return tried }
+                guard proof?.info.instanceId?.lowercased() == clusterId else { continue }
+                guard let connected = await attempt(held.url) else { return tried }
+                if connected { return tried }
+            }
+        }
+        for candidate in node.map({ [$0] }) ?? cluster.nodes {
+            let address: String
+            do { address = try await resolve(candidate) }
+            catch {
+                guard generation == authenticationGeneration else { return tried }
+                authError = error.localizedDescription
+                continue
+            }
+            guard generation == authenticationGeneration else { return tried }
+            tried = address
+            if let clusterId = cluster.clusterId {
+                let info = await makeAPI(address).publicIdentity()
+                guard generation == authenticationGeneration else { return address }
+                guard info?.instanceId?.lowercased() == clusterId else {
+                    authError = "Couldn't reach \(node.map { discovery.label(of: $0) } ?? discovery.title(of: cluster))"
+                    continue
+                }
+            }
+            guard let connected = await attempt(address) else { return tried }
+            if connected { return tried }
+        }
+        return tried
+    }
+
+    /// The nodes a signed-in session learned from this cluster itself.
+    private func heldNodes(of clusterId: String) -> [ClusterNode] {
+        if settings.instanceId?.lowercased() == clusterId, !settings.clusterNodes.isEmpty { return settings.clusterNodes }
+        return knownNodes[clusterId] ?? []
+    }
+
+    /// Learn a row's server name and whether its nodes may be shown: one public
+    /// request per cluster, to the first node that answers. Nobody has chosen
+    /// these hosts, so none of them may enrol a certificate by being listed.
+    func describe(_ cluster: DiscoveredCluster) async {
+        guard let clusterId = cluster.clusterId, discovery.facts[clusterId] == nil else { return }
+        for node in cluster.nodes {
+            guard let address = try? await resolve(node), !Task.isCancelled else { continue }
+            guard let info = await makeAPI(address).publicIdentity(),
+                  info.instanceId?.lowercased() == clusterId else { continue }
+            discovery.describe(clusterId, name: info.name, presentsNodes: info.presentNodes == true)
+            return
+        }
+    }
+
+    /// Prefer the cluster's own label for a node over its Bonjour name, when an
+    /// earlier sign-in learned one for that address.
+    func labelNodes(of cluster: DiscoveredCluster) async {
+        guard let clusterId = cluster.clusterId, let known = knownNodes[clusterId] else { return }
+        for node in cluster.nodes {
+            guard let address = try? await resolve(node), !Task.isCancelled else { continue }
+            let host = ClusterNode.hostLabel(address)
+            if let match = known.first(where: { ClusterNode.hostLabel($0.url) == host }) {
+                discovery.setLabel(match.label, of: node)
+            }
+        }
+    }
+
+    private func resolve(_ server: DiscoveredServer) async throws -> String {
+        if let resolveServer { return try await resolveServer(server) }
+        return try await discovery.resolve(server)
+    }
+
+    /// Returns whether the login screen for that server is up.
+    @discardableResult
+    func connect(_ raw: String, expecting clusterId: String? = nil, pinLabel: String? = nil) async -> Bool {
         let normalized = Self.normalizeOrigin(raw)
-        guard !normalized.isEmpty else { return }
+        guard !normalized.isEmpty else { return false }
         let generation = beginAuthentication()
         transientAuthentication = false
         authError = nil
@@ -360,34 +533,42 @@ final class AppModel: ObservableObject {
         // one origin, so not even a failed probe may leave the previous
         // server's credential attached to this address.
         Session.shared.setCredentials(origin: normalized, token: nil)
+        configureCluster(id: nil)
         displayAwareAuto = false
         autoAbr = false
         displayAwareAutoProtocol = nil
         let a = makeAPI(normalized)
         do {
             let resolved = try await a.connectionOrigin()
-            guard generation == authenticationGeneration else { return }
+            guard generation == authenticationGeneration else { return false }
             let connectedAPI = makeAPI(resolved)
             let info = try await connectedAPI.serverInfo()
-            guard generation == authenticationGeneration else { return }
+            guard generation == authenticationGeneration else { return false }
+            if let clusterId, info.instanceId?.lowercased() != clusterId.lowercased() {
+                throw APIError.transport("Another server answered")
+            }
             origin = resolved
             api = connectedAPI
             Session.shared.setCredentials(origin: resolved, token: nil)
-            serverName = info.name
-            serverHostname = nil
-            displayAwareAuto = info.playbackDisplayAwareAuto == true
-            autoAbr = info.playbackAutoAbr == true
-            displayAwareAutoProtocol = info.displayAwareAutoProtocol
+            adoptFacts(info)
             userId = nil
             // The persisted half of the same invariant. A relaunch between here
             // and the login below must not be able to hand server A's bearer to
             // server B — one write, both facts.
             settings.setServer(origin: resolved, instanceId: info.instanceId, token: nil)
+            settings.presentNodes = info.presentNodes == true
+            // Only a server that presents its nodes can be pinned to one.
+            settings.pinnedNode = info.presentNodes == true
+                ? pinLabel.map { ClusterNode(url: resolved, label: $0) } : nil
+            configureCluster(id: info.instanceId)
+            Session.shared.pin(settings.pinInForce)
             phase = .needLogin
+            return true
         } catch {
-            guard generation == authenticationGeneration else { return }
+            guard generation == authenticationGeneration else { return false }
             authError = ServerTrust.shared.failureMessage(for: normalized)
                 ?? "Couldn't reach a Cinema server at \(normalized)"
+            return false
         }
     }
 
@@ -423,7 +604,7 @@ final class AppModel: ObservableObject {
         } catch {
             guard generation == authenticationGeneration else { return }
             authError = ServerTrust.shared.failureMessage(for: origin)
-                ?? "Couldn't reach \(serverName ?? origin). Check Local Network access and the server."
+                ?? "Couldn't reach \(Session.shared.pinnedLabel(for: origin) ?? serverName ?? origin). Check Local Network access and the server."
         }
     }
 
@@ -433,7 +614,7 @@ final class AppModel: ObservableObject {
         // unstructured refresh so that lifecycle churn cannot cancel the
         // underlying requests, and coalesce overlapping launch/manual loads.
         let owner = HomeLoadOwner(generation: authenticationGeneration,
-            origin: origin, token: Session.shared.credentials.token)
+            authorization: Session.shared.playbackAuthorization.generation)
         if let homeLoadTask, homeLoadOwner == owner {
             await homeLoadTask.value
             return
@@ -444,35 +625,37 @@ final class AppModel: ObservableObject {
         let task = Task<Void, Never> { [weak self] in
             guard let self else { return }
             await self.performHomeLoad(api: capturedAPI, owner: owner)
+            // Cleared here, before any waiter resumes, so a caller that waited
+            // for this load can start the next one instead of rejoining it.
+            if self.homeLoadOwner == owner {
+                self.homeLoadTask = nil
+                self.homeLoadOwner = nil
+            }
         }
         homeLoadOwner = owner
         homeLoadTask = task
         await task.value
-        if homeLoadOwner == owner {
-            homeLoadTask = nil
-            homeLoadOwner = nil
-        }
     }
 
     @discardableResult
     private func beginAuthentication() -> UInt64 {
         authenticationGeneration &+= 1
+        // Binge answers belong to one person on one server.
+        bingeResetCaches()
         homeLoadTask?.cancel()
         homeLoadTask = nil
         homeLoadOwner = nil
+        titleActionError = nil
         return authenticationGeneration
     }
 
     private func ownsHomeLoadIgnoringCancel(_ owner: HomeLoadOwner) -> Bool {
-        let credentials = Session.shared.credentials
-        return authenticationGeneration == owner.generation
-            && origin == owner.origin && credentials.origin == owner.origin && credentials.token == owner.token
+        authenticationGeneration == owner.generation
+            && Session.shared.playbackAuthorization.generation == owner.authorization
     }
 
     private func ownsHomeLoad(_ owner: HomeLoadOwner) -> Bool {
-        let credentials = Session.shared.credentials
-        return !Task.isCancelled && authenticationGeneration == owner.generation
-            && origin == owner.origin && credentials.origin == owner.origin && credentials.token == owner.token
+        !Task.isCancelled && ownsHomeLoadIgnoringCancel(owner)
     }
 
     private func performHomeLoad(api: PlurxAPI, owner: HomeLoadOwner) async {
@@ -506,6 +689,7 @@ final class AppModel: ObservableObject {
             // next launch, sign-in, foreground or pull-to-refresh.
             async let loadedFeatures = api.features()
             // The reader's lists never cost Home its load.
+            let listRead = beginListRead()
             async let loadedWatchlist = try? api.list("watchlist")
             async let loadedFavorites = try? api.list("favorite")
             let loadedHubs = try await h
@@ -513,13 +697,14 @@ final class AppModel: ObservableObject {
             // Awaited before the ownership check so nothing suspends between
             // the check and publishing: a late answer for another sign-in
             // never lands.
-            let ownWatchlist = await loadedWatchlist ?? []
-            let ownFavorites = await loadedFavorites ?? []
+            let (ownWatchlist, ownFavorites) = await (loadedWatchlist, loadedFavorites)
             guard ownsHomeLoad(owner) else { return }
             hubs = loadedHubs
             libraries = loadedLibraries
-            watchlist = ownWatchlist
-            favorites = ownFavorites
+            showLists(watchlist: ownWatchlist, favorites: ownFavorites, revision: listRead)
+            #if os(tvOS)
+            refreshTopShelf()
+            #endif
             // Paint as soon as the responses that make a home screen useful
             // have arrived, not once the last shelf preview has.
             homeLoading = false
@@ -638,7 +823,7 @@ final class AppModel: ObservableObject {
             // The result belongs only to the session that launched it. A login
             // or server change while the request was in flight wins.
             guard self.authenticationGeneration == generation,
-                  self.origin == capturedOrigin, Session.shared.credentials.token == token else { return }
+                  Session.shared.isSameServer(capturedOrigin), Session.shared.credentials.token == token else { return }
             self.busy = false
             self.signOutLocally(
                 message: confirmed
@@ -665,7 +850,7 @@ final class AppModel: ObservableObject {
         homeRowsTask?.cancel(); homeRowsTask = nil
         homeRows = nil
         // A person's lists are theirs: never shown to whoever signs in next.
-        watchlist = []
+        showWatchlist([])
         favorites = []
         comingSoon = []
         libraries = []
@@ -677,16 +862,148 @@ final class AppModel: ObservableObject {
         phase = .needLogin
     }
 
+    #if os(tvOS)
+    /// Every sign-in settles in `.ready` with its address and bearer saved,
+    /// and every sign-out in one of the two sign-in screens. A launch still
+    /// connecting, or one that cannot reach the server, changes nothing.
+    private func shareSignInWithTopShelf() {
+        guard !transientAuthentication else { return }
+        switch phase {
+        case .ready:
+            if let access = topShelfAccess { topShelf.signedIn(access) }
+        case .needLogin, .needServer:
+            topShelfRequest = nil
+            topShelf.signedOut()
+        case .loading, .reconnectFailed:
+            break
+        }
+    }
+
+    private var topShelfAccess: TopShelfAccess? {
+        guard !settings.origin.isEmpty, let token = settings.token else { return nil }
+        return TopShelfAccess(origin: settings.origin, token: token, instanceId: settings.instanceId,
+                              userId: settings.userId, certificate: ServerTrust.shared.rememberedIdentity(for: settings.origin))
+    }
+
+    /// Titles or progress may have changed, so the home screen should ask again.
+    func refreshTopShelf() {
+        guard phase == .ready, !transientAuthentication else { return }
+        topShelf.changed()
+    }
+
+    func openTopShelf(_ url: URL) {
+        if let link = TopShelfLink(url) { topShelfRequest = link }
+    }
+
+    /// The waiting title, once. Nil when it was chosen under another sign-in,
+    /// whose numbers name different titles here.
+    func takeTopShelfRequest() -> TopShelfLink? {
+        defer { topShelfRequest = nil }
+        guard let topShelfRequest, topShelfRequest.account == topShelfAccess?.account else { return nil }
+        return topShelfRequest
+    }
+    #endif
+
+    /// The server's own ceiling for one list.
+    private static let watchlistLimit = 500
+    private static let watchlistRowLimit = 20
+
+    /// `row` is the start of the list. When it is all of it, it also answers
+    /// what the hold menu asks; a longer list is read in full on the side, so
+    /// its length never holds up Home.
+    private func showWatchlist(_ row: [Item]) {
+        watchlist = row
+        guard row.count >= Self.watchlistRowLimit else {
+            watchlistIDs = Set(row.map(\.id))
+            return
+        }
+        watchlistIDs.formUnion(row.map(\.id))
+        let generation = authenticationGeneration
+        let revision = listRevision
+        let api = requireAPI()
+        Task {
+            guard let all = try? await api.list("watchlist", limit: Self.watchlistLimit),
+                  generation == authenticationGeneration, revision == listRevision else { return }
+            watchlistIDs = Set(all.map(\.id))
+        }
+    }
+
+    /// Publish one read of the lists unless a change or a newer read began
+    /// after it. A list that could not be read keeps what is shown.
+    private func showLists(watchlist row: [Item]?, favorites newFavorites: [Item]?, revision: Int) {
+        guard revision == listRevision else { return }
+        if let row { showWatchlist(row) }
+        if let newFavorites { favorites = newFavorites }
+    }
+
+    private func beginListRead() -> Int {
+        listRevision += 1
+        return listRevision
+    }
+
+    /// Show a title's new watched state on the shelves held here and on every
+    /// open screen that holds its own copy.
+    func publishTitleChange(_ changed: Item) {
+        hubs.continueWatching = hubs.continueWatching?.applyingReaderState(of: changed)
+        hubs.nextUp = hubs.nextUp?.applyingReaderState(of: changed)
+        hubs.recentlyAdded = hubs.recentlyAdded?.applyingReaderState(of: changed)
+        libraryPreviews = libraryPreviews.mapValues { $0.applyingReaderState(of: changed) }
+        watchlist = watchlist.applyingReaderState(of: changed)
+        favorites = favorites.applyingReaderState(of: changed)
+        titleChanges.send(changed)
+    }
+
+    /// Mark a title from its card: save it, show it on every open screen, then
+    /// refresh Home, where Continue Watching and Next Up depend on it.
+    func markWatched(_ item: Item, watched: Bool) async {
+        let generation = authenticationGeneration
+        do {
+            try await setWatched(itemId: item.id, watched: watched)
+            // Saved either way: a failed read only leaves cards to the reload.
+            let fresh = try? await itemDetail(item.id).item
+            guard generation == authenticationGeneration else { return }
+            if let fresh { publishTitleChange(fresh) }
+        } catch {
+            guard generation == authenticationGeneration else { return }
+            titleActionError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+        }
+        // A load already running may have read Home before this change, and
+        // `loadHome` would only join it.
+        await homeLoadTask?.value
+        guard generation == authenticationGeneration else { return }
+        await loadHome()
+    }
+
+    /// Add or remove a title from its card. The menu shows the change at once;
+    /// a failure puts it back and says why.
+    func setOnWatchlist(_ item: Item, listed: Bool) async {
+        guard watchlistBusy.insert(item.id).inserted else { return }
+        defer { watchlistBusy.remove(item.id) }
+        let generation = authenticationGeneration
+        // A read already under way may not include this change.
+        listRevision += 1
+        if listed { watchlistIDs.insert(item.id) } else { watchlistIDs.remove(item.id) }
+        do {
+            try await requireAPI().setListed(itemId: item.id, list: "watchlist", listed: listed)
+        } catch {
+            guard generation == authenticationGeneration, !noteAuthFailure(error) else { return }
+            if listed { watchlistIDs.remove(item.id) } else { watchlistIDs.insert(item.id) }
+            titleActionError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+        }
+        guard generation == authenticationGeneration else { return }
+        await refreshLists()
+    }
+
     /// Re-read the reader's lists after a toggle so Home matches on return.
     func refreshLists() async {
         let generation = authenticationGeneration
+        let revision = beginListRead()
         let api = requireAPI()
         async let w = try? api.list("watchlist")
         async let f = try? api.list("favorite")
         let (newWatchlist, newFavorites) = await (w, f)
         guard generation == authenticationGeneration else { return }
-        if let newWatchlist { watchlist = newWatchlist }
-        if let newFavorites { favorites = newFavorites }
+        showLists(watchlist: newWatchlist, favorites: newFavorites, revision: revision)
     }
 
     func trustReplacementServer(_ raw: String) async {
@@ -700,7 +1017,7 @@ final class AppModel: ObservableObject {
 
     func changeServer() {
         beginAuthentication()
-        watchlist = []
+        showWatchlist([])
         favorites = []
         transientAuthentication = false
         busy = false
@@ -712,8 +1029,12 @@ final class AppModel: ObservableObject {
         // reach the login screen. The in-memory `origin` deliberately stays as
         // the connect screen's manual-entry prefill — it is an address, not a
         // credential, and both copies of the credential are gone.
+        if let clusterId = settings.instanceId?.lowercased(), !settings.clusterNodes.isEmpty {
+            knownNodes[clusterId] = settings.clusterNodes
+        }
         settings.clearServer()
         Session.shared.setCredentials(origin: origin, token: nil)
+        configureCluster(id: nil)
         userId = nil
         features = .all
         // Artwork is cached per origin, but the bytes belong to the server that
@@ -724,114 +1045,257 @@ final class AppModel: ObservableObject {
         discovery.restart()
     }
 
-    private func retrySavedSession(at recovered: RecoveredServer, token: String, generation: UInt64) async {
-        guard generation == authenticationGeneration else { return }
-        origin = recovered.origin
-        serverName = recovered.name
-        serverHostname = nil
-        displayAwareAuto = false
-        autoAbr = false
-        displayAwareAutoProtocol = nil
-        api = makeAPI(recovered.origin)
-        Session.shared.setCredentials(origin: recovered.origin, token: nil)
+    // MARK: - Reaching the saved cluster
 
-        do {
-            let resolved = try await requireAPI().connectionOrigin()
-            guard generation == authenticationGeneration else { return }
-            let connectedAPI = makeAPI(resolved)
-            if resolved != recovered.origin, let expected = recovered.instanceId {
-                let info = try await connectedAPI.serverInfo()
-                guard generation == authenticationGeneration else { return }
-                guard info.instanceId?.caseInsensitiveCompare(expected) == .orderedSame else {
-                    showReconnectFailure()
-                    return
-                }
+    private func configureCluster(id: String?) {
+        let makeAPI = makeAPI
+        Session.shared.configureCluster(
+            id: id,
+            identity: id == nil || transientAuthentication ? nil : settings.identityOrigin,
+            // An acceptance launch must stay on the proxy it was given.
+            failover: !transientAuthentication,
+            probe: { await makeAPI($0).clusterProof() },
+            pinReleased: { [weak self] in self?.settings.presentNodes = false }
+        )
+    }
+
+    /// Until this launch has read the list itself, the saved one stands in.
+    private func installSavedNodes() {
+        guard !transientAuthentication else { return }
+        Session.shared.configureNodeOrigins(settings.clusterNodes.map(\.url), primary: origin)
+    }
+
+    private func adoptFacts(_ info: ServerInfo) {
+        serverName = info.name
+        serverHostname = nil
+        displayAwareAuto = info.playbackDisplayAwareAuto == true
+        autoAbr = info.playbackAutoAbr == true
+        displayAwareAutoProtocol = info.displayAwareAutoProtocol
+    }
+
+    /// Record the server's `present_nodes` switch and return the origin this
+    /// sign-in may use: the pinned node's while nodes are presented, otherwise
+    /// the one that answered. Nil when the pinned node cannot be verified.
+    private func honourPin(_ info: ServerInfo, at answered: String) async -> String? {
+        settings.presentNodes = info.presentNodes == true
+        let pin = settings.pinInForce
+        Session.shared.pin(pin)
+        guard let pin, Session.canonicalOrigin(pin.url) != Session.canonicalOrigin(answered) else { return answered }
+        guard let origin = await ClusterFailover.prove(pin.url)?.origin,
+              ClusterNode.mayReplace(answered, with: origin) else { return nil }
+        return origin
+    }
+
+    /// The saved origin failed. Without a pin in force any node will do. With
+    /// one, only the pinned node was asked, and it cannot say that the cluster
+    /// stopped presenting its nodes, so the other saved nodes are asked that
+    /// (publicly, without credentials) while the screen names the pinned one.
+    private func mayUseAnyNode(generation: UInt64) async -> Bool {
+        guard let pin = settings.pinInForce else { return true }
+        showPinnedFailure()
+        let others = ClusterNode.recoveryOrder(after: pin.url, nodes: settings.clusterNodes)
+        guard await ClusterFailover.nodesAreHidden(accordingTo: others), ownsRecovery(generation) else { return false }
+        settings.presentNodes = false
+        Session.shared.pin(nil)
+        return true
+    }
+
+    private func ownsRecovery(_ generation: UInt64) -> Bool {
+        generation == authenticationGeneration && phase == .reconnectFailed && !Task.isCancelled
+    }
+
+    /// The last origin that worked did not answer. Try the nodes the cluster
+    /// last listed, then what Bonjour finds of it. Each has to answer with the
+    /// saved cluster id before it is used, and none may be cleartext when the
+    /// saved origin was not. Something only announced is asked who it is before
+    /// any request that could enrol its certificate. Returns whether the attempt is
+    /// settled: signed in, at the login screen, or no longer this one's.
+    private func recoverSavedSession(from savedOrigin: String, token: String?, generation: UInt64) async -> Bool {
+        let expected = settings.instanceId
+        for candidate in ClusterNode.recoveryOrder(after: savedOrigin, nodes: settings.clusterNodes) {
+            guard ownsRecovery(generation) else { return true }
+            if await resumeSavedSession(at: candidate, savedOrigin: savedOrigin, token: token, generation: generation) {
+                return true
             }
-            origin = resolved
-            api = connectedAPI
-            Session.shared.setCredentials(origin: resolved, token: token)
+        }
+        guard ownsRecovery(generation) else { return true }
+        let found: [DiscoveredServer]
+        if let findSavedServers { found = await findSavedServers() }
+        else { found = await discovery.availableServers(clusterId: expected) }
+        for service in DiscoveredCluster.recoveryOrder(found, clusterId: expected) {
+            guard ownsRecovery(generation) else { return true }
+            guard let address = try? await resolve(service) else { continue }
+            guard ownsRecovery(generation) else { return true }
+            let info = await makeAPI(address).publicIdentity()
+            guard ownsRecovery(generation) else { return true }
+            guard Self.matchesSavedServer(candidateInstanceId: info?.instanceId, expectedInstanceId: expected,
+                                          savedOrigin: savedOrigin) else { continue }
+            if await resumeSavedSession(at: address, savedOrigin: savedOrigin, token: token, generation: generation) {
+                return true
+            }
+        }
+        guard ownsRecovery(generation) else { return true }
+        // Nothing answered: leave the screens naming the saved address.
+        standDown(to: savedOrigin)
+        return false
+    }
+
+    /// Put the session back on the saved address with no bearer attached.
+    ///
+    /// The failed attempt does this before the recovery screen appears, not
+    /// when its network search ends: dropping the bearer is an authorization
+    /// change, which retires whatever was opened under the previous one, and a
+    /// report the viewer opened from that screen must not close because a
+    /// search they cannot see finished. The search repeats it only to undo a
+    /// candidate it gave the session to; otherwise nothing changes.
+    private func standDown(to savedOrigin: String) {
+        origin = savedOrigin
+        api = makeAPI(savedOrigin)
+        Session.shared.setCredentials(origin: savedOrigin, token: nil)
+    }
+
+    /// One candidate. False only when it is not this cluster or did not answer.
+    private func resumeSavedSession(at candidate: String, savedOrigin: String, token: String?,
+                                    generation: UInt64) async -> Bool {
+        let expected = settings.instanceId
+        guard let proof = await makeAPI(candidate).clusterProof() else { return !ownsRecovery(generation) }
+        guard ownsRecovery(generation) else { return true }
+        guard let instanceId = proof.info.instanceId,
+              Self.matchesSavedServer(candidateInstanceId: instanceId, expectedInstanceId: expected,
+                                      savedOrigin: savedOrigin) else {
+            if let expected {
+                Session.shared.recordProof(proof.origin, instanceId: proof.info.instanceId, clusterId: expected)
+            }
+            return false
+        }
+        // Checked on the address that would be used: Bonjour names an HTTP one,
+        // which an HTTPS server has upgraded by now. This id proves nothing
+        // about who sent it, so it must not bring the token onto cleartext.
+        guard ClusterNode.mayReplace(savedOrigin, with: proof.origin),
+              ClusterNode.mayReplace(settings.origin, with: proof.origin) else { return false }
+        if expected?.isEmpty != false { configureCluster(id: instanceId) }
+        Session.shared.recordProof(proof.origin, instanceId: instanceId, clusterId: instanceId)
+        guard let serving = await honourPin(proof.info, at: proof.origin) else {
+            guard ownsRecovery(generation) else { return true }
+            showPinnedFailure()
+            return true
+        }
+        guard ownsRecovery(generation) else { return true }
+
+        adoptFacts(proof.info)
+        origin = serving
+        api = makeAPI(serving)
+        guard let token else {
+            Session.shared.setCredentials(origin: serving, token: nil)
+            settings.setServer(origin: serving, instanceId: instanceId, token: nil)
+            authError = nil
+            phase = .needLogin
+            return true
+        }
+        Session.shared.setCredentials(origin: serving, token: token)
+        installSavedNodes()
+        do {
             let me = try await requireAPI().me()
-            guard generation == authenticationGeneration else { return }
+            guard generation == authenticationGeneration else { return true }
             // Persist a move only after this matching instance accepts its
             // token. A failed retry must leave the saved pairing intact.
-            settings.setServer(origin: resolved, instanceId: recovered.instanceId, token: token)
+            settings.setServer(origin: origin, instanceId: instanceId, token: token)
             username = me.username
             userId = me.id
             settings.username = me.username
             settings.userId = me.id
+            authError = nil
             phase = .ready
             discovery.stop()
             await refreshClusterIngress()
-            guard generation == authenticationGeneration else { return }
+            guard generation == authenticationGeneration else { return true }
             await loadHome()
+            return true
         } catch APIError.http(let code) where code == 401 || code == 403 {
-            guard generation == authenticationGeneration else { return }
+            guard generation == authenticationGeneration else { return true }
             Session.shared.setCredentials(origin: origin, token: nil)
-            settings.setServer(origin: origin, instanceId: recovered.instanceId, token: nil)
+            settings.setServer(origin: origin, instanceId: instanceId, token: nil)
             authError = Session.shared.takeSessionExpiryNotice()
             phase = .needLogin
+            return true
         } catch {
-            guard generation == authenticationGeneration else { return }
-            showReconnectFailure()
+            guard generation == authenticationGeneration else { return true }
+            Session.shared.setCredentials(origin: origin, token: nil)
+            return false
         }
     }
 
-    private func rediscoverSavedServer(
-        expectedInstanceId: String?,
-        savedOrigin: String,
-        generation: UInt64
-    ) async -> RecoveredServer? {
-        let candidates: [DiscoveredServer]
-        if let findSavedServers { candidates = await findSavedServers() }
-        else { candidates = await discovery.availableServers() }
-        for candidate in candidates {
-            guard generation == authenticationGeneration, !Task.isCancelled else { return nil }
-            guard let candidateOrigin = try? await discovery.resolve(candidate) else { continue }
-            guard generation == authenticationGeneration, !Task.isCancelled else { return nil }
-            guard let info = try? await makeAPI(candidateOrigin).serverInfo(),
-                  Self.matchesSavedServer(
-                    candidateInstanceId: info.instanceId,
-                    expectedInstanceId: expectedInstanceId,
-                    savedOrigin: savedOrigin
-                  ) else { continue }
-            guard generation == authenticationGeneration, !Task.isCancelled else { return nil }
-            return RecoveredServer(
-                origin: candidateOrigin,
-                instanceId: info.instanceId,
-                name: info.name
-            )
+    /// Another verified node took over this session (`Session.moveOrigin`).
+    private func followOrigin(from previous: String, to current: String) {
+        guard Session.canonicalOrigin(origin) == previous else { return }
+        objectWillChange.send()
+        origin = current
+        api = makeAPI(current)
+        guard !transientAuthentication else { return }
+        settings.recordWorkingOrigin(current)
+        let generation = authenticationGeneration
+        Task { [weak self] in
+            guard let self, generation == self.authenticationGeneration else { return }
+            if let node = try? await self.requireAPI().serverNode(), generation == self.authenticationGeneration {
+                self.serverName = node.displayName ?? self.serverName
+                self.serverHostname = node.hostname
+            }
+            guard generation == self.authenticationGeneration else { return }
+            await self.refreshClusterIngress()
         }
-        return nil
     }
 
     private func backfillServerIdentityIfNeeded(generation: UInt64) async {
         guard let info = try? await requireAPI().serverInfo() else { return }
         guard generation == authenticationGeneration else { return }
-        if !transientAuthentication, settings.instanceId == nil { settings.instanceId = info.instanceId }
-        serverName = info.name
-        serverHostname = nil
+        if !transientAuthentication {
+            if settings.instanceId == nil {
+                settings.instanceId = info.instanceId
+                configureCluster(id: info.instanceId)
+            }
+            settings.presentNodes = info.presentNodes == true
+            Session.shared.pin(settings.pinInForce)
+            await ClusterFailover.followPin()
+            guard generation == authenticationGeneration else { return }
+        }
+        adoptFacts(info)
         if let node = try? await requireAPI().serverNode(), generation == authenticationGeneration {
             serverName = node.displayName ?? info.name
             serverHostname = node.hostname
         }
-        displayAwareAuto = info.playbackDisplayAwareAuto == true
-        autoAbr = info.playbackAutoAbr == true
-        displayAwareAutoProtocol = info.displayAwareAutoProtocol
         await refreshClusterIngress()
     }
 
-    /// Ask the server which other ingresses may serve this household's media.
+    /// Ask the server which nodes may serve this session, and remember them for
+    /// a launch when this one is down.
     ///
-    /// A single-node server answers with an empty list and nothing downstream
-    /// ever fires. A failure is not worth surfacing: the only consequence is
-    /// that a stream cannot be retried elsewhere, which is exactly where the
-    /// app was before this existed.
+    /// The request carries the token, so it can only have gone to an origin
+    /// that satisfies the trust rule (`Session.authorize`). A standalone
+    /// server answers with an empty list and nothing downstream ever fires. A
+    /// failure is not worth surfacing: the last list stays.
     private func refreshClusterIngress() async {
         let generation = authenticationGeneration
         let capturedOrigin = origin
         guard let ingress = try? await requireAPI().clusterIngress() else { return }
         guard generation == authenticationGeneration, origin == capturedOrigin else { return }
-        Session.shared.configureNodeOrigins(ingress.nodeUrls ?? [], primary: origin)
+        let members = ingress.members
+        if !transientAuthentication {
+            settings.clusterNodes = members
+            if let clusterId = settings.instanceId?.lowercased() { knownNodes[clusterId] = members }
+            if var pin = settings.pinInForce,
+               let member = members.first(where: { $0.url == Session.canonicalOrigin(pin.url) }) {
+                pin.label = member.label
+                settings.pinnedNode = pin
+                Session.shared.pin(pin)
+            }
+        }
+        Session.shared.configureNodeOrigins(members.map(\.url), primary: origin)
+    }
+
+    private func showPinnedFailure() {
+        let label = settings.pinnedNode?.label ?? origin
+        authError = "Couldn't reach \(label), the node this server is pinned to. Try again, or choose the server itself to use any node."
+        phase = .reconnectFailed
     }
 
     private func showReconnectFailure(searching: Bool = false) {
@@ -1128,7 +1592,7 @@ final class AppModel: ObservableObject {
         return inProgress + notStarted + completed
     }
 
-    static func resumableStartMs(positionMs: Int, durationMs: Int?) -> Int {
+    nonisolated static func resumableStartMs(positionMs: Int, durationMs: Int?) -> Int {
         guard positionMs > 3_000 else { return 0 }
         if let durationMs, durationMs > 0, Double(positionMs) > Double(durationMs) * 0.95 {
             return 0
@@ -1169,18 +1633,56 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// The web client's next-episode rule: next child in this season, then the
-    /// first episode of the next season. Movies and series finales return nil.
-    func nextEpisode(after itemId: Int) async -> PlayContext? {
-        guard let current = try? await itemDetail(itemId), current.item.kind == "episode" else {
-            return nil
+    /// The episode after `itemId`, by the web client's next-episode rule: next
+    /// child in this season, then the first episode of the next season. Movies
+    /// and series finales return nil. It is found whether or not it can play
+    /// yet: the Up next card names an episode Curator is still fetching (or
+    /// removed) and says why it is not playable.
+    func upNextTarget(after itemId: Int) async -> UpNextTarget? {
+        try? await findUpNext(after: itemId)
+    }
+
+    /// As `upNextTarget(after:)`, but a failed read throws instead of
+    /// looking like the end of the series. The library's next episode, or one
+    /// before it (or after its last) that the show's binge plan is still
+    /// fetching (`bingeUpNextMissing`).
+    func findUpNext(after itemId: Int) async throws -> UpNextTarget? {
+        let found = try await libraryNext(after: itemId)
+        guard let after = found.after else { return nil }
+        var status: BingeStatus?
+        if let showId = after.showId {
+            // With an episode to show, the card reads the plan itself: it
+            // never waits. With none there is nothing else to draw, so this
+            // one read is worth a short wait.
+            status = found.target == nil ? await upNextStatus(showId: showId)
+                : BingeShowStore.cached(show: showId, user: userId)
         }
+        return UpNextTarget.place(status, BingeViewer(id: userId), after: after, library: found.target)
+    }
+
+    /// The show's plan, or nil when it takes longer than the card may wait.
+    private func upNextStatus(showId: Int) async -> BingeStatus? {
+        let api = requireAPI(), user = userId
+        let read = Task { @MainActor in try? await BingeShowStore.read(api, show: showId, user: user) }
+        let limit = Task { try? await Task.sleep(for: .seconds(3)); read.cancel() }
+        defer { limit.cancel() }
+        return await withTaskCancellationHandler { await read.value } onCancel: { read.cancel() }
+    }
+
+    /// The episode after `itemId` in the library, and where `itemId` sits.
+    func libraryNext(after itemId: Int) async throws -> (after: UpNextTarget.After?, target: UpNextTarget?) {
+        let current = try await itemDetail(itemId)
+        guard current.item.kind == "episode" else { return (nil, nil) }
         let ancestors = current.ancestors ?? []
-        guard let season = ancestors.last else { return nil }
+        guard let season = ancestors.last else { return (nil, nil) }
         let show = ancestors.dropLast().last
+        let after = UpNextTarget.After(itemId: itemId, showId: show?.id,
+                                       episode: BingeEpisodeRef(season: current.item.seasonNumber ?? 0,
+                                                                episode: current.item.episodeNumber ?? 0))
         var next: Item?
 
-        if let seasonDetail = try? await itemDetail(season.id) {
+        do {
+            let seasonDetail = try await itemDetail(season.id)
             let episodes = (seasonDetail.children ?? []).filter { $0.kind == "episode" }
             if let index = episodes.firstIndex(where: { $0.id == itemId }),
                episodes.indices.contains(index + 1) {
@@ -1188,30 +1690,44 @@ final class AppModel: ObservableObject {
             }
         }
 
-        if next == nil, let show, let showDetail = try? await itemDetail(show.id) {
+        if next == nil, let show {
+            let showDetail = try await itemDetail(show.id)
             let seasons = (showDetail.children ?? []).filter { $0.kind == "season" }
             if let index = seasons.firstIndex(where: { $0.id == season.id }),
-               seasons.indices.contains(index + 1),
-               let nextSeason = try? await itemDetail(seasons[index + 1].id) {
+               seasons.indices.contains(index + 1) {
+                let nextSeason = try await itemDetail(seasons[index + 1].id)
                 next = (nextSeason.children ?? []).first(where: { $0.kind == "episode" })
             }
         }
 
-        guard let next, let detail = try? await itemDetail(next.id), let file = detail.files?.first else {
-            return nil
+        guard let next else { return (after, nil) }
+        guard var target = await upNextTarget(item: next.id, showId: show?.id) else {
+            throw APIError.transport("The next episode could not be read.")
         }
+        target.after = after
+        return (after, target)
+    }
+
+    /// The episode `id` as the Up next card needs it, read fresh.
+    func upNextTarget(item id: Int, showId: Int?) async -> UpNextTarget? {
+        guard let detail = try? await itemDetail(id) else { return nil }
         let playable = detail.item
-        return PlayContext(
-            itemId: playable.id,
-            fileId: file.id,
-            startMs: 0,
-            durationMs: file.durationMs ?? playable.runtimeMs ?? 0,
-            title: playable.title,
-            subtitle: nextEpisodeSubtitle(playable),
-            year: playable.year,
-            airDate: playable.airDate,
-            overview: playable.overview
-        )
+        let file = detail.files?.first
+        let context = file.map { file in
+            PlayContext(
+                itemId: playable.id,
+                fileId: file.id,
+                startMs: 0,
+                durationMs: file.durationMs ?? playable.runtimeMs ?? 0,
+                title: playable.title,
+                subtitle: nextEpisodeSubtitle(playable),
+                year: playable.year,
+                airDate: playable.airDate,
+                overview: playable.overview
+            )
+        }
+        return UpNextTarget(item: playable, showId: showId, context: context,
+                            playable: file != nil && file?.available != false && !playable.isOffloaded)
     }
 
     /// Continue the next physical file of one logical audiobook timeline.
@@ -1320,6 +1836,15 @@ final class AppModel: ObservableObject {
         }
     }
 
+    // Previews are decoration: a refusal here says nothing about the login.
+    func scrubManifest(context: PlaybackFileContext) async throws -> ScrubManifest {
+        try await requireAPI().scrubManifest(context: context)
+    }
+
+    func scrubSheet(context: PlaybackFileContext, generation: String, index: Int) async throws -> Data {
+        try await requireAPI().scrubSheet(context: context, generation: generation, index: index)
+    }
+
     func dvActiveArea(
         fileId: Int,
         fileContext: PlaybackFileContext?,
@@ -1360,7 +1885,8 @@ final class AppModel: ObservableObject {
     /// A fresh authorized Shared plan from fresh B details. `fileId` nil takes
     /// the first deliverable file of those details (the next episode, which
     /// inherits nothing from the episode that ended).
-    func prepareSharedPlayback(reference: SharedPlaybackReference, fileId requested: String?, current: (@MainActor () -> Bool)? = nil) async throws -> SharedPlaybackPlan {
+    /// `fromStart` ignores this server's saved position, for Start over.
+    func prepareSharedPlayback(reference: SharedPlaybackReference, fileId requested: String?, fromStart: Bool = false, current: (@MainActor () -> Bool)? = nil) async throws -> SharedPlaybackPlan {
         do {
             guard current?() ?? true else { throw CancellationError() }
             let catalogue = try SharedLibraryClient()
@@ -1377,7 +1903,7 @@ final class AppModel: ObservableObject {
             let client = try SharedDecisionClient()
             let result = try await client.decision(context: context, quality: playbackQuality, displayPeak: hdrDisplayPeak)
             guard !Task.isCancelled, current?() ?? true else { throw CancellationError() }
-            let position = detail.watch.map { $0.watched ? 0 : $0.positionMs } ?? 0
+            let position = fromStart ? 0 : (detail.watch.map { $0.watched ? 0 : $0.positionMs } ?? 0)
             let subject = SharedPlaybackSubject(context: context, title: detail.item.title, resumeMs: position, watchSequence: detail.watch?.sequence ?? 0)
             return try SharedPlaybackPlan.make(subject: subject, decision: result.decision, caps: result.caps, quality: playbackQuality)
         } catch { noteAuthFailure(error); throw error }
@@ -1525,10 +2051,4 @@ final class AppModel: ObservableObject {
         }
         return title
     }
-}
-
-private struct RecoveredServer {
-    let origin: String
-    let instanceId: String?
-    let name: String?
 }

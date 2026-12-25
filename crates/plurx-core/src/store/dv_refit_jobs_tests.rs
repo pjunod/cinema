@@ -497,6 +497,14 @@ fn a_title_record_proves_pairing_only_for_its_own_complete_source() {
     other.curve_digest = "c".repeat(64);
     assert_ne!(other.pairing(100, 200, 0, &helper, Some(48)), proven);
 
+    // A quick fit records the title's whole frame count but decoded a sample.
+    let mut quick = fitted;
+    quick.fit_version = crate::transcode::dv_refit_quick::QUICK_FIT_VERSION.into();
+    assert_eq!(
+        quick.pairing(100, 200, 0, &helper, Some(48)),
+        DvTitlePairing::Unproven
+    );
+
     let mut refused = title;
     refused.verdict = RefitVerdict::Refused;
     refused.scene_count = 0;

@@ -68,7 +68,7 @@ function meridianChrome(active,inner){
   const getapp=installAvailable()?`<button class="ghost sm getappbtn" onclick="showInstall()">Get app</button>`:"";
   mountLayoutFrame(`<div class="md-shell${MERIDIAN_COMPACT?' md-compact':''}${searching||search?' md-search-open':''}" data-layout-shell>
     <aside class="md-side" aria-label="Cinema navigation"><a class="logo md-brand" href="#/">${APP_NAME}</a><nav class="md-nav" id="meridian-nav" aria-label="Sources">${meridianNavHtml()}</nav><button class="ghost md-account" onclick="toggleProfileMenu(event)" aria-label="Account"><span class="pavatar">${esc((ME&&ME.username?ME.username[0]:"?").toUpperCase())}</span><span class="md-label">${esc(ME?ME.username:"")}</span></button></aside>
-    <header class="md-top"><button class="ghost md-opener" type="button" data-meridian-open aria-label="Open navigation" aria-haspopup="dialog" aria-expanded="${!MERIDIAN_COMPACT}" onclick="meridianToggleNavigation(this)">☰</button><a class="logo md-mobile-brand" href="#/">${APP_NAME}</a>
+    <header class="md-top"><button class="ghost md-opener" type="button" data-meridian-open aria-label="Open navigation" aria-haspopup="dialog" aria-expanded="${!MERIDIAN_COMPACT}" onclick="meridianToggleNavigation(this)">☰</button><a class="logo md-mobile-brand" href="#/">${APP_NAME}</a>${nodeLabelHtml()}
       ${headerSearchHtml("Search your libraries")}<span class="spacer"></span>
       <button class="dvr-global" id="dvr-global" onclick="location.hash='#/activity'" aria-label="Recording status"></button><span class="activity" id="activity" onclick="location.hash='#/activity'"></span>
       <div class="md-pop"><button class="ghost sm lookbtn" onclick="toggleLookMenu(event)" aria-label="Appearance" aria-haspopup="menu"><span class="tsw"></span><span class="md-appearance-label">Appearance</span></button><div class="amenu lookmenu" id="lookmenu"></div></div>${getapp}
@@ -97,7 +97,8 @@ function meridianPanelActive(){return !!(MERIDIAN_PANEL&&MERIDIAN_PANEL.dialog.o
 function meridianOpenPanel(opener,mode="all"){
   closeMenus();
   if(meridianPanelActive()){if(MERIDIAN_PANEL.mode===mode)return;meridianClosePanel(false);}
-  if(cinemaRemoteRestrictedOverlay()||cinemaRemoteVod())return;
+  // Navigation never opens over a panel, Playback info included.
+  if(cinemaRemoteInfoPanel()||cinemaRemoteRestrictedOverlay()||cinemaRemoteVod())return;
   meridianRememberFocus();
   const dialog=document.createElement("dialog");dialog.className="md-panel";dialog.setAttribute("aria-label",mode==="libraries"?"Libraries":"Cinema navigation");
   dialog.innerHTML=`<div class="md-panel-head"><strong>${mode==="libraries"?"Libraries":"Cinema"}</strong><button class="ghost" type="button" aria-label="Close navigation">✕</button></div><nav class="md-nav" aria-label="All destinations">${mode==="libraries"?meridianSources().map(meridianLink).join("")+(featureVisible("shared")?meridianLink({id:"shared",label:"Shared libraries",icon:"folder",href:"#/shared"}):""):meridianNavHtml(true)}</nav>`;

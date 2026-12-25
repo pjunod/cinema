@@ -173,15 +173,12 @@ are rejected before traversal. Windows uses the repository's private-path ACL he
 at creation; Windows compilation and physical ACL acceptance are not claimed
 by this milestone.
 
-Generated certificates retain the exact leaf and key through restart and
-off/on. They last 365 days and never renew silently. If expiry or SAN changes
-require replacement, stop the service, edit stored SANs and any controlling
-environment value, increment the local revision, securely back up and remove
-`https/identity.pem`, then restart. Removing only the identity recreates the
-old SAN coverage. Verify the replacement public fingerprint and explicitly
-re-trust its certificate. Never install or distribute the combined private
-bundle as a public trust certificate; the admin download exports only
-the loaded public chain. Supplied renewals are loaded on restart.
+Generated certificates last 365 days, survive restart and off/on unchanged and
+never renew silently. The names they carry and how to replace one:
+[CLIENT-INGRESS-ORIGINS.md](cluster/CLIENT-INGRESS-ORIGINS.md#the-generated-certificate).
+Never distribute the combined private bundle as a public trust certificate;
+the admin download exports only the loaded public chain. Supplied renewals are
+loaded on restart.
 
 To recover from enabled TLS with broken material, stop the service, set
 `PLURX_HTTPS_ENABLED=false`, and restart using existing HTTP. Repair intent
@@ -1743,6 +1740,9 @@ same check the moment the voters move ahead of *it*, and the same fix applies �
 move the learner forward. Either way the fix is forward, so keep the voters at
 or ahead of every learner.
 
+The same order covers
+[tables added without a schema bump](cluster/CLIENT-INGRESS-ORIGINS.md#upgrade-order).
+
 ### Measuring page-route latency
 
 Use the page-latency runner against an already-running deployment. It does not
@@ -2782,7 +2782,9 @@ jq '{follower_loss,leader_loss,three_voter_plus_learner,hls_backend_loss,accepte
 ```
 
 The retained semantic artifact records every attempt, error, and latency from a
-fixed-cadence 64-write workload that continues through node loss. It proves
+fixed-cadence 64-write workload that continues through node loss. If leader
+loss leaves its first write's outcome unknown, that write is repeated once and
+counted in `unknown_outcome_replays`. It proves
 leader recovery inside the accepted 10-second election transition budget,
 lagged learner rotation, a response longer than the connect budget draining
 inside the 75-second ceiling, HLS takeover from a stopped backend with one
@@ -2794,20 +2796,14 @@ deployed; do not infer a tighter absolute SLO from local stopwatch output.
 
 Ready-to-adapt HAProxy, keepalived, and Kubernetes Service/Ingress examples
 live in [`deploy/cluster-routing/`](../deploy/cluster-routing). All three use
-`/readyz`, not `/healthz`, for new traffic. Configure each voter's
-`cluster.artwork_url` as its node-specific public base even when
-`cluster.join_url` names the shared VIP or proxy; `GET /api/v1/cluster/ingress`
-returns the other currently reachable node bases to signed-in native clients as
-bounded media-only failover candidates.
+`/readyz`, not `/healthz`, for new traffic. Set each voter's
+`cluster.artwork_url` to its node-specific base for other nodes, even when
+`cluster.join_url` names the shared VIP or proxy.
 
-**Upgrade note.** Before this release `cluster.artwork_url` was read only by
-other nodes, fetching artwork from each other. It is now handed to every
-signed-in household client. If a voter's value names an address only the
-cluster can reach — a container name, a private interface, a management VLAN —
-change it to that node's real public base before enabling the media pool, or
-clients will spend a failover attempt on an address they cannot resolve. It is
-never given to an unauthenticated caller: `/api/v1/server`, which clients probe
-without a credential to identify an unknown server, does not carry it.
+`GET /api/v1/cluster/ingress` gives signed-in apps the voters they can use when
+one node is down. Set `cluster.client_url` when apps reach a node by another
+name or port than the cluster does:
+[CLIENT-INGRESS-ORIGINS.md](cluster/CLIENT-INGRESS-ORIGINS.md).
 
 Cluster features: [CLUSTER-FEATURE-VISIBILITY.md](cluster/CLUSTER-FEATURE-VISIBILITY.md).
 
@@ -3447,6 +3443,7 @@ membership addresses and token-file paths are intentionally file-only:
 | — | `cluster.advertise_host` | empty | Host or IP placed in committed peer records and the explicit membership-listener opt-in. Leave empty for an ordinary one-voter install; set it on every joining node. A sole voter whose committed address differs from this value performs one crash-recoverable local metadata readdress on restart, then its authenticated heartbeat reconciles the preserved roster row. Once any peer or remote membership exists, changing the advertised host or either listener port is refused until an online membership-reconfiguration path exists |
 | — | `cluster.join_url` | `http://<advertise_host>:<server port>` | Public plurxd base URL a fresh node uses to redeem/finalize its one-time token. Set the HTTPS proxy URL when applicable |
 | — | `cluster.artwork_url` | `http://<advertise_host>:<server port>` | Node-specific public plurxd base peers use to recover local artwork. Set an explicit per-node URL when `join_url` names a shared proxy or load balancer |
+| — | `cluster.client_url` | derived from `advertise_host` | Origin apps use for this node: [CLIENT-INGRESS-ORIGINS](cluster/CLIENT-INGRESS-ORIGINS.md) |
 | — | `cluster.join_token_file` | empty | Owner-only file containing one token on a fresh joining node. Empty bootstraps or reopens; a successful join deletes it |
 | `PLURX_CONFIG` | — | — | Explicit config-file path (must exist if set) |
 | `PLURX_COPY_MEMORY_BUDGET` | — | ⅛ of node memory | Bytes this node's verified copies may hold in plurxd's heap at once (not FFmpeg children; per node). Admission, growth and refusal: [COPY-MEMORY-BUDGET](server/COPY-MEMORY-BUDGET.md) |
@@ -3540,11 +3537,10 @@ host-network companion. The companion fetches the public server identity at
 `http://127.0.0.1:32400`, then publishes that same `_plurx._tcp` service on the
 physical LAN. In cluster mode each Bonjour record has the shared logical `id`
 and name plus its local `node_id`, node-derived hostname, and distinct service
-label. GDM likewise publishes the node id as Plex `Resource-Identifier`, keeps
-the logical id in `Logical-Identifier`, and returns that node id from the Plex
-`/identity` facade. Native `/api/v1/server` continues to expose the logical
-`instance_id` for grouping all voters. A never-joined install keeps the legacy
-single-record bytes. Do not expose UDP 5353 to the internet.
+label. By default GDM and the Plex facade present one server per cluster. For
+the switch that shows each node, what each client sees, and what follows a
+rename, read [CLUSTER-IDENTITY-OPERATIONS.md](cluster/CLUSTER-IDENTITY-OPERATIONS.md).
+Do not expose UDP 5353 to the internet.
 
 The Compose companion shares the host's UTS namespace only to read its
 hostname. On a never-joined install, if the durable server name is the generic
@@ -5602,7 +5598,7 @@ curl -s $HOST/metrics | grep plurx_live_tv
 | Metric | Read it as |
 |---|---|
 | `plurx_live_tv_enabled` | the replicated runtime setting, not "is it working" |
-| `plurx_live_tv_device_ready` | whether this node last proved the device |
+| `plurx_live_tv_device_ready` | whether this node proved the device within the last 30 s (freshness of its lineup snapshot, not health: any node may be a channel worker) |
 | `plurx_live_tv_lineup_channels{support="ready"\|"drm_unsupported"}` | how much of the lineup is playable at all |
 | `plurx_live_tv_sessions{state="starting"\|"active"}` | process-local: read it on each node |
 | `plurx_live_tv_starts_total{outcome="created"\|"recovered"\|"failed"}` | a climbing `failed` with a flat `created` is the shape of a device problem |
@@ -6099,21 +6095,14 @@ row in place as history, so without that rule the repaired file would still be
 offered tomorrow and every later press would re-force a library that is already
 indexed. "Nothing left to reopen" is the healthy answer, not an error.
 
+**Failures that cannot run again are left out**; see
+[which ones, and what stops a call](features/JOB-SERVICE.md#failures-that-cannot-run-again).
+
 The generic bulk action excludes **forced generations** on purpose:
 a forced request is somebody's deliberate one-off, not a queue fault to repair.
 The revisioned selected-video repair described below has a separate candidate
 model and can report standalone cluster jobs without folding them into this
 generic request-history action.
-
-The response says what stopped it. `skipped_unavailable` counts rows whose
-successor could not be created: the file changed underneath the request, so its
-identity is no longer reachable and discovery owns it now, or another actor
-inserted a successor between this call's read and its write.
-`stopped_at_headroom` means the active-request table was close enough to its
-4,096-row ceiling that continuing would have started refusing *every other*
-producer — discovery, playback's foreground enqueue, your own single-row Retry —
-so the call stopped early; run it again once the queue has drained.
-`scan_truncated` means more is reopenable than one call reads, so run it again.
 
 A reopen into a paused queue is refused (`409`) rather than silently piling up
 work nothing will claim.

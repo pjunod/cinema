@@ -18,7 +18,7 @@ from validation.lane_request import LABEL_ACTIONS, requested, scope  # noqa: E40
 
 WORKFLOW = (ROOT / ".forgejo/workflows/main-fast-lane.yml").read_text()
 SCOPE_LINES = ["rust=true", "apple=false", "web_layout=true", "docs_only=false"]
-HEAVY = ("preflight", "worker_control_proof", "rust_units", "apple_compile")
+HEAVY = ("preflight", "worker_control_proof", "rust_units", "apple_compile", "apple_receipts")
 CHEAP = ("rust_compile", "web_compile", "android_compile")
 
 
@@ -145,7 +145,7 @@ class WorkflowCase(unittest.TestCase):
         self.assertIn("needs.scope.outputs.preflight == 'true'", condition("preflight"))
         self.assertIn("needs.scope.outputs.worker_control == 'true'", condition("worker_control_proof"))
         self.assertIn("needs.scope.outputs.apple == 'true'", condition("apple_compile"))
-        for job in ("rust_units", "apple_compile"):
+        for job in ("rust_units", "apple_compile", "apple_receipts"):
             self.assertIn("needs.structure.result == 'success'", condition(job))
             self.assertNotIn("needs.preflight", condition(job))
         suite = re.search(r"(?ms)- name: Run every Node web and playback test\n(.*?)\n      - ", job_block("web_compile"))

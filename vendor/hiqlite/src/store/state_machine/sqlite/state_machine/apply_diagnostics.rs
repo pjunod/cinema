@@ -382,10 +382,21 @@ mod tests {
         q.params.push(crate::Param::Text("bound-secret".into()));
         let diagnostic = ApplyDiagnostic::capture(&EntryPayload::Normal(QueryWrite::Execute(q)));
         let log_id = LogId::new(CommittedLeaderId::new(8, 1), 921);
+        let stages = crate::store::state_machine::sqlite::apply_stages::ApplyStages::default();
         tracing::subscriber::with_default(subscriber, || {
-            super::super::warn_slow_apply(&diagnostic, &log_id, Duration::from_micros(99_999));
+            super::super::warn_slow_apply(
+                &diagnostic,
+                &log_id,
+                Duration::from_micros(99_999),
+                &stages,
+            );
             assert!(capture.0.lock().expect("capture lock").is_empty());
-            super::super::warn_slow_apply(&diagnostic, &log_id, Duration::from_millis(100));
+            super::super::warn_slow_apply(
+                &diagnostic,
+                &log_id,
+                Duration::from_millis(100),
+                &stages,
+            );
         });
         let log = String::from_utf8(capture.0.lock().expect("capture lock").clone())
             .expect("UTF-8 event");
@@ -394,6 +405,10 @@ mod tests {
             "raft_index=921",
             "term=8",
             "elapsed_ms=100",
+            "prepare_ms=0",
+            "execute_ms=0",
+            "vm_steps=0",
+            "recompiles=0",
             "operation_class=\"execute\"",
             "sql_statements=1",
             "sql_shape_partial=false",

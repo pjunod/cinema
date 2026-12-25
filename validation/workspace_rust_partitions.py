@@ -13,6 +13,7 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from validation import rust_units, store_shard
 from validation import workspace_rust_execute as workspace
+from validation.custody_filesystem import require_custody_filesystem
 
 
 # Keep the existing case shards with the library that now owns the server
@@ -21,6 +22,10 @@ from validation import workspace_rust_execute as workspace
 # with underscores, so plurxd-http compiles to plurxd_http-<hash>.
 DAEMON_TARGET = "plurxd_http@src/lib.rs"
 DAEMON_ENTRY_TARGET = "plurxd@src/lib.rs"
+# Core exceeded the runner deadline while running the media test binary.
+# Keep that binary and its serial FFmpeg checks in the same daemon job.
+MEDIA_CORE_TARGET = "plurxd_media_core@src/lib.rs"
+MEDIA_CORE_PARTITION = "daemon-2"
 DAEMON_PARTITIONS = ("daemon-0", "daemon-1", "daemon-2")
 PARTITIONS = ("core", "store", *DAEMON_PARTITIONS)
 PREREQUISITES = ("fmt-check", "spike-lock-check", "lint", "test-socket-permission-check")
@@ -32,13 +37,18 @@ PLAN = OUTPUT / "plan.json"
 def partition(target: str) -> str:
     if target == DAEMON_TARGET:
         return "daemon"
+    if target == MEDIA_CORE_TARGET:
+        return MEDIA_CORE_PARTITION
     if target == "store_contract@tests/store_contract.rs":
         return "store"
     return "core"
 
 
 def target_belongs_to(target: str, name: str) -> bool:
-    return partition(target) == ("daemon" if name in DAEMON_PARTITIONS else name)
+    assigned = partition(target)
+    if assigned == "daemon":
+        return name in DAEMON_PARTITIONS
+    return assigned == name
 
 
 def identity() -> dict[str, str]:
@@ -113,27 +123,13 @@ def run_target(binary: str) -> None:
             resource.setrlimit(limit, (hard, hard))
         soft, hard = resource.getrlimit(limit)
         print(f"Daemon test open-file limit effective: soft={soft}, hard={hard}", flush=True)
-    if name in DAEMON_PARTITIONS:
+    if target == DAEMON_TARGET:
         run_daemon_shard(executable, name, env)
     else:
         subprocess.run([executable], env=env, check=True)
     index = sorted(plan["targets"].values()).index(target)
     with (OUTPUT / f"passed-{index}").open("x") as marker:
         marker.write(target)
-
-
-def require_custody_filesystem(directory: str) -> None:
-    if sys.platform != "linux":
-        return
-    magic, filesystem = subprocess.check_output(
-        ["stat", "-f", "-c", "%t %T", "--", directory], text=True
-    ).split()
-    # Match the Linux custody storage allowlist and the real-daemon CI fixture.
-    workspace.require(
-        magic in {"ef53", "58465342", "9123683e", "2fc12fc1"},
-        f"Official Rust test scratch requires a local custody filesystem: "
-        f"{directory} is {filesystem} (magic {magic})",
-    )
 
 
 def run_partition(name: str) -> None:
@@ -166,6 +162,7 @@ def run_partition(name: str) -> None:
         if name == "core":
             subprocess.run(["cargo", "test", *workspace.WORKSPACE, "--no-fail-fast", "--doc"],
                            cwd=workspace.ROOT, env=env, check=True)
+        if name == MEDIA_CORE_PARTITION:
             subprocess.run(["make", RESTART_CHECK], cwd=workspace.ROOT, env=env, check=True)
 
     receipt = {**provenance, "partition": name, "inventory": sorted(targets.values()), "passed": sorted(passed)}

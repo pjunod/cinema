@@ -88,6 +88,24 @@ recomputing the halves knows which number the closing ceiling is.
 | owned async tasks | **0** | same shape, same reasoning, same boundary |
 | threads | **2** | §2.3 and §5.3: threads jitter with no recovery in flight, and the floor is not seen on every cycle; two is the widest measured swing. A thread leaked every recovery is +10 at the floor; one every third recovery lifts the closing floor by three and is caught; **one every fourth recovery or slower hides** inside the allowance at both edges. The per-cycle check could not see a leak that slow either, because it never finished a campaign |
 
+**A filled pool is not a leak (runs 19856 and 19982).** Node 1 went 19 -> 22
+threads by cycle 7 and 17 -> 20 by cycle 9, then did not move again. Smaller
+plateaus of the same shape are in passing runs. The trend test calls any such
+series growth, although a leak has no last cycle. A thread rise is therefore
+printed rather than failed when the closing half does not move at all, sits at
+a count the opening half had reached, and is at most four
+(`THREAD_POOL_FILL_LIMIT`) above the opening floor. A thread leaked every third
+recovery or faster still moves the closing half and fails, as do a later step
+and a larger jump.
+
+- **Blind spot:** a leak totalling three or four threads that stops by cycle
+  10, in one step or several, now passes.
+- **Still fails:** a pool that gains three threads after cycle 10. Run 19973
+  gained one at cycle 17, so a late fill is possible.
+- **Not measured:** which pool holds the threads. The likely one is Tokio's
+  blocking pool, but the campaign records counts, not thread names. Recording
+  names would settle it and could replace this rule.
+
 These replace `THREAD_MARGIN` / `SOCKET_MARGIN` / `OWNED_ASYNC_TASK_MARGIN`
 as `THREAD_ENVELOPE_ALLOWANCE` / `SOCKET_ENVELOPE_ALLOWANCE` /
 `OWNED_ASYNC_TASK_ENVELOPE_ALLOWANCE`, recorded in the artifact as

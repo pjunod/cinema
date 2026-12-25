@@ -334,6 +334,26 @@ class CatalogCase(unittest.TestCase):
         )
         self.assertTrue(reporter["web_layout"])
 
+    def test_the_playback_lab_selects_the_vod_browser_job(self):
+        """`vod_web` runs `scripts/playback-lab` when `web_layout` is selected.
+
+        An edit to the script alone, or to the module it loads on every
+        start, has to select that job, or the pull request that breaks the
+        check is one the check never runs on.
+        """
+        workflow = (ROOT / ".forgejo/workflows/ci.yml").read_text(encoding="utf-8")
+        job = workflow.split("\n  vod_web:\n", 1)[1].split("\n    steps:\n", 1)
+        self.assertIn("needs.scope.outputs.web_layout == 'true'", job[0])
+        self.assertIn("scripts/playback-lab run --suite vod", job[1])
+
+        catalog = load_catalog(ROOT / "validation/points.toml")
+        lab = (ROOT / "scripts/playback-lab").read_text(encoding="utf-8")
+        self.assertIn('require("./playback-frame-clock")', lab)
+        for path in ("scripts/playback-lab", "scripts/playback-frame-clock.js"):
+            with self.subTest(path=path):
+                self.assertTrue((ROOT / path).is_file())
+                self.assertTrue(scope_for_paths(catalog, (path,))["web_layout"])
+
     def test_the_type_gate_selects_the_web_job_it_runs_in(self):
         """`scripts/web-types` runs in the fast lane's web job.
 

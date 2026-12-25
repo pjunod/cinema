@@ -2,6 +2,8 @@
 //! timer/recovery daemon. The existing supervisor decides when to retry holds.
 use super::*;
 use std::collections::BTreeMap;
+#[cfg(target_os = "linux")]
+use std::collections::BTreeSet;
 use std::sync::{mpsc, Mutex};
 use tokio::sync::oneshot;
 
@@ -61,6 +63,13 @@ pub struct CustodyJournal {
     extinct_copy_output_paths: BTreeMap<Uuid, PathBuf>,
     #[cfg(target_os = "linux")]
     extinct_copy_admission_paths: BTreeMap<Uuid, PathBuf>,
+    /// Earlier daemon instances whose every process is proven to have ended.
+    #[cfg(target_os = "linux")]
+    exited_instances: BTreeSet<Uuid>,
+    /// Unsettled obligations of those instances that were only processes,
+    /// descriptors and memory, and therefore hold nothing any more.
+    #[cfg(target_os = "linux")]
+    ended_obligations: BTreeSet<Uuid>,
     #[cfg(target_os = "linux")]
     recovery_candidates_r: Mutex<
         Vec<(
@@ -180,6 +189,10 @@ impl CustodyJournal {
         let snapshot = reboot_exit::close_previous(&mut storage, &options, snapshot)?;
         #[cfg(target_os = "linux")]
         let snapshot = rolling_copy_reader_exit::close_previous(&mut storage, &options, snapshot)?;
+        // An encode or rolling copy whose container ended: remove its output
+        // and settle it (container_exit.rs).
+        #[cfg(target_os = "linux")]
+        let snapshot = container_exit::close_previous(&mut storage, &options, snapshot)?;
         #[cfg(target_os = "linux")]
         let recovery_candidates = snapshot
             .retained_assets
@@ -276,7 +289,7 @@ impl CustodyJournal {
             let Ok(root_exit) = recovery::prove_previous_fixed_root_exit(
                 &options,
                 &snapshot,
-                &daemon_exit,
+                recovery::PreviousInstanceEnd::SameNamespaceExit(Box::new(daemon_exit)),
                 previous_holder_exit,
                 record.obligation_id,
             ) else {
@@ -298,6 +311,13 @@ impl CustodyJournal {
             })?;
             recovery_candidates_r.push((claim, root_exit));
         }
+        // An unreadable history proves nothing: what it names stays held.
+        #[cfg(target_os = "linux")]
+        let exited_instances =
+            recovery::exited_previous_instances(&options, &storage.connection).unwrap_or_default();
+        #[cfg(target_os = "linux")]
+        let ended_obligations =
+            ended_processes::select(&snapshot, &options.owner, &exited_instances);
         #[cfg(not(target_os = "linux"))]
         transaction::register_owner(&mut storage.connection, &options.owner)?;
         storage.verify()?;
@@ -337,6 +357,10 @@ impl CustodyJournal {
                 #[cfg(target_os = "linux")]
                 extinct_copy_admission_paths,
                 #[cfg(target_os = "linux")]
+                exited_instances,
+                #[cfg(target_os = "linux")]
+                ended_obligations,
+                #[cfg(target_os = "linux")]
                 recovery_candidates_r: Mutex::new(recovery_candidates_r),
             },
             snapshot,
@@ -353,6 +377,22 @@ impl CustodyJournal {
             .lock()
             .map(|mut candidates| std::mem::take(&mut *candidates))
             .unwrap_or_default()
+    }
+    /// Whether every process of this earlier daemon instance has ended.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn previous_instance_exited(&self, instance: Uuid) -> bool {
+        self.exited_instances.contains(&instance)
+    }
+    /// Recovered obligations that hold nothing any more, although the journal
+    /// keeps them unsettled. See `ended_processes`.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn ended_obligations(&self) -> &BTreeSet<Uuid> {
+        &self.ended_obligations
+    }
+    /// Stand in for the reconstruction of one extinct rolling-copy graph.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn quarantine_extinct_copy_for_test(&mut self, obligation: Uuid, path: PathBuf) {
+        self.extinct_copy_output_paths.insert(obligation, path);
     }
     #[cfg(target_os = "linux")]
     pub(crate) fn extinct_copy_output_path(&self, obligation: Uuid) -> Option<&std::path::Path> {

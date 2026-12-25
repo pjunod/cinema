@@ -26,12 +26,18 @@ function activityStripHtml(d){
     ${clustered?cell("Nodes",`<span class="act-dot ${missing.length?"warn":"good"}"></span>${ids.length-missing.length} of ${ids.length}`,missing.length?`${missing.map(n=>activityNodeName(n.node_id)||"directory").join(", ")} did not answer`:`all answered${d.leader_node_id?` · leader ${activityNodeName(d.leader_node_id)}`:""}`):""}
   </div>`;
 }
+// Only administrators can read the queue here, so for a member, as after a
+// failed read, "nothing found" is not "Idle".
+function activityPaintPill(){
+  const s=ACTIVITY_DATA;if(!s.detail)return;
+  paintActivity(activityPillSummary(),!!(ACTIVITY_DVR.error||s.detailError||!s.overview||s.overviewError));
+}
 // The header pill while Activity is open: the same rows the global poll paints
 // from /activity, built from this page's richer read so the two never disagree.
 function activityPillSummary(){
   const d=ACTIVITY_DATA.detail||{},o=ACTIVITY_DATA.overview,acts=[];
   const missing=activityNodeFailures(d);
-  if(missing.length)acts.push({label:"Activity incomplete",detail:`${missing.length} cluster ${missing.length===1?"node":"nodes"} did not answer`});
+  if(missing.length)acts.push({kind:"cluster_degraded",label:"Activity incomplete",detail:`${missing.length} cluster ${missing.length===1?"node":"nodes"} did not answer`});
   // In the server's order (channel, then title), so the pill does not swap
   // which capture it names when the reader opens Activity.
   const captures=(ACTIVITY_DVR.rows||[]).slice().sort((a,b)=>{const k=r=>[String(r.guide_number),String(r.title)],[x,y]=[k(a),k(b)];return x[0]<y[0]?-1:x[0]>y[0]?1:x[1]<y[1]?-1:x[1]>y[1]?1:0;});
@@ -42,23 +48,23 @@ function activityPillSummary(){
   for(const scan of activityNodeWork(d,"scans")){
     if(!scan.status?.running)continue;
     const phase=scan.status.phase;
-    acts.push({label:phase==="queued"?"Library work queued":phase==="enriching"?"Fetching metadata":"Scanning library",detail:scan.library});
+    acts.push({kind:"scan",label:phase==="queued"?"Library work queued":phase==="enriching"?"Fetching metadata":"Scanning library",detail:scan.library});
   }
-  const w=activityWatchers(d).length;
-  if(w)acts.push({label:`${w} active stream${w===1?"":"s"}`});
+  const w=activityWatchers(d,true).length;
+  if(w)acts.push({kind:"stream",count:w,label:`${w} active stream${w===1?"":"s"}`});
   const j=o&&Array.isArray(o.groups)?o.groups.reduce((n,g)=>n+(Number(g.running)||0),0):0;
-  if(j)acts.push({label:`${j} background job${j===1?"":"s"} running`});
-  for(const p of activityNodeWork(d,"producing"))acts.push({label:"Pre-transcoding",detail:p.title});
+  if(j)acts.push({kind:"background_jobs",count:j,label:`${j} background job${j===1?"":"s"} running`});
+  for(const p of activityNodeWork(d,"producing"))acts.push({kind:"produce",label:"Pre-transcoding",detail:p.title});
   const offline=activityNodeWork(d,"offline").length;
-  if(offline)acts.push({label:`${offline} offline download${offline===1?"":"s"}`});
-  if(d.trakt&&d.trakt.syncing)acts.push({label:"Syncing Trakt"});
+  if(offline)acts.push({kind:"offline_send",count:offline,label:`${offline} offline download${offline===1?"":"s"}`});
+  if(d.trakt&&d.trakt.syncing)acts.push({kind:"trakt",label:"Syncing Trakt"});
   return acts;
 }
 
 // ---- viewers -----------------------------------------------------------------
 // One row per viewer. Shared-library and Dolby Vision processing are facts on
 // the viewer's row, not sections of their own.
-function activityWatchers(d){
+function activityWatchers(d,everyNode=false){
   const sessions=Object.fromEntries((d.sessions||[]).map(se=>[se.id,se]));
   const sourceRows=Array.isArray(d.source_processed)?d.source_processed:[];
   const out=(d.deliveries||[]).map(de=>{
@@ -72,7 +78,7 @@ function activityWatchers(d){
     out.push({key:`watch:rcv:${row.stop_id}`,de:{title:row.title,user:row.viewer,node_id:row.receiver_node_id,receiver_processed:row,method:"hls-copy"},session:null});
   for(const [i,row] of (d.live_tv||[]).entries())
     out.push({key:`watch:live:${row.owner_node_id||""}:${row.session_id||row.id||i}`,live:row});
-  return out.filter(x=>activityInScope(x.live?x.live.owner_node_id:(x.de.worker_node_id||x.de.node_id)));
+  return out.filter(x=>everyNode||activityInScope(x.live?x.live.owner_node_id:(x.de.worker_node_id||x.de.node_id)));
 }
 function activityWatchRow(x,d){
   const admin=activityAdmin(),names=activityNames();
@@ -250,8 +256,13 @@ function activityAttentionItems(d){
   const admin=activityAdmin(),o=ACTIVITY_DATA.overview,names=activityNames();
   for(const n of activityNodeFailures(d))items.push({key:"attn:node:"+(n.node_id||"dir"),node:n.node_id||undefined,tone:"bad",t:n.node_id?`${activityNodeName(n.node_id)} did not answer`:"The cluster directory could not be read",s:`${activityNodeStatusText(n.status)}. Streams, recordings and work on ${n.node_id?"it":"other nodes"} may be missing from this page.`,acts:""});
   if(o&&admin){
-    for(const c of (o.causes||[]).slice(0,3))items.push({key:`attn:cause:${c.group}:${c.code}`,tone:"bad",at:c.last_ms,t:`${actNum(c.count)} ${activityGroupLabel(c.group).toLowerCase()} ${c.count===1?"job":"jobs"} failed: ${activityCauseTitle(c.code).toLowerCase()}`,s:activityCauseWhere(c),
+    const causes=o.causes||[],more=causes.slice(3);
+    for(const c of causes.slice(0,3))items.push({key:`attn:cause:${c.group}:${c.code}`,tone:"bad",at:c.last_ms,t:`${actNum(c.count)} ${activityGroupLabel(c.group).toLowerCase()} ${c.count===1?"job":"jobs"} failed: ${activityCauseTitle(c.code).toLowerCase()}`,s:activityCauseWhere(c),
       acts:activityCauseShowButton(c,"Show them")+activityCauseRetryButton(c)});
+    // The rest are counted, never dropped: each of their groups lists its own
+    // causes in Work.
+    if(more.length)items.push({key:"attn:causes-more",tone:"bad",t:`And ${actPlural(more.length,"more cause")}`,s:`${actPlural(more.reduce((n,c)=>n+c.count,0),"failed job")}. Work lists every cause by kind of work.`,
+      acts:[...new Set(more.map(c=>c.group))].map(g=>`<button onclick='activityShowWork(${esc(JSON.stringify(g))},"failed")'>Show ${esc(activityGroupLabel(g).toLowerCase())}</button>`).join("")});
     for(const j of (o.blocked||[]))items.push({key:"attn:blocked:"+j.id,node:j.refused_by||undefined,tone:"warn",at:j.created_ms,t:`${j.title||activityKindLabel(j.kind)} is blocked${activityOnNode(j.refused_by)}`,s:j.reason||"It can’t start as things are.",
       acts:`${j.library_id!=null?'<a class="act-btn" href="#/settings/libraries">Review library locations</a>':""}${activityRunOnButtons(j)}`});
     // The analysis queue's own verdict, when it says the queue is not producing
@@ -373,9 +384,18 @@ function activityOfflineRow(ow,admin){
       +actSection("Stage",send?"sending":ow.state||"",[["Stage","30%"],["Progress","40%","mono"],["Started","30%","mono"]],[[esc(send?"Sending to device":(ow.phase||"preparing").replace(/_/g," ")),esc(text),esc(ow.started_unix?new Date(ow.started_unix*1000).toLocaleTimeString():"—")]],"")+actFoot("",`${stop}${ow.item_id!=null?`<a class="ghost sm" href="#/item/${esc(ow.item_id)}">Open title →</a>`:""}`))});
 }
 
+// "Library scan · 3 added, 1 updated, 2,114 unchanged". The server sends `scan`
+// only when it covers every scan that succeeded.
+function activityFinishedDetail(f){
+  const s=f.scan,parts=[s&&f.count===1?"Library scan":activityGroupLabel(f.group)];
+  if(f.failed)parts.push(`${f.succeeded} succeeded, ${f.failed} failed`);
+  else if(!s)parts.push("all succeeded");
+  if(s)parts.push([`${actNum(s.added)} added`,`${actNum(s.updated)} updated`,`${actNum(s.unchanged)} unchanged`,...(s.removed?[`${actNum(s.removed)} removed`]:[])].join(", "));
+  return parts.join(" · ");
+}
 function activityRecentHtml(d){
   const o=ACTIVITY_DATA.overview,rows=[];
-  for(const f of (o&&o.finished||[]))rows.push(actRow({fixedKey:`done:${f.group}:${f.kind}`,icon:"done",t:f.count===1&&f.title?f.title:`${actNum(f.count)} ${activityKindLabel(f.kind)} ${f.count===1?"job":"jobs"}`,d:`${activityGroupLabel(f.group)} · ${f.failed?`${f.succeeded} succeeded, ${f.failed} failed`:"all succeeded"}`,mid:`<div class="d">${esc(f.took_ms?`${f.count>1?"Together took":"Took"} ${actSpan(f.took_ms)}`:"")}</div>`,where:actNode(f.nodes>1?`${f.nodes} nodes`:activityNodeName(f.node_id)),state:`<span class="muted" style="font-size:12.5px">${esc(actAgo(f.last_ms))}</span>`}));
+  for(const f of (o&&o.finished||[]))rows.push(actRow({fixedKey:`done:${f.group}:${f.kind}`,icon:"done",t:f.count===1&&f.title?f.title:`${actNum(f.count)} ${activityKindLabel(f.kind)} ${f.count===1?"job":"jobs"}`,d:activityFinishedDetail(f),mid:`<div class="d">${esc(f.took_ms?`${f.count>1?"Together took":"Took"} ${actSpan(f.took_ms)}`:"")}</div>`,where:actNode(f.nodes>1?`${f.nodes} nodes`:activityNodeName(f.node_id)),state:`<span class="muted" style="font-size:12.5px">${esc(actAgo(f.last_ms))}</span>`}));
   for(const r of (ACTIVITY_DVR.recent||[]).filter(r=>["done","partial"].includes(r.state)&&r.airing_end*1000>Date.now()-1800000))rows.push(activityRecDoneRow(r));
   if(!rows.length)return "";
   return actLane("lane:done","Just finished","last 30 minutes",rows.join(""),activityAdmin()?`<a href="#/activity" onclick="activityShowWork('all','finished');return false">All finished work →</a>`:"");

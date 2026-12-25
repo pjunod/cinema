@@ -63,7 +63,9 @@ pub struct ToolSet {
 /// pooling, statistics and resume rules (`refit_mode.h`) and the composition
 /// it measures (`refit_compose.h`). Bump it whenever either changes what a
 /// run prints; [`REFIT_MODE_SOURCES`] makes a change to them fail a test
-/// until it is bumped and re-pinned.
+/// until it is bumped and re-pinned. Bump it too when the rule that pairs the
+/// two layers changes, there or in `segment_decode_render.c`: a stored pass
+/// names only this version as the rule it proved a title's pairing under.
 pub const REFIT_MODE_VERSION: &str = "plurx-refit-mode-v3";
 /// Source hash reviewed for [`REFIT_MODE_VERSION`], computed over
 /// `refit_mode.h`, `refit_compose.h`, then `refit_picture.h`. The v3 mapping cross-check
@@ -76,12 +78,26 @@ pub const REFIT_MODE_VERSION: &str = "plurx-refit-mode-v3";
 /// Re-pinned again without a bump when an access unit with no EL picture
 /// became that pairing refusal: such a run already refused, later, as a
 /// generic decode error; every run that completes prints the same lines.
+/// Re-pinned again without a bump when `--sparse` joined the mode: a run
+/// without it prints the same bytes (compared on two real titles' windows).
 #[cfg(test)]
 pub(crate) const REFIT_MODE_SOURCES: &str =
-    "0dd7ac770d4b04bb2cf055cac111a9b1168608c91ae62c3ec7811f7d5f9d3ecf";
+    "5ec95d093ff60fde3e278d652fbb32bac7b8e0abbb5270ac0aa0c3b3a9d30f8e";
+
+/// The sparse pass's version (`--refit-stats … --sparse`, `refit_sparse.h`),
+/// which the quick F+ fit reads. Separate from [`REFIT_MODE_VERSION`], so a
+/// change to it never decodes every title in full again. Bump it whenever a
+/// sparse run prints something else; [`REFIT_SPARSE_SOURCES`] makes a change
+/// to its sources fail a test until it is bumped or re-pinned.
+pub const REFIT_SPARSE_VERSION: &str = "plurx-refit-sparse-v1";
+/// Source hash reviewed for [`REFIT_SPARSE_VERSION`], computed over
+/// `refit_sparse.h`, `refit_mode.h`, `refit_compose.h`, then `refit_picture.h`.
+#[cfg(test)]
+pub(crate) const REFIT_SPARSE_SOURCES: &str =
+    "7b0fa9c712d8d8c25fbe8921f567c4349fe2cd018a31334ecb0ce6d1c65e869f";
 
 /// The version of the picture a FEL qualification measures: the
-/// `pq-bilinear` reconstruction `segment_decode_render` exports and the
+/// `pq-ccm001` reconstruction `segment_decode_render` exports and the
 /// absolute-light conversion the measurement reads it through. Stored FEL
 /// verdicts are keyed to it (with the recipe and encoder class), not to the
 /// whole helper bundle, so an M7, refit or title-scanner change, or a rebuild
@@ -93,7 +109,7 @@ pub(crate) const REFIT_MODE_SOURCES: &str =
 /// [`FEL_RECONSTRUCTION_SOURCES`] makes any change to its sources fail a test
 /// until someone decides which.
 #[cfg(any(target_os = "linux", test))]
-pub(crate) const FEL_RECONSTRUCTION_VERSION: &str = "plurx-fel-reconstruction-v3";
+pub(crate) const FEL_RECONSTRUCTION_VERSION: &str = "plurx-fel-reconstruction-v4";
 
 /// The reviewed FEL reconstruction's identity, whichever bundle carries it:
 /// what a reader with no captured tool set (the Picture row) keys a stored
@@ -110,7 +126,7 @@ pub(crate) fn fel_reconstruction_identity() -> String {
 /// `segment_decode_render.c`, then the `PLURX_DV_DEPENDENCY_INPUTS` line of
 /// `Dockerfile` (the parser the renderer links) and
 /// `tools/dv_quality/bt2020_pq_rgb48.filter`. A change that renders the same
-/// `pq-bilinear` bytes and refuses the same metadata is re-pinned without a
+/// `pq-ccm001` bytes and refuses the same metadata is re-pinned without a
 /// bump. Re-pinned without a bump for the EL pairing exit status (4): the
 /// same bytes render and the same windows refuse, only with that status.
 /// Decoder evidence moved format selection into `dv_trace.h`. It still
@@ -128,9 +144,16 @@ pub(crate) fn fel_reconstruction_identity() -> String {
 /// the bytes are not shown to be the same, and every title is measured again.
 /// The DM, CM4 and base controls printed identical output with both
 /// dependency images on ANV and lavapipe.
+/// Bumped to v4 with the sources unchanged: the server requests the
+/// `pq-ccm001-*` exports (the layers composed as ETSI GS CCM 001 specifies)
+/// instead of `pq-bilinear-*`, and those admit a `vdr_in_max` that binds. Both
+/// the measured picture and what is refused changed, so every title is
+/// measured again. Re-pinned within v4 for faster MMR chroma, shared terms and
+/// then the tiled passes: the integers are the same (`run_fel_compose_parity.py`
+/// on an Apple and an Intel GPU: 188 pictures equal, 12 refused by both).
 #[cfg(test)]
 pub(crate) const FEL_RECONSTRUCTION_SOURCES: &str =
-    "aac3574b76dd13ae5a9741aab539a48b610c95e50c55aa70bd63c2940e44e12b";
+    "37f9e4201cdfd6256a684ae1337782e33fa0743ba8fb21ba1d02ea9cc096f886";
 
 /// Advance with each new title scanner release. All eligible workers must
 /// have the store guard before the first advance. At one generation the
@@ -307,6 +330,10 @@ fn renderer_source_identity() -> String {
             include_bytes!("../../../tools/dv_processing/hevc-rasl-frame-thread.patch"),
         ),
         (
+            "layer_join.h",
+            include_bytes!("../../../tools/dv_processing/layer_join.h"),
+        ),
+        (
             "m7_limits.h",
             include_bytes!("../../../tools/dv_processing/m7_limits.h"),
         ),
@@ -353,6 +380,10 @@ fn renderer_source_identity() -> String {
         (
             "refit_picture.h",
             include_bytes!("../../../tools/dv_processing/refit_picture.h"),
+        ),
+        (
+            "refit_sparse.h",
+            include_bytes!("../../../tools/dv_processing/refit_sparse.h"),
         ),
         (
             "refit_topleft.h",
@@ -592,9 +623,17 @@ impl ToolSet {
     /// FEL title again. The fit method is named separately
     /// (`dv_refit::FIT_VERSION`).
     pub fn refit_helper_identity(&self) -> String {
+        self.refit_identity(REFIT_MODE_VERSION)
+    }
+    /// What a quick fit's statistics depend on: the sparse pass's own
+    /// version and the decoder ABI.
+    pub fn refit_quick_identity(&self) -> String {
+        self.refit_identity(REFIT_SPARSE_VERSION)
+    }
+    fn refit_identity(&self, version: &str) -> String {
         hash(
             format!(
-                "plurx-dv-refit-identity-v1\0{REFIT_MODE_VERSION}\0{}",
+                "plurx-dv-refit-identity-v1\0{version}\0{}",
                 self.decoder_abi
             )
             .as_bytes(),
@@ -929,6 +968,8 @@ mod title_scanner_identity_tests {
             one.refit_helper_identity(),
             newer_abi.refit_helper_identity()
         );
+        assert_ne!(one.refit_helper_identity(), one.refit_quick_identity());
+        assert_ne!(one.refit_quick_identity(), newer_abi.refit_quick_identity());
         use sha2::{Digest, Sha256};
         let mut sources = Sha256::new();
         sources.update(include_bytes!("../../../tools/dv_processing/refit_mode.h"));
@@ -942,6 +983,20 @@ mod title_scanner_identity_tests {
             hex::encode(sources.finalize()),
             REFIT_MODE_SOURCES,
             "the refit mode changed: bump REFIT_MODE_VERSION if what it prints changed, then re-pin"
+        );
+        let mut sparse = Sha256::new();
+        for source in [
+            &include_bytes!("../../../tools/dv_processing/refit_sparse.h")[..],
+            include_bytes!("../../../tools/dv_processing/refit_mode.h"),
+            include_bytes!("../../../tools/dv_processing/refit_compose.h"),
+            include_bytes!("../../../tools/dv_processing/refit_picture.h"),
+        ] {
+            sparse.update(source);
+        }
+        assert_eq!(
+            hex::encode(sparse.finalize()),
+            REFIT_SPARSE_SOURCES,
+            "the sparse pass changed: bump REFIT_SPARSE_VERSION if what it prints changed, then re-pin"
         );
     }
 
@@ -978,7 +1033,7 @@ mod title_scanner_identity_tests {
         assert_eq!(
             hex::encode(sources.finalize()),
             FEL_RECONSTRUCTION_SOURCES,
-            "the FEL reconstruction changed: if the pq-bilinear picture it exports \
+            "the FEL reconstruction changed: if the pq-ccm001 picture it exports \
              changed, or it refuses different metadata (a require_content check or \
              the RPU parser in PLURX_DV_DEPENDENCY_INPUTS; stored refusals clear only \
              on a bump), bump FEL_RECONSTRUCTION_VERSION (every title is measured \

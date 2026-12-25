@@ -201,7 +201,10 @@ at every picture.
   title scan's.
 - `refused` carries the pass's pairing refusal.
 - `unproven` covers everything else: no record, another source, stream or
-  helper, a content refusal, or a store read that failed or took over 250 ms.
+  helper, a content refusal, any fit but the current full one (a quick fit
+  decodes only a sample of the title), a film whose enhancement layer is a
+  separate track (F+ never measures those), or a store read that failed or took
+  over 250 ms.
 
 The field describes the title and decides nothing. The renderer still checks
 every pair and refuses the window on a mismatch. A `proven` title can therefore

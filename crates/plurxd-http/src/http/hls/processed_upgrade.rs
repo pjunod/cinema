@@ -1067,22 +1067,77 @@ pub(in crate::http) fn projected_processed_candidate(
 /// overlap bound. Four seconds at staging leaves both room after priming.
 pub(super) const SUCCESSOR_MAX_HEAD_START_MS: i64 = 4_000;
 
-const ANDROID_SWITCH_RUNWAY_MS: i64 = 3_000;
+/// Media past the furthest switch point a client may still choose.
+const FEL_SWITCH_RUNWAY_MS: i64 = 3_000;
 
-pub(super) fn android_fel_minimum_runway(floor_ms: i64) -> std::ops::Range<i64> {
-    floor_ms..floor_ms.saturating_add(ANDROID_SWITCH_RUNWAY_MS)
+/// How far before the successor's first prepared entry its client may acquire
+/// it, for the clients whose offer waits for a private runway.
+///
+/// Android begins its overlap at the prepared entry. Apple acquires at the
+/// viewer's own position, so an offer made earlier sends AVPlayer to entries
+/// that were never prepared, and rendering those on demand spends its overlap.
+pub(super) fn fel_offer_head_start_ms(
+    platform: Option<crate::playback_control::ClientPlatform>,
+) -> Option<i64> {
+    use crate::playback_control::ClientPlatform;
+    match platform? {
+        ClientPlatform::Android => Some(SUCCESSOR_MAX_HEAD_START_MS),
+        ClientPlatform::Apple => Some(0),
+        ClientPlatform::Web | ClientPlatform::Linux => None,
+    }
 }
 
-/// Delay the offer until the private Android rendition covers acquisition
-/// and a full switch runway. Keep the floor from the exact trial so the
-/// worker fills a fixed interval even before the viewer is close to it.
-pub(super) fn android_fel_offer_interval(
+/// Whether this viewer's successor is staged as soon as its trial ends. Its
+/// offer still waits for the runway; only the rendering starts early.
+pub(super) fn renders_private_runway_early(
+    platform: Option<crate::playback_control::ClientPlatform>,
+    presentation: crate::transcode::Presentation,
+    primes: bool,
+) -> bool {
+    primes
+        && presentation == crate::transcode::Presentation::Vod
+        && fel_offer_head_start_ms(platform).is_some()
+}
+
+/// Whether the trial leaves this viewer the time a private runway takes.
+///
+/// A first-frame report can start the upgrade before the first control
+/// exchange has named the client (2026-12-23: an iPhone's came 6 s later, and
+/// its successor began too close to the viewer for the runway to be rendered
+/// in time). Until the client is named it may be one that waits. A native
+/// split never waits for a private runway.
+pub(super) fn leaves_private_runway_lead(
+    platform: Option<crate::playback_control::ClientPlatform>,
+    presentation: crate::transcode::Presentation,
+    primes: bool,
+    native_split: bool,
+) -> bool {
+    match platform {
+        Some(_) => renders_private_runway_early(platform, presentation, primes),
+        None => primes && !native_split && presentation == crate::transcode::Presentation::Vod,
+    }
+}
+
+pub(super) fn fel_minimum_runway(floor_ms: i64) -> std::ops::Range<i64> {
+    floor_ms..floor_ms.saturating_add(FEL_SWITCH_RUNWAY_MS)
+}
+
+/// Delay the offer until the private rendition covers acquisition and a full
+/// switch runway. Keep the floor from the exact trial so the worker fills a
+/// fixed interval even before the viewer is close to it.
+pub(super) fn fel_offer_interval(
     viewer_ms: i64,
     floor_ms: i64,
+    head_start_ms: i64,
 ) -> Option<std::ops::Range<i64>> {
-    let target = viewer_ms.saturating_add(SUCCESSOR_MAX_HEAD_START_MS);
-    (floor_ms <= target && viewer_ms <= floor_ms.saturating_add(SUCCESSOR_MAX_HEAD_START_MS))
-        .then(|| floor_ms..target.saturating_add(ANDROID_SWITCH_RUNWAY_MS))
+    (floor_ms <= viewer_ms.saturating_add(head_start_ms)
+        && viewer_ms <= floor_ms.saturating_add(SUCCESSOR_MAX_HEAD_START_MS))
+    .then(|| {
+        floor_ms
+            ..viewer_ms
+                .saturating_add(SUCCESSOR_MAX_HEAD_START_MS)
+                .saturating_add(FEL_SWITCH_RUNWAY_MS)
+    })
 }
 
 /// A future prepared entry is met at its actual start. If it is still too
@@ -1133,6 +1188,59 @@ pub(super) async fn await_successor_start(
             () = cancelled.cancelled() => return Err("cancelled"),
             () = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
         }
+    }
+}
+
+/// Resolves with `floor_ms` once an accepted exchange has named a client whose
+/// offer waits for a private runway and the viewer is playing toward that
+/// floor: rendering then starts now, as for a client named before the trial,
+/// instead of when the viewer is close.
+///
+/// Staging has a fixed budget and its refusal is final, so a paused viewer, or
+/// one a seek took far back, is left to [`await_successor_start`], which waits
+/// without a limit. Never resolves for any other client.
+pub(super) async fn await_named_runway_client(
+    state: &AppState,
+    intent: &UpgradeIntent,
+    route: &MediaSessionRoute,
+    floor_ms: i64,
+) -> i64 {
+    let trial_ms = i64::try_from(crate::transcode::PROCESSED_UPGRADE_TRIAL_BUDGET.as_millis())
+        .unwrap_or(i64::MAX);
+    let reach_ms = trial_ms.saturating_add(SUCCESSOR_MAX_HEAD_START_MS);
+    let mut previous = None;
+    loop {
+        let named = match state
+            .transcode
+            .session_preparation_gate(&intent.session_id)
+            .await
+        {
+            Some(gate) => {
+                gate.accepted_client_platform(route.incarnation_id.clone(), route.owner_epoch)
+                    .await
+            }
+            None => None,
+        };
+        if named.is_some() {
+            if !renders_private_runway_early(
+                named,
+                intent.request.presentation,
+                state.hls_route_hooks.get().primes_prepared_successor(),
+            ) {
+                return std::future::pending().await;
+            }
+            let viewer = state
+                .transcode
+                .session_playhead_estimate_ms(&intent.session_id)
+                .await;
+            // The estimate moves only while the viewer renders.
+            let playing = viewer.zip(previous).is_some_and(|(now, then)| now > then);
+            if playing && viewer.is_some_and(|ms| floor_ms <= ms.saturating_add(reach_ms)) {
+                return floor_ms;
+            }
+            previous = viewer;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
 }
 
@@ -1263,9 +1371,17 @@ where
     .await
     .ok()
     .flatten();
+    #[cfg(target_os = "linux")]
     let android_vod = platform == Some(crate::playback_control::ClientPlatform::Android)
         && intent.request.presentation == crate::transcode::Presentation::Vod
         && state.hls_route_hooks.get().primes_prepared_successor();
+    // Every client whose offer waits for a private runway also needs the time
+    // to render it before the viewer has passed it.
+    let runway_vod = renders_private_runway_early(
+        platform,
+        intent.request.presentation,
+        state.hls_route_hooks.get().primes_prepared_successor(),
+    );
     let Ok(Some(source)) = state.store.get_file(intent.request.file_id).await else {
         return "not_applicable";
     };
@@ -1314,7 +1430,13 @@ where
         && intent.request.hlsjs_hdr10_split_capable();
     #[cfg(not(target_os = "linux"))]
     let web_hdr10 = false;
-    let known_fel = (android_vod || web_hdr10)
+    let runway_lead = leaves_private_runway_lead(
+        platform,
+        intent.request.presentation,
+        state.hls_route_hooks.get().primes_prepared_successor(),
+        native_split,
+    );
+    let known_fel = (runway_lead || web_hdr10)
         && super::create::session_title_scan(state, Some(&source))
             .await
             .is_some_and(|title| {
@@ -1375,9 +1497,9 @@ where
     let trial_budget_ms =
         i64::try_from(crate::transcode::PROCESSED_UPGRADE_TRIAL_BUDGET.as_millis())
             .unwrap_or(i64::MAX);
-    // The Android client starts its decoder overlap on the offer. Start
-    // rendering a future entry early, while it is still ineligible to offer.
-    let prime_lead = if android_vod && known_fel {
+    // These clients start their overlap on the offer. Start rendering a
+    // future entry early, while it is still ineligible to offer.
+    let prime_lead = if runway_lead && known_fel {
         SUCCESSOR_MAX_HEAD_START_MS
     } else {
         0
@@ -1601,13 +1723,13 @@ where
     // Its bounded hand-back path cannot wait for the larger private prime.
     // The first accepted control exchange can arrive during the trial.
     // Staging binds the actual platform to the owner; the earlier read is
-    // only used to schedule an earlier private start when Android is known.
+    // only used to schedule an earlier private start for a client that waits.
     let may_wait_for_private_runway =
         incumbent_claim.is_none() && root.encoding.processed_fel() == Some(true);
-    let early_android_window = prepared_window
+    let early_window = prepared_window
         .as_ref()
-        .filter(|_| android_vod && may_wait_for_private_runway);
-    let (film_time_ms, waited) = if let Some(window) = early_android_window {
+        .filter(|_| runway_vod && may_wait_for_private_runway);
+    let (film_time_ms, waited) = if let Some(window) = early_window {
         (window.start, false)
     } else {
         // A parked incumbent keeps only its published runway. When that no
@@ -1619,7 +1741,21 @@ where
                 None => std::future::pending().await,
             }
         };
+        // An exchange accepted since the trial began may name a client that
+        // waits for a private runway.
+        let runway_client_named = async {
+            match prepared_window
+                .as_ref()
+                .filter(|_| platform.is_none() && may_wait_for_private_runway)
+            {
+                Some(window) => {
+                    await_named_runway_client(state, intent, &route, window.start).await
+                }
+                None => std::future::pending().await,
+            }
+        };
         match tokio::select! {
+            start = runway_client_named => Ok((start, true)),
             waited = await_successor_start(
                 state,
                 intent,
