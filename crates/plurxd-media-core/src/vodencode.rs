@@ -2163,9 +2163,9 @@ impl Encoding {
         manager: &crate::transcode::TranscodeManager,
         file: &plurx_core::domain::MediaFile,
         reporter: &str,
-        window: Duration,
+        layout: Option<&crate::transcode::VodCopyLayout>,
     ) -> bool {
-        self.probe_split_source_audio(source, held_probe, stream, manager, file, reporter, window)
+        self.probe_split_source_audio(source, held_probe, stream, manager, file, reporter, layout)
             .await
             .is_some()
     }
@@ -2179,7 +2179,7 @@ impl Encoding {
         manager: &crate::transcode::TranscodeManager,
         file: &plurx_core::domain::MediaFile,
         reporter: &str,
-        window: Duration,
+        layout: Option<&crate::transcode::VodCopyLayout>,
     ) -> Option<()> {
         let track = self.shared_audio.as_mut()?;
         let probe: serde_json::Value = serde_json::from_str(held_probe).ok()?;
@@ -2220,8 +2220,38 @@ impl Encoding {
         }
         let index = u32::try_from(observed.get("index")?.as_u64()?).ok()?;
         let time_base = observed.get("time_base")?.as_str()?;
-        let probe = |remaining| {
-            crate::ffmpeg::held_source_audio_packets(source, index, remaining, 64 * 1024 * 1024)
+        let window = source_audio_probe_window(layout);
+        // An issued layout has no other form, so its read runs to the end of
+        // its window. A fresh start stops one that cannot finish in time.
+        let expected = layout
+            .is_none_or(crate::transcode::VodCopyLayout::pending)
+            .then(|| {
+                crate::copy_analysis::packet_scan::expected_packets(
+                    file.duration_ms,
+                    rate,
+                    packet_ticks,
+                )
+            })
+            .flatten();
+        let probe = |remaining| async move {
+            const MAX_BYTES: usize = 64 * 1024 * 1024;
+            match expected {
+                Some(expected) => {
+                    crate::ffmpeg::held_source_audio_packets_in_time(
+                        source, index, remaining, MAX_BYTES, expected,
+                    )
+                    .await
+                }
+                None => {
+                    crate::ffmpeg::held_source_audio_packets(
+                        source,
+                        index,
+                        remaining,
+                        MAX_BYTES as u64,
+                    )
+                    .await
+                }
+            }
         };
         #[cfg(unix)]
         let evidence = crate::copy_analysis::packet_work::foreground(
