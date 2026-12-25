@@ -76,6 +76,25 @@
       "up_next": {"next": {"season": 1, "episode": 2, "playable": false, "offloaded": true}, "state": "unavailable", "line": "Not available yet", "reason": "Removed after watching", "can_skip": false}
     }
   },
+  "up_next_missing": [
+    {"name": "the library ends: the plan's next", "show": "show-member-active", "after": {"season": 1, "episode": 7}, "library": null, "missing": {"season": 1, "episode": 8}},
+    {"name": "the library has a gap the plan is filling", "show": "show-member-active", "after": {"season": 1, "episode": 8}, "library": {"season": 1, "episode": 10}, "missing": {"season": 1, "episode": 9}},
+    {"name": "the library's own next", "show": "show-member-active", "after": {"season": 1, "episode": 8}, "library": {"season": 1, "episode": 9}, "missing": null},
+    {"name": "one on disk that the library passed over shares a file", "show": "show-member-active", "after": {"season": 1, "episode": 6}, "library": {"season": 1, "episode": 8}, "missing": null},
+    {"name": "the next season, not aired", "show": "show-member-active", "after": {"season": 1, "episode": 10}, "library": null, "missing": {"season": 2, "episode": 1}},
+    {"name": "the end of the show", "show": "show-member-active", "after": {"season": 2, "episode": 1}, "library": null, "missing": null},
+    {"name": "episodes before their own next are passed over", "show": "show-member-active", "after": {"season": 1, "episode": 4}, "library": null, "missing": {"season": 1, "episode": 8}},
+    {"name": "someone outside the plan is told at the end", "show": "show-outsider", "after": {"season": 1, "episode": 10}, "library": null, "missing": {"season": 2, "episode": 1}},
+    {"name": "but not of a gap", "show": "show-outsider", "after": {"season": 1, "episode": 8}, "library": {"season": 1, "episode": 10}, "missing": null},
+    {"name": "a special has no place in the plan", "show": "show-member-active", "after": {"season": 0, "episode": 1}, "library": null, "missing": null},
+    {"name": "no plan", "show": "show-none", "after": {"season": 1, "episode": 1}, "library": null, "missing": null},
+    {"name": "no binge", "show": "show-unsupported", "after": {"season": 1, "episode": 1}, "library": null, "missing": null},
+    {"name": "on disk and not scanned yet, while the card names it", "show": "show-member-active", "after": {"season": 1, "episode": 6}, "library": {"season": 1, "episode": 8}, "landing": {"season": 1, "episode": 7}, "missing": {"season": 1, "episode": 7}},
+    {"name": "landing at the library's end", "show": "show-member-active", "after": {"season": 1, "episode": 6}, "library": null, "landing": {"season": 1, "episode": 7}, "missing": {"season": 1, "episode": 7}},
+    {"name": "at the end, one on disk that the card never named shares a file", "show": "show-member-active", "after": {"season": 1, "episode": 6}, "library": null, "missing": {"season": 1, "episode": 8}},
+    {"name": "a gap the plan is not getting does not hold up the library's next", "show": "show-member-active", "after": {"season": 1, "episode": 9}, "library": {"season": 2, "episode": 1}, "missing": null},
+    {"name": "a paused member is not told of a gap", "show": "show-member-paused", "after": {"season": 1, "episode": 8}, "library": {"season": 1, "episode": 10}, "missing": null}
+  ],
   "errors": [
     {"op": "start", "status": 409, "code": "plan_exists", "mode": "toast", "text": "This show already has a binge. You can join it from the show's page."},
     {"op": "start", "status": 409, "code": "upgrading", "mode": "inline", "text": "The server is being upgraded. Try again in a few minutes."},
