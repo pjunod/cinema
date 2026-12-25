@@ -2,7 +2,7 @@
 //! No restart alias or received descriptor can create acquisition authority.
 use super::*;
 use plurx_core::output_measurement::WireDuration;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::OnceLock;
 
 pub(super) struct RollingEntry {
@@ -90,6 +90,9 @@ pub(crate) struct RollingCollection {
     cap: u64,
     deadline: Instant,
     gate: Arc<Mutex<()>>,
+    /// Objects admitted and charged but not linked yet. Never held across
+    /// I/O or the registry lock.
+    waiting: StdMutex<WaitingLinks>,
     refused: AtomicBool,
     published: AtomicBool,
     /// Free-space headroom on the disk these links pin. Read, never sampled,
@@ -106,6 +109,31 @@ pub(crate) struct RollingCollection {
     >,
 }
 
+/// Committed objects waiting for their hard link. Publication can commit the
+/// next segment before the previous link has finished (the whole startup burst
+/// is unpaced), so captures queue here and one worker links them in order.
+/// Bounded by the same object count and byte cap as the collection.
+#[derive(Default)]
+struct WaitingLinks {
+    links: VecDeque<WaitingLink>,
+    /// Every name ever admitted: waiting, being linked, or linked.
+    names: BTreeSet<String>,
+    /// A worker is scheduled or running and will link what is queued.
+    worker: bool,
+    /// Completion has taken the inventory; nothing more may join it.
+    closed: bool,
+}
+
+struct WaitingLink {
+    source: PathBuf,
+    name: String,
+    object: crate::rolling_output::CommittedObject,
+    _cache_pins: (
+        Option<crate::playback_cache::CachePin>,
+        Option<crate::playback_cache::CachePin>,
+    ),
+}
+
 /// How old a headroom sample may be before a capture refuses: two sampler
 /// ticks.
 const HEADROOM_MAX_AGE: Duration = Duration::from_secs(60);
@@ -115,34 +143,45 @@ impl RollingCollection {
     pub(crate) async fn hold_optional_capture_for_test(&self) -> tokio::sync::OwnedMutexGuard<()> {
         Arc::clone(&self.gate).lock_owned().await
     }
+    /// Keep one committed object. Called on the publication path: it checks,
+    /// charges and queues, and never waits for a link or for the gate.
     pub(crate) fn capture(
         self: &Arc<Self>,
         source: PathBuf,
         name: &str,
         object: crate::rolling_output::CommittedObject,
     ) {
-        if !retained_member(name, object.bytes) {
-            self.refuse();
-            return;
-        }
-        let (source_pin, destination_pin) = match (
-            crate::playback_cache::pin(&source),
-            crate::playback_cache::pin(&self.artifact.directory),
-        ) {
-            (Ok(source), Ok(destination)) => (source, destination),
-            _ => {
-                self.refuse();
-                return;
+        match self.admit(source, name, object) {
+            None => self.refuse(),
+            Some(false) => {}
+            Some(true) => {
+                let owner = Arc::clone(self);
+                tokio::task::spawn_blocking(move || {
+                    let _gate = Arc::clone(&owner.gate).blocking_lock_owned();
+                    owner.link_waiting();
+                });
             }
-        };
-        let Ok(gate) = Arc::clone(&self.gate).try_lock_owned() else {
-            self.refuse();
-            return;
-        };
-        if self.refused.load(Acquire) || Instant::now() >= self.deadline {
-            self.refuse();
-            return;
         }
+    }
+
+    /// Charge and queue one object. `None` refuses the collection; otherwise
+    /// whether the caller must start the worker.
+    fn admit(
+        &self,
+        source: PathBuf,
+        name: &str,
+        object: crate::rolling_output::CommittedObject,
+    ) -> Option<bool> {
+        if !retained_member(name, object.bytes)
+            || self.refused.load(Acquire)
+            || Instant::now() >= self.deadline
+        {
+            return None;
+        }
+        let cache_pins = (
+            crate::playback_cache::pin(&source).ok()?,
+            crate::playback_cache::pin(&self.artifact.directory).ok()?,
+        );
         // The disk must still hold everything scratch is authorised to write
         // with this link's bytes pinned beside it. Atomics only: no statvfs
         // on the publication path.
@@ -152,74 +191,90 @@ impl RollingCollection {
                 reason,
                 "rolling retention abandoned: free-space headroom"
             );
-            self.refuse();
+            return None;
+        }
+        let mut waiting = self.waiting.lock().expect("waiting links lock");
+        // Keep room for the playlist in the bounded verified GET inventory.
+        if waiting.closed
+            || waiting.names.len() >= plurx_core::transcode::manifest::MAX_OBJECTS - 1
+            || waiting.names.contains(name)
+        {
+            return None;
+        }
+        let charge = self
+            .artifact
+            .charge
+            .load(Acquire)
+            .checked_add(object.bytes)
+            .filter(|charge| *charge <= self.cap)?;
+        self.artifact.charge.store(charge, Release);
+        waiting.names.insert(name.to_owned());
+        waiting.links.push_back(WaitingLink {
+            source,
+            name: name.to_owned(),
+            object,
+            _cache_pins: cache_pins,
+        });
+        Some(!std::mem::replace(&mut waiting.worker, true))
+    }
+
+    /// Link everything queued, in order. Blocking; the caller holds the gate.
+    fn link_waiting(&self) {
+        loop {
+            let link = {
+                let mut waiting = self.waiting.lock().expect("waiting links lock");
+                let Some(link) = waiting.links.pop_front() else {
+                    waiting.worker = false;
+                    return;
+                };
+                link
+            };
+            self.link(link);
+        }
+    }
+
+    fn link(&self, link: WaitingLink) {
+        // Abandoned while it waited: the collector may already have removed
+        // the directory, so do not touch it.
+        if self.refused.load(Acquire) {
             return;
         }
-        let charge = {
-            let objects = self
-                .artifact
-                .objects
-                .lock()
-                .expect("rolling inventory lock");
-            // Keep room for the playlist in the bounded verified GET inventory.
-            if objects.len() >= plurx_core::transcode::manifest::MAX_OBJECTS - 1
-                || objects.contains_key(name)
-            {
-                self.refuse();
-                return;
+        #[cfg(test)]
+        self.pause_before_link_for_test();
+        let expected_len = link.object.bytes;
+        let destination = self.artifact.directory.join(&link.name);
+        let result = (|| {
+            let before =
+                plurx_core::fs_secure::regular_file_identity_nofollow_blocking(&link.source)?;
+            if before.size != expected_len {
+                return Err(io::ErrorKind::InvalidData.into());
             }
-            self.artifact.charge.load(Acquire).checked_add(object.bytes)
-        };
-        let Some(charge) = charge.filter(|charge| *charge <= self.cap) else {
+            std::fs::hard_link(&link.source, &destination)?;
+            let after =
+                plurx_core::fs_secure::regular_file_identity_nofollow_blocking(&destination)?;
+            if !before.same_inode(after) || after.size != expected_len {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok::<_, io::Error>(())
+        })();
+        if result.is_err() || Instant::now() >= self.deadline {
             self.refuse();
-            return;
-        };
-        self.artifact.charge.store(charge, Release);
-        let destination = self.artifact.directory.join(name);
-        let owner = Arc::clone(self);
-        let expected_len = object.bytes;
-        let name = name.to_owned();
-        // One optional operation owns the gate and conservative charge. The
-        // ordinary publisher never waits for filesystem proof collection.
-        tokio::task::spawn_blocking(move || {
-            let _gate = gate;
-            let _cache_pins = (source_pin, destination_pin);
-            #[cfg(test)]
-            owner.pause_before_link_for_test();
-            let result = (|| {
-                let before =
-                    plurx_core::fs_secure::regular_file_identity_nofollow_blocking(&source)?;
-                if before.size != expected_len {
-                    return Err(io::ErrorKind::InvalidData.into());
-                }
-                std::fs::hard_link(&source, &destination)?;
-                let after =
-                    plurx_core::fs_secure::regular_file_identity_nofollow_blocking(&destination)?;
-                if !before.same_inode(after) || after.size != expected_len {
-                    return Err(io::ErrorKind::InvalidData.into());
-                }
-                Ok::<_, io::Error>(())
-            })();
-            if result.is_err() || Instant::now() >= owner.deadline {
-                owner.refuse();
-                // A link that landed after an abandonment pins bytes nobody
-                // will ever serve: take it back here, under the gate.
-                if result.is_ok() {
-                    let _ = std::fs::remove_file(&destination);
-                }
-                return;
-            }
-            if owner.artifact.abandoned.load(Acquire) {
+            // A link that landed after an abandonment pins bytes nobody
+            // will ever serve: take it back here, under the gate.
+            if result.is_ok() {
                 let _ = std::fs::remove_file(&destination);
-                return;
             }
-            owner
-                .artifact
-                .objects
-                .lock()
-                .expect("rolling inventory lock")
-                .insert(name, object);
-        });
+            return;
+        }
+        if self.artifact.abandoned.load(Acquire) {
+            let _ = std::fs::remove_file(&destination);
+            return;
+        }
+        self.artifact
+            .objects
+            .lock()
+            .expect("rolling inventory lock")
+            .insert(link.name, link.object);
     }
 
     /// Abandon this collection: idempotent, and a no-op once published —
@@ -324,9 +379,24 @@ impl RollingCollection {
         playlist: &[u8],
         attempt: u64,
     ) -> Option<Arc<RollingArtifact>> {
-        let _gate = tokio::time::timeout(Duration::from_secs(2), self.gate.lock())
+        // The last links may still be queued: finish them under the gate this
+        // completion keeps, inside the one bounded wait.
+        let drained = tokio::time::timeout(Duration::from_secs(2), async {
+            let gate = Arc::clone(&self.gate).lock_owned().await;
+            self.waiting.lock().expect("waiting links lock").closed = true;
+            let owner = Arc::clone(self);
+            tokio::task::spawn_blocking(move || {
+                owner.link_waiting();
+                gate
+            })
             .await
-            .ok()?;
+        })
+        .await;
+        let Ok(Ok(_gate)) = drained else {
+            // Nothing completes this output later: free its links now.
+            self.refuse();
+            return None;
+        };
         if self.refused.load(Acquire)
             || Instant::now() >= self.deadline
             || self.published.load(Acquire)
@@ -741,6 +811,7 @@ impl VodServe {
             cap,
             deadline,
             gate: Arc::clone(&gate),
+            waiting: StdMutex::default(),
             refused: AtomicBool::new(false),
             published: AtomicBool::new(false),
             headroom,

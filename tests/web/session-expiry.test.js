@@ -118,6 +118,7 @@ async function main() {
         "function refreshClientErrorReporterAuth(){}",
         "function render(){}",
         "async function loadFeatures(){}",
+        "async function loadServerNode(){}",
         "async function api(){return {token:'new',user:{id:1}};}",
         "const app={innerHTML:''};const document={getElementById(id){return id==='app'?app:{addEventListener(){}};}};",
         "function buildLabel(){return 'test';}",
