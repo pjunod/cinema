@@ -203,7 +203,7 @@ internal class ScrubPreviews(
         /** A decoded sheet is about 6 MB. */
         const val SheetsKept = 4
         const val RetryMs = 10_000L
-        const val RefreshMs = 60_000L
+        const val RefreshMs = 15_000L
     }
 }
 

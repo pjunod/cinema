@@ -2426,6 +2426,41 @@ async fn the_gdm_responder_binds_its_port_and_joins_the_search_group() {
         .expect("the responder joined the search group on loopback");
 }
 
+/// A host with no multicast route cannot join the search group. It keeps its
+/// port and still hears a search sent straight to it.
+#[tokio::test]
+async fn a_refused_search_group_leaves_the_gdm_port_answering() {
+    // TEST-NET-1 is never an interface of this host, so the join is refused.
+    let interface = std::net::Ipv4Addr::new(192, 0, 2, 1);
+    let socket = gdm_socket_on(0, interface).await.expect("a held GDM port");
+    assert!(
+        socket
+            .leave_multicast_v4(
+                plurx_compat_plex::gdm::GDM_MULTICAST_ADDR
+                    .parse()
+                    .expect("valid GDM multicast address"),
+                interface,
+            )
+            .is_err(),
+        "the group was not joined"
+    );
+
+    let port = socket.local_addr().expect("addr").port();
+    let client = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("client");
+    client
+        .send_to(b"M-SEARCH * HTTP/1.0\r\n\r\n", ("127.0.0.1", port))
+        .await
+        .expect("send search");
+    let mut buf = [0u8; 64];
+    let (read, _) = tokio::time::timeout(Duration::from_secs(5), socket.recv_from(&mut buf))
+        .await
+        .expect("the search arrives")
+        .expect("recv");
+    assert!(plurx_compat_plex::gdm::is_search(&buf[..read]));
+}
+
 /// A free UDP port, released before it is handed back. Racy in principle
 /// and stable in practice; the alternative is hard-coding 32414 and
 /// fighting whatever else on the machine wants it.

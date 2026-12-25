@@ -1146,8 +1146,18 @@ LIMIT json_extract($1, '$.cause_limit')"#
 /// created since the failure (`retry_analysis_request_admin` makes one, as
 /// does any later request), mapped as in [`later_run_ctes`]; failures a
 /// later request superseded ([`SUPERSEDING_RUN_STATES_SQL`]: it succeeded,
-/// or failed and is counted itself) are left out.
-const REQUEST_FAILURES_CTE: &str = r#"failed_request AS (
+/// or failed and is counted itself) are left out, and so is one that running
+/// again could not help ([`analysis_failure_actionable_sql`], against the live
+/// engine digest of each reporting node in `$.live_engines`).
+///
+/// [`analysis_failure_actionable_sql`]: super::fragment_index_cluster::analysis_failure_actionable_sql
+fn request_failures_cte() -> String {
+    let actionable = super::fragment_index_cluster::analysis_failure_actionable_sql(
+        "request",
+        "json_extract($1, '$.live_engines')",
+    );
+    format!(
+        r#"failed_request AS (
   SELECT request.request_id, request.file_id, request.source_size, request.source_mtime,
     request.component, request.video_identity, request.target_node_id, request.updated_at_ms,
     COALESCE(request.last_error_code, 'unknown') AS code
@@ -1155,6 +1165,7 @@ const REQUEST_FAILURES_CTE: &str = r#"failed_request AS (
     AND request.component != 'subtitle_source'
     AND NOT EXISTS (SELECT 1 FROM background_job_waiters linked
       WHERE linked.request_scope = 'analysis' AND linked.request_id = request.request_id)
+    AND {actionable}
 ), request_run AS (
   SELECT failed.request_id AS original_id,
     CASE later.state WHEN 'submitted' THEN 'running' WHEN 'ready' THEN 'succeeded' ELSE later.state END AS run_state,
@@ -1172,13 +1183,16 @@ const REQUEST_FAILURES_CTE: &str = r#"failed_request AS (
     run.run_state
   FROM failed_request failed LEFT JOIN newest_request_run run ON run.original_id = failed.request_id
   WHERE run.run_state IS NULL OR run.run_state NOT IN ('succeeded','failed')
-)"#;
+)"#
+    )
+}
 
-/// [`REQUEST_FAILURES_CTE`] by component and code, as request-only
+/// [`request_failures_cte`] by component and code, as request-only
 /// [`FailureCause`] rows.
 pub(super) fn request_causes_sql() -> String {
+    let failures = request_failures_cte();
     format!(
-        r#"WITH {REQUEST_FAILURES_CTE}
+        r#"WITH {failures}
 SELECT json_object('kind', component, 'code', code, 'count', COUNT(*), 'last_ms', MAX(updated_at_ms),
     'retry_pending', SUM(run_state IS NULL OR run_state NOT IN ('queued','running')),
     'nodes', json_group_array(DISTINCT target_node_id),
@@ -1188,12 +1202,13 @@ LIMIT json_extract($1, '$.cause_limit')"#
     )
 }
 
-/// One page of [`REQUEST_FAILURES_CTE`] rows with code `$.code` and no live
+/// One page of [`request_failures_cte`] rows with code `$.code` and no live
 /// later request, oldest first, strictly after the keyset `$.after`; with
 /// `$.node_id`, only requests for that target node.
 pub(super) fn request_failures_page_sql() -> String {
+    let failures = request_failures_cte();
     format!(
-        r#"WITH {REQUEST_FAILURES_CTE}
+        r#"WITH {failures}
 SELECT json_object('request_id', request_id, 'updated_at_ms', updated_at_ms) AS result_json
 FROM request_failure
 WHERE code = json_extract($1, '$.code')

@@ -155,6 +155,9 @@ only what this hardware genuinely can't play.
 - **Autoplay next episode**, including rollover to the next season; it is on
   by default to match the web client and can be toggled in the player or
   Settings.
+- **Captions on this device** (iOS/tvOS 26) when no stored track fits: the
+  app recognizes the soundtrack itself from bounded audio windows, and nothing
+  is uploaded or kept. [What it does and what is unmeasured](../../docs/features/DEVICE-CAPTIONS.md).
 - **Resume and progress** every 10 seconds and on exit, driving watch state and
   the server-side **Trakt** scrobble.
 - **Default audio/subtitle language** (English out of the box) in Settings, mapped

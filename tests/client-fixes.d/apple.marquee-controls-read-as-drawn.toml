@@ -1,8 +1,0 @@
-# Shared screens faded text and drew white on gold, below 4.5:1 under Marquee.
-[[fixes]]
-id = "apple.marquee-controls-read-as-drawn"
-commits = ["c50fe5219d9acbfbd11f72da1208964d159c36dc"]
-source = "clients/apple/Sources/Theme.swift"
-source_anchor = "struct AccentProminentButtonStyle: PrimitiveButtonStyle {"
-test = "clients/apple/Tests/MarqueeTests.swift"
-test_anchor = "func testMarqueeControlsReadAsDrawn() throws {"

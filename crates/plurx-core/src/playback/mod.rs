@@ -11,7 +11,7 @@ use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
 
-use crate::domain::MediaFile;
+use crate::domain::{AudioSampleEntryContradiction, AudioStream, MediaFile};
 
 pub mod audio;
 pub mod candidate;
@@ -903,6 +903,20 @@ struct Checks {
     container_ok: bool,
     packaging_normalization: bool,
     audio_ok: bool,
+    /// An audio track's sample entry names a codec its samples do not
+    /// carry, so the file is not playable as it sits
+    /// ([`AudioStream::sample_entry_contradiction`]). Folded into
+    /// `container_ok`; kept apart so the reason can say what the delivery
+    /// did about it once the method and the audio action are known.
+    audio_label: Option<MislabelledAudio>,
+}
+
+/// A sample-entry contradiction found in a file, and whether it is on the
+/// track the decision judges or on another track of the same file.
+#[derive(Debug, Clone, Copy)]
+struct MislabelledAudio {
+    label: AudioSampleEntryContradiction,
+    judged: bool,
 }
 
 impl Checks {
@@ -995,26 +1009,58 @@ fn evaluate(file: &MediaFile, profile: &DeviceProfile, node: &RenderCaps) -> (Ch
         ));
     }
 
-    let dolby_vision_needs_remux = profile.remux_dolby_vision && dolby_vision_claimed;
-    let packaging_normalization = progressive_hevc_requires_normalization(file, profile);
-    let container_ok = profile.allows_container(&file.container)
-        && !dolby_vision_needs_remux
-        && !packaging_normalization;
-    if dolby_vision_needs_remux {
-        reasons.push("Dolby Vision normalized through copy-video HLS for this device".to_owned());
-    } else if !container_ok && !packaging_normalization {
-        reasons.push(format!(
-            "container {} not browser-native",
-            file.container.as_deref().unwrap_or("unknown")
-        ));
-    }
-
     // Audio is judged on the default track (else the first).
     let audio_stream = file
         .audio_streams
         .iter()
         .find(|a| a.default)
         .or_else(|| file.audio_streams.first());
+    // A sample entry is a delivery fact for audio as it is for video: a
+    // direct play hands over the file, and the player configures its decoder
+    // or its passthrough from the entry, not from the frames. An entry that
+    // names another codec than the samples carry is therefore not playable
+    // where it sits, whatever the client decodes; no client claims to read a
+    // mislabelled entry, so this is not a capability and applies to all of
+    // them. Any delivery the server writes carries the entry its packager
+    // writes for the essence, so the cheapest one, a copy, is enough.
+    //
+    // Every track is checked, not only the judged one: a direct play hands
+    // over all of them, and the player may start on another than the server
+    // judged (its own language rule) or be switched to it mid-play. The
+    // judged track's own contradiction is named first because the reason
+    // then says what the delivery did with the track being played.
+    let audio_label = audio_stream
+        .and_then(AudioStream::sample_entry_contradiction)
+        .map(|label| MislabelledAudio {
+            label,
+            judged: true,
+        })
+        .or_else(|| {
+            file.audio_streams
+                .iter()
+                .find_map(AudioStream::sample_entry_contradiction)
+                .map(|label| MislabelledAudio {
+                    label,
+                    judged: false,
+                })
+        });
+
+    let dolby_vision_needs_remux = profile.remux_dolby_vision && dolby_vision_claimed;
+    let packaging_normalization = progressive_hevc_requires_normalization(file, profile);
+    let container_allowed = profile.allows_container(&file.container);
+    let container_ok = container_allowed
+        && !dolby_vision_needs_remux
+        && !packaging_normalization
+        && audio_label.is_none();
+    if dolby_vision_needs_remux {
+        reasons.push("Dolby Vision normalized through copy-video HLS for this device".to_owned());
+    } else if !container_allowed && !packaging_normalization {
+        reasons.push(format!(
+            "container {} not browser-native",
+            file.container.as_deref().unwrap_or("unknown")
+        ));
+    }
+
     let audio_ok = match audio_stream {
         Some(stream) => profile.allows_audio_stream(stream),
         None => true, // no audio track — nothing to reject
@@ -1049,9 +1095,44 @@ fn evaluate(file: &MediaFile, profile: &DeviceProfile, node: &RenderCaps) -> (Ch
             container_ok,
             packaging_normalization,
             audio_ok,
+            audio_label,
         },
         reasons,
     )
+}
+
+/// Why a file whose audio sample entry misnames its essence was not sent as
+/// it is, in terms of what the chosen delivery did with the track. A copy of
+/// the judged track keeps every audio byte and is written under the entry
+/// the packager emits for the essence; a conversion replaces the track, so
+/// only the cause is stated. A contradiction on another track is named as
+/// such: the delivery is of the judged track and claims nothing about it.
+fn audio_label_reason(
+    file: &MediaFile,
+    mislabelled: MislabelledAudio,
+    delivered: &AudioDelivery,
+) -> String {
+    let container = file
+        .container
+        .as_deref()
+        .map_or_else(|| "file".to_owned(), str::to_ascii_uppercase);
+    let AudioSampleEntryContradiction { labelled, carried } = mislabelled.label;
+    if !mislabelled.judged {
+        format!(
+            "another audio track is labelled {labelled} in this {container} but carries \
+             {carried}, so the file is not sent as it is"
+        )
+    } else if matches!(delivered.action, AudioAction::Copy { .. }) {
+        format!(
+            "audio track is labelled {labelled} in this {container} but carries {carried}; \
+             relabelled through copy delivery"
+        )
+    } else {
+        format!(
+            "audio track is labelled {labelled} in this {container} but carries {carried}, so \
+             the file is not sent as it is"
+        )
+    }
 }
 
 pub fn resolve_audio_for_method(
@@ -1812,6 +1893,11 @@ pub fn decide(file: &MediaFile, profile: &DeviceProfile, node: &RenderCaps) -> D
     // no copy pipe left to convert RPUs in and nothing to convert them for.
     let convert_dolby_vision = convert_dolby_vision && method != PlaybackMethod::Transcode;
     let audio = resolve_audio_for_method(file, profile, method);
+    // Said once the delivery is known, because what happens to the track is
+    // the delivery's to say: a copy relabels it, a conversion replaces it.
+    if let Some(label) = c.audio_label {
+        reasons.push(audio_label_reason(file, label, &audio));
+    }
     let dynamic_range = delivered_dynamic_range(
         file,
         method,
@@ -1848,7 +1934,7 @@ pub fn decide_forced(
     match force {
         Force::Auto => decide(file, profile, node),
         Force::Transcode => {
-            let (_, mut reasons) = evaluate(file, profile, node);
+            let (c, mut reasons) = evaluate(file, profile, node);
             reasons.insert(0, "forced transcode (manual quality)".to_owned());
             // The quality menu's Transcode used to be pinned to SDR, on the
             // reasoning that widening it would be a grade change nobody asked
@@ -1862,6 +1948,9 @@ pub fn decide_forced(
                 reasons.push(grade_reason.to_owned());
             }
             let audio = resolve_audio_for_method(file, profile, PlaybackMethod::Transcode);
+            if let Some(label) = c.audio_label {
+                reasons.push(audio_label_reason(file, label, &audio));
+            }
             Decision {
                 method: PlaybackMethod::Transcode,
                 reasons,
@@ -1929,6 +2018,12 @@ pub fn decide_forced(
             let preserve_dolby_vision = convert_dolby_vision
                 || (is_dolby_vision(file) && profile.decodes_dolby_vision_as_copied(file));
             let audio = resolve_audio_for_method(file, profile, method);
+            // Original asks for the title's own pictures, not for its
+            // container's mistakes: `evaluate` has already taken a
+            // mislabelled audio entry out of direct play above.
+            if let Some(label) = c.audio_label {
+                reasons.push(audio_label_reason(file, label, &audio));
+            }
             // Original never re-encodes video, so there is no grade: the
             // method is DirectPlay or Remux and the grade argument is inert.
             let dynamic_range =

@@ -138,11 +138,7 @@ jobs:
       retain_android_device: ${{ steps.retention.outputs.retain_android_device }}
       retain_validation_units: ${{ steps.retention.outputs.retain_validation_units }}
       retain_operations_units: ${{ steps.retention.outputs.retain_operations_units }}
-      retain_store_contract_units: ${{ steps.retention.outputs.retain_store_contract_units }}
-      retain_wal_units: ${{ steps.retention.outputs.retain_wal_units }}
       retain_android_jvm_units: ${{ steps.retention.outputs.retain_android_jvm_units }}
-      retain_topology_units: ${{ steps.retention.outputs.retain_topology_units }}
-      retain_transport_units: ${{ steps.retention.outputs.retain_transport_units }}
     steps:
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -244,7 +240,6 @@ jobs:
         id: execution_mode
         env:
           REQUESTED_MODE: ${{ vars.CI_EXECUTION_MODE || 'legacy' }}
-          RETAIN_STORE_UNITS: ${{ steps.retention.outputs.retain_store_contract_units }}
           PROMOTION_BINDING: ${{ steps.promotion.outputs.promotion_binding }}
           PREDECESSOR_RUN: ${{ inputs.predecessor_run }}
           MEASURE_COVERAGE: ${{ steps.coverage.outputs.measure }}
@@ -255,16 +250,11 @@ jobs:
           mode="$(scripts/ci-execution-mode resolve "$REQUESTED_MODE")"
           if [ "$OFFICIAL_IMAGE" = true ]; then
             mode=official-image
-          elif [ "$RETAIN_STORE_UNITS" != true ] && [ -z "$PREDECESSOR_RUN" ] &&
-               [ -n "$PROMOTION_BINDING" ]; then
+          elif [ -z "$PREDECESSOR_RUN" ] && [ -n "$PROMOTION_BINDING" ]; then
             binding_schema="$(python3 -c 'import json, os; print(json.loads(os.environ["PROMOTION_BINDING"])["schema"])')"
             if [ "$binding_schema" = 1 ]; then
               mode=promotion
             fi
-          fi
-          if [ "$RETAIN_STORE_UNITS" = true ] && [ "$mode" != legacy ]; then
-            echo "Retained Store units require legacy mode; shards would replay them" >&2
-            exit 1
           fi
           # Export the deadline explicitly. Forgejo coerces &&/|| fallbacks
           # to booleans instead of preserving their numeric values.
@@ -364,13 +354,13 @@ jobs:
     if: github.server_url != 'https://github.com'
     name: fast policy and contract preflight
     needs: scope
-    # History and bounded TLC share this job; use high-cpu general workers. Not
-    # in the light label class: a selected Python run can stage NumPy from
-    # files.pythonhosted.org, which a guest's egress proxy refuses.
-    runs-on: [self-hosted, Linux, X64, lab, general, high-cpu]
+    # History and bounded TLC share this job, so it takes the light class's
+    # whole 3 vCPUs. A selected Python run stages NumPy from the image's wheel;
+    # a guest's egress proxy refuses files.pythonhosted.org.
+    runs-on: [ci-fleet-plurx-light-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:0bceeb18293884dc3dd0fb4a8b1516d8083f69bdde97f7ad779c81d2945b34bc
-      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      options: --memory 7g --cpus 3 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
@@ -873,19 +863,11 @@ jobs:
         id: store_contracts
         continue-on-error: true
         shell: bash
-        env:
-          RETAIN_STORE_UNITS: ${{ needs.scope.outputs.retain_store_contract_units }}
-          PLURX_RETAINED_UNITS: ${{ needs.scope.outputs.retained_units }}
         run: |
           set -euo pipefail
           mkdir -p target/validation
-          if [ "$RETAIN_STORE_UNITS" = true ]; then
-            echo "command=python3 -m validation.qualification_unit_continuation --compile-units store_contract" >> "$GITHUB_OUTPUT"
-            python3 -m validation.qualification_unit_continuation --compile-units store_contract 2>&1 | tee target/validation/cluster-store.log
-          else
-            echo "command=make cluster-store-check" >> "$GITHUB_OUTPUT"
-            make cluster-store-check 2>&1 | tee target/validation/cluster-store.log
-          fi
+          echo "command=make cluster-store-check" >> "$GITHUB_OUTPUT"
+          make cluster-store-check 2>&1 | tee target/validation/cluster-store.log
       - name: Record the Store lane result
         if: always()
         env:
@@ -1052,20 +1034,13 @@ jobs:
         env:
           RUN_CLUSTER_AUTH: ${{ needs.scope.outputs.cluster_auth }}
           RUN_HIQLITE_SPIKE: ${{ needs.scope.outputs.hiqlite_spike }}
-          RETAIN_TOPOLOGY_UNITS: ${{ needs.scope.outputs.retain_topology_units }}
-          PLURX_RETAINED_UNITS: ${{ needs.scope.outputs.retained_units }}
         run: |
           set -euo pipefail
           mkdir -p target/validation
           {
             if [ "$RUN_CLUSTER_AUTH" = true ]; then
               make hiqlite-vendor-clippy
-              if [ "$RETAIN_TOPOLOGY_UNITS" = true ]; then
-                python3 -m validation.qualification_unit_continuation --compile-units topology
-                make cluster-harness-nonunit-check
-              else
-                make cluster-harness-check
-              fi
+              make cluster-harness-check
             fi
             if [ "$RUN_HIQLITE_SPIKE" = true ]; then
               cargo clippy --locked --manifest-path tests/workspaces/hiqlite-m0/Cargo.toml \
@@ -1080,7 +1055,6 @@ jobs:
           LANE_RESULT: ${{ steps.topology_contracts.outcome }}
           RUN_CLUSTER_AUTH: ${{ needs.scope.outputs.cluster_auth }}
           RUN_HIQLITE_SPIKE: ${{ needs.scope.outputs.hiqlite_spike }}
-          RETAIN_TOPOLOGY_UNITS: ${{ needs.scope.outputs.retain_topology_units }}
         run: |
           set -euo pipefail
           receipt=(
@@ -1092,12 +1066,7 @@ jobs:
           )
           if [ "$RUN_CLUSTER_AUTH" = true ]; then
             receipt+=(--command "make hiqlite-vendor-clippy")
-            if [ "$RETAIN_TOPOLOGY_UNITS" = true ]; then
-              receipt+=(--command "python3 -m validation.qualification_unit_continuation --compile-units topology")
-              receipt+=(--command "make cluster-harness-nonunit-check")
-            else
-              receipt+=(--command "make cluster-harness-check")
-            fi
+            receipt+=(--command "make cluster-harness-check")
           fi
           if [ "$RUN_HIQLITE_SPIKE" = true ]; then
             receipt+=(
@@ -1164,19 +1133,12 @@ jobs:
         id: recovery_contracts
         continue-on-error: true
         shell: bash
-        env:
-          RETAIN_TRANSPORT_UNITS: ${{ needs.scope.outputs.retain_transport_units }}
-          PLURX_RETAINED_UNITS: ${{ needs.scope.outputs.retained_units }}
         run: |
           set -euo pipefail
           mkdir -p target/validation
           {
             test "$(uname -s)" = Linux
-            if [ "$RETAIN_TRANSPORT_UNITS" = true ]; then
-              python3 -m validation.qualification_unit_continuation --compile-units transport
-            else
-              make cluster-transport-recovery-contracts
-            fi
+            make cluster-transport-recovery-contracts
           } 2>&1 | tee target/validation/cluster-transport-recovery-contracts.log
       - name: Retain recovery contract logs
         if: always()
@@ -1240,7 +1202,10 @@ jobs:
             echo "No positive voter role budget remains before the ten-minute evidence reserve"
             exit 1
           fi
-          make cluster-transport-recovery-voter-check \
+          # The role's cluster is gigabytes. Keep it in this job's workspace, never
+          # the host's /tmp: a cancel kills the role before it can clean up.
+          python3 -m validation.job_scratch run -- \
+            make cluster-transport-recovery-voter-check \
             RECOVERY_EXECUTION_ID="ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
             RECOVERY_OUTPUT_DIR=target/validation/transport-recovery-voter \
             RECOVERY_MAX_RUN_SECONDS="$role_budget" \
@@ -1312,7 +1277,10 @@ jobs:
             echo "No positive learner role budget remains before the ten-minute evidence reserve"
             exit 1
           fi
-          make cluster-transport-recovery-learner-check \
+          # The role's cluster is gigabytes. Keep it in this job's workspace, never
+          # the host's /tmp: a cancel kills the role before it can clean up.
+          python3 -m validation.job_scratch run -- \
+            make cluster-transport-recovery-learner-check \
             RECOVERY_EXECUTION_ID="ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
             RECOVERY_OUTPUT_DIR=target/validation/transport-recovery-learner \
             RECOVERY_MAX_RUN_SECONDS="$role_budget" \
@@ -1419,13 +1387,8 @@ jobs:
         env:
           LANE_RESULT: ${{ steps.transport_recovery.outcome }}
           EVIDENCE_VALIDATOR: ${{ steps.cargo-cache.outputs.target-dir }}/transport-recovery/plurx-cluster-check
-          RETAIN_TRANSPORT_UNITS: ${{ needs.scope.outputs.retain_transport_units }}
         run: |
           set -euo pipefail
-          unit_command="make cluster-transport-recovery-contracts"
-          if [ "$RETAIN_TRANSPORT_UNITS" = true ]; then
-            unit_command="python3 -m validation.qualification_unit_continuation --compile-units transport"
-          fi
           python3 -m validation.ci_lane_receipt \
             --output target/validation/cluster-transport-recovery-receipt.json \
             --log target/validation/cluster-transport-recovery.log \
@@ -1433,7 +1396,7 @@ jobs:
             --evidence-validator "$EVIDENCE_VALIDATOR" \
             --lane cluster-transport-recovery \
             --result "$LANE_RESULT" \
-            --command "$unit_command" \
+            --command "make cluster-transport-recovery-contracts" \
             --command "make cluster-transport-recovery-voter-check" \
             --command "make cluster-transport-recovery-learner-check" \
             --command "transport-recovery-assemble"
@@ -1508,9 +1471,6 @@ jobs:
           lane: cluster-wal
       - name: Run exact Hiqlite and WAL recovery regressions
         shell: bash
-        env:
-          RETAIN_WAL_UNITS: ${{ needs.scope.outputs.retain_wal_units }}
-          PLURX_RETAINED_UNITS: ${{ needs.scope.outputs.retained_units }}
         run: |
           set -euo pipefail
           # The runner workspace has its own disk reserve. Putting SQLite
@@ -1519,11 +1479,7 @@ jobs:
           wal_scratch="$(mktemp -d -- "$workspace/.plurx-cluster-wal.XXXXXXXX")"
           export TMPDIR="$wal_scratch"
           trap 'rm -rf --one-file-system -- "$wal_scratch"' EXIT
-          if [ "$RETAIN_WAL_UNITS" = true ]; then
-            python3 -m validation.qualification_unit_continuation --compile-units wal
-          else
-            make cluster-wal-check
-          fi
+          make cluster-wal-check
       - name: Enforce persistent Cargo bounds
         if: always() && steps.cargo-cache.outputs.local == 'true'
         uses: ./.github/actions/cargo-cache-finalize
@@ -1734,11 +1690,12 @@ jobs:
     if: github.server_url != 'https://github.com' && (needs.scope.outputs.web_layout == 'true')
     # Pinned for the same reason as `check`: a browser sweep still plays media
     # through ffmpeg. See .github/actions/ffmpeg.
-    # Not in the heavy label class yet: its first run there is still to be proven.
-    runs-on: [ci-nonvoter-heavy-amd64]
+    # A one-job CI Fleet VM of the heavy label class. The image carries Xvfb and
+    # the pinned Chromium, so the job downloads neither.
+    runs-on: [ci-fleet-plurx-heavy-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:0bceeb18293884dc3dd0fb4a8b1516d8083f69bdde97f7ad779c81d2945b34bc
-      options: --memory 20g --memory-swap 20g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096
+      options: --memory 16g --memory-swap 16g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
@@ -1767,7 +1724,7 @@ jobs:
           case "$relative" in /*) ;; *) exit 1 ;; esac
           case "/$relative/" in */../*|*/./*) exit 1 ;; esac
           cgroup_root="$cgroup_mount$relative"
-          for limit in memory.max=21474836480 memory.swap.max=0 'cpu.max=400000 100000' cpuset.cpus.effective=0-3 pids.max=4096; do
+          for limit in memory.max=17179869184 memory.swap.max=0 'cpu.max=400000 100000' cpuset.cpus.effective=0-3 pids.max=4096; do
             name=${limit%%=*}
             expected=${limit#*=}
             actual="$(cat "$cgroup_root/$name")"
@@ -1839,13 +1796,6 @@ jobs:
         uses: ./.github/actions/cargo-cache
         with:
           lane: web-layout
-      # Pinned so the browser-bundle cache key below is meaningful; bump both
-      # together. A cache hit skips the ~150 MB Chromium download every run.
-      - name: Cache Playwright browsers
-        uses: https://data.forgejo.org/actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-1.62.0
       - uses: ./.github/actions/rust-native-deps
       - uses: ./.github/actions/ffmpeg
         with:
@@ -1903,10 +1853,10 @@ jobs:
 
   vod_web:
     name: film-addressed VOD browser acceptance
-    # A capacity edge, not a data edge: no data flows from web_layout. Both
-    # Chromium gates pin their containers to `--cpuset-cpus 0-3`, so two on one
-    # host would share the same four cores, which once starved a player to 0.5%
-    # speed. Drop this edge once each heavy slot gets cores of its own.
+    # A capacity edge, not a data edge: no data flows from web_layout. Two
+    # Chromium gates sharing four cores once starved a player to 0.5% speed.
+    # web_layout now has a VM's own vCPUs, but that VM can still share a
+    # physical host with this job. Drop this edge once this job has a VM too.
     needs: [scope, structure, web_layout]
     if: github.server_url != 'https://github.com' && (needs.scope.outputs.web_layout == 'true')
     runs-on: [ci-nonvoter-heavy-amd64]

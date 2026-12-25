@@ -833,7 +833,10 @@ async fn hash_source(
         .map_err(|e| e.to_string())?;
     let mut hash = Sha256::new();
     let mut bytes = 0_u64;
-    let mut buffer = [0_u8; 64 * 1024];
+    // On the heap: an array here would sit inside this future and inside
+    // every future that awaits it, and each of those is copied onto the
+    // stack of the frame that polls it.
+    let mut buffer = vec![0_u8; 64 * 1024];
     loop {
         if cancelled.is_cancelled() {
             return Err("analysis_cancelled".into());
@@ -857,6 +860,21 @@ async fn hash_source(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A buffer held across an `.await` is part of the future. This one sat
+    /// in the futures of the whole encoded start above it, and an unoptimized
+    /// build copies each of those onto the stack of the frame that polls it.
+    #[test]
+    fn hash_source_keeps_its_read_buffer_out_of_its_future() {
+        let source = tempfile::tempfile().expect("source");
+        let cancelled = tokio_util::sync::CancellationToken::new();
+        let future = hash_source(&source, &cancelled);
+        assert!(
+            std::mem::size_of_val(&future) < 8 * 1024,
+            "hash_source future is {} bytes",
+            std::mem::size_of_val(&future)
+        );
+    }
     fn windows() -> Vec<Vec<Measurement>> {
         vec![
             vec![

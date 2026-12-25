@@ -876,7 +876,16 @@ pub trait BingeStore: Send + Sync {
     /// A member's *Skip this episode* (membership is checked by the caller).
     async fn binge_skip_set(&self, user_id: i64, item_id: i64, at: i64) -> Result<(), StoreError>;
     /// `true` when there was a skip to clear.
-    async fn binge_skip_clear(&self, user_id: i64, item_id: i64) -> Result<bool, StoreError>;
+    /// It also tells Curator to wait for this person again: an `unwatched`
+    /// for the episode, in the same transaction, when they are an active
+    /// member and have not watched it (a watch keeps counting without the
+    /// skip).
+    async fn binge_skip_clear(
+        &self,
+        user_id: i64,
+        item_id: i64,
+        at: i64,
+    ) -> Result<bool, StoreError>;
     /// The person's skips, as `(item_id, at)`.
     async fn binge_skips(&self, user_id: i64) -> Result<Vec<(i64, i64)>, StoreError>;
 
@@ -1126,6 +1135,46 @@ fn plan_event_insert(body: &str, plan_ref: &str, source: &str) -> String {
 const USER_WIRE_JOIN: &str = "LEFT JOIN jellyfin_entity_ids j \
      ON j.entity_kind='user' AND j.native_id=u.id AND j.retired=0";
 
+/// The episode `$3` a skip is for.
+const SKIP_EPISODE: &str = "i.id=$3 AND i.kind='episode' AND i.season_number>0";
+
+/// From an episode `i` to its show `s`, the open plans `p` on that show and
+/// user `$1`'s active membership `m` of each.
+fn skip_plan() -> String {
+    format!(
+        "FROM items i JOIN items s ON s.id={SHOW_OF_EPISODE} \
+         JOIN binge_plan_show p ON (p.tmdb=s.tmdb_id OR p.imdb=s.imdb_id) \
+         JOIN binge_member m ON m.plan_id=p.plan_id AND m.user_id=$1 AND m.state='active'"
+    )
+}
+
+/// Queue a member's own event about the episode `$3` at `$2` for user `$1`,
+/// once, when `due` holds: `skipped`, or `unwatched` when they take the skip
+/// back. That one carries `skip_undone`, so Curator can tell it from an
+/// ordinary mark-unwatched, which leaves a skip in place here as there.
+fn skip_event_insert(event: &str, due: &str) -> String {
+    let next_seq = super::watch_signal::NEXT_SEQ_FOR_PARAMS;
+    let plan = skip_plan();
+    // `json_patch` drops a null.
+    let undone = if event == "unwatched" {
+        "json('true')"
+    } else {
+        "NULL"
+    };
+    format!(
+        "INSERT INTO watched_outbox(payload,attempts,last_error,status,next_at,created_at,\
+         updated_at,claim_until,event,user_ref,show_ref,seq,plan_show,plan_ref,consent) \
+         SELECT json_patch('{{}}',json_object('event','{event}','kind','episode',\
+         'tmdb',s.tmdb_id,'imdb',s.imdb_id,'season',i.season_number,'episode',i.episode_number,\
+         'at',$2,'seq',{next_seq},'user',u.username,'user_id',j.wire_id,\
+         'skip_undone',{undone},\
+         'issuer',(SELECT value FROM settings WHERE key='instance.id'))),\
+         0,'','pending',$2,$2,$2,0,'{event}',u.id,s.id,{next_seq},1,p.plan_id,'member' \
+         {plan} JOIN users u ON u.id=$1 {USER_WIRE_JOIN} WHERE {SKIP_EPISODE} \
+         AND {due} ORDER BY p.plan_id LIMIT 1"
+    )
+}
+
 /// The `seq` counter catch-up for the user `$1`, after a plan-event insert.
 fn counter_catch_up(user_id: i64) -> Statement {
     (
@@ -1153,7 +1202,15 @@ const SHOW_OF_EPISODE: &str = "COALESCE(\
 /// `JOIN`. Each id is its own index search (`idx_items_tmdb`,
 /// `idx_items_imdb`, `idx_items_parent`): `sql_source.rs` found the planner
 /// does not drive an `OR` of two indexes.
-const PLAN_EPISODES: &str = "items s JOIN items i ON s.kind='show' AND s.id IN (\
+///
+/// `CROSS JOIN` keeps the show first, then its episodes. A caller joins a
+/// person's rows to `i` with `CROSS JOIN` too, so each episode is one lookup
+/// by `(user_id, item_id)`. Left to choose, the planner reads the person's
+/// whole watch history and searches the show again for every row of it, once
+/// for each plan. `INDEXED BY` keeps the episode step on the parent index: with
+/// the statistics of a small library the planner scans every item instead.
+const PLAN_EPISODES: &str =
+    "items s CROSS JOIN items i INDEXED BY idx_items_parent ON s.kind='show' AND s.id IN (\
      SELECT t.id FROM items t WHERE t.tmdb_id=p.tmdb UNION ALL \
      SELECT t.id FROM items t WHERE t.imdb_id=p.imdb COLLATE NOCASE AND t.imdb_id=p.imdb) \
      AND i.kind='episode' AND i.season_number>0 AND i.episode_number IS NOT NULL \
@@ -1192,14 +1249,15 @@ fn sync_statements(now: i64) -> Vec<Statement> {
         )
     };
     let watched =
-        pairs("JOIN watch_state w ON w.user_id=m.user_id AND w.item_id=i.id AND w.watched=1");
+        pairs("CROSS JOIN watch_state w ON w.user_id=m.user_id AND w.item_id=i.id AND w.watched=1");
     let skipped = pairs(
-        "JOIN binge_skip k ON k.user_id=m.user_id AND k.item_id=i.id AND k.at>=m.joined_at \
+        "CROSS JOIN binge_skip k ON k.user_id=m.user_id AND k.item_id=i.id AND k.at>=m.joined_at \
          AND NOT EXISTS(SELECT 1 FROM watch_state w WHERE w.user_id=m.user_id AND w.item_id=i.id \
          AND w.watched=1)",
     );
-    let in_progress =
-        pairs("JOIN watch_state w ON w.user_id=m.user_id AND w.item_id=i.id AND w.signal_phase=1");
+    let in_progress = pairs(
+        "CROSS JOIN watch_state w ON w.user_id=m.user_id AND w.item_id=i.id AND w.signal_phase=1",
+    );
     vec![
         (
             "DELETE FROM watched_outbox WHERE user_ref IS NULL AND event='binge_sync' \
@@ -1280,28 +1338,72 @@ fn reconcile_statements(now: i64) -> Vec<Statement> {
     let hold = now - HOLD_SECS;
     vec![
         (
-            format!(
-                "INSERT INTO watched_outbox(payload,attempts,last_error,status,next_at,created_at,\
-                 updated_at,claim_until,event,user_ref,show_ref,seq,plan_show,plan_ref,consent,anon_user) \
-                 SELECT json_patch('{{}}',json_object('event','holder','kind',i.kind,\
-                 'tmdb',s.tmdb_id,'imdb',s.imdb_id,'season',i.season_number,'episode',i.episode_number,\
-                 'at',w.updated_at,'holder_ref',r.ref,'finished',json('false'),\
-                 'issuer',(SELECT value FROM settings WHERE key='instance.id'))),\
-                 0,'','pending',$1,$1,$1,0,'holder',NULL,s.id,NULL,1,r.plan_id,'anonymous',w.user_id \
-                 {} ORDER BY r.plan_id,r.user_id,w.item_id",
-                reconcile_rows("$2", "$3")
-            ),
+            holder_insert(&reconcile_rows("$2", "$3")),
             vec![now.into(), refresh.into(), hold.into()],
         ),
         (
-            format!(
-                "INSERT INTO binge_holder_sent(plan_id,user_id,item_id,at) \
-                 SELECT r.plan_id,w.user_id,w.item_id,w.updated_at {} \
-                 ORDER BY r.plan_id,r.user_id,w.item_id \
-                 ON CONFLICT(plan_id,user_id,item_id) DO UPDATE SET at=excluded.at",
-                reconcile_rows("$1", "$2")
-            ),
+            holder_sent_insert(&reconcile_rows("$1", "$2")),
             vec![refresh.into(), hold.into()],
+        ),
+    ]
+}
+
+/// Queue at `$1` an unfinished `holder` for each of `rows` (a ref `r`, their
+/// watch `w` of the episode `i` of the show `s`).
+fn holder_insert(rows: &str) -> String {
+    format!(
+        "INSERT INTO watched_outbox(payload,attempts,last_error,status,next_at,created_at,\
+         updated_at,claim_until,event,user_ref,show_ref,seq,plan_show,plan_ref,consent,anon_user) \
+         SELECT json_patch('{{}}',json_object('event','holder','kind',i.kind,\
+         'tmdb',s.tmdb_id,'imdb',s.imdb_id,'season',i.season_number,'episode',i.episode_number,\
+         'at',w.updated_at,'holder_ref',r.ref,'finished',json('false'),\
+         'issuer',(SELECT value FROM settings WHERE key='instance.id'))),\
+         0,'','pending',$1,$1,$1,0,'holder',NULL,s.id,NULL,1,r.plan_id,'anonymous',w.user_id \
+         {rows} ORDER BY r.plan_id,r.user_id,w.item_id"
+    )
+}
+
+/// Record when each of `rows` was last queued as a `holder`.
+fn holder_sent_insert(rows: &str) -> String {
+    format!(
+        "INSERT INTO binge_holder_sent(plan_id,user_id,item_id,at) \
+         SELECT r.plan_id,w.user_id,w.item_id,w.updated_at {rows} \
+         ORDER BY r.plan_id,r.user_id,w.item_id \
+         ON CONFLICT(plan_id,user_id,item_id) DO UPDATE SET at=excluded.at"
+    )
+}
+
+/// Ahead of a member's leave at `now`: a `holder` for each episode of the
+/// show item they are part-way through, in the leave's transaction and lane,
+/// so Curator holds it before it stops counting them. Without it the episode
+/// was free to go until the next [`reconcile_statements`] pass. Every user
+/// has a ref for every open plan; one still missing is caught up by that
+/// pass.
+fn leave_holder_statements(user_id: i64, show_item: i64, now: i64) -> Vec<Statement> {
+    let regular = super::watch_signal::HOLDER_EPISODE_SQL;
+    let rows = |user: &str, show: &str, hold: &str| {
+        format!(
+            "FROM binge_holder_ref r \
+             CROSS JOIN watch_state w ON w.user_id=r.user_id AND w.updated_at>{hold} AND w.signal_phase=1 \
+             JOIN items i ON i.id=w.item_id AND i.kind='episode' AND {regular} \
+             JOIN items s ON s.id={SHOW_OF_EPISODE} AND s.kind='show' \
+             JOIN items v ON v.id={show} AND v.kind='show' \
+             AND (v.id=s.id OR v.tmdb_id=s.tmdb_id OR v.imdb_id=s.imdb_id) \
+             WHERE r.user_id={user} \
+             AND r.plan_id=(SELECT MIN(x.plan_id) FROM binge_plan_show x WHERE x.tmdb=s.tmdb_id OR x.imdb=s.imdb_id) \
+             AND EXISTS(SELECT 1 FROM binge_plan_show x JOIN binge_member y ON y.plan_id=x.plan_id \
+             AND y.user_id=r.user_id AND y.state='active' WHERE x.tmdb=s.tmdb_id OR x.imdb=s.imdb_id)"
+        )
+    };
+    let hold = now - HOLD_SECS;
+    vec![
+        (
+            holder_insert(&rows("$4", "$3", "$2")),
+            vec![now.into(), hold.into(), show_item.into(), user_id.into()],
+        ),
+        (
+            holder_sent_insert(&rows("$3", "$2", "$1")),
+            vec![hold.into(), show_item.into(), user_id.into()],
         ),
     ]
 }
@@ -1328,7 +1430,7 @@ fn history_insert(event: &str, filter: &str, at: &str, extra: &str) -> String {
          FROM (SELECT i.season_number AS sn,i.episode_number AS en,MIN(s.id) AS show_id,\
          MIN(s.tmdb_id) AS tmdb,MIN(s.imdb_id) AS imdb,{at} AS at \
          FROM binge_member m JOIN binge_plan_show p ON p.plan_id=m.plan_id JOIN {PLAN_EPISODES} \
-         JOIN watch_state w ON w.user_id=m.user_id AND w.item_id=i.id AND {filter} \
+         CROSS JOIN watch_state w ON w.user_id=m.user_id AND w.item_id=i.id AND {filter} \
          WHERE m.plan_id=$3 AND m.user_id=$1 AND m.state='requested' \
          AND EXISTS(SELECT 1 FROM binge_join_queued q WHERE q.plan_id=$3 AND q.user_id=$1) \
          AND (i.season_number>m.from_season OR (i.season_number=m.from_season \
@@ -1787,14 +1889,33 @@ impl<T: Backend> BingeStore for T {
         Ok(())
     }
 
-    async fn binge_skip_clear(&self, user_id: i64, item_id: i64) -> Result<bool, StoreError> {
+    async fn binge_skip_clear(
+        &self,
+        user_id: i64,
+        item_id: i64,
+        at: i64,
+    ) -> Result<bool, StoreError> {
         let counts = self
-            .sharing_txn(vec![(
-                "DELETE FROM binge_skip WHERE user_id=$1 AND item_id=$2".into(),
-                vec![user_id.into(), item_id.into()],
-            )])
+            .sharing_txn(vec![
+                // The event first, while the skip is still there: a repeat
+                // finds no skip and sends nothing.
+                (
+                    skip_event_insert(
+                        "unwatched",
+                        "EXISTS(SELECT 1 FROM binge_skip k WHERE k.user_id=$1 AND k.item_id=i.id) \
+                         AND NOT EXISTS(SELECT 1 FROM watch_state w WHERE w.user_id=$1 \
+                         AND w.item_id=i.id AND w.watched=1)",
+                    ),
+                    vec![user_id.into(), at.into(), item_id.into()],
+                ),
+                (
+                    "DELETE FROM binge_skip WHERE user_id=$1 AND item_id=$2".into(),
+                    vec![user_id.into(), item_id.into()],
+                ),
+                counter_catch_up(user_id),
+            ])
             .await?;
-        Ok(counts.first() == Some(&1))
+        Ok(counts.get(1) == Some(&1))
     }
 
     async fn binge_skips(&self, user_id: i64) -> Result<Vec<(i64, i64)>, StoreError> {
@@ -2149,7 +2270,10 @@ impl<T: Backend> BingeStore for T {
         at: i64,
     ) -> Result<BingeLeaveOutcome, StoreError> {
         let pair = || vec![user_id.into(), show_item.into()];
-        let statements = vec![
+        // What they are part-way through is held before they leave.
+        let mut statements = leave_holder_statements(user_id, show_item, at);
+        let holders = statements.len();
+        statements.extend([
             // Curator may have seen the person in the plan: tell it.
             (
                 plan_event_insert(
@@ -2220,9 +2344,9 @@ impl<T: Backend> BingeStore for T {
                 pair(),
             ),
             counter_catch_up(user_id),
-        ];
+        ]);
         let counts = self.sharing_txn(statements).await?;
-        let count = |i: usize| counts.get(i).copied().unwrap_or(0);
+        let count = |i: usize| counts.get(holders + i).copied().unwrap_or(0);
         Ok(if count(3) > 0 {
             BingeLeaveOutcome::Left { plans: count(3) }
         } else if count(4) > 0 {
@@ -2240,13 +2364,7 @@ impl<T: Backend> BingeStore for T {
         episode_item: i64,
         at: i64,
     ) -> Result<bool, StoreError> {
-        let next_seq = super::watch_signal::NEXT_SEQ_FOR_PARAMS;
-        let plan = format!(
-            "FROM items i JOIN items s ON s.id={SHOW_OF_EPISODE} \
-             JOIN binge_plan_show p ON (p.tmdb=s.tmdb_id OR p.imdb=s.imdb_id) \
-             JOIN binge_member m ON m.plan_id=p.plan_id AND m.user_id=$1 AND m.state='active'"
-        );
-        let episode = "i.id=$3 AND i.kind='episode' AND i.season_number>0";
+        let (plan, episode) = (skip_plan(), SKIP_EPISODE);
         let params = || vec![user_id.into(), at.into(), episode_item.into()];
         let statements = vec![
             // A skip kept from an earlier membership (a plan left or gone)
@@ -2261,17 +2379,9 @@ impl<T: Backend> BingeStore for T {
             // The event first, while the skip is still new: a repeat (even
             // in the same second) finds the skip row and sends nothing.
             (
-                format!(
-                    "INSERT INTO watched_outbox(payload,attempts,last_error,status,next_at,created_at,\
-                     updated_at,claim_until,event,user_ref,show_ref,seq,plan_show,plan_ref,consent) \
-                     SELECT json_patch('{{}}',json_object('event','skipped','kind','episode',\
-                     'tmdb',s.tmdb_id,'imdb',s.imdb_id,'season',i.season_number,'episode',i.episode_number,\
-                     'at',$2,'seq',{next_seq},'user',u.username,'user_id',j.wire_id,\
-                     'issuer',(SELECT value FROM settings WHERE key='instance.id'))),\
-                     0,'','pending',$2,$2,$2,0,'skipped',u.id,s.id,{next_seq},1,p.plan_id,'member' \
-                     {plan} JOIN users u ON u.id=$1 {USER_WIRE_JOIN} WHERE {episode} \
-                     AND NOT EXISTS(SELECT 1 FROM binge_skip k WHERE k.user_id=$1 AND k.item_id=i.id) \
-                     ORDER BY p.plan_id LIMIT 1"
+                skip_event_insert(
+                    "skipped",
+                    "NOT EXISTS(SELECT 1 FROM binge_skip k WHERE k.user_id=$1 AND k.item_id=i.id)",
                 ),
                 params(),
             ),
@@ -2640,8 +2750,15 @@ mod tests {
     /// `EXPLAIN QUERY PLAN` of `sql` on the migrated SQLite schema, with
     /// every parameter bound to 0, one detail line per step.
     fn query_plan(sql: &str) -> Vec<String> {
+        query_plan_with(sql, "")
+    }
+
+    /// [`query_plan`] after `statistics`, for the planner's choices on a
+    /// library of a given size.
+    fn query_plan_with(sql: &str, statistics: &str) -> Vec<String> {
         let conn = rusqlite::Connection::open_in_memory().expect("catalogue");
         crate::store::sqlite::SqliteStore::migrate(&conn).expect("current schema");
+        conn.execute_batch(statistics).expect("statistics");
         let (sql, values) =
             crate::store::sharing::ordered(sql, sql_values(sql)).expect("numbered parameters");
         let mut statement = conn
@@ -2690,7 +2807,10 @@ mod tests {
         }
         let history = query_plan(&super::activation_statements(41, 7, 1_000)[0].0);
         assert_eq!(full_scan(&history), Vec::<String>::new(), "{history:#?}");
-        for (sql, _) in super::reconcile_statements(1_000) {
+        for (sql, _) in super::reconcile_statements(1_000)
+            .into_iter()
+            .chain(super::leave_holder_statements(7, 1, 1_000))
+        {
             let plan = query_plan(&sql);
             assert_eq!(full_scan(&plan), Vec::<String>::new(), "{plan:#?}");
             assert!(
@@ -2698,6 +2818,41 @@ mod tests {
                     .any(|step| step.starts_with("SEARCH w USING INDEX idx_watch_updated")),
                 "{plan:#?}"
             );
+        }
+    }
+
+    /// The snapshot and the join's history read a person's rows by the
+    /// episodes of the plan's show. Starting from the person instead costs
+    /// their whole watch history, times the show search, for every plan. The
+    /// second round has the statistics of a library of about 1,000 items.
+    #[test]
+    fn plan_episodes_are_read_before_a_persons_rows() {
+        const SMALL_LIBRARY: &str = "ANALYZE; DELETE FROM sqlite_stat1; \
+             INSERT INTO sqlite_stat1(tbl,idx,stat) VALUES \
+             ('items','idx_items_parent','1022 24'),('items','idx_items_tmdb','1022 2'),\
+             ('items','idx_items_imdb','1022 2'); ANALYZE sqlite_schema;";
+        let activation = super::activation_statements(41, 7, 1_000);
+        let snapshot = &super::sync_statements(1_000)[1].0;
+        for (sql, lists, statistics) in [
+            (snapshot, 3, ""),
+            (&activation[0].0, 1, ""),
+            (&activation[2].0, 1, ""),
+            (snapshot, 3, SMALL_LIBRARY),
+            (&activation[0].0, 1, SMALL_LIBRARY),
+            (&activation[2].0, 1, SMALL_LIBRARY),
+        ] {
+            let plan = query_plan_with(sql, statistics);
+            let count = |wanted: &str| plan.iter().filter(|step| step.contains(wanted)).count();
+            assert_eq!(
+                count("SEARCH i USING INDEX idx_items_parent (parent_id=?)"),
+                lists,
+                "{plan:#?}"
+            );
+            for step in &plan {
+                if step.starts_with("SEARCH w ") || step.starts_with("SEARCH k ") {
+                    assert!(step.contains("(user_id=? AND item_id=?)"), "{plan:#?}");
+                }
+            }
         }
     }
 

@@ -73,6 +73,15 @@ unit stage's keys and receipt checks
 - **Both workspace passes stay.** `-p plurxd` lints the standalone daemon: code
   under `cfg(not(feature = "cluster"))` and `cfg(not(feature = "hiqlite-store"))`
   that the workspace pass, which turns those features on, never compiles.
+- **The workspace pass uses `plurxd/cluster-integration-tests`.** It includes
+  `plurxd/cluster`. Some Linux tests build only with it, and no other check on
+  a pull request compiles them, so in December 2026 one stopped building on
+  `main` unnoticed. The change adds no pass: on one VM with 4 Cargo jobs, after
+  touching `plurx-core`, the pass took 375 s against 403 s before. These tests
+  are compiled and linted here, not run. In exchange, no pull request check
+  lints the workspace with `plurxd/cluster` alone: a test helper used only by
+  these tests, dead code in that configuration, passes here and fails
+  `make lint` on Linux. The unit test build still compiles that configuration.
 - **Discarding every pass.** Change `KEY_VERSION` in the module, for example if
   a bad persistent Cargo cache is ever found to have hidden a failure.
 

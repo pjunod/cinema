@@ -45,6 +45,16 @@ type SchemaMigrationTransaction<'a> = std::pin::Pin<
     Box<dyn Future<Output = Result<Vec<Result<usize, hiqlite::Error>>, StoreError>> + Send + 'a>,
 >;
 
+/// One schema installer or settlement, erased like the transaction above so
+/// its caller keeps a pointer, not the concrete future, in its own poll frame.
+type SchemaMigrationStep<'a> =
+    std::pin::Pin<Box<dyn Future<Output = Result<(), StoreError>> + Send + 'a>>;
+
+/// Installs one part of the current schema; see
+/// [`HiqliteAuthStore::CURRENT_SCHEMA_INSTALLERS`].
+type SchemaInstaller =
+    for<'a> fn(&'a HiqliteAuthStore, SchemaMigrationAdmission<'a>, bool) -> SchemaMigrationStep<'a>;
+
 /// Synchronous admission immediately before a NEW migration submission.
 /// Settlement of an accepted transaction never consults this callback.
 type SchemaMigrationAdmission<'a> = Option<&'a (dyn Fn() -> Result<(), StoreError> + Send + Sync)>;
@@ -274,6 +284,10 @@ const LUMINANCE_SCHEMA_MIGRATION_SOURCE: i64 = FIELD_ORDER_SCHEMA_VERSION;
 /// learner admission" and must not.
 pub const AUTH_LEARNER_PROTOCOL: i64 = 5;
 
+/// How often [`TimedClient::catch_up_local_replica`] looks at the applied index.
+const LOCAL_CATCH_UP_POLL: Duration = Duration::from_millis(5);
+/// Its limit: short enough to leave the request that wrote room to answer.
+const LOCAL_CATCH_UP_LIMIT: Duration = Duration::from_secs(2);
 const STORE_TIMEOUT: Duration = crate::cluster::timing::store::STORE_TIMEOUT;
 const AUTHORITY_READ_TIMEOUT_RETRY_DELAY: Duration =
     crate::cluster::timing::store::AUTHORITY_READ_TIMEOUT_RETRY_DELAY;
@@ -1607,6 +1621,44 @@ impl TimedClient {
         }
     }
 
+    /// Wait until this process's replica has applied everything the cluster had
+    /// committed when the call began, so a local read that follows sees every
+    /// write acknowledged before it. A client without a replica here has
+    /// nothing to wait for.
+    pub(super) async fn catch_up_local_replica(
+        &self,
+        method: &'static str,
+    ) -> Result<(), StoreError> {
+        if !self.has_local_replica() {
+            return Ok(());
+        }
+        let mark = self
+            .inner()
+            .local_db_applied_mark()
+            .map_err(database_error)?;
+        time_store_operation(
+            &STORE_OPERATION_METRICS,
+            StoreOperationClass::AuthorityRead,
+            method,
+            async {
+                tokio::time::timeout(
+                    LOCAL_CATCH_UP_LIMIT,
+                    timeout_store(async {
+                        let committed = self.inner().db_quorum_watermark().await?.committed_index;
+                        while mark.applied_index() < committed {
+                            tokio::time::sleep(LOCAL_CATCH_UP_POLL).await;
+                        }
+                        Ok::<_, hiqlite::Error>(())
+                    }),
+                )
+                .await
+                .unwrap_or_else(|_| Err(StoreError::Database(REPLICATED_STORE_TIMEOUT.to_owned())))
+            },
+            |()| true,
+        )
+        .await
+    }
+
     #[cfg(target_os = "linux")]
     pub(super) fn dvr_trial_membership(&self) -> Option<hiqlite::LocalDbRaftMetrics> {
         match &self.inner {
@@ -2514,63 +2566,7 @@ impl HiqliteAuthStore {
                 "cluster instance.id is {persisted}, refusing bootstrap as {instance_id}"
             )));
         }
-        store.install_remote_schema(None).await?;
-        store.install_invitation_schema(None).await?;
-        store.install_source_arbitration_schema(None).await?;
-        store.install_analysis_coordination_schema(None).await?;
-        store.install_playback_input_keys_schema(None).await?;
-        store.install_playback_device_caps_schema(None).await?;
-        store.install_hdr10plus_generated_schema(None).await?;
-        store.install_hdr10plus_authored_schema(None).await?;
-        store.install_title_logos_schema(None).await?;
-        store.install_fragment_index_fresh_schema(None).await?;
-        store.install_subtitle_managed_schema(None).await?;
-        store.install_subtitle_translation_schema(None).await?;
-        store.install_subtitle_text_translation_schema(None).await?;
-        store.install_offline_stored_subtitle_column(None).await?;
-        store.install_shared_caption_schema(None).await?;
-        store.install_subtitle_engine_receipts_schema(None).await?;
-        store.install_library_annotations_schema(None).await?;
-        store.install_resource_settings_schema(None).await?;
-        store.install_adaptive_attempt_schema(None).await?;
-        store.install_library_curation_schema(None).await?;
-        store.install_dv_title_jobs_schema(None).await?;
-        store
-            .install_enhancement_admin_priority_schema(None)
-            .await?;
-        store.install_playback_handoffs_schema(None).await?;
-        store.install_access_tokens_schema(None).await?;
-        store.install_delegation_schema(None).await?;
-        store.install_dispatch_turns(None).await?;
-        store.install_scan_request_v2_schema(None).await?;
-        store.install_custody_retention_schema(None).await?;
-        store.install_fragment_publication_schema(None).await?;
-        store.install_offloaded_schema(None).await?;
-        store.install_storage_domain_pending_schema(None).await?;
-        store.install_adaptive_source_scope(None).await?;
-        store.install_adaptive_trial_domain(None).await?;
-        store.install_dvr_capture_custody(None).await?;
-        store.install_encoded_output_publications(None).await?;
-        store.install_dv_refit_schema(None).await?;
-        store.install_analysis_source_scope_schema(None).await?;
-        store.install_dv_m7_attempt_schema(None).await?;
-        store.install_dv_m7_outcome_schema(None).await?;
-        store.install_dv_m7_supersession_schema(None).await?;
-        store.install_apply_indexes_schema(None).await?;
-        store.install_analysis_history_sweep_schema(None).await?;
-        store.install_later_run_indexes(None).await?;
-        // Last: the lease expand replaces the resource views the managed v7
-        // step and the analysis source scope just installed.
-        store.install_source_leases_schema(None, true).await?;
-        store.install_background_job_dispatch(None).await?;
-        store.install_dvr_recording_airing_index(None).await?;
-        store.install_subtitle_translation_indexes(None).await?;
-        store.install_waiter_consumer_index(None).await?;
-        store.install_dv_active_area_schema(None).await?;
-        store.install_maintenance_indexes(None).await?;
-        // Binge first: the version-2 watch-signal triggers read its tables.
-        store.install_binge_schema(None).await?;
-        store.install_watch_signal_schema(None).await?;
+        store.install_current_schema(None, true).await?;
         Ok(store)
     }
 
@@ -2737,6 +2733,97 @@ impl HiqliteAuthStore {
         Ok(())
     }
 
+    /// Every admission-checked `install_*` step that both a fresh bootstrap
+    /// and an open at the current marker run, in installation order. Each is
+    /// idempotent.
+    ///
+    /// They are awaited through this table (`install_current_schema`) and not
+    /// one by one: an unoptimized build gives every `.await` in a function
+    /// its own stack slots for the awaited future, two copies of it, so fifty
+    /// installers of about 5 KB each added half a megabyte to the poll frame
+    /// of each of the two functions that listed them.
+    const CURRENT_SCHEMA_INSTALLERS: &'static [SchemaInstaller] = &[
+        |store, admission, _| Box::pin(store.install_remote_schema(admission)),
+        |store, admission, _| Box::pin(store.install_invitation_schema(admission)),
+        |store, admission, _| Box::pin(store.install_source_arbitration_schema(admission)),
+        |store, admission, _| Box::pin(store.install_analysis_coordination_schema(admission)),
+        |store, admission, _| Box::pin(store.install_playback_input_keys_schema(admission)),
+        |store, admission, _| Box::pin(store.install_playback_device_caps_schema(admission)),
+        |store, admission, _| Box::pin(store.install_hdr10plus_generated_schema(admission)),
+        |store, admission, _| Box::pin(store.install_hdr10plus_authored_schema(admission)),
+        |store, admission, _| Box::pin(store.install_title_logos_schema(admission)),
+        |store, admission, _| Box::pin(store.install_fragment_index_fresh_schema(admission)),
+        |store, admission, _| Box::pin(store.install_subtitle_managed_schema(admission)),
+        |store, admission, _| Box::pin(store.install_subtitle_translation_schema(admission)),
+        |store, admission, _| Box::pin(store.install_subtitle_text_translation_schema(admission)),
+        |store, admission, _| Box::pin(store.install_offline_stored_subtitle_column(admission)),
+        |store, admission, _| Box::pin(store.install_shared_caption_schema(admission)),
+        |store, admission, _| Box::pin(store.install_library_annotations_schema(admission)),
+        |store, admission, _| Box::pin(store.install_resource_settings_schema(admission)),
+        |store, admission, _| Box::pin(store.install_adaptive_attempt_schema(admission)),
+        |store, admission, _| Box::pin(store.install_library_curation_schema(admission)),
+        |store, admission, _| Box::pin(store.install_dv_title_jobs_schema(admission)),
+        |store, admission, _| Box::pin(store.install_enhancement_admin_priority_schema(admission)),
+        |store, admission, _| Box::pin(store.install_playback_handoffs_schema(admission)),
+        |store, admission, _| Box::pin(store.install_access_tokens_schema(admission)),
+        |store, admission, _| Box::pin(store.install_delegation_schema(admission)),
+        |store, admission, _| Box::pin(store.install_dispatch_turns(admission)),
+        |store, admission, _| Box::pin(store.install_scan_request_v2_schema(admission)),
+        |store, admission, _| Box::pin(store.install_custody_retention_schema(admission)),
+        |store, admission, _| Box::pin(store.install_fragment_publication_schema(admission)),
+        |store, admission, _| Box::pin(store.install_offloaded_schema(admission)),
+        |store, admission, _| Box::pin(store.install_storage_domain_pending_schema(admission)),
+        |store, admission, _| Box::pin(store.install_adaptive_source_scope(admission)),
+        |store, admission, _| Box::pin(store.install_adaptive_trial_domain(admission)),
+        |store, admission, _| Box::pin(store.install_dvr_capture_custody(admission)),
+        |store, admission, _| Box::pin(store.install_encoded_output_publications(admission)),
+        |store, admission, _| Box::pin(store.install_dv_refit_schema(admission)),
+        |store, admission, _| Box::pin(store.install_analysis_source_scope_schema(admission)),
+        |store, admission, _| Box::pin(store.install_dv_m7_attempt_schema(admission)),
+        |store, admission, _| Box::pin(store.install_dv_m7_outcome_schema(admission)),
+        |store, admission, _| Box::pin(store.install_dv_m7_supersession_schema(admission)),
+        |store, admission, _| Box::pin(store.install_apply_indexes_schema(admission)),
+        |store, admission, _| {
+            Box::pin(store.install_analysis_history_sweep_schema(
+                admission,
+                super::analysis_history_sweep::BEFORE_DISPATCH,
+            ))
+        },
+        |store, admission, _| Box::pin(store.install_later_run_indexes(admission)),
+        // The lease expand replaces the resource views the managed v7 step
+        // and the analysis source scope installed above it.
+        |store, admission, fresh| Box::pin(store.install_source_leases_schema(admission, fresh)),
+        |store, admission, _| Box::pin(store.install_background_job_dispatch(admission)),
+        // Dispatch recreates the version 2 sweep trigger, so version 3 follows.
+        |store, admission, _| {
+            Box::pin(store.install_analysis_history_sweep_schema(
+                admission,
+                super::analysis_history_sweep::VERSION,
+            ))
+        },
+        |store, admission, _| Box::pin(store.install_dvr_recording_airing_index(admission)),
+        |store, admission, _| Box::pin(store.install_subtitle_translation_indexes(admission)),
+        |store, admission, _| Box::pin(store.install_waiter_consumer_index(admission)),
+        |store, admission, _| Box::pin(store.install_dv_active_area_schema(admission)),
+        |store, admission, _| Box::pin(store.install_maintenance_indexes(admission)),
+        // Binge first: the version-2 watch-signal triggers read its tables.
+        |store, admission, _| Box::pin(store.install_binge_schema(admission)),
+        |store, admission, _| Box::pin(store.install_watch_signal_schema(admission)),
+        |store, admission, _| Box::pin(store.install_subtitle_engine_receipts_schema(admission)),
+    ];
+
+    /// `fresh` is true only while bootstrapping a new cluster.
+    async fn install_current_schema(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+        fresh: bool,
+    ) -> Result<(), StoreError> {
+        for install in Self::CURRENT_SCHEMA_INSTALLERS {
+            install(self, admission, fresh).await?;
+        }
+        Ok(())
+    }
+
     // Migration branches use distinct transaction array types. Keeping their
     // concrete async temporaries in one poll frame overflowed a normal 2 MiB
     // startup thread. Collect before constructing one erased Vec transaction;
@@ -2773,66 +2860,7 @@ impl HiqliteAuthStore {
             admit_schema_migration(admission)?;
             match schema_migration_action(&rows, ClusterCompatibility::CURRENT)? {
                 SchemaMigrationAction::Current => {
-                    self.install_remote_schema(admission).await?;
-                    self.install_invitation_schema(admission).await?;
-                    self.install_source_arbitration_schema(admission).await?;
-                    self.install_analysis_coordination_schema(admission).await?;
-                    self.install_playback_input_keys_schema(admission).await?;
-                    self.install_playback_device_caps_schema(admission).await?;
-                    self.install_hdr10plus_generated_schema(admission).await?;
-                    self.install_hdr10plus_authored_schema(admission).await?;
-                    self.install_title_logos_schema(admission).await?;
-                    self.install_fragment_index_fresh_schema(admission).await?;
-                    self.install_subtitle_managed_schema(admission).await?;
-                    self.install_subtitle_translation_schema(admission).await?;
-                    self.install_subtitle_text_translation_schema(admission)
-                        .await?;
-                    self.install_offline_stored_subtitle_column(admission)
-                        .await?;
-                    self.install_shared_caption_schema(admission).await?;
-                    self.install_subtitle_engine_receipts_schema(admission)
-                        .await?;
-                    self.install_library_annotations_schema(admission).await?;
-                    self.install_resource_settings_schema(admission).await?;
-                    self.install_adaptive_attempt_schema(admission).await?;
-                    self.install_library_curation_schema(admission).await?;
-                    self.install_dv_title_jobs_schema(admission).await?;
-                    self.install_enhancement_admin_priority_schema(admission)
-                        .await?;
-                    self.install_playback_handoffs_schema(admission).await?;
-                    self.install_access_tokens_schema(admission).await?;
-                    self.install_delegation_schema(admission).await?;
-                    self.install_dispatch_turns(admission).await?;
-                    self.install_scan_request_v2_schema(admission).await?;
-                    self.install_custody_retention_schema(admission).await?;
-                    self.install_fragment_publication_schema(admission).await?;
-                    self.install_offloaded_schema(admission).await?;
-                    self.install_storage_domain_pending_schema(admission)
-                        .await?;
-                    self.install_adaptive_source_scope(admission).await?;
-                    self.install_adaptive_trial_domain(admission).await?;
-                    self.install_dvr_capture_custody(admission).await?;
-                    self.install_encoded_output_publications(admission).await?;
-                    self.install_dv_refit_schema(admission).await?;
-                    self.install_analysis_source_scope_schema(admission).await?;
-                    self.install_dv_m7_attempt_schema(admission).await?;
-                    self.install_dv_m7_outcome_schema(admission).await?;
-                    self.install_dv_m7_supersession_schema(admission).await?;
-                    self.install_apply_indexes_schema(admission).await?;
-                    self.install_analysis_history_sweep_schema(admission)
-                        .await?;
-                    self.install_later_run_indexes(admission).await?;
-                    self.install_source_leases_schema(admission, false).await?;
-                    self.install_background_job_dispatch(admission).await?;
-                    self.install_dvr_recording_airing_index(admission).await?;
-                    self.install_subtitle_translation_indexes(admission).await?;
-                    self.install_waiter_consumer_index(admission).await?;
-                    self.install_dv_active_area_schema(admission).await?;
-                    self.install_maintenance_indexes(admission).await?;
-                    // Binge first: the version-2 watch-signal triggers
-                    // read its tables.
-                    self.install_binge_schema(admission).await?;
-                    return self.install_watch_signal_schema(admission).await;
+                    return self.install_current_schema(admission, false).await;
                 }
                 SchemaMigrationAction::MigrateFrom(AUTH_SCHEMA_MIGRATION_SOURCE) => {
                     let now = self.now()?;
@@ -5781,47 +5809,49 @@ impl HiqliteAuthStore {
             .into_iter()
             .map(|r| (r.name, r.sql))
             .collect::<Vec<_>>();
-        let version = super::analysis_history_sweep::version(&shape)?;
-        if let Some(version) = version {
-            let rows = self
-                .client()
-                // authority: admission must observe the committed marker and cursor paired with the shape.
-                .query_consistent_map::<CountRow, _>(
-                    "analysis_history_sweep_schema_version",
-                    super::analysis_history_sweep::MARKER_SQL,
-                    params!(),
-                )
-                .await?;
-            if !matches!(rows.as_slice(), [row] if row.count == version) {
-                return Err(StoreError::Migration(
-                    "terminal history sweep marker or cursor missing".into(),
-                ));
-            }
+        if super::analysis_history_sweep::version(&shape)?.is_none() {
+            return Ok(None);
         }
-        Ok(version)
+        // The marker and cursor tables exist, so both facts can come from one
+        // statement: a peer's upgrade may have committed since the read above.
+        let rows = self
+            .client()
+            // authority: admission must observe the committed marker and cursor paired with the shape.
+            .query_consistent_map::<MarkedShapeRow, _>(
+                "analysis_history_sweep_schema_version",
+                super::analysis_history_sweep::snapshot_sql(),
+                params!(),
+            )
+            .await?;
+        let marker = rows.first().map_or(0, |row| row.marker);
+        let shape = rows
+            .into_iter()
+            .map(|r| (r.name, r.sql))
+            .collect::<Vec<_>>();
+        super::analysis_history_sweep::marked_version(&shape, marker)
     }
 
     /// Terminal analysis history swept behind a replicated cursor. It
     /// replaces the trigger the frozen ladder's v47 step published, under
-    /// the same name; version 2 carries the whole retention rule.
+    /// the same name; version 2 carries the whole retention rule, and version
+    /// 3 installs only once command dispatch has recreated version 2.
     async fn install_analysis_history_sweep_schema(
         &self,
         admission: SchemaMigrationAdmission<'_>,
+        target: i64,
     ) -> Result<(), StoreError> {
         admit_schema_migration(admission)?;
         let current = self.analysis_history_sweep_schema_version().await?;
-        if current == Some(super::analysis_history_sweep::VERSION) {
+        if current >= Some(target) {
             return Ok(());
         }
-        let statements = super::analysis_history_sweep::migration_statements(current)
+        let statements = super::analysis_history_sweep::migration_statements(current, target)
             .into_iter()
             .map(|sql| (sql, params!()))
             .collect::<Vec<_>>();
         admit_schema_migration(admission)?;
         let result = self.schema_migration_transaction(statements).await;
-        if self.analysis_history_sweep_schema_version().await?
-            == Some(super::analysis_history_sweep::VERSION)
-        {
+        if self.analysis_history_sweep_schema_version().await? >= Some(target) {
             return Ok(());
         }
         result?;
@@ -8217,7 +8247,18 @@ impl HiqliteAuthStore {
         self.settle_migration_attempt(source, attempt).await
     }
 
-    async fn settle_migration_attempt(
+    /// Erased for the same reason as `schema_migration_transaction`: every
+    /// migration branch settles its own attempt, and an unoptimized build kept
+    /// each branch's concrete settlement future in `migrate_schema`'s frame.
+    fn settle_migration_attempt(
+        &self,
+        predecessor: i64,
+        attempt: Result<Vec<Result<usize, hiqlite::Error>>, StoreError>,
+    ) -> SchemaMigrationStep<'_> {
+        Box::pin(self.settle_migration_attempt_unerased(predecessor, attempt))
+    }
+
+    async fn settle_migration_attempt_unerased(
         &self,
         predecessor: i64,
         attempt: Result<Vec<Result<usize, hiqlite::Error>>, StoreError>,
@@ -11578,6 +11619,23 @@ fn sharing_lineage_is_ambiguous(version: i64, sharing_objects: i64) -> bool {
 struct RemoteShapeRow {
     name: String,
     sql: String,
+}
+
+/// A catalogue row beside its extension's marker, read in one statement.
+struct MarkedShapeRow {
+    name: String,
+    sql: String,
+    marker: i64,
+}
+
+impl From<&mut Row<'_>> for MarkedShapeRow {
+    fn from(row: &mut Row<'_>) -> Self {
+        Self {
+            name: row.get("name"),
+            sql: row.get("sql"),
+            marker: row.get("marker"),
+        }
+    }
 }
 
 fn baseline_sharing_statements(schema: &str) -> Vec<&str> {

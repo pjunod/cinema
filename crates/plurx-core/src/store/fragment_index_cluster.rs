@@ -1250,11 +1250,46 @@ pub fn analysis_backoff_ms(identity: &str, attempt: i64, base_ms: i64, max_ms: i
         .clamp(1_000, max_ms.max(1_000))
 }
 
+/// The disposition of one canonical history or summary row, over its `state`,
+/// `request_error_code`, `job_error_code` and `dead` columns. `dead` is 1 for
+/// a terminal request that [`analysis_failure_actionable_sql`] rules out: like
+/// a superseded one, nothing is left to do about it.
+fn analysis_disposition_sql() -> String {
+    let code = "COALESCE(NULLIF(job_error_code, ''), request_error_code)";
+    format!(
+        "CASE
+           WHEN state IN ('queued', 'running', 'submitted') AND {code} <> '' THEN 'automatic'
+           WHEN state IN ('queued', 'running', 'submitted') THEN 'working'
+           WHEN state = 'ready' THEN 'ready'
+           WHEN {code} = 'unsupported' THEN 'unsupported'
+           WHEN dead = 1 OR {code} IN ({SUPERSEDED_ANALYSIS_CODES_SQL}) THEN 'expected'
+           ELSE 'attention'
+         END"
+    )
+}
+
+/// The `dead` column [`analysis_disposition_sql`] reads, for the request row
+/// aliased `request`.
+fn analysis_request_dead_sql(live: &str) -> String {
+    let actionable = analysis_failure_actionable_sql("request", live);
+    format!(
+        "CASE WHEN request.state IN ('failed', 'cancelled') AND NOT {actionable} THEN 1 ELSE 0 END"
+    )
+}
+
 /// SQLite projection used by both store backends (SQLite and hiqlite). Retained
 /// request generations are authoritative history. A mutable worker job is
 /// attached only to the newest request that references its cache key; jobs
 /// created solely by background analysis remain standalone rows.
-pub(super) const ANALYSIS_CANONICAL_CTE: &str = r#"WITH request_ranked AS (
+///
+/// Every row ends up in `classified`. `live` is the live engine placeholder
+/// [`analysis_failure_actionable_sql`] takes; it is the first one a
+/// statement opening with this binds.
+pub(super) fn analysis_canonical_cte(live: &str) -> String {
+    let dead = analysis_request_dead_sql(live);
+    let disposition = analysis_disposition_sql();
+    format!(
+        r#"WITH request_ranked AS (
   SELECT request.*, ROW_NUMBER() OVER (
     PARTITION BY COALESCE(NULLIF(result_cache_key, ''), request_id), target_node_id
     ORDER BY updated_at_ms DESC, request_id DESC) AS cache_rank
@@ -1316,7 +1351,8 @@ pub(super) const ANALYSIS_CANONICAL_CTE: &str = r#"WITH request_ranked AS (
          -- Resolved per page row (ANALYSIS_HISTORY_PAGE_COLS).
          NULL AS phase,
          CASE WHEN request.cache_rank = 1 AND job.cache_key IS NOT NULL
-              THEN job.source_size ELSE request.source_size END AS source_size
+              THEN job.source_size ELSE request.source_size END AS source_size,
+         {dead} AS dead
     FROM request_ranked request
     LEFT JOIN cluster_fragment_index_jobs job
       ON request.cache_rank = 1 AND job.cache_key = request.result_cache_key
@@ -1346,7 +1382,8 @@ pub(super) const ANALYSIS_CANONICAL_CTE: &str = r#"WITH request_ranked AS (
          CASE job.state WHEN 'running' THEN 'hashing' WHEN 'queued' THEN 'claimed'
            WHEN 'ready' THEN 'published' WHEN 'failed' THEN 'failed'
            WHEN 'cancelled' THEN 'canceled' ELSE '' END AS phase,
-         job.source_size AS source_size
+         job.source_size AS source_size,
+         0 AS dead
     FROM cluster_fragment_index_jobs job
     LEFT JOIN files ON files.id = job.file_id
     LEFT JOIN items ON items.id = files.item_id
@@ -1360,16 +1397,7 @@ pub(super) const ANALYSIS_CANONICAL_CTE: &str = r#"WITH request_ranked AS (
          CASE state WHEN 'running' THEN 0 WHEN 'queued' THEN 1
            WHEN 'submitted' THEN 2 WHEN 'failed' THEN 3
            WHEN 'cancelled' THEN 4 WHEN 'ready' THEN 5 ELSE 6 END AS sort_rank,
-         CASE
-           WHEN state IN ('queued', 'running', 'submitted')
-             AND COALESCE(NULLIF(job_error_code, ''), request_error_code) <> '' THEN 'automatic'
-           WHEN state IN ('queued', 'running', 'submitted') THEN 'working'
-           WHEN state = 'ready' THEN 'ready'
-           WHEN COALESCE(NULLIF(job_error_code, ''), request_error_code) = 'unsupported' THEN 'unsupported'
-           WHEN COALESCE(NULLIF(job_error_code, ''), request_error_code)
-             IN ('source_deleted', 'source_superseded') THEN 'expected'
-           ELSE 'attention'
-         END AS disposition
+         {disposition} AS disposition
     FROM canonical
 ), classified AS (
   SELECT classified_base.*,
@@ -1382,7 +1410,9 @@ pub(super) const ANALYSIS_CANONICAL_CTE: &str = r#"WITH request_ranked AS (
            ELSE 'none'
          END AS action
     FROM classified_base
-)"#;
+)"#
+    )
+}
 
 pub(super) const ANALYSIS_HISTORY_COLS: &str = "row_key, request_id, job_id, file_id, item_id, title,
     component, force_rebuild, target_node_id, request_state, job_state, state, disposition,
@@ -1438,8 +1468,13 @@ pub(super) const ANALYSIS_HISTORY_PAGE_COLS: &str = "COALESCE(page.row_key, '') 
     COALESCE(page.index_retry_deadline_ms, 0) AS index_retry_deadline_ms,
     COALESCE(page.index_diagnostic_json, '') AS index_diagnostic_json";
 
-/// Compact projection for the frequently polled status cards.
-pub(super) const ANALYSIS_SUMMARY_CTE: &str = r#"WITH summary_job_keys AS (
+/// Compact projection for the frequently polled status cards. `live` as in
+/// [`analysis_canonical_cte`].
+pub(super) fn analysis_summary_cte(live: &str) -> String {
+    let dead = analysis_request_dead_sql(live);
+    let disposition = analysis_disposition_sql();
+    format!(
+        r#"WITH summary_job_keys AS (
   -- Active and terminal states are disjoint. Keep the global terminal cut
   -- ahead of standalone deduplication so referenced jobs still count toward it.
   SELECT cache_key, target_node_id FROM cluster_fragment_index_jobs
@@ -1469,6 +1504,7 @@ pub(super) const ANALYSIS_SUMMARY_CTE: &str = r#"WITH summary_job_keys AS (
   SELECT request.request_id, request.file_id, request.target_node_id, request.component,
          request.state AS request_state, request.last_error_code AS request_error_code,
          request.updated_at_ms AS request_updated_at_ms,
+         {dead} AS dead,
          job.cache_key, job.state AS job_state, job.last_error_code AS job_error_code,
          job.updated_at_ms AS job_updated_at_ms,
          -- A request without a job only needs its rank when the default job
@@ -1520,13 +1556,15 @@ pub(super) const ANALYSIS_SUMMARY_CTE: &str = r#"WITH summary_job_keys AS (
          COALESCE(request_error_code, '') AS request_error_code,
          CASE WHEN newest = 1 THEN COALESCE(job_error_code, '') ELSE '' END AS job_error_code,
          CASE WHEN newest = 1 AND COALESCE(job_updated_at_ms, 0) > request_updated_at_ms
-              THEN job_updated_at_ms ELSE request_updated_at_ms END AS updated_at_ms
+              THEN job_updated_at_ms ELSE request_updated_at_ms END AS updated_at_ms,
+         dead
     FROM summary_request_jobs request
   UNION ALL
   SELECT 'job:' || job.cache_key || ':' || job.target_node_id AS row_key, job.file_id AS file_id,
          job.state AS state, '' AS request_error_code,
          COALESCE(job.last_error_code, '') AS job_error_code,
-         job.updated_at_ms AS updated_at_ms
+         job.updated_at_ms AS updated_at_ms,
+         0 AS dead
     FROM summary_jobs job
    WHERE NOT EXISTS (
      SELECT 1 FROM analysis_requests request
@@ -1535,22 +1573,16 @@ pub(super) const ANALYSIS_SUMMARY_CTE: &str = r#"WITH summary_job_keys AS (
         AND request.target_node_id = job.target_node_id)
 ), summary_classified AS (
   SELECT summary_canonical.*,
-         CASE
-           WHEN state IN ('queued', 'running', 'submitted')
-             AND COALESCE(NULLIF(job_error_code, ''), request_error_code) <> '' THEN 'automatic'
-           WHEN state IN ('queued', 'running', 'submitted') THEN 'working'
-           WHEN state = 'ready' THEN 'ready'
-           WHEN COALESCE(NULLIF(job_error_code, ''), request_error_code) = 'unsupported' THEN 'unsupported'
-           WHEN COALESCE(NULLIF(job_error_code, ''), request_error_code)
-             IN ('source_deleted', 'source_superseded') THEN 'expected'
-           ELSE 'attention'
-         END AS disposition
+         {disposition} AS disposition
     FROM summary_canonical
-)"#;
+)"#
+    )
+}
 
-pub(super) fn analysis_status_summary_sql() -> String {
+pub(super) fn analysis_status_summary_sql(live: &str) -> String {
+    let summary = analysis_summary_cte(live);
     format!(
-        r#"{ANALYSIS_SUMMARY_CTE}, summary_totals AS (
+        r#"{summary}, summary_totals AS (
     SELECT COUNT(*) AS total,
            COALESCE(SUM(CASE WHEN disposition IN ('working', 'automatic') THEN 1 ELSE 0 END), 0) AS working,
            COALESCE(SUM(CASE WHEN state = 'queued' THEN 1 ELSE 0 END), 0) AS queued,
@@ -2261,24 +2293,86 @@ impl LiveAnalysisEngines {
     }
 }
 
+/// A fragment-index request that names an engine digest, over the
+/// `analysis_requests` row aliased `row`, whose engine is `engine_gone` (an
+/// SQL condition) or whose target is fenced as removed. The fence is the
+/// Store's own fact and needs no inventory. Every other component, and a copy
+/// coordinator's request, whose pipeline version is not an engine digest,
+/// never matches.
+fn fragment_request_unclaimable_sql(row: &str, engine_gone: &str) -> String {
+    let coordinator = super::analysis_coordination::PIPELINE_PREFIX;
+    format!(
+        "({row}.component = 'fragment_index' \
+          AND {row}.pipeline_version NOT GLOB '{coordinator}*' \
+          AND (({engine_gone}) \
+            OR EXISTS (SELECT 1 FROM settings \
+              WHERE key = '{REMOVED_TARGET_FENCE_PREFIX}' || {row}.target_node_id)))"
+    )
+}
+
+/// Terminal codes that say newer demand replaced the request, so running it
+/// again can only end the same way.
+const SUPERSEDED_ANALYSIS_CODES_SQL: &str =
+    "'pipeline_superseded', 'source_superseded', 'source_changed', 'source_deleted'";
+
+/// Whether running a failed (or cancelled) analysis request again could
+/// succeed, over the `analysis_requests` row aliased `row`. It cannot when
+/// its last error is a supersession, when its engine is retired, when its
+/// target is fenced as removed, or when the catalog no longer holds the source
+/// revision it names. The one rule for what Needs attention counts, what a
+/// retry or reopen offers and creates, and what the history calls `expected`.
+///
+/// Absence of evidence retires nothing: an engine is retired only when the
+/// request's own target reports, fresh, a different digest and no reporting
+/// node runs the one it names. An idle node with that exact digest may claim
+/// another node's row ([`analysis_cross_node_clause`]), so a retry could still
+/// run there. Digests are per host, so nobody else speaks for a silent target. A
+/// request naming no target is never retired this way: the inventory does not
+/// say whether it covers every member. `live` is the placeholder (or
+/// expression) for the JSON object of node id to digest
+/// ([`super::live_engine_targets_param`]), NULL when the inventory is unknown.
+pub(crate) fn analysis_failure_actionable_sql(row: &str, live: &str) -> String {
+    let unclaimable = fragment_request_unclaimable_sql(
+        row,
+        &format!(
+            "EXISTS (SELECT 1 FROM json_each({live}) reported \
+              WHERE reported.key = {row}.target_node_id \
+                AND reported.value <> {row}.pipeline_version) \
+              AND NOT EXISTS (SELECT 1 FROM json_each({live}) runner \
+                WHERE runner.value = {row}.pipeline_version)"
+        ),
+    );
+    format!(
+        "(COALESCE({row}.last_error_code, '') NOT IN ({SUPERSEDED_ANALYSIS_CODES_SQL}) \
+          AND NOT {unclaimable} \
+          AND EXISTS (SELECT 1 FROM files source WHERE source.id = {row}.file_id \
+            AND source.size = {row}.source_size AND source.mtime = {row}.source_mtime))"
+    )
+}
+
 /// [`LiveAnalysisEngines`]'s stranded rule over an unqualified
 /// `analysis_requests` row. `live` is the placeholder bound to the JSON array
 /// of [`LiveAnalysisEngines::digests`], or NULL when the inventory is
-/// unknown — then nothing is stranded, every row counts as before.
+/// unknown — then nothing is stranded, every row counts as before. Unlike
+/// [`analysis_failure_actionable_sql`], this asks whether any reporting worker
+/// could claim the row now, so a silent target's row is stranded too;
+/// [`LiveAnalysisEngines::remedy`] leaves such a row alone.
 /// The build check is last: it reads every pending waiter, and an enqueue runs
 /// this over the whole active queue, so only a row whose engine is gone pays.
 pub(crate) fn analysis_request_stranded_sql(live: &str) -> String {
-    let coordinator = super::analysis_coordination::PIPELINE_PREFIX;
+    let unclaimable = fragment_request_unclaimable_sql(
+        "analysis_requests",
+        &format!(
+            "({live} IS NOT NULL AND analysis_requests.pipeline_version NOT IN \
+              (SELECT value FROM json_each({live})))"
+        ),
+    );
     let subtitle = subtitle_source_pipeline_version("");
     format!(
         "({live} IS NOT NULL \
           AND ((state = 'queued' AND COALESCE(result_cache_key, '') = '') \
             OR (state = 'submitted' AND component = 'fragment_index')) \
-          AND ((component = 'fragment_index' \
-              AND pipeline_version NOT GLOB '{coordinator}*' \
-              AND (pipeline_version NOT IN (SELECT value FROM json_each({live})) \
-                OR EXISTS (SELECT 1 FROM settings \
-                  WHERE key = '{REMOVED_TARGET_FENCE_PREFIX}' || target_node_id))) \
+          AND ({unclaimable} \
             OR (component = 'subtitle_source' \
               AND request_id NOT IN \
                 (SELECT request_id FROM background_predictions WHERE state = 'pending') \
@@ -2888,11 +2982,16 @@ pub trait ClusterFragmentIndexStore: Send + Sync + 'static {
     /// `last_error_code` is exactly that code, so an operator can put back one
     /// cause (say, `pipeline_version_unavailable` after a deploy) without the
     /// rest.
+    ///
+    /// A row that could only fail the same way again
+    /// ([`analysis_failure_actionable_sql`]) is never offered; with
+    /// `live_engines` unknown (`None`), no engine counts as retired.
     async fn reopenable_analysis_requests(
         &self,
         component: Option<&str>,
         error_code: Option<&str>,
         limit: i64,
+        live_engines: Option<&LiveAnalysisEngines>,
     ) -> Result<Vec<AnalysisRequest>, StoreError>;
 
     async fn analysis_request(
@@ -2902,11 +3001,14 @@ pub trait ClusterFragmentIndexStore: Send + Sync + 'static {
 
     /// Explicit administrator retry. This creates a new request generation so
     /// the deterministic terminal identity remains as a discovery tombstone.
+    /// `None`, creating nothing, for a request that could only fail the same
+    /// way again ([`analysis_failure_actionable_sql`]).
     async fn retry_analysis_request_admin(
         &self,
         request_id: &str,
         requested_generation: &str,
         now_ms: i64,
+        live_engines: Option<&LiveAnalysisEngines>,
     ) -> Result<Option<AnalysisRequest>, StoreError>;
 
     async fn preview_analysis_index_repairs(
@@ -2952,13 +3054,19 @@ pub trait ClusterFragmentIndexStore: Send + Sync + 'static {
     /// Stable keyset page over operator requests plus background-only jobs.
     /// A worker job is attached only to the newest request that references its
     /// cache key, so retained request generations remain distinct history.
+    /// `live_engines` decides which failures are still `attention`
+    /// ([`analysis_failure_actionable_sql`]); the summary below uses the same.
     async fn analysis_history(
         &self,
         query: &AnalysisHistoryQuery,
+        live_engines: Option<&LiveAnalysisEngines>,
     ) -> Result<AnalysisHistoryPage, StoreError>;
 
     /// Compact aggregate used by frequently-polled operator surfaces.
-    async fn analysis_status_summary(&self) -> Result<AnalysisStatusSummary, StoreError>;
+    async fn analysis_status_summary(
+        &self,
+        live_engines: Option<&LiveAnalysisEngines>,
+    ) -> Result<AnalysisStatusSummary, StoreError>;
 
     async fn analysis_file_labels(&self, limit: i64) -> Result<Vec<AnalysisFileLabel>, StoreError>;
 
