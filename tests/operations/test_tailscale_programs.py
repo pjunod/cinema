@@ -5,6 +5,7 @@ import io
 import json
 from pathlib import Path
 import re
+import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -25,6 +26,22 @@ def archive(path, names):
             info = tarfile.TarInfo(name)
             info.size = 2
             target.addfile(info, io.BytesIO(b"ok"))
+
+
+def originals(patch):
+    """The files a patch starts from, as far as its hunks show them."""
+    files, lines, line = {}, None, 0
+    for text in patch.splitlines():
+        if text.startswith("--- a/"):
+            lines, line = files.setdefault(text[6:].split("\t")[0], []), 0
+        elif text.startswith("@@"):
+            start = int(re.match(r"@@ -(\d+)", text)[1])
+            lines.extend(f"// line {n}" for n in range(line + 1, start))
+            line = start - 1
+        elif not text.startswith("+") and lines is not None:
+            lines.append(text[1:])
+            line += 1
+    return {name: "\n".join(content) + "\n" for name, content in files.items()}
 
 
 class TailscaleProgramsTest(unittest.TestCase):
@@ -59,6 +76,21 @@ class TailscaleProgramsTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 tool().fetch(source.as_uri(), "0" * 64, target)
             self.assertFalse(target.exists())
+
+    def test_the_wifi_patch_applies_exactly_or_stops_the_build(self):
+        patch = (ROOT / "deploy/packaging/tailscale-gvisor-wifi.patch").read_text()
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            for file, hunks in originals(patch).items():
+                (directory / file).parent.mkdir(parents=True, exist_ok=True)
+                (directory / file).write_text(hunks)
+            tool().patched(directory)
+            tcp = directory / "pkg/tcpip/transport/tcp"
+            self.assertIn("c.undoSpuriousRTO()", (tcp / "snd.go").read_text())
+            self.assertIn("cssRounds", (tcp / "cubic.go").read_text())
+            # A source the patch does not fit, here because it already has it.
+            with self.assertRaises(subprocess.CalledProcessError):
+                tool().patched(directory)
 
 
 if __name__ == "__main__":

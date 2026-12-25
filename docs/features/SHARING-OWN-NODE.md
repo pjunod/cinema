@@ -287,6 +287,25 @@ Cinema's data as well. The first version used a loopback SOCKS5 port instead. A
 trial on a Mac (2026-12-24) showed that any program could use that port, so it is
 gone, in Docker too.
 
+**Speed over Wi-Fi.** The node's own TCP (gVisor's) sent a shared film at a
+fraction of a Wi-Fi link's speed. Measured on 2026-12-25 from a MacBook Pro to a
+MacBook Air on one Wi-Fi network, one connection: 4-53 Mbit/s, where the host's
+Tailscale app reached 114-168. A 71 Mbit/s film stalled. Two causes:
+
+- Slow start ended at the first rise in delay of 4-16 ms. Wi-Fi delay varies by
+  far more, so the rate stopped growing almost at once.
+- A pause longer than the retransmission timeout cut the rate. gVisor saw that
+  the timeout was false, but only counted it.
+
+`deploy/packaging/tailscale-gvisor-wifi.patch` replaces the first with RFC 9406
+(HyStart++), which resumes when the delay falls back, and undoes the second as
+RFC 4015 describes. The same connection then ran at 68-305 Mbit/s and the film
+played through. On simulated steady links the typical rate was the same; about
+one 300 Mbit/s run in ten fell to 165. `TS_NETSTACK_ENABLE_RACK` made the real
+link slower. Only the macOS build carries the patch. The Linux packages and the
+Docker images use Tailscale's own programs, which have the same code, so a sender
+there is expected to be as slow towards a Wi-Fi viewer.
+
 **A child left behind.** Linux ends the child with its parent. macOS has no such
 rule, so before starting a node Cinema asks the control socket in its private
 directory which process answers, and ends it if it is a `tailscaled`.

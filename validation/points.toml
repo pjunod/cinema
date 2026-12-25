@@ -2151,6 +2151,7 @@ paths = [
   "crates/plurxd-media-core/src/ffmpeg_support.rs",
   "scripts/install-linux-source-runtime",
   "scripts/tailscale-programs",
+  "deploy/packaging/tailscale-gvisor-wifi.patch",
   "scripts/plurxd-variant",
   "scripts/bootstrap-formal-toolchain",
   "scripts/check-formal",

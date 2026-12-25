@@ -2,7 +2,9 @@
 """Get the tailscale and tailscaled programs that Cinema's packages carry.
 
 Linux takes Tailscale's own static build. Tailscale publishes no plain macOS
-programs, so macOS builds them from the same release's source with a pinned Go.
+programs, so macOS builds them from the same release's source with a pinned Go,
+and with deploy/packaging/tailscale-gvisor-wifi.patch: the release's own TCP
+sends at a fraction of a Wi-Fi link's speed (docs/features/SHARING-OWN-NODE.md).
 deploy/packaging/tailscale.json pins every input. The programs become Cinema's
 own sharing node (docs/features/SHARING-OWN-NODE.md).
 """
@@ -21,6 +23,8 @@ import urllib.request
 ROOT = Path(__file__).resolve().parents[1]
 PROGRAMS = ("tailscale", "tailscaled")
 LIMIT = 128 * 1024 * 1024
+GVISOR = "gvisor.dev/gvisor"
+PATCH = ROOT / "deploy/packaging/tailscale-gvisor-wifi.patch"
 
 
 def pins():
@@ -55,6 +59,12 @@ def linux(architecture, output, work):
     programs_from(archive, output)
 
 
+def patched(network):
+    """Apply Cinema's patch exactly, or stop: a new release may need a new patch."""
+    subprocess.run(["/usr/bin/patch", "-p1", "--fuzz=0", "--batch", "--forward", "-i", PATCH], cwd=network, check=True,
+                   timeout=60)
+
+
 def macos(output, work):
     pin = pins()
     archive = work / "go.tar.gz"
@@ -73,12 +83,20 @@ def macos(output, work):
                                       stdout=subprocess.PIPE, timeout=600).stdout)
     if facts.get("Sum") != pin["macos"]["module_sum"]:
         raise ValueError("the Tailscale source differs from its pinned checksum")
+    source, network = work / "tailscale", work / "gvisor"
+    # Go keeps its downloads read-only; copying only the contents drops that.
+    shutil.copytree(facts["Dir"], source, copy_function=shutil.copyfile)
+    # Go checks this download against the sums in Tailscale's own go.sum.
+    original = json.loads(subprocess.run([go, "mod", "download", "-json", GVISOR], cwd=source, env=env, check=True,
+                                         stdout=subprocess.PIPE, timeout=600).stdout)
+    shutil.copytree(original["Dir"], network, copy_function=shutil.copyfile)
+    patched(network)
+    subprocess.run([go, "mod", "edit", f"-replace={GVISOR}={network}"], cwd=source, env=env, check=True, timeout=60)
     # As in Tailscale's own build_dist.sh: without the stamps the programs
     # report themselves as a broken build.
     stamps = " ".join(f"-X tailscale.com/version.{name}={pin['version']}" for name in ("longStamp", "shortStamp"))
-    subprocess.run([go, "install", "-trimpath", f"-ldflags=-s -w {stamps}",
-                    *(f"tailscale.com/cmd/{name}@v{pin['version']}" for name in PROGRAMS)],
-                   cwd=work, env=env, check=True, timeout=1800)
+    subprocess.run([go, "install", "-trimpath", f"-ldflags=-s -w {stamps}", *(f"./cmd/{name}" for name in PROGRAMS)],
+                   cwd=source, env=env, check=True, timeout=1800)
     for name in PROGRAMS:
         shutil.copyfile(work / "path/bin" / name, output / name)
         (output / name).chmod(0o755)
@@ -103,6 +121,8 @@ def main():
         work.mkdir()
         stage.mkdir()
         linux(args.arch, stage, work) if args.platform == "linux" else macos(stage, work)
+        if args.platform == "macos":
+            shutil.copyfile(ROOT / "licenses/gvisor-Apache-2.0.txt", stage / "gvisor-Apache-2.0.txt")
         shutil.copyfile(ROOT / "licenses/tailscale-BSD-3-Clause.txt", stage / "tailscale-BSD-3-Clause.txt")
         os.mkdir(output)
         for item in stage.iterdir():

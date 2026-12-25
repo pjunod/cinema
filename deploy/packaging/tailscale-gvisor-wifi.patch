@@ -1,0 +1,233 @@
+--- a/pkg/tcpip/transport/tcp/cubic.go
++++ b/pkg/tcpip/transport/tcp/cubic.go
+@@ -11,6 +11,9 @@
+ // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ // See the License for the specific language governing permissions and
+ // limitations under the License.
++
++// Modified for Cinema: slow start follows RFC 9406 (HyStart++), and a spurious
++// timeout gives its slow start threshold back (RFC 4015).
+ 
+ package tcp
+ 
+@@ -46,9 +49,10 @@
+ 	// considering whether to exit the round due to increased RTT.
+ 	nRTTSample = 8
+ 
+-	// ackDelta is the maximum time between ACKs for them to be considered part
+-	// of the same ACK Train during HyStart
+-	ackDelta = 2 * time.Millisecond
++	// cssGrowthDivisor and cssRounds are CSS_GROWTH_DIVISOR and CSS_ROUNDS of
++	// RFC 9406 section 4.2.
++	cssGrowthDivisor = 4
++	cssRounds        = 5
+ )
+ 
+ // cubicState stores the variables related to TCP CUBIC congestion
+@@ -63,7 +67,45 @@
+ 	// RTO.
+ 	numCongestionEvents int
+ 
++	// cssBaseline is the round-trip time that a round must fall below for
++	// Conservative Slow Start to end as a false alarm; zero outside it.
++	cssBaseline time.Duration
++
++	// cssRound counts the rounds spent in Conservative Slow Start.
++	cssRound int
++
++	// cssAcked holds acknowledged packets not yet turned into window growth.
++	cssAcked int
++
++	// beforeRTO is the state to return to if the timeout proves spurious.
++	beforeRTO cubicBeforeRTO
++
+ 	s *sender
++}
++
++// cubicBeforeRTO is what HandleRTOExpired changes, other than SndCwnd.
++type cubicBeforeRTO struct {
++	valid               bool
++	ssthresh            int
++	wMax, wLastMax, k   float64
++	numCongestionEvents int
++}
++
++// undoSpuriousRTO restores the slow start threshold that a spurious timeout
++// lowered (RFC 4015 section 3.2). SndCwnd is left to grow back to it from the
++// acknowledgements that arrive, so that nothing is sent in one burst.
++//
++// +checklocks:c.s.ep.mu
++func (c *cubicState) undoSpuriousRTO() {
++	b := c.beforeRTO
++	if !b.valid {
++		return
++	}
++	c.beforeRTO = cubicBeforeRTO{}
++	c.s.Ssthresh = b.ssthresh
++	c.WMax, c.WLastMax, c.K = b.wMax, b.wLastMax, b.k
++	c.numCongestionEvents = b.numCongestionEvents
++	c.T = c.s.ep.stack.Clock().NowMonotonic()
+ }
+ 
+ // newCubicCC returns a partially initialized cubic state with the constants
+@@ -113,18 +155,9 @@
+ 	}
+ }
+ 
+-// updateHyStart tracks packet round-trip time (rtt) to find a safe threshold
+-// to exit slow start without triggering packet loss.  It updates the SSThresh
+-// when it does.
+-//
+-// Implementation of HyStart follows the algorithm from the Linux kernel, rather
+-// than RFC 9406 (https://www.rfc-editor.org/rfc/rfc9406.html). Briefly, the
+-// Linux kernel algorithm is based directly on the original HyStart paper
+-// (https://doi.org/10.1016/j.comnet.2011.01.014), and differs from the RFC in
+-// that two detection algorithms run in parallel ('ACK train' and 'Delay
+-// increase').  The RFC version includes only the latter algorithm and adds an
+-// intermediate phase called Conservative Slow Start, which is not implemented
+-// here.
++// updateHyStart implements RFC 9406. A rise in delay does not end slow
++// start by itself: it starts Conservative Slow Start, which ends slow start
++// after cssRounds rounds, or returns to it when the delay falls back.
+ //
+ // +checklocks:c.s.ep.mu
+ func (c *cubicState) updateHyStart(rtt time.Duration, ackTime tcpip.MonotonicTime) {
+@@ -132,39 +165,32 @@
+ 		// negative indicates unknown
+ 		return
+ 	}
+-	// Use the ACK's ingress time (ackTime) rather than the current clock for
+-	// HyStart's ACK-train timing. The ACK-train detector compares inter-ACK
+-	// spacing against ackDelta (2ms) and the round duration against LastRTT/2;
+-	// if ACKs are delayed and processed in a burst inside the stack (e.g.
+-	// queued while the application held the endpoint lock during a Write), the
+-	// processing clock would make distinct ACKs appear to arrive together,
+-	// distorting both comparisons and potentially exiting slow start early.
+-	now := ackTime
+ 	if c.EndSeq.LessThan(c.s.SndUna) {
+-		c.beginHyStartRound(now)
+-	}
+-	// ACK train
+-	if now.Sub(c.LastAck) < ackDelta && // ensures acks are part of the same "train"
+-		c.LastRTT < effectivelyInfinity {
+-		c.LastAck = now
+-		if thresh := c.LastRTT / 2; now.Sub(c.RoundStart) > thresh {
+-			c.s.Ssthresh = c.s.SndCwnd
+-		}
+-	}
+-
+-	// Delay increase
++		c.beginHyStartRound(ackTime)
++		if c.cssBaseline != 0 {
++			c.cssRound++
++			if c.cssRound >= cssRounds {
++				c.s.Ssthresh = c.s.SndCwnd
++				c.cssBaseline = 0
++				return
++			}
++		}
++	}
+ 	c.CurrRTT = min(c.CurrRTT, rtt)
+ 	c.SampleCount++
+-
+-	if c.SampleCount >= nRTTSample && c.LastRTT < effectivelyInfinity {
+-		// i.e. LastRTT/minRTTDivisor, but clamped to minRTTThresh & maxRTTThresh
+-		thresh := max(
+-			minRTTThresh,
+-			min(maxRTTThresh, c.LastRTT/minRTTDivisor),
+-		)
+-		if c.CurrRTT >= (c.LastRTT + thresh) {
+-			// Triggered HyStart safe exit threshold
+-			c.s.Ssthresh = c.s.SndCwnd
++	if c.SampleCount < nRTTSample {
++		return
++	}
++	if c.cssBaseline != 0 {
++		if c.CurrRTT < c.cssBaseline {
++			c.cssBaseline = 0
++		}
++		return
++	}
++	if c.LastRTT < effectivelyInfinity {
++		thresh := max(minRTTThresh, min(maxRTTThresh, c.LastRTT/minRTTDivisor))
++		if c.CurrRTT >= c.LastRTT+thresh {
++			c.cssBaseline, c.cssRound, c.cssAcked = c.CurrRTT, 0, 0
+ 		}
+ 	}
+ }
+@@ -215,6 +241,11 @@
+ 		c.updateHyStart(rtt, ackTime)
+ 	}
+ 	if c.s.SndCwnd < c.s.Ssthresh {
++		if c.cssBaseline != 0 {
++			c.cssAcked += packetsAcked
++			packetsAcked = c.cssAcked / cssGrowthDivisor
++			c.cssAcked %= cssGrowthDivisor
++		}
+ 		packetsAcked = c.updateSlowStart(packetsAcked)
+ 		if packetsAcked == 0 {
+ 			return
+@@ -278,6 +309,8 @@
+ //
+ // +checklocks:c.s.ep.mu
+ func (c *cubicState) HandleLossDetected() {
++	c.beforeRTO = cubicBeforeRTO{}
++
+ 	// See: https://tools.ietf.org/html/rfc8312#section-4.5
+ 	c.numCongestionEvents++
+ 	c.T = c.s.ep.stack.Clock().NowMonotonic()
+@@ -286,12 +319,25 @@
+ 
+ 	c.fastConvergence()
+ 	c.reduceSlowStartThreshold()
++	c.cssBaseline = 0
+ }
+ 
+ // HandleRTOExpired implements congestionContrl.HandleRTOExpired.
+ //
+ // +checklocks:c.s.ep.mu
+ func (c *cubicState) HandleRTOExpired() {
++	// A second timeout for the same data keeps the state from before the first.
++	if c.s.SndCwnd > 1 {
++		c.beforeRTO = cubicBeforeRTO{
++			valid:               true,
++			ssthresh:            max(c.s.Ssthresh, c.s.SndCwnd),
++			wMax:                c.WMax,
++			wLastMax:            c.WLastMax,
++			k:                   c.K,
++			numCongestionEvents: c.numCongestionEvents,
++		}
++	}
++
+ 	// See: https://tools.ietf.org/html/rfc8312#section-4.6
+ 	c.T = c.s.ep.stack.Clock().NowMonotonic()
+ 	c.numCongestionEvents = 0
+@@ -307,6 +353,7 @@
+ 	// RFC 5681, page 7, we must use 1 regardless of the value of the
+ 	// initial congestion window.
+ 	c.s.SndCwnd = 1
++	c.cssBaseline = 0
+ }
+ 
+ // fastConvergence implements the logic for Fast Convergence algorithm as
+--- a/pkg/tcpip/transport/tcp/snd.go
++++ b/pkg/tcpip/transport/tcp/snd.go
+@@ -11,6 +11,8 @@
+ // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ // See the License for the specific language governing permissions and
+ // limitations under the License.
++
++// Modified for Cinema: a spurious timeout is undone (RFC 4015).
+ 
+ package tcp
+ 
+@@ -1519,6 +1521,9 @@
+ 	// number of timeout recoveries.
+ 	if s.state == tcpip.RTORecovery {
+ 		s.ep.stack.Stats().TCP.SpuriousRTORecovery.Increment()
++		if c, ok := s.cc.(*cubicState); ok {
++			c.undoSpuriousRTO()
++		}
+ 	}
+ }
+ 
