@@ -722,7 +722,9 @@ async fn finished_direct_ranges_free_their_owner_slots_without_waiting_for_the_t
         let ticked = Arc::clone(&ticked);
         Box::new(move || ticked.notify_one())
     }));
-    ticked.notified().await;
+    tokio::time::timeout(Duration::from_secs(60), ticked.notified())
+        .await
+        .expect("the reap loop finishes its first pass");
 
     let open = || {
         manager.open_local_direct(
