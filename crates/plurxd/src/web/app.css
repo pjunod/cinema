@@ -68,6 +68,7 @@
        has to name the container it belongs to, or every later layout inherits
        a phone layout nobody designed for it. */
     header.top .logo{order:1;font-size:19px}
+    header.top .nodelabel{order:1;max-width:10ch}
     header.top .topctl{order:2;margin-left:auto;gap:6px}
     header.top nav{order:3;flex-basis:100%;min-width:0;max-width:100%;overflow-x:auto;justify-content:space-between;flex-wrap:nowrap;gap:2px}
     header.top nav a{flex:none;white-space:nowrap;text-align:center;padding:8px 6px}
@@ -84,6 +85,7 @@
   .card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:24px}
   .auth{width:100%;max-width:380px}
   .auth h1{margin:.2em 0 .1em}
+  .nodelabel{min-width:0;max-width:16ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted);font-size:12px}
   .versionstamp{color:var(--muted);font-size:11px;letter-spacing:.02em;text-align:center}
   .auth .versionstamp{margin-top:18px}
   main>.versionstamp{margin:34px 0 -42px}
@@ -2381,6 +2383,7 @@
     [data-layout=catalog] .px-side .px-n,
     [data-layout=catalog] .px-side .px-sec,
     [data-layout=catalog] .px-side .pname,
+    [data-layout=catalog] .px-side .nodelabel,
     [data-layout=catalog] .px-side .activity,
     [data-layout=catalog] .px-head .search{
       opacity:0;width:0;height:0;overflow:hidden;padding:0;margin:0;border:0;flex-basis:0}
@@ -2393,6 +2396,7 @@
     [data-layout=catalog] .px-side:hover .px-n,[data-layout=catalog] .px-side:focus-within .px-n,
     [data-layout=catalog] .px-side:hover .px-sec,[data-layout=catalog] .px-side:focus-within .px-sec,
     [data-layout=catalog] .px-side:hover .pname,[data-layout=catalog] .px-side:focus-within .pname,
+    [data-layout=catalog] .px-side:hover .nodelabel,[data-layout=catalog] .px-side:focus-within .nodelabel,
     [data-layout=catalog] .px-side:hover .activity,[data-layout=catalog] .px-side:focus-within .activity,
     [data-layout=catalog] .px-side:hover .search,[data-layout=catalog] .px-side:focus-within .search{
       opacity:1;width:auto;height:auto;flex-basis:auto;overflow:visible}
@@ -3219,6 +3223,7 @@
      the front. A layout that inherits half an order is a layout whose header
      rearranges itself at 640px for no reason anyone can see. */
   [data-layout=theater] .th-top .logo{font-size:16px; flex:0 0 auto; order:1}
+  [data-layout=theater] .th-top .nodelabel{order:1; max-width:8ch}
   [data-layout=theater] .th-nav{display:none}
   [data-layout=theater] .th-top .spacer{display:none}
   [data-layout=theater] .th-top .search{flex:1 1 auto; min-width:0; max-width:none; order:2}
@@ -4801,6 +4806,7 @@ i.p1{background:#6ea8fe}i.p2{background:#8b7cf6}i.p3{background:#2dd4bf}i.p4{bac
 /* The brand's wrapper only matters on the TV surface, where it takes the
    leading share of the row; elsewhere the brand is the bar's own item. */
 [data-layout=marquee] .mq-top-lead{display:contents}
+[data-layout=marquee] .mq-top .nodelabel{margin-right:auto}
 [data-layout=marquee] .mq-top .search{width:min(320px,40vw);min-height:36px;border:1px solid var(--line);border-radius:8px;background:var(--panel)}
 [data-layout=marquee] .mq-ctl{display:flex;align-items:center;gap:8px;flex:none}
 [data-layout=marquee] .mq-pop{position:relative;flex:none}
