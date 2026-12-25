@@ -73,6 +73,7 @@ def frc1(p):
 
 def synthetic_case(seed):
     rng = random.Random(seed)
+    unused = random.Random(f'{seed}/unused')
     bl = rng.choice([10, 10, 10, 8])
     el = rng.choice([10, 10, 10, 8])
     hdr = rng.choice([12, 12, 12, 10])
@@ -101,7 +102,10 @@ def synthetic_case(seed):
                 # samples inside 0..0xFFFF, so clipping does not hide them.
                 constant = int(rng.uniform(0.1, 0.9) * one) if not extreme else coefficient(1, True)
                 coef = [constant] + [coefficient(0.15, True) for _ in range(7 * order)]
-                pieces.append({'idc': 1, 'order': order, 'coef': coef + [0] * (22 - len(coef))})
+                # Coefficients past the order mean nothing, so half the vectors
+                # fill them: a composer that adds one must differ.
+                tail = [int(unused.uniform(-0.15, 0.15) * one) if seed % 2 else 0 for _ in range(22 - len(coef))]
+                pieces.append({'idc': 1, 'order': order, 'coef': coef + tail})
             else:
                 order = rng.randint(1, 2)
                 coef = [coefficient(0.3), int(rng.uniform(0.5, 1.5) * one) if not extreme else coefficient(1)]

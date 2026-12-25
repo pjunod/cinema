@@ -1,9 +1,9 @@
 # FEL reference composition — build plan
 
 **Status:** open. The composer is built, qualified and landed (#1900,
-#2021), and the packaged Linux player composes with it. **The server still
-requests the older `pq-bilinear` export**, so served FEL pictures are
-unchanged (section 12). · **Written:** 2026-11-23 · **Owner:** Codex ·
+#2021), and the packaged Linux player composes with it. The server requests
+it for every served FEL picture (section 12); each title is measured again
+before it is served that way. · **Written:** 2026-11-23 · **Owner:** Codex ·
 **Source baseline:** `bb2f165`
 
 Companion to [FEL-P81-RECONSTRUCTION.md](FEL-P81-RECONSTRUCTION.md) (the
@@ -345,18 +345,14 @@ as clause 5.4.3.3 does.
 pass set, shared like `dv_dm.h`, selected by the new identities
 `pq-ccm001-rgb48-v1` and `pq-ccm001-yuv420p10-v1`; the existing
 `pq-bilinear-*` identities are untouched (their output is byte-identical to
-the 5.2 build). The server still requests `pq-bilinear-*`, so nothing served
-switches composition until 5.5 requalifies on the new identity. Deploying
-the new helper bundle changes the backend digest used in the per-title
-FEL recipe. Playback uses the existing pending or fallback route until
-a matching verdict is available. Stage qualification before rollout.
+the 5.2 build). The server's move to the new identities is section 12.
 
 **Design.** Exact integers throughout, on the 4:2:0 grids:
 
-- For half-size EL and polynomial chroma, compute workgroups reuse
-  neighboring EL samples for Annex B's vertical and horizontal filters.
-  The separable passes cover MMR and devices without the needed storage
-  image or workgroup support.
+- For half-size EL, compute workgroups reuse neighboring EL samples for
+  Annex B's vertical and horizontal filters. The separable fragment passes
+  cover devices without the needed storage image or workgroup support. The
+  GPU control composes each picture both ways and fails if they differ.
 - A signed integer table maps polynomial BL codes and applies LINEAR_DZ
   with `vdr_in_max` on each possible filtered EL code. Identical composition
   parameters reuse the table. MMR retains the shader's exact 96-bit
@@ -433,6 +429,29 @@ substantially, and individual YUV420P10 increases ranged from 7.52% to
 10.72%. The full records are in effort `E-9D8E2CE6D2`. Phase 5.5 still
 owns requalification before deployment.
 
+**Films with MMR chroma (2026-12-23).** *Michael* has only polynomial
+pieces. A film with an MMR piece used four fragment passes for both planes
+instead of the tiled ones, and evaluated the MMR terms twice per pixel. The
+terms are now computed once, and both planes are always tiled where the GPU
+allows it. The integers are unchanged: of 200 seeded pictures, 188 equal the
+reference and 12 are refused by both, on an Apple and an Intel GPU. AMD and
+NVIDIA were not checked.
+
+*Twilight* (2008) on an Intel iGPU (`0x46a6`), VA-API decoding, 48 frames,
+`gpu_ready` to `rendered`, YUV420P10, 12 rotated runs, medians:
+
+| Composer | ms/frame |
+|---|---:|
+| Bilinear | 25.8 |
+| CCM 001, terms computed once | 35.8 |
+| CCM 001, also tiled | 28.2 |
+
+A 24 fps film allows 41.7 ms. Run by run, the tiled composer cost 19% more
+than bilinear, above the 10% limit that applies to the AMD worker. The host
+was compiling at the same time, which lowered its GPU clock: at 154 to 390 MHz
+every composer needed 42 to 111 ms, so a loaded host can miss real time with
+either one.
+
 **Also found.** libplacebo refuses a pass that binds one texture twice and
 says so only in its log, so a mapped P010 surface (Cb and Cr in one
 texture) would have composed garbage; the stage binds each texture once,
@@ -448,9 +467,8 @@ cannot bind. `pq-ccm001-*` admits by the first, because
 [`fel_compose.h`](../../tools/dv_processing/fel_compose.h) clamps as clause
 5.4.3.2 does. `pq-bilinear-*` keeps the second, because it has no clamp.
 The helper and `dv_map_metadata` (`DV_FEL_CLAMPED` / `DV_FEL_UNCLAMPED`)
-choose by identity. The server still requests `pq-bilinear-*`, and so does
-its Rust planner's admission (`DvFelMetadata`). Serving these titles waits
-for 5.5's move to the new identity.
+choose by identity. The server's planner admission (`DvFelMetadata`) follows
+the first predicate since 5.5's move (section 12).
 
 **Tests.** `test_nlq_clipping` runs five clamp-binding limits through the
 reference's NLQ_LINEAR_DZ for every 10-bit EL code. `pq-bilinear` refuses
@@ -499,25 +517,59 @@ among 5.3's local runs. The main-bound fast lane would have failed on it.
 
 ## 12. What is served, and what is left
 
-Checked in source on 2026-12-22 at `0f63206c6`.
-
 | Part | State |
 |---|---|
 | Helper | `pq-ccm001-*` is built and admits clamp-binding titles (#2021) |
 | Linux player | The packaged player composes with it (`E-6741B569E7`) |
+| 5.5 server switch | Every FEL render requests `pq-ccm001-*` (`E-8800CCED20`) |
 | 5.5 requalification | Four titles measured under both identities with no changed verdict; the F+ comparison was unchanged (`E-9D8E2CE6D2`) |
-| Server | `FelRecipeOutput::EXPORT` in `dv_fel_qualification.rs` is still `pq-bilinear-yuv420p10-v1`, and so are the held render and the gain measurement |
+| 5.5 served title | *Twilight* (2008) passed the complete serving test on an Intel iGPU, enhancement layer on every frame; no verdict flipped (`E-8800CCED20`) |
 
-The 5.5 measurements used a staged server change that moved the held render,
-the gain measurement and the qualification receipts to the new identity. #2021
-did not include it, it was never landed, and its source was not found when
-this was checked, so plan to write it again. Until it lands:
+**Served title and speed (2026-12-24).** Windows 0, 1, 2 and 360 of
+*Twilight* each carried the enhancement layer on all 48 frames. Window 1 is
+55.95 dB from the composed reference; the same frames without the enhancement
+layer are 30.6 dB from it. *Twilight* is still admitted and *Avatar: Fire and
+Ash* still refused.
 
-- served FEL pictures use the older bilinear composition;
-- a title whose clamp can bind is still refused.
+Render time on the same Intel iGPU (`0x46a6`) with `hevc_vaapi` running and no
+other load, 4K, 10 runs each, against the 41.7 ms a 24 fps film allows:
 
-**To finish:** move the served export and the planner's admission
-(`DvFelMetadata`) to `pq-ccm001-*` in one change. The identity is part of the
-per-title recipe, so stored verdicts need measuring again. Playback uses the
-pending or fallback route for a title until it has a matching verdict, so
-stage the qualification before the rollout.
+| Composer | Median ms/frame | Range |
+|---|---:|---:|
+| Bilinear | 28.8 | 26.7–32.2 |
+| CCM 001 | 38.8 | 36.5–41.6 |
+
+It keeps up, with about 7% to spare. A busy host does not: with CI jobs sharing
+the chip's 32 W, windows from either composer took longer than they play. A
+window that misses its deadline is not served composed. Not measured: AMD and
+NVIDIA.
+
+**What moved.** `FelRecipeOutput::EXPORT` (served and measured picture), the
+gain measurement's reference render, the held render, the allowed renderer
+arguments and `DvFelMetadata`, which now applies `nlq_clip_is_bounded`'s field
+bounds and so admits a `vdr_in_max` that binds. A base-layer-plus-RPU picture
+composes nothing, so it keeps `pq-bilinear-*`, its bytes and its stored output.
+
+**What keeps the two apart.**
+
+- `FEL_RECONSTRUCTION_VERSION` is v4, so no verdict measured on the bilinear
+  picture answers for the new one, and the stale-title pass lists every FEL
+  title. The export name alone would not do that: the pass lists by the
+  reconstruction version.
+- The composition is part of an FEL output's target digest, so output composed
+  the old way is not reused.
+- Every served frame's receipt must name `ccm001-integer-v1`. A frame composed
+  any other way fails the window.
+
+**Rollout.** Each title's native recipe is measured once more per encoder
+class, in about two minutes, by the stale-title pass or when it is played.
+Other output sizes, and rates below the admitted one, are measured when next
+played. Until then the title plays the plain conversion. Old verdicts stay
+beside the new ones, up to eight per title (the oldest go first), so upgrade
+one node of each encoder class first and let its pass finish: the other nodes
+keep serving on their old verdicts, and find the new ones when they are
+upgraded.
+
+**Independent of this.** F+ curve fits and M7 results do not use the identity
+and are not repeated. Both still require a clamp that cannot bind, so a
+clamp-binding title gets the FEL route without them.

@@ -382,6 +382,18 @@ impl<'a> PublicationStore<'a> {
         })
     }
 
+    /// Record a title's logo. Not under the lease: the statement compares the
+    /// TMDB id the logo was fetched for, which already refuses a stale answer
+    /// (see [`crate::store::title_logos`]).
+    pub async fn put_title_logo(
+        &self,
+        title: &crate::store::title_logos::TitleLogoCandidate,
+        outcome: &crate::store::title_logos::TitleLogoOutcome,
+        now: i64,
+    ) -> Result<bool, StoreError> {
+        self.store.put_title_logo(title, outcome, now).await
+    }
+
     pub async fn put_setting(&self, key: &str, value: &str) -> Result<(), StoreError> {
         if self.fence.is_none() {
             return self.store.put_setting(key, value).await;

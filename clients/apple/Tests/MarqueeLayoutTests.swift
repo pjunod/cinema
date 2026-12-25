@@ -117,6 +117,14 @@ final class MarqueeLayoutTests: XCTestCase {
     }
 
     func testDetailFirstScreenHoldsEveryPrimaryControl() throws {
+        // The room kept for a logo must not push anything off the screen.
+        for logo in [nil, "/api/v1/images/never-arrives.png"] {
+            try assertDetailFirstScreen(logo: logo)
+        }
+    }
+
+    private func assertDetailFirstScreen(logo: String?) throws {
+        frames.values = [:]
         let episodes = items("landscape", count: 8, progress: true)
         let view = FocusHarness { focus in
             AnyView(
@@ -124,6 +132,7 @@ final class MarqueeLayoutTests: XCTestCase {
                     MarqueeTVDetailLayout(
                         eyebrow: "Harbor Lights",
                         title: "The Crossing of the Long Night Ferry",
+                        logo: logo,
                         metadata: "Season 2, Episode 4 · 2024 · 52m",
                         pills: ["4K", "Dolby Vision", "Dolby Atmos 7.1"],
                         synopsis: String(repeating: "A harbour pilot returns to the port town she left twenty years ago and finds the night ferry still running. ", count: 4),

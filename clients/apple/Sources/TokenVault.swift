@@ -16,10 +16,13 @@ protocol TokenStoring {
 struct TokenVault: TokenStoring {
     let service: String
     let account: String
+    /// Set only for a record an extension of this app also reads.
+    let accessGroup: String?
 
-    init(service: String = "tv.plurx.app.session", account: String = "bearer-token") {
+    init(service: String = "tv.plurx.app.session", account: String = "bearer-token", accessGroup: String? = nil) {
         self.service = service
         self.account = account
+        self.accessGroup = accessGroup
     }
 
     func read() -> String? {
@@ -55,10 +58,12 @@ struct TokenVault: TokenStoring {
     }
 
     private var baseQuery: [String: Any] {
-        [
+        var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
         ]
+        if let accessGroup { query[kSecAttrAccessGroup as String] = accessGroup }
+        return query
     }
 }
