@@ -70,6 +70,28 @@ async fn original_application_lease_waits_for_last_actor_snapshot_before_same_ro
         .expect("actual original actor reply");
     let last_alias = snapshot.clone();
     let mut selector = control.original_actor_join();
+    // The actor and its control handles own the role's client partition, so
+    // its close is refused and nothing is refunded until all of them are gone.
+    assert!(
+        owner.prepare_cancel(deadline).await.is_err(),
+        "a live client partition permitted cancellation"
+    );
+    assert_eq!(
+        runtime.accounting().expect("refused cancellation").used,
+        held
+    );
+    drop(registration);
+    drop(control);
+    selector
+        .join(deadline)
+        .await
+        .expect("original run frame finishes despite escaped snapshot aliases");
+    // As in the production close: drain the partitions, then cancel. The
+    // snapshots hold the application lease but no partition slot.
+    output
+        .wait_allocations_release(deadline)
+        .await
+        .expect("joined actor returned its original partitions");
     // prepare_cancel generates the original positive no-entry proof. Neither
     // the snapshot, timeout nor this fixture can manufacture that receipt.
     let mut original_ticket = owner
@@ -78,12 +100,6 @@ async fn original_application_lease_waits_for_last_actor_snapshot_before_same_ro
         .expect("original no-entry native cancellation receipt");
     drop(output);
     drop(owner);
-    drop(registration);
-    drop(control);
-    selector
-        .join(deadline)
-        .await
-        .expect("original run frame finishes despite escaped snapshot aliases");
     drop(selector);
     drop(snapshot);
     assert_eq!(
@@ -197,18 +213,26 @@ impl OriginalActorFixture {
         } = self;
         let deadline = Instant::now() + Duration::from_secs(90);
         let mut selector = control.original_actor_join();
-        // Only the actual never-entered owner can create this positive ticket.
-        let mut ticket = owner
-            .prepare_cancel(deadline)
-            .await
-            .expect("original no-entry cancellation");
-        drop(owner);
         drop(registration);
         drop(control);
         selector
             .join(deadline)
             .await
             .expect("same original actor joined");
+        // As in the production close: the role's client partition must drain
+        // before the role can be cancelled.
+        let output = owner.output();
+        output
+            .wait_allocations_release(deadline)
+            .await
+            .expect("joined actor returned its original partitions");
+        drop(output);
+        // Only the actual never-entered owner can create this positive ticket.
+        let mut ticket = owner
+            .prepare_cancel(deadline)
+            .await
+            .expect("original no-entry cancellation");
+        drop(owner);
         drop(selector);
         ticket
             .finish_retirement(deadline)
@@ -376,6 +400,9 @@ async fn selected_end_uses_measured_original_partition_without_preparation_conte
 
     // Exactly the measured peak: the End fits with no preparation context.
     let fixture = original_actor_fixture().await;
+    // A new exchange has its own deadline: the one above ran out while this
+    // fixture was built.
+    let deadline = crate::media_sessions::unix_ms() + 4_000;
     let projection = fixture
         .control
         .preparation_requirement_before(
