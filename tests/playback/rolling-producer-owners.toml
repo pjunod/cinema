@@ -5308,6 +5308,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # before staging. A timeout stages as before; it owns no task, timer task, retry or process.
 # Viewer AI subtitle quick wins (#2721): worker.rs extracts the existing loop wait into idle(), whose new wake test adds a test-only deadline (+1); subtitle_translation_tests.rs +1 test-only 5 ms sleep in the cue-lease reuse test. No production timer, task or process: http/subtitle_translation_tests.rs 1 -> 2, subtitle_translation_app/worker.rs 1 -> 2.
 # Remux beside a yielding finite trial (Linux): test-only bounds and short polls around awaited futures; none outlives its test.
+# Cinema follow-ups: +1 test-only: http/tests.rs lets a title prepare request
+# age 2 ms before joining it. Awaited in the test body; owns no task or process.
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 8
 "crates/plurx-core/src/process/bounded/pause.rs" = 18
@@ -5521,7 +5523,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/subtitle_translation_tests.rs" = 2
 "crates/plurxd-http/src/http/system.rs" = 1
 "crates/plurxd-http/src/http/system/tests.rs" = 2
-"crates/plurxd-http/src/http/tests.rs" = 42
+"crates/plurxd-http/src/http/tests.rs" = 43
 "crates/plurxd-http/src/http/tests/public_copy_wire.rs" = 6
 "crates/plurxd-http/src/http/transcode_copies.rs" = 4
 "crates/plurxd-http/src/https/admin.rs" = 3
