@@ -896,7 +896,10 @@ impl RetainedVodArtifact {
             return Err(io::ErrorKind::InvalidData.into());
         }
         let mut hash = Sha256::new();
-        let mut buffer = [0_u8; 65_536];
+        // On the heap: an array here would sit inside this future and inside
+        // every future that awaits it, and each of those is copied onto the
+        // stack of the frame that polls it.
+        let mut buffer = vec![0_u8; 65_536];
         let mut read_bytes = 0_u64;
         loop {
             let read = file.read(&mut buffer).await?;
@@ -3275,6 +3278,19 @@ mod tests {
         post_attachment_output_facts_fixture,
     };
     use super::*;
+
+    /// `repair_exact` is awaited beneath every segment and playlist answer.
+    /// With its 64 KiB read buffer inline, each of those futures was over
+    /// 70 KB, and the HLS playlist path alone put 1.3 MB of poll frames on an
+    /// unoptimized build's stack.
+    #[test]
+    fn repair_exact_keeps_its_read_buffer_out_of_its_future() {
+        fn future_size<A, B, C, D, E, F, Fut>(_: impl FnOnce(A, B, C, D, E, F) -> Fut) -> usize {
+            std::mem::size_of::<Fut>()
+        }
+        let size = future_size(RetainedVodArtifact::repair_exact);
+        assert!(size < 16 * 1024, "repair_exact future is {size} bytes");
+    }
 
     #[tokio::test]
     async fn encoded_candidate_reuses_completed_output_with_resolved_claim_audio() {

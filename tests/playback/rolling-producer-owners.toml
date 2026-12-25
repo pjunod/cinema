@@ -5001,6 +5001,10 @@ pattern = "\\.spawn(?:_blocking|_local)?\\s*\\("
 # Settings UI batch (#2259): +1 test-only remux stand-in child in stream/tests.rs,
 # kill_on_drop and handed to the process owner under test, which reaps it.
 # Remux beside a yielding finite trial (Linux): the reap test's `sleep` stand-in, killed and reaped by the remux owner under test.
+# +1 test-only in transcode/tests/source_actor.rs: `source_control_ack_refused_without_slot`
+# runs its fixture on a std thread with an explicit 2 MiB stack, so that
+# RUST_MIN_STACK cannot hide a fixture that outgrew the default. The test joins
+# the thread; it starts no process and owns no producer.
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 1
 "crates/plurx-core/src/process/bounded/pause.rs" = 1
@@ -5080,7 +5084,7 @@ pattern = "\\.spawn(?:_blocking|_local)?\\s*\\("
 "crates/plurxd-media-core/src/transcode/tests/chunk_06.rs" = 1
 "crates/plurxd-media-core/src/transcode/tests/chunk_07.rs" = 2
 "crates/plurxd-media-core/src/transcode/tests/chunk_09.rs" = 2
-"crates/plurxd-media-core/src/transcode/tests/source_actor.rs" = 1
+"crates/plurxd-media-core/src/transcode/tests/source_actor.rs" = 2
 "crates/plurxd-media-core/src/vod/copy_preparation.rs" = 1
 "crates/plurxd-media-core/src/vod/tests/chunk_02.rs" = 5
 "crates/plurxd-media-core/src/vod/tests/chunk_03.rs" = 11
@@ -8278,6 +8282,10 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 # Maintenance Run-now fixtures; each child is kill_on_drop and reaped by its test.
 # Remux beside a yielding finite trial (Linux): the same stand-in, and in-process HTTP response reads.
 # Copied-audio clock (#2653): the test's mkfifo `.status()` launch.
+# +1 test-only in transcode/tests/source_actor.rs: `source_control_ack_refused_without_slot`
+# runs its fixture on a std thread with an explicit 2 MiB stack, so that
+# RUST_MIN_STACK cannot hide a fixture that outgrew the default. The test joins
+# the thread; it starts no process and owns no producer.
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 2
 "crates/plurx-core/src/process/bounded/pause.rs" = 1
@@ -8539,7 +8547,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-media-core/src/transcode/tests/chunk_06.rs" = 2
 "crates/plurxd-media-core/src/transcode/tests/chunk_07.rs" = 3
 "crates/plurxd-media-core/src/transcode/tests/chunk_09.rs" = 2
-"crates/plurxd-media-core/src/transcode/tests/source_actor.rs" = 7
+"crates/plurxd-media-core/src/transcode/tests/source_actor.rs" = 8
 "crates/plurxd-media-core/src/vod/background_artifact.rs" = 1
 "crates/plurxd-media-core/src/vod/copied_audio_tests.rs" = 1
 "crates/plurxd-media-core/src/vod/copy_preparation.rs" = 1
