@@ -271,6 +271,27 @@ async fn a_film_that_took_a_lost_ones_place_is_never_replaced() {
     assert_eq!(conversion.lost().await, []);
 }
 
+/// An NFS client can keep a film at a path that its user has moved away. What
+/// it does learn is that the film was changed, and that ends the rest.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_film_that_was_moved_ends_the_rest_of_the_one_it_hides() {
+    let conversion = VerifiedDvConversion::staged_and_lost().await;
+    std::fs::write(&conversion.file.path, b"the user's new film").expect("new film");
+    let mut lost = conversion_record(conversion.file.id);
+    lost.source_path = conversion.file.path.to_str().expect("path").to_owned();
+    let before = crate::job_manager::lost_dv_revision(&lost).await;
+    assert_eq!(crate::job_manager::lost_dv_revision(&lost).await, before);
+    let aside = conversion.media.path().join("moved.mkv");
+    // The clock of file times can stand still for some milliseconds.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    std::fs::rename(&conversion.file.path, &aside).expect("moved");
+    std::fs::rename(&aside, &conversion.file.path).expect("as an old answer has it");
+    let after = crate::job_manager::lost_dv_revision(&lost).await;
+    assert!(after.1, "a film is still seen");
+    assert_ne!(after, before);
+}
+
 /// A node that woke up late took the converted film from the path as well.
 /// The path is the original's: the row that wanted the other one is gone.
 #[cfg(unix)]

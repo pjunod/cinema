@@ -14394,6 +14394,21 @@ async fn seen_dv_film(path: &Path) -> Option<String> {
     ))
 }
 
+/// When a film, or one of its names, was last changed.
+async fn dv_film_changed_at(path: &Path) -> Option<(i64, i64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let film = tokio::fs::metadata(path).await.ok()?;
+        Some((film.ctime(), film.ctime_nsec()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
 /// A film's working directory.
 fn dv_working_directory(film: &Path, file_id: i64) -> PathBuf {
     let name = film.file_name().unwrap_or_default().to_string_lossy();
@@ -14435,13 +14450,15 @@ fn lost_dv_row(lost: &plurx_core::store::DvLostConversion) -> DvRow {
 
 /// All that a look at it depends on, but not what the last one said, and
 /// whether a film is at its path. A path that is free again and a folder that
-/// is mounted again end its rest.
-async fn lost_dv_revision(lost: &plurx_core::store::DvLostConversion) -> (String, bool) {
+/// is mounted again end its rest. So does a move of the film: an NFSv3 client
+/// can have a film at a path for good that its user has moved away, but it does
+/// ask again when the film itself was last changed, which a move sets.
+pub(crate) async fn lost_dv_revision(lost: &plurx_core::store::DvLostConversion) -> (String, bool) {
     let path = Path::new(&lost.source_path);
     let film = seen_dv_film(path).await;
     let has_film = film.is_some();
     let seen = match film {
-        Some(film) => film,
+        Some(film) => format!("{film} {:?}", dv_film_changed_at(path).await),
         None => {
             let folder = path.parent().unwrap_or(path);
             let scratch = dv_working_directory(path, lost.file_id);
