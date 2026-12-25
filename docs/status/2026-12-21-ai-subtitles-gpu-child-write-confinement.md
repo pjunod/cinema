@@ -1,0 +1,1 @@
+- **2026-12-21 · GPU speech child write confinement:** Claude. Built, awaiting review; not yet run through the daemon. [Plan §9](../features/AI-SUBTITLES-ACCELERATION-PLAN.md).

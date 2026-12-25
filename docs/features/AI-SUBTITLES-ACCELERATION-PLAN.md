@@ -3,7 +3,8 @@
 **Status:** Metal and Vulkan variants and their selection are built (§9);
 review, merge and a daemon run are pending. The built engines have been
 measured on two Intel iGPUs and one Apple GPU (§7.3–§7.5), none of them
-through the daemon. · **Effort:** E-26E588CD7F
+through the daemon; on one of the Intel hosts the Linux write confinement was
+also run (§9). · **Effort:** E-26E588CD7F
 Extends [AI-SUBTITLES-PLAN.md](AI-SUBTITLES-PLAN.md) §3.4 ("GPU: a Vulkan
 variant of the engine … used only where its self-test passes on that node")
 and stays inside [PROGRESSIVE-SUBTITLE-TRANSLATION-PLAN.md](PROGRESSIVE-SUBTITLE-TRANSLATION-PLAN.md).
@@ -479,7 +480,7 @@ needs to expose the device. Captions on standard output, the run without a
 file limit and the shader cache were checked on Iris Xe through a harness
 (§7.5).
 
-**Done, unverified on hardware:**
+**Write confinement on Linux:**
 
 - The Linux Vulkan child's filesystem writes are confined with Landlock
   (`confine_writes`, in
@@ -504,10 +505,36 @@ file limit and the shader cache were checked on Iris Xe through a harness
   seccomp profile, the node has no GPU engine and readiness says
   `gpu_write_confinement_unavailable`. A rule or restriction that fails in the
   child fails the spawn. There is no unconfined GPU run.
-- The kernel tests are Linux-only and have not been run, and no Vulkan driver
-  has run under these rules.
+- The launcher registers child priority again after the restriction. Its
+  write of `oom_score_adj` is refused with `EACCES` and skipped without a log
+  line; the registration made before the restriction, with the same background
+  values, has already taken effect.
+- **Measured 2026-12-24**, on one Intel UHD 630 host (lab7), model `small`, the
+  11 s self-test recording, at `e56512c12b` before its rebase. The product's
+  verification, window, whole-file and language-detection calls ran from a
+  test harness in the runtime image; the daemon was not started. Receipt not
+  committed.
+  - Kernel 7.3, Landlock ABI 11.
+  - All six Vulkan children made the Landlock calls before `execve`. After it
+    they wrote only in the shader cache (58 files, 2.6 MB), apart from the
+    render node opened read-write and the inherited output pipe.
+  - Warm window, median of 10: 5892 ms confined, 5895 ms unconfined.
+  - Through the same seal, a shell's writes outside the list (create,
+    overwrite, append, truncate, unlink, mkdir, `/dev/shm`) were refused with
+    `EACCES`; the unconfined control allowed them.
+  - With Landlock forced unavailable by a seccomp filter on the test process,
+    there was no GPU engine, readiness said
+    `gpu_write_confinement_unavailable` and only the CPU engine ran.
+  - `write_tests` passed 3/3 and `recognizer_child` 5/5, the latter only after
+    its refused redirect was made non-fatal under dash. The form committed
+    here was checked with dash on macOS, not rerun on Linux.
+- Not measured: a run through the daemon, a kernel below ABI 3, AMD, NVIDIA
+  and other models.
 
 **Open:**
 
+- Landlock bounds where the Vulkan child writes, not how much: inside the
+  shader cache, `MESA_SHADER_CACHE_MAX_SIZE` binds only a driver that honours
+  it.
 - A child that goes over the caption cap is not killed early: the pipe is
   drained to the end of the run and the result refused then.
