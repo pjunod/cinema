@@ -16109,6 +16109,7 @@ const OUTSIDE_STORE_BOOTSTRAP: &[&str] = &[
     "cluster_membership_meta",
     "cluster_node_activity_keys",
     "cluster_node_capabilities",
+    "cluster_node_client_origin",
     "cluster_node_heartbeat_intents",
     "cluster_node_hostnames",
     "cluster_node_http",

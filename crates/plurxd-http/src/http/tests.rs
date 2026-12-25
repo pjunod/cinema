@@ -12127,7 +12127,11 @@ async fn the_ingress_list_is_for_signed_in_viewers_and_nobody_else() {
         StatusCode::OK,
         "an ordinary viewer's player needs this list: {body}"
     );
-    assert!(body["node_urls"].is_array(), "{body}");
+    assert_eq!(
+        body,
+        json!({ "node_urls": [], "nodes": [] }),
+        "a standalone node has no other way in to offer"
+    );
 
     let (status, _) = call(&app, get("/api/v1/cluster/ingress", Some(&admin))).await;
     assert_eq!(status, StatusCode::OK);

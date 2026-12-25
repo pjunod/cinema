@@ -185,7 +185,7 @@ impl Control {
                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
                     .ok().and_then(|duration| i64::try_from(duration.as_secs()).ok())
                     .ok_or_else(|| SaveError::Invalid("HTTPS requires a valid system clock.".into()))?;
-                Identity::load(&effective, &control.config.storage.data_dir, now, false)
+                Identity::load_for_host(&effective, &control.config.cluster.advertise_host, &control.config.storage.data_dir, now, false)
                     .map_err(|_| SaveError::Invalid("HTTPS identity validation failed. Check local paths, key match, validity and permissions; managed SAN changes require explicit replacement while stopped.".into()))?;
             }
             let outcome = publish(&envelope, &control.config.storage.data_dir)

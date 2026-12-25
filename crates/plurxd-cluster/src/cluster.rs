@@ -103,9 +103,11 @@ mod operations {
     //! Request-specific ownership and admission ordering stays with its current
     //! caller until the complete operation migration is qualified.
 
+    use std::collections::BTreeMap;
     use std::sync::Arc;
     use std::time::Duration;
 
+    use super::Purpose;
     use crate::serving_fence::{OwnedWorkInventory, PlannedOutageFenceToken, RestartDrainStatus};
     use plurx_core::cluster::clock::ClusterClockGuard;
     #[cfg(feature = "cluster")]
@@ -251,12 +253,75 @@ mod operations {
                 unavailable)
         }
 
-        /// Signed-in client failover uses the original artwork endpoint rule,
-        /// with its caller's separate output bound. This is a routing hint,
-        /// never mutation or peer-authentication authority.
-        pub async fn ingress_targets(&self) -> Result<Vec<String>, MembershipError> {
-            self.cluster.artwork().targets().await
+        /// Where a signed-in client can reach this cluster: this node first
+        /// when it is a voter, so its caller's output bound never drops it,
+        /// then the other voters of [`Purpose::ClientIngress`]. A standalone
+        /// node answers none. This node's own standing and origin are in
+        /// process, so an unreadable roster costs only the other voters. This
+        /// is a routing hint, never mutation or peer-authentication authority.
+        pub async fn ingress_targets(&self) -> Vec<IngressNode> {
+            let voter = self.cluster.role().standing == super::Standing::Voter;
+            let own = by_backend!(&self.cluster.backend,
+                raft(raft) => raft.membership.client_origin(),
+                local(_) => None)
+            .filter(|_| voter)
+            .map(|url| (url, self.cluster.own_hostname()));
+            let peers = self
+                .cluster
+                .directory()
+                .targets(Purpose::ClientIngress)
+                .await;
+            if own.is_none() && peers.as_ref().is_ok_and(Vec::is_empty) {
+                return Vec::new();
+            }
+            // A name only decorates an origin; without one its host stands in.
+            let names = self.cluster.node_names().await.unwrap_or_default();
+            ingress_nodes(own, peers, &names)
         }
+    }
+
+    /// One origin a household client can use, and the name to show for it.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct IngressNode {
+        pub url: String,
+        /// The node's short host name, or the origin's host when it has none.
+        /// Never a node id.
+        pub label: String,
+    }
+
+    /// `own` first, then `peers` in roster order. An origin two nodes share (a
+    /// common proxy) is listed once: a client could not tell them apart. A
+    /// failed roster read is logged and leaves `own` alone.
+    pub(super) fn ingress_nodes(
+        own: Option<(String, Option<String>)>,
+        peers: Result<Vec<ActivityPeer>, MembershipError>,
+        names: &BTreeMap<String, String>,
+    ) -> Vec<IngressNode> {
+        let peers = peers.unwrap_or_else(|error| {
+            tracing::warn!(
+                code = error.code(),
+                "cluster roster is unreadable; clients are told only about this node"
+            );
+            Vec::new()
+        });
+        let peers = peers.into_iter().filter_map(|peer| {
+            let label = names.get(&peer.node_id).cloned();
+            peer.http_base.map(|url| (url, label))
+        });
+        let mut nodes = Vec::<IngressNode>::new();
+        for (url, label) in own.into_iter().chain(peers) {
+            if nodes.iter().any(|node| node.url == url) {
+                continue;
+            }
+            let label = label
+                .or_else(|| {
+                    let origin = reqwest::Url::parse(&url).ok()?;
+                    origin.host_str().map(str::to_owned)
+                })
+                .unwrap_or_else(|| url.clone());
+            nodes.push(IngressNode { url, label });
+        }
+        nodes
     }
 
     /// Clock authority also exists during startup, before the full application.
@@ -733,7 +798,7 @@ mod operations {
         }
     }
 }
-pub use operations::{ClockOperations, Operations, RevocationOperations};
+pub use operations::{ClockOperations, IngressNode, Operations, RevocationOperations};
 
 /// Pre-AppState clock authority shares the original manager's guard identity.
 #[cfg(feature = "cluster")]
@@ -2153,6 +2218,9 @@ pub enum Purpose {
     Operations,
     /// Reachable artwork recovery endpoints, without voter or readiness filtering.
     Artwork,
+    /// The other voters a household client can go to: seen recently, and
+    /// publishing a client origin, which is what each peer's `http_base` holds.
+    ClientIngress,
 }
 
 /// A failed roster read. Displays exactly as the membership error it wraps,
@@ -2293,6 +2361,7 @@ impl Peers {
             Purpose::MediaWorkers => snapshot.media_workers(now, true).map_err(ClusterError)?,
             Purpose::Operations => snapshot.operations(now).map_err(ClusterError)?,
             Purpose::Artwork => snapshot.artwork(now),
+            Purpose::ClientIngress => snapshot.client_ingress(now),
         };
         Ok(Self { list })
     }
@@ -2417,6 +2486,7 @@ pub mod roster_fixture {
             last_seen_at: seen,
             role: Some(role.to_owned()),
             http_base: base.then(|| format!("http://node-{raft_id}.invalid")),
+            client_origin: base.then(|| format!("https://node-{raft_id}.invalid:32443")),
             bounded_read_ready: ready,
             observed_at: Some(NOW - 1_000),
         }
@@ -2491,6 +2561,59 @@ mod tests {
             ["node-2", "node-5", "node-6"],
             "artwork includes a noncommitted endpoint, without stale or missing endpoints"
         );
+        let ingress = Peers::of(&snapshot, Purpose::ClientIngress, NOW).expect("ingress");
+        assert_eq!(
+            ids(&ingress),
+            ["node-2"],
+            "client ingress: committed voters only, without stale or unpublished ones"
+        );
+        assert_eq!(
+            ingress.all()[0].http_base.as_deref(),
+            Some("https://node-2.invalid:32443"),
+            "a client is given the client origin, not the peer endpoint"
+        );
+    }
+
+    #[test]
+    fn ingress_nodes_put_this_node_first_and_never_show_a_node_id() {
+        let origin = |id: u64| format!("https://media{id}.lan:32443");
+        let voter = |id: u64| ActivityPeer {
+            node_id: format!("node-{id}"),
+            raft_id: id,
+            http_base: Some(origin(id)),
+            reachable: true,
+        };
+        let names = std::collections::BTreeMap::from([("node-1".to_owned(), "lab1".to_owned())]);
+        let listed = |own, peers| {
+            operations::ingress_nodes(own, peers, &names)
+                .into_iter()
+                .map(|node| (node.url, node.label))
+                .collect::<Vec<_>>()
+        };
+        let own = Some((origin(3), Some("lab3".to_owned())));
+        assert_eq!(
+            listed(own.clone(), Ok(vec![voter(1), voter(2), voter(3)])),
+            [
+                (origin(3), "lab3".to_owned()),
+                (origin(1), "lab1".to_owned()),
+                (origin(2), "media2.lan".to_owned()),
+            ],
+            "self first, a missing name falls back to the host, a repeated origin is listed once"
+        );
+        assert_eq!(
+            listed(None, Ok(vec![voter(1)])),
+            [(origin(1), "lab1".to_owned())]
+        );
+        assert_eq!(
+            listed(Some((origin(3), None)), Ok(Vec::new())),
+            [(origin(3), "media3.lan".to_owned())]
+        );
+        assert_eq!(
+            listed(own, Err(MembershipError::Unavailable)),
+            [(origin(3), "lab3".to_owned())],
+            "an unreadable roster never hides the answering voter"
+        );
+        assert!(listed(None, Err(MembershipError::Unavailable)).is_empty());
     }
 
     /// `Voters` carries the voter facts of the same snapshot.
@@ -4748,12 +4871,15 @@ mod local_backend_tests {
             Purpose::MediaWorkers,
             Purpose::Operations,
             Purpose::Artwork,
+            Purpose::ClientIngress,
         ] {
             assert_eq!(
                 local.peers(purpose).await.expect("local peers").all(),
                 raft.peers(purpose).await.expect("unreplicated peers").all()
             );
         }
+        assert!(local.operations().ingress_targets().await.is_empty());
+        assert!(raft.operations().ingress_targets().await.is_empty());
         assert_eq!(
             code(local.operation_targets().await),
             code(raft.operation_targets().await)
