@@ -3735,3 +3735,59 @@ async fn a_missing_tool_is_named_before_queue_work_can_start() {
         .expect("reason")
         .contains("dovi_tool"));
 }
+
+/// The original of a deleted film cannot be moved. It is read in full once,
+/// however often its move is tried.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_lost_film_that_cannot_be_moved_is_read_only_once() {
+    let root = crate::test_tempdir().expect("library");
+    let source = root.path().join("movie.mkv");
+    std::fs::write(&source, b"profile seven").expect("source");
+    let file = media_file(source.clone());
+    let paths = ConversionPaths::for_file(&file).expect("paths");
+    prepare_fresh_directory(&paths, &file)
+        .await
+        .expect("scratch");
+    bind_test_replacement(&paths, &file, b"profile eight", true).await;
+    std::fs::rename(&source, &paths.staged_original).expect("staged");
+    let library = [root.path().to_path_buf()];
+    let settle = |away: Option<AwayOriginal>| {
+        let (source, library) = (&source, &library);
+        async move {
+            reset_hash_passes();
+            let lost = LostConversion {
+                file_id: file.id,
+                source_path: source,
+                library_paths: library,
+                is_live: false,
+                has_guard: false,
+                away: away.as_ref(),
+            };
+            let loss = CancellationToken::new();
+            let settled = settle_lost_conversion(&lost, "another node", &loss).await;
+            (settled, hash_roles().len())
+        }
+    };
+    let refused = RefusedExclusiveRenames::below(root.path());
+    let (settled, hashes) = settle(None).await;
+    let away = settled.expect_err("refused").away;
+    assert!(away.is_some(), "it is known to be the film");
+    assert_eq!(hashes, 1);
+    let (settled, hashes) = settle(away.clone()).await;
+    assert_eq!(settled.expect_err("refused").away, away);
+    assert_eq!(hashes, 0);
+
+    // What is known of one file says nothing of another.
+    std::fs::rename(&paths.staged_original, root.path().join("held")).expect("held");
+    std::fs::write(&paths.staged_original, b"another film!").expect("another");
+    let (settled, hashes) = settle(away.clone()).await;
+    assert_eq!(settled.expect_err("another film").away, None);
+    assert_eq!(hashes, 1);
+    std::fs::rename(root.path().join("held"), &paths.staged_original).expect("the film");
+
+    drop(refused);
+    settle(away).await.0.expect("settled");
+    assert_eq!(std::fs::read(&source).expect("back"), b"profile seven");
+    assert!(!paths.directory.exists());
+}

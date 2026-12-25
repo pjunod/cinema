@@ -4856,11 +4856,16 @@ impl VerifiedDvConversion {
 
     /// A queued film whose file is gone: its row fails once it is looked at.
     async fn missing_film(&self, library: i64, folder: &std::path::Path) -> i64 {
+        self.missing_film_at(library, &folder.join("other.mkv"))
+            .await
+    }
+
+    async fn missing_film_at(&self, library: i64, path: &std::path::Path) -> i64 {
         let file = self
             .store
             .upsert_file(
                 Self::item(self.store.as_ref(), library, "Other").await,
-                folder.join("other.mkv").to_str().expect("path"),
+                path.to_str().expect("path"),
                 9,
                 9,
                 &ProbeResult {

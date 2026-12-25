@@ -3904,7 +3904,8 @@ library's mode, the `keep_original` and `parallel` settings, `progress`
 (`eligible`, `queued`, `running`, `verified`, `committed`, `failed`),
 `progress_by_library`, `recovery_guards`, and `lost_conversions`: the `path`
 and `reason` of at most 64 unfinished conversions whose film was deleted from
-the library and whose files could not be settled. Progress and guards are read in
+the library and whose files could not be settled. `lost_conversions_truncated`
+says that there are more. Progress and guards are read in
 one join so the counts and the page come from a coherent snapshot, and
 `orphans_truncated` makes a large orphan set visible as a count even when the
 page is capped at 256.

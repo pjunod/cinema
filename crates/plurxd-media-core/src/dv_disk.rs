@@ -32,7 +32,7 @@ use exclusive_rename::{return_rehearsed_replacement, undo_placement, Publication
 use link_move::{find_original_only_aside, original_last_seen};
 #[cfg(unix)]
 pub use link_move::{finish_interrupted_move, original_only_aside};
-pub use lost::{settle_lost_conversion, LostConversion};
+pub use lost::{settle_lost_conversion, AwayOriginal, LostConversion, NotSettled};
 use names::Names;
 pub use verified::{
     held_original, keep_verified_original, replaced_after_rollback, replacement_is_lost,

@@ -3328,11 +3328,13 @@ impl JobManager {
             self.dv_disk_visits
                 .keep_listed(asked, &page.iter().map(lost_dv_row).collect());
             for lost in page {
-                // A rest never keeps a film away.
-                if !self
-                    .dv_disk_visits
-                    .rests(&lost_dv_row(&lost), &lost_dv_revision(&lost))
-                    || seen_dv_film(Path::new(&lost.source_path)).await.is_none()
+                // Its revision has what is on the disk, but it costs a look
+                // there, so only a row that was looked at needs it.
+                let row = lost_dv_row(&lost);
+                if !self.dv_disk_visits.knows(&row)
+                    || !self
+                        .dv_disk_visits
+                        .rests(&row, &lost_dv_revision(&lost).await.0)
                 {
                     due.push(lost);
                 }
@@ -3415,16 +3417,11 @@ impl JobManager {
         let settled = async {
             // Another node may have settled it, or a conversion have begun,
             // before this one had the lease.
-            let Some(lost) = self
-                .store
-                .dv_lost_conversions((file_id, ""), ROWS_OF_ONE_LOST_FILE, false)
-                .await?
-                .into_iter()
-                .find(|now| now.file_id == file_id && now.source_path == lost.source_path)
-            else {
+            let Some(lost) = lost_dv_conversion(self.store.as_ref(), lost).await? else {
                 return Ok(());
             };
             let row = lost_dv_row(&lost);
+            let away = self.dv_disk_visits.away(&row);
             let left = crate::dv_disk::settle_lost_conversion(
                 &crate::dv_disk::LostConversion {
                     file_id,
@@ -3432,6 +3429,7 @@ impl JobManager {
                     library_paths: &lost.library_paths,
                     is_live: lost.is_live,
                     has_guard: lost.has_guard,
+                    away: away.as_ref(),
                 },
                 self.coordinator.node_id(),
                 &loss,
@@ -3441,19 +3439,26 @@ impl JobManager {
                 // Without its lease this node proved nothing.
                 return Ok(());
             }
-            let Err(why) = left else {
+            let Err(crate::dv_disk::NotSettled { why, away }) = left else {
                 publisher
                     .settle_dv_lost_conversion(file_id, &lost.source_path, None)
                     .await?;
                 self.dv_disk_visits.forget(&row);
                 return Ok(());
             };
-            let is_news = self.dv_disk_visits.got_nowhere(
-                row,
-                lost_dv_revision(&lost),
-                LEFTOVER_REST,
-                &why,
-            );
+            let (revision, has_film) = lost_dv_revision(&lost).await;
+            let longest = match (&away, has_film) {
+                // The film is there and has only to be moved.
+                (Some(_), _) => Duration::ZERO,
+                (None, true) => LEFTOVER_REST,
+                (None, false) => CONVERSION_REST,
+            };
+            let is_news = self
+                .dv_disk_visits
+                .got_nowhere(row.clone(), revision, longest, &why);
+            if let Some(away) = away {
+                self.dv_disk_visits.is_away(&row, away);
+            }
             if is_news && !lost.is_live {
                 tracing::warn!(file_id, path = %lost.source_path, %why, "the unfinished Dolby Vision conversion of a deleted film is not settled yet");
                 // Only then: nodes may see different troubles.
@@ -14292,19 +14297,75 @@ async fn seen_dv_film(path: &Path) -> Option<String> {
     ))
 }
 
-/// More than the paths that one file id can have records of.
-const ROWS_OF_ONE_LOST_FILE: i64 = plurx_core::store::DV_LOST_CONVERSION_READ_MAX;
+/// A film's working directory.
+fn dv_working_directory(film: &Path, file_id: i64) -> PathBuf {
+    let name = film.file_name().unwrap_or_default().to_string_lossy();
+    film.with_file_name(format!(".{name}.plurx-dv-{file_id}"))
+}
+
+/// The record as it is now.
+pub(crate) async fn lost_dv_conversion(
+    store: &dyn Store,
+    lost: &plurx_core::store::DvLostConversion,
+) -> Result<Option<plurx_core::store::DvLostConversion>, StoreError> {
+    const ROWS: i64 = 8;
+
+    let key = (lost.file_id, lost.source_path.as_str());
+    // A little before it, as a page begins after its cursor.
+    let mut after = lost.source_path.clone();
+    after.pop();
+    loop {
+        let page = store
+            .dv_lost_conversions((lost.file_id, &after), ROWS, false)
+            .await?;
+        let is_last = (page.len() as i64) < ROWS;
+        for now in page {
+            match (now.file_id, now.source_path.as_str()).cmp(&key) {
+                std::cmp::Ordering::Less => after = now.source_path,
+                std::cmp::Ordering::Equal => return Ok(Some(now)),
+                std::cmp::Ordering::Greater => return Ok(None),
+            }
+        }
+        if is_last {
+            return Ok(None);
+        }
+    }
+}
 
 fn lost_dv_row(lost: &plurx_core::store::DvLostConversion) -> DvRow {
     DvRow::Lost(lost.file_id, lost.source_path.clone())
 }
 
-/// All that a look at it depends on, but not what the last one said.
-fn lost_dv_revision(lost: &plurx_core::store::DvLostConversion) -> String {
-    format!(
-        "{:?} {} {}",
+/// All that a look at it depends on, but not what the last one said, and
+/// whether a film is at its path. A path that is free again and a folder that
+/// is mounted again end its rest.
+async fn lost_dv_revision(lost: &plurx_core::store::DvLostConversion) -> (String, bool) {
+    let path = Path::new(&lost.source_path);
+    let film = seen_dv_film(path).await;
+    let has_film = film.is_some();
+    let seen = match film {
+        Some(film) => film,
+        None => {
+            let folder = path.parent().unwrap_or(path);
+            let scratch = dv_working_directory(path, lost.file_id);
+            format!(
+                "{:?} {:?}",
+                tokio::fs::metadata(folder)
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| error.kind()),
+                tokio::fs::metadata(scratch)
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| error.kind()),
+            )
+        }
+    };
+    let revision = format!(
+        "{:?} {} {} {seen}",
         lost.library_paths, lost.is_live, lost.has_guard
-    )
+    );
+    (revision, has_film)
 }
 
 /// Whether a committed film is not at its path, and may be in the working
@@ -14314,8 +14375,7 @@ async fn committed_dv_film_is_away(cleanup: &plurx_core::store::DvCommittedClean
     if seen_dv_film(film).await.is_some() {
         return false;
     }
-    let name = film.file_name().unwrap_or_default().to_string_lossy();
-    let scratch = film.with_file_name(format!(".{name}.plurx-dv-{}", cleanup.file_id));
+    let scratch = dv_working_directory(film, cleanup.file_id);
     !matches!(tokio::fs::metadata(scratch).await,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound)
 }

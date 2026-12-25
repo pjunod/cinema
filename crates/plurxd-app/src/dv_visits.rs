@@ -9,8 +9,9 @@ use std::time::{Duration, Instant};
 const LOOKS_WITHOUT_REST: u32 = 3;
 const FIRST_REST: Duration = Duration::from_secs(2 * 60);
 
-/// The longest rest of a conversion that has not ended. Its film is in place:
-/// one that is not is tried in every pass.
+/// The longest rest of a conversion that has not ended, and of a lost one whose
+/// film is not at its path and not known to be elsewhere. A film that is known
+/// to be away is tried in every pass.
 pub(super) const CONVERSION_REST: Duration = Duration::from_secs(60 * 60);
 /// The longest rest where only files that nobody needs are left.
 pub(super) const LEFTOVER_REST: Duration = Duration::from_secs(24 * 60 * 60);
@@ -31,6 +32,8 @@ struct Visits {
     /// `None` is for good.
     until: Option<Instant>,
     said: Option<String>,
+    /// The film of a lost row, if it is known and only its move failed.
+    away: Option<crate::dv_disk::AwayOriginal>,
 }
 
 /// Losing this costs one look at each row, and a few until one that cannot
@@ -77,6 +80,7 @@ impl DvVisits {
             looks: 0,
             until: None,
             said: None,
+            away: None,
         };
         self.with(|rows| rows.insert(row, done));
     }
@@ -92,7 +96,9 @@ impl DvVisits {
         self.with(|rows| {
             let before = rows.remove(&row).filter(|row| row.revision == revision);
             let looks = before.as_ref().map_or(1, |row| row.looks.saturating_add(1));
-            let is_news = before.is_none_or(|row| row.said.as_deref() != Some(why));
+            let is_news = before
+                .as_ref()
+                .is_none_or(|row| row.said.as_deref() != Some(why));
             let rest = looks.checked_sub(LOOKS_WITHOUT_REST).map(|doublings| {
                 let factor = 2_u32.saturating_pow(doublings);
                 FIRST_REST.saturating_mul(factor).min(longest)
@@ -102,10 +108,25 @@ impl DvVisits {
                 looks,
                 until: Some(Instant::now() + rest.unwrap_or_default()),
                 said: Some(why.to_owned()),
+                away: before.and_then(|row| row.away),
             };
             rows.insert(row, visits);
             is_news
         })
+    }
+
+    /// What a look learned of a film that is away, so that the next one need
+    /// not read all of it again.
+    pub(super) fn is_away(&self, row: &DvRow, original: crate::dv_disk::AwayOriginal) {
+        self.with(|rows| {
+            if let Some(visits) = rows.get_mut(row) {
+                visits.away = Some(original);
+            }
+        });
+    }
+
+    pub(super) fn away(&self, row: &DvRow) -> Option<crate::dv_disk::AwayOriginal> {
+        self.with(|rows| rows.get(row)?.away.clone())
     }
 
     pub(super) fn forget(&self, row: &DvRow) {

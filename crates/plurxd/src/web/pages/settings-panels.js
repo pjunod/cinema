@@ -375,7 +375,7 @@ function dvOrphanRowsHtml(dv){
   const lost=Array.isArray(dv&&dv.lost_conversions)?dv.lost_conversions:[];
   if(!orphaned&&!lost.length) return "";
   const lostHtml=lost.length?`<div class="mt-boxhead"><b>Conversions of removed films</b><span>These films left the library before their conversion ended, and their files could not be put right yet.</span></div>
-    <table class="mt-checks"><colgroup><col style="width:40%"><col style="width:60%"></colgroup><thead><tr><th>Film</th><th>Reason</th></tr></thead><tbody>${lost.map(film=>`<tr><td><code>${esc(film.path||"unknown")}</code></td><td>${esc(film.reason||"unknown")}</td></tr>`).join("")}</tbody></table>`:"";
+    <table class="mt-checks"><colgroup><col style="width:40%"><col style="width:60%"></colgroup><thead><tr><th>Film</th><th>Reason</th></tr></thead><tbody>${lost.map(film=>`<tr><td><code>${esc(film.path||"unknown")}</code></td><td>${esc(film.reason||"unknown")}</td></tr>`).join("")}</tbody></table>${dv.lost_conversions_truncated?`<div class="mt-boxnote">Showing the first ${lost.length}. There are more.</div>`:""}`:"";
   const rows=orphans.map(guard=>`<tr><td>${esc(guard.state||"unknown")}</td><td><code>${esc(guard.source_path||"unknown")}</code></td><td><code>${esc(guard.recovery_path||"unknown")}</code></td><td><code>${esc(guard.guard_id||"unknown")}</code></td></tr>`).join("");
   const missing=orphans.length||!orphaned?"":`<div class="mt-boxnote bad">${orphaned} orphaned, but this bounded snapshot returned no records.</div>`;
   const truncated=guards.orphans_truncated?`<div class="mt-boxnote">Showing ${orphans.length} of ${orphaned} orphaned records.</div>`:"";

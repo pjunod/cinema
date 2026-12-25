@@ -305,6 +305,104 @@ async fn only_the_recorded_film_is_put_back() {
     assert!(trouble.contains("source.p7.original"), "{trouble}");
 }
 
+/// A film that is known and has only to be moved is tried in every pass; one
+/// that is not known has nothing to gain from being read again each minute.
+#[cfg(unix)]
+#[tokio::test]
+async fn only_a_known_film_that_is_away_is_tried_without_a_rest() {
+    let conversion = VerifiedDvConversion::staged_and_lost().await;
+    let refused = crate::dv_disk::RefusedExclusiveRenames::below(conversion.media.path());
+    for _ in 0..6 {
+        conversion.pass().await;
+    }
+    assert_eq!(conversion.film(), None);
+    drop(refused);
+    conversion.pass().await;
+    conversion.assert_is_back("known");
+
+    let conversion = VerifiedDvConversion::staged_and_lost().await;
+    let staged = conversion.scratch().join("source.p7.original");
+    let mut damaged = conversion.original.clone();
+    damaged[0] ^= 1;
+    std::fs::write(&staged, &damaged).expect("damaged");
+    for _ in 0..3 {
+        conversion.pass().await;
+    }
+    std::fs::write(&staged, &conversion.original).expect("repaired");
+    conversion.pass().await;
+    assert_eq!(conversion.film(), None, "it rests");
+    conversion.an_hour_passes();
+    conversion.pass().await;
+    conversion.assert_is_back("after the rest");
+}
+
+/// File ids are reused, so one can have more records than a page has rows.
+#[tokio::test]
+async fn a_film_is_found_among_many_records_of_its_file_id() {
+    let conversion = VerifiedDvConversion::staged_and_lost().await;
+    let media = crate::test_tempdir().expect("media");
+    let library = conversion
+        .store
+        .create_library(&NewLibrary {
+            name: "Others".into(),
+            kind: LibraryKind::Movies,
+            paths: vec![media.path().to_path_buf()],
+            anime: false,
+        })
+        .await
+        .expect("library")
+        .id;
+    conversion
+        .store
+        .set_library_dv_conversion_mode(library, DvConversionMode::Manual)
+        .await
+        .expect("mode");
+    // Their paths are before the film's and differ only in its last letter, or
+    // are after it.
+    let film = conversion.file.path.to_str().expect("path");
+    let stem = film.strip_suffix('v').expect("suffix");
+    let others = (0..70)
+        .map(|n| format!("{stem}a{n}"))
+        .chain([format!("{film}0")]);
+    for other in others {
+        let file = conversion
+            .missing_film_at(library, std::path::Path::new(&other))
+            .await;
+        assert_eq!(file, conversion.file.id, "exercise the reuse");
+        assert_eq!(
+            conversion.store.delete_files(&[file]).await.expect("gone"),
+            1
+        );
+    }
+    let read = |path: String| {
+        let store = Arc::clone(&conversion.store);
+        let mut wanted = conversion_record(conversion.file.id);
+        wanted.source_path = path;
+        async move {
+            crate::job_manager::lost_dv_conversion(store.as_ref(), &wanted)
+                .await
+                .expect("read")
+                .map(|lost| lost.source_path)
+        }
+    };
+    assert_eq!(read(film.to_owned()).await.as_deref(), Some(film));
+    assert_eq!(read(format!("{stem}a7")).await, Some(format!("{stem}a7")));
+    assert_eq!(read(format!("{stem}b")).await, None);
+    assert_eq!(read(format!("{film}00")).await, None);
+}
+
+fn conversion_record(file_id: i64) -> plurx_core::store::DvLostConversion {
+    plurx_core::store::DvLostConversion {
+        file_id,
+        source_path: String::new(),
+        library_id: None,
+        library_paths: Vec::new(),
+        problem: None,
+        is_live: false,
+        has_guard: false,
+    }
+}
+
 /// The database was restored with other paths after the film was staged.
 #[tokio::test]
 async fn a_film_is_put_back_under_its_new_mount() {
@@ -480,6 +578,7 @@ async fn the_record_of_a_film_whose_folder_is_gone_ends() {
         library_paths: std::slice::from_ref(&root),
         is_live: false,
         has_guard: false,
+        away: None,
     };
     let none = CancellationToken::new();
     crate::dv_disk::settle_lost_conversion(&lost(1), "node", &none)
@@ -494,7 +593,7 @@ async fn the_record_of_a_film_whose_folder_is_gone_ends() {
     let error = crate::dv_disk::settle_lost_conversion(&lost(1), "node", &none)
         .await
         .expect_err("an empty folder in a library that has films");
-    assert!(error.contains("Film is empty"), "{error}");
+    assert!(error.why.contains("Film is empty"), "{error:?}");
     std::fs::remove_dir(root.join("Film")).expect("gone");
     std::fs::write(root.join("second.mkv"), b"another film").expect("second film");
     crate::dv_disk::settle_lost_conversion(&lost(1), "node", &none)
@@ -512,11 +611,13 @@ impl VerifiedDvConversion {
                 library_paths: &[self.media.path().to_path_buf()],
                 is_live: false,
                 has_guard: false,
+                away: None,
             },
             "another node",
             loss,
         )
         .await
+        .map_err(|left| left.why)
     }
 
     async fn settle_only(&self) {

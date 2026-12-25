@@ -310,6 +310,9 @@ test("a removed film's conversion that cannot be settled is listed with its reas
   assert.match(lost, /<code>\/media\/&lt;a&gt;\.mkv<\/code><\/td><td>\/media is empty<\/td>/);
   assert.doesNotMatch(lost, /Orphaned recovery records/);
   assert.doesNotMatch(lost, /0 orphaned, but/);
+  assert.doesNotMatch(lost, /There are more/);
+  dv.lost_conversions_truncated = true;
+  assert.match(panel.maintenanceBody(SETTINGS, dv, READINESS, INFO), /Showing the first 1\. There are more\./);
 });
 
 test("links that land on Maintenance still find their row", () => {
