@@ -8056,6 +8056,8 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 9
 "crates/plurx-core/src/process/bounded/pause.rs" = 1
+# Landlock write rules: two test-only /bin/sh children, each joined by output().
+"crates/plurx-core/src/process/contained_launch/sandbox.rs" = 2
 # Test only: one `sleep` that an ignored cgroup test starts, kills and reaps.
 "crates/plurx-core/src/process/containment/linux.rs" = 1
 # Test-only: the isolated re-exec, an owned shell, a running sleep and the shell that leaves an orphan.
@@ -8164,7 +8166,8 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 "crates/plurxd-media-core/src/source_probe/m7_title.rs" = 1
 "crates/plurxd-media-core/src/source_probe/m7_title/publication.rs" = 1
 "crates/plurxd-media-core/src/source_probe/title_work_tests.rs" = 2
-"crates/plurxd-media-core/src/subtitle_models/recognizer_child.rs" = 1
+# The second is the confined Vulkan child test, run through the bounded launcher and awaited.
+"crates/plurxd-media-core/src/subtitle_models/recognizer_child.rs" = 2
 "crates/plurxd-media-core/src/subtitle_ranges.rs" = 2
 "crates/plurxd-media-core/src/subtitle_ride_along.rs" = 2
 "crates/plurxd-media-core/src/subtitle_ride_along/testing.rs" = 1
@@ -8278,6 +8281,8 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 # Native-root PDEATHSIG fix: launch_prepared forks via run_on_owner (OwnerFork::spawn);
 # the delegated linger test adds one launching thread, two timers and a try_wait.
 "crates/plurx-core/src/process/contained_launch.rs" = 4
+# Landlock write rules: two test-only /bin/sh children, each joined by output().
+"crates/plurx-core/src/process/contained_launch/sandbox.rs" = 2
 # Test only: one `sleep` that an ignored cgroup test starts, kills and reaps.
 "crates/plurx-core/src/process/containment/linux.rs" = 1
 # Test-only: the same four short-lived children, each waited by its test.

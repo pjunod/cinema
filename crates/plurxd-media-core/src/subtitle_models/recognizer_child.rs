@@ -108,8 +108,12 @@ fn confine_vulkan_child(
     command: &mut tokio::process::Command,
     shader_cache: Option<&Path>,
 ) -> std::io::Result<()> {
-    // The launcher registers priority after this hook, when the child could no
-    // longer write its own oom_score_adj. Registering it twice is harmless.
+    // Registered here, ahead of the restriction, because afterwards the child
+    // cannot open its own oom_score_adj for writing. The launcher registers it
+    // again; that open is refused with EACCES and skipped without a report,
+    // and its nice and I/O calls repeat these values. This holds while every
+    // recognizer run is background work: a launcher class that differed could
+    // not take effect on nice or oom_score_adj.
     plurx_core::process::priority::apply(command, plurx_core::process::ChildClass::Background);
     let nodes = render_nodes(Path::new("/dev/dri"))?;
     let mut files = vec![Path::new("/dev/null")];
@@ -249,7 +253,7 @@ mod tests {
         command.args([
             "-c",
             "echo a > \"$C/pipeline\" && echo cached\n\
-             : 2>/dev/null > \"$O\" || echo refused\n\
+             true 2>/dev/null > \"$O\" || echo refused\n\
              /bin/cat /proc/self/oom_score_adj",
         ]);
         seal_gpu_child(&mut command, RecognizerDevice::Vulkan, Some(&cache)).expect("sealed");

@@ -56,7 +56,9 @@ const MAKE_DIR: u64 = 1 << 7;
 const MAKE_REG: u64 = 1 << 8;
 const TRUNCATE: u64 = 1 << 14;
 /// `WRITE_FILE` and every right from `REMOVE_DIR` (bit 4) through `TRUNCATE`:
-/// all that creates, changes, moves or removes a filesystem object.
+/// all Landlock has for writing, creating, moving, truncating or removing a
+/// filesystem object. It has none for mode, owner, timestamps or extended
+/// attributes.
 const HANDLED_WRITES: u64 = WRITE_FILE | (((TRUNCATE << 1) - 1) & !(REMOVE_DIR - 1));
 /// Regular files and subdirectories; no links, sockets, FIFOs or devices, and
 /// no move between directories.
@@ -84,8 +86,9 @@ pub fn write_confinement_available() -> io::Result<()> {
     require_write_abi(available_abi())
 }
 
-/// Confine every filesystem write of the child, and of what it starts, to the
-/// trees under `directories` and the existing `files`. There is no unconfined
+/// Confine the writes of the child, and of what it starts, to the trees under
+/// `directories` and the existing `files`: file contents and directory entries,
+/// not metadata such as mode or timestamps. There is no unconfined
 /// form: a kernel that cannot enforce it refuses here, and a rule or
 /// restriction that fails in the child fails the spawn.
 ///
