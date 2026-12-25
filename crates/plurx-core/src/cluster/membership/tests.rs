@@ -2657,6 +2657,19 @@ async fn aged_committed_learner_clock_response_fixture() {
     let mut identity = selected.identity.clone();
     identity.node_id.clone_from(&learner_id);
     identity.raft_id = token.raft_id;
+    // The state a voter's upgrade starts from when its release adds a
+    // membership table: no node has committed it, and observation, which may
+    // not install it, runs first. On 2026-12-25 that stopped two of three
+    // production voters.
+    leader
+        .client
+        .execute(
+            "membership_test_fixture",
+            "DROP TABLE cluster_node_client_origin",
+            params!(),
+        )
+        .await
+        .expect("cluster schema of the previous release");
     let learner = Box::pin(MembershipManager::clock_observation(
         learner_client.clone(),
         selected.replication_monitor(),
@@ -2681,6 +2694,18 @@ async fn aged_committed_learner_clock_response_fixture() {
     ))
     .await
     .expect("actual committed learner observation manager");
+    assert_eq!(
+        learner
+            .cluster_missing_membership_schema()
+            .await
+            .expect("committed schema"),
+        1,
+        "observation installs nothing"
+    );
+    learner
+        .clock_peers()
+        .await
+        .expect("the clock roster reads no table of the new release");
     let applied = learner_client
         .local_db_raft_metrics()
         .expect("actual local watch")
