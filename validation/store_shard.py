@@ -368,7 +368,7 @@ def run_shard(
                     completed_names.add(name)
                     last_completion = now
             exit_code = process.wait()
-            crashes.finish(exit_code < 0, f"Store shard {shard_index}")
+            crashes.finish({-exit_code} if exit_code < 0 else (), f"Store shard {shard_index}")
 
         receipt["completed"] = completed_records
         receipt["exit_code"] = exit_code

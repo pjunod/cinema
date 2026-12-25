@@ -35,7 +35,18 @@ it has a crash to read.
 | `validation.fanout.executor` | fan-out VMs; the text is in the container's log in S3 |
 
 Some tests crash a child on purpose. Their cores are deleted too, and are
-reported only when a test program in the same run also died.
+reported only when a test program in the same run also died. A core whose
+signal is not the one that killed the test says so in its heading.
+
+The kernel names every core `core` in the program's working directory, which is
+the crate's. A later crash in the same crate therefore replaces an earlier
+core, so a crash can be left with only a deliberate child's core, or with none.
+
+These runs of test programs are not wrapped yet: `make ci-rust-gate`, the
+workspace continuation, doctests, the merge-base rerun of failures, and the
+cluster, uncapped and nightly checks.
+
+Reading cores, gdb's installation included, gets five minutes per job.
 
 It never changes a result. A crash still fails the test, and nothing is run
 again. If there is nothing to show, `no-core.txt` in the artifact says why. The

@@ -134,7 +134,7 @@ def run_target(binary: str) -> None:
         status = error.returncode
         raise
     finally:
-        crashes.finish(status < 0, target)
+        crashes.finish({-status} if status < 0 else (), target)
     index = sorted(plan["targets"].values()).index(target)
     with (OUTPUT / f"passed-{index}").open("x") as marker:
         marker.write(target)

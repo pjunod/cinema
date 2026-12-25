@@ -1,9 +1,9 @@
 """Keep a native backtrace when a test program dies by a signal.
 
 A test program that dies by SIGSEGV leaves one line in the job's log and
-nothing that says where it died. The three runners of compiled test programs
-(`rust_units shard`, `workspace_rust_partitions`, `store_shard run`) wrap their
-run in `CrashEvidence`: it raises the core-dump limit the programs inherit and,
+nothing that says where it died. The runners of compiled test programs
+(`rust_units shard`, `workspace_rust_partitions`, `store_shard run`, the fan-out
+executor) wrap their run in `CrashEvidence`: it raises the core-dump limit the programs inherit and,
 when one of them was killed by a signal, turns every core into text with gdb
 and the test program's own symbols. The text goes into the job's log and into
 `DIRECTORY`, which the job uploads.
@@ -29,8 +29,9 @@ CORE_PATTERN = Path("/proc/sys/kernel/core_pattern")
 MAX_REPORTS = 6
 MAX_REPORT_BYTES = 2 << 20
 MAX_LOG_LINES = 400
-GDB_SECONDS = 300
-INSTALL_SECONDS = 240
+# For one runner's whole life, gdb's installation included: the job still has
+# its receipt to write after this, inside its own time limit.
+BUDGET_SECONDS = 300
 SKIPPED_DIRECTORIES = {".git", "target", "node_modules"}
 
 ELF_HEADER = struct.Struct("<16sHHIQQQIHHHHHH")
@@ -107,14 +108,23 @@ def core_name(pattern, uses_pid=False):
 
 
 def aborted_tests(report):
-    """Tests that nextest's JUnit report says a signal ended, a timeout's own kill aside."""
+    """{test: signal} for the tests that nextest's JUnit report says a signal ended.
+
+    The type decides ("test abort", or "test abort (leaked handles)"): a plain
+    failure's message holds the panic's file and test name, which may well say
+    "signal". The signal is None when the message does not give its number.
+    """
     try:
         cases = ET.parse(report).getroot().iter("testcase")
-        return [f"{case.get('classname')} {case.get('name')}" for case in cases
-                for failure in case.iter("failure")
-                if failure.get("type") == "test abort" or "signal" in (failure.get("message") or "")]
+        found = {}
+        for case in cases:
+            for failure in case.iter("failure"):
+                if (failure.get("type") or "").startswith("test abort"):
+                    number = re.search(r"\bsignal (\d+)", failure.get("message") or "")
+                    found[f"{case.get('classname')} {case.get('name')}"] = int(number[1]) if number else None
+        return found
     except (OSError, ET.ParseError):
-        return []
+        return {}
 
 
 class CrashEvidence:
@@ -126,6 +136,8 @@ class CrashEvidence:
         # A file's time comes from the kernel's coarse clock, which can read slightly early.
         self.started = time.time() - 1
         self.pattern = None
+        self.reports = 0
+        self.budget = BUDGET_SECONDS
         try:
             import resource
 
@@ -171,20 +183,28 @@ class CrashEvidence:
         roots = [self.checkout, *(Path(root) for root in [os.environ.get("CARGO_TARGET_DIR")] if root)]
         return executable is not None and any(Path(executable).is_relative_to(root) for root in roots)
 
-    def finish(self, crashed, label):
-        """Report the run's cores if a test program `crashed`, and delete them either way."""
+    def finish(self, signals, label):
+        """Report the run's cores if `signals` killed test programs, and delete them either way.
+
+        `signals` holds the numbers of those signals, None for an unknown one;
+        it is empty when no test program was killed.
+        """
+        started = time.monotonic()
         try:
             cores = self.cores()
             try:
-                if crashed:
-                    self.report(cores, label)
+                if signals:
+                    self.report(cores, set(signals), label, started + self.budget)
             finally:
                 for core, _signal, _executable in cores:
                     core.unlink(missing_ok=True)
         except Exception as error:  # noqa: BLE001 - evidence must not replace the run's own result
             say(f"could not collect the crash evidence: {type(error).__name__}: {error}")
+        finally:
+            if signals:
+                self.budget = max(0, self.budget - (time.monotonic() - started))
 
-    def report(self, cores, label):
+    def report(self, cores, signals, label, deadline):
         self.directory.mkdir(parents=True, exist_ok=True)
         if not cores:
             reason = ("the host pipes cores to its own handler, out of this container's reach"
@@ -193,14 +213,26 @@ class CrashEvidence:
             say(text)
             (self.directory / "no-core.txt").write_text(text + "\n")
             return
-        gdb = debugger()
-        for index, (core, signal, executable) in enumerate(cores[:MAX_REPORTS], 1):
-            title = f"{label}: signal {signal} in {executable or 'an unknown program'} ({core.name})"
-            text = backtrace(gdb, executable, core) if gdb else "gdb is not available and could not be installed\n"
+        # Some tests crash a child on purpose, and its core looks like any
+        # other: the signal is what tells it from the crash being explained.
+        expected = [core for core in cores if None in signals or core[1] in signals]
+        if not expected:
+            say(f"{label}: none of the {len(cores)} cores has the signal that killed the test "
+                f"({', '.join(map(str, sorted(signals)))}); a later crash in the same directory replaces a core")
+        gdb = debugger(deadline)
+        for core, signal, executable in (expected + [core for core in cores if core not in expected])[:MAX_REPORTS]:
+            title = f"signal {signal} in {executable or 'an unknown program'} ({core})"
+            if (core, signal, executable) in expected:
+                title += f"\nkilled by a signal in this run: {label}"
+            else:
+                title += "\nNOT the signal that killed the test: probably a child that a test crashes on purpose"
+            text = backtrace(gdb, executable, core, deadline) if gdb else "gdb is not available and could not be installed\n"
+            self.reports += 1
             name = re.sub(r"[^A-Za-z0-9_.-]", "_", Path(executable or "unknown").name)
-            report = self.directory / f"{index}-{name}.txt"
+            report = self.directory / f"{self.reports}-{name}.txt"
             report.write_text(f"{title}\n\n{text}", errors="replace")
-            print(f"::group::native backtrace: {title}")
+            print(f"::group::native backtrace: {title.splitlines()[0]}")
+            print(title.splitlines()[1])
             lines = text.splitlines()
             print("\n".join(line[:400] for line in lines[:MAX_LOG_LINES]))
             if len(lines) > MAX_LOG_LINES:
@@ -210,7 +242,7 @@ class CrashEvidence:
             say(f"{len(cores) - MAX_REPORTS} older cores were not read")
 
 
-def debugger():
+def debugger(deadline):
     """gdb, installed now if the image lacks it: only a job that has a crash to read pays for it."""
     if shutil.which("gdb") is None and shutil.which("apt-get") and os.geteuid() == 0:
         environment = {**os.environ, "DEBIAN_FRONTEND": "noninteractive"}
@@ -218,7 +250,7 @@ def debugger():
             try:
                 done = subprocess.run(["apt-get", "-o", "Acquire::Retries=3", *command], env=environment,
                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                      errors="replace", timeout=INSTALL_SECONDS)
+                                      errors="replace", timeout=max(1, deadline - time.monotonic()))
             except (OSError, subprocess.TimeoutExpired) as error:
                 say(f"apt-get {command[0]}: {error}")
                 break
@@ -227,7 +259,7 @@ def debugger():
     return shutil.which("gdb")
 
 
-def backtrace(gdb, executable, core):
+def backtrace(gdb, executable, core, deadline):
     commands = ["set pagination off", "set width 0", "bt 100", "info registers", "x/8i $pc",
                 "info sharedlibrary", "thread apply all bt 60"]
     command = [gdb, "-q", "-nx", "-batch"]
@@ -236,7 +268,7 @@ def backtrace(gdb, executable, core):
     command += [executable, str(core)] if executable and os.path.isfile(executable) else ["-c", str(core)]
     try:
         done = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                              stderr=subprocess.STDOUT, timeout=GDB_SECONDS)
+                              stderr=subprocess.STDOUT, timeout=max(1, deadline - time.monotonic()))
         output = done.stdout
     except subprocess.TimeoutExpired as error:
         output = (error.stdout or b"") + b"\ngdb was stopped at its time limit\n"

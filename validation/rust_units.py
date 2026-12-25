@@ -1469,7 +1469,7 @@ def run_shard_tests(plan, archive, index, count, threads, test_tmp, *, checked):
             returncode, seen = run_nextest(command, planned)
         finally:
             aborted = crash_evidence.aborted_tests(JUNIT_REPORT)
-            crashes.finish(aborted, ", ".join(aborted[:3]))
+            crashes.finish(aborted.values(), ", ".join(list(aborted)[:3]))
         print(f"::endgroup::\nnextest {label} exited {returncode} after "
               f"{time.monotonic() - started:.0f}s")
         merge_outcomes(outcomes, seen)

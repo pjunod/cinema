@@ -51,10 +51,10 @@ class CrashEvidenceTests(unittest.TestCase):
         self.assertEqual(limit.call_count, 1)
         return made
 
-    def finish(self, evidence, crashed, gdb=None):
+    def finish(self, evidence, signals, gdb=None):
         output = io.StringIO()
         with mock.patch.object(ce, "debugger", return_value=gdb), contextlib.redirect_stdout(output):
-            evidence.finish(crashed, "store")
+            evidence.finish(signals, "store")
         return output.getvalue()
 
     def test_a_core_names_its_signal_and_the_program_that_died(self):
@@ -70,8 +70,8 @@ class CrashEvidenceTests(unittest.TestCase):
         core = self.crate / "core"
         core.write_bytes(core_file(self.program))
         with mock.patch.object(ce, "backtrace", return_value="#0 sqlite3BtreeClose\n") as gdb:
-            output = self.finish(evidence, True, gdb="/usr/bin/gdb")
-        gdb.assert_called_once_with("/usr/bin/gdb", str(self.program), core)
+            output = self.finish(evidence, {11}, gdb="/usr/bin/gdb")
+        gdb.assert_called_once_with("/usr/bin/gdb", str(self.program), core, mock.ANY)
         self.assertIn("#0 sqlite3BtreeClose", output)
         [report] = (self.root / ce.DIRECTORY).iterdir()
         self.assertEqual(report.name, "1-store_contract-1a.txt")
@@ -83,7 +83,7 @@ class CrashEvidenceTests(unittest.TestCase):
         core, source = self.crate / "core", self.crate / "core.rs"
         core.write_bytes(core_file("/bin/sh"))
         source.write_text("mod core;")
-        self.assertEqual(self.finish(evidence, False), "")
+        self.assertEqual(self.finish(evidence, ()), "")
         self.assertFalse(core.exists())
         self.assertTrue(source.exists())
         self.assertFalse((self.root / ce.DIRECTORY).exists())
@@ -94,7 +94,7 @@ class CrashEvidenceTests(unittest.TestCase):
         os.utime(old, (1, 1))
         named = self.root / "crates" / "core"
         named.write_text("a file that happens to be called core")
-        self.finish(self.evidence(), True)
+        self.finish(self.evidence(), {11})
         self.assertTrue(old.exists() and named.exists())
         self.assertIn("no core file", (self.root / ce.DIRECTORY / "no-core.txt").read_text())
 
@@ -105,12 +105,12 @@ class CrashEvidenceTests(unittest.TestCase):
         mine, other = shared / "core.store_contract.7", shared / "core.nginx.8"
         mine.write_bytes(core_file(self.program))
         other.write_bytes(core_file("/usr/sbin/nginx"))
-        self.finish(evidence, True)
+        self.finish(evidence, {11})
         self.assertFalse(mine.exists())
         self.assertTrue(other.exists())
 
     def test_a_piped_pattern_says_why_there_is_no_backtrace(self):
-        self.finish(self.evidence("|/usr/share/apport/apport %p"), True)
+        self.finish(self.evidence("|/usr/share/apport/apport %p"), {11})
         self.assertIn("own handler", (self.root / ce.DIRECTORY / "no-core.txt").read_text())
 
     def test_core_names_follow_the_kernels_pattern(self):
@@ -122,17 +122,42 @@ class CrashEvidenceTests(unittest.TestCase):
     def test_a_failure_to_collect_never_replaces_the_runs_result(self):
         evidence = self.evidence()
         with mock.patch.object(evidence, "cores", side_effect=RuntimeError("odd")):
-            self.assertIn("could not collect", self.finish(evidence, True))
+            self.assertIn("could not collect", self.finish(evidence, {11}))
 
     def test_only_a_signal_counts_as_an_aborted_test(self):
         report = self.root / "junit.xml"
         report.write_text(
             '<testsuites><testsuite name="plurxd-http">'
-            '<testcase name="a" classname="plurxd-http"><failure type="test abort" message="x"/></testcase>'
-            '<testcase name="b" classname="plurxd-http"><failure type="test failure" message="exit code 101"/></testcase>'
-            '<testcase name="c" classname="plurxd-http"/></testsuite></testsuites>')
-        self.assertEqual(ce.aborted_tests(report), ["plurxd-http a"])
-        self.assertEqual(ce.aborted_tests(self.root / "absent.xml"), [])
+            '<testcase name="a" classname="plurxd-http"><failure type="test abort" message="process aborted with signal 11 (SIGSEGV)"/></testcase>'
+            '<testcase name="b" classname="plurxd-http"><failure type="test failure" message="thread \'watch_signal\' panicked at watch_signal.rs"/></testcase>'
+            '<testcase name="c" classname="plurxd-http"/>'
+            '<testcase name="d" classname="plurxd-http"><failure type="test abort (leaked handles)" '
+            'message="2 errors occurred executing test"/></testcase></testsuite></testsuites>')
+        self.assertEqual(ce.aborted_tests(report), {"plurxd-http a": 11, "plurxd-http d": None})
+        self.assertEqual(ce.aborted_tests(self.root / "absent.xml"), {})
+
+    def test_a_deliberate_childs_core_is_not_passed_off_as_the_crash(self):
+        evidence = self.evidence()
+        (self.crate / "core").write_bytes(core_file(self.program, signal=6))
+        output = self.finish(evidence, {11})
+        self.assertIn("NOT the signal that killed the test", output)
+        self.assertIn("none of the 1 cores", output)
+
+    def test_a_second_run_keeps_the_first_runs_report(self):
+        evidence = self.evidence()
+        for _ in range(2):
+            (self.crate / "core").write_bytes(core_file(self.program))
+            self.finish(evidence, {11})
+        self.assertEqual(len(list((self.root / ce.DIRECTORY).iterdir())), 2)
+
+    def test_collecting_has_one_time_budget(self):
+        evidence = self.evidence()
+        clock = iter([100.0, 100.0 + 280, 500.0, 500.0])
+        with mock.patch.object(ce.time, "monotonic", side_effect=lambda: next(clock)), \
+                mock.patch.object(evidence, "report") as report:
+            evidence.finish({11}, "first")
+            evidence.finish({11}, "second")
+        self.assertEqual([call.args[3] for call in report.call_args_list], [100.0 + 300, 500.0 + 20])
 
     @unittest.skipUnless(sys.platform == "linux" and shutil.which("cc") and shutil.which("gdb"), "needs Linux, cc and gdb")
     def test_a_real_crash_yields_a_symbolised_backtrace(self):
@@ -148,13 +173,19 @@ class CrashEvidenceTests(unittest.TestCase):
         with contextlib.redirect_stdout(output):
             evidence = ce.CrashEvidence(self.root)
             status = subprocess.run([str(program)], cwd=self.crate).returncode
-            evidence.finish(status < 0, "real")
+            evidence.finish({-status}, "real")
         self.assertEqual(status, -11)
         self.assertIn("the_faulting_function", output.getvalue())
 
 
 class CrashEvidenceWiringTests(unittest.TestCase):
-    def test_every_job_that_runs_test_programs_uploads_the_backtraces(self):
+    def test_each_runner_wraps_its_test_programs(self):
+        for runner in ("rust_units.py", "workspace_rust_partitions.py", "store_shard.py", "fanout/executor.py"):
+            text = (ROOT / "validation" / runner).read_text()
+            made, done = text.index("CrashEvidence("), text.index("crashes.finish(")
+            self.assertLess(made, done, runner)
+
+    def test_the_wrapped_jobs_upload_the_backtraces(self):
         for workflow, runner in (("rust-units.yml", "validation.rust_units shard"),
                                  ("compile.yml", "validation.rust_units shard"),
                                  ("ci.yml", "validation.workspace_rust_partitions --run"),
@@ -164,6 +195,7 @@ class CrashEvidenceWiringTests(unittest.TestCase):
             self.assertLess(text.index(runner), step, workflow)
             block = re.split(r"\n      - ", text[step:], maxsplit=1)[0]
             self.assertIn("always() && hashFiles('target/crash-evidence/*')", block, workflow)
+            self.assertIn("continue-on-error: true", block, workflow)
             self.assertIn(f"path: {ce.DIRECTORY}/", block, workflow)
 
 

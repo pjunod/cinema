@@ -107,8 +107,8 @@ class Runner:
         seconds = time.monotonic() - started
         report = next((r for r in self.reports() if r.is_file()), None)
         # Printed to the container's log, which the VM uploads (driver.EXECUTOR_SCRIPT).
-        aborted = crash_evidence.aborted_tests(report) if report else []
-        crashes.finish(aborted, ", ".join(aborted[:3]))
+        aborted = crash_evidence.aborted_tests(report) if report else {}
+        crashes.finish(aborted.values(), ", ".join(list(aborted)[:3]))
         if returncode not in (0, 4, 100) or (report is None and returncode != 4):
             if mode == "reuse":
                 log(f"reusing the extracted build failed (exit {returncode}); re-extracting from now on")
