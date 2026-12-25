@@ -120,8 +120,20 @@ final class ClusterIdentityTests: XCTestCase {
         await model.retrySavedSession()
         XCTAssertEqual(model.phase, .ready)
         XCTAssertEqual(model.origin, a)
-        ClusterHTTP.forgetRequests()
+        await forgetSignInRequests()
         return model
+    }
+
+    /// Home asks for `home/rows` beside its load and does not wait for it, so
+    /// sign-in returns before that request is made. Forgotten too early, it is
+    /// counted against the test's own request.
+    private func forgetSignInRequests(line: UInt = #line) async {
+        let deadline = ContinuousClock.now + .seconds(30)
+        while ClusterHTTP.requests(nil, "/api/v1/home/rows").isEmpty, ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(2))
+        }
+        XCTAssertFalse(ClusterHTTP.requests(nil, "/api/v1/home/rows").isEmpty, "Home never asked for its rows", line: line)
+        ClusterHTTP.forgetRequests()
     }
 
     private func service(_ name: String, id: String?) -> DiscoveredServer {
@@ -383,7 +395,7 @@ final class ClusterIdentityTests: XCTestCase {
         XCTAssertEqual(model.phase, .ready)
         XCTAssertEqual(settings.pinnedNode?.label, "lab1", "the cluster's own label replaces the discovered one")
         XCTAssertNil(Session.shared.nextMediaFailoverURL("/x", authenticated: false))
-        ClusterHTTP.forgetRequests()
+        await forgetSignInRequests()
         ClusterHTTP.take(down: host(a))
         do { _ = try await model.requireAPI().libraries(); XCTFail("pinned") }
         catch { XCTAssertTrue(error.localizedDescription.contains("lab1"), error.localizedDescription) }
@@ -429,7 +441,7 @@ final class ClusterIdentityTests: XCTestCase {
         let model = makeModel()
         await model.retrySavedSession()
         XCTAssertEqual(model.phase, .ready)
-        ClusterHTTP.forgetRequests()
+        await forgetSignInRequests()
         return model
     }
 

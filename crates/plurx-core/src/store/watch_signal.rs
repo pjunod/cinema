@@ -73,7 +73,9 @@
 //!   precomputed `holder_ref` and `consent = 'anonymous'`, whatever the
 //!   setting. The body has no `user`, `user_id` or `seq` (Curator
 //!   `PIPELINE_CONTRACT.md` §4.8 gives `holder` none), so nothing on the wire
-//!   ties it to the person's named events; with no `holder_ref` yet, nothing
+//!   names the person. (A leave queues a `holder` just ahead of the named
+//!   `binge_leave`, so its timing can suggest whose it is.) With no
+//!   `holder_ref` yet, nothing
 //!   is sent. `binge_holder_sent` records when it was queued. A holder who
 //!   starts and then unmarks sends nothing more; the hold lasts until
 //!   Curator's 21-day lapse.

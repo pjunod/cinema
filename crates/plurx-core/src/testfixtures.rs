@@ -1400,6 +1400,203 @@ pub fn assert_dv_blocks_kept(
     delivered.len()
 }
 
+/// An MP4 whose one audio track is stored under an `ac-3` sample entry with
+/// a `dac3` record for AC-3 5.1 at 640 kbit/s, while every sample carries an
+/// AC-3 core syncframe (`bsid` 6) followed by an E-AC-3 dependent-substream
+/// frame (`strmtyp` 1, `bsid` 16) that adds the Lrs/Rrs pair: the shape a
+/// Blu-ray Dolby Digital Plus 7.1 track has when a muxer labels it by its
+/// core. `samples` access units of 1536 frames at 48 kHz.
+///
+/// Built from the two frame headers alone, so no media is stored or
+/// generated: the payloads are zero. The frame sizes and the header fields
+/// are the ones measured on such a title (2560-byte core, `acmod` 7 with LFE;
+/// dependent frame with `chanmap` Lrs/Rrs). Each dependent frame ends in its
+/// valid CRC, which is what makes FFmpeg identify the stream as E-AC-3, as it
+/// does for the real one; the zero payload cannot be decoded and is only ever
+/// copied.
+pub fn ac3_labelled_eac3_mp4(samples: u32) -> Vec<u8> {
+    const SAMPLE_RATE: u32 = 48_000;
+    const FRAMES_PER_UNIT: u32 = 1536;
+    const CORE_BYTES: usize = 2560;
+    const DEPENDENT_BYTES: usize = 512;
+
+    struct Bits(Vec<u8>, usize);
+    impl Bits {
+        fn put(&mut self, width: usize, value: u32) {
+            for bit in (0..width).rev() {
+                if self.1.is_multiple_of(8) {
+                    self.0.push(0);
+                }
+                if value >> bit & 1 == 1 {
+                    *self.0.last_mut().expect("a byte was pushed") |= 0x80 >> (self.1 % 8);
+                }
+                self.1 += 1;
+            }
+        }
+    }
+    // ETSI TS 102 366 4.3 (AC-3 syncinfo and bsi) and E.1.2 (E-AC-3 bsi).
+    let core = {
+        let mut bits = Bits(Vec::new(), 0);
+        for (width, value) in [
+            (16, 0x0B77), // syncword
+            (16, 0),      // crc1, never checked on a copy
+            (2, 0),       // fscod: 48 kHz
+            (6, 36),      // frmsizecod: 640 kbit/s, 1280 words
+            (5, 6),       // bsid
+            (3, 0),       // bsmod
+            (3, 7),       // acmod: 3/2
+            (2, 0),       // cmixlev
+            (2, 0),       // surmixlev
+            (1, 1),       // lfeon
+        ] {
+            bits.put(width, value);
+        }
+        bits.0.resize(CORE_BYTES, 0);
+        bits.0
+    };
+    let dependent = {
+        let mut bits = Bits(Vec::new(), 0);
+        for (width, value) in [
+            (16, 0x0B77),                           // syncword
+            (2, 1),                                 // strmtyp: dependent
+            (3, 0),                                 // substreamid
+            (11, (DEPENDENT_BYTES / 2 - 1) as u32), // frmsiz
+            (2, 0),                                 // fscod: 48 kHz
+            (2, 3),                                 // numblkscod: six blocks
+            (3, 2),                                 // acmod: 2/0
+            (1, 0),                                 // lfeon
+            (5, 16),                                // bsid
+            (5, 31),                                // dialnorm
+            (1, 0),                                 // compre
+            (1, 1),                                 // chanmape
+            (16, 0x0200),                           // chanmap: Lrs/Rrs pair
+            (1, 0),                                 // mixmdate
+            (1, 0),                                 // infomdate
+            (1, 0),                                 // addbsie
+        ] {
+            bits.put(width, value);
+        }
+        bits.0.resize(DEPENDENT_BYTES, 0);
+        // crc2: CRC-16 (x^16 + x^15 + x^2 + 1) over everything after the
+        // syncword leaves a zero remainder.
+        let mut crc = 0u16;
+        for byte in &bits.0[2..DEPENDENT_BYTES - 2] {
+            crc ^= u16::from(*byte) << 8;
+            for _ in 0..8 {
+                crc = if crc & 0x8000 == 0 {
+                    crc << 1
+                } else {
+                    (crc << 1) ^ 0x8005
+                };
+            }
+        }
+        bits.0[DEPENDENT_BYTES - 2..].copy_from_slice(&crc.to_be_bytes());
+        bits.0
+    };
+    let unit_bytes = (CORE_BYTES + DEPENDENT_BYTES) as u32;
+
+    fn atom(kind: &[u8; 4], parts: &[&[u8]]) -> Vec<u8> {
+        let size = 8 + parts.iter().map(|part| part.len()).sum::<usize>();
+        let mut out = Vec::with_capacity(size);
+        out.extend_from_slice(&(size as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        for part in parts {
+            out.extend_from_slice(part);
+        }
+        out
+    }
+    fn words(values: &[u32]) -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|value| value.to_be_bytes())
+            .collect()
+    }
+    const IDENTITY: [u32; 9] = [0x1_0000, 0, 0, 0, 0x1_0000, 0, 0, 0, 0x4000_0000];
+    let media_duration = samples * FRAMES_PER_UNIT;
+    let movie_duration = (u64::from(media_duration) * 1000 / u64::from(SAMPLE_RATE)) as u32;
+
+    let ftyp = atom(b"ftyp", &[b"isom", &words(&[0x200]), b"isomiso2mp41"]);
+    // fscod 0, bsid 6, bsmod 0 | acmod 7, lfeon, bit_rate_code 18 (640 kbit/s).
+    let dac3 = atom(b"dac3", &[&[0x0C, 0x3E, 0x40]]);
+    let entry = atom(
+        b"ac-3",
+        &[
+            &[0; 6],
+            &1u16.to_be_bytes(), // data reference index
+            &[0; 8],
+            &2u16.to_be_bytes(), // channelcount: meaningless for AC-3
+            &16u16.to_be_bytes(),
+            &[0; 4],
+            &(SAMPLE_RATE << 16).to_be_bytes(),
+            &dac3,
+        ],
+    );
+    let mut sizes = words(&[0, 0, samples]);
+    sizes.extend(words(&vec![unit_bytes; samples as usize]));
+    let stbl = atom(
+        b"stbl",
+        &[
+            &atom(b"stsd", &[&words(&[0, 1]), &entry]),
+            &atom(b"stts", &[&words(&[0, 1, samples, FRAMES_PER_UNIT])]),
+            &atom(b"stsc", &[&words(&[0, 1, 1, samples, 1])]),
+            &atom(b"stsz", &[&sizes]),
+            &atom(b"stco", &[&words(&[0, 1, ftyp.len() as u32 + 8])]),
+        ],
+    );
+    let dinf = atom(
+        b"dinf",
+        &[&atom(
+            b"dref",
+            &[&words(&[0, 1]), &atom(b"url ", &[&words(&[1])])],
+        )],
+    );
+    let minf = atom(b"minf", &[&atom(b"smhd", &[&words(&[0, 0])]), &dinf, &stbl]);
+    let mdia = atom(
+        b"mdia",
+        &[
+            &atom(
+                b"mdhd",
+                &[
+                    &words(&[0, 0, 0, SAMPLE_RATE, media_duration]),
+                    &[0x55, 0xC4, 0, 0],
+                ],
+            ),
+            &atom(b"hdlr", &[&words(&[0, 0]), b"soun", &[0; 12], b"snd\0"]),
+            &minf,
+        ],
+    );
+    let tkhd = atom(
+        b"tkhd",
+        &[
+            &words(&[7, 0, 0, 1, 0, movie_duration, 0, 0]),
+            &[0, 0, 0, 0, 1, 0, 0, 0], // layer, group, volume 1.0
+            &words(&IDENTITY),
+            &[0; 8],
+        ],
+    );
+    let mvhd = atom(
+        b"mvhd",
+        &[
+            &words(&[0, 0, 0, 1000, movie_duration, 0x1_0000]),
+            &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            &words(&IDENTITY),
+            &[0; 24],
+            &words(&[2]),
+        ],
+    );
+    let moov = atom(b"moov", &[&mvhd, &atom(b"trak", &[&tkhd, &mdia])]);
+
+    let mut file = ftyp;
+    file.extend_from_slice(&(8 + samples * unit_bytes).to_be_bytes());
+    file.extend_from_slice(b"mdat");
+    for _ in 0..samples {
+        file.extend_from_slice(&core);
+        file.extend_from_slice(&dependent);
+    }
+    file.extend(moov);
+    file
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -885,8 +885,8 @@ pub async fn skip(
     Ok(Json(json!({"skipped": true, "new": new})))
 }
 
-/// DELETE /api/v1/binge/episodes/{id}/skip — take a skip back. Nothing is
-/// sent: Curator keeps the episode skipped for this person.
+/// DELETE /api/v1/binge/episodes/{id}/skip — take a skip back. Curator is
+/// told with an `unwatched`, so the episode waits for this person again.
 pub async fn unskip(
     AuthUser(user): AuthUser,
     State(state): State<AppState>,
@@ -894,9 +894,12 @@ pub async fn unskip(
 ) -> Result<Json<Value>, ApiError> {
     withdrawable(&state).await?;
     let (item, ids) = episode(&state, id).await?;
-    let cleared = state.store.binge_skip_clear(user.id, item.id).await?;
+    let cleared = state
+        .store
+        .binge_skip_clear(user.id, item.id, now())
+        .await?;
     if cleared {
-        state.binge.forget(&ids);
+        changed(&state, &ids);
     }
     Ok(Json(json!({"cleared": cleared})))
 }

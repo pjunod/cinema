@@ -71,6 +71,34 @@ final class SharedDecisionClientTests: XCTestCase {
         while true { let count = stream.read(&buffer, maxLength: buffer.count); if count == 0 { break }; guard count > 0 else { throw APIError.badURL }; result.append(contentsOf: buffer.prefix(count)) }
         return result
     }
+    func testRefusedSharedDecisionIsRecordedWithItsTypedCode() async throws {
+        let shared = try await context()
+        let document = Caps.capsDocument(hevc: true, av1: false, displayHDR: false, dolbyVision: false)
+        DecisionHTTP.answer = { ($0.url!, 409, [:], Data(#"{"code":"hevc_configuration_unverified","message":"CANARY_TITLE"}"#.utf8)) }
+        do {
+            _ = try await SharedDecisionClient(testConfiguration: configuration).decisionForTest(context: shared, caps: document)
+            XCTFail("the decision was refused")
+        } catch { XCTAssertEqual((error as? APIError)?.refusalCode, "hevc_configuration_unverified") }
+        let facts = try XCTUnwrap(DiagnosticRecorder.shared.freeze().events.last { $0.domain == "network" }).facts
+        XCTAssertEqual(facts["route"], .text("playback")); XCTAssertEqual(facts["status"], .number(409))
+        XCTAssertEqual(facts["code"], .text("hevc_configuration_unverified"))
+    }
+    /// The record is of the answer, not of the error it became: an answer this
+    /// client cannot use is not a network failure, and a code counts without a
+    /// message.
+    func testSharedStartRecordsTheAnswerItself() async throws {
+        let shared = try await context(), client = try SharedDecisionClient(testConfiguration: configuration)
+        let request = CreateSessionRequest(playbackId: "shared", requestId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc", caps: Caps.snapshot(displayPeak: .auto).document)
+        let listed = #"{"code":"media_session_overloaded","message":"CANARY_TITLE"}"#
+        for (status, body, code) in [(503, listed, "media_session_overloaded"), (503, #"{"code":"media_session_overloaded"}"#, "media_session_overloaded"),
+                                     (401, listed, "untyped"), (200, "", nil)] as [(Int, String, String?)] {
+            DecisionHTTP.answer = { ($0.url!, status, [:], Data(body.utf8)) }
+            do { _ = try await client.start(context: shared, request: request); XCTFail("no usable start") } catch {}
+            let facts = try XCTUnwrap(DiagnosticRecorder.shared.freeze().events.last { $0.domain == "network" }).facts
+            XCTAssertEqual(facts["route"], .text("playback")); XCTAssertEqual(facts["method"], .text("POST"))
+            XCTAssertEqual(facts["status"], .number(UInt64(status))); XCTAssertEqual(facts["code"], code.map { .text($0) }); XCTAssertNil(facts["failure"])
+        }
+    }
     func testActualV2BuilderExactSourceStringsAndTypedNegotiation() async throws {
         for file in ["0", "9007199254740993", "9223372036854775807"] {
             let context = try await context(file), response = try wire(file); var sent: Data?

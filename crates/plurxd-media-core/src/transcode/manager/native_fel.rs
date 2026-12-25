@@ -161,6 +161,8 @@ impl TranscodeManager {
             None,
             None,
             None,
+            // Its command keeps the rebased clock.
+            None,
             Some(cancel),
         )
         .await;
