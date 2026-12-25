@@ -636,8 +636,7 @@ async fn a_source_arriving_while_the_domain_closes_waits_and_then_opens() {
     assert!(runtime
         .direct_read_domain_open(Instant::now() + Duration::from_millis(50))
         .await
-        .err()
-        .expect("the wait ends at its deadline")
+        .expect_err("the wait ends at its deadline")
         .read_domain_closing());
 
     let waiting = tokio::spawn({
