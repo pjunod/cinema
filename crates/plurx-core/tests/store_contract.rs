@@ -703,6 +703,7 @@ const CURATION_METHODS: &[&str] = &[
     "merge_tags",
     "item_tag_ids",
     "set_tag_members",
+    "set_item_tags",
     "rule_items",
     "tag_suggestions",
     "set_suggestion_rejections",
@@ -24228,7 +24229,11 @@ fn contract_inventory_matches_every_store_method() {
     // are named in `MEDIA_METHODS` and covered on both backends by
     // `audio_sample_entry_backfill_writes_are_exactly_fenced`.
     // No new trait or supertrait of `Store`.
-    assert_eq!(declared.len(), 712, "review the Store method count");
+    // 712 -> 713: `set_item_tags` applies one title's tag checklist, adds and
+    // removes together, in one transaction. Named in CURATION_METHODS, covered
+    // on both backends by curation_contract_runs_through_dyn_store.
+    // No new trait or supertrait of `Store`.
+    assert_eq!(declared.len(), 713, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
@@ -39668,8 +39673,8 @@ async fn home_preview_contract_runs_through_dyn_store() {
 #[tokio::test]
 async fn curation_contract_runs_through_dyn_store() {
     use plurx_core::curation::{
-        Grant, HomeEntry, HomeLayout, NewTag, RowSort, RowSpec, RuleQuery, TagEdit, TagSource,
-        Term, Unwatched,
+        Grant, HomeEntry, HomeLayout, NewTag, RowRewrite, RowSort, RowSpec, RuleQuery, TagEdit,
+        TagSource, Term, Unwatched,
     };
     use plurx_core::{metadata::classification, store::classification::Record};
     for_each_backend(|store, backend| async move {
@@ -40426,9 +40431,62 @@ async fn curation_contract_runs_through_dyn_store() {
             )
             .await
             .expect("tag");
+        // One title's checklist: off and on together.
+        store
+            .set_item_tags(
+                salt,
+                &[household.id],
+                &[other_tag.id],
+                owner.id,
+                TagSource::Manual,
+                401,
+            )
+            .await
+            .expect("checklist");
+        let on = store.item_tag_ids(other.id, salt).await.expect("ids");
+        assert_eq!(on, vec![household.id], "{backend}");
+        store
+            .set_item_tags(
+                salt,
+                &[other_tag.id],
+                &[household.id],
+                owner.id,
+                TagSource::Manual,
+                401,
+            )
+            .await
+            .expect("checklist back");
+        let naming = RowSpec {
+            all_of: vec![Term::Tag(other_tag.id)],
+            ..Default::default()
+        };
+        let kept = store
+            .create_row(None, "Kept", &naming, owner.id, 401)
+            .await
+            .expect("row");
+        let dropped = store
+            .create_row(None, "Dropped", &naming, owner.id, 401)
+            .await
+            .expect("row");
+        let swapped = RowSpec {
+            all_of: vec![Term::Tag(household.id)],
+            ..Default::default()
+        };
+        let rewrites = [
+            RowRewrite {
+                id: kept.id,
+                title: kept.title.clone(),
+                spec: Some(swapped.clone()),
+            },
+            RowRewrite {
+                id: dropped.id,
+                title: dropped.title.clone(),
+                spec: None,
+            },
+        ];
         assert!(
             store
-                .merge_tags(other_tag.id, household.id)
+                .merge_tags(other_tag.id, household.id, &rewrites, 402)
                 .await
                 .expect("merge"),
             "{backend}"
@@ -40451,6 +40509,18 @@ async fn curation_contract_runs_through_dyn_store() {
             4,
             "{backend}"
         );
+
+        let row = store
+            .curation_row(kept.id)
+            .await
+            .expect("row")
+            .expect("kept");
+        assert_eq!((row.spec, row.updated_at_ms), (swapped, 402), "{backend}");
+        assert!(
+            store.curation_row(dropped.id).await.expect("row").is_none(),
+            "{backend}"
+        );
+        assert!(store.delete_row(kept.id).await.expect("tidy"), "{backend}");
 
         // Archive and cascades.
         let archived = store

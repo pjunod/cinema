@@ -55,7 +55,7 @@ final class ScrubPreviews: ObservableObject {
     static let sheetsKept = 4
     static let retryAfter: TimeInterval = 10
     /// An unfinished set grows while the server works on it.
-    static let refreshAfter: TimeInterval = 60
+    static let refreshAfter: TimeInterval = 15
 
     @Published private(set) var manifest: ScrubManifest?
     @Published private(set) var sheets: [Int: UIImage] = [:]
