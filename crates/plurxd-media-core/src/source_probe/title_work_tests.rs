@@ -977,7 +977,8 @@ fn a_requalify_turn_takes_its_reopen_or_an_untargeted_queued_job() {
 }
 
 /// A Requalify turn that borrowed an M7 job goes back to the queue with its
-/// aggregate once the verdict is measured; it never runs the M7 evaluation.
+/// aggregate however its measurement ended, under the code that says how; it
+/// never runs the M7 evaluation.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_borrowed_job_is_handed_back_after_its_verdict() {
@@ -992,18 +993,27 @@ fn a_borrowed_job_is_handed_back_after_its_verdict() {
         scanner_digest: "a".repeat(64),
         stats,
     };
-    let JobSettlement::Yield {
-        not_before_ms,
-        checkpoint: Some(checkpoint),
-        ..
-    } = verdict_only_yield(&output, 5)
-    else {
-        panic!("a borrowed job is not settled");
-    };
-    assert_eq!(not_before_ms, 1_005);
-    assert_eq!(checkpoint["fel_title_aggregate"]["file_id"], 9);
+    for (code, delay) in [
+        (CONTINUATION, 1_000),
+        ("fel_recipe_pending", 5_000),
+        ("fel_qualification_failed", 5_000),
+    ] {
+        let JobSettlement::Yield {
+            error_code,
+            not_before_ms,
+            checkpoint: Some(checkpoint),
+        } = verdict_only_yield(&output, code, 5)
+        else {
+            panic!("a borrowed job is not settled");
+        };
+        assert_eq!(error_code.as_deref(), Some(code));
+        assert_eq!(not_before_ms, 5 + delay);
+        assert_eq!(checkpoint["fel_title_aggregate"]["file_id"], 9);
+    }
     let source = include_str!("title_work.rs");
     assert!(source.contains("let verdict_only = requalify && demand.fel_head_target.is_none();"));
+    // Borrowed, it is handed back whatever the measurement did.
+    assert!(source.contains("let handed_back = verdict_only.then(|| {"));
     let back = source
         .find("if handed_back.is_some() {")
         .expect("hands back");
@@ -1337,6 +1347,7 @@ async fn live_title_qualification_publishes_its_receipt_without_polling_full_sca
         async { panic!("a live qualification must not read the whole title") },
         async {
             visible.store(true, Ordering::Release);
+            QualifyEnd::Stored
         },
     )
     .await
@@ -1346,7 +1357,13 @@ async fn live_title_qualification_publishes_its_receipt_without_polling_full_sca
         "receipt is visible before continuation"
     );
     assert!(
-        matches!(acquired, TitleAcquisition::QualificationOnly(None)),
+        matches!(
+            acquired,
+            (
+                TitleAcquisition::QualificationOnly(None),
+                QualifyEnd::Stored
+            )
+        ),
         "bounded quality never fabricates complete-title statistics"
     );
     let stats = reusable_aggregate(&stored_title(), 7).expect("existing aggregate");
@@ -1354,11 +1371,11 @@ async fn live_title_qualification_publishes_its_receipt_without_polling_full_sca
         TitleAcquisitionMode::Playback,
         Some(stats),
         async { panic!("a stored aggregate does not turn live work into a scan") },
-        async {},
+        async { QualifyEnd::Failed },
     )
     .await
     .expect("qualification preserves aggregate");
-    let TitleAcquisition::QualificationOnly(Some(retained)) = acquired else {
+    let (TitleAcquisition::QualificationOnly(Some(retained)), QualifyEnd::Failed) = acquired else {
         panic!("live work must leave a maintenance continuation");
     };
     assert_eq!(retained, stats);
@@ -1377,11 +1394,15 @@ async fn ordinary_title_acquisition_scans_before_qualification_and_preserves_err
         },
         async {
             order.lock().expect("order").push("qualify");
+            QualifyEnd::Busy
         },
     )
     .await
     .expect("maintenance");
-    assert!(matches!(acquired, TitleAcquisition::Complete(_)));
+    assert!(matches!(
+        acquired,
+        (TitleAcquisition::Complete(_), QualifyEnd::Busy)
+    ));
     assert_eq!(*order.lock().expect("order"), vec!["scan", "qualify"]);
     let failed = acquire_title(
         TitleAcquisitionMode::Maintenance,
@@ -1733,11 +1754,15 @@ async fn native_prewarm_precedes_the_whole_title_scan() {
         },
         async {
             ready.store(true, Ordering::Release);
+            QualifyEnd::NotDue
         },
     )
     .await
     .expect("native title work");
-    assert!(matches!(acquired, TitleAcquisition::Complete(_)));
+    assert!(matches!(
+        acquired,
+        (TitleAcquisition::Complete(_), QualifyEnd::NotDue)
+    ));
 }
 
 #[tokio::test]

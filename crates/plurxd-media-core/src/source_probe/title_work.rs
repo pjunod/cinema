@@ -2,6 +2,8 @@
 #[cfg(test)]
 mod future_size_tests;
 #[cfg(test)]
+mod hand_back_tests;
+#[cfg(test)]
 #[expect(
     clippy::unwrap_used,
     reason = "expected title fixtures and serialized settlement checkpoints"
@@ -87,16 +89,56 @@ fn requalify_turn_may_take(demand: &TitleDemand, node_id: &str) -> bool {
     }
 }
 
-/// How a `Requalify` turn that borrowed an untargeted job ends: the verdict
-/// is measured, and the job goes back to the queue with its aggregate, for
-/// another node's verdict or the maintenance walk. Its own work (M7 hashes
-/// the whole source and may encode) must not run ahead of titles still
-/// waiting for a verdict.
+/// How a title turn's FEL qualification step ended.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+enum QualifyEnd {
+    /// This turn measured the title and stored its verdict.
+    Stored,
+    /// Nothing was due here: not a FEL title this node measures, or its
+    /// verdict is current.
+    NotDue,
+    /// The reconstruction slot or the GPU was taken; the request stays.
+    Busy,
+    /// Foreground work, a preempting play or shutdown stopped the step.
+    Interrupted,
+    /// The step ended in an error and stored nothing.
+    Failed,
+}
+
+/// The hand-back of a turn that stored its verdict or found nothing due, and
+/// of no other: Activity reads this code as a job that is simply waiting for
+/// its own work, however often one node repeats it.
+const CONTINUATION: &str = "title_qualification_continuation";
+
+/// The code a turn that ran only the qualification step hands its job back
+/// under. `measurement_owed`: a request for this node's identity is still
+/// pending on the title (a borrowed job knows; a viewer's turn passes false).
+/// `interruption`: the scheduler's reason, when the step was stopped.
+fn hand_back_code(
+    end: QualifyEnd,
+    measurement_owed: bool,
+    interruption: &'static str,
+) -> &'static str {
+    match end {
+        _ if measurement_owed => "fel_recipe_pending",
+        QualifyEnd::Stored | QualifyEnd::NotDue => CONTINUATION,
+        QualifyEnd::Busy => "fel_recipe_pending",
+        QualifyEnd::Interrupted => interruption,
+        QualifyEnd::Failed => "fel_qualification_failed",
+    }
+}
+
+/// How a `Requalify` turn that borrowed an untargeted job ends: the job goes
+/// back to the queue with its aggregate under the code that says how the
+/// measurement ended ([`hand_back_code`]), for another node's verdict or the
+/// maintenance walk. Its own work (M7 hashes the whole source and may
+/// encode) must not run ahead of titles still waiting for a verdict.
 #[cfg(target_os = "linux")]
-fn verdict_only_yield(output: &TitleOutput, now: i64) -> JobSettlement {
+fn verdict_only_yield(output: &TitleOutput, code: &'static str, now: i64) -> JobSettlement {
     JobSettlement::Yield {
-        error_code: Some("title_qualification_continuation".into()),
-        not_before_ms: now.saturating_add(1000),
+        error_code: Some(code.into()),
+        not_before_ms: now.saturating_add(if code == CONTINUATION { 1000 } else { 5000 }),
         checkpoint: Some(serde_json::json!({"fel_title_aggregate": output})),
     }
 }
@@ -1393,10 +1435,10 @@ async fn execute(
             )
         }),
         #[cfg(not(target_os = "linux"))]
-        std::future::ready(()),
+        std::future::ready(QualifyEnd::NotDue),
     )
     .await;
-    if let Ok(TitleAcquisition::QualificationOnly(reused)) = result {
+    if let Ok((TitleAcquisition::QualificationOnly(reused), end)) = result {
         // The independently stored quality receipt can serve the viewer now.
         // Complete-title statistics remain separate maintenance work: never
         // use a live admission to scan the full source or invent an aggregate.
@@ -1406,14 +1448,14 @@ async fn execute(
                     error_code: "title_source_changed".into(),
                 }
             } else {
+                let end = if shutdown.is_cancelled() || cancel.is_cancelled() {
+                    QualifyEnd::Interrupted
+                } else {
+                    end
+                };
                 JobSettlement::Yield {
                     error_code: Some(
-                        if shutdown.is_cancelled() || cancel.is_cancelled() {
-                            interruption_code(&yield_reason)
-                        } else {
-                            "title_qualification_continuation"
-                        }
-                        .into(),
+                        hand_back_code(end, false, interruption_code(&yield_reason)).into(),
                     ),
                     not_before_ms: now_ms().saturating_add(1000),
                     checkpoint: reused.map(|stats| {
@@ -1448,7 +1490,9 @@ async fn execute(
         })
     } else {
         match result {
-            Ok(TitleAcquisition::Complete(stats)) => {
+            Ok((TitleAcquisition::Complete(stats), end)) => {
+                #[cfg(not(target_os = "linux"))]
+                let _ = end;
                 // A title this scan found to have no full layer (MEL, or RPUs
                 // that disagree) is never FEL-qualified: a request left on it
                 // can never be answered by a measurement, so it must not hold
@@ -1484,8 +1528,10 @@ async fn execute(
                 #[cfg(not(target_os = "linux"))]
                 let pending_here = false;
                 #[cfg(target_os = "linux")]
-                let handed_back =
-                    (verdict_only && !pending_here).then(|| verdict_only_yield(&output, now_ms()));
+                let handed_back = verdict_only.then(|| {
+                    let code = hand_back_code(end, pending_here, interruption_code(&yield_reason));
+                    verdict_only_yield(&output, code, now_ms())
+                });
                 #[cfg(not(target_os = "linux"))]
                 let handed_back: Option<JobSettlement> = None;
                 if handed_back.is_some() {
@@ -1536,7 +1582,7 @@ async fn execute(
                     outcome.err()
                 }
             }
-            Ok(TitleAcquisition::QualificationOnly(_)) => {
+            Ok((TitleAcquisition::QualificationOnly(_), _)) => {
                 unreachable!("live work returned after yielding")
             }
             Err(error) => Some(scan_failure_settlement(
@@ -1572,7 +1618,7 @@ async fn qualify_owned(
     fence: &crate::background_jobs::JobFence,
     source_version: &Option<String>,
     progress: Option<&dyn AnalysisProgressSink>,
-) {
+) -> QualifyEnd {
     let deps = super::fel_qualification::QualificationDeps {
         store: state.store.as_ref(),
         transcode: state.transcode.as_ref(),
@@ -1659,13 +1705,26 @@ async fn qualify_owned(
         Ok(super::fel_qualification::Qualification::Stored(verdict)) => {
             tracing::debug!(target: "plurxd::dv", file_id = file.id,
                             admitted = verdict.admitted, "FEL qualification stored");
+            QualifyEnd::Stored
         }
         Ok(outcome) => {
             tracing::debug!(target: "plurxd::dv", file_id = file.id, ?outcome, "FEL qualification");
+            use super::fel_qualification::Qualification;
+            match outcome {
+                Qualification::Busy => QualifyEnd::Busy,
+                Qualification::NotDue | Qualification::Stored(_) => QualifyEnd::NotDue,
+            }
         }
         Err(error) => {
             tracing::warn!(target: "plurxd::dv", file_id = file.id, %error,
                             "FEL qualification did not complete; the title keeps the plain conversion");
+            // The admitted run cancels this step's own token for foreground
+            // work, a preempting play, shutdown or a lost claim.
+            if qualification.is_cancelled() {
+                QualifyEnd::Interrupted
+            } else {
+                QualifyEnd::Failed
+            }
         }
     }
 }
@@ -1744,10 +1803,10 @@ async fn acquire_title<S, Q>(
     reused: Option<plurx_core::scan::dv_title::DvTitleStats>,
     scan: S,
     qualify: Q,
-) -> Result<TitleAcquisition, TitleScanError>
+) -> Result<(TitleAcquisition, QualifyEnd), TitleScanError>
 where
     S: Future<Output = Result<plurx_core::scan::dv_title::DvTitleStats, TitleScanError>>,
-    Q: Future<Output = ()>,
+    Q: Future<Output = QualifyEnd>,
 {
     let scan = async {
         match reused {
@@ -1755,20 +1814,19 @@ where
             None => scan.await,
         }
     };
-    let stats = match mode {
+    let (stats, end) = match mode {
         TitleAcquisitionMode::Playback => {
-            qualify.await;
-            return Ok(TitleAcquisition::QualificationOnly(reused));
+            let end = qualify.await;
+            return Ok((TitleAcquisition::QualificationOnly(reused), end));
         }
         TitleAcquisitionMode::NativePrewarm => {
-            qualify.await;
-            scan.await?
+            let end = qualify.await;
+            (scan.await?, end)
         }
         TitleAcquisitionMode::Maintenance => {
             let stats = scan.await?;
-            qualify.await;
-            stats
+            (stats, qualify.await)
         }
     };
-    Ok(TitleAcquisition::Complete(stats))
+    Ok((TitleAcquisition::Complete(stats), end))
 }
