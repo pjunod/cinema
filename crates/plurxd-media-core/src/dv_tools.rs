@@ -95,7 +95,7 @@ pub(crate) const REFIT_SPARSE_SOURCES: &str =
     "7b0fa9c712d8d8c25fbe8921f567c4349fe2cd018a31334ecb0ce6d1c65e869f";
 
 /// The version of the picture a FEL qualification measures: the
-/// `pq-bilinear` reconstruction `segment_decode_render` exports and the
+/// `pq-ccm001` reconstruction `segment_decode_render` exports and the
 /// absolute-light conversion the measurement reads it through. Stored FEL
 /// verdicts are keyed to it (with the recipe and encoder class), not to the
 /// whole helper bundle, so an M7, refit or title-scanner change, or a rebuild
@@ -107,7 +107,7 @@ pub(crate) const REFIT_SPARSE_SOURCES: &str =
 /// [`FEL_RECONSTRUCTION_SOURCES`] makes any change to its sources fail a test
 /// until someone decides which.
 #[cfg(any(target_os = "linux", test))]
-pub(crate) const FEL_RECONSTRUCTION_VERSION: &str = "plurx-fel-reconstruction-v3";
+pub(crate) const FEL_RECONSTRUCTION_VERSION: &str = "plurx-fel-reconstruction-v4";
 
 /// The reviewed FEL reconstruction's identity, whichever bundle carries it:
 /// what a reader with no captured tool set (the Picture row) keys a stored
@@ -124,7 +124,7 @@ pub(crate) fn fel_reconstruction_identity() -> String {
 /// `segment_decode_render.c`, then the `PLURX_DV_DEPENDENCY_INPUTS` line of
 /// `Dockerfile` (the parser the renderer links) and
 /// `tools/dv_quality/bt2020_pq_rgb48.filter`. A change that renders the same
-/// `pq-bilinear` bytes and refuses the same metadata is re-pinned without a
+/// `pq-ccm001` bytes and refuses the same metadata is re-pinned without a
 /// bump. Re-pinned without a bump for the EL pairing exit status (4): the
 /// same bytes render and the same windows refuse, only with that status.
 /// Decoder evidence moved format selection into `dv_trace.h`. It still
@@ -142,9 +142,16 @@ pub(crate) fn fel_reconstruction_identity() -> String {
 /// the bytes are not shown to be the same, and every title is measured again.
 /// The DM, CM4 and base controls printed identical output with both
 /// dependency images on ANV and lavapipe.
+/// Bumped to v4 with the sources unchanged: the server requests the
+/// `pq-ccm001-*` exports (the layers composed as ETSI GS CCM 001 specifies)
+/// instead of `pq-bilinear-*`, and those admit a `vdr_in_max` that binds. Both
+/// the measured picture and what is refused changed, so every title is
+/// measured again. Re-pinned within v4 for faster MMR chroma, shared terms and
+/// then the tiled passes: the integers are the same (`run_fel_compose_parity.py`
+/// on an Apple and an Intel GPU: 188 pictures equal, 12 refused by both).
 #[cfg(test)]
 pub(crate) const FEL_RECONSTRUCTION_SOURCES: &str =
-    "105c0aabbf42057f46d5e38deb8654673399f73f41cbd31bdbfe36634e0ec980";
+    "37f9e4201cdfd6256a684ae1337782e33fa0743ba8fb21ba1d02ea9cc096f886";
 
 /// Advance with each new title scanner release. All eligible workers must
 /// have the store guard before the first advance. At one generation the
@@ -1024,7 +1031,7 @@ mod title_scanner_identity_tests {
         assert_eq!(
             hex::encode(sources.finalize()),
             FEL_RECONSTRUCTION_SOURCES,
-            "the FEL reconstruction changed: if the pq-bilinear picture it exports \
+            "the FEL reconstruction changed: if the pq-ccm001 picture it exports \
              changed, or it refuses different metadata (a require_content check or \
              the RPU parser in PLURX_DV_DEPENDENCY_INPUTS; stored refusals clear only \
              on a bump), bump FEL_RECONSTRUCTION_VERSION (every title is measured \

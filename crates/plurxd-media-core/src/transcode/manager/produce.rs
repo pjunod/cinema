@@ -240,8 +240,8 @@ impl TranscodeManager {
                 "selected fixture application capacity overflow",
             )
         })?;
-        runtime
-            .refresh_admission_capacity(deadline)
+        let (_, sample) = runtime
+            .refresh_admission_capacity_held(deadline)
             .await
             .map_err(|error| {
                 SelectedStaticResolverTestError::before_owner(format!(
@@ -260,6 +260,7 @@ impl TranscodeManager {
         let mut owner = runtime
             .prepare_fixed_planning_probe(probe, deadline)
             .map_err(|error| SelectedStaticResolverTestError::before_owner(error.to_string()))?;
+        drop(sample);
         let application = match owner.take_application_lease(application_bytes) {
             Ok(application) => application,
             Err(error) => {

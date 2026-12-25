@@ -1855,7 +1855,8 @@ final class AppModel: ObservableObject {
     /// A fresh authorized Shared plan from fresh B details. `fileId` nil takes
     /// the first deliverable file of those details (the next episode, which
     /// inherits nothing from the episode that ended).
-    func prepareSharedPlayback(reference: SharedPlaybackReference, fileId requested: String?, current: (@MainActor () -> Bool)? = nil) async throws -> SharedPlaybackPlan {
+    /// `fromStart` ignores this server's saved position, for Start over.
+    func prepareSharedPlayback(reference: SharedPlaybackReference, fileId requested: String?, fromStart: Bool = false, current: (@MainActor () -> Bool)? = nil) async throws -> SharedPlaybackPlan {
         do {
             guard current?() ?? true else { throw CancellationError() }
             let catalogue = try SharedLibraryClient()
@@ -1872,7 +1873,7 @@ final class AppModel: ObservableObject {
             let client = try SharedDecisionClient()
             let result = try await client.decision(context: context, quality: playbackQuality, displayPeak: hdrDisplayPeak)
             guard !Task.isCancelled, current?() ?? true else { throw CancellationError() }
-            let position = detail.watch.map { $0.watched ? 0 : $0.positionMs } ?? 0
+            let position = fromStart ? 0 : (detail.watch.map { $0.watched ? 0 : $0.positionMs } ?? 0)
             let subject = SharedPlaybackSubject(context: context, title: detail.item.title, resumeMs: position, watchSequence: detail.watch?.sequence ?? 0)
             return try SharedPlaybackPlan.make(subject: subject, decision: result.decision, caps: result.caps, quality: playbackQuality)
         } catch { noteAuthFailure(error); throw error }

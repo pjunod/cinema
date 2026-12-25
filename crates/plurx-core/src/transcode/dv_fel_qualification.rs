@@ -507,7 +507,7 @@ impl FelRecipeOutput {
             rate: (rate.0 / divisor, rate.1 / divisor),
         }
     }
-    pub const EXPORT: &'static str = "pq-bilinear-yuv420p10-v1";
+    pub const EXPORT: &'static str = super::dv_processing::FEL_YUV420P10_EXPORT;
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
