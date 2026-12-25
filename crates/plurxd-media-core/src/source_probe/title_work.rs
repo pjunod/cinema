@@ -101,37 +101,6 @@ fn verdict_only_yield(output: &TitleOutput, now: i64) -> JobSettlement {
     }
 }
 
-/// The code of a title job attempt charged because a `Requalify` turn's
-/// measurement ended in an error.
-const REQUALIFY_FAILED: &str = "fel_qualification_failed";
-
-/// How a `Requalify` turn settles when its measurement ended in `error`,
-/// stored no verdict and was not interrupted: a charged attempt under its own
-/// code, or `None` for any other turn or outcome.
-///
-/// The turn exists for that verdict. Handing the job back uncharged
-/// (`title_qualification_continuation`, or `fel_recipe_pending` on this
-/// node's own reopen) left nothing durable: the title stayed stale, and this
-/// node took the same job again after every retry interval, for as long as
-/// the measurement kept failing. Charged, the failure is on the job with its
-/// reason in the log, and at the attempt limit the job fails where an
-/// operator sees it. A turn that measured, found nothing due or was
-/// interrupted is still handed back uncharged.
-fn requalify_failure_settlement(
-    requalify: bool,
-    error: Option<&str>,
-    (job_id, failed_attempts): (&str, i64),
-    now: i64,
-) -> Option<JobSettlement> {
-    (requalify && error.is_some()).then(|| JobSettlement::Retry {
-        error_code: REQUALIFY_FAILED.into(),
-        not_before_ms: now.saturating_add(crate::background_jobs::retry_delay_ms(
-            job_id,
-            failed_attempts,
-        )),
-    })
-}
-
 /// The recipe a maintenance title job measures. A head's or the sweep's
 /// target measures its native recipe: the exact one a viewer's head names, or
 /// for the sweep's reopen whatever this node runs now. The reopen can wait
@@ -708,10 +677,6 @@ impl TitleTask {
             #[cfg(not(target_os = "linux"))]
             let verdict_only = false;
             #[cfg(target_os = "linux")]
-            let requalify_turn = requalify;
-            #[cfg(not(target_os = "linux"))]
-            let requalify_turn = false;
-            #[cfg(target_os = "linux")]
             let task_tools = Arc::clone(&tools);
             // Idle admission also pays for stack slots in this branch. Keep
             // construction of the owned job outside the admission poll frame.
@@ -728,7 +693,6 @@ impl TitleTask {
                     cancel.clone(),
                     Arc::clone(&yield_reason),
                     verdict_only,
-                    requalify_turn,
                 )
             });
             return Ok(Some(Self {
@@ -1331,13 +1295,9 @@ async fn execute(
     shutdown: CancellationToken,
     yield_reason: YieldReason,
     verdict_only: bool,
-    requalify: bool,
 ) -> bool {
     #[cfg(not(target_os = "linux"))]
     let _ = verdict_only;
-    // Why this attempt's FEL measurement ended without a verdict, when it
-    // ended in an error of its own and was not interrupted.
-    let measurement_error = std::sync::OnceLock::<String>::new();
     // One new Arc allocation shares this SAME moved original admission with
     // its native/pipe cleanup. This lifetime carrier is no finite peak bound.
     let admission = Arc::new(admission);
@@ -1418,8 +1378,8 @@ async fn execute(
             },
         ),
         #[cfg(target_os = "linux")]
-        box_background_work(|| async {
-            let failed = qualify_owned(
+        box_background_work(|| {
+            qualify_owned(
                 &state,
                 &file,
                 &demand,
@@ -1431,10 +1391,6 @@ async fn execute(
                 &source_version,
                 progress,
             )
-            .await;
-            if let Some(error) = failed {
-                let _ = measurement_error.set(error);
-            }
         }),
         #[cfg(not(target_os = "linux"))]
         std::future::ready(()),
@@ -1491,26 +1447,7 @@ async fn execute(
             error_code: "title_source_changed".into(),
         })
     } else {
-        let requalify_failed = requalify_failure_settlement(
-            requalify,
-            measurement_error.get().map(String::as_str),
-            (&job.id, job.failed_attempts),
-            now_ms(),
-        );
         match result {
-            // The turn was for the verdict and its measurement failed: the
-            // attempt is charged, not handed back as if it had measured.
-            Ok(TitleAcquisition::Complete(_)) if requalify_failed.is_some() => {
-                tracing::warn!(
-                    target: "plurxd::dv",
-                    job = job.id,
-                    file_id = file.id,
-                    error = measurement_error.get().map(String::as_str).unwrap_or_default(),
-                    attempt = job.failed_attempts + 1,
-                    "FEL re-qualification failed; the attempt is charged"
-                );
-                requalify_failed
-            }
             Ok(TitleAcquisition::Complete(stats)) => {
                 // A title this scan found to have no full layer (MEL, or RPUs
                 // that disagree) is never FEL-qualified: a request left on it
@@ -1619,10 +1556,6 @@ async fn execute(
     published
 }
 
-/// Measure the title's FEL verdict under this attempt. Returns why it ended
-/// without one when that was an error of the measurement itself and not a
-/// stop asked of it; `None` when it stored a verdict, had nothing due, was
-/// busy or was interrupted.
 #[cfg(target_os = "linux")]
 #[expect(
     clippy::too_many_arguments,
@@ -1639,7 +1572,7 @@ async fn qualify_owned(
     fence: &crate::background_jobs::JobFence,
     source_version: &Option<String>,
     progress: Option<&dyn AnalysisProgressSink>,
-) -> Option<String> {
+) {
     let deps = super::fel_qualification::QualificationDeps {
         store: state.store.as_ref(),
         transcode: state.transcode.as_ref(),
@@ -1726,19 +1659,13 @@ async fn qualify_owned(
         Ok(super::fel_qualification::Qualification::Stored(verdict)) => {
             tracing::debug!(target: "plurxd::dv", file_id = file.id,
                             admitted = verdict.admitted, "FEL qualification stored");
-            None
         }
         Ok(outcome) => {
             tracing::debug!(target: "plurxd::dv", file_id = file.id, ?outcome, "FEL qualification");
-            None
         }
         Err(error) => {
             tracing::warn!(target: "plurxd::dv", file_id = file.id, %error,
                             "FEL qualification did not complete; the title keeps the plain conversion");
-            // A stop asked of this measurement (the job's own cancellation,
-            // shutdown, or the admission taking its capacity back) is not an
-            // error of the measurement.
-            (!qualification.is_cancelled() && !shutdown.is_cancelled()).then_some(error)
         }
     }
 }
