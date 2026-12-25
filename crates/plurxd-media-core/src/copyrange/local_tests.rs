@@ -832,7 +832,7 @@ mod engine {
             recovery_epoch: String::new(),
         };
         assert!(
-            attach_test_local_rolling_range(&manager, &fixture.file, &recovery)
+            attach_test_local_rolling_range(&manager, &fixture.file, 0.0, &recovery)
                 .await
                 .expect("a refusal can fall back")
                 .is_none()
@@ -842,6 +842,7 @@ mod engine {
         let started = within(attach_test_local_rolling_range(
             &manager,
             &fixture.file,
+            0.0,
             &recovery,
         ))
         .await
@@ -885,6 +886,82 @@ mod engine {
         );
         released(&fixture.store).await;
         assert!(!payload.exists(), "the rolling session retires its range");
+    }
+
+    /// A resumed range keeps the source's clock, so its captions are mapped
+    /// onto its landing. Mapped onto zero they would be early by the whole
+    /// seek, and never show.
+    #[cfg_attr(not(target_os = "linux"), ignore = "requires the Linux FFmpeg fixture")]
+    #[tokio::test]
+    async fn a_resumed_local_ranges_captions_use_its_media_clock() {
+        use crate::transcode::{
+            attach_test_local_rolling_range, SessionRecoveryIdentity, TranscodeManager,
+        };
+        use plurx_core::playback_principal::PlaybackPrincipal;
+        use plurx_core::transcode::{EncoderCaps, Pipeline};
+
+        plurx_core::testfixtures::require_ffmpeg();
+        let fixture = Session::on(&plurx_core::testfixtures::source("closed-gop"), 12_000).await;
+        let manager = Arc::new(
+            TranscodeManager::new(
+                Arc::clone(&fixture.store),
+                fixture.work.path().to_owned(),
+                EncoderCaps::default(),
+                Pipeline::Cpu,
+            )
+            .with_source_identity(NODE.into(), fixture.identity.boot_id)
+            .with_copy_observation_dir(Some(fixture.observation_root.clone())),
+        );
+        let recovery = SessionRecoveryIdentity {
+            principal: PlaybackPrincipal::LocalUser { user_id: 7 },
+            incarnation_id: uuid::Uuid::new_v4().to_string(),
+            recovery_epoch: String::new(),
+        };
+        let started = within(attach_test_local_rolling_range(
+            &manager,
+            &fixture.file,
+            6.0,
+            &recovery,
+        ))
+        .await
+        .expect("local attachment is bounded")
+        .expect("registration")
+        .expect("the local range serves");
+        let (playlist, owner) = manager
+            .playlist_with_owner(&started.session_id)
+            .await
+            .map_err(|_| "no playlist")
+            .expect("EVENT playlist");
+        let lead = String::from_utf8(playlist)
+            .expect("a text playlist")
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("#PLURX-PICTURE-LEAD-MS:")?
+                    .parse::<f64>()
+                    .ok()
+            })
+            .unwrap_or(0.0)
+            / 1_000.0;
+        // The film's clock starts at zero, so the media's clock at the
+        // playlist's start is the film time of its earliest packet.
+        assert!(
+            started.media_origin_seconds > 3.0,
+            "it resumed: {}",
+            started.media_origin_seconds
+        );
+        let zero = owner.caption_zero_90khz() as f64 / 90_000.0;
+        assert!(
+            (zero - (started.media_origin_seconds - lead)).abs() <= 0.003,
+            "captions map onto {zero}, the media starts at {} less {lead}",
+            started.media_origin_seconds
+        );
+        drop(owner);
+        assert!(
+            manager
+                .stop_session(&started.session_id, "client_released")
+                .await
+        );
+        released(&fixture.store).await;
     }
 
     #[cfg_attr(not(target_os = "linux"), ignore = "requires the Linux FFmpeg fixture")]

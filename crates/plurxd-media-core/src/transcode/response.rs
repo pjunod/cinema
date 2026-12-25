@@ -39,6 +39,19 @@ impl MediaResponseOwner {
         }
     }
 
+    /// The media's decode clock at the playlist's start, in 90 kHz ticks: what
+    /// a WebVTT segment's `X-TIMESTAMP-MAP` is written in. Only a local copy
+    /// range keeps the source's clock; every other session starts at zero.
+    pub fn caption_zero_90khz(&self) -> u64 {
+        #[cfg(unix)]
+        if let MediaResponseOwnerKind::Rolling { session, .. } = &self.0 {
+            if let Some(range) = session.backing.local_range() {
+                return range.output_zero_90khz().unwrap_or(0);
+            }
+        }
+        0
+    }
+
     /// Structural identity of the exact attached presentation, not a request hint.
     pub fn is_scalar_vod(&self) -> bool {
         match &self.0 {

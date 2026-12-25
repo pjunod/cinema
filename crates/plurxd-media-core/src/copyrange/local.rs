@@ -605,6 +605,13 @@ impl LocalCopyRange {
             .await
     }
 
+    /// The range's own decode clock at its playlist's start, in 90 kHz ticks;
+    /// `None` until the origin is known. Its output keeps the source's clock,
+    /// so a seeked range starts at its landing, not at zero.
+    pub fn output_zero_90khz(&self) -> Option<u64> {
+        self.production.output_zero_90khz()
+    }
+
     /// How long after the range's media origin its first picture is shown:
     /// a native player calls that picture zero, hls.js the origin.
     pub fn picture_lead_ms(&self) -> i64 {

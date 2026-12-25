@@ -234,6 +234,7 @@ impl TranscodeManager {
 pub async fn attach_test_local_rolling_range(
     manager: &TranscodeManager,
     file: &MediaFile,
+    start_seconds: f64,
     recovery: &SessionRecoveryIdentity,
 ) -> Result<Option<StartInfo>, String> {
     manager
@@ -242,7 +243,7 @@ pub async fn attach_test_local_rolling_range(
             context: HlsContext {
                 bandwidth: None,
                 file_id: file.id,
-                start_seconds: 0.0,
+                start_seconds,
                 media_origin_seconds: 0.0,
                 codecs: String::new(),
                 codec_facts: None,
