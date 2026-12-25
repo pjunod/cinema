@@ -523,6 +523,14 @@ const COMPLETED_REMOVAL_ROWS: [&str; 6] = [
 async fn restore_archive_holding(
     rows: &[&str],
 ) -> (tempfile::TempDir, PathBuf, Result<(), StoreError>) {
+    restore_archive_remapping(rows, &[]).await
+}
+
+#[cfg(feature = "hiqlite-store")]
+async fn restore_archive_remapping(
+    rows: &[&str],
+    remaps: &[(PathBuf, PathBuf)],
+) -> (tempfile::TempDir, PathBuf, Result<(), StoreError>) {
     let data = tempfile::tempdir().expect("builder fixture");
     let destination = tempfile::tempdir().expect("destination fixture");
     let snapshot = portable_snapshot_fixture(data.path(), "cluster-backup-test");
@@ -550,10 +558,62 @@ async fn restore_archive_holding(
     let target_parent = tempfile::tempdir().expect("target parent");
     let target = target_parent.path().join("restored");
     let result =
-        restore_cluster_backup_archive(&artifact, &membership_test_config(&target), &[], None)
+        restore_cluster_backup_archive(&artifact, &membership_test_config(&target), remaps, None)
             .await
             .map(|_| ());
     (target_parent, target, result)
+}
+
+/// A film whose replaced original only its guard still names, restored under
+/// another mount: the guard must follow the film.
+#[cfg(feature = "hiqlite-store")]
+#[tokio::test]
+async fn restore_remap_takes_a_dv_recovery_guard_with_its_film() {
+    let (_parent, target, result) = restore_archive_remapping(
+        &[
+            "INSERT INTO dv_recovery_guards VALUES('guard-1',1,1,'/srv/media/movie.mkv',
+               '/srv/media/.movie.mkv.plurx-dv-1/replacement.p81.public-proof','active',1,1);
+             INSERT INTO dv_recovery_guards VALUES('guard-2',2,1,'/other/film.mkv',
+               '/other/.film.mkv.plurx-dv-2/replacement.p81.public-proof','active',1,1);
+             INSERT INTO dv_conversions(file_id,state,queued_at_ms,recovery_guard_id)
+               VALUES(1,'committed',1,'guard-1');",
+        ],
+        &[(PathBuf::from("/srv/media"), PathBuf::from("/mnt/nas/media"))],
+    )
+    .await;
+    result.expect("restore with a remap");
+    let restored = Connection::open(
+        target
+            .join(HIQLITE_ACTIVE_DIRNAME)
+            .join("state_machine/db")
+            .join(HIQLITE_DATABASE_FILENAME),
+    )
+    .expect("restored image");
+    let guards = restored
+        .prepare("SELECT source_path||' '||recovery_path FROM dv_recovery_guards ORDER BY guard_id")
+        .expect("guards")
+        .query_map((), |row| row.get::<_, String>(0))
+        .expect("guard rows")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("guard paths");
+    assert_eq!(
+        guards,
+        [
+            "/mnt/nas/media/movie.mkv \
+             /mnt/nas/media/.movie.mkv.plurx-dv-1/replacement.p81.public-proof",
+            "/other/film.mkv /other/.film.mkv.plurx-dv-2/replacement.p81.public-proof",
+        ]
+    );
+    assert_eq!(
+        restored_count(
+            &restored,
+            "SELECT COUNT(*) FROM dv_conversions d JOIN files f ON f.id=d.file_id
+               JOIN dv_recovery_guards g ON g.guard_id=d.recovery_guard_id
+              WHERE g.source_path=f.path",
+        ),
+        1,
+        "the guard still names its film"
+    );
 }
 
 #[cfg(feature = "hiqlite-store")]
