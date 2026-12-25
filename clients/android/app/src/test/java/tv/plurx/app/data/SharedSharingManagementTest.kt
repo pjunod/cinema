@@ -187,6 +187,8 @@ class SharedSharingManagementTest {
             assertNotNull(runCatching { draft.acceptInvitation(invalid, draft.snapshot()!!.revision) }.exceptionOrNull())
             assertEquals(scanned, draft.snapshot()!!.invitation)
         }
+        assertTrue(draft.acceptInvitation("cinema-connect-qr1:{}\n[{}]", draft.snapshot()!!.revision))
+        assertTrue(draft.snapshot()!!.invitation.startsWith("cinema-connect-v1:"))
         val beforeLogout = draft.snapshot()!!.revision
         Session.token = "replacement"
         assertFalse(draft.acceptInvitation(scanned, beforeLogout)); assertNull(draft.snapshot())

@@ -317,7 +317,7 @@ struct SharedSharingManagementView: View {
     private func acceptQR(_ payload: String, request: QRRead) {
         guard qrRead?.id == request.id, secrets.accepts(request.revision) else { return }
         do {
-            let invitation = try SharedSharingInvitationQR.invitation(payload)
+            let invitation = try SharedSharingInvitationQR.scanned(payload)
             guard secrets.acceptInvitation(invitation, ifRevision: request.revision) else { return }
             qrRead = nil
             message = "Invitation ready. Choose Add this server, then read the pairing code to the other server's owner."; panel = .use

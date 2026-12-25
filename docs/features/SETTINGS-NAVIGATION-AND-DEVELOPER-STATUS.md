@@ -163,16 +163,24 @@ below are history. Per-item rulings and the Fable review are in
 
 | Where it is now | Items |
 |---|---|
-| Developer | Mac video processing · Mac HEVC output · Unverified HEVC copy · Show individual nodes (2026-12-23) · Public address (2026-12-24) |
+| Developer | Mac video processing · Mac HEVC output · Unverified HEVC copy |
 | Playback → Dolby Vision and HDR | Dolby Vision processing · Display-targeted HDR10-E / SDR · FEL preservation (P8.1) · F+ curves (with spool delete) |
 | Playback → Reusable output | Complete-output preparation (plus the player's per-playback "Keep a reusable copy" switch) |
 | Playback → Advanced server delivery | Reordered VOD frames |
 | Sharing | Cinema shared libraries switch |
 | Remotes & devices (new tab, also the non-admin device page) | Companion remotes · Background invitations · this device's CEC, receiver and companion preferences |
+| Cluster | Show individual nodes, in Cluster settings · Public address, its own card (both 2026-12-24) |
 | Integrations | Jellyfin client compatibility |
 | System | HTTPS · Playback restart recovery (read-only, collapsed) |
 | Always on, switch removed | Adaptive Auto quality · Fit Auto to display · Network priors · Rolling output retention · Content-aware encoding |
 | Removed | CODECS on SDR master playlists (feature and code deleted) · advisory-only cards: Indexing while serving, Applied view, Create plan, Processed DV upgrade, Diagnostic ZIP reports |
+
+**Decision, 2026-12-24 (autonomous, pending the owner's check).** Both Cluster
+items moved as the last slice of the
+[agreed design](../cluster/CLUSTER-IDENTITY-PRESENTATION.md#4-slices). Their two
+acceptance checks are **open, not run**: a real Plex-family client choosing the
+server with Show individual nodes off and on; one sign-in at a real public
+address surviving the stop of the node that served it.
 
 Old `#/settings/developer/<anchor>` links redirect to the new section
 (`DEVELOPER_MOVED` in `web/pages/settings-panels.js`). The Apple and Android
@@ -228,8 +236,6 @@ graduates in this change; **(c)** unclear, stays and is listed for Paul.
 | Shared storage budgets | storage domains | [DURABLE-WORK-QUEUE-STATUS](../cluster/DURABLE-WORK-QUEUE-STATUS.md) | as durable work: deployed | none | **(b) graduated: Settings → Libraries** beside its roots; desired revisions save immediately and the card reports pending readers/jobs until safe application ([status](../server/STORAGE-DOMAINS-DEFERRED-APPLY-STATUS.md)) |
 | CODECS on SDR master playlists (added 2026-10-04) | `playback_sdr_master_codecs` (`playback.sdr_master_codecs`), default off | S-10 ([HONEST-MASTER-PLAYLIST](../streaming/HONEST-MASTER-PLAYLIST.md#the-sdr-codecs-developer-switch)) | SDR `CODECS` implemented; off restores the pre-S-10 master | Apple TV and iPhone device check that every SDR variant is still offered with `CODECS` printed (§5.4) | (a) stays → default on and the switch is removed |
 | Unverified HEVC copy | `hevc_unverified_copy` | [HEVC-COLOR-CORRUPTION-RCA-AND-FIX](../streaming/HEVC-COLOR-CORRUPTION-RCA-AND-FIX.md) | proof-before-stripping containment `87ca67c0e` deployed in `55aa430fd` | complete-scan proof for every HEVC title VOD copies | (a) stays → removed, or Playback escape hatch (Paul's choice) |
-| Show individual nodes (added 2026-12-23) | `cluster_present_nodes` (`cluster.present_nodes`), default off | the cluster identity presentation design (pull request 2943), slice 1 | GDM and the Plex facade built; later slices open | a real Plex-family client choosing the server with the switch off and on; the later slices | (a) stays → Settings → Cluster when the later slices land |
-| Public address (added 2026-12-24) | `cluster_public_url` (`cluster.public_url`), default empty | [CLUSTER-IDENTITY-PRESENTATION](../cluster/CLUSTER-IDENTITY-PRESENTATION.md), slice 4 | page-load redirect, save-time check, `plurxd cluster clear-public-url` and the header's node label built | one sign-in at a real public address surviving the stop of the node that served it | (a) stays → Settings → Cluster beside Show individual nodes |
 | Jellyfin client compatibility | `jellyfin_compatibility_enabled` | [Jellyfin build](../clients/JELLYFIN-COMPATIBILITY-BUILD.md) | J0/J1 integrated; J2 under implementation | frozen-candidate catalog, artwork, playback, tracks, watch and cluster qualification | (a) stays → Settings → Integrations |
 | Mac video processing (2026-10-07) | `macos_video_processing_enabled` (`playback.macos_video_processing_enabled`), default off | [Mac processing status](../streaming/MACOS-VIDEO-PROCESSING-STATUS.md), M0–M6 | integrated on effort at `93658e211`; isolated SDR/HDR VOD bytes observed; independent review active | encoded VOD seek/resume, cancellation/recovery, cache and cluster revalidation, native bound-source planning for normalized continuous VOD, named-display visual checks, target Mac/client startup/concurrency/soak evidence | (a) stays → Playback → Advanced server delivery; saved choice is always accepted, readiness is advisory and graduation preserves explicit values |
 | Live TV deinterlace cadence | `live_tv_deinterlace_output` | S-08 | merged: M1–M4 | M5 media1 QSV/VAAPI qualification | (a) stays → Settings → Live TV → **graduated 2026-10-10** to Settings → Live TV, after the HDHomeRun tuner card |
@@ -319,7 +325,8 @@ needed and no stored choice moved.
 
 *Cluster settings* is a new section below the Cluster health board. It is
 drawn only on a clustered server, as the switches it holds mean nothing on a
-single node. The PGS overlay and quality switching sit in Playback's main
+single node. Public address works without a cluster, so its card and Show
+individual nodes, which stops its redirect, are drawn there too. The PGS overlay and quality switching sit in Playback's main
 section, not inside Advanced server delivery: they are viewer-visible
 choices, not delivery tuning.
 
