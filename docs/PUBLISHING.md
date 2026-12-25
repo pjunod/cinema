@@ -305,14 +305,14 @@ declines to run anywhere else.
 An app whose entire function is "connect to a server you host" is testable only
 if the tester has a server. Apple's reviewers will not stand one up, and
 [Guideline 2.1](https://developer.apple.com/app-store/review/guidelines/#performance)
-lets them reject anything they can't exercise. This is the single most common
-rejection for self-hosted clients, and it is not a code problem.
+lets them reject anything they can't exercise. This is the most common
+rejection for self-hosted clients, not a code problem.
 
 Three ways out, in increasing order of effort:
 
 **Internal TestFlight only.** Testers you add by Apple ID under your own
-account (up to 100) get builds with **no review at all**. They have their own
-Cinema server or access to yours, so the problem evaporates. If the audience is
+account (up to 100) get builds with **no review at all**. They use their
+own Cinema server or yours. If the audience is
 you, family, and a handful of friends, stop reading at §2 — this is the whole
 answer, and it costs one $99/yr membership.
 
@@ -326,14 +326,14 @@ listing copy and privacy disclosures matter too (§3).
 ### What a demo server has to be
 
 [`deploy/review-demo`](../deploy/review-demo/README.md) builds one that meets this
-table, with Terraform: `apply` stands it up and `destroy` removes it.
+table, with Terraform. `destroy` removes it.
 
 | Requirement | Why |
 |---|---|
 | Reachable from the public internet, over **HTTPS with a real certificate** | A reviewer on a corporate network can't reach `10.42.1.10`, and a self-signed cert reads as "broken app" |
-| A dedicated **demo account**, non-admin, password in the App Review notes | Never hand out an admin login; a reviewer poking Settings → Libraries on your real server is a bad day |
-| Seeded with content you have the **right to distribute** | This is the part people get wrong |
-| Up for the whole review window, and again for every resubmission | Reviews get reassigned; a server that was up on Tuesday and down on Thursday reads as a broken app |
+| A dedicated **demo account**, non-admin, password in the App Review notes | Never hand out an admin login |
+| Seeded with content you have the **right to distribute** | See below |
+| Up for the whole review window, and again for every resubmission | Reviews get reassigned, and a server that is down reads as a broken app |
 
 **On the content:** use films that are legally yours to show a stranger. The
 Blender open movies (*Big Buck Bunny*, *Sintel*, *Tears of Steel*, *Cosmos
@@ -448,7 +448,6 @@ blocks the "Submit for Review" button:
 binary (§4) and must agree with it. The manifest declares customer support,
 performance data, other diagnostic data, product interaction and user ID. Each
 is linked to the user, used for app functionality, and not used for tracking.
-If the manifest changes, change the label too.
 
 **Privacy policy URL** — required, and TestFlight's Test Information page asks
 for one too. The published policy is
