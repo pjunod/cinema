@@ -3160,6 +3160,7 @@ fn apply_restore_image_changes(
         }
     }
     remap_dv_recovery_guards(&transaction, remaps)?;
+    remap_dv_lost_conversions(&transaction, remaps)?;
     clear_restored_coordination(&transaction)?;
     // Published DVR paths and their manifest must move together. An unchanged
     // old absolute manifest path would hide a valid restored recording.
@@ -3270,6 +3271,61 @@ fn remap_dv_recovery_guards(
                 )
                 .map_err(|error| failed("remapping", error))?;
         }
+    }
+    Ok(())
+}
+
+/// These name films that have no row any more: only this can bring them back
+/// from a working directory under the new mount.
+#[cfg(feature = "hiqlite-store")]
+fn remap_dv_lost_conversions(
+    transaction: &rusqlite::Transaction<'_>,
+    remaps: &[(PathBuf, PathBuf)],
+) -> Result<(), StoreError> {
+    let failed = |action: &str, error: String| {
+        StoreError::Migration(format!("{action} lost Dolby Vision conversions: {error}"))
+    };
+    if !restored_table_exists(transaction, "dv_lost_conversions")? {
+        return Ok(());
+    }
+    let lost = transaction
+        .prepare(
+            "SELECT file_id, source_path, library_paths FROM dv_lost_conversions
+              ORDER BY file_id, source_path",
+        )
+        .and_then(|mut statement| {
+            let rows = statement.query_map((), |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .map_err(|error| failed("reading restored", error.to_string()))?;
+    for (file_id, source, folders) in lost {
+        let new_source = remap_path(&source, remaps)?;
+        let new_folders = folders
+            .as_deref()
+            .map(|folders| {
+                let folders: Vec<String> = serde_json::from_str(folders)
+                    .map_err(|error| failed("decoding", error.to_string()))?;
+                let folders = folders
+                    .iter()
+                    .map(|folder| remap_path(folder, remaps))
+                    .collect::<Result<Vec<_>, _>>()?;
+                serde_json::to_string(&folders)
+                    .map_err(|error| failed("encoding", error.to_string()))
+            })
+            .transpose()?;
+        transaction
+            .execute(
+                "UPDATE dv_lost_conversions SET source_path=?1, library_paths=?2
+                  WHERE file_id=?3 AND source_path=?4",
+                rusqlite::params![new_source, new_folders, file_id, source],
+            )
+            .map_err(|error| failed("remapping", error.to_string()))?;
     }
     Ok(())
 }

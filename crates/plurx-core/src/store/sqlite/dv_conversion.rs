@@ -11,12 +11,14 @@ use crate::error::StoreError;
 use crate::store::dv_conversion::{
     eligibility_reason, held_reason, validate_recovery_guard_identity, DV_ORIGINAL_KEPT_ANYWAY,
 };
+use crate::store::dv_lost_conversions::page;
 use crate::store::{
     keys, DvCommittedCleanup, DvConversion, DvConversionCandidate, DvConversionMode,
     DvConversionProgress, DvConversionProgressSnapshot, DvConversionQueueBatch, DvConversionState,
-    DvConversionStore, DvRecoveryGuard, DvRecoveryGuardSnapshot, DvRecoveryGuardState,
-    DvRecoveryGuardSummary, QueueDvConversionOutcome, DV_CONVERSION_LEDGER_READ_MAX,
-    DV_CONVERSION_MODE_DISABLED_REASON, DV_CONVERSION_QUEUE_BATCH_MAX, DV_RECOVERY_GUARD_READ_MAX,
+    DvConversionStore, DvLostConversion, DvRecoveryGuard, DvRecoveryGuardSnapshot,
+    DvRecoveryGuardState, DvRecoveryGuardSummary, QueueDvConversionOutcome,
+    DV_CONVERSION_LEDGER_READ_MAX, DV_CONVERSION_MODE_DISABLED_REASON,
+    DV_CONVERSION_QUEUE_BATCH_MAX, DV_RECOVERY_GUARD_READ_MAX,
 };
 
 const JOINED_CONVERSION_COLS: &str = "d.file_id, d.state, d.el_type, d.original_path,
@@ -155,6 +157,25 @@ fn queue_refusal_outcome(
             }
         }
     })
+}
+
+pub(super) fn settle_lost(
+    conn: &Connection,
+    file_id: i64,
+    source_path: &str,
+    problem: Option<&str>,
+) -> Result<bool, StoreError> {
+    let changed = match problem {
+        Some(problem) => conn.execute(
+            "UPDATE dv_lost_conversions SET problem = ?1 WHERE file_id = ?2 AND source_path = ?3",
+            params![problem, file_id, source_path],
+        )?,
+        None => conn.execute(
+            "DELETE FROM dv_lost_conversions WHERE file_id = ?1 AND source_path = ?2",
+            params![file_id, source_path],
+        )?,
+    };
+    Ok(changed == 1)
 }
 
 /// Both statements in the caller's transaction, or neither.
@@ -988,6 +1009,26 @@ impl DvConversionStore for SqliteStore {
             )? == 1)
         })
         .await
+    }
+
+    async fn dv_lost_conversions(
+        &self,
+        after: (i64, &str),
+        limit: i64,
+        only_problems: bool,
+    ) -> Result<Vec<DvLostConversion>, StoreError> {
+        page(self, after, limit, only_problems).await
+    }
+
+    async fn settle_dv_lost_conversion(
+        &self,
+        file_id: i64,
+        source_path: &str,
+        problem: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        let (path, problem) = (source_path.to_owned(), held_reason(problem));
+        self.with_conn(move |conn| settle_lost(conn, file_id, &path, problem.as_deref()))
+            .await
     }
 
     async fn retire_dv_recovery_guard_intent(
@@ -1936,6 +1977,9 @@ mod tests {
             // v166 adds the empty DV active-area table; the shared rewind
             // drops it before v165.
             "CREATE TABLE dv_active_area",
+            // v175 adds the empty table of lost conversions and its triggers;
+            // the source-tail rewind drops them first.
+            "CREATE TABLE dv_lost_conversions",
             // v167 adds the unconfirmed binding and unproved core columns;
             // the source-tail rewind drops them while nothing is unproved.
             "ADD COLUMN unconfirmed",

@@ -3891,13 +3891,20 @@ be removed automatically, but its large files are. Nothing is deleted anywhere
 while the original is in the working directory, its record says that it may be,
 or no film is at the path.
 
+If a film leaves the library while its conversion is unfinished, a film that is
+in the working directory goes back to its path if that is empty, and the
+directory is removed. Nothing is replaced. An empty or unreadable folder may
+only be unmounted, so it is tried again.
+
 `GET /api/v1/dv-conversions` has two shapes. With `?file_ids=` (comma
 separated, at most **256** ids and 6 KiB of raw input, each malformed token
 its own 400) it returns per-file ledger rows and eligibility. Without it,
 optionally narrowed by `?library_id=`, it returns tool `capabilities`, every
 library's mode, the `keep_original` and `parallel` settings, `progress`
 (`eligible`, `queued`, `running`, `verified`, `committed`, `failed`),
-`progress_by_library`, and `recovery_guards`. Progress and guards are read in
+`progress_by_library`, `recovery_guards`, and `lost_conversions`: the `path`
+and `reason` of at most 64 unfinished conversions whose film was deleted from
+the library and whose files could not be settled. Progress and guards are read in
 one join so the counts and the page come from a coherent snapshot, and
 `orphans_truncated` makes a large orphan set visible as a count even when the
 page is capped at 256.

@@ -20,6 +20,8 @@ pub(super) enum DvRow {
     Committed(i64),
     Conversion(i64),
     Guard(String),
+    /// What the deletion of a film left, by its file id and path.
+    Lost(i64, String),
 }
 
 struct Visits {

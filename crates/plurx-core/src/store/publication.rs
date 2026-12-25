@@ -1173,6 +1173,34 @@ impl<'a> PublicationStore<'a> {
         .await
     }
 
+    pub async fn settle_dv_lost_conversion(
+        &self,
+        file_id: i64,
+        source_path: &str,
+        problem: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        if self.fence.is_none() {
+            return self
+                .store
+                .settle_dv_lost_conversion(file_id, source_path, problem)
+                .await;
+        }
+        self.fenced_call(move |lease, replacement| {
+            Box::pin(async move {
+                self.store
+                    .settle_dv_lost_conversion_fenced(
+                        file_id,
+                        source_path,
+                        problem,
+                        &lease,
+                        &replacement,
+                    )
+                    .await
+            })
+        })
+        .await
+    }
+
     pub async fn retire_dv_recovery_guard_intent(
         &self,
         file_id: i64,

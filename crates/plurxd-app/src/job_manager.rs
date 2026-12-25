@@ -2913,6 +2913,8 @@ impl JobManager {
         }
         let _guard = DvDiskWorkingGuard(Arc::clone(&self));
         self.reconcile_one_committed_dv_cleanup().await;
+        // Before the guards: they wait while an original may be in the scratch.
+        self.settle_lost_dv_conversions().await;
         self.reconcile_one_dv_recovery_guard().await;
         if !self.dv_disk_capabilities.available {
             return;
@@ -3274,6 +3276,202 @@ impl JobManager {
             .await
         {
             tracing::warn!(file_id, %error, "advancing committed Dolby Vision cleanup cursor");
+        }
+    }
+
+    /// Settle what the deletion of films left of their unfinished conversions:
+    /// a film that is away from its path is put back, whatever happened to its
+    /// row. Bounded by a page and by time, as most records have nothing on the
+    /// disk; one that needs work ends the pass.
+    async fn settle_lost_dv_conversions(&self) {
+        const CURSOR: &str = "jobs.dv_disk_lost_conversion_cursor";
+        const ROWS_PER_TICK: i64 = 32;
+        const TIME_PER_TICK: Duration = Duration::from_secs(5);
+
+        let cursor_key = self.local_job_key(CURSOR);
+        let cursor = self
+            .store
+            .get_setting(&cursor_key)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let after = cursor
+            .split_once(':')
+            .and_then(|(id, path)| Some((id.parse::<i64>().ok()?, path)))
+            .unwrap_or_default();
+        let mut due = Vec::new();
+        let mut next = String::new();
+        for after in [after, (0, "")] {
+            let page = match self
+                .store
+                .dv_lost_conversions(after, ROWS_PER_TICK, false)
+                .await
+            {
+                Ok(page) => page,
+                Err(error) => {
+                    tracing::warn!(%error, "selecting Dolby Vision conversions of deleted films");
+                    return;
+                }
+            };
+            let last = (page.len() as i64 == ROWS_PER_TICK)
+                .then(|| page.last())
+                .flatten()
+                .map(|lost| (lost.file_id, lost.source_path.clone()));
+            next = last
+                .as_ref()
+                .map_or_else(String::new, |(id, path)| format!("{id}:{path}"));
+            let asked = |row: &DvRow| {
+                matches!(row, DvRow::Lost(id, path) if (*id, path.as_str()) > after
+                    && last.as_ref().is_none_or(|(end, last)| (*id, path) <= (*end, last)))
+            };
+            self.dv_disk_visits
+                .keep_listed(asked, &page.iter().map(lost_dv_row).collect());
+            for lost in page {
+                // A rest never keeps a film away.
+                if !self
+                    .dv_disk_visits
+                    .rests(&lost_dv_row(&lost), &lost_dv_revision(&lost))
+                    || seen_dv_film(Path::new(&lost.source_path)).await.is_none()
+                {
+                    due.push(lost);
+                }
+            }
+            if !due.is_empty() || last.is_some() || after == (0, "") {
+                break;
+            }
+        }
+        if !due.is_empty() {
+            let mut slot_lease = None;
+            for slot in 0..self.dv_disk_parallel().await {
+                match self
+                    .acquire_job(format!("media:dv-disk-convert:{slot}"))
+                    .await
+                {
+                    Ok(Some(lease)) => {
+                        slot_lease = Some(lease);
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::warn!(slot, %error, "acquiring a slot for the conversion of a deleted film")
+                    }
+                }
+            }
+            let Some(slot_lease) = slot_lease else {
+                return;
+            };
+            let started = Instant::now();
+            for lost in due {
+                self.settle_lost_dv_conversion(&lost, slot_lease.loss_token())
+                    .await;
+                if started.elapsed() > TIME_PER_TICK {
+                    next = format!("{}:{}", lost.file_id, lost.source_path);
+                    break;
+                }
+            }
+            if let Err(error) = slot_lease.release().await {
+                tracing::warn!(%error, "releasing the slot for the conversion of a deleted film");
+            }
+        }
+        if cursor != next {
+            // Best-effort cursor: a failed write only repeats a bounded page.
+            crate::store_result::observe(
+                crate::store_result::Operation::AdvanceLostDvCursor,
+                crate::store_result::Discard::BestEffort,
+                self.store.put_setting(&cursor_key, &next).await,
+            );
+        }
+    }
+
+    async fn settle_lost_dv_conversion(
+        &self,
+        lost: &plurx_core::store::DvLostConversion,
+        slot_loss: CancellationToken,
+    ) {
+        let file_id = lost.file_id;
+        let file_lease = match self
+            .acquire_job(format!("media:dv-disk-convert:file:{file_id}"))
+            .await
+        {
+            Ok(Some(lease)) => lease,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(file_id, %error, "acquiring the file lease for the conversion of a deleted film");
+                return;
+            }
+        };
+        let file_loss = file_lease.loss_token();
+        let loss = CancellationToken::new();
+        let cancel = loss.clone();
+        let loss_watcher = tokio::spawn(async move {
+            tokio::select! {
+                () = file_loss.cancelled() => {}
+                () = slot_loss.cancelled() => {}
+            }
+            cancel.cancel();
+        });
+        let publisher = file_lease.publisher(self.store.as_ref());
+        let settled = async {
+            // Another node may have settled it, or a conversion have begun,
+            // before this one had the lease.
+            let Some(lost) = self
+                .store
+                .dv_lost_conversions((file_id, ""), ROWS_OF_ONE_LOST_FILE, false)
+                .await?
+                .into_iter()
+                .find(|now| now.file_id == file_id && now.source_path == lost.source_path)
+            else {
+                return Ok(());
+            };
+            let row = lost_dv_row(&lost);
+            let left = crate::dv_disk::settle_lost_conversion(
+                &crate::dv_disk::LostConversion {
+                    file_id,
+                    source_path: Path::new(&lost.source_path),
+                    library_paths: &lost.library_paths,
+                    is_live: lost.is_live,
+                    has_guard: lost.has_guard,
+                },
+                self.coordinator.node_id(),
+                &loss,
+            )
+            .await;
+            if loss.is_cancelled() {
+                // Without its lease this node proved nothing.
+                return Ok(());
+            }
+            let Err(why) = left else {
+                publisher
+                    .settle_dv_lost_conversion(file_id, &lost.source_path, None)
+                    .await?;
+                self.dv_disk_visits.forget(&row);
+                return Ok(());
+            };
+            let is_news = self.dv_disk_visits.got_nowhere(
+                row,
+                lost_dv_revision(&lost),
+                LEFTOVER_REST,
+                &why,
+            );
+            if is_news && !lost.is_live {
+                tracing::warn!(file_id, path = %lost.source_path, %why, "the unfinished Dolby Vision conversion of a deleted film is not settled yet");
+                // Only then: nodes may see different troubles.
+                if lost.problem.as_deref() != Some(why.as_str()) {
+                    publisher
+                        .settle_dv_lost_conversion(file_id, &lost.source_path, Some(&why))
+                        .await?;
+                }
+            }
+            Ok::<_, StoreError>(())
+        }
+        .await;
+        if let Err(error) = settled {
+            tracing::warn!(file_id, %error, "settling the conversion of a deleted film");
+        }
+        loss_watcher.abort();
+        if let Err(error) = file_lease.release().await {
+            tracing::warn!(file_id, %error, "releasing the file lease for the conversion of a deleted film");
         }
     }
 
@@ -14092,6 +14290,21 @@ async fn seen_dv_film(path: &Path) -> Option<String> {
         film.len(),
         film.modified().ok()
     ))
+}
+
+/// More than the paths that one file id can have records of.
+const ROWS_OF_ONE_LOST_FILE: i64 = plurx_core::store::DV_LOST_CONVERSION_READ_MAX;
+
+fn lost_dv_row(lost: &plurx_core::store::DvLostConversion) -> DvRow {
+    DvRow::Lost(lost.file_id, lost.source_path.clone())
+}
+
+/// All that a look at it depends on, but not what the last one said.
+fn lost_dv_revision(lost: &plurx_core::store::DvLostConversion) -> String {
+    format!(
+        "{:?} {} {}",
+        lost.library_paths, lost.is_live, lost.has_guard
+    )
 }
 
 /// Whether a committed film is not at its path, and may be in the working

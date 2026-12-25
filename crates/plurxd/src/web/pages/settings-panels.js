@@ -372,12 +372,15 @@ function dvOrphanRowsHtml(dv){
   const guards=dv&&dv.recovery_guards||{}, summary=guards.summary||{};
   const orphans=Array.isArray(guards.orphans)?guards.orphans:[];
   const orphaned=Math.max(0,Number(summary.orphaned||0),orphans.length);
-  if(!orphaned) return "";
+  const lost=Array.isArray(dv&&dv.lost_conversions)?dv.lost_conversions:[];
+  if(!orphaned&&!lost.length) return "";
+  const lostHtml=lost.length?`<div class="mt-boxhead"><b>Conversions of removed films</b><span>These films left the library before their conversion ended, and their files could not be put right yet.</span></div>
+    <table class="mt-checks"><colgroup><col style="width:40%"><col style="width:60%"></colgroup><thead><tr><th>Film</th><th>Reason</th></tr></thead><tbody>${lost.map(film=>`<tr><td><code>${esc(film.path||"unknown")}</code></td><td>${esc(film.reason||"unknown")}</td></tr>`).join("")}</tbody></table>`:"";
   const rows=orphans.map(guard=>`<tr><td>${esc(guard.state||"unknown")}</td><td><code>${esc(guard.source_path||"unknown")}</code></td><td><code>${esc(guard.recovery_path||"unknown")}</code></td><td><code>${esc(guard.guard_id||"unknown")}</code></td></tr>`).join("");
-  const missing=orphans.length?"":`<div class="mt-boxnote bad">${orphaned} orphaned, but this bounded snapshot returned no records.</div>`;
+  const missing=orphans.length||!orphaned?"":`<div class="mt-boxnote bad">${orphaned} orphaned, but this bounded snapshot returned no records.</div>`;
   const truncated=guards.orphans_truncated?`<div class="mt-boxnote">Showing ${orphans.length} of ${orphaned} orphaned records.</div>`:"";
-  return `<tr class="mt-drawer" id="dv-orphans"><td colspan="4"><div class="mt-box"><div class="mt-boxhead"><b>Orphaned recovery records</b><span>Leave these paths alone: the recovery worker verifies and retires each one.</span></div>
-    ${rows?`<table class="mt-checks"><colgroup><col style="width:16%"><col style="width:32%"><col style="width:32%"><col style="width:20%"></colgroup><thead><tr><th>State</th><th>Former source</th><th>Recovery path</th><th>Guard</th></tr></thead><tbody>${rows}</tbody></table>`:""}${missing}${truncated}</div></td></tr>`;
+  return `<tr class="mt-drawer" id="dv-orphans"><td colspan="4"><div class="mt-box">${lostHtml}${orphaned?`<div class="mt-boxhead"><b>Orphaned recovery records</b><span>Leave these paths alone: the recovery worker verifies and retires each one.</span></div>
+    `:""}${rows?`<table class="mt-checks"><colgroup><col style="width:16%"><col style="width:32%"><col style="width:32%"><col style="width:20%"></colgroup><thead><tr><th>State</th><th>Former source</th><th>Recovery path</th><th>Guard</th></tr></thead><tbody>${rows}</tbody></table>`:""}${missing}${truncated}</div></td></tr>`;
 }
 // Called on the settings tick with a fresh /dv-conversions snapshot.
 function paintMaintenanceDv(snapshot){

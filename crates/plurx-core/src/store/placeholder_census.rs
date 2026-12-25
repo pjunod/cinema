@@ -2325,7 +2325,10 @@ fn is_sqlite_candidate(text: &str) -> bool {
 // 106 -> 107: media::video_files_before (scrub preview sweep) prepares its
 // ?1/?2 page SELECT, then binds exactly [before_id, limit] in the following
 // query_map call, the same shape as its files_missing_* siblings.
-const EXPECTED_UNCHECKED_SQLITE_ARITY: usize = 107;
+// 107 -> 108: dv_conversion::dv_committed_cleanup_candidates prepares its keyset page
+// SELECT, then binds its cursor and limit in the following query_map call. The
+// store contract runs it on both backends.
+const EXPECTED_UNCHECKED_SQLITE_ARITY: usize = 108;
 
 #[test]
 fn every_sqlite_placeholder_and_local_binding_arity_is_valid() {

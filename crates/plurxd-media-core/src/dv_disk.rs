@@ -8,6 +8,7 @@ mod capacity;
 mod exclusive_rename;
 #[cfg(unix)]
 mod link_move;
+mod lost;
 mod names;
 #[path = "dv_disk_refit.rs"]
 mod refit;
@@ -31,13 +32,16 @@ use exclusive_rename::{return_rehearsed_replacement, undo_placement, Publication
 use link_move::{find_original_only_aside, original_last_seen};
 #[cfg(unix)]
 pub use link_move::{finish_interrupted_move, original_only_aside};
+pub use lost::{settle_lost_conversion, LostConversion};
 use names::Names;
 pub use verified::{
     held_original, keep_verified_original, replaced_after_rollback, replacement_is_lost,
     return_unpublished_original, rolled_back_film, verified_conversion, verified_source_change,
     FitBasis, OriginalPlace, RolledBackFilm, VerifiedConversion,
 };
-use verified::{may_hold_original, original_is_only_staged, orphan_may_hold_original};
+use verified::{
+    may_hold_original, original_in_scratch, original_is_only_staged, orphan_may_hold_original,
+};
 
 use std::collections::BTreeSet;
 #[cfg(unix)]
@@ -6935,7 +6939,7 @@ fn modified_seconds(metadata: &std::fs::Metadata) -> i64 {
 mod exclusive_rename_refusal;
 #[cfg(all(unix, any(test, feature = "test-support")))]
 pub use exclusive_rename_refusal::{
-    LinkingFilesystem, RefusedExclusiveRenames, SeparateFilesystem,
+    LinkingFilesystem, RefusedExclusiveRenames, SeparateFilesystem, StoppedRenames,
 };
 
 #[cfg(any(test, feature = "test-support"))]

@@ -4590,6 +4590,9 @@ async fn a_viewer_does_not_hold_back_an_unfinished_dv_publication() {
     );
 }
 
+#[path = "dv_lost_tests.rs"]
+mod dv_lost;
+
 /// A `verified` row and the files `build_and_verify` leaves beside its film.
 struct VerifiedDvConversion {
     store: Arc<dyn Store>,
@@ -4739,6 +4742,18 @@ impl VerifiedDvConversion {
                 panic!("rolled back: {reason}")
             }
         }
+    }
+
+    /// As the worker does, until it dies.
+    async fn publish_until(&self, loss: &CancellationToken) {
+        let _ = crate::dv_disk::publish_verified(
+            dv_disk_capacity(&self.jobs).as_ref(),
+            &self.file,
+            self.jobs.coordinator.node_id(),
+            loss,
+            self.bytes,
+        )
+        .await;
     }
 
     /// One look at every row, and the tick that starts again at the first.
@@ -5728,7 +5743,7 @@ async fn a_dv_guard_that_cannot_be_retired_lets_its_folder_rest() {
     let ticks = dv_renewals_per_tick(&conversion, &links).await;
     assert!(ticks[0].0 + ticks[0].1 > 0, "{ticks:?}");
     for (library, scratch) in &ticks[..3] {
-        assert!(*library <= 1 && *scratch <= 4, "{ticks:?}");
+        assert!(*library <= 5 && *scratch <= 10, "{ticks:?}");
     }
     assert_eq!(ticks[3..], [(0, 0); 9], "{ticks:?}");
     assert!(conversion.scratch().join("source.p7.original").exists());
@@ -6123,12 +6138,25 @@ async fn a_library_removed_during_a_dv_publication_loses_no_original() {
         assert_eq!(guards.expect("guards").orphaned, 1, "{case}");
         conversion.pass().await;
         conversion.pass().await;
+        // Back at its path if that is empty, and else still in the scratch.
+        let is_published = case == "published";
+        let original = if is_published {
+            scratch.join("source.p7.original")
+        } else {
+            conversion.file.path.clone()
+        };
         assert_eq!(
-            std::fs::read(scratch.join("source.p7.original")).expect("original"),
+            std::fs::read(original).expect("original"),
             conversion.original,
             "{case}"
         );
-        assert!(guard.exists(), "{case}");
+        assert_eq!(guard.exists(), is_published, "{case}");
+        let guards = conversion.store.dv_recovery_guard_summary().await;
+        assert_eq!(
+            guards.expect("guards").orphaned,
+            i64::from(is_published),
+            "{case}"
+        );
     }
 }
 

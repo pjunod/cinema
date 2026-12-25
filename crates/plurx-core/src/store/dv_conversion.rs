@@ -650,6 +650,23 @@ pub trait DvConversionStore: Send + Sync + 'static {
 
     async fn delete_dv_recovery_guard(&self, guard_id: &str) -> Result<bool, StoreError>;
 
+    /// The unfinished conversions whose row went with their film's, after a
+    /// file id and path, at most [`super::DV_LOST_CONVERSION_READ_MAX`].
+    async fn dv_lost_conversions(
+        &self,
+        after: (i64, &str),
+        limit: i64,
+        only_problems: bool,
+    ) -> Result<Vec<super::DvLostConversion>, StoreError>;
+
+    /// Forget a lost conversion, or say what keeps it from being settled.
+    async fn settle_dv_lost_conversion(
+        &self,
+        file_id: i64,
+        source_path: &str,
+        problem: Option<&str>,
+    ) -> Result<bool, StoreError>;
+
     /// Undo [`Self::begin_dv_recovery_guard`] for a `verified` row whose
     /// publication has moved nothing yet: unlink its intent and drop it.
     async fn retire_dv_recovery_guard_intent(

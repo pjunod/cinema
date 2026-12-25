@@ -88,7 +88,7 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     // The DV active-area table checks its committed shape: one more.
     // Fresh index files (E-D92D1C5E0C) check their shape and marker: two more.
     // The queue maintenance indexes check their committed statements.
-    ("hiqlite.rs", 125),
+    ("hiqlite.rs", 126),
     // Dispatch installation and lost-ack reconciliation share one catalog probe.
     ("hiqlite/dispatch_turns.rs", 1),
     // Two rating-cache reads and three person-owned list membership/page reads.
@@ -624,6 +624,7 @@ const NOT_A_STORE_METHOD: &[(&str, &str)] = &[
     ("delegation_schema_version", STARTUP),
     ("drain_deadline_column_present", STARTUP),
     ("dv_active_area_schema", STARTUP),
+    ("dv_lost_conversions_schema", STARTUP),
     ("dv_m7_attempt_schema", STARTUP),
     ("dv_m7_outcome_schema", STARTUP),
     ("dv_m7_supersession_schema", STARTUP),

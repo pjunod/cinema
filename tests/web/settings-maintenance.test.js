@@ -300,6 +300,18 @@ test("recovery guards are one line, and orphaned records list under the row only
   assert.match(html.slice(orphans), /<code>\/media\/a\.mkv<\/code><\/td><td><code>\/media\/\.a\.p7<\/code><\/td><td><code>g1<\/code>/);
 });
 
+test("a removed film's conversion that cannot be settled is listed with its reason", () => {
+  const { panel } = load();
+  const dv = { capabilities: { available: true }, recovery_guards: { summary: { active: 0, orphaned: 0 }, orphans: [] },
+    lost_conversions: [{ path: "/media/<a>.mkv", reason: "/media is empty" }] };
+  const html = panel.maintenanceBody(SETTINGS, dv, READINESS, INFO);
+  const lost = html.slice(html.indexOf('id="dv-orphans"'));
+  assert.match(lost, /<b>Conversions of removed films<\/b>/);
+  assert.match(lost, /<code>\/media\/&lt;a&gt;\.mkv<\/code><\/td><td>\/media is empty<\/td>/);
+  assert.doesNotMatch(lost, /Orphaned recovery records/);
+  assert.doesNotMatch(lost, /0 orphaned, but/);
+});
+
 test("links that land on Maintenance still find their row", () => {
   const { panel } = load();
   const html = panel.maintenanceBody(SETTINGS, DV, READINESS, INFO);

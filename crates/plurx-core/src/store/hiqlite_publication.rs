@@ -2828,6 +2828,59 @@ impl FencedPublicationStore for HiqliteAuthStore {
         Ok(results.first().copied() == Some(1))
     }
 
+    async fn settle_dv_lost_conversion_fenced(
+        &self,
+        file_id: i64,
+        source_path: &str,
+        problem: Option<&str>,
+        lease: &Lease,
+        replacement: &Lease,
+    ) -> Result<bool, StoreError> {
+        let statement = match held_reason(problem) {
+            Some(problem) => (
+                "UPDATE dv_lost_conversions SET problem = $1
+                      WHERE file_id = $2 AND source_path = $3 AND EXISTS (SELECT 1 FROM job_leases
+                        WHERE resource = $4 AND owner_node_id = $5
+                          AND fence = $6 AND revision = $7 AND expires_at_ms = $8)"
+                    .to_owned(),
+                params!(
+                    problem,
+                    file_id,
+                    source_path,
+                    lease.resource.as_str(),
+                    lease.owner_node_id.as_str(),
+                    lease_i64("fence", lease.fence)?,
+                    lease_i64("revision", lease.revision)?,
+                    lease.expires_at_unix_ms
+                ),
+            ),
+            None => (
+                "DELETE FROM dv_lost_conversions WHERE file_id = $1 AND source_path = $2 AND EXISTS (SELECT 1 FROM job_leases
+                        WHERE resource = $3 AND owner_node_id = $4
+                          AND fence = $5 AND revision = $6 AND expires_at_ms = $7)"
+                    .to_owned(),
+                params!(
+                    file_id,
+                    source_path,
+                    lease.resource.as_str(),
+                    lease.owner_node_id.as_str(),
+                    lease_i64("fence", lease.fence)?,
+                    lease_i64("revision", lease.revision)?,
+                    lease.expires_at_unix_ms
+                ),
+            ),
+        };
+        let results = self
+            .atomic_publication(
+                "settle_dv_lost_conversion_fenced",
+                lease,
+                replacement,
+                vec![statement],
+            )
+            .await?;
+        Ok(results.first().copied() == Some(1))
+    }
+
     async fn retire_dv_recovery_guard_intent_fenced(
         &self,
         file_id: i64,

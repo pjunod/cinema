@@ -36,6 +36,58 @@ impl Drop for RefusedExclusiveRenames {
     }
 }
 
+type Stop = (PathBuf, usize, tokio_util::sync::CancellationToken, bool);
+
+static STOPS: Mutex<Vec<Stop>> = Mutex::new(Vec::new());
+
+/// A folder in which a worker dies ahead of an exclusive rename.
+pub struct StoppedRenames(PathBuf);
+
+impl StoppedRenames {
+    /// `loss` is cancelled at the rename after this many, and no other is made.
+    pub fn below(
+        folder: &Path,
+        renames: usize,
+        loss: &tokio_util::sync::CancellationToken,
+    ) -> Self {
+        let folder = folder.canonicalize().expect("folder");
+        let stop = (folder.clone(), renames, loss.clone(), false);
+        STOPS.lock().expect("stops").push(stop);
+        Self(folder)
+    }
+
+    /// Whether it died.
+    pub fn stopped(self) -> bool {
+        let stops = STOPS.lock().expect("stops");
+        stops.iter().any(|stop| stop.0 == self.0 && stop.3)
+    }
+}
+
+impl Drop for StoppedRenames {
+    fn drop(&mut self) {
+        let mut stops = STOPS.lock().expect("stops");
+        stops.retain(|stop| stop.0 != self.0);
+    }
+}
+
+fn stops_at(directory: i32) -> io::Result<bool> {
+    let mut stops = STOPS.lock().expect("stops");
+    if stops.is_empty() {
+        return Ok(false);
+    }
+    let path = path_of(directory)?;
+    let Some(stop) = stops.iter_mut().find(|stop| path.starts_with(&stop.0)) else {
+        return Ok(false);
+    };
+    if stop.1 == 0 {
+        stop.2.cancel();
+        stop.3 = true;
+    } else {
+        stop.1 -= 1;
+    }
+    Ok(stop.3)
+}
+
 static SEPARATE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 /// A folder that stands for a mount point of its own, until this is dropped.
@@ -75,6 +127,9 @@ pub(super) fn separate_filesystem(folder: &Path) -> Option<u64> {
 }
 
 pub(super) fn applies_to(directory: i32, from: &CStr, to: &CStr) -> io::Result<bool> {
+    if stops_at(directory)? {
+        return Ok(true);
+    }
     let refusals = REFUSALS.lock().expect("refusals");
     if refusals.is_empty() {
         return Ok(false);

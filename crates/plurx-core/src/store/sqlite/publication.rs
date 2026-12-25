@@ -767,6 +767,22 @@ impl FencedPublicationStore for SqliteStore {
         .await
     }
 
+    async fn settle_dv_lost_conversion_fenced(
+        &self,
+        file_id: i64,
+        source_path: &str,
+        problem: Option<&str>,
+        lease: &Lease,
+        replacement: &Lease,
+    ) -> Result<bool, StoreError> {
+        let path = source_path.to_owned();
+        let problem = crate::store::dv_conversion::held_reason(problem);
+        self.with_fenced_conn(lease, replacement, move |conn| {
+            super::dv_conversion::settle_lost(conn, file_id, &path, problem.as_deref())
+        })
+        .await
+    }
+
     async fn retire_dv_recovery_guard_intent_fenced(
         &self,
         file_id: i64,

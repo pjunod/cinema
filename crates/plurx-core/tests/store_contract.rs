@@ -121,6 +121,8 @@ mod channel_subject_prune;
 mod claim_selection;
 #[path = "store_contract/delegation.rs"]
 mod delegation;
+#[path = "store_contract/dv_lost_conversions.rs"]
+mod dv_lost_conversions;
 #[path = "store_contract/dv_refit_jobs.rs"]
 mod dv_refit_jobs;
 #[path = "store_contract/dv_title_jobs.rs"]
@@ -443,6 +445,8 @@ const DV_CONVERSION_METHODS: &[&str] = &[
     "mark_dv_conversion_committed_with_guard",
     "advance_dv_recovery_guard",
     "delete_dv_recovery_guard",
+    "dv_lost_conversions",
+    "settle_dv_lost_conversion",
     "retire_dv_recovery_guard_intent",
     "note_dv_conversion_held",
     "mark_dv_conversion_failed",
@@ -1219,6 +1223,7 @@ const FENCED_PUBLICATION_METHODS: &[&str] = &[
     "mark_dv_conversion_committed_with_guard_fenced",
     "advance_dv_recovery_guard_fenced",
     "delete_dv_recovery_guard_fenced",
+    "settle_dv_lost_conversion_fenced",
     "retire_dv_recovery_guard_intent_fenced",
     "note_dv_conversion_held_fenced",
     "mark_dv_conversion_failed_fenced",
@@ -1382,6 +1387,33 @@ impl StrandedFieldOrder {
                 );
             }
         }
+    }
+
+    /// Delete a row behind the Store, with the cascades that the Store has.
+    async fn delete(&self, table: &str, id: i64) {
+        let deleted = match self {
+            Self::Sqlite(path) => {
+                let connection = rusqlite::Connection::open(path).expect("raw SQLite connection");
+                connection
+                    .busy_timeout(Duration::from_secs(5))
+                    .expect("raw SQLite busy timeout");
+                connection
+                    .pragma_update(None, "foreign_keys", true)
+                    .expect("raw SQLite cascades");
+                connection
+                    .execute(&format!("DELETE FROM {table} WHERE id = ?1"), [id])
+                    .expect("raw SQLite deletion")
+            }
+            #[cfg(feature = "hiqlite-contract-tests")]
+            Self::Hiqlite(client) => client
+                .execute(
+                    format!("DELETE FROM {table} WHERE id = $1"),
+                    hiqlite::params!(id),
+                )
+                .await
+                .expect("raw replicated deletion"),
+        };
+        assert_eq!(deleted, 1, "{table}");
     }
 }
 
@@ -21616,6 +21648,7 @@ async fn populated_v14_sqlite_import_has_exact_three_voter_parity() {
             "delegation_grants",
             "dv_active_area",
             "dv_conversions",
+            "dv_lost_conversions",
             "dv_recovery_guards",
             "dvr_recordings",
             "dvr_reminders",
@@ -24031,7 +24064,14 @@ fn contract_inventory_matches_every_store_method() {
     // the scrub preview sweep (E-DD5EFED2C1). Named in MEDIA_METHODS, covered
     // on both backends by video_files_page_newest_first_with_a_picture_and_a_length.
     // No new trait or supertrait of `Store`.
-    assert_eq!(declared.len(), 706, "review the Store method count");
+    // 710 -> 713: what the deletion of a film leaves of its unfinished Dolby
+    // Vision conversion. `dv_lost_conversions` pages the records that the
+    // delete triggers write; `settle_dv_lost_conversion` ends one or says why
+    // it cannot be ended yet, and `settle_dv_lost_conversion_fenced` does so
+    // under the lease. Covered on both backends by
+    // dv_lost_conversions::lost_dv_conversions_are_paged_noted_and_settled_only_under_the_lease.
+    // No new trait or supertrait of `Store`.
+    assert_eq!(declared.len(), 713, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"

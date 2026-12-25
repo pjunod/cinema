@@ -1457,11 +1457,35 @@ pub(super) fn rewind_watch_signals_to_v168(conn: &rusqlite::Connection) {
     .expect("remove watch signals");
 }
 
+/// Remove the v175 table of lost conversions and its triggers. A record
+/// cannot be rewound, so the fixture must hold none.
+fn rewind_empty_dv_lost_conversions_to_v174(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("lost conversion ordinal");
+    if version != 175 {
+        return;
+    }
+    let rows: i64 = conn
+        .query_row("SELECT count(*) FROM dv_lost_conversions", [], |r| r.get(0))
+        .expect("lost conversion inventory");
+    assert_eq!(rows, 0, "a film that is away cannot be forgotten");
+    conn.execute_batch(
+        "DROP TRIGGER dv_lost_conversions_library_delete; \
+         DROP TRIGGER dv_lost_conversions_item_delete; \
+         DROP TRIGGER dv_lost_conversions_file_delete; \
+         DROP TABLE dv_lost_conversions; \
+         PRAGMA user_version=174;",
+    )
+    .expect("remove lost conversions");
+}
+
 /// Step the v174 watch-signal object set (version 3) back: its insert and
 /// update triggers go and the marker returns to version 2. The version-2
 /// bodies are not restored, because every caller continues past v171, whose
 /// rewind drops them; triggers hold no data.
 fn rewind_watch_signal_v3_to_v173(conn: &rusqlite::Connection) {
+    rewind_empty_dv_lost_conversions_to_v174(conn);
     let version = conn
         .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
         .expect("watch signal v3 ordinal");

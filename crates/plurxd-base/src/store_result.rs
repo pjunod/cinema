@@ -72,6 +72,7 @@ operations! {
     AdvanceDvQueueCursor => "advance_dv_queue_cursor",
     ResetDvRecoveryCursor => "reset_dv_recovery_cursor",
     ResetDvGuardCursor => "reset_dv_guard_cursor",
+    AdvanceLostDvCursor => "advance_lost_dv_cursor",
     MergeProbeChapters => "merge_probe_chapters",
     RecordPublishedAnalysisPhase => "record_published_analysis_phase",
     SettleAnalysisAfterQueueAdmission => "settle_analysis_after_queue_admission",

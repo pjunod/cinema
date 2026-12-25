@@ -15269,6 +15269,19 @@ async fn dv_disk_admin_api_queues_once_and_reports_durable_progress() {
         orphaned["recovery_guards"]["orphans"][0]["recovery_path"],
         recovery_path
     );
+    // The deletion left a record, which is told only once it is in trouble.
+    assert_eq!(orphaned["lost_conversions"], json!([]));
+    let path = "/dv-api/profile7.mkv";
+    assert!(state
+        .store
+        .settle_dv_lost_conversion(file, path, Some("the folder is empty"))
+        .await
+        .expect("trouble"));
+    let (_, lost) = call(&app, get("/api/v1/dv-conversions", Some(&admin))).await;
+    assert_eq!(
+        lost["lost_conversions"],
+        json!([{ "path": path, "reason": "the folder is empty" }])
+    );
 }
 
 #[tokio::test]

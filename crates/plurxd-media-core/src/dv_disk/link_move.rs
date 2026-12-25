@@ -894,6 +894,26 @@ impl Films {
         )))
     }
 
+    /// Forget the moves that have moved nothing yet.
+    fn call_off(&self, loss: &CancellationToken) -> io::Result<()> {
+        let (scratch, folder) = (self.scratch.raw_fd(), self.folder.raw_fd());
+        let side = |in_scratch| if in_scratch { scratch } else { folder };
+        for (name, _) in list(scratch)?.iter().filter(|(name, _)| is_record(name)) {
+            let name = c(name)?;
+            let Some(record) = read_record(scratch, &name)? else {
+                continue;
+            };
+            let (from, to) = (side(record.from_scratch), side(record.to_scratch));
+            if leads_to(from, &c(&record.from)?, record.inode)?
+                && !leads_to(to, &c(&record.to)?, record.inode)?
+            {
+                cancelled(loss)?;
+                clear_record(scratch, &name)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Forget a move whose film has arrived in the library and is nowhere else.
     fn clear_settled_records(&self, loss: &CancellationToken) -> io::Result<()> {
         let scratch = self.scratch.raw_fd();
@@ -964,6 +984,63 @@ pub async fn finish_interrupted_move(
         // Also after an error: a film may be missing from its path.
         let finished = films.finish_moves(&loss);
         films.return_parked(Row::Unfinished, &loss).and(finished)
+    })
+    .await
+}
+
+/// The same for a conversion that nobody goes on with: a move that has moved
+/// nothing is not made any more, and while the original is there, the converted
+/// film is not brought to the path that the original goes back to.
+pub(super) async fn settle_moves(
+    paths: &ConversionPaths,
+    file: &MediaFile,
+    scratch: &OwnedScratch,
+    loss: &CancellationToken,
+) -> Result<(), String> {
+    if left_behind(paths, &scratch.directory).await?.is_none() {
+        return Ok(());
+    }
+    let mut films = Films::of(paths, file, scratch).await?;
+    let loss = loss.clone();
+    blocking("settling the moves of a removed film", move || {
+        films.call_off(&loss)?;
+        let finished = films.finish_moves(&loss);
+        films.rolled_back |= list(films.scratch.raw_fd())?
+            .iter()
+            .any(|(_, inode)| *inode == films.original);
+        films.return_parked(Row::Unfinished, &loss).and(finished)
+    })
+    .await
+}
+
+/// Whether all that is left of moved films are settled names: each was seen
+/// under a name of its own since, so if it has none now, its user deleted it.
+pub(super) async fn was_deleted_by_its_user(
+    paths: &ConversionPaths,
+    directory: &SecureDirectory,
+) -> Result<bool, String> {
+    let directory = directory.clone();
+    Ok(left_behind(paths, &directory).await?.is_some()
+        && blocking("listing the working directory", move || {
+            Ok(!list(directory.raw_fd())?
+                .iter()
+                .any(|(name, _)| is_record(name) || name.starts_with(PARKED)))
+        })
+        .await?)
+}
+
+/// Delete the files of a conversion that hold no original.
+pub(super) async fn drop_derived(
+    directory: &SecureDirectory,
+    loss: &CancellationToken,
+) -> Result<(), String> {
+    let (directory, loss) = (directory.clone(), loss.clone());
+    blocking("freeing the working files", move || {
+        for name in DERIVED {
+            cancelled(&loss)?;
+            unlink(directory.raw_fd(), &c(name)?)?;
+        }
+        Ok(())
     })
     .await
 }

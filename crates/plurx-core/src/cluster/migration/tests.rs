@@ -617,6 +617,36 @@ async fn restore_remap_takes_a_dv_recovery_guard_with_its_film() {
 }
 
 #[cfg(feature = "hiqlite-store")]
+#[tokio::test]
+async fn restore_remap_takes_a_lost_dv_conversion_along() {
+    let (_parent, target, result) = restore_archive_remapping(
+        &[r#"INSERT INTO dv_lost_conversions VALUES
+               (7,'/srv/media/a.mkv',3,'["/srv/media","/other"]',NULL),
+               (8,'/other/b.mkv',NULL,NULL,'stuck');"#],
+        &[(PathBuf::from("/srv/media"), PathBuf::from("/mnt/nas/media"))],
+    )
+    .await;
+    result.expect("restore with a remap");
+    let restored = Connection::open(
+        target
+            .join(HIQLITE_ACTIVE_DIRNAME)
+            .join("state_machine/db")
+            .join(HIQLITE_DATABASE_FILENAME),
+    )
+    .expect("restored image");
+    assert_eq!(
+        restored_count(
+            &restored,
+            r#"SELECT COUNT(*) FROM dv_lost_conversions
+                WHERE (file_id=7 AND source_path='/mnt/nas/media/a.mkv'
+                       AND library_paths='["/mnt/nas/media/","/other"]')
+                   OR (file_id=8 AND source_path='/other/b.mkv' AND library_paths IS NULL)"#,
+        ),
+        2
+    );
+}
+
+#[cfg(feature = "hiqlite-store")]
 fn restored_count(connection: &Connection, sql: &str) -> i64 {
     connection
         .query_row(sql, [], |row| row.get(0))

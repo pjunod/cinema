@@ -12,13 +12,15 @@ use super::dv_conversion::{
     DV_CONVERSIONS_RECOVERY_GUARD_INDEX, DV_CONVERSIONS_SCHEMA, DV_ORIGINAL_KEPT_ANYWAY,
     DV_QUEUE_ADMISSION_TRIGGER, DV_RECOVERY_GUARDS_FILE_INDEX, DV_RECOVERY_GUARDS_SCHEMA,
 };
+use super::dv_lost_conversions::page;
 use super::hiqlite::{database_error, timeout_store, validate_sql, HiqliteAuthStore};
 use super::{
     keys, DvCommittedCleanup, DvConversion, DvConversionCandidate, DvConversionMode,
     DvConversionProgress, DvConversionProgressSnapshot, DvConversionQueueBatch, DvConversionState,
-    DvConversionStore, DvRecoveryGuard, DvRecoveryGuardSnapshot, DvRecoveryGuardState,
-    DvRecoveryGuardSummary, QueueDvConversionOutcome, DV_CONVERSION_LEDGER_READ_MAX,
-    DV_CONVERSION_MODE_DISABLED_REASON, DV_CONVERSION_QUEUE_BATCH_MAX, DV_RECOVERY_GUARD_READ_MAX,
+    DvConversionStore, DvLostConversion, DvRecoveryGuard, DvRecoveryGuardSnapshot,
+    DvRecoveryGuardState, DvRecoveryGuardSummary, QueueDvConversionOutcome,
+    DV_CONVERSION_LEDGER_READ_MAX, DV_CONVERSION_MODE_DISABLED_REASON,
+    DV_CONVERSION_QUEUE_BATCH_MAX, DV_RECOVERY_GUARD_READ_MAX,
 };
 use crate::error::StoreError;
 
@@ -1610,6 +1612,45 @@ impl DvConversionStore for HiqliteAuthStore {
             )
             .await?
             == 1)
+    }
+
+    async fn dv_lost_conversions(
+        &self,
+        after: (i64, &str),
+        limit: i64,
+        only_problems: bool,
+    ) -> Result<Vec<DvLostConversion>, StoreError> {
+        page(self, after, limit, only_problems).await
+    }
+
+    async fn settle_dv_lost_conversion(
+        &self,
+        file_id: i64,
+        source_path: &str,
+        problem: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        let changed = match held_reason(problem) {
+            Some(problem) => {
+                self.client()
+                    .execute(
+                        "settle_dv_lost_conversion",
+                        "UPDATE dv_lost_conversions SET problem = $1
+                          WHERE file_id = $2 AND source_path = $3",
+                        params!(problem, file_id, source_path),
+                    )
+                    .await?
+            }
+            None => {
+                self.client()
+                    .execute(
+                        "settle_dv_lost_conversion",
+                        "DELETE FROM dv_lost_conversions WHERE file_id = $1 AND source_path = $2",
+                        params!(file_id, source_path),
+                    )
+                    .await?
+            }
+        };
+        Ok(changed == 1)
     }
 
     async fn retire_dv_recovery_guard_intent(
