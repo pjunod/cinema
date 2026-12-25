@@ -5,6 +5,7 @@ Sections older than those above moved verbatim on 2026-09-24, 2026-09-25, 2026-0
 | First recorded | Effort | Now in |
 |---|---|---|
 | 2026-11-12 | Fast-lane throughput | [docs/ci/STATUS-HISTORY.md](../ci/STATUS-HISTORY.md) |
+| 2026-11-02 | Library worker driver; async Store refinement proof parked | [docs/cluster/STATUS-HISTORY.md](../cluster/STATUS-HISTORY.md) |
 | 2026-11-01 | CI fleet visibility (ci-fleet) | [docs/ci/STATUS-HISTORY.md](../ci/STATUS-HISTORY.md) |
 | 2026-11-03 | Enhanced playback preparation and web recovery | [docs/streaming/STATUS-HISTORY.md](../streaming/STATUS-HISTORY.md) |
 | 2026-11-02 | Playback startup, Resume and native callbacks | [docs/streaming/STATUS-HISTORY.md](../streaming/STATUS-HISTORY.md) |
