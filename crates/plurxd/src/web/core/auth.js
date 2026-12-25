@@ -36,6 +36,7 @@ function clearLocalSession(expectedGeneration,notice){
   clearInterval(ACT_TIMER); ACT_TIMER=null; ACT_SHOWN=null; document.documentElement.classList.remove("working");
   clearInterval(DVR_REMINDER_TIMER); DVR_REMINDER_TIMER=null;
   DVR_DUE=[]; paintDvrReminder();
+  if(typeof deviceSignInNearbyStop==="function")deviceSignInNearbyStop();
   if(NATIVE_READER_BOOT){ nativeReaderPost("session-ended"); return; }
   render();
   return true;

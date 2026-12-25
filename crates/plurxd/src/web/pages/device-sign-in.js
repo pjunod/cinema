@@ -1,7 +1,8 @@
 "use strict";
 // Sign a new device in from a signed-in one (docs/features/DEVICE-SIGN-IN.md).
 // Both halves live here: the panel on the sign-in screen (new device) and the
-// #/link-device page (approver). The request's secret is kept for this tab only.
+// #/link-device page plus the nearby prompt (approver). The request's secret is
+// kept for this tab only.
 
 // Codes use 8 of these; `-` and spaces are only how people type them.
 function linkDeviceCode(value){ return String(value??"").toUpperCase().replace(/[\s-]/g,""); }
@@ -36,17 +37,19 @@ function deviceSignInStop(){
   if(job) clearTimeout(job.timer);
 }
 function deviceSignInJob(fields){
-  return {status:"starting",id:"",secret:"",code:"",interval:2,deadline:0,busy:false,timer:null,delay:0,retryAt:0,...fields};
+  return {status:"starting",id:"",secret:"",code:"",match:null,interval:2,deadline:0,busy:false,timer:null,delay:0,retryAt:0,...fields};
 }
+// The two-digit number the nearby prompt asks for, when the server offers one.
+function deviceSignInMatch(value){ return Number.isInteger(value)&&value>=10&&value<=99?value:null; }
 // sessionStorage only: the secret redeems a sign-in, so it goes with the tab.
 function deviceSignInSave(job){
-  try{ sessionStorage.setItem(DEVICE_SIGN_IN_KEY,JSON.stringify({id:job.id,secret:job.secret,code:job.code,interval:job.interval,deadline:job.deadline})); }catch(e){ void e; }
+  try{ sessionStorage.setItem(DEVICE_SIGN_IN_KEY,JSON.stringify({id:job.id,secret:job.secret,code:job.code,match:job.match,interval:job.interval,deadline:job.deadline})); }catch(e){ void e; }
 }
 function deviceSignInForget(){ try{ sessionStorage.removeItem(DEVICE_SIGN_IN_KEY); }catch(e){ void e; } }
 function deviceSignInSaved(now){
   try{
     const v=JSON.parse(sessionStorage.getItem(DEVICE_SIGN_IN_KEY));
-    if(v&&v.id&&v.secret&&v.code&&v.deadline>now) return deviceSignInJob({status:"pending",id:v.id,secret:v.secret,code:v.code,interval:Math.max(1,Number(v.interval)||2),deadline:v.deadline});
+    if(v&&v.id&&v.secret&&v.code&&v.deadline>now) return deviceSignInJob({status:"pending",id:v.id,secret:v.secret,code:v.code,match:deviceSignInMatch(v.match),interval:Math.max(1,Number(v.interval)||2),deadline:v.deadline});
   }catch(e){ void e; }
   deviceSignInForget();
   return null;
@@ -83,6 +86,7 @@ function deviceSignInPaint(job){
   body.innerHTML=`<p class="muted">Scan with your phone, or in ${APP_NAME} on a signed-in device choose <b>Sign in another device</b> and type the code.</p>
     <canvas id="device-signin-qr" role="img" aria-label="QR code to sign in this device"></canvas>
     <p class="devicecode">${esc(linkDeviceCodeText(job.code))}</p>
+    ${job.match&&job.status==="pending"?`<p class="devicematch">If another device asks, choose <b>${Number(job.match)}</b></p>`:""}
     <p role="status">${job.status==="scanned"?"Confirm on your other device":"Waiting for your other device…"}</p>
     ${job.status==="scanned"?'<button type="button" onclick="deviceSignInStart()">New code</button>':""}`;
   deviceSignInDraw(/** @type {HTMLCanvasElement} */(document.getElementById("device-signin-qr")),url);
@@ -105,10 +109,10 @@ async function deviceSignInRequest(job){
   if(DEVICE_SIGN_IN!==job||job.busy) return;
   clearTimeout(job.timer);job.busy=true;
   try{
-    const r=await api("/auth/device-sign-ins",{method:"POST",body:{device:"Web"}});
+    const r=await api("/auth/device-sign-ins",{method:"POST",body:{device:"Web",nearby:true}});
     job.busy=false;
     if(DEVICE_SIGN_IN!==job) return;
-    Object.assign(job,{status:"pending",id:r.id,secret:r.secret,code:r.code,delay:0,
+    Object.assign(job,{status:"pending",id:r.id,secret:r.secret,code:r.code,match:deviceSignInMatch(r.match),delay:0,
       interval:Math.max(1,Number(r.interval)||2),deadline:Date.now()+(Number(r.expires_in)||300)*1000});
     deviceSignInSave(job);
     deviceSignInPaint(job);
@@ -190,8 +194,17 @@ function linkDeviceRelease(){
   if(id) linkDeviceDeny(id);
 }
 window.addEventListener("pagehide",linkDeviceRelease);
+// A request the nearby card already claimed goes straight to the question a
+// scanned or typed code leads to.
+let LINK_DEVICE_PICKED=null;
+function linkDeviceOpen(request){
+  LINK_DEVICE_PICKED=request;
+  if(location.hash==="#/link-device") render(); else location.hash="#/link-device";
+}
 async function viewLinkDevice(generation){
   layoutChrome("home",`<div class="adminwrap"><section class="card linkdevice"><h1>Sign in another device</h1><div id="link-device"></div></section></div>`);
+  const picked=LINK_DEVICE_PICKED;LINK_DEVICE_PICKED=null;
+  if(picked){ linkDeviceConfirm(generation,picked); return; }
   const link=linkDeviceParse(location.hash);
   if(link.server&&link.server!==SERVER?.instance_id){
     document.getElementById("link-device").innerHTML='<p role="alert">This code is for a different server. Open it in the app that is signed in to that server.</p>';
@@ -246,4 +259,145 @@ function linkDeviceConfirm(generation,request){
       buttons.forEach(other=>{ other.disabled=false; });
     }
   }; });
+}
+
+// ---- nearby prompt ----------------------------------------------------------
+// A signed-in browser asks which devices on its network are waiting to sign in
+// and offers one at a time. Picking the number shown there claims the request;
+// approving it stays the #/link-device step.
+const NEARBY_OFF_KEY="plurx_nearby_offer", NEARBY_MUTE_KEY="plurx_nearby_muted_until";
+const NEARBY_MUTE_MS=10*60*1000, NEARBY_REFUSED=new Set();
+let NEARBY=null;
+function deviceSignInNearbyOffered(){ try{ return localStorage.getItem(NEARBY_OFF_KEY)!=="off"; }catch(e){ return true; } }
+function deviceSignInNearbyMuted(){ try{ return Number(localStorage.getItem(NEARBY_MUTE_KEY))>Date.now(); }catch(e){ return false; } }
+// Not on a television, and not in the reader a native app embeds.
+function deviceSignInNearbyWanted(){
+  return !!(TOKEN&&ME)&&deviceSignInNearbyOffered()
+    &&!(typeof surfaceClass==="function"&&surfaceClass()==="tv")
+    &&!(typeof NATIVE_READER_BOOT!=="undefined"&&NATIVE_READER_BOOT);
+}
+function deviceSignInNearbyStop(){
+  const state=NEARBY;NEARBY=null;LINK_DEVICE_PICKED=null;
+  if(!state) return;
+  clearTimeout(state.timer);deviceSignInNearbyClose(state);
+}
+// Called on every route paint: a poll already waiting or in flight is left alone.
+function deviceSignInNearbyStart(){
+  if(!deviceSignInNearbyWanted()){ deviceSignInNearbyStop(); return; }
+  if(NEARBY&&NEARBY.generation!==AUTH_GENERATION) deviceSignInNearbyStop();
+  if(!NEARBY) NEARBY={generation:AUTH_GENERATION,timer:null,busy:false,stopped:false,card:null};
+  if(NEARBY.timer===null&&!NEARBY.busy&&!NEARBY.stopped) void deviceSignInNearbyPoll(NEARBY);
+}
+async function deviceSignInNearbyPoll(state){
+  if(NEARBY!==state||state.busy) return;
+  clearTimeout(state.timer);state.timer=null;
+  if(document.hidden) return;
+  // Turned off in another tab.
+  if(!deviceSignInNearbyOffered()){ deviceSignInNearbyStop(); return; }
+  let reply=null,error=null;
+  state.busy=true;
+  try{ reply=await api("/auth/device-sign-ins/nearby"); }
+  catch(e){ error=e; }
+  state.busy=false;
+  if(NEARBY!==state) return;
+  let after=30;
+  if(error){
+    // An older server, or a sign-in that may not be asked: quiet until the tab
+    // comes back to the foreground.
+    if(error.status===401||error.status===403||error.status===404){ state.stopped=true;deviceSignInNearbyClose(state); return; }
+  }else{
+    deviceSignInNearbyOffer(state,Array.isArray(reply?.requests)?reply.requests:[]);
+    if(reply?.poll_after==null){ state.stopped=true; return; }
+    after=Math.max(1,Number(reply.poll_after)||10);
+  }
+  if(!document.hidden) state.timer=setTimeout(()=>{ state.timer=null;void deviceSignInNearbyPoll(state); },after*1000);
+}
+// One card at a time. The one on screen stays while it is still listed, so a
+// poll never moves a button under the pointer.
+function deviceSignInNearbyOffer(state,requests){
+  if(deviceSignInNearbyMuted()){ deviceSignInNearbyClose(state); return; }
+  const card=state.card;
+  if(card){
+    if(card.busy||card.message||requests.some(r=>r.id===card.request.id)) return;
+    deviceSignInNearbyClose(state);
+  }
+  // A question already open on #/link-device is answered first.
+  if(LINK_DEVICE_CLAIM) return;
+  const request=requests.find(r=>!NEARBY_REFUSED.has(r.id)&&Array.isArray(r.choices));
+  if(!request) return;
+  state.card={request,busy:false,message:"",error:"",timer:null};
+  deviceSignInNearbyPaint(state.card);
+}
+function deviceSignInNearbyClose(state){
+  if(state.card) clearTimeout(state.card.timer);
+  state.card=null;
+  document.getElementById("nearby-signin")?.remove();
+}
+function deviceSignInNearbyHtml(card){
+  if(card.message) return `<b>${esc(card.message)}</b>`;
+  const off=card.busy?" disabled":"";
+  return `<b>Signing in on ${esc(card.request.device||"this device")}?</b>
+    <span class="meta">Pick the number shown on that device.</span>
+    <div class="acts choices">${card.request.choices.map(n=>`<button type="button"${off} onclick="deviceSignInNearbyPick(${Number(n)})">${Number(n)}</button>`).join("")}</div>
+    <div class="acts"><button type="button"${off} onclick="deviceSignInNearbyNotMe()">Not me</button></div>
+    ${card.error?`<span class="meta err">${esc(card.error)}</span>`:""}`;
+}
+function deviceSignInNearbyPaint(card){
+  let box=document.getElementById("nearby-signin");
+  if(!box){
+    box=document.createElement("div");box.id="nearby-signin";box.className="dvr-remind nearbycard";
+    box.setAttribute("role","status");box.setAttribute("aria-live","polite");
+    document.body.appendChild(box);
+  }
+  box.innerHTML=deviceSignInNearbyHtml(card);
+}
+// Hides the card on this browser only; the server is not told.
+function deviceSignInNearbyNotMe(){
+  try{ localStorage.setItem(NEARBY_MUTE_KEY,String(Date.now()+NEARBY_MUTE_MS)); }catch(e){
+    // Without storage, at least this request is not offered again.
+    if(NEARBY?.card) NEARBY_REFUSED.add(NEARBY.card.request.id);
+  }
+  if(NEARBY) deviceSignInNearbyClose(NEARBY);
+}
+async function deviceSignInNearbyPick(number){
+  const state=NEARBY,card=state?.card;
+  if(!card||card.busy||card.message) return;
+  const id=card.request.id;
+  card.busy=true;card.error="";deviceSignInNearbyPaint(card);
+  try{
+    const request=await api(`/auth/device-sign-ins/${encodeURIComponent(id)}/claim`,{method:"POST",body:{number}});
+    if(NEARBY!==state) return;
+    deviceSignInNearbyClose(state);
+    linkDeviceOpen(request);
+  }catch(e){
+    if(NEARBY!==state||state.card!==card) return;
+    card.busy=false;
+    if(e.code==="sign_in_match_wrong") card.message="That number didn't match. Scan the code on that device instead.";
+    else if(e.code==="sign_in_code_backoff"||e.status===429) card.message=linkDeviceProblem(e);
+    else if(e.status===404||e.status===410){ NEARBY_REFUSED.add(id);deviceSignInNearbyClose(state); return; }
+    else card.error=e.message;
+    if(card.message){
+      NEARBY_REFUSED.add(id);
+      card.timer=setTimeout(()=>{ if(NEARBY===state&&state.card===card) deviceSignInNearbyClose(state); },6000);
+    }
+    deviceSignInNearbyPaint(card);
+  }
+}
+document.addEventListener("visibilitychange",()=>{
+  if(document.hidden){ if(NEARBY){ clearTimeout(NEARBY.timer);NEARBY.timer=null; } return; }
+  if(NEARBY){ NEARBY.stopped=false;clearTimeout(NEARBY.timer);NEARBY.timer=null; }
+  if(typeof TOKEN!=="undefined"&&TOKEN) deviceSignInNearbyStart();
+});
+// Device-local, beside the other device preferences (Remotes & devices).
+function deviceSignInNearbyCard(){
+  return setCard(`${cardHead("Nearby sign-in","Help a new device on your home network sign in to your account.")}
+    ${togRow("device-signin-nearby","Offer to sign in nearby devices","Saved on this device.",deviceSignInNearbyOffered())}
+    ${setCardFoot("saveDeviceSignInNearby")}`);
+}
+function saveDeviceSignInNearby(button){
+  const on=/** @type {HTMLInputElement} */(document.getElementById("device-signin-nearby")).checked;
+  try{ localStorage.setItem(NEARBY_OFF_KEY,on?"on":"off"); }
+  catch(error){ toast("This device could not save the preference: "+error.message); return; }
+  toast("Saved on this device");if(button)setCardSaved(button);
+  deviceSignInNearbyStart();
 }

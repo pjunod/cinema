@@ -70,6 +70,7 @@ async function render(){
   if(!TOKEN||!ME) return boot();
   clearInterval(PAGE_TIMER); PAGE_TIMER=null;
   if(!ACT_TIMER) ACT_TIMER=setInterval(pollActivity,4000);
+  if(typeof deviceSignInNearbyStart==="function")deviceSignInNearbyStart();
   // One global timer for due reminders, beside the activity one and for the
   // same reason: the overlay belongs to every page, so a per-page poller would
   // be started and stopped by routes that have nothing to do with it. Thirty

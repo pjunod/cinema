@@ -109,7 +109,7 @@ function cinemaRemoteBindInfo(panel,signature){
 function cinemaRemoteRestrictedOverlay(){
   const info=cinemaRemoteInfoPanel();
   // Check overlays synchronously at admission, including physically opened ones.
-  for(const el of document.querySelectorAll('dialog[open],[aria-modal="true"],[role="dialog"],.amenu.on,.amenu.open,.lookmenu.on,.profilemenu.on,#editwrap,#live-tv-pop:not([hidden]),#live-tv-sheet:not([hidden]),#dvr-reminder')){
+  for(const el of document.querySelectorAll('dialog[open],[aria-modal="true"],[role="dialog"],.amenu.on,.amenu.open,.lookmenu.on,.profilemenu.on,#editwrap,#live-tv-pop:not([hidden]),#live-tv-sheet:not([hidden]),#dvr-reminder,#nearby-signin')){
     if(CINEMA_REMOTE_PRESENTATION?.root===el&&cinemaRemotePresentationCurrent())continue;
     if(CINEMA_REMOTE_CHOICE?.dialog===el&&cinemaRemoteChoiceCurrent())continue;
     if(el===info||el.id==="modal"&&el.classList.contains("open")) continue;

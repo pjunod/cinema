@@ -59,7 +59,7 @@ assert.deepEqual([0, 30000, 60000].map(ui.deviceSignInRetryDelay), [30000, 60000
 // The panel's request, run with a fake tab: kept for a reload, retried after a
 // passing failure, and given up on only for a server without the route.
 function tab(stored = new Map()) {
-  const t = { calls: [], timers: [], stored, answer: null, hidden: false, panel: false };
+  const t = { calls: [], sent: [], timers: [], stored, answer: null, hidden: false, panel: false };
   const body = { innerHTML: "" };
   const element = () => ({ innerHTML: "", classList: { add() {}, remove() {} }, remove() { t.panel = false; }, appendChild() { t.panel = true; } });
   const center = element();
@@ -83,7 +83,7 @@ function tab(stored = new Map()) {
   );
   Object.assign(t, run(
     document, { addEventListener() {} }, sessionStorage,
-    async (path) => { t.calls.push(path); return t.answer(path); },
+    async (path, options) => { t.calls.push(path); t.sent.push(options); return t.answer(path); },
     (fn, ms) => { t.timers.push({ fn, ms }); return t.timers.length; }, () => {},
     { QrCode: { Ecc: {}, encodeBinary: () => ({ size: 21, getModule: () => false }) } },
     { origin: "http://x", hash: "" }, { instance_id: "i" }, "Cinema", (s) => String(s),
@@ -94,6 +94,169 @@ function tab(stored = new Map()) {
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 const refused = (status) => () => { throw Object.assign(new Error("no"), { status }); };
 const started = () => ({ id: "r1", secret: "s", code: "K7QM-2XRD", expires_in: 300, interval: 2 });
+
+// The signed-in browser: its storage, visibility, card and timers.
+function approver({ surface = "desktop" } = {}) {
+  const t = { calls: [], timers: [], stored: new Map(), answer: null, hidden: false, card: null, renders: 0, listeners: [] };
+  const location = { hash: "#/", origin: "http://x" };
+  const confirm = { innerHTML: "", querySelectorAll: () => [] };
+  const document = {
+    get hidden() { return t.hidden; },
+    addEventListener: (name, fn) => t.listeners.push(fn),
+    createElement: () => ({ innerHTML: "", setAttribute() {}, remove() { t.card = null; } }),
+    body: { appendChild: (node) => { t.card = node; } },
+    getElementById: (id) => id === "nearby-signin" ? t.card
+      : id === "device-signin-nearby" ? { checked: t.checked }
+      : id === "link-device" ? confirm : null,
+  };
+  const localStorage = { getItem: (k) => t.stored.get(k) ?? null, setItem: (k, v) => t.stored.set(k, v) };
+  const run = new Function(
+    "document", "window", "location", "localStorage", "api", "setTimeout", "clearTimeout", "esc", "surfaceClass",
+    "setCard", "cardHead", "togRow", "setCardFoot", "setCardSaved", "toast", "render", "layoutChrome",
+    `let AUTH_GENERATION=1, TOKEN="t", ME={username:"paul"}, SERVER={instance_id:"i"}, PAGE_RENDER_GENERATION=1;\n${file("pages/device-sign-in.js")}
+     return {deviceSignInNearbyStart, deviceSignInNearbyStop, deviceSignInNearbyPick, deviceSignInNearbyNotMe,
+       deviceSignInNearbyCard, saveDeviceSignInNearby, viewLinkDevice};`,
+  );
+  Object.assign(t, run(
+    document, { addEventListener() {} }, location, localStorage,
+    async (path, options) => { t.calls.push({ path, options }); return t.answer(path, options); },
+    (fn, ms) => { t.timers.push({ fn, ms }); return t.timers.length; }, () => {},
+    (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;"), () => surface,
+    (s) => s, (title) => title, (id, label, note, on) => `${id} ${label} ${on}`, () => "", () => {}, () => {},
+    () => { t.renders++; }, () => {},
+  ));
+  t.location = location;
+  t.confirm = confirm;
+  t.visibility = (hidden) => { t.hidden = hidden; t.listeners.forEach((fn) => fn()); };
+  t.tick = async () => { t.timers.at(-1).fn(); await settle(); };
+  return t;
+}
+const waiting = (over = {}) => ({ id: "n1", device: "Den <TV>", expires_in: 200, choices: [12, 47, 83], ...over });
+const listing = (...requests) => ({ requests, poll_after: 10 });
+
+async function nearby() {
+  // The new device shows the number only when the server sends one.
+  for (const [match, shown] of [[47, true], [undefined, false]]) {
+    const device = tab();
+    device.answer = () => ({ ...started(), match });
+    device.deviceSignInShow();
+    await settle();
+    assert.equal(/If another device asks, choose <b>47<\/b>/.test(device.body.innerHTML), shown);
+    assert.equal(device.body.innerHTML.includes("devicematch"), shown);
+    assert.equal(device.sent.at(-1).body.nearby, true);
+  }
+
+  // A listing puts up one card for the oldest request; picking right opens
+  // the approval step.
+  const right = approver();
+  right.answer = () => listing(waiting(), waiting({ id: "n2", device: "Other" }));
+  right.deviceSignInNearbyStart();
+  right.deviceSignInNearbyStart();
+  await settle();
+  assert.equal(right.calls.length, 1, "a route paint does not poll again");
+  assert.equal(right.calls[0].path, "/auth/device-sign-ins/nearby");
+  assert.equal(right.timers.at(-1).ms, 10000);
+  assert.match(right.card.innerHTML, /Signing in on Den &lt;TV>\?[\s\S]*Pick the number shown on that device\.[\s\S]*>12<[\s\S]*>47<[\s\S]*>83<[\s\S]*Not me/);
+  assert.doesNotMatch(right.card.innerHTML, /Other/);
+  right.answer = () => ({ id: "n1", device: "Den TV", address: "192.168.1.9", same_network: true, expires_in: 190 });
+  await right.deviceSignInNearbyPick(47);
+  assert.equal(right.calls.at(-1).path, "/auth/device-sign-ins/n1/claim");
+  assert.deepEqual(right.calls.at(-1).options, { method: "POST", body: { number: 47 } });
+  assert.equal(right.card, null);
+  assert.equal(right.location.hash, "#/link-device");
+  await right.viewLinkDevice(1);
+  assert.match(right.confirm.innerHTML, /Sign in Den TV\?[\s\S]*paul[\s\S]*Approve/);
+
+  // A wrong number says so, goes away, and that request is not offered again.
+  const wrong = approver();
+  wrong.answer = () => listing(waiting());
+  wrong.deviceSignInNearbyStart();
+  await settle();
+  wrong.answer = () => { throw Object.assign(new Error("no"), { status: 409, code: "sign_in_match_wrong" }); };
+  await wrong.deviceSignInNearbyPick(12);
+  assert.equal(wrong.card.innerHTML, "<b>That number didn't match. Scan the code on that device instead.</b>");
+  wrong.timers.at(-1).fn();
+  assert.equal(wrong.card, null);
+  wrong.answer = () => listing(waiting());
+  wrong.visibility(false);
+  await settle();
+  assert.equal(wrong.card, null);
+
+  // "Not me" hides every card for ten minutes and tells the server nothing.
+  const muted = approver();
+  muted.answer = () => listing(waiting({ id: "m1" }), waiting({ id: "m2" }));
+  muted.deviceSignInNearbyStart();
+  await settle();
+  muted.deviceSignInNearbyNotMe();
+  assert.equal(muted.card, null);
+  assert.equal(muted.calls.length, 1);
+  const until = Number(muted.stored.get("plurx_nearby_muted_until"));
+  assert.ok(until - Date.now() > 590000 && until - Date.now() <= 600000);
+  await muted.tick();
+  assert.equal(muted.card, null);
+  muted.stored.set("plurx_nearby_muted_until", String(Date.now() - 1));
+  await muted.tick();
+  assert.match(muted.card.innerHTML, /Not me/);
+
+  // The card leaves with its request.
+  muted.answer = () => listing();
+  await muted.tick();
+  assert.equal(muted.card, null);
+
+  // Off: no polling. Turning it on starts, turning it off stops.
+  const off = approver();
+  off.stored.set("plurx_nearby_offer", "off");
+  off.answer = () => listing(waiting());
+  off.deviceSignInNearbyStart();
+  off.visibility(false);
+  await settle();
+  assert.equal(off.calls.length, 0);
+  assert.match(off.deviceSignInNearbyCard(), /Offer to sign in nearby devices false/);
+  off.checked = true;
+  off.saveDeviceSignInNearby();
+  await settle();
+  assert.equal(off.calls.length, 1);
+  assert.notEqual(off.card, null);
+  off.checked = false;
+  off.saveDeviceSignInNearby();
+  assert.equal(off.card, null);
+  off.timers.at(-1).fn();
+  await settle();
+  assert.equal(off.calls.length, 1);
+
+  // A television never asks; a hidden tab waits.
+  const tv = approver({ surface: "tv" });
+  tv.deviceSignInNearbyStart();
+  assert.equal(tv.calls.length, 0);
+  const hidden = approver();
+  hidden.answer = () => listing();
+  hidden.hidden = true;
+  hidden.deviceSignInNearbyStart();
+  assert.equal(hidden.calls.length, 0);
+  hidden.visibility(false);
+  await settle();
+  assert.equal(hidden.calls.length, 1);
+
+  // `poll_after: null`, 401 and 404 stop until the tab comes back.
+  for (const answer of [() => ({ requests: [], poll_after: null }), refused(401), refused(404)]) {
+    const quiet = approver();
+    quiet.answer = answer;
+    quiet.deviceSignInNearbyStart();
+    await settle();
+    quiet.deviceSignInNearbyStart();
+    assert.equal(quiet.calls.length, 1);
+    assert.equal(quiet.timers.length, 0);
+    quiet.visibility(true);
+    quiet.visibility(false);
+    await settle();
+    assert.equal(quiet.calls.length, 2);
+  }
+  const busy = approver();
+  busy.answer = refused(503);
+  busy.deviceSignInNearbyStart();
+  await settle();
+  assert.equal(busy.timers.at(-1).ms, 30000);
+}
 
 async function main() {
   const first = tab();
@@ -140,6 +303,8 @@ async function main() {
   assert.equal(old.panel, false);
   old.deviceSignInShow();
   assert.equal(old.calls.length, 1, "an older server is not asked twice");
+
+  await nearby();
 
   // A sign-in that lands after another finished neither replaces the session
   // nor reports its failure; a plain wrong password still does.
