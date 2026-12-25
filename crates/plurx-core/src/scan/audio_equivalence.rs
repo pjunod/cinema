@@ -35,10 +35,12 @@ pub const SAMPLE_RATE: u32 = 8_000;
 pub const WINDOWS: usize = 12;
 /// Seconds per window.
 pub const WINDOW_SECONDS: u32 = 30;
-/// A copy may only replace an encode within this lag (below one E-AC-3
-/// frame and below lip-sync perception). A larger constant lag is recorded
-/// but does not make the sibling deliverable.
-pub const MAX_COPY_LAG_US: i64 = 10_000;
+/// How much later, and how much earlier, than the selected track a copied
+/// sibling may present the same content: the lip-sync tolerance of ATSC
+/// IS-191 (EBU R37 allows 60 and 40 ms). Late sound is what distance does, so
+/// it is noticed less. A larger constant lag is recorded but not deliverable.
+pub const MAX_COPY_LATE_US: i64 = 45_000;
+pub const MAX_COPY_EARLY_US: i64 = 15_000;
 
 const MIN_VOICED_WINDOWS: usize = 8;
 const MIN_SCORE: f64 = 0.85;
@@ -158,8 +160,8 @@ pub enum AudioEquivalenceRecord {
     },
 }
 
-/// A deliverable equivalence for the playback decision: `b` may be copied in
-/// place of `a`, and the other way round.
+/// A deliverable equivalence for the playback decision. Ask
+/// [`AudioEquivalence::copy_for`] which track may replace which.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AudioEquivalence {
     pub a: i64,
@@ -168,15 +170,19 @@ pub struct AudioEquivalence {
 }
 
 impl AudioEquivalence {
-    /// The other index of a pair that names `index`.
-    pub fn sibling_of(&self, index: i64) -> Option<i64> {
-        if self.a == index {
-            Some(self.b)
+    /// The track that may be copied in place of `index`. One direction can
+    /// be allowed and the other not: `b` is `lag_us` later than `a`.
+    pub fn copy_for(&self, index: i64) -> Option<i64> {
+        let (sibling, late_us) = if self.a == index {
+            (self.b, self.lag_us)
         } else if self.b == index {
-            Some(self.a)
+            (self.a, -self.lag_us)
         } else {
-            None
-        }
+            return None;
+        };
+        (-MAX_COPY_EARLY_US..=MAX_COPY_LATE_US)
+            .contains(&late_us)
+            .then_some(sibling)
     }
 }
 
@@ -261,7 +267,7 @@ impl AudioEquivalenceRecord {
 
 /// The equivalences a playback decision may act on: equivalent verdicts
 /// whose tracks still match the probe exactly and whose lag a copy can
-/// carry. Absent, malformed or stale records prove nothing.
+/// carry in at least one direction. Absent, malformed or stale records prove nothing.
 pub fn deliverable_equivalences(
     document: Option<&str>,
     streams: &[AudioStream],
@@ -301,7 +307,7 @@ fn deliverable(
         .iter()
         .filter(|pair| {
             pair.verdict == Verdict::Equivalent
-                && pair.lag_us.abs() <= MAX_COPY_LAG_US
+                && pair.lag_us.abs() <= MAX_COPY_LATE_US
                 && current(&pair.a)
                 && current(&pair.b)
         })
@@ -1044,12 +1050,13 @@ mod tests {
                 lag_us: 2_000
             }]
         );
-        assert_eq!(found[0].sibling_of(1), Some(0));
-        assert_eq!(found[0].sibling_of(2), None);
+        assert_eq!(found[0].copy_for(1), Some(0));
+        assert_eq!(found[0].copy_for(2), None);
         // A lag a copy cannot carry, another verdict, or a probe that no
         // longer describes the measured tracks proves nothing.
         for (pairs, streams) in [
-            (vec![pair(40_000, Verdict::Equivalent)], streams.clone()),
+            (vec![pair(45_001, Verdict::Equivalent)], streams.clone()),
+            (vec![pair(-45_001, Verdict::Equivalent)], streams.clone()),
             (vec![pair(0, Verdict::Different)], streams.clone()),
             (vec![pair(0, Verdict::Equivalent)], {
                 let mut changed = streams.clone();
@@ -1072,6 +1079,26 @@ mod tests {
             serde_json::json!({ PROBE_FIELD: AudioEquivalenceRecord::unreadable("no decoder") })
                 .to_string();
         assert!(deliverable_equivalences(Some(&unreadable), &streams).is_empty());
+    }
+
+    /// The lags the library holds (5 to 38 ms, the sibling later) are
+    /// copyable; the same pair the other way round would be early sound.
+    #[test]
+    fn a_later_sibling_may_be_copied_where_an_earlier_one_may_not() {
+        for (lag_us, for_a, for_b) in [
+            (5_000, true, true),
+            (15_000, true, true),
+            (19_300, true, false),
+            (38_125, true, false),
+            (45_000, true, false),
+            (45_001, false, false),
+            (-15_000, true, true),
+            (-15_001, false, true),
+        ] {
+            let pair = AudioEquivalence { a: 0, b: 1, lag_us };
+            assert_eq!(pair.copy_for(0), for_a.then_some(1), "{lag_us}");
+            assert_eq!(pair.copy_for(1), for_b.then_some(0), "{lag_us}");
+        }
     }
 
     #[test]

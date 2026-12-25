@@ -81,7 +81,7 @@ struct ItemMetadataBadgeRow: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(tint(badge))
                     .padding(.horizontal, 8).padding(.vertical, 4)
-                    .background(tint(badge).opacity(0.14), in: Capsule())
+                    .background(Palette.isMarquee ? Palette.surfaceHi : tint(badge).opacity(0.14), in: Capsule())
                     .overlay(Capsule().stroke(tint(badge).opacity(0.45), lineWidth: 0.75))
                     .accessibilityLabel(badge.accessibilityLabel)
             }
@@ -89,6 +89,9 @@ struct ItemMetadataBadgeRow: View {
     }
 
     private func tint(_ badge: ItemMetadataBadge) -> Color {
+        // Contract §5: a quality pill is outlined in the text colour. The
+        // fixed pale tints below cannot be read on Marquee's light page.
+        if Palette.isMarquee { return Palette.onBg }
         switch badge.kind {
         case .resolution, .video: return Color(red: 0.40, green: 0.66, blue: 1)
         case .dynamicRange: return Color(red: 0.93, green: 0.77, blue: 0.47)
@@ -120,7 +123,7 @@ struct IOSWebMediaBadge: View {
         .foregroundStyle(tint)
         .padding(.horizontal, 6)
         .padding(.vertical, 3)
-        .background(tint.opacity(0.14), in: Capsule())
+        .background(Palette.isMarquee ? Palette.surfaceHi : tint.opacity(0.14), in: Capsule())
         .overlay {
             Capsule().stroke(tint.opacity(0.46), lineWidth: 0.75)
         }
@@ -129,6 +132,7 @@ struct IOSWebMediaBadge: View {
     }
 
     private var tint: Color {
+        if Palette.isMarquee { return Palette.onBg }
         switch badge.kind {
         case .resolution:
             return Color(red: 0.40, green: 0.66, blue: 1.0)
@@ -544,10 +548,10 @@ enum IOSDetailActionLayout {
     }
 }
 
-private struct IOSDetailPrimaryActionButtonStyle: ButtonStyle {
+struct IOSDetailPrimaryActionButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .foregroundStyle(.white)
+            .foregroundStyle(Palette.accentInk)
             .frame(maxWidth: .infinity, minHeight: IOSDetailMetrics.primaryControlHeight)
             .background(
                 Palette.accent,
@@ -890,6 +894,9 @@ struct DetailView: View {
                 tvDetailAuthorizationGeneration = authorizationGeneration
                 #endif
                 detail = loaded
+                #if os(tvOS)
+                let inputOnArrival = remoteNavigation.physicalInputRevision
+                #endif
                 loadError = nil
                 if loaded.item.kind == "movie" || loaded.item.kind == "show" {
                     let id = loaded.item.id
@@ -926,6 +933,16 @@ struct DetailView: View {
                     // short by a dismissal would otherwise spend the one
                     // chance this view has to place focus.
                     hasClaimedTVFocus = true
+                } else if !hasClaimedTVFocus {
+                    // Without a Play button nothing else claims focus, and a
+                    // page opened from the home screen inherits none: Back
+                    // would do nothing until the viewer pressed a direction.
+                    // One who already has is left where they are, for good.
+                    hasClaimedTVFocus = true
+                    try? await Task.sleep(for: .milliseconds(120))
+                    if !Task.isCancelled, remoteNavigation.physicalInputRevision == inputOnArrival {
+                        remoteNavigation.focusControl(scope: "item:\(itemId)", key: "detail:more")
+                    }
                 }
                 #endif
             } catch {
@@ -1196,7 +1213,7 @@ struct DetailView: View {
                 HStack(spacing: 12) {
                     Text("Audio").fixedSize()
                     Text(TrackFacts.audioButtonValue(file, chosen: trackSelection(for: file).audioIndex))
-                        .opacity(0.62)
+                        .opacity(Palette.textOpacity(0.62))
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
@@ -1216,7 +1233,7 @@ struct DetailView: View {
                 HStack(spacing: 12) {
                     Text("Subtitles").fixedSize()
                     Text(TrackFacts.subtitleButtonValue(file, chosen: trackSelection(for: file).subtitleIndex))
-                        .opacity(0.62)
+                        .opacity(Palette.textOpacity(0.62))
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
@@ -1426,7 +1443,9 @@ struct DetailView: View {
                     AuthImage(path: item.poster ?? item.backdrop)
                         .frame(width: 90, height: 128).clipped().cornerRadius(8)
                     VStack(alignment: .leading, spacing: 10) {
-                        Text(item.title).font(.title.bold()).fixedSize(horizontal: false, vertical: true)
+                        DetailTitle(title: item.title, logo: item.logo, size: TitleLogoSize.compact) {
+                            Text(item.title).font(.title.bold()).fixedSize(horizontal: false, vertical: true)
+                        }
                         ratingsRow
                         ItemMetadataBadgeRow(badges: Self.itemMetadataBadges(item, file: file, durationMs: duration, includeSeries: true))
                         tagsSection(item)
@@ -1523,12 +1542,14 @@ struct DetailView: View {
                             DetailBreadcrumb(ancestors: ancestors)
                         }
 
-                        Text(item.title)
-                            .font(.system(size: 29, weight: .heavy, design: .rounded))
-                            .foregroundStyle(Palette.onBg)
-                            .lineLimit(2)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .shadow(color: .black.opacity(0.7), radius: 10, y: 3)
+                        DetailTitle(title: item.title, logo: item.logo, size: TitleLogoSize.compact) {
+                            Text(item.title)
+                                .font(.system(size: 29, weight: .heavy, design: .rounded))
+                                .foregroundStyle(Palette.onBg)
+                                .lineLimit(2)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .shadow(color: .black.opacity(0.7), radius: 10, y: 3)
+                        }
 
                         ratingsRow
                         ItemMetadataBadgeRow(badges: Self.itemMetadataBadges(
@@ -1707,16 +1728,18 @@ struct DetailView: View {
                         DetailBreadcrumb(ancestors: ancestors)
                     }
 
-                    Text(item.title)
-                        #if os(tvOS)
-                        .font(.system(size: 54, weight: .bold))
-                        #else
-                        .font(.system(.title, design: .rounded).weight(.bold))
-                        #endif
-                        .foregroundColor(Palette.onBg)
-                        .lineLimit(nil)
-                        .multilineTextAlignment(.leading)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    DetailTitle(title: item.title, logo: item.logo, size: TitleLogoSize.regular) {
+                        Text(item.title)
+                            #if os(tvOS)
+                            .font(.system(size: 54, weight: .bold))
+                            #else
+                            .font(.system(.title, design: .rounded).weight(.bold))
+                            #endif
+                            .foregroundColor(Palette.onBg)
+                            .lineLimit(nil)
+                            .multilineTextAlignment(.leading)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                     ratingsRow
                     ItemMetadataBadgeRow(badges: Self.itemMetadataBadges(
                         item,
@@ -1845,13 +1868,15 @@ struct DetailView: View {
                                 .foregroundColor(Palette.muted)
                         }
 
-                        Text(item.title)
-                            .font(.system(size: 78, weight: .bold))
-                            .foregroundColor(Palette.onBg)
-                            .lineLimit(2)
-                            .minimumScaleFactor(0.8)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .shadow(color: .black.opacity(0.72), radius: 14, y: 5)
+                        DetailTitle(title: item.title, logo: item.logo, size: TitleLogoSize.television) {
+                            Text(item.title)
+                                .font(.system(size: 78, weight: .bold))
+                                .foregroundColor(Palette.onBg)
+                                .lineLimit(2)
+                                .minimumScaleFactor(0.8)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .shadow(color: .black.opacity(0.72), radius: 14, y: 5)
+                        }
 
                         tvMetadataLine(item, file: file, durationMs: durationMs)
                         ratingsRow
@@ -2249,12 +2274,14 @@ struct DetailView: View {
                                 .foregroundColor(Palette.muted)
                         }
 
-                        Text(item.title)
-                            .font(.system(size: 72, weight: .bold))
-                            .foregroundColor(Palette.onBg)
-                            .lineLimit(2)
-                            .minimumScaleFactor(0.8)
-                            .fixedSize(horizontal: false, vertical: true)
+                        DetailTitle(title: item.title, logo: item.logo, size: TitleLogoSize.television) {
+                            Text(item.title)
+                                .font(.system(size: 72, weight: .bold))
+                                .foregroundColor(Palette.onBg)
+                                .lineLimit(2)
+                                .minimumScaleFactor(0.8)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
 
                         Text(tvSeriesMeta(item, childCount: children.count))
                             .font(.system(size: 26, weight: .medium))
@@ -2446,12 +2473,12 @@ struct DetailView: View {
                                         .foregroundStyle(Palette.onBg)
                                     Text(Self.audiobookFileDetails(file))
                                         .font(.system(.caption, design: .monospaced))
-                                        .foregroundStyle(Palette.onBg.opacity(0.68))
+                                        .foregroundStyle(Palette.quietText(0.68))
                                         .lineLimit(2)
                                     if let filename = file.filename, !filename.isEmpty {
                                         Text(filename)
                                             .font(.caption)
-                                            .foregroundStyle(Palette.onBg.opacity(0.5))
+                                            .foregroundStyle(Palette.quietText(0.5))
                                             .lineLimit(1)
                                     }
                                 }
@@ -2490,7 +2517,7 @@ struct DetailView: View {
                                         Spacer(minLength: 12)
                                         Text(formatTime((file.partOffsetMs ?? 0) + chapter.startMs))
                                             .font(.system(.caption, design: .monospaced))
-                                            .foregroundStyle(Palette.onBg.opacity(0.62))
+                                            .foregroundStyle(Palette.quietText(0.62))
                                     }
                                     .foregroundStyle(Palette.onBg)
                                     .padding(.horizontal, 12)
@@ -3291,7 +3318,7 @@ struct DetailView: View {
                 if canResume {
                     Text(formatTime(resumeMs))
                         .font(.system(.caption, design: .monospaced).weight(.semibold))
-                        .foregroundStyle(.white.opacity(0.72))
+                        .foregroundStyle(Palette.accentInk.opacity(Palette.textOpacity(0.72)))
                 }
             }
             .font(.subheadline.weight(.semibold))
@@ -3610,6 +3637,7 @@ extension DetailView {
         MarqueeTVDetailLayout(
             eyebrow: series ? tvSeriesEyebrow(detail) : (item.kind == "episode" ? tvPlayableEyebrow(detail) : nil),
             title: item.title,
+            logo: item.logo,
             metadata: series ? tvSeriesMeta(item, childCount: (detail.children ?? []).count)
                 : MarqueeQualityPills.metadataLine(from: badges),
             pills: MarqueeQualityPills.pills(from: badges),
@@ -3758,10 +3786,12 @@ extension DetailView {
             VStack(alignment: .leading, spacing: 16) {
                 if let ancestors = detail.ancestors, !ancestors.isEmpty { DetailBreadcrumb(ancestors: ancestors) }
                 VStack(alignment: .leading, spacing: 8) {
-                    Text(item.title)
-                        .font(.largeTitle.bold())
-                        .foregroundStyle(Palette.onBg)
-                        .fixedSize(horizontal: false, vertical: true)
+                    DetailTitle(title: item.title, logo: item.logo, size: TitleLogoSize.compact) {
+                        Text(item.title)
+                            .font(.largeTitle.bold())
+                            .foregroundStyle(Palette.onBg)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     let metadata = MarqueeQualityPills.metadataLine(from: badges)
                     if !metadata.isEmpty {
                         Text(metadata).font(.subheadline).foregroundStyle(Palette.muted)

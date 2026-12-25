@@ -52,7 +52,7 @@ function classicChrome(active, inner){
   const getapp = installAvailable() ? `<button class="ghost sm getappbtn" onclick="showInstall()" title="Install the ${APP_NAME} app">Get app</button>` : "";
   mountLayoutFrame(`
    <div class="layout-frame" data-layout-shell><header class="top${getQ()||searchFocus?' search-open':''}">
-     <a href="#/" class="logo">${APP_NAME}</a>
+     <a href="#/" class="logo">${APP_NAME}</a>${nodeLabelHtml()}
      <nav>${classicNavHtml(active)}</nav>
      <span class="spacer"></span>
      <button class="dvr-global" id="dvr-global" onclick="location.hash='#/activity'" aria-label="Recording status"></button>

@@ -456,6 +456,14 @@ publishes versioned `sha-<12hex>` and `main` images to (see "Pull a prebuilt
 fleet image" above). `build-` tags are separate: a host's own build of a
 commit, not a published image.
 
+### Contained producers (opt-in)
+
+[`container-native-root/`](container-native-root/README.md) lets a
+containerized plurxd run each finite producer in its own cgroup. No default
+install uses it, and it is unproven on real hardware. Read
+[its guide](../docs/performance/ADAPTIVE-PLAYBACK-CONTAINER-ROOT.md) first: it
+loosens two container boundaries and restricts later downgrades.
+
 ### Project name
 
 The compose file pins `name: plurx`. Left to itself, Compose names the project
@@ -887,6 +895,11 @@ replace the binary and `sudo systemctl restart plurxd`.
   a path hidden by `ProtectHome=true` visible.
 - **ffmpeg:** uncomment the `PLURX_FFMPEG` line to use a jellyfin-ffmpeg build
   for the best hardware/tone-mapping support.
+- **Database scratch space:** the server puts SQLite's temporary files in the
+  data directory on every platform, because the unit leaves `/tmp` and
+  `/var/tmp` read-only and an upgrade can need room in proportion to the
+  database. To put them on another disk, set `SQLITE_TMPDIR` to a directory the
+  service can write; `TMPDIR` does not move them.
 
 The unit's `ProtectSystem=strict` and `ReadWritePaths=/var/lib/plurx` keep media
 read-only by default. To opt one non-home library into permanent conversion,

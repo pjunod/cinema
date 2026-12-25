@@ -648,6 +648,8 @@ struct MarqueeTVShelf: View {
 struct MarqueeTVDetailLayout<Background: View, Actions: View, Selection: View, Notice: View, Rows: View, Info: View>: View {
     let eyebrow: String?
     let title: String
+    /// The title's artwork logo, shown in place of `title` once it is ready.
+    var logo: String? = nil
     let metadata: String
     let pills: [String]
     let synopsis: String?
@@ -692,12 +694,14 @@ struct MarqueeTVDetailLayout<Background: View, Actions: View, Selection: View, N
                     .lineLimit(1)
                     .padding(.bottom, 8)
             }
-            Text(title)
-                .font(.system(size: MarqueeTVMetrics.title, weight: .bold))
-                .foregroundStyle(Palette.onBg)
-                .lineLimit(2)
-                .minimumScaleFactor(0.75)
-                .fixedSize(horizontal: false, vertical: true)
+            DetailTitle(title: title, logo: logo, size: TitleLogoSize.television) {
+                Text(title)
+                    .font(.system(size: MarqueeTVMetrics.title, weight: .bold))
+                    .foregroundStyle(Palette.onBg)
+                    .lineLimit(2)
+                    .minimumScaleFactor(0.75)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if !metadata.isEmpty {
                 Text(metadata)
                     .font(.system(size: MarqueeTVMetrics.body))

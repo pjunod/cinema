@@ -888,6 +888,7 @@ impl ClusterFragmentIndexStore for SqliteStore {
         let pipeline_version = pipeline_version.map(str::to_owned);
         self.with_conn(move |conn| {
             let capacity = super::super::fragment_index_cluster::analysis_source_capacity_clause("?3", "?1");
+            let file_turn = super::super::fragment_index_cluster::analysis_file_turn_clause("?3");
             let viewer = if viewer_only {
                 super::super::fragment_index_cluster::analysis_live_viewer_clause("?3")
             } else { "1".to_owned() };
@@ -962,7 +963,7 @@ impl ClusterFragmentIndexStore for SqliteStore {
                             AND state = 'queued' AND not_before_ms <= ?3
                             AND (?5 IS NULL OR component <> 'fragment_index' OR pipeline_version = ?5)
                             AND pipeline_version NOT LIKE 'coordination-contract:%'
-                            AND {capacity} AND {viewer} AND {exclusion} AND {unpaused}
+                            AND {capacity} AND {file_turn} AND {viewer} AND {exclusion} AND {unpaused}
                           ORDER BY {order} LIMIT 1"
                     ),
                     params![
@@ -990,7 +991,7 @@ impl ClusterFragmentIndexStore for SqliteStore {
                     AND {component}
                     AND (?6 IS NULL OR component <> 'fragment_index' OR pipeline_version = ?6)
                             AND pipeline_version NOT LIKE 'coordination-contract:%'
-                    AND {capacity} AND {viewer} AND {unpaused}"),
+                    AND {capacity} AND {file_turn} AND {viewer} AND {unpaused}"),
                 params![
                     node_id,
                     lease_expires_ms,
@@ -2394,6 +2395,45 @@ impl ClusterFragmentIndexStore for SqliteStore {
             )
             .optional()
             .map_err(Into::into)
+        })
+        .await
+    }
+
+    async fn fragment_index_peer_sources(
+        &self,
+        node_id: &str,
+        file_id: i64,
+    ) -> Result<Vec<FragmentIndexSourceObservation>, StoreError> {
+        let node_id = node_id.to_owned();
+        self.with_read(move |conn| {
+            let mut statement = conn.prepare_cached(
+                "SELECT node_id, file_id, object_version, source_size, source_mtime,
+                        source_sha256, observed_at_ms
+                   FROM cluster_fragment_index_sources
+                  WHERE file_id = ?1 AND node_id != ?2
+                    AND object_version LIKE 'hevc-full-v1:%'
+                  ORDER BY observed_at_ms DESC, node_id
+                  LIMIT ?3",
+            )?;
+            let rows = statement.query_map(
+                params![
+                    file_id,
+                    node_id,
+                    crate::store::fragment_index_cluster::FRAGMENT_INDEX_PEER_SOURCE_LIMIT
+                ],
+                |row| {
+                    Ok(FragmentIndexSourceObservation {
+                        node_id: row.get(0)?,
+                        file_id: row.get(1)?,
+                        object_version: row.get(2)?,
+                        source_size: row.get(3)?,
+                        source_mtime: row.get(4)?,
+                        source_sha256: row.get(5)?,
+                        observed_at_ms: row.get(6)?,
+                    })
+                },
+            )?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
         })
         .await
     }

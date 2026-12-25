@@ -29,7 +29,7 @@ fn graph(owner: &OwnerIdentity, graph_id: v2::Id, member: v2::MemberPlan) -> v2:
     }
 }
 
-fn read_domain(owner: &OwnerIdentity) -> v2::Manifest {
+pub(in crate::resource_custody) fn read_domain(owner: &OwnerIdentity) -> v2::Manifest {
     let (graph_id, member) = (id(), id());
     graph(
         owner,
@@ -48,7 +48,11 @@ fn read_domain(owner: &OwnerIdentity) -> v2::Manifest {
 }
 
 /// Always the same file, so that tests can hold it from two instances.
-fn direct_source(owner: &OwnerIdentity, domain: Uuid, sharing: bool) -> v2::Manifest {
+pub(in crate::resource_custody) fn direct_source(
+    owner: &OwnerIdentity,
+    domain: Uuid,
+    sharing: bool,
+) -> v2::Manifest {
     let owner_id = v2::Id::new(owner.owner_id).unwrap();
     let (graph_id, member_id) = (id(), id());
     let filesystem_domain = v2::FilesystemDomain {

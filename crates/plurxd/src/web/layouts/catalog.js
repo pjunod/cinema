@@ -263,7 +263,7 @@ function catalogChrome(active, inner){
    <div class="px-shell" id="pxshell" data-layout-shell>
      <aside class="px-side">
        <div class="px-head">
-         <div class="px-brand"><a href="#/" class="logo">${APP_NAME}</a></div>
+         <div class="px-brand"><a href="#/" class="logo">${APP_NAME}</a>${nodeLabelHtml()}</div>
          ${headerSearchHtml()}
        </div>
        <div class="px-scroll" id="pxnav">
@@ -649,7 +649,7 @@ function catalogItemBody(p){
     <div class="dwrap">
       <div class="poster">${artHtml(it)}</div>
       <div class="dhead">${crumbs}${kick}
-        <h1>${esc(it.title)}${editBtn}${artBtn}${p.canFixMatch?fixMatchButton(p,"px-admin"):""}</h1>${bookByline(it)}
+        <h1>${itemTitleHtml(it)}${editBtn}${artBtn}${p.canFixMatch?fixMatchButton(p,"px-admin"):""}</h1>${bookByline(it)}
         ${chips.length?`<div class="chips">${chips.join("")}</div>`:''}
         ${ratingsSlot(it)}
         ${(it.tags&&it.tags.length)?`<div class="chips px-tags">${it.tags.map(t=>`<span>${esc(t)}</span>`).join("")}</div>`:''}

@@ -923,6 +923,19 @@ impl TranscodeManager {
         self.vod.prepare_copied_audio_fixture(file).await;
     }
 
+    /// How this node asks another member for a derived object, when clustered.
+    #[cfg(unix)]
+    pub(crate) fn cluster_peers(
+        &self,
+    ) -> Option<(
+        &crate::cluster::calls::PeerTransport,
+        &crate::cluster::Directory,
+    )> {
+        self.subtitle_calls
+            .as_ref()
+            .zip(self.subtitle_directory.as_ref())
+    }
+
     pub fn cache_location(&self) -> Option<(&std::path::Path, &str)> {
         self.cache
             .as_ref()

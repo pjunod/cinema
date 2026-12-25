@@ -13,6 +13,8 @@
     )
 )]
 
+#[cfg(any(target_os = "linux", test))]
+mod boot_id;
 mod codec;
 pub(crate) mod codec_v2;
 #[cfg(any(target_os = "linux", test))]

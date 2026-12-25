@@ -2673,6 +2673,7 @@ assert.equal(context.ACT_TIMER, null);
 
     def test_native_macos_tray_is_independent_of_retained_mobile_evidence(self):
         def enabled(expression, *, apple, desktop, retained, tv_adopted=False, native_adopted=False,
+                    lookup="success", all_adopted=False,
                     preflight="success", structure="success", requested=True, scope_success=True,
                     cancelled=False):
             values = {"apple": apple, "desktop_macos": desktop, "retain_apple": retained,
@@ -2685,6 +2686,8 @@ assert.equal(context.ACT_TIMER, null);
                 expression)
             expression = re.sub(r"needs\.preflight\.result == '(success|skipped)'",
                                 lambda match: str(preflight == match[1]), expression)
+            expression = expression.replace("needs.apple_receipts.result != 'success'", str(lookup != "success"))
+            expression = expression.replace("needs.apple_receipts.outputs.all_adopted != 'true'", str(not all_adopted))
             expression = expression.replace("needs.scope.result == 'success'", str(scope_success))
             expression = expression.replace("needs.structure.result == 'success'", str(structure == "success"))
             expression = expression.replace("needs.preflight.outputs.apple_native_retained != 'true'",
@@ -2729,6 +2732,13 @@ assert.equal(context.ACT_TIMER, null);
                     for structure in ("failure", "skipped"):
                         self.assertFalse(enabled(condition, apple=False, desktop=True, retained=True,
                                                  structure=structure))
+                    # Only a lookup that passed and adopted everything keeps it
+                    # from running; a failed one leaves the decision here.
+                    self.assertFalse(enabled(condition, apple=True, desktop=True, retained=False,
+                                             all_adopted=True))
+                    for lookup in ("failure", "cancelled", "skipped"):
+                        self.assertTrue(enabled(condition, apple=True, desktop=True, retained=False,
+                                                lookup=lookup, all_adopted=True))
                     # Apple is a requested-lane job (docs/ci/REQUESTED-LANE.md):
                     # a cheap push run never allocates the macOS runner.
                     self.assertFalse(enabled(condition, apple=True, desktop=True, retained=False,
@@ -2768,9 +2778,42 @@ assert.equal(context.ACT_TIMER, null);
                                     step_order.index(reauthentication_name))
                     self.assertLess(step_order.index(reauthentication_name),
                                     step_order.index("Require native TV navigation journeys"))
+                if path.endswith("/ci.yml"):
+                    # The qualification settles its receipts before it runs any
+                    # command they could answer for, and publishes what it decided.
+                    order = list(steps)
+                    receipts = steps["Authenticate compatible original native test receipts"]
+                    guard = "needs.preflight.outputs.apple_native_retained != 'true'"
+                    self.assertEqual(workflow_step_scalar(receipts, "if"), guard)
+                    self.assertIn("fetch-depth: 0", job)
+                    self.assertLess(order.index("Authenticate compatible original native test receipts"),
+                                    order.index(desktop_name))
+                    # Its upload can fail, so it comes after every test.
+                    self.assertLess(order.index("Require native TV navigation journeys"),
+                                    order.index("Preserve native adoption provenance"))
+                    self.assertEqual(workflow_step_scalar(steps["Preserve native adoption provenance"], "if"),
+                                     "always() && " + guard)
+                    # The unit tests ignore every receipt, and the journeys step
+                    # always runs: only its plan may leave a journey out, and that
+                    # plan is authenticated again right before it.
+                    units = steps["Run the shared XCTest suite on iPhone, iPad, and Apple TV"]
+                    journeys = steps["Require native TV navigation journeys"]
+                    plan = steps["Reauthenticate original native cases before executing the pending selection"]
+                    for step in (units, journeys, plan):
+                        self.assertNotIn("native_receipts.outputs", step)
+                    self.assertEqual(workflow_step_scalar(units, "run"), "make apple-test")
+                    self.assertNotIn("PLURX_TV_NAVIGATION_PLAN", units)
+                    self.assertEqual(workflow_step_scalar(plan, "run"),
+                                     "python3 -m validation.native_receipts --verify-tv-plan")
+                    self.assertIn("PLURX_TV_NAVIGATION_PLAN: .main-preflight-receipts/native/receipt.json", journeys)
+                    self.assertEqual(order[order.index("Require native TV navigation journeys") - 1],
+                                     "Reauthenticate original native cases before executing the pending selection")
+                    for step in (receipts, plan):
+                        self.assertIn("GITHUB_TOKEN: ${{ github.token }}", step)
+                        self.assertIn("PROMOTION_BINDING: ${{ needs.scope.outputs.promotion_binding }}", step)
                 self.assertNotIn("xcodegen", steps["Verify the pinned Apple toolchain"])
                 for name, step in steps.items():
-                    if path.endswith("main-fast-lane.yml") and name in {
+                    if path.endswith(("main-fast-lane.yml", "/ci.yml")) and name in {
                         "Authenticate compatible original native test receipts",
                         "Preserve native adoption provenance",
                     }:
@@ -2830,8 +2873,7 @@ assert.equal(context.ACT_TIMER, null);
             step = workflow_step_blocks(workflow_job_blocks(path)[name])[
                 "Build and test native macOS server tray"]
             raw_commands = "\n".join(workflow_step_literal(step, "run"))
-            adoption_modes = (False, True) if path.endswith("main-fast-lane.yml") else (False,)
-            for adopted in adoption_modes:
+            for adopted in (False, True):
                 commands = raw_commands.replace(
                     "${{ steps.native_receipts.outputs.desktop_macos }}", str(adopted).lower())
                 for status in (0, 7):
@@ -3202,8 +3244,13 @@ assert.equal(context.ACT_TIMER, null);
             ".PHONY:", 1
         )[0]
         self.assertIn(
-            "precommit-check: validation-lint fmt-check lint",
+            "precommit-check: validation-lint precommit-rust",
             precommit_gate,
+        )
+        # Skipping is the exception a proof earns: anything else runs Cargo.
+        self.assertIn(
+            "python3 -m validation.rust_gate staged || $(MAKE) --no-print-directory fmt-check lint",
+            makefile,
         )
         self.assertIn("scripts/js-check", precommit_gate)
 

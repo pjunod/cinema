@@ -1,5 +1,6 @@
 //! Real Software retirement with counted response owners. A delay retains the
 //! original operation and supplies no replacement close or refund proof.
+use super::copy_vod::container_restart_tests::{backdate, record, Recorded};
 use super::*;
 use crate::adaptive_resources::runtime::finite_vod::{
     cleanup_tests::{
@@ -835,6 +836,110 @@ async fn assert_next_boot_disposes(root: &std::path::Path, output: &std::path::P
 /// counterpart the ordinary Linux lane runs this.
 #[tokio::test]
 async fn encoded_s_disposes_after_a_reboot() {
+    let root = kept_encoded_output().await;
+    let output = root.path().join("renditions/original-finite");
+    assert_next_boot_disposes(root.path(), &output).await;
+}
+
+/// A restarted container has a PID namespace of its own, so its daemon cannot
+/// import the output. It removes it instead, or nothing on this boot would.
+#[tokio::test]
+async fn encoded_s_disposes_after_a_container_restart() {
+    let root = kept_encoded_output().await;
+    let output = root.path().join("renditions/original-finite");
+    record(root.path(), Recorded::ContainerEnded);
+    let foreign = output.join("foreign");
+    std::fs::write(&foreign, b"x").expect("a file that is not recorded");
+    let start = |held: bool| {
+        let runtime = start_again(root.path(), None);
+        assert!(runtime.recovered_s.lock().unwrap().is_empty());
+        let accounting = runtime.accounting().unwrap();
+        assert_eq!(accounting.unknown_held, usize::from(held));
+        assert_eq!(accounting.used == ResourceVector::default(), !held);
+        assert_eq!(runtime.has_unreconciled_custody(), held);
+        assert_eq!(runtime.protects_output_path(&output), held);
+        assert_eq!(output.exists(), held);
+        runtime
+    };
+    let held = start(true);
+    assert!(output.join("init.mp4").exists(), "nothing is removed");
+    drop(held);
+    std::fs::remove_file(foreign).unwrap();
+    let settled = start(false);
+    settled
+        .finish_daemon_startup()
+        .await
+        .expect("nothing is left to reconcile");
+    drop(settled);
+    // The next start replays what this one wrote.
+    drop(start(false));
+}
+
+/// The container can get all the numbers of the ended one again. Then the output
+/// is worth more than its space: the import serves it.
+#[tokio::test]
+async fn encoded_s_that_can_be_served_again_survives_a_container_restart() {
+    let root = kept_encoded_output().await;
+    let output = root.path().join("renditions/original-finite");
+    record(root.path(), Recorded::NumbersAgain);
+    let runtime = start_again(root.path(), None);
+    assert!(output.join("init.mp4").exists(), "nothing is removed");
+    assert_eq!(runtime.recovered_s.lock().unwrap().len(), 1);
+    assert!(runtime.protects_output_path(&output));
+}
+
+/// Only an encode that was running may have files that a power loss cut short.
+/// Finished output was complete, so shorter files are not that output.
+#[tokio::test]
+async fn encoded_s_that_is_not_complete_stays_after_a_reboot() {
+    let root = kept_encoded_output().await;
+    let output = root.path().join("renditions/original-finite");
+    let init = output.join("init.mp4");
+    let length = init.metadata().unwrap().len();
+    let resize = |length| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&init)
+            .and_then(|file| file.set_len(length))
+            .unwrap();
+        backdate(&root.path().join("renditions"));
+    };
+    resize(length - 1);
+    let boot = uuid::Uuid::new_v4();
+    let held = start_again(root.path(), Some(boot));
+    assert_eq!(held.accounting().unwrap().unknown_held, 1);
+    assert!(held.protects_output_path(&output));
+    assert_eq!(init.metadata().unwrap().len(), length - 1);
+    drop(held);
+    resize(length);
+    let settled = start_again(root.path(), Some(boot));
+    assert_eq!(settled.accounting().unwrap().unknown_held, 0);
+    assert!(!output.exists(), "nothing else kept it");
+}
+
+/// The next daemon on this node, on this boot or on another one.
+fn start_again(root: &std::path::Path, boot: Option<uuid::Uuid>) -> NodeResourceRuntime {
+    use crate::resource_custody::{BootIdentity, InstallationContext};
+    let mut current = super::super::daemon_owner(
+        "finite-cleanup-node".into(),
+        "finite-cleanup-cluster".into(),
+    );
+    current.owner_id = uuid::Uuid::new_v4();
+    if let Some(boot) = boot {
+        let BootIdentity::Known { value, .. } = &mut current.os_boot else {
+            panic!("Linux reports its boot id");
+        };
+        *value = boot;
+    }
+    NodeResourceRuntime::open_with_rendition_root(
+        super::super::tests::options(root, current, InstallationContext::Existing),
+        root.join("renditions"),
+    )
+    .expect("the next daemon starts")
+}
+
+/// An earlier daemon finished an encode, kept its output and shut down.
+async fn kept_encoded_output() -> FixtureRoot {
     use crate::adaptive_resources::runtime::finite_vod::RetainedExitOriginal;
     use crate::adaptive_resources::runtime::operations::finite_retained_exit::RetainedExitRecord;
 
@@ -877,7 +982,7 @@ async fn encoded_s_disposes_after_a_reboot() {
             .is_some(),
         "the retained output holds published files"
     );
-    assert_next_boot_disposes(root.path(), &encoded_child).await;
+    root
 }
 
 fn select_retained_s_for_exit(

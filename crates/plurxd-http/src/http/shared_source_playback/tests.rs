@@ -2272,7 +2272,7 @@ impl LiveSourceSession {
     }
 }
 
-async fn live_source_owner(fixture: &RealSourceStartFixture) -> super::SourceStartOwned {
+pub(super) async fn live_source_owner(fixture: &RealSourceStartFixture) -> super::SourceStartOwned {
     let entry = fixture
         .state
         .source_http_starts

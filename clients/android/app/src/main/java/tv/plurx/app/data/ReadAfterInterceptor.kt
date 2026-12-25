@@ -45,7 +45,7 @@ internal class ReadAfterInterceptor(
                     val peers = runCatching {
                         val body = response.peekBody(1_048_577).bytes()
                         if (body.size > 1_048_576) null
-                        else Net.json.decodeFromString<ClusterIngress>(body.toString(Charsets.UTF_8)).node_urls
+                        else Net.json.decodeFromString<ClusterIngress>(body.toString(Charsets.UTF_8)).members.map { it.url }
                     }.getOrNull()
                     if (peers != null && captured != null) recordPeers(peers, captured)
                 }

@@ -255,11 +255,18 @@ no peak (the shared Start carries the viewer's caps), the Source:
   offered to Analysis;
 - writes each sample's shot message into both twins of every pair before
   they are verified (`ObservedCopyMux::with_hdr10plus`), timed from that
-  pair's own packet clock, the copy's exact source timeline. The same
+  pair's own packet clock, the copy's exact source timeline. That clock
+  counts the MP4 track's ticks (1/16000 for a Matroska source), so each
+  picture's time is read there and then taken to the scan's 1/1000. The same
   message in the same sample keeps the twins size-equal, as the Dolby Vision
   conversion does;
-- stops for good, leaving the pair untouched, if a pair cannot be timed
-  (another time base, no video track).
+- gives a leading picture that FFmpeg restamped after an open-GOP seek the
+  message of the time it is shown at, which near a cut can be the next
+  shot's: the clock no longer holds the picture's own time;
+- fails the copy if a pair cannot be timed: `hdr10plus_scan_time_base` (a scan
+  tick that is no whole number of the track's), `hdr10plus_no_video_track`, or
+  `hdr10plus_write_refused` (a reordered picture on no tick of the scan). No
+  byte of a refused pair is served.
 
 The HDR10+ message travels inside the shared samples. The shared Start
 response keeps its existing shape and the HDR10+ Playback info row remains

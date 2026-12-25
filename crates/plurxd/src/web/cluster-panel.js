@@ -701,7 +701,7 @@
   function clusterOwnedWorkDetails(inventory){
     if(inventory?.state!=="known"||!inventory.counts) return [];
     const counts=inventory.counts, details=[];
-    for(const [field,label] of [
+    for(const [field,label,plural=`${label}s`] of [
       ["registered_adaptive_attempts","adaptive playback attempt"],
       ["planning_metadata_roles","metadata planning task"],
       ["native_producer_roles","native producer"],
@@ -710,9 +710,10 @@
       ["legacy_software_threads","software thread"],
       ["legacy_live_waiters","waiting playback request"],
       ["legacy_reservations","resource reservation"],
+      ["live_tv_unreaped_processes","stopping live TV process","stopping live TV processes"],
     ]){
       const count=counts[field];
-      if(Number.isSafeInteger(count)&&count>0) details.push(`${count} ${label}${count===1?"":"s"}`);
+      if(Number.isSafeInteger(count)&&count>0) details.push(`${count} ${count===1?label:plural}`);
     }
     if(counts.legacy_background_active===true) details.push("background work active");
     if(counts.background_heavy_held===true) details.push("heavy-work slot held");

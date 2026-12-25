@@ -126,6 +126,11 @@ pub struct ItemDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub poster_sizes: Option<[&'static str; 3]>,
     pub backdrop: Option<String>,
+    /// The title's own artwork logo, a PNG with transparency, to show in place
+    /// of its text title. Only on a movie or show's own detail response, and
+    /// absent when there is none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logo: Option<String>,
     /// Best (max) file height for the item, e.g. 2160 / 1080 / 720. Populated
     /// on library grids and playable season children so compact cards can show
     /// a resolution badge. `None` for shows and where unknown.
@@ -260,6 +265,7 @@ impl From<Item> for ItemDto {
             poster: image_url(&item.poster_path, item.updated_at),
             poster_sizes,
             backdrop: image_url(&item.backdrop_path, item.updated_at),
+            logo: None,
             resolution: None,
             media: None,
             child_count: None,
@@ -273,6 +279,11 @@ impl From<Item> for ItemDto {
 impl ItemDto {
     pub fn with_watch(mut self, watch: Option<WatchState>) -> Self {
         self.watch = watch.map(Into::into);
+        self
+    }
+
+    pub fn with_logo(mut self, filename: Option<String>) -> Self {
+        self.logo = image_url(&filename, self.updated_at);
         self
     }
 

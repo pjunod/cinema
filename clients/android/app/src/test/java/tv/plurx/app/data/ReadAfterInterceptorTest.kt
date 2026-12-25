@@ -194,7 +194,12 @@ class ReadAfterInterceptorTest {
 
     @Test fun authenticatedIngressSharesReceiptAcrossVotersAndUnknownPeerWriteClearsIt() = runBlocking {
         val saved = Session.playbackAuthorization()
-        Session.origin = primary.origin; Session.token = "fixture-cohort"
+        Session.origin = primary.origin
+        // Both voters answered as this cluster, so both may have the bearer.
+        Session.configureCluster("cluster-a")
+        Session.recordProof(primary.origin, "cluster-a", "cluster-a")
+        Session.recordProof(foreign.origin, "cluster-a", "cluster-a")
+        Session.token = "fixture-cohort"
         val owned = Net.authenticatedClient { System.nanoTime() / 1_000_000 }.newBuilder().dispatcher(Dispatcher()).connectionPool(ConnectionPool())
             .eventListener(EventListener.NONE).build()
         try {
@@ -209,6 +214,7 @@ class ReadAfterInterceptorTest {
             foreign.enqueue(Reply(204)); b.progress(7, ProgressReq(position_ms = 30))
             primary.enqueue(Reply(body = "[]")); a.libraries(); assertNull(primary.last().echo)
         } finally {
+            Session.configureCluster(null)
             Session.origin = saved.origin; Session.token = saved.token
             owned.connectionPool.evictAll(); owned.dispatcher.executorService.shutdown()
         }

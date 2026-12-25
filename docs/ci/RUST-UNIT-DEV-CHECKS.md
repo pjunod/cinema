@@ -45,7 +45,7 @@ unchanged) takes the `units` branch instead of running a command:
 1. builds a nextest archive with one `--package` per named crate. The
    `workspace` scope instead builds the archive exactly as the lane does:
    the whole unit workspace with `--features plurxd/cluster` and the lane's
-   `RUST_MIN_STACK=16777216`. A targeted check cannot name `plurxd/cluster`
+   `RUST_MIN_STACK=33554432`. A targeted check cannot name `plurxd/cluster`
    unless plurxd is selected, so it gives each named package, and each
    member it depends on directly, the features of its own that the lane's
    build turns on: those `plurxd/cluster` reaches and those the other

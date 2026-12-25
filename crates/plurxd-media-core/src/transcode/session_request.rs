@@ -1142,6 +1142,24 @@ impl SessionRequest {
         };
     }
 
+    /// Whether this request may serve the source audio in the muxed copy.
+    pub fn offers_muxed_copy(&self) -> bool {
+        self.audio_claim
+            .as_ref()
+            .is_some_and(|claim| claim.muxed_copy.is_some())
+    }
+
+    /// A request may offer a split and a muxed source copy together only while
+    /// the owner can still choose between them: a private split attempt that
+    /// falls back to the muxed copy. Any other request takes the muxed copy.
+    pub fn retire_split_without_muxed_fallback(&mut self) {
+        if self.offers_muxed_copy()
+            && !matches!(self.vod_copy_layout, Some(VodCopyLayout::PendingV1))
+        {
+            self.split_audio = false;
+        }
+    }
+
     /// Freeze the rolling worker's actual layout, route, and audio for recovery.
     pub fn seal_rolling_delivery(
         &mut self,

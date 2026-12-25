@@ -84,6 +84,7 @@ mod applied_route_inventory;
 #[cfg(test)]
 mod applied_settings_inventory;
 pub(crate) mod plex_census;
+mod public_url;
 pub(crate) use plex_census::PlexCensus;
 #[cfg(test)]
 use plex_census::PLEX_OUTCOMES;
@@ -721,6 +722,7 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/server/node"
         | crate::discovery::PATH
         | "/api/v1/settings"
+        | "/api/v1/settings/public-url"
         | "/api/v1/maintenance"
         | "/api/v1/maintenance/jobs/{job}/run"
         | "/api/v1/ai-subtitles/settings"
@@ -836,6 +838,7 @@ fn http_route_group(path: &str) -> usize {
         | "/internal/media/cache-copy/{recipe}/{digest}/{object}"
         | "/internal/media/fragment-index/{cache_key}"
         | "/internal/media/copy-index-v3/{source_key}/{blob_sha256}"
+        | "/internal/media/soundtrack-packets/{demand}"
         | "/internal/media/scrub-previews/{file_id}"
         | "/internal/media/scrub-previews/{file_id}/{generation}/{sheet}"
         | "/internal/media/subtitle-source/{file_id}/{ordinal}/{format}" => 7,
@@ -1698,6 +1701,7 @@ pub fn router(state: AppState) -> Router {
         .route("/me", get(auth::me))
         .route("/features", get(system::features))
         .route("/settings", get(system::get_settings))
+        .route("/settings/public-url", get(public_url::check))
         .route("/maintenance", get(maintenance::status))
         .route("/system/https", get(https_admin::get))
         .route("/system/https/certificate", get(https_admin::certificate))
@@ -2772,6 +2776,10 @@ pub fn router(state: AppState) -> Router {
             get(internal_media::copy_index_v3),
         )
         .route(
+            "/internal/media/soundtrack-packets/{demand}",
+            get(internal_media::soundtrack_packets),
+        )
+        .route(
             crate::subtitle_ranges::PATH,
             post(internal_media::subtitle_range).layer(DefaultBodyLimit::max(4096)),
         )
@@ -3158,6 +3166,9 @@ fn learner_route_eligible(method: &Method, path: &str) -> bool {
     // directory: exactly one source key and one blob digest.
     let copy_index_read =
         method == Method::GET && crate::copy_index_v3::peer_route_key(path).is_some();
+    // A learner encodes and prepares soundtracks too, so it holds proofs.
+    let soundtrack_packets_read =
+        method == Method::GET && crate::copy_analysis::packet_peers::peer_route_key(path).is_some();
     let subtitle_source_read = method == Method::GET
         && path
             .strip_prefix("/internal/media/subtitle-source/")
@@ -3171,6 +3182,7 @@ fn learner_route_eligible(method: &Method, path: &str) -> bool {
         || (method == Method::GET && scrub_previews::peer_route_eligible(path))
         || fragment_index_read
         || copy_index_read
+        || soundtrack_packets_read
         || subtitle_source_read
         || (method == Method::GET && path == crate::media_pool::SNAPSHOT_PATH)
         || (method == Method::POST
@@ -3417,6 +3429,8 @@ fn safe_trace_target(uri: &Uri) -> String {
 /// Root path: Plex clients get the capabilities container; browsers get the app.
 async fn root_dispatch(
     state: State<AppState>,
+    method: Method,
+    uri: Uri,
     headers: axum::http::HeaderMap,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
@@ -3430,6 +3444,9 @@ async fn root_dispatch(
         // is not façade traffic and must not be counted as any.
         census.record(PLEX_ROOT_HANDLER, plex_outcome(response.status()));
         response
+    } else if let Some(redirect) = public_url::page_redirect(&state, &method, &uri, &headers).await
+    {
+        redirect
     } else {
         web::index().await.into_response()
     }

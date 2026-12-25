@@ -261,6 +261,17 @@ pub struct Snapshot {
     pub sheets_served: u64,
     /// The file being made now, with its tiles ready and total.
     pub building: Option<(i64, u32, u32)>,
+    /// Why the last run made nothing more, until one does.
+    pub waiting: Option<Waiting>,
+}
+
+/// What the sweep is waiting for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Waiting {
+    /// A viewer or another job has this node.
+    Node,
+    /// The media root has no room for another reader, or playback needs it.
+    Source,
 }
 
 /// This node's sets, shared by the routes and the sweep.
@@ -272,6 +283,7 @@ pub struct ScrubPreviews {
     sets_failed: AtomicU64,
     sheets_served: AtomicU64,
     building: Mutex<Option<(i64, u32, u32)>>,
+    waiting: Mutex<Option<Waiting>>,
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -288,6 +300,7 @@ impl ScrubPreviews {
             sets_failed: AtomicU64::new(0),
             sheets_served: AtomicU64::new(0),
             building: Mutex::new(None),
+            waiting: Mutex::new(None),
         })
     }
 
@@ -305,6 +318,7 @@ impl ScrubPreviews {
             sets_failed: self.sets_failed.load(Ordering::Relaxed),
             sheets_served: self.sheets_served.load(Ordering::Relaxed),
             building: *locked(&self.building),
+            waiting: *locked(&self.waiting),
         }
     }
 

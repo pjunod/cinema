@@ -1607,9 +1607,16 @@ async fn rolling_real_put_complete_ts_attaches_exact_new_owner() {
         .await
         .expect("allowance");
     store
-        .put_setting(keys::HLS_READRATE, "0")
+        // Unpaced publication may legally refuse retention while a prior
+        // capture owns its gate; pacing spaces them, as in `d3_copy_session`.
+        .put_setting(keys::HLS_READRATE, "1")
         .await
-        .expect("unpaced");
+        .expect("paced");
+    store
+        // The default burst would read this whole short source unpaced.
+        .put_setting(keys::HLS_BURST_SECS, "0")
+        .await
+        .expect("no burst");
     let work = crate::test_tempdir().expect("work");
     let manager = Arc::new(TranscodeManager::new(
         Arc::clone(&store),
@@ -2727,9 +2734,15 @@ async fn rolling_retained_transcode_resolves_before_full_software_and_scratch_ad
         .await
         .expect("allowance");
     store
-        .put_setting(keys::HLS_READRATE, "0")
+        // Paced so each capture releases its gate before the next.
+        .put_setting(keys::HLS_READRATE, "1")
         .await
-        .expect("unpaced");
+        .expect("paced");
+    store
+        // The default burst would read this whole short source unpaced.
+        .put_setting(keys::HLS_BURST_SECS, "0")
+        .await
+        .expect("no burst");
     let work = crate::test_tempdir().expect("work");
     let manager = Arc::new(TranscodeManager::new(
         Arc::clone(&store),

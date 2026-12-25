@@ -16,7 +16,7 @@ use std::sync::LazyLock;
 
 use axum::body::Body;
 use axum::extract::{Path as AxPath, Query, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{Html, IntoResponse, Response};
 use flate2::{write::GzEncoder, Compression};
 use qrcode::{render::svg, QrCode};
@@ -621,7 +621,12 @@ pub async fn download_android(State(state): State<AppState>) -> Response {
 /// Fallback for unmatched routes: serve the app for browser navigations,
 /// but return a JSON 404 for anything under `/api` so API clients get a clean
 /// error instead of a page of HTML.
-pub async fn fallback(uri: axum::http::Uri) -> Response {
+pub async fn fallback(
+    State(state): State<AppState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
     if uri.path().starts_with("/api") || uri.path().starts_with("/local/") {
         (
             StatusCode::NOT_FOUND,
@@ -629,6 +634,10 @@ pub async fn fallback(uri: axum::http::Uri) -> Response {
             r#"{"error":"not found"}"#,
         )
             .into_response()
+    } else if let Some(redirect) =
+        super::public_url::page_redirect(&state, &method, &uri, &headers).await
+    {
+        redirect
     } else {
         index().await
     }

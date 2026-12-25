@@ -382,17 +382,29 @@ test("invitation copy confirms the exact secret or offers manual selection witho
 test("sharing QR codes round trip the exact invitation including maximum capacity and retain a quiet zone",()=>{
  const h=harness();
  for(const prefix of ["cinema-share-v1:","cinema-connect-v1:"]){
-  for(const length of [120,1300,2331]){
+  for(const length of [120,1300,2331,2332,2953]){
    const text=prefix+"a".repeat(length-prefix.length),qr=h.m.qrMatrix(text),scale=4,width=(qr.size+8)*scale,pixels=new Uint8ClampedArray(width*width*4).fill(255);
    for(let y=0;y<qr.size;y++)for(let x=0;x<qr.size;x++)if(qr.getModule(x,y))for(let dy=0;dy<scale;dy++)for(let dx=0;dx<scale;dx++){
     const offset=(((y+4)*scale+dy)*width+(x+4)*scale+dx)*4;pixels[offset]=pixels[offset+1]=pixels[offset+2]=0;
    }
    assert.equal(h.c.jsQR(pixels,width,width).data,text);
   }
-  assert.throws(()=>h.m.qrMatrix(prefix+"x".repeat(2331)),/too large/);
+  assert.throws(()=>h.m.qrMatrix(prefix+"x".repeat(2953)),/too large/);
   assert.throws(()=>h.m.qrMatrix(prefix+"abc\n"),/valid Cinema invitation/);
  }
  assert.throws(()=>h.m.qrMatrix("https://other.example/"),/valid Cinema invitation/);
+});
+test("a large invitation shows its dense QR code at a scannable size",()=>{
+ const h=harness();
+ for(const [length,dense] of [[600,false],[2800,true]]){
+  h.m.state().invitation={id,invitation:"cinema-connect-v1:"+"a".repeat(length),qrImage:"data:image/png;base64,cG5n"};
+  h.m.paint();assert.equal(/class="sharing-qr-image dense"/.test(h.element.innerHTML),dense);
+ }
+});
+test("an invitation too large for a QR code offers only its text",()=>{
+ const h=harness();h.m.state().invitation={id,invitation:"cinema-connect-v1:"+"a".repeat(3000)};
+ h.m.paint();assert.match(h.element.innerHTML,/too large for one QR code/);assert.match(h.element.innerHTML,/<details id="sharing-invitation-details" open>/);
+ assert.doesNotMatch(h.element.innerHTML,/Send this QR code|This QR code contains/);
 });
 test("sharing QR result defaults to the image with collapsed text and PNG export",async()=>{
  const h=harness();const invitation={id,invitation:"cinema-share-v1:secret",qrImage:"data:image/png;base64,cG5n"};h.m.state().invitation=invitation;

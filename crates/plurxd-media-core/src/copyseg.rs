@@ -987,8 +987,14 @@ async fn rolling_opening_shares_split_and_hdr10plus_observations() {
             RollingGeneratedHdr10Plus::new(generation, report),
         ));
         let (read, mut write) = tokio::net::UnixStream::pair().expect("fixture picture pipe");
-        writer.picture_clock = Some(CopyPicturePipe::spawn("fixture-source".into(), 12, 3, read));
+        let clock = CopyPicturePipe::spawn("fixture-source".into(), 12, 3, read);
         write.write_all(hashes).await.expect("send opening clock");
+        // A busy host may read them later than the writer waits in production,
+        // which is another test's subject.
+        let video = init.video().expect("video track").id;
+        let pictures = fragment.track(video).expect("video run").sample_count();
+        clock.received(pictures).await;
+        writer.picture_clock = Some(clock);
 
         // The producer keeps its descriptor open for the rest of the film.
         writer
@@ -3783,6 +3789,53 @@ mod tests {
         )
         .await;
         (dir, outcome)
+    }
+
+    /// The rolling session asks for the copy's sample order itself, so this
+    /// reads the order off the segments it published.
+    #[tokio::test]
+    async fn a_rolling_copy_publishes_its_sound_ahead_of_its_pictures() {
+        let limits = Limits {
+            floor_seconds: 3,
+            first_floor_seconds: 1,
+            max_bytes: 48_000_000,
+            max_seconds: 15,
+            target_seconds: 16,
+            publish_gate_secs: 0,
+        };
+        let (dir, outcome) = session("clean-cra", limits).await;
+        let Outcome::Completed(counts) = outcome else {
+            panic!("{outcome:?}");
+        };
+        let init = std::fs::read(dir.path().join("init.mp4")).expect("init");
+        let mut both = 0;
+        for index in 0..counts.segments {
+            let mut reader = FragmentReader::new();
+            reader.push(&init);
+            reader.push(
+                &std::fs::read(dir.path().join(format!("seg{index:05}.m4s"))).expect("segment"),
+            );
+            let Some(fmp4::Unit::Init(init)) = reader.next_unit().expect("init parses") else {
+                panic!("init");
+            };
+            let audio = init
+                .tracks
+                .iter()
+                .find(|track| track.kind == TrackKind::Audio)
+                .expect("the fixture has sound")
+                .id;
+            let video = init.video().expect("video").id;
+            let Some(fmp4::Unit::Fragment(fragment)) = reader.next_unit().expect("segment parses")
+            else {
+                panic!("fragment");
+            };
+            if let (Some(audio), Some(video)) = (fragment.track(audio), fragment.track(video)) {
+                assert_eq!(audio.runs[0].data_offset, fragment.mdat_payload.start);
+                assert!(video.runs[0].data_offset > audio.runs[0].data_offset);
+                both += 1;
+            }
+        }
+        assert!(both >= 2, "{counts:?}");
     }
 
     #[test]

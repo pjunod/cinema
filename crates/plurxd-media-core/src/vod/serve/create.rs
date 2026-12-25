@@ -227,6 +227,7 @@ impl VodServe {
             Arc<crate::ffmpeg::EncodedExecutable>,
             crate::ffmpeg::EncodedEngine,
         ),
+        job_admission: Arc<dyn plurx_core::process::bounded::OriginalWorkKeeper>,
         still_idle: impl Fn() -> bool,
     ) -> Result<super::copy_preparation::PreparedCopyOutput, crate::background_jobs::PreparationError>
     {
@@ -245,6 +246,7 @@ impl VodServe {
             deadline,
             admissions,
             media_engine,
+            Some(job_admission),
             still_idle,
         )
         .await
@@ -283,6 +285,7 @@ impl VodServe {
             deadline,
             admissions,
             media_engine,
+            None, // each producer owns its own encode permit
             still_idle,
         )
         .await
@@ -303,6 +306,7 @@ impl VodServe {
             Arc<crate::ffmpeg::EncodedExecutable>,
             crate::ffmpeg::EncodedEngine,
         ),
+        job_admission: Option<Arc<dyn plurx_core::process::bounded::OriginalWorkKeeper>>,
         still_idle: impl Fn() -> bool,
     ) -> Result<super::copy_preparation::PreparedCopyOutput, crate::background_jobs::PreparationError>
     {
@@ -336,6 +340,9 @@ impl VodServe {
         )
         .await
         .ok_or(PreparationError::Yield("retention_capacity"))?;
+        if let Some(admission) = job_admission {
+            allowance.admit_job(admission);
+        }
         let mut storage_run =
             super::preparation_storage::ConstructionOwner::new(Arc::clone(&allowance));
         let (attachment, logical, _) = self
@@ -2040,12 +2047,18 @@ impl VodServe {
         }
         // Sharing may return an existing rendition and discard this Recipe.
         // Issued proof compatibility belongs to this incoming resolved request.
-        let incoming_logical = Some(crate::vodserve::retained_manifest::LogicalOutput::resolve(
+        let audio_excluded = !prepared.split_soundtracks.is_empty() && prepared.encoding.is_none();
+        let logical = crate::vodserve::retained_manifest::LogicalOutput::resolve(
             req,
             prepared.encoding.as_deref(),
             file,
             video,
-        ));
+        );
+        let incoming_logical = Some(if audio_excluded {
+            logical.without_soundtrack()
+        } else {
+            logical
+        });
         // A split copy binds its shared video to the exact source revision its
         // soundtracks are prepared from, so the family can prove one source.
         let source_object_version = match source_object_version {
@@ -2083,7 +2096,7 @@ impl VodServe {
             file: file.clone(),
             audio_index: req.audio_index,
             aac,
-            audio_excluded: !prepared.split_soundtracks.is_empty() && prepared.encoding.is_none(),
+            audio_excluded,
             audio_delivery: prepared
                 .encoding
                 .as_ref()

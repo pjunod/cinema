@@ -3540,11 +3540,10 @@ host-network companion. The companion fetches the public server identity at
 `http://127.0.0.1:32400`, then publishes that same `_plurx._tcp` service on the
 physical LAN. In cluster mode each Bonjour record has the shared logical `id`
 and name plus its local `node_id`, node-derived hostname, and distinct service
-label. GDM likewise publishes the node id as Plex `Resource-Identifier`, keeps
-the logical id in `Logical-Identifier`, and returns that node id from the Plex
-`/identity` facade. Native `/api/v1/server` continues to expose the logical
-`instance_id` for grouping all voters. A never-joined install keeps the legacy
-single-record bytes. Do not expose UDP 5353 to the internet.
+label. By default GDM and the Plex facade present one server per cluster. For
+the switch that shows each node, what each client sees, and what follows a
+rename, read [CLUSTER-IDENTITY-OPERATIONS.md](cluster/CLUSTER-IDENTITY-OPERATIONS.md).
+Do not expose UDP 5353 to the internet.
 
 The Compose companion shares the host's UTS namespace only to read its
 hostname. On a never-joined install, if the durable server name is the generic
@@ -5609,7 +5608,7 @@ curl -s $HOST/metrics | grep plurx_live_tv
 | `plurx_live_tv_session_ends_total{reason="terminal"}` | sessions that ended in a terminal state |
 | `plurx_live_tv_relay_bytes_total` | bytes this node relayed for Live TV resources |
 | `plurx_live_tv_start_plan_total{source="cold"\|"joined"\|"warm_agreed"\|"warm_disagreed"}` | where each viewer's plan came from. `warm_*` is a channel watched again within its cached facts' life (20 minutes, or the end of the programme): its FFmpeg starts on the tuner's first bytes and nothing is published until this tune's probe agrees. A `warm_disagreed` that is not rare means the facts outlive the broadcast's format |
-| `plurx_live_tv_orphans{kind="process"\|"scratch"}` | ended sessions whose cleanup this node is still retrying: `process` holds an FFmpeg whose exit is unconfirmed (and its encoder slot), `scratch` only a directory. Both should return to 0; a `process` that stays up is a stuck child worth a look on the box |
+| `plurx_live_tv_orphans{kind="process"\|"scratch"}` | ended sessions still being cleaned up: `process` is an FFmpeg whose exit is unconfirmed (it keeps any encoder slot), `scratch` only a directory. Both should return to 0. A restart drain waits for every `process`. Only the retry pass clears it, and stalled scratch or a failing exit check can block that after FFmpeg has gone: check the child and the mount, then restart by hand |
 | `plurx_dvr_sink_failures_total{reason="disk_write_failed"\|"disk_write_timeout"\|"disk_write_backlog"}` | capture attempts ended by one sink's disk path; a rising counter does not mean the shared tuner transport failed |
 
 Sessions and starts are **per process**. On a cluster, add each node's numbers;

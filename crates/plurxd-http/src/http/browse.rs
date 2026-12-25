@@ -753,7 +753,23 @@ pub async fn item_detail(
     } else {
         Vec::new()
     };
+    // Decoration only: the page has a text title without it, so a read that
+    // fails (a learner whose voters have not installed the table yet) is not
+    // the page's failure.
+    let logo = if matches!(item.kind, ItemKind::Movie | ItemKind::Show) {
+        state
+            .catalogue
+            .title_logo(id)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(item_id = id, %error, "title logo read failed");
+                None
+            })
+    } else {
+        None
+    };
     let item_dto = ItemDto::from(item)
+        .with_logo(logo)
         .with_watch(watch.get(&id).copied())
         .with_rollup(rollup)
         .with_offloaded_leaves(offloaded_leaves.get(&id).copied());

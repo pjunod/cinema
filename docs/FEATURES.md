@@ -259,6 +259,10 @@ apps use the same server data ([section 14](#5a-native-clients-at-a-glance--whic
 - **Hold menu (iPhone, iPad, Apple TV):** touch and hold a title card, or hold
   Select, for Play or Resume, Details, watched and Watchlist without opening
   the page. Shared libraries' cards do not have it.
+- **Top Shelf (Apple TV):** with Cinema in the top row of the home screen,
+  highlighting it shows Continue Watching, Next Up and Recently Added above
+  the apps. Play starts a title where you left off; Select opens its page.
+  Signing out clears it.
 - **Library view:** the whole library loads in pages and shows as **Rows** or a
   **Grid** (remembered per browser). **Sort:** Title, Recently added, Date
   recorded, Year, Resolution. **Show:** Everything, Unwatched, In progress,
@@ -268,6 +272,11 @@ apps use the same server data ([section 14](#5a-native-clients-at-a-glance--whic
   `tag:name`, review TMDB keyword suggestions, build Home rows. Admins can
   set a household default and delegate tag management. Tags never leave the
   server through Jellyfin, Plex or shared libraries.
+- **Title logos:** on the web, Android, Android TV, Apple TV, iPhone and iPad a
+  movie or show's page shows the title's own artwork logo in place of its name.
+  The name stays when there is no logo in English or without a language, when
+  it cannot be loaded, or when it would be hard to read on the page. Existing
+  libraries gain logos in the background, without a refresh.
 - **Item detail:** backdrop, poster, clickable breadcrumb (Home / Show /
   Season), spec chips, overview, and labeled Video, Dolby Vision (profile, base
   layer, every metadata level, including ones Cinema cannot read) and File facts

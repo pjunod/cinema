@@ -125,6 +125,23 @@ impl SourceViewerActor {
             .len()
     }
 
+    /// Let the whole idle bound pass for a direct session's activity clock.
+    pub fn expire_direct_activity_for_test(&self) {
+        self.0
+            .state
+            .lock()
+            .expect("Source worker state")
+            .direct_activity = Instant::now().checked_sub(direct::SOURCE_DIRECT_IDLE);
+    }
+
+    pub fn direct_idle_for_test(&self) -> bool {
+        self.0
+            .state
+            .lock()
+            .expect("Source worker state")
+            .direct_idle()
+    }
+
     pub fn source_finished_for_test(&self) -> bool {
         self.0.state.lock().expect("Source worker state").finished
     }

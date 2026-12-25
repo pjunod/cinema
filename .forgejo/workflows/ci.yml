@@ -2179,6 +2179,8 @@ jobs:
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+          # Earlier passes are compared with this source from git history.
+          fetch-depth: 0
       - name: Verify the pinned Apple toolchain
         run: |
           xcode_version="$(xcodebuild -version)"
@@ -2186,14 +2188,29 @@ jobs:
           grep -Fxq "Xcode 27.2" <<< "$xcode_version"
           grep -Fxq "Build version 27B52" <<< "$xcode_version"
           xcrun --find swift
+      # Only the TV journeys and the server tray can stand on an earlier pass
+      # (docs/ci/NATIVE-CI-RECEIPTS.md). Without usable evidence this retains
+      # nothing and everything below runs.
+      - name: Authenticate compatible original native test receipts
+        id: native_receipts
+        if: needs.preflight.outputs.apple_native_retained != 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PROMOTION_BINDING: ${{ needs.scope.outputs.promotion_binding }}
+        run: python3 -m validation.native_receipts
       - name: Build and test native macOS server tray
         if: needs.scope.outputs.desktop_macos == 'true' && needs.preflight.outputs.apple_native_retained != 'true'
         # Keep desktop XCTest namespaces out of mobile unit receipt parsing.
         # The complete native output is preserved independently, including failures.
         run: |
           mkdir -p target/validation
-          make desktop-macos-check > target/validation/desktop-macos-check.log 2>&1
-          echo "Native macOS server tray build and unit checks passed."
+          if [ "${{ steps.native_receipts.outputs.desktop_macos }}" = "true" ]; then
+            echo "Native macOS server tray builds and tests adopted from authenticated original evidence; see native-adoption artifact." > target/validation/desktop-macos-check.log
+            echo "Native macOS server tray builds and tests adopted; original provenance is preserved in native-adoption artifact."
+          else
+            make desktop-macos-check > target/validation/desktop-macos-check.log 2>&1
+            echo "Native macOS server tray build and unit checks passed."
+          fi
       - name: Preserve native macOS server tray check output
         if: always() && needs.scope.outputs.desktop_macos == 'true' && needs.preflight.outputs.apple_native_retained != 'true'
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
@@ -2256,10 +2273,18 @@ jobs:
       - name: Run the shared XCTest suite on iPhone, iPad, and Apple TV
         if: needs.scope.outputs.apple == 'true' && needs.scope.outputs.retain_apple != 'true' && needs.preflight.outputs.apple_native_retained != 'true'
         run: make apple-test
+      - name: Reauthenticate original native cases before executing the pending selection
+        if: needs.scope.outputs.apple == 'true' && needs.scope.outputs.retain_apple != 'true' && needs.preflight.outputs.apple_native_retained != 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PROMOTION_BINDING: ${{ needs.scope.outputs.promotion_binding }}
+        run: python3 -m validation.native_receipts --verify-tv-plan
+      # Always runs: the plan leaves it only the journeys no pass covers.
       - name: Require native TV navigation journeys
         if: needs.scope.outputs.apple == 'true' && needs.scope.outputs.retain_apple != 'true' && needs.preflight.outputs.apple_native_retained != 'true'
         env:
           PLURX_TV_NAVIGATION_OUTPUT: ${{ runner.temp }}/tv-navigation-${{ github.run_id }}-${{ github.run_attempt }}
+          PLURX_TV_NAVIGATION_PLAN: .main-preflight-receipts/native/receipt.json
         run: make apple-tv-navigation-test
       - name: Preserve TV navigation evidence including failures
         if: always() && needs.scope.outputs.apple == 'true' && needs.scope.outputs.retain_apple != 'true' && needs.preflight.outputs.apple_native_retained != 'true'
@@ -2282,6 +2307,16 @@ jobs:
             ${{ runner.temp }}/tv-navigation-${{ github.run_id }}-${{ github.run_attempt }}/navigation.xcresult
           if-no-files-found: warn
           retention-days: 3
+      # Last, so it holds what the journeys step really ran with, and so a
+      # failed upload cannot stop a test from running.
+      - name: Preserve native adoption provenance
+        if: always() && needs.preflight.outputs.apple_native_retained != 'true'
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: native-adoption-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .main-preflight-receipts/native/receipt.json
+          if-no-files-found: error
+          retention-days: 90
       - name: Delete the run's simulators
         if: always() && needs.scope.outputs.apple == 'true' && needs.scope.outputs.retain_apple != 'true' && needs.preflight.outputs.apple_native_retained != 'true'
         run: |

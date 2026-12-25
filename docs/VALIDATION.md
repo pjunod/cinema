@@ -867,6 +867,8 @@ run tests, history or operations audits, or point-specific checks. Run
 `make validate-staged` explicitly when you need evidence selected from the
 staged diff.
 
+Cargo runs only when a Rust input is staged.
+
 ## Behavior fixes — prove the test distinguishes the correction
 
 A corrective pull request should leave behind at least one test that passes on

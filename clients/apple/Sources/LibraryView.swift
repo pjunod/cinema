@@ -489,7 +489,7 @@ struct LibraryView: View {
                     HStack(spacing: 12) {
                         Text(menu.capitalized)
                         Text(menu == "view" ? presentation.capitalized : menu == "sort" ? sort.label : menu == "files" ? presence.label : filter.label)
-                            .opacity(0.62).lineLimit(1)
+                            .opacity(Palette.textOpacity(0.62)).lineLimit(1)
                     }
                     .lineLimit(1)
                 }

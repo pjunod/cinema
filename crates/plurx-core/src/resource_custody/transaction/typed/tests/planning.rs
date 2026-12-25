@@ -515,6 +515,37 @@ mod namespace_extinction {
     /// The test process is not PID 1, so the current owner cannot witness by
     /// itself here; in production the restarted daemon is PID 1 of its own
     /// fresh namespace and witnesses the old init's exit.
+    /// No settlement of the current format fits a graph that a reboot ended.
+    /// Its charge is dropped at each start, but both rows stay in the journal
+    /// and count toward its limit.
+    #[test]
+    fn a_reboot_leaves_the_planning_family_unsettled_and_uncharged() {
+        use crate::resource_custody::ended_processes::{closures, select};
+        let mut stuck = stuck_family(init_owner(OLD_NAMESPACE, 89_914_803), &[]);
+        let mut current = init_owner(OTHER_NAMESPACE, 900);
+        current.os_boot = BootIdentity::Known {
+            value: Uuid::new_v4(),
+            provider: "linux_kernel_boot_id".into(),
+            version: 1,
+        };
+        restart(&mut stuck, &[current.clone()]).unwrap();
+        assert_held(&stuck);
+        let mut recovered =
+            snapshot(&stuck.f.storage.connection, &stuck.f.storage.witness).unwrap();
+        for record in &mut recovered.obligations {
+            // The fixture's charge has every resource. Planning has none of these.
+            record.resources.hardware_slots = 0;
+            record.resources.tuner_slots = 0;
+            record.resources.scratch_bytes = 0;
+        }
+        let ended = BTreeSet::from([stuck.old.owner_id]);
+        assert_eq!(
+            select(&recovered, &current, &ended),
+            BTreeSet::from([stuck.p, stuck.m])
+        );
+        assert!(closures(&recovered, &current, &ended).unwrap().is_empty());
+    }
+
     #[test]
     fn a_different_namespace_token_without_a_witness_keeps_refusing() {
         let mut stuck = stuck_family(init_owner(OLD_NAMESPACE, 89_914_803), &[]);

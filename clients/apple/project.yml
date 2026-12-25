@@ -112,10 +112,13 @@ targets:
       - path: Sources
       - path: Resources/tvOS.xcassets          # layered Brand Assets + Top Shelf
       - path: Resources/PrivacyInfo.xcprivacy  # required-reason API manifest
+    dependencies:
+      - target: plurx-tvOSTopShelf
     settings:
       base:
         PRODUCT_NAME: plurx
         PRODUCT_BUNDLE_IDENTIFIER: tv.plurx.app
+        CODE_SIGN_ENTITLEMENTS: tvOS.entitlements  # the app group it shares with Top Shelf
         # Names tvOS.brandassets inside Resources/tvOS.xcassets. Without it the
         # tvOS archive cannot be uploaded at all.
         ASSETCATALOG_COMPILER_APPICON_NAME: tvOS
@@ -150,6 +153,56 @@ targets:
         NSBonjourServices:
           - _plurx._tcp
         ITSAppUsesNonExemptEncryption: false
+        # Opens a title chosen on the home screen's Top Shelf (TopShelfLink).
+        CFBundleURLTypes:
+          - CFBundleURLName: tv.plurx.app.title
+            CFBundleURLSchemes:
+              - noirrcinema
+
+  # The rows above the apps while Cinema is highlighted in the top row.
+  plurx-tvOSTopShelf:
+    # Not `tv-app-extension`: that type starts through the entry point of the
+    # TVTopShelfProvider API tvOS 13 replaced, and quits at launch.
+    type: app-extension
+    platform: tvOS
+    sources:
+      - path: TopShelf
+      - path: Sources/PrivateServerCertificate.swift
+      - path: Sources/TokenVault.swift
+      - path: Sources/TopShelfAccess.swift
+      - path: Sources/TopShelfRows.swift
+      - path: Resources/PrivacyInfo.xcprivacy
+    settings:
+      base:
+        PRODUCT_NAME: TopShelf
+        PRODUCT_BUNDLE_IDENTIFIER: tv.plurx.app.topshelf
+        CODE_SIGN_ENTITLEMENTS: TopShelf.entitlements
+        APPLICATION_EXTENSION_API_ONLY: "YES"
+        ENABLE_USER_SCRIPT_SANDBOXING: "NO"    # the build-number phase reads .git
+    postBuildScripts:
+      # An embedded extension must carry its app's build number.
+      - name: Stamp derived build number
+        basedOnDependencyAnalysis: false
+        inputFiles:
+          - $(TARGET_BUILD_DIR)/$(INFOPLIST_PATH)
+        script: |
+          set -eu
+          mode=""
+          if [ "${CONFIGURATION}" = "Release" ]; then mode="--release"; fi
+          number="$("${SRCROOT}/../../scripts/build-number" ${mode})"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${number}" "${TARGET_BUILD_DIR}/${INFOPLIST_PATH}"
+    info:
+      path: Support/TopShelf-Info.plist
+      properties:
+        CFBundleDisplayName: Noirr Cinema
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        # Same reasoning as the app — docs/PUBLISHING.md §4.
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.tv-top-shelf
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).ContentProvider
 
   plurx-iOSTests:
     type: bundle.unit-test

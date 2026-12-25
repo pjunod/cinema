@@ -248,6 +248,14 @@ fn contract_argument_vectors() {
     );
 }
 
+/// The controller follows a server that is slow to start for ten minutes
+/// after the stop; a tray that gave up sooner would report a failed restart
+/// that then succeeds.
+#[test]
+fn restart_is_allowed_the_controllers_starting_wait() {
+    assert!(Command::Restart.timeout_secs() >= Command::Stop.timeout_secs() + 630);
+}
+
 #[test]
 fn values_that_could_become_options_or_paths_are_refused() {
     for v in [

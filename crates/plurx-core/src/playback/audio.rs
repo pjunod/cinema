@@ -1064,7 +1064,7 @@ fn same_program_companions<'a>(
     let measured = move |stream: &AudioStream| {
         equivalence
             .iter()
-            .any(|pair| pair.sibling_of(selected.index) == Some(stream.index))
+            .any(|pair| pair.copy_for(selected.index) == Some(stream.index))
     };
     streams.iter().filter(move |stream| {
         stream.index != selected.index
@@ -2206,6 +2206,16 @@ mod tests {
                 .reason
                 .starts_with("its measured same-program track is copied"));
         }
+        // The largest lag in the library is still a copy. The same lag the
+        // other way round is early sound, and is not.
+        let lagged = |lag_us| [AudioEquivalence { a: 0, b: 1, lag_us }];
+        let copied = |equivalence: &[AudioEquivalence]| {
+            let route = AudioRoute::RollingHls;
+            resolve_program_audio(&streams, equivalence, Some(&streams[0]), &tv, route, 0)
+                .source_index
+        };
+        assert_eq!(copied(&lagged(38_125)), Some(1));
+        assert_eq!(copied(&lagged(-38_125)), None);
         // No record, a record for another pair, a sibling marked as
         // commentary, or a route that seals the selected index: unchanged.
         let mut commentary = streams.clone();

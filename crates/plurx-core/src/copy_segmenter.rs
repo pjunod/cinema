@@ -778,9 +778,13 @@ async fn run_copy_pipe_with<R: AsyncRead + Unpin, S: CopyPublicationSink>(
                             } else {
                                 Segmenter::starting_at(init, policy, sink.first_media_sequence())
                             };
-                        segmenter = Some(candidate.retaining_hevc_parameter_sets(
-                            retain_hevc_parameter_sets && !guard_dvh1,
-                        ));
+                        segmenter = Some(
+                            candidate
+                                .retaining_hevc_parameter_sets(
+                                    retain_hevc_parameter_sets && !guard_dvh1,
+                                )
+                                .leading_with_soundtrack(true),
+                        );
                     }
                     if let Some(init) = guarded_dvh1_init.as_ref() {
                         if let Err(error) = fmp4::validate_rolling_dvh1_fragment(init, &fragment) {

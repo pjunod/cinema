@@ -269,6 +269,7 @@ impl SourceViewerActor {
             source: None,
             source_request: None,
             writer: std::sync::OnceLock::new(),
+            direct_bytes: false,
         };
         let initial = self.0.gate.current_owned(&self.0.assignment).await?;
         // An observation older than its bound is refreshed by the next read.

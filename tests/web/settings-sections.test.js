@@ -1140,7 +1140,7 @@ function developerPanels(){
       shippedSource("preparedHandoffEnabled"), shippedSource("liveTvSettingsCard"),
       shippedSource("liveTvEnableCard"), shippedSource("jellyfinCompatibilityCard"),
       "const document={getElementById:()=>null};",
-      shippedSource("verifiedDecodeCard"), shippedSource("decodeRecoveryCard"), shippedSource("hevcCopyCard"),
+      shippedSource("verifiedDecodeCard"), shippedSource("decodeRecoveryCard"), shippedSource("hevcCopyCard"), shippedSource("presentNodesCard"), shippedSource("publicUrlCard"),
       // #309's sibling problem, twice over: a card or fragment `developerPanel`
       // calls has to be composed here or the panel throws on the name and this
       // whole gate reports one failure instead of checking anything.
@@ -1223,7 +1223,7 @@ function developerPanels(){
   return panels;
 }
 
-test("Developer holds three switches; everything else keeps its saves in its own section", () => {
+test("Developer holds five cards; everything else keeps its saves in its own section", () => {
   // Joined with newlines, never bare interpolation: `shippedSource` here
   // stops at the next `\nfunction `, so a fragment can end inside a trailing
   // `//` comment and swallow whatever follows it.
@@ -1253,14 +1253,14 @@ test("Developer holds three switches; everything else keeps its saves in its own
     dvr_reminder_lead_s: 300,
     dvr_webhook_url: "",
   };
-  // Developer is exactly three cards, each a name, one line and a switch with
+  // Developer is exactly five cards, each a name, one line and a control with
   // its readiness inside a collapsed Details (2026-11-18 cleanup).
   const html = renderComposedPanel("developerPanel", () => panels.developerPanel(settings, readiness));
   assert.ok(html.startsWith("HEAD:Developer"), "the page heading comes first");
   assert.deepEqual([...html.matchAll(/CARDHEAD:([^|]*)\|/g)].map((m) => m[1]),
-    ["Mac video processing", "Mac HEVC output", "Unverified HEVC copy"], "Developer renders exactly these three cards");
-  assert.equal(html.split("CARD[").length - 1, 3);
-  assert.deepEqual([...html.matchAll(/TOG:([\w-]+)\|/g)].map((m) => m[1]), ["pmacosvideo", "pmacoshevc", "hevc-unverified"]);
+    ["Mac video processing", "Mac HEVC output", "Unverified HEVC copy", "Show individual nodes", "Public address"], "Developer renders exactly these five cards");
+  assert.equal(html.split("CARD[").length - 1, 5);
+  assert.deepEqual([...html.matchAll(/TOG:([\w-]+)\|/g)].map((m) => m[1]), ["pmacosvideo", "pmacoshevc", "hevc-unverified", "present-nodes"]);
   assert.ok(html.includes("<details"), "readiness lives in a Details");
   assert.equal((html.match(/<details[^>]*>/g) || []).every((tag) => tag === '<details class="setdetails">'), true,
     "every Details in Developer is collapsed (no open attribute)");
@@ -2249,6 +2249,67 @@ test("HEVC override saves either choice without consulting advisory readiness", 
     assert.equal(card.outerHTML, `saved:${enabled}`);
     assert.equal(err.textContent, "");
   }
+});
+
+test("Individual nodes save either choice, are off when unset, and keep an error in the card", async () => {
+  assert.match(developerPanels().developerPanel({}, null), /TOG:present-nodes\|[^\n]*checked=false/);
+  assert.match(developerPanels().developerPanel({cluster_present_nodes:true}, null), /TOG:present-nodes\|[^\n]*checked=true/);
+  const run = async (enabled, api) => {
+    const err={textContent:""}, card={outerHTML:""}, btn={disabled:false};
+    const save = new Function("api","document","cacheSettings","presentNodesCard","toast",
+      `${shippedSource("savePresentNodes")}\nreturn savePresentNodes;`)(api,
+      {getElementById:(id)=>id==="present-nodes-error"?err:id==="present-nodes-card"?card:{checked:enabled}},
+      ()=>{}, s=>`saved:${s.cluster_present_nodes}`, ()=>{});
+    await save(btn);
+    return {err,card,btn};
+  };
+  for (const enabled of [true, false]) {
+    const calls=[];
+    const {err,card}=await run(enabled, async (path, opts) => {calls.push([path,opts.body]);return {cluster_present_nodes:enabled};});
+    assert.deepEqual(calls, [["/settings",{cluster_present_nodes:enabled}]]);
+    assert.equal(card.outerHTML, `saved:${enabled}`);
+    assert.equal(err.textContent, "");
+  }
+  const {err,btn}=await run(true, async () => {throw new Error("offline");});
+  assert.equal(err.textContent, "offline");
+  assert.equal(btn.disabled, false, "a failed save can be retried");
+});
+
+test("The public address saves whatever the check says, and the check is only advice", async () => {
+  assert.match(developerPanels().developerPanel({}, null), /id="public-url" type="url" value=""/);
+  assert.match(developerPanels().developerPanel({cluster_public_url:"https://cinema.example"}, null),
+    /id="public-url" type="url" value="https:\/\/cinema\.example"/);
+  const run = async (typed, api) => {
+    const err={textContent:""}, card={outerHTML:""}, status={textContent:"old"}, btn={disabled:false}, toasts=[];
+    const nodes={"public-url-error":err,"public-url-card":card,"public-url-check":status,"public-url":{value:typed}};
+    const save = new Function("api","document","cacheSettings","publicUrlCard","toast",
+      `${shippedSource("publicUrlAdvice")}\n${shippedSource("savePublicUrl")}\nreturn savePublicUrl;`)(api,
+      {getElementById:(id)=>nodes[id]}, ()=>{}, s=>`saved:${s.cluster_public_url}`, m=>toasts.push(m));
+    await save(btn);
+    return {err,card,status,btn,toasts};
+  };
+  const url="https://cinema.example";
+  for (const [answer, advice] of [["this_server", /answers as this server/], ["another_server", /^Saved, but .*not answering as this server/],
+    ["redirect_loop", /^Saved, but .*redirecting to itself.*proxy is not passing the original Host header/],
+    ["no_answer", /^Saved, but .*no answer/], [new Error("offline"), /^Saved, but .*could not be checked: offline/]]) {
+    const calls=[];
+    const {err,card,status,toasts}=await run(` ${url} `, async (path, opts) => {
+      calls.push([path,opts&&opts.body]);
+      if(path==="/settings") return {cluster_public_url:url};
+      if(answer instanceof Error) throw answer;
+      return {url,answer};
+    });
+    assert.deepEqual(calls, [["/settings",{cluster_public_url:url}],["/settings/public-url",undefined]]);
+    assert.equal(card.outerHTML, `saved:${url}`);
+    assert.equal(toasts.length, 1);
+    assert.equal(err.textContent, "");
+    assert.match(status.textContent, advice);
+  }
+  const cleared=await run("", async (path) => path==="/settings"?{cluster_public_url:""}:{url:null,answer:null});
+  assert.equal(cleared.status.textContent, "");
+  const refused=await run("nonsense", async (path) => {assert.equal(path,"/settings");throw new Error("not an address");});
+  assert.equal(refused.err.textContent, "not an address");
+  assert.equal(refused.btn.disabled, false, "a refused address can be corrected");
 });
 
 test("Jellyfin compatibility saves both explicit choices without a readiness veto", async () => {

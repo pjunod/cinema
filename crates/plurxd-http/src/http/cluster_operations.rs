@@ -1517,6 +1517,10 @@ enum OwnedWorkScope {
 }
 
 /// These are original registered owners, not sampled CPU/RSS or a refund.
+///
+/// Call this only after `local_media_sessions`. A Live TV session with an
+/// unconfirmed FFmpeg is counted as an orphan before it leaves the session
+/// map, so sessions-then-orphans cannot miss it and the reverse order can.
 fn local_owned_work_inventory(state: &AppState, scope: OwnedWorkScope) -> OwnedWorkInventory {
     let read = || -> Result<OwnedWorkCounts, OwnedWorkUnknown> {
         #[cfg(target_os = "linux")]
@@ -1533,6 +1537,11 @@ fn local_owned_work_inventory(state: &AppState, scope: OwnedWorkScope) -> OwnedW
             legacy_reservations: pool.reservations,
             legacy_background_active: pool.background_active,
             background_heavy_held,
+            live_tv_unreaped_processes: match scope {
+                OwnedWorkScope::Full => state.live_tv.unreaped_processes(),
+                // Resuming keeps this process, and with it the orphan's owner.
+                OwnedWorkScope::MaintenanceResume => 0,
+            },
             ..OwnedWorkCounts::default()
         };
         if let Some(runtime) = state.resource_runtime.as_ref() {

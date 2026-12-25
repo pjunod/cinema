@@ -34,6 +34,8 @@ import tv.plurx.app.ui.components.formatTime
 import tv.plurx.app.ui.components.tvFocusRing
 import tv.plurx.app.ui.currentFormFactor
 import tv.plurx.app.ui.theme.Accent
+import tv.plurx.app.ui.theme.Palette
+import tv.plurx.app.ui.theme.VideoChrome
 
 internal const val TimelineElapsedTag = "player-timeline-elapsed"
 
@@ -63,7 +65,8 @@ internal fun TimelineRow(
     tip: Boolean = true,
 ) {
     val shownMs = pendingMs ?: positionMs
-    val accent = Accent
+    // On the black scrim in both modes, so Marquee takes its dark accent.
+    val accent = if (Palette.isMarquee) VideoChrome.accent else Accent
     val safeDuration = durationMs.coerceAtLeast(0L)
     val elapsedFraction = if (safeDuration > 0L) {
         positionMs.coerceIn(0L, safeDuration).toFloat() / safeDuration

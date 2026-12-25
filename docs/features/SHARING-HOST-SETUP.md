@@ -152,6 +152,12 @@ retains an unconfirmed-outcome observation and never guesses ownership or
 replays that provider mutation. Its unused provider URL was never published;
 review such observations in Private network rather than claiming cleanup proof.
 
+An invitation carries every published serving node, up to four, so its size
+grows with the cluster. One QR code holds 2331 bytes at medium error correction
+and 2953 at low; web, iOS and Android use low correction only for an invitation
+that does not fit at medium. Long node names can still exceed 2953 bytes, and
+then only the invitation text is offered.
+
 The legacy `cinema-share-v1` format remains readable. Callers explicitly using
 `include_network: false` retain the already-connected private-network path.
 Focused tests cover the envelope's identity and URL boundaries, provider-device

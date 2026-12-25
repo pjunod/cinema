@@ -6,6 +6,7 @@
 #[cfg(all(test, target_os = "linux"))]
 mod gap_fill_tests;
 mod lease;
+pub mod packet_peers;
 #[cfg(unix)]
 pub(crate) mod packet_work;
 mod physical;

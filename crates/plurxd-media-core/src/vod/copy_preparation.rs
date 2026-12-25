@@ -1,6 +1,7 @@
 //! Private background preparation accounting; never viewer demand or wire authority.
 use super::*;
 use crate::fragment_index_cluster::HeldSource as _;
+use plurx_core::process::bounded::OriginalWorkKeeper;
 
 /// Private complete body held across the queue statement. Neither the job's
 /// result reference nor this handle is a remotely reconstructible capability.
@@ -515,6 +516,9 @@ pub(super) struct Footprint {
     inflight: u64,
     horizon_media: u64,
     released: bool,
+    /// The claimed job's admission, until release. A producer launched before
+    /// the release holds its own clone until it is reaped.
+    job_admission: Option<Arc<dyn OriginalWorkKeeper>>,
 }
 
 /// The full footprint includes init/playlist/identity and in-flight bytes.
@@ -542,6 +546,14 @@ impl PreparationAllowance {
         }
     }
 
+    /// Hand producers of this preparation the claimed job's admission.
+    pub(super) fn admit_job(&self, admission: Arc<dyn OriginalWorkKeeper>) {
+        let mut state = self.footprint.lock().expect("preparation footprint");
+        if !state.released {
+            state.job_admission = Some(admission);
+        }
+    }
+
     pub(super) fn begin(self: &Arc<Self>, bytes: u64) -> Option<PendingFootprint> {
         let mut state = self.footprint.lock().expect("preparation footprint");
         let pending = state.inflight.checked_add(bytes)?;
@@ -562,7 +574,9 @@ impl PreparationAllowance {
             return;
         }
         state.released = true;
+        let job_admission = state.job_admission.take();
         drop(state);
+        drop(job_admission);
         if self.key().is_none() && self.finish() {
             return;
         }
@@ -639,8 +653,17 @@ impl PreparationAllowance {
             .saturating_add(self.assemblies.load(Acquire))
     }
     pub(super) fn operation(self: &Arc<Self>) -> Option<PrivateOperation> {
-        self.assembly_begin()
-            .then(|| PrivateOperation(Arc::clone(self)))
+        // One lock for both: an operation either sees the release and is
+        // refused, or carries the admission its producer must hold.
+        let state = self.footprint.lock().expect("footprint");
+        if state.released {
+            return None;
+        }
+        self.assemblies.fetch_add(1, AcqRel);
+        Some(PrivateOperation {
+            allowance: Arc::clone(self),
+            job_admission: state.job_admission.clone(),
+        })
     }
     pub(super) fn assembly_begin(&self) -> bool {
         let state = self.footprint.lock().expect("footprint");
@@ -779,9 +802,18 @@ impl Drop for PendingFootprint {
 }
 
 /// Covers the child-spawn/registration gap before ProducerSlot owns the child.
-pub(super) struct PrivateOperation(Arc<PreparationAllowance>);
+pub(super) struct PrivateOperation {
+    allowance: Arc<PreparationAllowance>,
+    job_admission: Option<Arc<dyn OriginalWorkKeeper>>,
+}
+impl PrivateOperation {
+    /// What the launched producer must hold until it is reaped.
+    pub(super) fn job_admission(&self) -> Option<Arc<dyn OriginalWorkKeeper>> {
+        self.job_admission.clone()
+    }
+}
 impl Drop for PrivateOperation {
     fn drop(&mut self) {
-        self.0.assembly_end();
+        self.allowance.assembly_end();
     }
 }

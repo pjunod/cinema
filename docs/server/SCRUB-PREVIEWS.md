@@ -37,15 +37,22 @@ thread, one file at a time. It is the lowest class of work there is:
 | Rule | Value |
 |---|---|
 | A run keeps the background lane for at most | 20 s |
-| The lane is then free for | 8 s |
+| The lane is then free for | 30 s; 8 s for a video a viewer opened |
 | Wait after finding the node or the source busy | 20 s |
 | Checks for local demand while a frame decodes | every 100 ms |
-| Checks for other readers of the source, cluster-wide | every 2 s |
+| Checks that the media root still has room, cluster-wide | every 2 s |
 
 A run stops, and kills the frame it is decoding, when a viewer or an offline
-download wants capacity on the node, when anything else reads the same media
-root anywhere in the cluster, or when durable work was queued recently. Finished
-sheets stay and the set resumes after the last one, also after a restart.
+download wants capacity on the node, when playback needs the media root, or when
+other readers hold every reader slot the operator gave it. Finished sheets stay
+and the set resumes after the last one, also after a restart.
+
+Queued work does not stop the sweep. A real library always has some, with rows
+that are retried every few minutes, so waiting for an empty queue meant waiting
+forever. Other jobs get their turn from the 30 s in which the lane is free:
+a job worker with nothing to do still tries it about that often. While pictures
+are made for a video someone opened the lane is free for 8 s of every 28, so
+such a worker may need a few tries until that video is done.
 
 The lane is held only while pictures are made. Reaching the cluster store and
 opening the source come first and settling the lease comes after, so a viewer's
@@ -54,9 +61,22 @@ in the storage after being told to stop gives the lane back after a second.
 
 The sweep reads through an **idle reader** source lease. That class takes no
 reader slot, so it can never be the reason another job or a viewer waits; it
-is refused while any other reader is on the root, and only one exists per root.
-Activity shows it as `idle_read`
+is refused while other readers hold every slot of the root or a viewer waits for
+any read of it, and only one exists per root. Activity shows it as `idle_read`
 ([SOURCE-LEASES-OPERATIONS.md](SOURCE-LEASES-OPERATIONS.md)).
+
+A root without room does not hold up the others: its file is put aside with the
+sheet it had begun, one file per root is tried again every 20 s, and the walk
+goes on with files on other roots. Files it passed over are looked at again
+within 5 minutes of the end of the walk.
+
+A video a viewer opened is read as **viewer preparation** instead, the class of
+a subtitle a viewer picks. Background readers of the same root make way for it,
+one run at a time, so it gets its pictures even where the operator allows one
+reader and a long job has it. Nobody waits for a picture, though, so unlike other
+preparation it leaves within about 2 s when a viewer waits for a subtitle, a
+resume, an index or any other read of that root, and never refuses one. The rest of such a library waits until the
+backlog leaves the root free.
 
 Order: files a viewer opened that have no set, then the library newest first.
 Opening a video only moves it up this list; nothing starts while it plays.

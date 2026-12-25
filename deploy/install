@@ -416,16 +416,38 @@ http_get() {
 
 # Poll /readyz until the server answers, then print what it says it is. The
 # install is not done until this passes; a timeout names the log to read.
+# Startup validates encoders and media pipelines before it listens: under a
+# minute on an idle machine, several on a busy one. So when the ordinary wait
+# ends and the launchd job named in $3 still has a process, that process is
+# followed until it answers, ends, or the longer limit passes.
 ready_timeout=${PLURX_INSTALL_READY_TIMEOUT:-60}
+starting_timeout=${PLURX_INSTALL_STARTING_TIMEOUT:-600}
+launchd_pid() {
+  # No job loaded, or no process, is an empty answer.
+  { launchctl print "$1" 2>/dev/null || true; } | sed -n 's/^[[:space:]]*pid = \([0-9][0-9]*\)[[:space:]]*$/\1/p' | head -n 1 || true
+}
 wait_ready() {
-  local port=$1 log=$2 tries=0 url
+  local port=$1 log=$2 job=${3:-} began=$SECONDS waited url followed="" pid notice=0
   url="http://127.0.0.1:$port"
   [ "$dry_run" = 1 ] && { say "would wait for $url/readyz"; return; }
   say "waiting for $url/readyz"
   while ! http_get "$url/readyz" >/dev/null 2>&1; do
-    tries=$((tries + 1))
-    if [ "$tries" -ge "$ready_timeout" ]; then
-      die "server did not become ready within ${ready_timeout}s; read: $log"
+    waited=$((SECONDS - began))
+    if [ "$waited" -ge "$ready_timeout" ]; then
+      pid=""
+      [ -z "$job" ] || pid=$(launchd_pid "$job")
+      if [ -n "$followed" ] && [ "$pid" != "$followed" ]; then
+        die "server process $followed ended before it became ready; read: $log"
+      elif [ -z "$pid" ]; then
+        die "server did not become ready within ${ready_timeout}s; read: $log"
+      elif [ "$waited" -ge "$starting_timeout" ]; then
+        die "server was still starting after ${starting_timeout}s; read: $log"
+      fi
+      if [ "$waited" -ge "$notice" ]; then
+        say "the server is still starting (process $pid, ${waited}s so far); waiting for it to become ready"
+        notice=$((waited + 30))
+      fi
+      followed=$pid
     fi
     sleep 1
   done
@@ -1107,7 +1129,7 @@ origin = urllib.parse.urlsplit(record["browser_origin"])
 print(origin.port or 80)
 READ_PORT
 )
-    wait_ready "$port" "$HOME/Library/Logs/plurxd.log"
+    wait_ready "$port" "$HOME/Library/Logs/plurxd.log" "gui/$(id -u)/$macos_agent_label"
   fi
   if [ -n "${macos_migration_state:-}" ]; then
     macos_legacy_intent complete
@@ -1190,11 +1212,11 @@ macos_server_only_install() {
     run launchctl bootstrap "gui/$uid" "$plist"
     run launchctl enable "gui/$uid/$macos_agent_label"
     run launchctl kickstart "gui/$uid/$macos_agent_label"
-    wait_ready 32400 "$HOME/Library/Logs/plurxd.log"
+    wait_ready 32400 "$HOME/Library/Logs/plurxd.log" "gui/$uid/$macos_agent_label"
   elif [ "$macos_was_running" = 1 ]; then
     run launchctl bootstrap "gui/$uid" "$plist"
     run launchctl kickstart "gui/$uid/$macos_agent_label"
-    wait_ready 32400 "$HOME/Library/Logs/plurxd.log"
+    wait_ready 32400 "$HOME/Library/Logs/plurxd.log" "gui/$uid/$macos_agent_label"
   else
     say "existing agent stays stopped; its login-start policy is unchanged"
   fi

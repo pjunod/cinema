@@ -1672,6 +1672,87 @@ fn supervisor_commands_require_an_active_and_fully_drained_preparation() {
     assert_eq!(response.media.owned_work, unknown);
 }
 
+/// An ended Live TV session that copied its video holds no encoder permit and
+/// is in no session map. Its FFmpeg still runs until the exit is confirmed, so
+/// a restart waits for it; leaving maintenance keeps the process that owns it
+/// and does not.
+#[tokio::test]
+async fn an_unreaped_live_tv_copy_process_blocks_a_restart_but_not_a_maintenance_resume() {
+    let state = crate::http::source_actor_test_state();
+    let drained = |snapshot: (usize, OwnedWorkInventory, _)| {
+        let (sessions, owned, drain) = snapshot;
+        assert_eq!(
+            sessions, 0,
+            "never reported as a session somebody could stop"
+        );
+        media_drain_status(sessions, owned, drain)
+    };
+    assert!(drained(local_media_drain_snapshot(&state).await).drained);
+
+    state.live_tv.test_set_orphans(1, 0);
+    let media = drained(local_media_drain_snapshot(&state).await);
+    assert!(!media.drained);
+    assert!(media.restart_commands.is_empty());
+    assert_eq!(
+        media.owned_work,
+        OwnedWorkInventory::Known {
+            counts: OwnedWorkCounts {
+                live_tv_unreaped_processes: 1,
+                ..OwnedWorkCounts::default()
+            }
+        }
+    );
+    let (sessions, resume) = local_media_drain_snapshot_for_maintenance_resume(&state).await;
+    assert_eq!(sessions, 0);
+    assert!(resume.drained);
+
+    state.live_tv.test_set_orphans(0, 0);
+    assert!(drained(local_media_drain_snapshot(&state).await).drained);
+
+    // Only a directory is left: nothing runs, and the next start sweeps it.
+    state.live_tv.test_set_orphans(0, 1);
+    assert!(drained(local_media_drain_snapshot(&state).await).drained);
+}
+
+/// A failed cleanup counts the orphan before its session leaves the map. Read
+/// the other way round, a handover between the two reads shows in neither.
+#[test]
+fn the_fenced_drain_snapshot_reads_sessions_before_owned_work() {
+    let fenced = include_str!("../cluster_operations.rs")
+        .split_once("async fn local_media_drain_snapshot_in_scope(")
+        .expect("drain snapshot")
+        .1
+        .split_once("fn media_drain_status(")
+        .expect("drain snapshot end")
+        .0
+        .split_once(".drain_status_with_owned_work(")
+        .expect("fenced reads")
+        .1;
+    assert!(
+        fenced
+            .find("local_media_sessions(state).await")
+            .expect("fenced session read")
+            < fenced
+                .find("local_owned_work_inventory(state, scope)")
+                .expect("fenced owned-work read")
+    );
+}
+
+#[test]
+fn an_older_peers_owned_work_without_the_live_tv_count_still_parses() {
+    let mut wire = serde_json::to_value(OwnedWorkInventory::Known {
+        counts: OwnedWorkCounts::default(),
+    })
+    .expect("inventory");
+    assert!(wire["counts"]
+        .as_object_mut()
+        .expect("counts")
+        .remove("live_tv_unreaped_processes")
+        .is_some());
+    let parsed: OwnedWorkInventory = serde_json::from_value(wire).expect("older inventory");
+    assert!(parsed.is_empty());
+}
+
 #[test]
 fn restart_preparation_claims_and_releases_the_replicated_outage_slot() {
     let source = include_str!("../cluster_operations.rs")

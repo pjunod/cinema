@@ -58,8 +58,14 @@ final class SharedSharingManagementTests: XCTestCase {
             XCTAssertThrowsError(try SharedSharingInvitationQR.invitation("cinema-share-v1:abc123" + whitespace))
             XCTAssertNil(SharedSharingInvitationQR.image(for: "cinema-share-v1:abc123" + whitespace))
         }
+        for size in [SharedSharingInvitationQR.mediumQRBytes, SharedSharingInvitationQR.mediumQRBytes + 1] {
+            let boundary = "cinema-share-v1:" + String(repeating: "a", count: size - 16)
+            let png = try XCTUnwrap(SharedSharingInvitationQR.image(for: boundary)?.pngData())
+            XCTAssertEqual(try SharedSharingInvitationQR.decode(png), boundary)
+        }
         let largest = "cinema-share-v1:" + String(repeating: "a", count: SharedSharingInvitationQR.maximumQRBytes - 16)
-        XCTAssertNotNil(SharedSharingInvitationQR.image(for: largest))
+        let largestPNG = try XCTUnwrap(SharedSharingInvitationQR.image(for: largest)?.pngData())
+        XCTAssertEqual(try SharedSharingInvitationQR.decode(largestPNG), largest)
         XCTAssertNil(SharedSharingInvitationQR.image(for: largest + "a"))
         XCTAssertThrowsError(try SharedSharingInvitationQR.decode(Data("not an image".utf8)))
         XCTAssertThrowsError(try SharedSharingInvitationQR.decode(Data(repeating: 0, count: SharedSharingInvitationQR.maximumImageBytes + 1)))

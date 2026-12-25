@@ -1404,7 +1404,13 @@ final class PlayerController: ObservableObject {
     /// can expire the override without trusting `timeControlStatus`.
     private var controlEvidencePositionMs: Int?
     private var sessionId: String?
-    private var activeMediaPath: String?
+    private var activeMediaPath: String? {
+        // Its control channel, session and transfer measurements are bound to
+        // the API origin, so the origin stays put while a delivery is open.
+        // Media keeps its own per-stream failover.
+        didSet { originHold = activeMediaPath == nil ? nil : (originHold ?? Session.shared.holdOrigin()) }
+    }
+    private var originHold: Session.OriginHold?
     private var activeMediaAuthenticated = false
     /// The native subtitle selection the *current item* was opened with. When
     /// the viewer's choice is burned into the transcode this is nil, and a
@@ -5002,8 +5008,9 @@ final class PlayerController: ObservableObject {
                     guard Self.isTransportPlaybackFailure(error: error as NSError,
                               eventDomain: nil, eventStatus: httpStatus),
                           let path = activeMediaPath,
-                          let successor = Session.shared.nextMediaFailoverURL(path,
+                          let successor = await ClusterFailover.nextMediaURL(path,
                               authenticated: activeMediaAuthenticated) else { throw error }
+                    guard !isSuperseded(generation), started, !Task.isCancelled else { return }
                     url = successor
                 }
             }
@@ -8279,6 +8286,12 @@ final class PlayerController: ObservableObject {
             )
             reportedFailure = true
             if await retryMediaOnNextNode(item) { return }
+            // Asking a node who it is may have suspended. "No other node" and
+            // "this failure is no longer ours" both answer false, and only
+            // the first may go on to replace or blame the player's item.
+            guard attemptStillCurrent(failureAttempt, fence: .itemFailureAfterNodeRetry),
+                  player.currentItem === item,
+                  !isChangingStream else { return }
         }
         // Evaluated before anything recovers, because the log has to go out
         // before the ladder's own reopen replaces this item. An established
@@ -8359,12 +8372,17 @@ final class PlayerController: ObservableObject {
         #if os(iOS)
         if offlineId != nil { return false }
         #endif
+        let attempt = snapshotAttempt()
         guard player.currentItem === failedItem,
               let path = activeMediaPath,
-              let url = Session.shared.nextMediaFailoverURL(
+              let url = await ClusterFailover.nextMediaURL(
                 path,
                 authenticated: activeMediaAuthenticated
-              ) else { return false }
+              ),
+              // Verifying a node may have suspended; a stop or another open
+              // that happened meanwhile owns the player now.
+              attemptStillCurrent(attempt, fence: .mediaNodeRetryVerified),
+              player.currentItem === failedItem, activeMediaPath == path else { return false }
         openGeneration &+= 1
         let generation = openGeneration
         // A growing session's playlist cannot be resumed by seeking to a film

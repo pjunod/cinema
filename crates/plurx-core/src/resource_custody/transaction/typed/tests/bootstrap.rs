@@ -191,14 +191,20 @@ fn observed_directory(
 }
 
 pub(in crate::resource_custody) fn frozen_source_fixture() -> FrozenSourceFixture {
-    frozen_source_fixture_for_schema(false)
+    frozen_source_fixture_for_schema(false, false)
+}
+
+/// As the producer of finished output leaves it: one published file, and the
+/// configured parent still open.
+pub(in crate::resource_custody) fn frozen_output_fixture() -> FrozenSourceFixture {
+    frozen_source_fixture_for_schema(false, true)
 }
 
 pub(in crate::resource_custody) fn frozen_source_fixture_v6() -> FrozenSourceFixture {
-    frozen_source_fixture_for_schema(true)
+    frozen_source_fixture_for_schema(true, false)
 }
 
-fn frozen_source_fixture_for_schema(v6: bool) -> FrozenSourceFixture {
+fn frozen_source_fixture_for_schema(v6: bool, output: bool) -> FrozenSourceFixture {
     let mut f = bootstrap();
     if v6 {
         super::install_empty_v6_fixture(&mut f.storage);
@@ -206,11 +212,14 @@ fn frozen_source_fixture_for_schema(v6: bool) -> FrozenSourceFixture {
     let Command::PrepareTyped { batch, .. } = &mut f.command.command else {
         unreachable!()
     };
-    let v2::MemberPlan::ScratchAssetsV3 { slot, plan } =
+    let v2::MemberPlan::ScratchAssetsV3 { slot, mut plan } =
         batch.obligations[0].manifest.members[2].clone()
     else {
         unreachable!()
     };
+    if output {
+        plan.limits.reader_leases = 2;
+    }
     let member = slot.member_id;
     let slot = v2::MemberSlot {
         member_id: member,
@@ -384,6 +393,62 @@ fn frozen_source_fixture_for_schema(v6: bool) -> FrozenSourceFixture {
             },
         },
     );
+    if output {
+        let (io_id, file_id) = (id(), id());
+        for (operation, event) in [
+            (
+                io_id,
+                AssetEventV1::ArmIo {
+                    io_id,
+                    operation: AssetIoV1::PublishNew {
+                        slot_id: FileSlotId(io_id),
+                        output: OutputKey::Init,
+                        logical_end: 900,
+                        payload_capacity: 900,
+                        copy_id: id(),
+                    },
+                },
+            ),
+            (
+                file_id,
+                AssetEventV1::ObserveIo {
+                    io_id,
+                    native_join_operation_id: id(),
+                    outcome: NativeOutcomeV1::Completed,
+                    observation: AssetObservationV1::File {
+                        observed: FileObservedV1 {
+                            file_id,
+                            slot_id: FileSlotId(io_id),
+                            creation_io_id: io_id,
+                            native_object: v2::NativeObject {
+                                file_type: v2::FileType::Regular,
+                                inode: v2::NativeValue::Known { value: 43 },
+                                ..observed_directory(&plan, Uuid::new_v4(), io_id, id())
+                                    .native_object
+                            },
+                            temporary: false,
+                            published: Some(OutputKey::Init),
+                            logical_len: 900,
+                            reported_allocated_bytes: v2::NativeValue::Known { value: 4096 },
+                            charged_bytes: 8192,
+                            held_copy_ids: vec![],
+                        },
+                        content_binding: Some("fixture".into()),
+                    },
+                },
+            ),
+        ] {
+            fold = apply_event(
+                &mut f,
+                fold,
+                &handle,
+                member,
+                &plan,
+                operation.uuid(),
+                AssetEventV3::OutputV2 { event },
+            );
+        }
+    }
     let fence = Uuid::new_v4();
     fold = apply_event(
         &mut f,
@@ -414,51 +479,53 @@ fn frozen_source_fixture_for_schema(v6: bool) -> FrozenSourceFixture {
         },
     );
 
-    let parent_copies = fold
-        .state()
-        .bootstrap
-        .parent
-        .as_ref()
-        .unwrap()
-        .observed
-        .held_copy_ids
-        .clone();
-    let close_io = id();
-    fold = apply_event(
-        &mut f,
-        fold,
-        &handle,
-        member,
-        &plan,
-        close_io.uuid(),
-        AssetEventV3::ArmBootstrapV1 {
-            io_id: close_io,
-            operation: BootstrapIoV1::CloseBootstrapHandles {
-                copy_ids: parent_copies.clone(),
+    if !output {
+        let parent_copies = fold
+            .state()
+            .bootstrap
+            .parent
+            .as_ref()
+            .unwrap()
+            .observed
+            .held_copy_ids
+            .clone();
+        let close_io = id();
+        fold = apply_event(
+            &mut f,
+            fold,
+            &handle,
+            member,
+            &plan,
+            close_io.uuid(),
+            AssetEventV3::ArmBootstrapV1 {
+                io_id: close_io,
+                operation: BootstrapIoV1::CloseBootstrapHandles {
+                    copy_ids: parent_copies.clone(),
+                },
             },
-        },
-    );
-    let close_observe = Uuid::new_v4();
-    fold = apply_event(
-        &mut f,
-        fold,
-        &handle,
-        member,
-        &plan,
-        close_observe,
-        AssetEventV3::ObserveBootstrapV1 {
-            io_id: close_io,
-            native_join_operation_id: id(),
-            result: BootstrapResultV1 {
-                outcome: NativeOutcomeV1::Completed,
-                acquired: None,
-                closed_copy_ids: parent_copies,
-                child_effect: ChildEffect::None,
-                inventory: InventoryCertainty::Exact,
-                parent_synced: false,
+        );
+        let close_observe = Uuid::new_v4();
+        fold = apply_event(
+            &mut f,
+            fold,
+            &handle,
+            member,
+            &plan,
+            close_observe,
+            AssetEventV3::ObserveBootstrapV1 {
+                io_id: close_io,
+                native_join_operation_id: id(),
+                result: BootstrapResultV1 {
+                    outcome: NativeOutcomeV1::Completed,
+                    acquired: None,
+                    closed_copy_ids: parent_copies,
+                    child_effect: ChildEffect::None,
+                    inventory: InventoryCertainty::Exact,
+                    parent_synced: false,
+                },
             },
-        },
-    );
+        );
+    }
 
     let seal = change_command(&handle, sequence(&f), Mutation::Seal);
     execute(&mut f.storage, &seal, f.owner).expect("seal source");
