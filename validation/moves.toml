@@ -2989,3 +2989,7 @@ to = "tests/workspaces/"
 [[moves]]
 from = "verification/"
 to = "formal/"
+
+[[moves]]
+from = "crates/plurx-core/tests/fixtures/diagnostics-events-codes-v1.json"
+to = "crates/plurx-core/tests/fixtures/diagnostics-events-v1.json"

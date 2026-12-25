@@ -186,9 +186,7 @@ extension HomeTab {
     /// a "More" list, which buried Search and Settings two taps down.
     static let phoneBarLimit = 5
 
-    #if os(iOS)
     @MainActor static var usesPhoneBar: Bool { UIDevice.current.userInterfaceIdiom == .phone }
-    #endif
 
     /// The destinations with no entry of their own in a phone's bar; the gear
     /// on Home and Libraries opens them. Empty while everything fits.

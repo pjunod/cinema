@@ -1189,6 +1189,7 @@ async fn metrics_route_attribution_renders_fixed_labels_and_scoped_store_counts(
         ("/api/v1/files/{id}/direct", 5),
         ("/api/v1/files/{id}/download", 5),
         ("/api/v1/files/{id}/content", 5),
+        ("/api/v1/files/{id}/audio-window", 5),
         ("/api/v1/files/{id}/subs/{subtitle}", 5),
         ("/library/parts/{file_id}/{mtime}/{name}", 5),
         ("/api/v1/system/search-index/rebuild", 6),

@@ -30,6 +30,11 @@ class StartupAllowance(val remainingMs: Long) :
  * relative. The bearer token is added by an OkHttp interceptor (see [Net]).
  */
 interface PlurxApi {
+    /** One bounded window of a soundtrack as 16 kHz mono WAV, for captions recognized on this device. */
+    @Streaming @GET("files/{id}/audio-window")
+    suspend fun audioWindow(@Path("id") id: Long, @Query("audio") audio: Long,
+        @Query("from_ms") fromMs: Long, @Query("duration_ms") durationMs: Long): Response<ResponseBody>
+
     @Streaming @GET("files/{id}/ai-subtitles")
     suspend fun aiSubtitleOptions(@Path("id") id: Long, @Query("target") target: String? = null,
         @Query("audio_index") audioIndex: Long? = null): Response<ResponseBody>

@@ -2782,7 +2782,9 @@ jq '{follower_loss,leader_loss,three_voter_plus_learner,hls_backend_loss,accepte
 ```
 
 The retained semantic artifact records every attempt, error, and latency from a
-fixed-cadence 64-write workload that continues through node loss. It proves
+fixed-cadence 64-write workload that continues through node loss. If leader
+loss leaves its first write's outcome unknown, that write is repeated once and
+counted in `unknown_outcome_replays`. It proves
 leader recovery inside the accepted 10-second election transition budget,
 lagged learner rotation, a response longer than the connect budget draining
 inside the 75-second ceiling, HLS takeover from a stopped backend with one
