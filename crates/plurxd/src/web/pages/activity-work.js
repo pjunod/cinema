@@ -411,6 +411,8 @@ function activityJobState(j){
   const retry=activityRetryOf(j);
   if(retry==="live")return actState("acc","Retrying");
   if(retry==="fixed")return actState("good","Fixed by retry");
+  // A verdict about the file itself is a settled outcome, not a failure to act on.
+  if(j.state==="failed"&&j.settled)return actState("","Settled");
   if(j.state==="failed")return actState("bad",`Failed${j.failed_attempts?` · ${actPlural(j.failed_attempts,"try","tries")}`:""}`);
   if(j.state==="cancelled")return actState("","Cancelled");
   return actState("good","Done");
@@ -450,7 +452,7 @@ function activityJobProgressHtml(j){
   if(scan){const pr=scan.status.progress,pct=pr&&pr.found?Math.round(pr.processed/pr.found*100):null;
     return pct!=null?actProgress(pct,`${actNum(pr.processed)} of ${actNum(pr.found)} files`):`<div class="d">${esc(scan.status.phase==="enriching"?"Fetching metadata":"Finding files")}</div>`;}
   if(j.state==="running")return '<div class="d">Running · no progress reported</div>';
-  if(j.state==="failed")return `<div class="d bad">${esc(analysisErrorInfo(j.error_code).title)}${esc(activityOnNode(j.owner_node_id))}</div>`;
+  if(j.state==="failed")return `<div class="d${j.settled?"":" bad"}">${esc(analysisErrorInfo(j.error_code).title)}${esc(activityOnNode(j.owner_node_id))}</div>`;
   if(j.state==="queued")return `<div class="d">${esc(j.reason||activityJobWaitText(j))}</div>`;
   return `<div class="d">${esc(j.updated_at_ms?`Finished ${actAgo(j.updated_at_ms)}`:"")}</div>`;
 }

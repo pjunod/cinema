@@ -221,6 +221,19 @@ test("a failed job with a retry says Retrying or Fixed by retry, and offers no s
   assert.match(h.run(`activityJobActions(${j(plain)}, false)`), />Retry</);
 });
 
+test("a file verdict is shown as settled, in plain tone, and offers no Retry", () => {
+  const h = load();
+  const verdict = {id: "v1", kind: "fragment_index_build", group: "analysis", state: "failed", error_code: "unsupported", settled: true, retry_supported: false, failed_attempts: 1, retry: null};
+  const failure = {...verdict, id: "v2", error_code: "source_unavailable", settled: false, retry_supported: true};
+  assert.match(h.run(`activityJobState(${j(verdict)})`), /Settled/);
+  assert.doesNotMatch(h.run(`activityJobState(${j(verdict)})`), /Failed|class="[^"]*bad/);
+  assert.doesNotMatch(h.run(`activityJobProgressHtml(${j(verdict)})`), /class="d bad"/);
+  assert.doesNotMatch(h.run(`activityJobActions(${j(verdict)}, true)`), />Retry</);
+  assert.match(h.run(`activityJobState(${j(failure)})`), /Failed/);
+  assert.match(h.run(`activityJobProgressHtml(${j(failure)})`), /class="d bad"/);
+  assert.match(h.run(`activityJobActions(${j(failure)}, false)`), />Retry</);
+});
+
 // ---- run, drain, pause ----------------------------------------------------------------
 test("Run, Drain and Pause send the server's own switches, and Drain shows only where it can apply", async () => {
   const groups = overview().groups.map((g) => g.id === "dv" ? {...g, drainable: false} : g.id === "analysis" ? {...g, state: "paused", paused: true} : g);

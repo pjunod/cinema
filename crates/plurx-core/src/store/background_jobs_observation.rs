@@ -365,6 +365,48 @@ pub fn kind_supports_retry(kind: &str) -> bool {
 pub(crate) const RETRYABLE_KINDS_SQL: &str =
     "('transcode_prepare','fragment_index_build','artifact_hydrate','dv_refit')";
 
+/// Whether a failed job's last error is a verdict about its file, not about
+/// the run: the work ran to completion on good reads and the answer is that
+/// this revision of the file cannot be done. The verdict settles that
+/// revision. Running it again gives the same answer, so it is not a failure
+/// to attend to and takes no retry; a changed file is a new revision under a
+/// new key and gets new work.
+///
+/// - `fragment_index_build` / `unsupported`: the indexer's
+///   [`IndexRefusal::Unsupported`](crate::segplan::IndexRefusal), "the build
+///   cannot succeed for this source". Every other index failure code names a
+///   budget, a timeout, source I/O or the tool, which another run can change.
+/// - `media_probe` / `probe_refused`: FFprobe ran to completion and refused
+///   the file ([`ProbeError::is_file_verdict`](crate::error::ProbeError)). A
+///   probe that could not run retries as `probe_failed`.
+#[must_use]
+pub fn failure_is_file_verdict(kind: &str, code: &str) -> bool {
+    matches!(
+        (kind, code),
+        ("fragment_index_build", "unsupported") | ("media_probe", "probe_refused")
+    )
+}
+
+/// [`failure_is_file_verdict`] as a SQL condition over the kind column
+/// `$kind` and the error code column `$code` (NULL is no verdict); a test
+/// holds the two equal.
+macro_rules! file_verdict_sql {
+    ($kind:literal, $code:literal) => {
+        concat!(
+            "((",
+            $kind,
+            " = 'fragment_index_build' AND COALESCE(",
+            $code,
+            ", '') = 'unsupported')",
+            " OR (",
+            $kind,
+            " = 'media_probe' AND COALESCE(",
+            $code,
+            ", '') = 'probe_refused'))"
+        )
+    };
+}
+
 /// [`job_group`] as a SQL expression over the kind column `$kind`.
 macro_rules! job_group_sql {
     ($kind:literal) => {
@@ -1112,14 +1154,16 @@ pub(super) fn later_run_ctes(originals: &str) -> String {
 
 /// Every retained failed job no later run has superseded (see
 /// [`SUPERSEDING_RUN_STATES_SQL`]), by kind and last error code, at most
-/// `$.cause_limit` rows; see [`FailureCause`].
+/// `$.cause_limit` rows; see [`FailureCause`]. A failure that is a verdict
+/// about the file ([`failure_is_file_verdict`]) is a settled outcome and is
+/// not a cause.
 pub(super) fn causes_sql() -> String {
     let runs = later_run_ctes("originals");
     format!(
         r#"WITH originals AS (
   SELECT id, kind, dedupe_key, created_at_ms, updated_at_ms, payload_json,
     COALESCE(last_error_code, 'unknown') AS code
-  FROM background_jobs WHERE state = 'failed'
+  FROM background_jobs WHERE state = 'failed' AND NOT {verdict}
 ), {runs}, counted AS (
   SELECT originals.kind, originals.code, originals.updated_at_ms, run.run_state,
     (SELECT attempt.owner_node_id FROM background_job_attempts attempt WHERE attempt.job_id = originals.id
@@ -1131,7 +1175,8 @@ SELECT json_object('kind', kind, 'code', code, 'count', COUNT(*), 'last_ms', MAX
     'retry_pending', SUM(run_state IS NULL OR run_state NOT IN ('queued','running')),
     'nodes', json_group_array(DISTINCT COALESCE(node, ''))) AS result_json
 FROM counted GROUP BY kind, code ORDER BY COUNT(*) DESC, kind, code
-LIMIT json_extract($1, '$.cause_limit')"#
+LIMIT json_extract($1, '$.cause_limit')"#,
+        verdict = file_verdict_sql!("kind", "last_error_code"),
     )
 }
 
@@ -1327,7 +1372,9 @@ pub struct JobListQuery {
     /// ([`SUPERSEDING_RUN_STATES_SQL`]).
     #[serde(default)]
     pub without_superseded: bool,
-    /// Only kinds the administrator retry takes ([`kind_supports_retry`]).
+    /// Only kinds the administrator retry takes ([`kind_supports_retry`]),
+    /// and no failure that is a verdict about the file
+    /// ([`failure_is_file_verdict`]).
     #[serde(default)]
     pub retryable_only: bool,
     pub offset: usize,
@@ -1521,7 +1568,8 @@ pub(super) fn job_list_sql(state: Option<JobListState>, front: &str, run_filters
       OR job.updated_at_ms < json_extract($1, '$.after.updated_at_ms')
       OR (job.updated_at_ms = json_extract($1, '$.after.updated_at_ms')
         AND job.id > json_extract($1, '$.after.id')))
-    AND (json_extract($1, '$.retryable_only') = 0 OR job.kind IN {RETRYABLE_KINDS_SQL})
+    AND (json_extract($1, '$.retryable_only') = 0
+      OR (job.kind IN {RETRYABLE_KINDS_SQL} AND NOT {verdict}))
 ), filtered AS (
   SELECT * FROM listed
   WHERE {blocked_only}
@@ -1539,6 +1587,7 @@ SELECT json_object('job', {job_json}, 'title', x_title, 'library', x_library, 'i
       THEN json_object('job_id', x_retry_job, 'state', x_retry_state) END)) AS result_json
 FROM paged ORDER BY {order}"#,
         fragment_artifact_join = fragment_hydration_artifact_join!(),
+        verdict = file_verdict_sql!("job.kind", "job.last_error_code"),
     )
 }
 
@@ -1579,6 +1628,43 @@ mod activity_tests {
                 .expect("retryable");
             assert_eq!(retryable, super::kind_supports_retry(kind), "{kind}");
         }
+    }
+
+    /// The SQL file-verdict condition and [`failure_is_file_verdict`] agree
+    /// for every kind against each verdict code, another code and none.
+    #[test]
+    fn file_verdict_sql_matches_the_rust_rule_for_every_kind() {
+        let connection = rusqlite::Connection::open_in_memory().expect("sqlite");
+        let sql = format!("SELECT {}", file_verdict_sql!("?1", "?2"));
+        for kind in JOB_METRIC_KINDS.iter().copied().chain(["future_kind"]) {
+            for code in [
+                Some("unsupported"),
+                Some("probe_refused"),
+                Some("probe_failed"),
+                None,
+            ] {
+                let verdict: bool = connection
+                    .query_row(&sql, rusqlite::params![kind, code], |row| row.get(0))
+                    .expect("verdict");
+                assert_eq!(
+                    verdict,
+                    super::failure_is_file_verdict(kind, code.unwrap_or("")),
+                    "{kind} {code:?}"
+                );
+            }
+        }
+        assert!(super::failure_is_file_verdict(
+            "fragment_index_build",
+            "unsupported"
+        ));
+        assert!(super::failure_is_file_verdict(
+            "media_probe",
+            "probe_refused"
+        ));
+        assert!(!super::failure_is_file_verdict(
+            "media_probe",
+            "unsupported"
+        ));
     }
 
     /// Every stored kind of this binary is a metric kind, so the test above

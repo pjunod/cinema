@@ -2319,9 +2319,17 @@ fn fragment_request_unclaimable_sql(row: &str, engine_gone: &str) -> String {
 const SUPERSEDED_ANALYSIS_CODES_SQL: &str =
     "'pipeline_superseded', 'source_superseded', 'source_changed', 'source_deleted'";
 
+/// Terminal codes that are a verdict about the file itself: the work ran and
+/// this revision of the source cannot be done (the indexer's
+/// `IndexRefusal::Unsupported`). Running the request again gives the same
+/// answer; a changed file is another source revision and is requested anew.
+/// The history shows these as their own `unsupported` disposition.
+const FILE_VERDICT_ANALYSIS_CODES_SQL: &str = "'unsupported'";
+
 /// Whether running a failed (or cancelled) analysis request again could
 /// succeed, over the `analysis_requests` row aliased `row`. It cannot when
-/// its last error is a supersession, when its engine is retired, when its
+/// its last error is a supersession or a verdict about the file
+/// ([`FILE_VERDICT_ANALYSIS_CODES_SQL`]), when its engine is retired, when its
 /// target is fenced as removed, when it is a copy coordinator with nothing
 /// left to run ([`copy_coordinator_settled_sql`]), or when the catalog no
 /// longer holds the source revision it names. The one rule for what Needs attention counts, what a
@@ -2349,7 +2357,8 @@ pub(crate) fn analysis_failure_actionable_sql(row: &str, live: &str) -> String {
     );
     let settled = copy_coordinator_settled_sql(row);
     format!(
-        "(COALESCE({row}.last_error_code, '') NOT IN ({SUPERSEDED_ANALYSIS_CODES_SQL}) \
+        "(COALESCE({row}.last_error_code, '') NOT IN \
+            ({SUPERSEDED_ANALYSIS_CODES_SQL}, {FILE_VERDICT_ANALYSIS_CODES_SQL}) \
           AND NOT {unclaimable} \
           AND NOT {settled} \
           AND EXISTS (SELECT 1 FROM files source WHERE source.id = {row}.file_id \

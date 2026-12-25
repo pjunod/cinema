@@ -9448,6 +9448,26 @@ async fn failed_fragment_build_admitted_by(
     scope: &str,
     request_id: Option<&str>,
 ) -> String {
+    failed_fragment_build_coded(
+        state,
+        file,
+        pipeline_digest,
+        scope,
+        request_id,
+        "worker_failed",
+    )
+    .await
+}
+
+/// [`failed_fragment_build_admitted_by`], failed with `code`.
+async fn failed_fragment_build_coded(
+    state: &AppState,
+    file: &plurx_core::domain::MediaFile,
+    pipeline_digest: String,
+    scope: &str,
+    request_id: Option<&str>,
+    code: &str,
+) -> String {
     use plurx_core::store::background_jobs::{
         ClaimJob, ClaimOutcome, EnqueueJob, JobKind, JobPayload, JobRequest, JobSettlement,
         SettleJob,
@@ -9516,7 +9536,7 @@ async fn failed_fragment_build_admitted_by(
             token: job.token.expect("running"),
             now_ms: now_ms + 1,
             settlement: JobSettlement::Fail {
-                error_code: "worker_failed".into(),
+                error_code: code.into(),
             },
         })
         .await
@@ -10540,6 +10560,90 @@ async fn retry_cause_never_recreates_a_dead_analysis_failure() {
             "press {press} created nothing"
         );
     }
+}
+
+/// A fragment build that ended `unsupported` is a verdict about the file: it
+/// is no failure cause, the single Retry and the cause retry refuse it and
+/// queue nothing, and its row stays in the failed history marked settled.
+#[tokio::test]
+async fn a_file_verdict_is_settled_and_never_retried() {
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    let seeded = seed_content(&state).await;
+    let file = state
+        .store
+        .get_file(seeded.file)
+        .await
+        .expect("read file")
+        .expect("file");
+    let engine = crate::ffmpeg::fragment_index_engine_digest().await;
+    let identities = crate::state::fragment_index_video_identity_options(
+        state.store.as_ref(),
+        &file,
+        state.transcode.dv_strippable(),
+        state.transcode.dv_convert_enabled().await,
+    )
+    .await
+    .expect("identities");
+    let digest = crate::fragment_index_cluster::pipeline_digest(&file, &engine, identities[0].0);
+    let verdict = failed_fragment_build_coded(
+        &state,
+        &file,
+        digest,
+        "internal:activity-test",
+        None,
+        "unsupported",
+    )
+    .await;
+
+    let (status, overview) = call(&app, get("/api/v1/cluster/jobs/overview", Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK, "{overview}");
+    assert_eq!(overview["causes"], json!([]), "{overview}");
+
+    let (status, body) = call(
+        &app,
+        post(
+            "/api/v1/cluster/jobs/retry-cause",
+            Some(&admin),
+            json!({"group": "analysis", "code": "unsupported"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        (&body["retried"], &body["existing"], &body["skipped"]),
+        (&json!(0), &json!(0), &json!(0)),
+        "{body}"
+    );
+    let (status, body) = call(
+        &app,
+        post(
+            &format!("/api/v1/cluster/jobs/{verdict}/retry"),
+            Some(&admin),
+            json!({"request_id": uuid::Uuid::new_v4().to_string()}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        state
+            .store
+            .analysis_requests(10)
+            .await
+            .expect("requests")
+            .is_empty(),
+        "no retry queued anything"
+    );
+
+    let (status, list) = call(&app, get("/api/v1/cluster/jobs?state=failed", Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let row = &list["jobs"][0];
+    assert_eq!(row["id"], verdict.as_str(), "{list}");
+    assert_eq!(
+        (&row["settled"], &row["retry_supported"], &row["error_code"]),
+        (&json!(true), &json!(false), &json!("unsupported")),
+        "{row}"
+    );
 }
 
 /// A cause retry stopped by its cap hands back a cursor, and the next call
