@@ -38,7 +38,6 @@ extension HomeTab {
 struct PhoneGearMenu: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var remoteNavigation: RemoteNavigationCoordinator
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @ObservedObject private var dvr = DvrController.shared
 
     private var destinations: [HomeTab] {
@@ -46,8 +45,8 @@ struct PhoneGearMenu: View {
     }
 
     /// Whether this screen carries the gear: a phone whose bar is full.
-    static func isShown(model: AppModel, sizeClass: UserInterfaceSizeClass?) -> Bool {
-        sizeClass == .compact && model.layout != .meridian
+    @MainActor static func isShown(model: AppModel) -> Bool {
+        HomeTab.usesPhoneBar && model.layout != .meridian
             && !HomeTab.behindPhoneGear(visible: HomeTab.viewerTabs.filter { $0.isVisible(model.features) }).isEmpty
     }
 
@@ -56,7 +55,7 @@ struct PhoneGearMenu: View {
     }
 
     var body: some View {
-        if PhoneGearMenu.isShown(model: model, sizeClass: horizontalSizeClass) {
+        if PhoneGearMenu.isShown(model: model) {
             Menu {
                 ForEach(destinations, id: \.self) { tab in
                     Button {
@@ -878,9 +877,8 @@ private struct LibrariesDashboard: View {
     }
 
     #if os(iOS)
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     /// A phone's Libraries has its own title row, which carries the gear.
-    private var phoneTitled: Bool { PhoneGearMenu.isShown(model: model, sizeClass: horizontalSizeClass) }
+    private var phoneTitled: Bool { PhoneGearMenu.isShown(model: model) }
     private var headingTitle: String { phoneTitled ? "On this server" : "Libraries" }
     #else
     private let headingTitle = "Libraries"

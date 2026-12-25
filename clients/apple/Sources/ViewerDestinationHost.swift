@@ -186,6 +186,10 @@ extension HomeTab {
     /// a "More" list, which buried Search and Settings two taps down.
     static let phoneBarLimit = 5
 
+    #if os(iOS)
+    @MainActor static var usesPhoneBar: Bool { UIDevice.current.userInterfaceIdiom == .phone }
+    #endif
+
     /// The destinations with no entry of their own in a phone's bar; the gear
     /// on Home and Libraries opens them. Empty while everything fits.
     static func behindPhoneGear(visible: [HomeTab]) -> [HomeTab] {
@@ -497,12 +501,12 @@ struct SwiftUIViewerDestinationHost: View {
 
     @StateObject private var nativeChrome = SwiftUITabChromeState()
     #if os(iOS)
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-
     /// On a phone's native bar only five destinations have an entry. The
-    /// other screens stay in the tab view and keep their state.
+    /// other screens stay in the tab view and keep their state. The rule
+    /// follows the device, not the width: a phone keeps its bottom bar in
+    /// landscape too, and a tablet squeezed narrow keeps the system's tabs.
     private func offPhoneBar(_ tab: HomeTab) -> Bool {
-        horizontalSizeClass == .compact && layout != .meridian
+        HomeTab.usesPhoneBar && layout != .meridian
             && !HomeTab.phoneBar(visible: visibleTabs, selection: selection).contains(tab)
     }
     #endif

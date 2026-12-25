@@ -91,6 +91,36 @@ final class LibraryRowsNavigationTests: XCTestCase {
         app.buttons["Guide"].tap()
         XCTAssertTrue(app.scrollViews["live-guide-grid"].waitForExistence(timeout: 10), app.debugDescription)
         keep(app, "phone-live-guide")
+
+        // Each gear destination in turn takes the fifth place and gives it
+        // back, and the shell survives being torn down from one of them:
+        // leaving the server from Settings is the ordinary way out.
+        app.viewerTab("Home").tap()
+        let gear = app.buttons["phone-gear"]
+        XCTAssertTrue(gear.waitForExistence(timeout: 10), app.debugDescription)
+        gear.tap()
+        let downloads = app.buttons["Downloads"]
+        let ready = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in downloads.exists && downloads.isHittable }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 5), .completed, app.debugDescription)
+        downloads.tap()
+        XCTAssertTrue(app.viewerTab("Downloads").waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertLessThanOrEqual(bar.buttons.count, 5)
+        keep(app, "phone-downloads")
+        app.viewerTab("Home").tap()
+        XCTAssertTrue(gear.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertFalse(bar.buttons["Downloads"].exists, "Leaving a gear destination gives its place back")
+        XCTAssertTrue(app.viewerTab("Channels").exists, "Channels returns to the bar")
+        openSettings(in: app)
+        let change = app.buttons["Change server"]
+        for _ in 0..<12 {
+            if change.exists && change.isHittable { break }
+            app.swipeUp()
+        }
+        XCTAssertTrue(change.isHittable, app.debugDescription)
+        change.tap()
+        XCTAssertTrue(app.buttons["Add server manually"].waitForExistence(timeout: 15),
+                      "Leaving the server from a gear destination returns to setup\n\(app.debugDescription)")
+        XCTAssertEqual(app.state, .runningForeground)
     }
 
     /// A poster cell filled with a wide picture draws only the middle of it.

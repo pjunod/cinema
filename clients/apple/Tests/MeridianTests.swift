@@ -39,12 +39,12 @@ final class MeridianTests: XCTestCase {
             // a pushed detail in this secondary UIWindow. Match the native
             // control while requiring identical state and visibility below.
             let nativeDisappearances = try checkPersistentHost(nativeBaseline: true)
-            // The check ends at phone width in Standard, leaving Settings. On
-            // a phone Settings is behind the gear: it has a place in the bar
-            // only while it is open, so leaving it takes it off the bar and
-            // its screen is told it disappeared, once. Its stack and state are
+            // The check ends in Standard, leaving Settings. On a phone
+            // Settings is behind the gear: it has a place in the bar only
+            // while it is open, so leaving it takes it off the bar and its
+            // screen is told it disappeared, once. Its stack and state are
             // kept, which the check above has already required.
-            XCTAssertEqual(hostDisappearances, nativeDisappearances + 1,
+            XCTAssertEqual(hostDisappearances, nativeDisappearances + (HomeTab.usesPhoneBar ? 1 : 0),
                 "Leaving a gear destination on a phone hides it exactly once")
         } else {
             XCTAssertEqual(hostDisappearances, 1, "The legacy container forwards disappearance")
@@ -289,7 +289,10 @@ final class MeridianTests: XCTestCase {
         XCTAssertFalse(tabs.isTabBarHidden)
         XCTAssertEqual(tabs.sidebar.isHidden, nativeSidebarHidden,
             "Standard preserves the native adaptive sidebar choice for this device and geometry")
-        XCTAssertEqual(tabs.tabs.filter { !$0.isHidden }.map(\.title), HomeTab.viewerTabs.map(\.title))
+        // A phone's bar holds five: Settings is open, so it has Channels' place.
+        let shown = HomeTab.usesPhoneBar
+            ? HomeTab.phoneBar(visible: HomeTab.viewerTabs, selection: .settings) : HomeTab.viewerTabs
+        XCTAssertEqual(tabs.tabs.filter { !$0.isHidden }.map(\.title), shown.map(\.title))
         XCTAssertEqual(tabs.view.frame, try XCTUnwrap(tabs.view.superview).bounds)
         XCTAssertEqual(tabs.view.convert(tabs.view.bounds, to: hosting.view).width, hosting.view.bounds.width,
             accuracy: 0.5, "Standard must not reserve Meridian's sidebar width")

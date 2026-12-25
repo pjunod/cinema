@@ -96,6 +96,14 @@ is told it disappeared once; its navigation stack and state are kept. Nothing
 changes while everything fits in five, in the Meridian layout, or on iPad and
 Apple TV.
 
+The rule follows the device, not the width. A phone keeps its bottom bar in
+landscape, and a tablet squeezed narrow keeps the system's tabs. Keying it to
+width made the set of hidden tabs change whenever a window crossed between
+compact and regular, and tearing the tab view down after such a change crashed
+inside the system's tab coordinator
+(`MeridianTests.testPersistentHostRetainsImplicitStackAndStateAcrossGeometryAndLayout`
+caught it).
+
 ## 4. Settings
 
 Each row carries one line saying what it does (`SettingsRowLabel`), in place
