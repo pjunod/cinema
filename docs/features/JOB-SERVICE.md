@@ -66,7 +66,7 @@ a failed analysis request when its target node currently reports a different
 index engine than the one it names and no reporting node runs that one, its
 target node was removed from the cluster, its source revision is no longer in
 the catalog, or it ended as `pipeline_superseded`, `source_superseded`,
-`source_changed` or `source_deleted`. A retry copies the request, so it would
+`source_changed`, `source_deleted` or `unsupported`. A retry copies the request, so it would
 only fail the same way. A failed copy-index coordinator (`coordination-contract`
 pipeline) is skipped too when the copy index that readers are served (healthy,
 published, its artifact recorded) was published at the very generation that
@@ -121,3 +121,57 @@ inserted a successor between this call's read and its write.
 producer — discovery, playback's foreground enqueue, your own single-row Retry —
 so the call stopped early; run it again once the queue has drained.
 `scan_truncated` means more is reopenable than one call reads, so run it again.
+
+### Verdicts about the file
+
+Some failures say nothing went wrong with the run: the work ran to completion
+on good reads, and the answer is that this revision of the file cannot be
+done. Two codes mean that. A `fragment_index_build` that ends `unsupported` is
+the indexer's own refusal (the build cannot succeed for this source), and a
+`media_probe` that ends `probe_refused` is FFprobe running to completion and
+rejecting the file. Every other index or probe code names a budget, a
+timeout, source I/O or the tool, which another run can change, so those stay
+failures.
+
+A verdict is a settled outcome. Its job is not a failure cause, so it is not
+in Needs attention or *Failed, by cause*; the single Retry answers `409`,
+**Retry all** and `analysis/reopen` skip it, and its row offers no Retry. It
+stays in the job list among the failed rows, marked `settled` and shown as
+Settled, and in the analysis history under its `unsupported` disposition. The
+verdict is about one revision of the file: a changed file is a new revision
+under a new key, and discovery gives it new work.
+
+### Work that waits for another server
+
+Three outcomes are a server waiting for another, not a failure of the work,
+and none is charged an attempt or listed as a failure.
+
+A hydration (`artifact_hydrate`) copies artwork from a node that holds it.
+When a holder that is still a member of the cluster cannot be asked (the peer
+directory does not offer it, or it gave no answer), the job is handed back as
+`artwork_holder_unreachable` and tried again after 5 seconds, 30 seconds, 2
+minutes, then every 10 minutes. It is not shown as blocked: the holder's own
+outage is what needs attention. Holders that all answered without the bytes,
+a holder that has left the cluster, a missing manifest and bad output are
+still charged as `artwork_unavailable`.
+
+A text model operation (`subtitle_text_model_operation`) names the worker boot
+it was made for. After a restart the operation of the boot that ended is
+stopped with `worker_changed` (the job ends cancelled), and the restarted
+worker's self-install pass, or an administrator's Install or Verify, makes the
+operation again for the new boot.
+
+A job whose payload names the node it runs on (its own copy of the media:
+artifact verification and hydration, output and audio preparation, subtitle
+work, index publication) cannot run anywhere else. While that node is in
+maintenance, or is a learner that is not serving, each such queued job says
+that it waits for that server to serve again and why the server is not
+serving, and no other node is offered. Needs attention shows them as one line
+per server with their count (`waiting_on_nodes` in the overview); *Show them*
+opens that server's queue in Work, where every row is listed.
+
+A Dolby Vision requalify turn that borrows a queued title job and hands it
+back (`title_qualification_continuation`) is still shown as turned down when
+the same node does it twice in a row. A measurement that fails without storing
+a verdict leaves the title stale, and the node borrows the same job again
+after its six-hour retry, so the label is what shows that loop.
