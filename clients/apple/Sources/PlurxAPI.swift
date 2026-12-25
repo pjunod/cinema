@@ -448,6 +448,20 @@ struct PlurxAPI {
     func clusterIngress() async throws -> ClusterIngress { try await get("cluster/ingress") }
 
     func login(_ body: LoginRequest) async throws -> LoginResponse { try await post("auth/login", body: body) }
+
+    // Sign in with another device. Start and poll are the new device's and
+    // carry no bearer; claim, approve and deny are the signed-in approver's.
+    func startDeviceSignIn(device: String) async throws -> DeviceSignInStart {
+        try await run(try jsonRequest("auth/device-sign-ins", body: DeviceSignInStartRequest(device: device)))
+    }
+    func pollDeviceSignIn(id: String, secret: String) async throws -> DeviceSignInPoll {
+        try await run(try jsonRequest("auth/device-sign-ins/\(id)/poll", body: DeviceSignInPollRequest(secret: secret)))
+    }
+    func claimDeviceSignIn(code: String) async throws -> DeviceSignInClaim {
+        try await post("auth/device-sign-ins/claim", body: DeviceSignInClaimRequest(code: code))
+    }
+    func approveDeviceSignIn(id: String) async throws { try await postNoContent("auth/device-sign-ins/\(id)/approve") }
+    func denyDeviceSignIn(id: String) async throws { try await postNoContent("auth/device-sign-ins/\(id)/deny") }
     func me() async throws -> User { try await get("me") }
     /// Which optional areas (Live TV, Recordings, Shared libraries, Library
     /// channels) are switched on. Any signed-in user may read it.

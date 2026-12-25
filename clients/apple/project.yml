@@ -96,7 +96,7 @@ targets:
         # Without this iOS silently refuses connections to 192.168.x.x —
         # a functional bug, not paperwork.
         NSLocalNetworkUsageDescription: "Cinema connects to your media server on your local network."
-        NSCameraUsageDescription: "Cinema scans QR codes to connect to your media server, pair a remote, or import a sharing invitation."
+        NSCameraUsageDescription: "Cinema scans QR codes to connect to your media server, sign in another device, pair a remote, or import a sharing invitation."
         # Browsing is also the permission preflight: it makes iOS ask before a
         # login request can race the system sheet. The value must match the
         # service plurxd publishes through DNS-SD.

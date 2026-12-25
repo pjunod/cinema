@@ -1931,6 +1931,45 @@ struct PlaybackSessionStatus: Codable {
     var sentStream: SentStream?
 }
 
+// MARK: - Sign in with another device (docs/features/DEVICE-SIGN-IN.md)
+
+struct DeviceSignInStartRequest: Codable {
+    let device: String
+}
+
+struct DeviceSignInStart: Codable {
+    let id: String
+    let code: String
+    /// Stays on this device: it alone redeems the approval.
+    let secret: String
+    let expiresIn: Int
+    let interval: Int
+}
+
+struct DeviceSignInPollRequest: Codable {
+    let secret: String
+}
+
+struct DeviceSignInPoll: Codable {
+    /// `pending`, `scanned`, `approved`, `denied` or `expired`.
+    let status: String
+    var expiresIn: Int?
+    var token: String?
+    var user: User?
+}
+
+struct DeviceSignInClaimRequest: Codable {
+    let code: String
+}
+
+struct DeviceSignInClaim: Codable, Equatable {
+    let id: String
+    var device: String?
+    var address: String?
+    let sameNetwork: Bool
+    let expiresIn: Int
+}
+
 // MARK: - Request bodies
 
 struct LoginRequest: Codable {

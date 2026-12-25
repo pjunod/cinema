@@ -474,6 +474,65 @@ final class AuthSessionSafetyTests: XCTestCase {
         }
     }
 
+    private let deviceStart = #"{"id":"request-1","code":"K7QM-2XRD","secret":"poll-secret","expires_in":300,"interval":2}"#
+
+    func testAnApprovedDeviceSignInIsAdoptedLikeAPasswordSignIn() async throws {
+        AuthSessionHTTP.configure([
+            "/api/v1/server": .http(200, server),
+            "/api/v1/auth/device-sign-ins": .http(201, deviceStart),
+            "/api/v1/auth/device-sign-ins/request-1/poll":
+                .http(200, #"{"status":"approved","token":"device-bearer","user":{"id":7,"username":"viewer"}}"#)
+        ])
+        try await withModel { model, settings, vault, _, _ in
+            await model.connect("https://saved.invalid")
+            let controller = DeviceSignInController(sleep: { _ in })
+            await controller.run(model: model)
+            XCTAssertEqual(model.phase, .ready)
+            XCTAssertFalse(model.busy)
+            XCTAssertEqual(model.username, "viewer")
+            XCTAssertEqual(settings.userId, 7)
+            XCTAssertEqual(vault.value, "device-bearer")
+            XCTAssertEqual(Session.shared.credentials.token, "device-bearer")
+            let unauthenticated = AuthSessionHTTP.requests.filter { $0.url?.path.hasPrefix("/api/v1/auth/device-sign-ins") == true }
+            XCTAssertEqual(unauthenticated.count, 2)
+            XCTAssertTrue(unauthenticated.allSatisfy { $0.value(forHTTPHeaderField: "Authorization") == nil })
+        }
+    }
+
+    func testAServerWithoutDeviceSignInLeavesThePasswordForm() async throws {
+        AuthSessionHTTP.configure([
+            "/api/v1/server": .http(200, server),
+            "/api/v1/auth/device-sign-ins": .http(404, "{}")
+        ])
+        try await withModel { model, _, vault, _, _ in
+            await model.connect("https://saved.invalid")
+            let controller = DeviceSignInController(sleep: { _ in })
+            await controller.run(model: model)
+            XCTAssertEqual(controller.state, .hidden)
+            XCTAssertEqual(model.phase, .needLogin)
+            XCTAssertNil(model.authError)
+            XCTAssertNil(vault.value)
+        }
+    }
+
+    func testADeclinedDeviceSignInStopsUntilANewCodeIsAsked() async throws {
+        AuthSessionHTTP.configure([
+            "/api/v1/server": .http(200, server),
+            "/api/v1/auth/device-sign-ins": .http(201, deviceStart),
+            "/api/v1/auth/device-sign-ins/request-1/poll": .http(200, #"{"status":"denied"}"#)
+        ])
+        try await withModel { model, _, vault, _, _ in
+            await model.connect("https://saved.invalid")
+            let controller = DeviceSignInController(sleep: { _ in })
+            await controller.run(model: model)
+            await controller.run(model: model)
+            XCTAssertEqual(controller.state, .denied)
+            XCTAssertEqual(requestCount("/api/v1/auth/device-sign-ins"), 1)
+            XCTAssertEqual(model.phase, .needLogin)
+            XCTAssertNil(vault.value)
+        }
+    }
+
     func testChangeServerWinsAgainstLateConnectSuccess() async throws {
         let entered = expectation(description: "candidate identity request pending")
         AuthSessionHTTP.configure(["/api/v1/server": .held], entered: { entered.fulfill() })

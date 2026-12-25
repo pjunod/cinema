@@ -501,6 +501,9 @@ struct SettingsView: View {
                 LabeledContent("Server", value: serverSettingsLabel(name: model.serverName, hostname: model.serverHostname) ?? model.origin)
                 Button("Change server") { model.changeServer() }
                     .focused($focusedEntry, equals: .account)
+                #if os(iOS)
+                DeviceSignInApprovalRow()
+                #endif
                 Button("Sign out", role: .destructive) {
                     if DiagnosticReportModel.shared.hasPendingUnsubmitted { diagnosticSignOutConfirmation = true; return }
                     #if os(iOS)
