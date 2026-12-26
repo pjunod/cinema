@@ -122,11 +122,9 @@ jobs:
       cluster_auth: ${{ steps.scope.outputs.cluster_auth }}
       docs_only: ${{ steps.scope.outputs.docs_only }}
       qualification: ${{ steps.scope.outputs.qualification }}
-      execution_mode: ${{ steps.execution_mode.outputs.mode }}
-      store_shard_timeout: ${{ steps.execution_mode.outputs.store_shard_timeout }}
       measure_coverage: ${{ steps.coverage.outputs.measure }}
-      rust_matrix: ${{ steps.execution_mode.outputs.rust_matrix }}
-      rust_partitions: ${{ steps.execution_mode.outputs.rust_partitions }}
+      rust_matrix: ${{ steps.rust_matrix.outputs.rust_matrix }}
+      rust_partitions: ${{ steps.rust_matrix.outputs.rust_partitions }}
       promotion_binding: ${{ steps.promotion.outputs.promotion_binding }}
       promotion_pr: ${{ steps.promotion.outputs.promotion_pr }}
       promotion_base_sha: ${{ steps.promotion.outputs.promotion_base_sha }}
@@ -236,10 +234,9 @@ jobs:
             exit 1
           fi
           echo 'measure=true' >> "$GITHUB_OUTPUT"
-      - name: Resolve the fail-safe execution rollout mode
-        id: execution_mode
+      - name: Select the Rust partitions for this kind of run
+        id: rust_matrix
         env:
-          REQUESTED_MODE: ${{ vars.CI_EXECUTION_MODE || 'legacy' }}
           PROMOTION_BINDING: ${{ steps.promotion.outputs.promotion_binding }}
           PREDECESSOR_RUN: ${{ inputs.predecessor_run }}
           MEASURE_COVERAGE: ${{ steps.coverage.outputs.measure }}
@@ -247,7 +244,7 @@ jobs:
           OFFICIAL_IMAGE: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.promotion_pr == '' && inputs.promotion_head_sha == '' && inputs.promotion_base_sha == '' && steps.scope.outputs.qualification != 'true' }}
         run: |
           set -euo pipefail
-          mode="$(scripts/ci-execution-mode resolve "$REQUESTED_MODE")"
+          mode=source-gate
           if [ "$OFFICIAL_IMAGE" = true ]; then
             mode=official-image
           elif [ -z "$PREDECESSOR_RUN" ] && [ -n "$PROMOTION_BINDING" ]; then
@@ -256,13 +253,6 @@ jobs:
               mode=promotion
             fi
           fi
-          # Export the deadline explicitly. Forgejo coerces &&/|| fallbacks
-          # to booleans instead of preserving their numeric values.
-          case "$mode" in
-            official-image|promotion) echo "store_shard_timeout=175" >> "$GITHUB_OUTPUT" ;;
-            *) echo "store_shard_timeout=40" >> "$GITHUB_OUTPUT" ;;
-          esac
-          echo "mode=$mode" >> "$GITHUB_OUTPUT"
           # The complete workspace suite exceeds the runners' 180-minute cap
           # as one job (runs 13264, 13333 and 13361), so uninstrumented
           # official images and PR-bound promotion qualifications use the
@@ -405,7 +395,6 @@ jobs:
           RETAIN_OPERATIONS_UNITS: ${{ needs.scope.outputs.retain_operations_units }}
           RETAIN_WEB_PREFLIGHT: ${{ needs.scope.outputs.retain_web_preflight }}
           PLURX_PREDECESSOR_RUN: ${{ inputs.predecessor_run }}
-          PLURX_CONTINUATION_STORE_MODE: ${{ needs.scope.outputs.execution_mode }}
         run: |
           if [ -n "$PLURX_PREDECESSOR_RUN" ]; then
             python3 -m validation.source_gate_repair prepare
@@ -838,103 +827,20 @@ jobs:
         if: always()
         run: python3 scripts/ci-cargo-jobs --report
 
-  cluster_store_legacy:
-    name: replicated Store contracts (legacy)
-    needs: [scope, preflight]
-    if: >-
-      github.server_url != 'https://github.com' && (
-      needs.scope.outputs.cluster_auth == 'true' &&
-      needs.scope.outputs.execution_mode != 'accelerated' &&
-      needs.scope.outputs.execution_mode != 'official-image' &&
-      needs.scope.outputs.execution_mode != 'promotion' &&
-      needs.preflight.outputs.store_retained != 'true' )
-    runs-on: [ci-nonvoter-store]
-    timeout-minutes: 150
-    steps:
-      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-      - uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
-      - id: cargo-cache
-        uses: ./.github/actions/cargo-cache
-        with:
-          lane: cluster-store-legacy
-      - name: Run replicated Store contracts
-        id: store_contracts
-        continue-on-error: true
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p target/validation
-          echo "command=make cluster-store-check" >> "$GITHUB_OUTPUT"
-          # The fixtures' databases stay in this job's workspace, never the host's
-          # /tmp: a cancel kills the tests before they can clean up.
-          python3 -m validation.job_scratch run -- make cluster-store-check 2>&1 | tee target/validation/cluster-store.log
-      - name: Record the Store lane result
-        if: always()
-        env:
-          LANE_RESULT: ${{ steps.store_contracts.outcome }}
-          LANE_COMMAND: ${{ steps.store_contracts.outputs.command }}
-        run: >-
-          python3 -m validation.ci_lane_receipt
-          --output target/validation/cluster-store-receipt.json
-          --log target/validation/cluster-store.log
-          --lane cluster-store-legacy
-          --result "$LANE_RESULT"
-          --command "$LANE_COMMAND"
-      - name: Retain the Store lane log and receipt
-        if: always()
-        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
-        with:
-          name: cluster-store-legacy-contracts
-          path: |
-            target/validation/cluster-store.log
-            target/validation/cluster-store-receipt.json
-          if-no-files-found: error
-          retention-days: 14
-      - name: Enforce persistent Cargo bounds
-        if: always() && steps.cargo-cache.outputs.local == 'true'
-        uses: ./.github/actions/cargo-cache-finalize
-        with:
-          cache-root: ${{ steps.cargo-cache.outputs.cache-root }}
-          budget-gb: ${{ steps.cargo-cache.outputs.budget-gb }}
-          last-used: ${{ steps.cargo-cache.outputs.last-used }}
-      - name: Propagate the Store contract result
-        if: always() && steps.store_contracts.outcome != 'success'
-        run: exit 1
-
-  # Run 9461 hit this Store carrier's three-hour outer deadline. A native
-  # promotion requires the full Store inventory and the separate lineage test.
+  # The one replicated Store graph, for every dispatch: the full Store inventory
+  # in shards, and the schema-lineage test. The serial job it replaced last
+  # finished on 2026-11-25, with 499 tests in 118 minutes; every later run that
+  # nobody cancelled hit its deadline.
   cluster_store_shards:
     name: required replicated Store shard graph
     needs: [scope, structure]
     if: >-
       github.server_url != 'https://github.com' && (
       needs.scope.outputs.cluster_auth == 'true' &&
-      (needs.scope.outputs.execution_mode == 'accelerated' ||
-       needs.scope.outputs.execution_mode == 'official-image' ||
-       needs.scope.outputs.execution_mode == 'promotion') )
+      inputs.predecessor_run == '' )
     uses: ./.forgejo/workflows/store-shards.yml
     with:
-      execution-mode: ${{ needs.scope.outputs.execution_mode }}
       measure-coverage: ${{ needs.scope.outputs.measure_coverage == 'true' }}
-      shard-timeout-minutes: ${{ fromJSON(needs.scope.outputs.store_shard_timeout) }}
-    secrets:
-      CI_REGISTRY_PULL_TOKEN: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
-
-  # Shadow evidence is deliberately absent from every required job's `needs`
-  # graph. An offline experimental runner can leave this call queued without
-  # delaying the legacy Store verdict or Main promotion gate.
-  cluster_store_shadow:
-    name: non-blocking replicated Store shard shadow
-    needs: [scope, structure]
-    if: >-
-      github.server_url != 'https://github.com' && (
-      needs.scope.outputs.cluster_auth == 'true' &&
-      needs.scope.outputs.execution_mode == 'shadow' )
-    uses: ./.forgejo/workflows/store-shards.yml
-    with:
-      execution-mode: shadow
     secrets:
       CI_REGISTRY_PULL_TOKEN: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
 
@@ -943,7 +849,6 @@ jobs:
     needs:
       - scope
       - preflight
-      - cluster_store_legacy
       - cluster_store_shards
     if: github.server_url != 'https://github.com' && (always() && needs.scope.outputs.cluster_auth == 'true' && needs.preflight.outputs.store_retained != 'true')
     runs-on: [ci-fleet-plurx-light-v1]
@@ -958,43 +863,19 @@ jobs:
         shell: bash
     timeout-minutes: 10
     steps:
-      - name: Select the required Store graph
+      - name: Require the complete Store graph
         env:
-          EXECUTION_MODE: ${{ needs.scope.outputs.execution_mode }}
-          LEGACY_RESULT: ${{ needs.cluster_store_legacy.result }}
           SHARD_RESULT: ${{ needs.cluster_store_shards.result }}
-          OFFICIAL_VERIFIED: ${{ needs.cluster_store_shards.outputs.official_verified }}
+          VERIFIED: ${{ needs.cluster_store_shards.outputs.verified }}
           TESTED_SHA: ${{ needs.cluster_store_shards.outputs.tested_sha }}
         run: |
           set -e
-          printf 'Store verdict: mode=%s legacy=%s shards=%s\n' "$EXECUTION_MODE" "$LEGACY_RESULT" "$SHARD_RESULT"
-          case "$EXECUTION_MODE" in
-            legacy|shadow)
-              test "$LEGACY_RESULT" = success
-              # Forgejo reports an unused reusable workflow as success when
-              # all its inner jobs are skipped. Only the non-selected graph
-              # may use either neutral status; the required lane stays strict.
-              case "$SHARD_RESULT" in
-                skipped|success) ;;
-                *) exit 1 ;;
-              esac
-              if [ "$EXECUTION_MODE" = shadow ]; then
-                echo "Store shadow evidence is intentionally outside this gate"
-              fi
-              ;;
-            accelerated|official-image|promotion)
-              test "$LEGACY_RESULT" = skipped
-              test "$SHARD_RESULT" = success
-              if [ "$EXECUTION_MODE" != accelerated ]; then
-                test "$OFFICIAL_VERIFIED" = true
-                test "$TESTED_SHA" = "$GITHUB_SHA"
-              fi
-              ;;
-            *)
-              echo "::error::Unknown resolved execution mode: $EXECUTION_MODE"
-              exit 1
-              ;;
-          esac
+          printf 'Store verdict: shards=%s verified=%s\n' "$SHARD_RESULT" "$VERIFIED"
+          test "$SHARD_RESULT" = success
+          # Forgejo reports a reusable workflow as success when all its inner
+          # jobs are skipped, so the result alone does not prove a test ran.
+          test "$VERIFIED" = true
+          test "$TESTED_SHA" = "$GITHUB_SHA"
       - name: Restore persistent runner workspace ownership
         if: always()
         run: |

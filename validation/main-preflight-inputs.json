@@ -3263,7 +3263,6 @@
         "scripts/ci-cache-prune",
         "scripts/ci-cargo-cache-prepare",
         "scripts/ci-cargo-cache-refresh",
-        "scripts/ci-execution-mode",
         "scripts/ci-runner-cache-audit",
         "scripts/playback-lab",
         "scripts/playwright-node",
@@ -4160,18 +4159,11 @@
       "reason": "Reads the listed repository files; invoked scripts are bound only when loaded/executed, not when their names occur in asserted text."
     },
     {
-      "id_prefix": "operations:test_contracts.OperationsContractCase.test_store_shards_are_dynamic_disjoint_and_roll_out_behind_one_verdict",
+      "id_prefix": "operations:test_contracts.OperationsContractCase.test_store_shards_are_dynamic_disjoint_and_stand_behind_one_verdict",
       "inputs": [
         ".forgejo/workflows/ci.yml",
         ".forgejo/workflows/store-shards.yml",
         "docker/Dockerfile.store-shard"
-      ],
-      "reason": "Reads the listed repository files; invoked scripts are bound only when loaded/executed, not when their names occur in asserted text."
-    },
-    {
-      "id_prefix": "operations:test_contracts.OperationsContractCase.test_store_sharding_keeps_a_weekly_complete_unsharded_backstop",
-      "inputs": [
-        ".forgejo/workflows/cluster-store-backstop.yml"
       ],
       "reason": "Reads the listed repository files; invoked scripts are bound only when loaded/executed, not when their names occur in asserted text."
     },
@@ -4306,7 +4298,6 @@
     {
       "id_prefix": "operations:test_contracts.OperationsContractCase.test_every_actions_job_has_an_explicit_timeout",
       "inputs": [
-        ".forgejo/workflows/cluster-store-backstop.yml",
         ".forgejo/workflows/ci.yml",
         ".forgejo/workflows/effort-ci.yml",
         ".forgejo/workflows/lint.yml",

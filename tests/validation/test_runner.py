@@ -449,7 +449,6 @@ class CatalogCase(unittest.TestCase):
             "crates/plurxd-version/build_support/source_date.rs",
             "scripts/build-static-ffprobe",
             "scripts/ci-buildkit-prune",
-            "scripts/ci-execution-mode",
             "scripts/rust-toolchain-image",
             ".forgejo/workflows/rust-toolchain-image.yml",
             "vendor/hiqlite/Cargo.toml",
