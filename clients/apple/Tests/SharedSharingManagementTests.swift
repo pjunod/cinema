@@ -152,6 +152,10 @@ final class SharedSharingManagementTests: XCTestCase {
         tries = 0
         let never = await QRCodeScannerStart.run(attempts: 5, pause: .zero) { tries += 1; throw Busy() }
         XCTAssertFalse(never); XCTAssertEqual(tries, 5)
+        var restarts = QRCodeScannerStart.Restarts()
+        XCTAssertEqual((0..<5).filter { _ in restarts.allow() }.count, 3)
+        var ended = QRCodeScannerStart.Restarts(); ended.stopped = true
+        XCTAssertFalse(ended.allow())
     }
     #endif
     func testInvitationQRRejectsUnrelatedOrAmbiguousImagesAndOversizedPayloads() throws {

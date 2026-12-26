@@ -330,7 +330,8 @@ struct QRCodeScannerView: UIViewControllerRepresentable {
         )
         scanner.delegate = context.coordinator
         let controller = QRCodeScannerController(scanner: scanner)
-        context.coordinator.unavailable = { [weak controller] in controller?.start() }
+        context.coordinator.unavailable = { [weak controller] in controller?.restart() }
+        context.coordinator.stop = { [weak controller] in controller?.stop() }
         return controller
     }
 
@@ -343,6 +344,7 @@ struct QRCodeScannerView: UIViewControllerRepresentable {
     final class Coordinator: NSObject, DataScannerViewControllerDelegate {
         let onScanned: (String) -> Void
         var unavailable: () -> Void = {}
+        var stop: () -> Void = {}
         private var finished = false
 
         init(onScanned: @escaping (String) -> Void) {
@@ -355,14 +357,14 @@ struct QRCodeScannerView: UIViewControllerRepresentable {
             allItems: [RecognizedItem]
         ) {
             guard let item = addedItems.first else { return }
-            finish(item, using: dataScanner)
+            finish(item)
         }
 
         func dataScanner(
             _ dataScanner: DataScannerViewController,
             didTapOn item: RecognizedItem
         ) {
-            finish(item, using: dataScanner)
+            finish(item)
         }
 
         func dataScanner(
@@ -373,14 +375,13 @@ struct QRCodeScannerView: UIViewControllerRepresentable {
         }
 
         private func finish(
-            _ item: RecognizedItem,
-            using dataScanner: DataScannerViewController
+            _ item: RecognizedItem
         ) {
             guard !finished,
                   case .barcode(let barcode) = item,
                   let payload = barcode.payloadStringValue else { return }
             finished = true
-            dataScanner.stopScanning()
+            stop()
             onScanned(payload)
         }
     }
@@ -392,6 +393,7 @@ final class QRCodeScannerController: UIViewController {
     private let scanner: DataScannerViewController
     private let notice = UILabel()
     private var starting: Task<Void, Never>?
+    private var restarts = QRCodeScannerStart.Restarts()
 
     init(scanner: DataScannerViewController) {
         self.scanner = scanner
@@ -430,19 +432,31 @@ final class QRCodeScannerController: UIViewController {
         start()
     }
 
-    func start() {
-        starting?.cancel()
+    /// The camera stopped by itself. A start already under way covers it.
+    func restart() {
+        guard starting == nil else { return }
+        // It may still report that it is scanning, and a start would then do nothing.
+        scanner.stopScanning()
+        if restarts.allow() { start() } else { notice.isHidden = false }
+    }
+
+    private func start() {
+        guard starting == nil, !restarts.stopped else { return }
         starting = Task { [weak self] in
             let started = await QRCodeScannerStart.run {
                 guard let scanner = self?.scanner else { return true }
                 if !scanner.isScanning { try scanner.startScanning() }
                 return scanner.isScanning
             }
-            if !Task.isCancelled { self?.notice.isHidden = started }
+            guard !Task.isCancelled else { return }
+            self?.starting = nil
+            self?.notice.isHidden = started
         }
     }
 
+    /// For good: a retry still waiting must not turn the camera on again after a scan or a dismissal.
     func stop() {
+        restarts.stopped = true
         starting?.cancel()
         scanner.stopScanning()
     }
@@ -450,6 +464,17 @@ final class QRCodeScannerController: UIViewController {
 
 @MainActor
 enum QRCodeScannerStart {
+    /// How often a camera that keeps stopping is started again before the scanner says so.
+    struct Restarts {
+        var stopped = false
+        private var left = 3
+        mutating func allow() -> Bool {
+            guard !stopped, left > 0 else { return false }
+            left -= 1
+            return true
+        }
+    }
+
     /// Whether the camera started within `attempts` tries, about four seconds with the defaults.
     static func run(attempts: Int = 16, pause: Duration = .milliseconds(250),
                     start: () throws -> Bool) async -> Bool {
