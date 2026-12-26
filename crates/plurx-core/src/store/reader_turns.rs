@@ -156,7 +156,7 @@ BEGIN"#,
 );
 
 /// The SQLite schema version whose migration creates the objects.
-pub const SQLITE_INTRODUCED_SCHEMA: i64 = 178;
+pub const SQLITE_INTRODUCED_SCHEMA: i64 = 179;
 
 pub(crate) const SHAPE_SQL: &str = "SELECT name,sql FROM sqlite_master WHERE name GLOB 'reader_turn_*' AND sql IS NOT NULL ORDER BY name";
 

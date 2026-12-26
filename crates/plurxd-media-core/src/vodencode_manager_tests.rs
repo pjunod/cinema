@@ -5275,6 +5275,115 @@ async fn create_local_vod(
     .map(|creation| creation.info)
 }
 
+/// A fresh start reads a soundtrack's packets only while it can still finish
+/// in time. The stopped read ends as a timeout, with its child reaped and its
+/// source input joined, and one on course returns the same document as ever.
+#[tokio::test]
+async fn a_soundtrack_read_that_cannot_finish_in_time_is_stopped_early() {
+    use crate::ffmpeg::{
+        held_source_audio_packets, held_source_audio_packets_in_time, HeldPacketProbeError,
+    };
+    use plurx_core::store::SqliteStore;
+
+    const MAX_BYTES: usize = 256 * 1024 * 1024;
+    let base = crate::test_tempdir().expect("long soundtrack fixture");
+    let run = |args: &[&str], output: &std::path::Path| {
+        let made = std::process::Command::new(crate::ffmpeg::ffmpeg_bin())
+            .args(["-v", "error", "-nostdin", "-y"])
+            .args(args)
+            .arg(output)
+            .output()
+            .expect("long soundtrack fixture");
+        assert!(
+            made.status.success(),
+            "{}",
+            String::from_utf8_lossy(&made.stderr)
+        );
+    };
+    let short = base.path().join("short.mka");
+    let tone = "sine=frequency=440:sample_rate=48000:duration=60";
+    run(
+        &["-f", "lavfi", "-i", tone, "-c:a", "aac", "-b:a", "32k"],
+        &short,
+    );
+    // Two hours of packets, copied in a moment: long enough that reading
+    // them all takes well over the time a pace needs to settle.
+    let source = base.path().join("long.mka");
+    let short = short.to_str().expect("path");
+    run(
+        &["-stream_loop", "119", "-i", short, "-c", "copy"],
+        &source,
+    );
+    let probe = plurx_core::scan::probe::probe(&source)
+        .await
+        .expect("real source probe");
+    let metadata = std::fs::metadata(&source).expect("source metadata");
+    let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
+    let path = source.to_str().expect("path");
+    let file_id = seed_file_with_probe_at(&store, path, probe.clone()).await;
+    let item = store.get_file(file_id).await.expect("file").expect("seeded");
+    let mtime = crate::fragment_index_cluster::source_stamp(&metadata).mtime;
+    store
+        .upsert_file(item.item_id, path, metadata.len() as i64, mtime, &probe)
+        .await
+        .expect("attested source metadata");
+    let file = store.get_file(file_id).await.expect("file").expect("file");
+    let identity = crate::source_custody::SourceIdentity {
+        node_id: "timely-packet-read".into(),
+        boot_id: uuid::Uuid::new_v4(),
+    };
+    // Rolling, so the whole read is not paced: at this bitrate the transfer
+    // class would hand out two mebibytes every five seconds.
+    let request = || {
+        identity.request(
+            Arc::clone(&store),
+            &file,
+            "timely-packet-read",
+            uuid::Uuid::new_v4(),
+            plurx_core::store::background_jobs_resources::ForegroundSourcePolicy::Rolling,
+        )
+    };
+    let held = std::fs::File::open(&source).expect("held soundtrack");
+    let window = Duration::from_secs(60);
+
+    // Through the server's own source input, and straight from the handle.
+    for input in [true, false] {
+        let scope = || input.then(&request);
+        let whole = crate::source_custody::with_request(
+            scope(),
+            held_source_audio_packets(&held, 0, window, MAX_BYTES as u64),
+        )
+        .await
+        .expect("whole census");
+        let packets = whole.iter().filter(|byte| **byte == b'{').count() as u64 - 1;
+        assert!(packets > 300_000, "{packets} packets");
+        let timely = crate::source_custody::with_request(
+            scope(),
+            held_source_audio_packets_in_time(&held, 0, window, MAX_BYTES, packets),
+        )
+        .await
+        .expect("a read on course is kept");
+        assert!(timely == whole, "the kept document is the whole one");
+
+        let started = std::time::Instant::now();
+        let stopped = crate::source_custody::with_request(
+            scope(),
+            held_source_audio_packets_in_time(&held, 0, window, MAX_BYTES, u64::MAX / 2),
+        )
+        .await;
+        assert!(
+            matches!(stopped, Err(HeldPacketProbeError::Timeout)),
+            "input {input}: {:?}",
+            stopped.map(|bytes| bytes.len())
+        );
+        assert!(
+            started.elapsed() < window / 4,
+            "input {input}: stopped after {:?}",
+            started.elapsed()
+        );
+    }
+}
+
 /// A split copy admits only what its family can serve: an AVC copy with two
 /// or three soundtracks prepares one shared AAC soundtrack per stream, in
 /// source order. Every other request keeps the muxed copy (no soundtracks).

@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
-"""Build or verify the pinned, relocatable CPU subtitle recognizer.
+"""Build or verify the pinned, relocatable subtitle recognizer.
 
 Build: --output NEW_DIRECTORY [--source-archive PINNED_TARBALL] [--jobs N].
-Verify: --verify PACKAGE_DIRECTORY. Packages carry baseline whisper-cli, an
-optional pinned static x86 AVX2 executable, subtitle-engine.json, licenses and
-the shared production self-test fixture.
+Verify: --verify PACKAGE_DIRECTORY. Packages carry the portable CPU
+whisper-cli, the pinned variants of their platform beside it (an x86 AVX2 CPU
+build, a GPU build such as Metal on macOS arm64), subtitle-engine.json,
+licenses and the shared production self-test fixture. The daemon proves each
+executable on the node it runs on before it uses it. Linux x86_64 packaging
+needs glslc, SPIRV-Headers and Vulkan-Headers 1.3.296 or newer for its Vulkan
+variant.
 No model is downloaded by this packaging recipe.
 """
 import argparse
@@ -15,6 +19,7 @@ from pathlib import Path
 import platform
 import re
 import shutil
+import struct
 import subprocess
 import tarfile
 import tempfile
@@ -38,7 +43,61 @@ def regular(path):
     return path
 
 
-def validate_runtime_dependencies(dependencies, system):
+def variant_pins(table, target):
+    """The pinned variants of one table that a platform's package may carry."""
+    if table == "cpu_variants":
+        return PIN[table] if target == "linux-x86_64" else {}
+    return {name: pin for name, pin in PIN[table].items() if pin["platform"] == target}
+
+
+VARIANT_TABLES = ["cpu_variants", "gpu_variants"]
+SYSTEM_LIBRARY_DIRECTORIES = ("/lib/", "/lib64/", "/usr/lib/", "/usr/lib64/")
+
+
+def recognizer_flags(facts):
+    """Device arguments of every recognizer run of one verified executable.
+
+    A CPU engine is told to stay off the GPU. A GPU engine names its device,
+    and its caller keeps the diagnostics that check_backend reads.
+    """
+    return {None: ["--no-gpu"], "metal": [], "vulkan": ["--device", "0"]}[facts.get("gpu_backend")]
+
+
+def check_backend(facts, diagnostics):
+    """Refuse a GPU engine run that did not initialise its declared backend.
+
+    whisper.cpp at this pin exits zero after computing on the CPU when it finds
+    no GPU or cannot start it, so only its own log can tell the two apart.
+    """
+    backend = facts.get("gpu_backend")
+    if backend is None:
+        return
+    # The device is named after the backend and its index, e.g. MTL0.
+    device = {"metal": rb"MTL(\d+)", "vulkan": rb"Vulkan(\d+)"}[backend]
+    lines = diagnostics.splitlines()
+    used, failed = [rb"whisper_backend_init_gpu: " + verb + rb" " + device + rb" backend"
+                    for verb in [rb"using", rb"failed to initialize"]]
+    proved = next((match for match in (re.fullmatch(used, line) for line in lines) if match), None)
+    if proved is None or any(re.fullmatch(failed, line) for line in lines) \
+            or (backend == "vulkan" and not vulkan_hardware(lines, proved.group(1))):
+        raise ValueError(f"recognizer did not initialize the {backend} backend")
+
+
+def vulkan_hardware(lines, index):
+    """Whether ggml described Vulkan device `index` as hardware.
+
+    A software rasteriser that is forced visible initialises like any other
+    device, so only its description tells.
+    """
+    if any(line.startswith(b"ggml_vulkan: Warning: Device type is CPU") for line in lines):
+        return False
+    prefix = b"ggml_vulkan: " + index + b" = "
+    names = [line[len(prefix):].split(b" | ")[0].lower() for line in lines if line.startswith(prefix)]
+    return bool(names) and not any(software in name for name in names
+                                   for software in [b"llvmpipe", b"lavapipe", b"swiftshader", b"softpipe"])
+
+
+def validate_runtime_dependencies(dependencies, system, system_libraries=None):
     if not isinstance(dependencies, list) or not 1 <= len(dependencies) <= 16:
         raise ValueError("subtitle engine runtime dependencies must be a bounded list")
     for dependency in dependencies:
@@ -50,10 +109,58 @@ def validate_runtime_dependencies(dependencies, system):
             qualified = dependency.startswith(("/usr/lib/", "/System/Library/"))
         else:
             name = dependency.split()[0]
-            qualified = (name in ["linux-vdso.so.1", "libstdc++.so.6", "libm.so.6", "libgcc_s.so.1", "libc.so.6"]
+            qualified = (name in ["linux-vdso.so.1", "libstdc++.so.6", "libm.so.6", "libgcc_s.so.1", "libc.so.6",
+                                  *(system_libraries or [])]
                          or name.startswith(("/lib/ld-linux-", "/lib64/ld-linux-")))
+            # The file the loader resolved, not only its name: the vdso alone
+            # is no file. A CPU engine (no library list) keeps the rules it
+            # was built under.
+            resolved = (dependency.rsplit("=>", 1)[-1].split() or [""])[0]
+            qualified = qualified and (
+                system_libraries is None or name == "linux-vdso.so.1"
+                or resolved.startswith(SYSTEM_LIBRARY_DIRECTORIES) and "/../" not in resolved)
         if not qualified:
             raise ValueError("subtitle engine depends on an unqualified system runtime library")
+
+
+def reject_search_path(binary):
+    """Refuse an ELF executable with its own library search path.
+
+    DT_RPATH or DT_RUNPATH could load something the recorded dependencies never
+    showed. Both Linux targets are 64-bit little-endian; a file that is not ELF
+    (the macOS engines) has no such entry to read here.
+    """
+    with binary.open("rb") as stream:
+        header = stream.read(64)
+        if header[:4] != b"\x7fELF":
+            return
+
+        def read(offset, length):
+            stream.seek(offset)
+            data = stream.read(length)
+            if len(data) != length:
+                raise ValueError("subtitle engine has an unreadable ELF structure")
+            return data
+
+        header = read(0, 64)
+        table, = struct.unpack_from("<Q", header, 32)
+        size, count = struct.unpack_from("<HH", header, 54)
+        if header[4:6] != b"\x02\x01" or size != 56 or count > 128:
+            raise ValueError("subtitle engine has an unreadable ELF structure")
+        for index in range(count):
+            segment = read(table + index * 56, 56)
+            if struct.unpack_from("<I", segment)[0] != 2:  # PT_DYNAMIC
+                continue
+            offset, = struct.unpack_from("<Q", segment, 8)
+            length, = struct.unpack_from("<Q", segment, 32)
+            if length > 64 * 1024:
+                raise ValueError("subtitle engine has an unreadable ELF structure")
+            entries = read(offset, length)
+            for tag, _ in struct.iter_unpack("<QQ", entries[:length - length % 16]):
+                if tag == 0:
+                    break
+                if tag in (15, 29):  # DT_RPATH, DT_RUNPATH
+                    raise ValueError("subtitle engine names its own library search path")
 
 
 def verify_executable(package, filename, facts):
@@ -62,40 +169,53 @@ def verify_executable(package, filename, facts):
         raise ValueError("subtitle engine is not executable")
     if type(facts.get("binary_bytes")) is not int or facts["binary_bytes"] <= 0 or binary.stat().st_size != facts["binary_bytes"] or digest(binary) != facts.get("binary_sha256"):
         raise ValueError("subtitle engine binary digest/length mismatch")
+    if "gpu_backend" in facts:
+        reject_search_path(binary)
 
 
 def verify(package):
     if package.is_symlink() or not package.is_dir():
         raise ValueError("engine package must be a real directory")
     manifest = json.loads(regular(package / "subtitle-engine.json").read_text())
-    for key in ["version", "adapter_contract", "source_commit", "source_archive_sha256", "build_options"]:
+    for key in ["version", "adapter_contract", "source_commit", "source_archive_sha256"]:
         if manifest.get(key) != PIN[key]:
             raise ValueError(f"unqualified subtitle engine {key}")
     target = manifest.get("platform")
     if target not in ["linux-arm64", "linux-aarch64", "linux-x86_64", "macos-arm64"]:
         raise ValueError("unqualified subtitle engine platform")
+    # The primary executable is always the portable CPU build.
+    if manifest.get("build_options") != PIN["build_options"]:
+        raise ValueError("unqualified subtitle engine build_options")
+    if "gpu_backend" in manifest:
+        raise ValueError("unqualified subtitle engine gpu_backend")
     system = "Darwin" if target.startswith("macos-") else "Linux"
-    variants = manifest.get("cpu_variants", {})
-    if not isinstance(variants, dict) or not set(variants) <= set(PIN["cpu_variants"]):
-        raise ValueError("unqualified subtitle engine CPU variants")
-    if variants and target != "linux-x86_64":
-        raise ValueError("subtitle engine CPU variant requires x86_64")
     expected = {"whisper-cli", "subtitle-engine.json", "self-test.wav", "whisper.cpp.LICENSE.txt", "whisper-models.LICENSE.txt"}
-    for name, facts in variants.items():
-        pin = PIN["cpu_variants"][name]
-        if not isinstance(facts, dict) or set(facts) != set(pin) | {"binary_sha256", "binary_bytes", "runtime_dependencies"}:
-            raise ValueError("unqualified subtitle engine CPU variant fields")
-        if any(facts.get(key) != value for key, value in pin.items()):
-            raise ValueError("unqualified subtitle engine CPU variant identity")
-        validate_runtime_dependencies(facts["runtime_dependencies"], system)
-        expected.add(pin["filename"])
+    carried = []
+    for table in VARIANT_TABLES:
+        kind = table.split("_")[0].upper()
+        variants = manifest.get(table, {})
+        pins = variant_pins(table, target)
+        if not isinstance(variants, dict) or not set(variants) <= set(PIN[table]):
+            raise ValueError(f"unqualified subtitle engine {kind} variants")
+        if not set(variants) <= set(pins):
+            raise ValueError(f"subtitle engine {kind} variant is not for this platform")
+        for name, facts in variants.items():
+            pin = pins[name]
+            if not isinstance(facts, dict) or set(facts) != set(pin) | {"binary_sha256", "binary_bytes", "runtime_dependencies"}:
+                raise ValueError(f"unqualified subtitle engine {kind} variant fields")
+            if any(facts.get(key) != value for key, value in pin.items()):
+                raise ValueError(f"unqualified subtitle engine {kind} variant identity")
+            validate_runtime_dependencies(facts["runtime_dependencies"], system,
+                                          pin.get("system_libraries", []) if table == "gpu_variants" else None)
+            expected.add(pin["filename"])
+            carried.append((pin["filename"], facts))
     if {item.name for item in package.iterdir()} != expected:
         raise ValueError("engine package contains missing or unexpected files")
     verify_executable(package, "whisper-cli", manifest)
     if "runtime_dependencies" in manifest:
         validate_runtime_dependencies(manifest["runtime_dependencies"], system)
-    for name, facts in variants.items():
-        verify_executable(package, PIN["cpu_variants"][name]["filename"], facts)
+    for filename, facts in carried:
+        verify_executable(package, filename, facts)
     for name, fact in manifest.get("companions", {}).items():
         if name not in ["self-test.wav", "whisper.cpp.LICENSE.txt", "whisper-models.LICENSE.txt"]:
             raise ValueError("unexpected engine companion")
@@ -126,7 +246,7 @@ def run(argv, **kwargs):
     return subprocess.run(argv, check=True, timeout=600, **kwargs)
 
 
-def loader_dependencies(binary):
+def loader_dependencies(binary, system_libraries=None):
     system = platform.system()
     command = ["/usr/bin/otool", "-L", str(binary)] if system == "Darwin" else ["ldd", str(binary)]
     result = run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -135,7 +255,7 @@ def loader_dependencies(binary):
     lines = [line.strip() for line in result.stdout.splitlines()
              if line.strip() and (system != "Darwin" or line.startswith("\t"))]
     dependencies = [re.sub(r"\s+\(0x[0-9a-f]+\)", "", line) for line in lines]
-    validate_runtime_dependencies(dependencies, system)
+    validate_runtime_dependencies(dependencies, system, system_libraries)
     return dependencies
 
 
@@ -192,16 +312,19 @@ def build(output, archive=None, jobs=2, architecture=None):
         stage = work / "package"
         stage.mkdir()
         binary = stage / "whisper-cli"
+        target = ("macos" if system == "Darwin" else "linux") + "-" + machine
         compiler = build_executable(source, work / "build", binary, PIN["build_options"], machine, system, jobs, build_env)
-        variants = {}
-        if machine == "x86_64":
-            for name, pin in PIN["cpu_variants"].items():
+        tables = {}
+        for table in VARIANT_TABLES:
+            for name, pin in variant_pins(table, target).items():
                 variant = stage / pin["filename"]
                 build_executable(source, work / ("build-" + name), variant, pin["build_options"], machine, system, jobs, build_env)
-                # Never execute this instruction-specific binary on a builder
-                # that may lack AVX2 or be cross-building under Rosetta.
-                variants[name] = dict(pin, binary_sha256=digest(variant), binary_bytes=variant.stat().st_size,
-                                      runtime_dependencies=loader_dependencies(variant))
+                # Never execute a variant here: the builder may lack its
+                # instructions or its device, or be cross-building.
+                tables.setdefault(table, {})[name] = dict(
+                    pin, binary_sha256=digest(variant), binary_bytes=variant.stat().st_size,
+                    runtime_dependencies=loader_dependencies(
+                        variant, pin.get("system_libraries", []) if table == "gpu_variants" else None))
         # The archive's immutable source identity is authoritative; upstream
         # source-only builds report an unknown git hash in diagnostic output.
         observed = run([str(binary), "--version"], env={"LC_ALL": "C"}, stdout=subprocess.PIPE, text=True).stdout.strip()
@@ -212,16 +335,15 @@ def build(output, archive=None, jobs=2, architecture=None):
                                ("licenses/whisper-models.LICENSE.txt", "whisper-models.LICENSE.txt"),
                                ("crates/plurxd-media-core/src/subtitle_models/self-test.wav", "self-test.wav")]:
             shutil.copyfile(ROOT / relative, stage / name)
-        facts = {key: PIN[key] for key in ["version", "adapter_contract", "source_commit", "source_archive_sha256", "build_options"]}
-        facts.update(platform=("macos" if system == "Darwin" else "linux") + "-" + machine,
+        facts = {key: PIN[key] for key in ["version", "adapter_contract", "source_commit", "source_archive_sha256"]}
+        facts.update(build_options=PIN["build_options"], platform=target,
                      binary_sha256=digest(binary), binary_bytes=binary.stat().st_size,
                      runtime_dependencies=dependencies, release_observation=observed,
                      compiler=run([compiler, "--version"], stdout=subprocess.PIPE, text=True, env=build_env).stdout.splitlines()[0],
                      cmake=run(["cmake", "--version"], stdout=subprocess.PIPE, text=True).stdout.splitlines()[0],
                      companions={name: {"sha256": digest(stage / name), "bytes": (stage / name).stat().st_size}
                                  for name in ["self-test.wav", "whisper.cpp.LICENSE.txt", "whisper-models.LICENSE.txt"]})
-        if variants:
-            facts["cpu_variants"] = variants
+        facts.update(tables)
         (stage / "subtitle-engine.json").write_text(json.dumps(facts, indent=2, sort_keys=True) + "\n")
         verify(stage)
         stage.rename(output)

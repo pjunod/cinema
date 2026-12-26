@@ -3620,7 +3620,10 @@ assert.equal(context.ACT_TIMER, null);
                 "set -euo pipefail",
                 "mkdir -p target/validation",
                 'echo "command=make cluster-store-check" >> "$GITHUB_OUTPUT"',
-                "make cluster-store-check 2>&1 | tee target/validation/cluster-store.log",
+                "# The fixtures' databases stay in this job's workspace, never the host's",
+                "# /tmp: a cancel kills the tests before they can clean up.",
+                "python3 -m validation.job_scratch run -- make cluster-store-check 2>&1 "
+                "| tee target/validation/cluster-store.log",
             ],
         )
 
@@ -3656,16 +3659,18 @@ assert.equal(context.ACT_TIMER, null);
             [
                 "set -euo pipefail",
                 "mkdir -p target/validation",
+                "# The harness clusters stay in this job's workspace, never the host's",
+                "# /tmp: a cancel kills the harness before it can clean up.",
                 "{",
                 '  if [ "$RUN_CLUSTER_AUTH" = true ]; then',
                 "    make hiqlite-vendor-clippy",
-                "    make cluster-harness-check",
+                "    python3 -m validation.job_scratch run -- make cluster-harness-check",
                 "  fi",
                 '  if [ "$RUN_HIQLITE_SPIKE" = true ]; then',
                 "    cargo clippy --locked --manifest-path "
                 "tests/workspaces/hiqlite-m0/Cargo.toml \\",
                 "      --tests --no-deps -- -D warnings",
-                "    make hiqlite-spike",
+                "    python3 -m validation.job_scratch run -- make hiqlite-spike",
                 "  fi",
                 "} 2>&1 | tee target/validation/cluster-topology.log",
             ],
@@ -3759,8 +3764,14 @@ assert.equal(context.ACT_TIMER, null);
              "scripts/require-test-count python3 -m validation.coverage_profiles capture"),
             (backstop["cluster-store-backstop"], "Run the complete Store inventory without sharding",
              "make cluster-store-check"),
+            (ci["cluster_store_legacy"], "Run replicated Store contracts",
+             "make cluster-store-check 2>&1"),
+            (ci["cluster_topology"], "Run replicated topology contracts",
+             "make cluster-harness-check"),
+            (ci["cluster_topology"], "Run replicated topology contracts",
+             "make hiqlite-spike"),
         ):
-            with self.subTest(step=name):
+            with self.subTest(step=name, command=command):
                 step = workflow_step_blocks(job)[name]
                 lines = [line.strip() for line in workflow_step_literal(step, "run")
                          if not line.lstrip().startswith("#")]

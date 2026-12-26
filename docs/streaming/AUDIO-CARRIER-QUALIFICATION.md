@@ -1,7 +1,8 @@
 # Audio carrier qualification matrix
 
 **Status:** open. Qualified so far: encoded FLAC 7.1 and side 5.1 at 48 kHz on the
-muxed remux for AVPlayer on tvOS (receipt below, effort E-292F8E56AD). Only the
+muxed remux and its rolling copy fallback for AVPlayer on tvOS (receipts
+below, effort E-292F8E56AD). Only the
 tvOS build declares it, so no other player receives it.
 
 Effort E-7C1CCB6AAD, brief
@@ -93,7 +94,7 @@ MSE, mpv/libavformat (version).
 
 | Packager | Codec | Rendition | Why it matters | State |
 |---|---|---|---|---|
-| rolling copy pipe | flac, alac | muxed | lossless copy on rolling HLS (AC-2) | not run |
+| rolling copy pipe | flac, alac | muxed | lossless copy on rolling HLS (AC-2) | encoded FLAC 7.1 and 5.1(side) at 48 kHz qualified on AVPlayer tvOS 27 as the copy session's fallback (receipt below); copied FLAC, ALAC and other players not run |
 | rolling copy pipe | truehd, dts | muxed | copy on rolling HLS for passthrough receivers (AC-2) | not run |
 | split audio rendition | eac3 with JOC | audio-only | Atmos to the Hisense U7 and Sonos Arc (AC-7) | not run |
 | split audio rendition | flac | audio-only | lossless split (AC-2) | not run |
@@ -192,8 +193,40 @@ Effort E-292F8E56AD. Cells `(MuxedRemux, flac, 7.1, 48000)` and
 - **Not covered:** a listener check of the speaker order. FLAC and FFmpeg
   share the 7.1 channel order (FL FR FC LFE BL BR SL SR), and the decoded PCM
   is identical. The Arc has no discrete surrounds to confirm placement by ear.
-  Rolling HLS, the split audio rendition, other players, and FLAC above 8
+  The split audio rendition, other players, and FLAC above 8
   channels (impossible) remain unqualified.
+- **Result:** pass.
+
+### Receipt: encoded FLAC on the rolling copy fallback, AVPlayer tvOS (2026-12-26)
+
+Effort E-292F8E56AD. When the VOD path refuses a copy session, for example
+while a new film's HEVC preparation is queued, the session falls back to the
+rolling copy pipe. It keeps the audio answer planned for the muxed remux
+(`claim.muxed_copy_route()`), so a tvOS session gets FLAC there too. An object
+render becomes the FLAC bed. `LOSSLESS_ENCODE_CELLS` has no rolling entry, on
+purpose: `AudioRoute::RollingHls` also plans sessions that re-encode video
+through another muxer, and this receipt does not cover those.
+
+- **Player and route:** the same Apple TV 4K and HDMI route as above, on
+  tvOS 27.2.1 (24K157) as `devicectl` reports it; 32 output channels.
+- **Server:** plurxd at main 739a8a1a93, FFmpeg 9.1, the tvOS caps document
+  with its `lossless_encode_layouts`. Every session was refused by VOD and
+  answered `vod: false`.
+- **Sources:** 180 s of rotating tones with 1080p HEVC, as TrueHD 5.1(side) and
+  24-bit PCM 7.1.
+- **Bit-exact:** the segments served in the first 40 s decode to the source PCM
+  exactly, from the start of both films and from a 63 s start (picture origin
+  62.563 s, first audio sample 62.573 s). The 7.1 bed of a TrueHD Atmos excerpt
+  is exact to its last sample.
+- **Device:** TrueHD 5.1 from the start and from 63 s, and PCM 7.1 from the
+  start, played with `hvc1` 1920x1080 and `flac` at 6 or 8 channels. Each did
+  one exact seek, done in under 0.2 s. No stalls, dropped frames or errors. The
+  playlist is held until about 48 s of media exists, so playback began about
+  15 s after the request.
+- **Not covered:** the Atmos excerpt on the device (compared, not played there);
+  long play (each case ran about 14 s, seek included); sessions that re-encode
+  video (all three copied HEVC); takeover by another node; retained output;
+  ALAC; other players.
 - **Result:** pass.
 
 ### Receipt: object render 7.1.4 PCM on the muxed remux, AVPlayer tvOS (2026-12-18)
@@ -211,7 +244,8 @@ Effort E-292F8E56AD. Cell `(MuxedRemux, pcm_s24le, 7.1.4, 48000)` in
   `object_render_layouts: ["7.1.4"]`). The decision chose the object render on
   the muxed fMP4 VOD route. The session's first create was refused by the VOD
   path while the new file's HEVC preparation was queued; that fallback
-  (rolling copy) resolved E-AC-3 5.1, never the render, as designed.
+  (rolling copy) never carries the render. In this run it sent E-AC-3 5.1;
+  since #2639 it sends the FLAC bed (receipt above).
 - **Source:** a 28.5 s excerpt of a commercial TrueHD Atmos title (7.1 bed,
   12 decoded channels: one LFE bed and 11 dynamic objects), muxed with
   synthetic HEVC 1080p video. The excerpt is not committed.
@@ -241,8 +275,9 @@ Effort E-292F8E56AD. Cell `(MuxedRemux, pcm_s24le, 7.1.4, 48000)` in
   scratch) placed a 7.1.4 PCM top-left burst on the Arc's up-firing driver, so
   height channels survive the MAT link. The Arc has two up-firers and no
   discrete surrounds, so only height versus bed is audible.
-- **Not covered:** other players, 9.1.6, E-AC-3 JOC sources, rolling HLS and
-  split audio (the render is never planned there), a full-length film.
+- **Not covered:** other players, 9.1.6, E-AC-3 JOC sources, the rolling copy
+  (it sends the FLAC bed instead, receipt above) and split audio (the render is
+  never planned there), a full-length film.
 - **Result:** pass.
 
 ## 3. Receipt template

@@ -4012,6 +4012,10 @@ pub trait BackgroundJobStore: Send + Sync {
         &self,
         node_id: &str,
     ) -> Result<Vec<super::background_jobs_transcription::SubtitleModelReceipt>, StoreError>;
+    async fn subtitle_engine_receipts(
+        &self,
+        node_id: &str,
+    ) -> Result<Vec<super::background_jobs_transcription::SubtitleEngineReceipt>, StoreError>;
     async fn publish_transcription_job(
         &self,
         request: super::background_jobs_transcription::PublishTranscription,
@@ -5668,6 +5672,12 @@ LIMIT 1
         node_id: &str,
     ) -> Result<Vec<super::background_jobs_transcription::SubtitleModelReceipt>, StoreError> {
         super::background_jobs_transcription::model_receipts(self, node_id).await
+    }
+    async fn subtitle_engine_receipts(
+        &self,
+        node_id: &str,
+    ) -> Result<Vec<super::background_jobs_transcription::SubtitleEngineReceipt>, StoreError> {
+        super::background_jobs_transcription::engine_receipts(self, node_id).await
     }
     async fn publish_transcription_job(
         &self,

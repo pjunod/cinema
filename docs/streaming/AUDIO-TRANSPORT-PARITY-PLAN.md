@@ -45,7 +45,8 @@ or native FEL split drops the muxed claim (#2267 narrows this); a non-zero
 ### 2.2 The fallback is a fixed ladder
 
 After a refused copy `resolve_audio` encodes E-AC-3 (≤6 ch, 640k), else AC-3,
-else AAC. Encodes never exceed 6 channels and never stay lossless. No other
+else AAC. Encodes never exceed 6 channels and never stay lossless (before
+#2639; tvOS now gets FLAC beds). No other
 source track is considered, and no core is extracted (`truehd_core` and
 `dca_core` appear nowhere in the tree). A client that sends no sink claim
 keeps the legacy contract (`resolve_audio`, `audio.rs`): compatible copy and
