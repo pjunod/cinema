@@ -1,12 +1,7 @@
 package tv.plurx.app.diagnostics
 
 import com.sun.net.httpserver.HttpServer
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.test.StandardTestDispatcher
-import kotlinx.coroutines.test.resetMain
-import kotlinx.coroutines.test.setMain
 import kotlinx.serialization.json.*
 import okhttp3.EventListener
 import okhttp3.OkHttpClient
@@ -30,8 +25,8 @@ import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
 /** Real requests through each client that can start playback, answered by a
- * loopback server, read back from the recorder a report is made from. */
-@OptIn(ExperimentalCoroutinesApi::class)
+ * loopback server, read back from the recorder a report is made from. There is
+ * no Main dispatcher here: naming the default recorder must not need one. */
 class DiagnosticRequestTest {
     private lateinit var server: HttpServer
     private lateinit var client: OkHttpClient
@@ -41,8 +36,6 @@ class DiagnosticRequestTest {
     private val origin get() = "http://127.0.0.1:${server.address.port}"
 
     @Before fun setup() {
-        // DiagnosticRuntime owns a Main scope even when it is not initialized.
-        Dispatchers.setMain(StandardTestDispatcher())
         server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 1)
         server.createContext("/") { exchange ->
             exchange.requestBody.use { it.readBytes() }
@@ -60,7 +53,6 @@ class DiagnosticRequestTest {
         DiagnosticRequest.sink = DiagnosticRuntime::record
         server.stop(0); client.connectionPool.evictAll(); client.dispatcher.executorService.shutdown()
         Session.origin = saved.origin; Session.token = saved.token
-        Dispatchers.resetMain()
     }
     /** Recorded requests, each accepted by the validator every client shares. */
     private fun requests(): List<JsonObject> = recorder.freeze().events.filter { it.domain == "network" && it.kind == "request" }.map { event ->
