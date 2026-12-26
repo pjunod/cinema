@@ -24,6 +24,10 @@ pub(crate) struct Api {
     calls: Vec<String>,
     /// Refuse to end any share.
     keep_shares: bool,
+    /// Invites whose own address answers 400, listed or not.
+    broken: BTreeSet<String>,
+    /// What they answer instead of 400.
+    broken_with: Option<StatusCode>,
     /// How long a created share takes to be answered.
     share_delay: std::time::Duration,
     /// The login of the user who owns each key, when Tailscale tells.
@@ -69,21 +73,41 @@ async fn serve_api(api: Shared) -> String {
     ) -> std::result::Result<Json<Value>, StatusCode> {
         let mut api = api.lock().expect("api");
         api.calls.push(format!("get {id}"));
+        if api.broken.contains(&id) {
+            return Err(api.broken_with.unwrap_or(StatusCode::BAD_REQUEST));
+        }
         let known = api.invites.contains_key(&id);
         known
             .then(|| Json(json!({"id":id,"accepted":false})))
             .ok_or(StatusCode::NOT_FOUND)
     }
-    async fn revoke(State(api): State<Shared>, Route(id): Route<String>) -> StatusCode {
+    async fn invites(State(api): State<Shared>, Route(device): Route<String>) -> Json<Value> {
+        let mut api = api.lock().expect("api");
+        api.calls.push(format!("invites {device}"));
+        let rows = api.invites.iter().filter(|(_, on)| **on == device);
+        Json(
+            rows.map(|(id, _)| json!({"id":id,"accepted":false}))
+                .collect(),
+        )
+    }
+    async fn revoke(
+        State(api): State<Shared>,
+        Route(id): Route<String>,
+    ) -> (StatusCode, Json<Value>) {
         let mut api = api.lock().expect("api");
         api.calls.push(format!("delete {id}"));
         if api.keep_shares {
-            return StatusCode::SERVICE_UNAVAILABLE;
+            return (StatusCode::SERVICE_UNAVAILABLE, Json(Value::Null));
         }
-        match api.invites.remove(&id) {
+        if api.broken.contains(&id) {
+            let message = format!("invite {id} on 1234567 is\nbusy with {KEY_A}");
+            return (StatusCode::BAD_REQUEST, Json(json!({"message":message})));
+        }
+        let status = match api.invites.remove(&id) {
             Some(_) => StatusCode::OK,
             None => StatusCode::NOT_FOUND,
-        }
+        };
+        (status, Json(Value::Null))
     }
     async fn share(State(api): State<Shared>, Route(device): Route<String>) -> Json<Value> {
         let (id, delay) = {
@@ -165,7 +189,7 @@ async fn serve_api(api: Shared) -> String {
         .route("/users/{id}", get(user))
         .route("/device-invites/-/accept", post(accept))
         .route("/device-invites/{id}", get(invite).merge(delete(revoke)))
-        .route("/device/{id}/device-invites", post(share))
+        .route("/device/{id}/device-invites", get(invites).post(share))
         .route("/device/{id}", delete(remove_device))
         .route("/device/{id}/key", post(keep_device))
         .route("/tailnet/-/keys", post(mint))
@@ -325,11 +349,9 @@ fn record(tailnet: Option<&str>, attempting: Option<&str>, shares: Vec<Share>) -
     }
 }
 pub(crate) fn last_error(state: &AppState) -> Option<&'static str> {
-    *state
-        .sharing
-        .network_invite_error
-        .lock()
-        .expect("cleanup error")
+    let problem = state.sharing.network_invite_error.lock();
+    let problem = problem.expect("cleanup error");
+    problem.as_ref().map(|problem| problem.code)
 }
 pub(crate) async fn authorize(state: &AppState, key: &str) -> Result<()> {
     authorization(state, Secret::from_cleartext(key)).await
@@ -680,6 +702,101 @@ async fn a_present_device_keeps_its_unknown_outcome_and_loses_only_ended_shares(
 }
 
 #[tokio::test]
+async fn an_ended_invite_answered_with_400_is_finished_by_its_devices_list() {
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", true);
+    authorize(&a, KEY_A).await.expect("holder");
+    cluster.api.lock().expect("api").broken = ["500".to_owned()].into();
+    let job = record(Some("tail-a.ts.net"), None, vec![share("11", "500")]);
+    store_job(&a, &job).await.expect("record");
+    cluster.calls();
+    pass(&a).await;
+    assert!(jobs(&a).await.expect("records").is_empty());
+    assert_eq!(last_error(&a), None);
+    let calls = cluster.calls();
+    assert!(calls.contains(&"invites 11".to_owned()));
+    assert!(!calls.contains(&"delete 500".to_owned()));
+    // Nor does one that is still open keep a new key out.
+    let open = Job {
+        cleanup: false,
+        tailnet: Some("tail-a.ts.net".into()),
+        ..record(None, None, vec![share("11", "500")])
+    };
+    store_job(&a, &open).await.expect("open record");
+    authorize(&a, KEY_A).await.expect("renewed key");
+}
+
+#[tokio::test]
+async fn a_share_tailscale_will_not_end_keeps_no_other_and_says_why() {
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", true);
+    authorize(&a, KEY_A).await.expect("holder");
+    {
+        let mut api = cluster.api.lock().expect("api");
+        for id in ["500", "501", "502"] {
+            api.invites.insert(id.into(), "11".into());
+        }
+        api.broken = ["500".to_owned()].into();
+    }
+    let stuck = record(
+        Some("tail-a.ts.net"),
+        None,
+        vec![share("11", "500"), share("11", "501")],
+    );
+    let other = record(Some("tail-a.ts.net"), None, vec![share("11", "502")]);
+    store_job(&a, &stuck).await.expect("record");
+    store_job(&a, &other).await.expect("record");
+    pass(&a).await;
+    let left = jobs(&a).await.expect("records");
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].shares, [share("11", "500")]);
+    let page = super::status(&a).await.expect("status");
+    assert_eq!(page["last_error"], json!("sharing_network_unavailable"));
+    assert_eq!(page["last_error_status"], json!(400));
+    assert_eq!(
+        page["last_error_message"],
+        json!("invite # on # is busy with #")
+    );
+
+    cluster.api.lock().expect("api").broken.clear();
+    pass(&a).await;
+    assert!(jobs(&a).await.expect("records").is_empty());
+    let page = super::status(&a).await.expect("status");
+    assert_eq!(page["last_error"], Value::Null);
+    assert_eq!(page["last_error_message"], Value::Null);
+}
+
+#[tokio::test]
+async fn only_a_refusal_of_the_account_stops_a_pass() {
+    for (status, reaches_the_next) in [
+        (StatusCode::FORBIDDEN, true),
+        (StatusCode::UNAUTHORIZED, false),
+        (StatusCode::TOO_MANY_REQUESTS, false),
+    ] {
+        let cluster = Cluster::new().await;
+        let a = cluster.node("node-a", true);
+        authorize(&a, KEY_A).await.expect("holder");
+        {
+            let mut api = cluster.api.lock().expect("api");
+            for id in ["500", "501"] {
+                api.invites.insert(id.into(), "11".into());
+            }
+            api.broken = ["500".to_owned()].into();
+            api.broken_with = Some(status);
+        }
+        let shares = vec![share("11", "500"), share("11", "501")];
+        let job = record(Some("tail-a.ts.net"), None, shares);
+        store_job(&a, &job).await.expect("record");
+        cluster.calls();
+        pass(&a).await;
+        let deleted = cluster.calls().contains(&"delete 501".to_owned());
+        assert_eq!(deleted, reaches_the_next, "{status}");
+        let left = account_status(&a).await.last_error_status;
+        assert_eq!(left, Some(status.as_u16()));
+    }
+}
+
+#[tokio::test]
 async fn a_failed_listing_finishes_nothing() {
     let cluster = Cluster::new().await;
     let a = cluster.node("node-a", true);
@@ -698,6 +815,7 @@ async fn a_failed_listing_finishes_nothing() {
             code: "sharing_network_unavailable",
             status: Some(503),
             route: "GET tailnet/-/devices".into(),
+            message: None,
         })
     );
 }

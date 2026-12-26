@@ -1,0 +1,1 @@
+- **2026-12-26 · Sharing cleanup and first viewer:** Claude (E-B8CBA4F158). One share Tailscale won't remove no longer blocks the others, the page shows Tailscale's answer, and whoever accepts an invitation can watch it. Next: land, then update both servers.

@@ -983,6 +983,7 @@ async fn disconnect(
         .await
         .map_err(authority)?;
     if let Some(before) = before.filter(|i| i.summary.state != "disabled") {
+        crate::sharing_first_viewer::forget(&state, &before.summary).await;
         if before.summary.state != "revoked" {
             tracing::info!(target: "plurx::sharing", "Deleted the share from {}", before.summary.source_name);
         }
@@ -1245,6 +1246,7 @@ async fn accept_into_ended(
     state: &AppState,
     existing: Uuid,
     request: ImportRequest,
+    user: &plurx_core::domain::User,
 ) -> Result<Json<Value>, ApiError> {
     let conflict = || {
         ApiError::typed_detail(
@@ -1276,7 +1278,7 @@ async fn accept_into_ended(
         return Err(failure(StatusCode::TOO_MANY_REQUESTS, "sharing_capacity"));
     }
     // A share the Source ended still holds its viewers until dismissed:
-    // dismiss it first, so the new share starts with nobody assigned.
+    // dismiss it first, so only whoever accepts the new share is assigned.
     if hidden.summary.state == "revoked" {
         state
             .store
@@ -1340,6 +1342,7 @@ async fn accept_into_ended(
             .await
             .map_err(authority)?;
     }
+    crate::sharing_first_viewer::remember(state, existing, user).await;
     if let Some(import) = state
         .store
         .sharing_import(existing)
@@ -1351,7 +1354,7 @@ async fn accept_into_ended(
     Ok(Json(import_status(state, existing).await?))
 }
 async fn create_import(
-    _admin: AdminUser,
+    AdminUser(user): AdminUser,
     State(state): State<AppState>,
     raw: Body,
 ) -> Result<Json<Value>, ApiError> {
@@ -1376,9 +1379,10 @@ async fn create_import(
     {
         ImportOutcome::Capacity => Err(failure(StatusCode::TOO_MANY_REQUESTS, "sharing_capacity")),
         ImportOutcome::AlreadyImported(existing) => {
-            accept_into_ended(&state, existing, request()?).await
+            accept_into_ended(&state, existing, request()?, &user).await
         }
         ImportOutcome::Created => {
+            crate::sharing_first_viewer::remember(&state, import_id, &user).await;
             if let Some(import) = state
                 .store
                 .sharing_import(import_id)
@@ -1413,7 +1417,7 @@ struct RePairRequest {
     endpoint_overrides: Option<Vec<Endpoint>>,
 }
 async fn re_pair(
-    _admin: AdminUser,
+    AdminUser(user): AdminUser,
     State(state): State<AppState>,
     Path(value): Path<String>,
     raw: Body,
@@ -1433,6 +1437,11 @@ async fn re_pair(
         import_id,
     )
     .await?;
+    let before = state
+        .store
+        .sharing_import(import_id)
+        .await
+        .map_err(authority)?;
     let _repaired = mutation(
         state
             .store
@@ -1440,6 +1449,10 @@ async fn re_pair(
             .await
             .map_err(authority)?,
     )?;
+    if let Some(before) = before {
+        let before = before.summary.assignment_generation;
+        crate::sharing_first_viewer::renew(&state, import_id, before, &user).await;
+    }
     if let Some(import) = state
         .store
         .sharing_import(import_id)

@@ -15423,6 +15423,22 @@ async fn sharing_pinned_transport_recovers_committed_claim_and_rotation_after_re
         .expect("recover approval");
     let active = load(recipient.clone()).await;
     assert_eq!(active.summary.state, "active");
+    recipient
+        .sharing
+        .refresh_active_import(&recipient, active.clone())
+        .await
+        .expect("first refresh of the approved import");
+    let assigned = recipient
+        .store
+        .sharing_import_assignments(id)
+        .await
+        .expect("viewers")
+        .expect("import")
+        .assignments;
+    assert_eq!(assigned.len(), 1, "whoever accepted watches the library");
+    assert_eq!(assigned[0].library_id.as_str(), seeded.lib.to_string());
+    assert_eq!(assigned[0].user_ids.len(), 1);
+    let active = load(recipient.clone()).await;
     assert!(
         recipient
             .sharing

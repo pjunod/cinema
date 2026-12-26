@@ -312,10 +312,23 @@ function sharingAccountCheck(status,busy,cluster=null){
   if(cluster&&a.holder_in_cluster===false)return {kind:"bad",html:sharingCheckHTML("bad",label,SHARING_KEEPER_LEFT)};
   const keeper=cluster&&typeof a.holder_node_id==="string"?sharingNodeName(cluster.nodes,a.holder_node_id)||"one server in this cluster":"";
   if(keeper&&a.configured&&a.holder_reachable===false){const name=sharingNodeName(cluster.nodes,a.holder_node_id)||"One server in this cluster";return {kind:"bad",html:sharingCheckHTML("bad",label,name+", the server that keeps the key, can't be reached. Invitations to other Tailscale accounts wait until it is back. Existing shares keep working.",link("Update key"))};}
-  const problem=a.observation_error==="sharing_network_rate_limited"?"Tailscale is limiting this account's requests for now; Cinema checks again shortly.":a.observation_error==="sharing_network_authorization_required"?"Tailscale refused the saved API key. It may have expired.":a.observation_error?"The Tailscale account check failed ("+String(a.observation_error).replaceAll("_"," ")+").":a.last_error?"Removing ended Tailscale shares is failing ("+String(a.last_error).replaceAll("_"," ")+"); Cinema retries every 30 seconds.":"";
+  const problem=a.observation_error==="sharing_network_rate_limited"?"Tailscale is limiting this account's requests for now; Cinema checks again shortly.":a.observation_error==="sharing_network_authorization_required"?"Tailscale refused the saved API key. It may have expired.":a.observation_error?"The Tailscale account check failed ("+String(a.observation_error).replaceAll("_"," ")+").":"";
   if(!a.configured&&!problem)return {kind:"wait",html:sharingCheckHTML("wait",label,"Not set up. Only needed when the other person has their own Tailscale account.",link("Link account"))};
   const kept=keeper?" · the key is kept on "+keeper:"";
   return problem?{kind:"bad",html:sharingCheckHTML("bad",label,problem,link(a.configured?"Update key":"Link account"))}:{kind:"ok",html:sharingCheckHTML("ok",label,"Ready · your Tailscale account is linked"+(typeof a.tailnet==="string"?" ("+a.tailnet+")":"")+kept,link("Update key"))};
+}
+// Ended shares Tailscale still has. Never a reason not to invite someone, so
+// it has its own row, and none when the account row already names the cause.
+function sharingCleanupCheck(status,busy){
+  const a=status?.network_authorization,code=typeof a?.last_error==="string"?a.last_error:"";
+  if(!code||a.observation_error||a.holder_in_cluster===false||(a.configured&&a.holder_reachable===false))return null;
+  const link=t=>` <button type="button" class="linkbtn" onclick="sharingOpen('network')"${busy?" disabled":""}>${esc(t)}</button>`;
+  const row=(text,detail="")=>({kind:"bad",html:sharingCheckHTML("bad","Removing ended shares",text,detail)});
+  if(code==="sharing_network_authorization_required"&&(!a.configured||a.last_error_status==null||String(a.last_error_status)==="401"))return a.configured?row("Tailscale refused the saved API key, so ended shares stay listed there.",link("Update key")):row("Some shares have ended here but are still listed in Tailscale. Cinema needs a Tailscale API key to remove them.",link("Link account"));
+  if(code==="sharing_network_rate_limited")return row("Tailscale is limiting this account's requests for now. Cinema tries again by itself.");
+  const said=typeof a.last_error_message==="string"?a.last_error_message.replace(/[.\s]+$/,""):"",http=a.last_error_status!=null?"HTTP "+String(a.last_error_status):"";
+  if(!said&&!http)return row("Cinema could not finish removing ended shares from Tailscale ("+code.replaceAll("_"," ")+"). New invitations are not affected. Cinema tries again every 30 seconds.");
+  return row("Cinema could not finish removing ended shares. Tailscale answered"+(said?": “"+said+"”"+(http?" ("+http+")":""):" "+http)+". New invitations are not affected. Cinema tries again every 30 seconds.");
 }
 // Records of shares made under an account this Cinema can no longer act for.
 // Only an admin can drop them.
@@ -400,7 +413,7 @@ function sharingTailscaleModel(status,busy=false,cluster=null){
   const stale=!!status?.observation_error||(age!=null&&(!Number.isFinite(age)||age>30000||age< -30000));
   // In a cluster the account row is drawn under "This cluster", not among
   // this server's checks; its problems still reach the headline.
-  const account=sharingAccountCheck(status,busy,cluster),accountCheck=cluster?[]:[account.html];
+  const account=sharingAccountCheck(status,busy,cluster),cleanup=sharingCleanupCheck(status,busy),accountCheck=cluster?[]:[account.html,...(cleanup?[cleanup.html]:[])];
   const tailscale=ok=>sharingCheckHTML(ok?"ok":"bad","Tailscale",ok?(own?"Cinema's own Tailscale device is running and signed in":"Running and signed in on this computer"):"Not connected");
   // Cinema in a container joins Tailscale as its own device; these lines
   // only appear for that device.
@@ -439,7 +452,7 @@ function sharingTailscaleModel(status,busy=false,cluster=null){
   const reach=!listening?sharingCheckHTML("bad","Reachable by other Cinemas","Cinema's sharing listener is "+String(status.listener).replaceAll("_"," ")):manifest===null?sharingCheckHTML("wait","Reachable by other Cinemas","Publishing this server's private address…"):sharingCheckHTML("ok","Reachable by other Cinemas","Private port 32443 forwards to Cinema and this server's address is published");
   const checks=[tailscale(true),reach,...accountCheck,...extra];
   if(!listening||manifest===null)return {kind:"wait",mark:"…",title:"Almost ready. Publishing this server's address…",lead,checks,foot,blocked:true};
-  if(account.kind==="bad")return {kind:"warn",mark:"!",title:cluster?"Connected to Tailscale. The cluster's account link needs attention.":"Connected to Tailscale. One thing needs attention.",lead:lead+(lead?". ":"")+"Existing shares keep working.",checks,foot:foot+(foot?" · ":"")+"checks again every 30 seconds",blocked:false};
+  if(account.kind==="bad"||cleanup)return {kind:"warn",mark:"!",title:cluster&&account.kind!=="bad"?"Connected to Tailscale. Removing ended shares needs attention.":cluster?"Connected to Tailscale. The cluster's account link needs attention.":"Connected to Tailscale. One thing needs attention.",lead:lead+(lead?". ":"")+"Existing shares keep working.",checks,foot:foot+(foot?" · ":"")+"checks again every 30 seconds",blocked:false};
   return {kind:"ok",mark:"✓",title:"Connected to Tailscale. Sharing is ready.",lead,checks,foot:foot+(foot?" · ":"")+"checks again every 30 seconds",blocked:false};
 }
 function sharingTailscaleHTML(s){
@@ -450,7 +463,7 @@ function sharingTailscaleHTML(s){
   const network=s.editor?.mode==="network"?`<div class="sx-panel">${sharingEditorHTML(s.editor)}</div>`:"";
   const checks=m.checks?.length?`<ul class="sharing-checks sx-checks">${m.checks.join("")}</ul>`:"";
   const stranded=sharingStrandedHTML(s);
-  const body=split?`<h3>This cluster</h3><p class="hint">The same on every server.</p><ul class="sharing-checks sx-checks">${sharingAccountCheck(s.status,s.busy,scope).html}</ul>${stranded}${network}<h3>Servers in this cluster</h3><p class="hint">Each server has its own Tailscale device. The status at the top of this card is for the server showing this page.</p>${checks}${sharingNodesHTML(s)}`
+  const body=split?`<h3>This cluster</h3><p class="hint">The same on every server.</p><ul class="sharing-checks sx-checks">${sharingAccountCheck(s.status,s.busy,scope).html}${sharingCleanupCheck(s.status,s.busy)?.html||""}</ul>${stranded}${network}<h3>Servers in this cluster</h3><p class="hint">Each server has its own Tailscale device. The status at the top of this card is for the server showing this page.</p>${checks}${sharingNodesHTML(s)}`
     :checks+stranded+(cluster?'<p class="hint">Libraries and addresses are shared by the whole cluster; these checks are for the server showing this page.</p>':"")+network;
   return `<div id="sharing-connection">${sharingCard(sharingCardHead("Tailscale connection")+`<div class="sx-status ${m.kind}" role="status"><span class="sx-status-mark" aria-hidden="true">${m.mark}</span><div class="sx-status-body"><h3>${esc(m.title)}</h3><p>${m.lead}</p>${steps}</div></div>${body}<div class="sx-statusfoot"><span class="muted">${esc(m.foot||"")}</span>${sharingButton(s.checking?"Checking…":"Check again","sharingCheckAgain()",!!s.checking)}</div>`)}</div>`;
 }
@@ -722,7 +735,7 @@ function sharingTroubleshootingHTML(s){
   const rows=s.everything?.rows?.length?`<ul class="sharing-checks sx-checks">${s.everything.rows.join("")}</ul>`:"";
   const help=(q,a)=>`<details class="setdetails" data-keep="help-${esc(q.slice(0,24))}"><summary>${esc(q)}</summary><div class="setdetails-body"><p>${a}</p></div></details>`;
   return sharingCard(sharingCardHead("Troubleshooting","Start here when a share isn't working.",sharingButton(busy?"Checking…":"Check everything now","sharingCheckEverything()",busy,"primary sm")+sharingButton("Copy diagnostics","sharingCopyDiagnostics()"))+rows+(s.diagnosticsNotice?`<p role="status" class="hint">${esc(s.diagnosticsNotice)}</p>`:"")
-    +help("Someone can't see the libraries I shared","Check that the share is listed under Libraries you are sharing with the libraries you expect. On their Cinema, an administrator chooses Viewers on the share and ticks who may watch each library. If their page says the share isn't reachable, both Cinemas need Tailscale connected.")
+    +help("Someone can't see the libraries I shared","Check that the share is listed under Libraries you are sharing with the libraries you expect. On their Cinema, an administrator chooses Viewers on the share and ticks who may watch each library. Whoever accepted the invitation is normally ticked already, except for libraries you added later. If their page says the share isn't reachable, both Cinemas need Tailscale connected.")
     +help("A library shared with me says “Not reachable”","Choose Check now on the row; the reason appears beside it. Usually the other Cinema is off or its Tailscale is disconnected. It comes back by itself once their Cinema reconnects.")
     +help("An invitation won't import","Invitations expire after a few days and work once. Ask for a new one. If the invitation includes a Tailscale share, accept it while signed in to the Tailscale account this server uses, then try again.")
     +`<details class="setdetails" data-keep="ts-addresses"${s.editor?.mode==="manifest"?" open":""}><summary>Advanced: this server's addresses and certificate</summary><div class="setdetails-body">${sharingAddressesHTML(s)}</div></details>`
@@ -901,7 +914,7 @@ async function sharingWork(work,action=""){
     }
   }
 }
-const SHARING_SAVED=Object.freeze({approve:"Pairing approved. They choose who can watch on their own Cinema.",scope:"Libraries saved.",matrix:"Viewers saved. They find it under Shared libraries.",rotate:"Credential replaced.",endpoints:"Source addresses saved. Connectivity has not been tested.",network:"Tailscale account saved.",disconnect:"Share deleted.",revoke:"Share deleted."});
+const SHARING_SAVED=Object.freeze({approve:"Pairing approved. Whoever accepted it becomes a viewer, and can add others on their own Cinema.",scope:"Libraries saved.",matrix:"Viewers saved. They find it under Shared libraries.",rotate:"Credential replaced.",endpoints:"Source addresses saved. Connectivity has not been tested.",network:"Tailscale account saved.",disconnect:"Share deleted.",revoke:"Share deleted."});
 async function sharingOpen(mode,index=0,draft=null){
   sharingQRStop();sharingStopConnection();
   const s=SHARING_MANAGEMENT;if(!s||s.busy||!sharingCurrent(s.capture))return;
@@ -1037,7 +1050,7 @@ function sharingEditorHTML(e){
   }else if(["rotate","disconnect","revoke"].includes(e.mode))content=`<p>${e.mode==="rotate"?"Replace this Source credential?":e.mode==="disconnect"?"Disconnect this Source and stop using its shared libraries?":"Revoke this recipient's library access?"}</p>`;
   const addresses=["manifest","endpoints"].includes(e.mode),inviting=e.mode==="invite",feedbackAtEnd=addresses||inviting,saving=e.busy&&e.action==="save";
   const error=e.error?`<p role="alert">${addresses&&!e.saved?(e.sent?"Save not confirmed. ":"Addresses not saved. "):inviting?(e.sent?"Invitation creation not confirmed. ":"Invitation not created. "):""}${esc(e.error)}</p>`:"";
-  const status=e.saved?(addresses?"Addresses saved. Connectivity has not been tested.":["import","repair"].includes(e.mode)?"Import saved.":e.mode==="approve"?"Pairing approved. The recipient must now assign viewers on their Cinema.":e.mode==="matrix"?"Viewer assignments saved. Open Shared libraries to browse.":"Saved."):saving?(inviting?"Creating invitation…":["import","repair"].includes(e.mode)?"Checking connection and importing invitation…":"Saving…"):e.waitingConnection?"Waiting for the private connection. The invitation has not been imported yet.":"";
+  const status=e.saved?(addresses?"Addresses saved. Connectivity has not been tested.":["import","repair"].includes(e.mode)?"Import saved.":e.mode==="approve"?"Pairing approved. Whoever accepted it becomes a viewer within a few seconds, and can add others on their Cinema.":e.mode==="matrix"?"Viewer assignments saved. Open Shared libraries to browse.":"Saved."):saving?(inviting?"Creating invitation…":["import","repair"].includes(e.mode)?"Checking connection and importing invitation…":"Saving…"):e.waitingConnection?"Waiting for the private connection. The invitation has not been imported yet.":"";
   const feedback=`<div id="sharing-editor-feedback" tabindex="-1">${error}<p role="status" aria-live="polite">${esc(status)}</p></div>`;
   const importing=["import","repair"].includes(e.mode);
   const saveLabel=addresses?(e.saved?"Saved":saving?"Saving…":"Save"):inviting?(saving?"Creating…":"Create invitation"):e.mode==="approve"?"Approve pairing":importing?(e.waitingConnection?"Waiting for connection…":e.connection?"Try connection again":"Import invitation"):"Save";

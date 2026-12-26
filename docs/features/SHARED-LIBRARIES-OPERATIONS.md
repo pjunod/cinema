@@ -76,10 +76,12 @@ qualification.
    pairing. Connection lists refresh automatically while the main page is
    open. Revoked recipients are hidden unless **Show revoked connections**
    is checked; their underlying records remain intact.
-4. Under **Libraries shared with me**, the recipient chooses **Assign
-   viewers** and selects individual local users, including their own user
-   if they want to browse the libraries. An import starts with no
-   assigned audience. Reciprocal sharing uses a separate invitation/grant.
+4. Once the pairing is approved, the administrator who accepted the
+   invitation is a viewer of every library in it, within a few seconds.
+   **Viewers** on the share adds or removes local users, that administrator
+   included; a removal is kept, also when
+   the share is paired again. Libraries the Source adds later are assigned
+   there too. Reciprocal sharing uses a separate invitation/grant.
 5. Viewers browse Source-labelled libraries on the recipient. Playback,
    history, Continue Watching and next episode keep that Source identity;
    matching Local title or file numbers do not merge their histories.
