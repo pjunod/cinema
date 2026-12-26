@@ -4016,6 +4016,9 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
                 ) => runway.ok().flatten(),
             };
             let Some(runway) = runway else {
+                tracing::info!(target: "plurxd::http::hls",
+                    session = %crate::transcode::session_log_id(session_id),
+                    cause = "no_attachment", "FEL successor runway not ready");
                 return PreparationStageOutcome::refused(
                     session_id,
                     PreparationStageRefusal::FelRunwayUnavailable,
@@ -4030,14 +4033,14 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
                     if viewer.is_some_and(|ms| {
                         ms > resume_ms.saturating_add(SUCCESSOR_MAX_HEAD_START_MS)
                     }) {
-                        return false;
+                        return Err("viewer_passed_switch");
                     }
                     let offer =
                         viewer.and_then(|ms| fel_offer_interval(ms, resume_ms, head_start_ms));
                     let in_offer_window = offer.is_some();
                     let interval = offer.unwrap_or_else(|| fel_minimum_runway(resume_ms));
                     if runway.prepare(interval).await && in_offer_window {
-                        return true;
+                        return Ok(());
                     }
                     tokio::time::sleep(Duration::from_millis(250)).await;
                 }
@@ -4045,7 +4048,7 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
             let ready = tokio::select! {
                 biased;
                 () = active.cancelled.cancelled() => None,
-                ready = tokio::time::timeout_at(prime_deadline.into(), fill) => Some(ready.unwrap_or(false)),
+                ready = tokio::time::timeout_at(prime_deadline.into(), fill) => Some(ready.unwrap_or(Err("deadline"))),
             };
             // Readiness retires the frontier. On failure or cancellation the
             // reservation guard shuts down this exact owner. Keep that cleanup
@@ -4056,7 +4059,12 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
                     PreparationStageCancellation::PrimeReadiness,
                 );
             };
-            if !ready {
+            if let Err(cause) = ready {
+                let layout = runway.layout_name().await;
+                tracing::info!(target: "plurxd::http::hls",
+                    session = %crate::transcode::session_log_id(session_id),
+                    cause, layout,
+                    "FEL successor runway not ready");
                 return PreparationStageOutcome::refused(
                     session_id,
                     PreparationStageRefusal::FelRunwayUnavailable,
