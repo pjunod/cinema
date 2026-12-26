@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::browse::clamp_limit;
+use crate::ids::{deserialize_i64_list_number_or_text, js_id_is_exact};
 
 #[derive(Deserialize)]
 pub struct TagPatch {
@@ -35,9 +36,9 @@ pub struct ItemTagsBody {
 
 #[derive(Deserialize)]
 pub struct MembersBody {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_i64_list_number_or_text")]
     pub add: Vec<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_i64_list_number_or_text")]
     pub remove: Vec<i64>,
 }
 
@@ -56,12 +57,12 @@ impl PageQuery {
 
 #[derive(Deserialize)]
 pub struct ReviewBody {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_i64_list_number_or_text")]
     pub accept: Vec<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_i64_list_number_or_text")]
     pub reject: Vec<i64>,
     /// Earlier rejections to put back in the queue.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_i64_list_number_or_text")]
     pub restore: Vec<i64>,
     /// Accept every open suggestion (up to the bulk limit).
     #[serde(default)]
@@ -71,6 +72,24 @@ pub struct ReviewBody {
 #[derive(Serialize)]
 pub struct ItemIdsResponse {
     pub item_ids: Vec<i64>,
+    /// The same ids as exact decimal text, sent when a JSON number would lose
+    /// one of them in JavaScript.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub item_ids_text: Option<Vec<String>>,
+}
+
+impl ItemIdsResponse {
+    #[must_use]
+    pub fn new(item_ids: Vec<i64>) -> Self {
+        let item_ids_text = item_ids
+            .iter()
+            .any(|id| !js_id_is_exact(*id))
+            .then(|| item_ids.iter().map(ToString::to_string).collect());
+        Self {
+            item_ids,
+            item_ids_text,
+        }
+    }
 }
 
 /// Tag parameters that opt the library grid into curation.
@@ -171,6 +190,18 @@ mod tests {
         assert_eq!((text.as_str(), tags.len()), ("plain words", 0));
         let (text, tags) = split_tag_query("tag:");
         assert_eq!((text.as_str(), tags.len()), ("", 0));
+    }
+
+    #[test]
+    fn item_ids_repeat_as_text_only_when_a_number_would_round() {
+        let small = serde_json::to_value(ItemIdsResponse::new(vec![1, 2])).expect("json");
+        assert_eq!(small, serde_json::json!({"item_ids": [1, 2]}));
+        let big = 3_709_357_290_608_609_363;
+        let large = serde_json::to_value(ItemIdsResponse::new(vec![1, big])).expect("json");
+        assert_eq!(
+            large["item_ids_text"],
+            serde_json::json!(["1", "3709357290608609363"])
+        );
     }
 
     #[test]

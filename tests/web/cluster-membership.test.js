@@ -82,7 +82,12 @@ const BORROWED = [
   "settingsClusterEnabled",
   "setHead",
   "clusterBackupCard",
+  "publicUrlCard",
+  "publicUrlState",
+  "publicUrlCheckKey",
+  "publicUrlCheckText",
   "clusterSettingRows",
+  "clusterSettingRowsShown",
   "clusterBackupChecks",
   "clusterSettingChecks",
   "clusterChecksChip",
@@ -121,6 +126,7 @@ function sandbox({ isAdmin = true, refusal = null, token = null, expanded = [], 
     const CLUSTER_OPS_RECEIVED_AT = new WeakMap();
     const SERVER={cluster_enabled:${JSON.stringify(clustered)}},SETTINGS_DATA=${JSON.stringify(data)};
     let CLUSTER_OPEN_FEATURES = [];
+    const PUBLIC_URL_CHECK = null;
     let CLUSTER_ROW_OPEN = ${JSON.stringify(rows)};
     let ME = ${JSON.stringify({ is_admin: isAdmin })};
     let CLUSTER_REFUSAL = ${JSON.stringify(refusal)};
@@ -2393,9 +2399,9 @@ test("the healthy cluster layout combines node membership and operations evidenc
   });
   // Top to bottom: header, strip, the (empty) alert mount, the nodes table
   // with a drawer per node, then one full-width card after another: settings,
-  // the store, the features table, maintenance, backup and the log.
+  // the public address, the store, the features table, maintenance, backup and the log.
   const order = ['class="sethead"', 'class="clcard clstrip"', 'id="cluster-operations"', 'id="cluster-nodes"',
-    'id="cluster-settings"', 'id="cluster-database"', 'id="cluster-features"', 'id="cluster-maintenance"',
+    'id="cluster-settings"', 'id="public-url-card"', 'id="cluster-database"', 'id="cluster-features"', 'id="cluster-maintenance"',
     'id="cluster-backup"', 'id="cluster-log"'];
   const at = order.map((marker) => html.indexOf(marker));
   assert.ok(at.every((index) => index !== -1), `missing a region: ${order.filter((_, i) => at[i] === -1)}`);
@@ -3062,11 +3068,22 @@ test("the freshness row ages while the tab stays open", () => {
   assert.equal(ui.clusterSampleAge(ops, null), null);
 });
 
-test("standalone Cluster settings contain only the disabled message", () => {
+test("standalone Cluster settings contain only the disabled message, the public address and the switch that stops it", () => {
   for(const d of [{}, {cluster:{nodes:[{node_id:"local",is_leader:true}],capacity:{voting_nodes:1}}}]){
     const html=sandbox({clustered:false}).clusterPanel(d);
     assert.match(html,/<h1>Cluster<\/h1><p>Clustering is not enabled\.<\/p>/);
     assert.doesNotMatch(html,/button|input|select|textarea|Maintenance|Replicated|cluster-dashboard|cluster-operations/);
+    assert.match(html,/id="public-url-card" data-state="loading"/);
+  }
+  // The address works without a cluster, and Show individual nodes stops its
+  // redirect there too, so that switch must be in reach.
+  for(const on of [false,true]){
+    const html=sandbox({clustered:false}).clusterPanel({settings:{cluster_public_url:"https://cinema.example",cluster_present_nodes:on}});
+    assert.deepEqual([...html.matchAll(/<input[^>]* id="([^"]+)"|<input id="([^"]+)"/g)].map(m=>m[1]||m[2]),["present-nodes","public-url"]);
+    assert.equal(/id="present-nodes" checked/.test(html),on);
+    assert.equal(/not redirecting to this address/.test(html),on);
+    assert.match(html,/saveClusterSettings\(this\)/);
+    assert.doesNotMatch(html,/cluster-backup|always on/);
   }
 });
 
@@ -3076,7 +3093,7 @@ test("configured cluster settings remain visible during membership recovery", ()
   assert.match(html,/class="clpage"/);
 });
 
-test("a SQLite membership refusal shows only that clustering is not enabled", () => {
+test("a SQLite membership refusal shows no cluster control", () => {
   const html=sandbox().clusterPanel({cluster:{unavailable:true,code:"membership_unavailable",nodes:[]}});
   assert.match(html,/Clustering is not enabled\./);
   assert.doesNotMatch(html,/button|input|select|textarea|SQLite|voter|Replicated|Status unavailable/);
@@ -5105,6 +5122,7 @@ function refreshHarness({ cluster, ops, fresh, freshOps, dialog = false }) {
      const viewSettings=()=>calls.push("viewSettings");
      const layoutChrome=()=>calls.push("layoutChrome");
      const patchClusterReadingAge=()=>calls.push("age");
+     const refreshPublicUrlState=()=>calls.push("address");
      ${shippedSource("clusterRepaintDeferred")}
      ${shippedSource("repaintClusterPreserving")}
      ${shippedSource("clusterControlValues")}
@@ -5134,7 +5152,7 @@ test("Refresh re-reads roster and status and keeps every choice on the page", as
   const done = page.refresh(button);
   assert.equal(button.disabled, true, "the button says it is working");
   await done;
-  assert.deepEqual(calls, ["/cluster/nodes", "/cluster/status", "paint"],
+  assert.deepEqual(calls, ["/cluster/nodes", "/cluster/status", "paint", "address"],
     "both reads, then one preserving paint — never the loading shell");
   assert.equal(page.generation(), 7, "no generation bump: an operation in flight keeps its answer");
   assert.equal(page.data().cluster, fresh);
@@ -5162,7 +5180,7 @@ test("Refresh holds both samples under an open dialog, and polls nothing on one 
   const solo = { unavailable: true, code: "membership_unavailable" };
   const single = refreshHarness({ cluster: solo, ops: null, fresh: solo, freshOps: null });
   await single.page.refresh(null);
-  assert.deepEqual(single.calls, ["/cluster/nodes", "paint"], "no fan-out for a machine that is not clustered");
+  assert.deepEqual(single.calls, ["/cluster/nodes", "paint", "address"], "no fan-out for a machine that is not clustered");
 });
 
 test("recovery outranks maintenance in the strip and the alert slot", () => {

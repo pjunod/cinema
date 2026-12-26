@@ -85,6 +85,7 @@ impl ShutdownOwner {
         {
             return Err(expired());
         }
+        cluster_operations::close_ownerless_adaptive_attempts(state).await;
         let clear = tokio::time::timeout(
             NATIVE_OUTAGE_INVENTORY_TIMEOUT,
             native.adaptive_inventory_is_empty(&state.node_id),

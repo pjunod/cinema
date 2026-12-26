@@ -85,6 +85,34 @@ class MarqueeContrastTest {
         expected.forEach { (name, pair) -> assertTrue(name, (pair.first.toArgb() and 0xFFFFFF) == pair.second) }
     }
 
+    @Test fun fadedAndFilledTextPasses() {
+        for (dark in listOf(true, false)) {
+            val colors = viewerColors(ThemeId.Marquee, dark)
+            assertTrue(colors.isMarquee)
+            assertPasses("dark=$dark", colors, listOf(Triple("label on an accent badge", colors.accentBadgeInk, colors.accentFill)))
+        }
+        for (theme in ThemeId.entries - ThemeId.Marquee) for (dark in listOf(true, false)) {
+            val colors = viewerColors(theme, dark)
+            assertTrue("$theme $dark is not Marquee", !colors.isMarquee)
+            assertTrue("$theme $dark keeps white badge ink", colors.accentBadgeInk == Color.White)
+        }
+    }
+
+    @Test fun informationIsBlueInEveryPalette() {
+        // Transcode and Direct Stream use this role; a red or amber accent there reads as a fault.
+        for (theme in ThemeId.entries) for (dark in listOf(true, false)) {
+            val info = viewerColors(theme, dark).info
+            assertTrue("$theme $dark info ${hex(info)}", info.blue > info.red && info.blue > info.green)
+        }
+        // The player's badge and Playback info draw it on the dark palette.
+        for (theme in ThemeId.entries) {
+            val chrome = viewerColors(theme, dark = true)
+            for (ground in listOf(chrome.background, chrome.surface, chrome.surfaceHigh)) {
+                assertTrue("$theme info on ${hex(ground)}", ratio(chrome.info, ground) >= 4.5)
+            }
+        }
+    }
+
     @Test fun otherPalettesKeepTheirAccentAndInk() {
         // The on-accent field must not move any existing palette: one accent
         // for fill and text, white ink, except Meridian dark's existing ink.
@@ -93,6 +121,7 @@ class MarqueeContrastTest {
             assertTrue("$theme $dark fill", colors.accentFill == colors.accent)
             val ink = if (theme == ThemeId.Meridian && dark) Color(0xFF171205) else Color.White
             assertTrue("$theme $dark ink", colors.onAccent == ink)
+            assertTrue("$theme $dark Material primary", colors.materialPrimary == colors.accentFill && colors.onMaterialPrimary == colors.onAccent)
         }
     }
 }

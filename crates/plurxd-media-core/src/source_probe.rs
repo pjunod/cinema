@@ -405,6 +405,11 @@ impl BackgroundTurn {
     }
 }
 
+/// Listed stale-FEL titles one `Requalify` turn tries before the maintenance
+/// walk gets the lane: the refused ones wait their backoff.
+#[cfg(target_os = "linux")]
+const REQUALIFY_TRIES_PER_TURN: usize = 8;
+
 pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
     #[cfg(target_os = "linux")]
     title_work::initialize_native_fel_backend(&state).await;
@@ -430,7 +435,7 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let mut refit: Option<refit_work::RefitTask> = None;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let mut refit_after = 0;
+    let mut refit_turns = refit_work::MethodTurns::default();
     // The DV levels pass is the lowest-priority occupant of the same lane: it
     // starts only when neither a title scan nor an F+ fit does, and yields to
     // all of them and to ordinary probes. The audio equivalence read runs in
@@ -475,6 +480,15 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
                 work.stop().await;
             }
             return;
+        }
+        // Beside the loop, never inside a turn: a turn holds the background
+        // admission, which would keep a viewer waiting on a hung device.
+        #[cfg(target_os = "linux")]
+        if state.transcode.hdr10_passthrough_vaapi_recheck_due() {
+            let transcode = Arc::clone(&state.transcode);
+            drop(tokio::spawn(async move {
+                transcode.recheck_hdr10_passthrough_vaapi().await;
+            }));
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let mut yielded = false;
@@ -703,12 +717,7 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
                                     }
                                 },
                                 JobKind::DvRefit => match box_background_work(|| {
-                                    refit_work::RefitTask::start_turn(
-                                        &state,
-                                        &boot,
-                                        &mut refit_after,
-                                        Some(&jobs),
-                                    )
+                                    refit_work::RefitTask::start_prioritized(&state, &boot, &jobs)
                                 })
                                 .await
                                 {
@@ -760,33 +769,51 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
             }
             // A stale-FEL title the stale pass listed: requested and claimed
             // in one turn, alternating with the maintenance walk so neither
-            // starves the other. A turn that cannot start falls through.
+            // starves the other. A turn that cannot start falls through. The
+            // pass runs first, so a restarted node's first turn has a listing.
             #[cfg(target_os = "linux")]
             if title.is_none() && refit.is_none() && !decision_read {
+                box_background_work(|| title_work::refresh_stale_fel_titles(&state)).await;
                 if !prefer_requalify {
                     prefer_requalify = true;
-                } else if let Some(file_id) = state.transcode.next_fel_requalification() {
-                    match box_background_work(|| {
-                        title_work::TitleTask::start(
-                            &state,
-                            &boot,
-                            &mut title_cursor,
-                            &mut live_title_after,
-                            title_work::TitleDispatch::Requalify(file_id),
-                        )
-                    })
-                    .await
-                    {
-                        Ok(work) => {
-                            state
-                                .transcode
-                                .fel_requalification_turn(file_id, work.is_some());
-                            prefer_requalify = work.is_none();
-                            title = work;
+                } else {
+                    // A listed title whose disk has no free reader is refused
+                    // and backs off; the next may be on a free disk, which
+                    // the maintenance walk would otherwise take. Bounded, so
+                    // a long listing on one busy disk cannot hold the loop.
+                    for _ in 0..REQUALIFY_TRIES_PER_TURN {
+                        let Some(file_id) = state.transcode.next_fel_requalification() else {
+                            break;
+                        };
+                        match box_background_work(|| {
+                            title_work::TitleTask::start(
+                                &state,
+                                &boot,
+                                &mut title_cursor,
+                                &mut live_title_after,
+                                title_work::TitleDispatch::Requalify(file_id),
+                            )
+                        })
+                        .await
+                        {
+                            Ok(work) => {
+                                state
+                                    .transcode
+                                    .fel_requalification_turn(file_id, work.is_some());
+                                prefer_requalify = work.is_none();
+                                title = work;
+                            }
+                            Err(error) => {
+                                state.transcode.fel_requalification_turn(file_id, false);
+                                tracing::warn!(%error, file_id, "stale FEL title demand unavailable");
+                                break;
+                            }
                         }
-                        Err(error) => {
-                            state.transcode.fel_requalification_turn(file_id, false);
-                            tracing::warn!(%error, file_id, "stale FEL title demand unavailable");
+                        // Started, or refused for the whole lane (a viewer
+                        // took the node): another title would fare the same.
+                        if title.is_some() || state.transcode.admit_dv_title(false).await.is_none()
+                        {
+                            break;
                         }
                     }
                 }
@@ -809,7 +836,7 @@ pub async fn run(state: ProbeDeps, shutdown: CancellationToken) {
                 }
             }
             if title.is_none() && refit.is_none() && !decision_read {
-                match refit_work::RefitTask::start(&state, &boot, &mut refit_after).await {
+                match refit_work::RefitTask::start(&state, &boot, &mut refit_turns).await {
                     Ok(work) => refit = work,
                     Err(error) => tracing::warn!(%error, "F+ demand unavailable"),
                 }

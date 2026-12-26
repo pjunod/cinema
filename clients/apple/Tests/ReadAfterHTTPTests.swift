@@ -190,6 +190,10 @@ final class ReadAfterHTTPTests: XCTestCase {
         let body = try await send("cluster/ingress")
         XCTAssertTrue(String(decoding: body, as: UTF8.self).contains("node_urls"), "body remains available to the API decoder")
         XCTAssertEqual(Session.shared.readAfterAuthorization.peers, ["https://b.test"])
+        // Being listed is not proof: the bearer needs the node's own answer.
+        Session.shared.configureCluster(id: "cluster-a")
+        defer { Session.shared.configureCluster(id: nil) }
+        XCTAssertTrue(Session.shared.recordProof("https://b.test", instanceId: "cluster-a", clusterId: "cluster-a"))
         fixture.enqueue(.ok(204, "41")); _ = try await send("https://b.test/api/v1/items/7/progress", method: "POST")
         fixture.enqueue(.ok(200, nil)); _ = try await send("libraries")
         XCTAssertEqual(fixture.captured.last?.value(forHTTPHeaderField: "X-Plurx-Read-After"), "41")

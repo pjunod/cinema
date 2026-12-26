@@ -14,6 +14,8 @@ import json
 import os
 from pathlib import Path
 import re
+import resource
+import signal
 import subprocess
 import sys
 import tempfile
@@ -27,8 +29,56 @@ sys.modules[recipe.__name__] = recipe
 loader.exec_module(recipe)
 
 
+# The daemon's recognizer child. A Rust test holds these lines equal to it
+# (crates/plurxd-media-core/src/subtitle_models/recognizer_child.rs).
+CAPTION_BYTES = 262144
+SHADER_CACHE_MAX_SIZE = "128M"
+SHADER_CACHE_VARIABLES = ["HOME", "XDG_CACHE_HOME"]
+VULKAN_ENVIRONMENT = {
+    "__GL_SHADER_DISK_CACHE": "0",
+    "VK_LOADER_LAYERS_DISABLE": "~implicit~",
+}
+GPU_CHILD_DIRECTORY = "/proc" if sys.platform.startswith("linux") else "/dev"
+
+
+def recognizer_environment(facts, shader_cache):
+    environment = {"LC_ALL": "C"}
+    if facts.get("gpu_backend") == "vulkan":
+        environment.update(VULKAN_ENVIRONMENT)
+        environment.update({name: str(shader_cache) for name in SHADER_CACHE_VARIABLES})
+        environment["MESA_SHADER_CACHE_MAX_SIZE"] = SHADER_CACHE_MAX_SIZE
+    return environment
+
+
+def run_recognizer(argv, facts, output_base, shader_cache, pass_fds=(), timeout=180):
+    """Run one recognizer with the daemon's limits, directory and environment.
+
+    A CPU engine writes its captions under the kernel's file-size limit. A GPU
+    driver cannot start under that limit, so a GPU engine writes them to its
+    output, starts where nothing can be created and leaves no core file.
+    It does not apply the Landlock write allow-list the daemon puts on a
+    Linux Vulkan child, so a pass says nothing about what that list refuses.
+    Returns the captions, the diagnostics and the environment used.
+    """
+    gpu = "gpu_backend" in facts
+
+    def contain():
+        if gpu:
+            resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        else:
+            # subprocess leaves SIGXFSZ at its default: the writer is killed.
+            resource.setrlimit(resource.RLIMIT_FSIZE, (CAPTION_BYTES, CAPTION_BYTES))
+
+    environment = recognizer_environment(facts, shader_cache)
+    result = subprocess.run([*argv, "--output-file", "-" if gpu else str(output_base)], env=environment,
+                            cwd=GPU_CHILD_DIRECTORY if gpu else None, preexec_fn=contain,
+                            pass_fds=pass_fds, capture_output=True, timeout=timeout, check=True)
+    captions = result.stdout if gpu else Path(f"{output_base}.vtt").read_bytes()
+    return captions, result.stderr, environment
+
+
 def check_output(text):
-    if len(text.encode()) > 256 * 1024 or not text.startswith("WEBVTT"):
+    if len(text.encode()) > CAPTION_BYTES or not text.startswith("WEBVTT"):
         raise ValueError("recognizer did not produce bounded WebVTT")
     times = re.findall(r"(\d\d):(\d\d):(\d\d)\.(\d{3}) --> (\d\d):(\d\d):(\d\d)\.(\d{3})", text)
     if not times:
@@ -48,12 +98,19 @@ def main():
     parser.add_argument("--engine-package", type=Path, required=True)
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--decoder", type=Path, required=True)
+    parser.add_argument("--variant", help="run this packaged variant instead of the portable executable")
     args = parser.parse_args()
     for path in [args.engine_package, args.model, args.decoder]:
         if not path.is_absolute() or path.is_symlink():
             parser.error("paths must be absolute and regular")
     started = time.monotonic()
     engine = recipe.verify(args.engine_package)
+    executable, facts = "whisper-cli", engine
+    if args.variant is not None:
+        facts = next((engine[table][args.variant] for table in recipe.VARIANT_TABLES if args.variant in engine.get(table, {})), None)
+        if facts is None:
+            parser.error("package does not carry that variant")
+        executable = facts["filename"]
     catalog = json.loads((ROOT / "crates/plurxd-media-core/src/subtitle_models/catalog.json").read_text())
     actual = recipe.digest(args.model)
     model = next((item for item in catalog["models"] if item["sha256"] == actual and item["download_bytes"] == args.model.stat().st_size), None)
@@ -63,7 +120,7 @@ def main():
     if recipe.digest(fixture) != "59dfb9a4acb36fe2a2affc14bacbee2920ff435cb13cc314a08c13f66ba7860e":
         parser.error("package does not carry the qualified speech fixture")
     with tempfile.TemporaryDirectory(prefix="plurx-subtitle-self-test-") as temporary:
-        scratch = Path(temporary)
+        scratch = Path(temporary).resolve()
         waveform = scratch / "audio.wav"
         source = os.open(fixture, os.O_RDONLY)
         if source != 3:
@@ -82,19 +139,22 @@ def main():
         if handle != 5:
             os.dup2(handle, 5)
             os.close(handle)
-        base = scratch / "caption"
-        argv = [str(args.engine_package / "whisper-cli"), "--threads", "2", "--processors", "1", "--no-gpu",
-                "--language", "en", "--output-vtt", "--no-prints", "--model", "/dev/fd/5", "--file", str(waveform),
-                "--output-file", str(base)]
-        subprocess.run(argv, env={"LC_ALL": "C"}, pass_fds=(5,), capture_output=True, timeout=180, check=True)
+        shader_cache = scratch / "shader-cache"
+        shader_cache.mkdir(mode=0o700)
+        flags = recipe.recognizer_flags(facts)
+        # --no-prints would also silence the backend log a GPU engine is judged by.
+        argv = [str(args.engine_package / executable), "--threads", "2", "--processors", "1", *flags,
+                "--language", "en", "--output-vtt", *([] if "gpu_backend" in facts else ["--no-prints"]), "--model", "/dev/fd/5",
+                "--file", str(waveform)]
+        captions, diagnostics, environment = run_recognizer(argv, facts, scratch / "caption", shader_cache, pass_fds=(5,))
         os.close(5)
-        text = base.with_suffix(".vtt").read_text()
-        cues = check_output(text)
+        recipe.check_backend(facts, diagnostics)
+        cues = check_output(captions.decode())
     print(json.dumps({"status": "passed", "adapter_contract": engine["adapter_contract"], "platform": engine["platform"],
-                      "engine_sha256": engine["binary_sha256"], "model": model["id"], "model_sha256": actual,
+                      "engine_sha256": facts["binary_sha256"], "model": model["id"], "model_sha256": actual,
                       "fixture_sha256": recipe.digest(fixture), "timed_cues": cues, "recognized_words": ["ask", "country", "you"],
                       "seconds": round(time.monotonic() - started, 3), "effective_uid": os.geteuid(),
-                      "child_environment": {"LC_ALL": "C"}, "held_model_fd": 5, "held_source_fd": 3,
+                      "child_environment": environment,"held_model_fd": 5, "held_source_fd": 3,
                       "qualification": "packaging speech diagnostic; movie quality and daemon durable Verify remain separate"}, sort_keys=True))
 
 

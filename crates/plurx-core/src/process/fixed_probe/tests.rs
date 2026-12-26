@@ -91,7 +91,9 @@ fn invalid_parser_initialization_removes_the_immutable_snapshot() {
     let source = std::fs::File::open(artifact).expect("held source");
     let snapshot = snapshot_executable_in(&source, Some(&snapshots)).expect("snapshot");
     let digest = hex::encode(Sha256::digest(malformed));
-    assert!(compile_macos_parser(&snapshot, &digest).is_err());
+    let bytes = read_macos_parser(&snapshot, &digest).expect("verified snapshot bytes");
+    assert_eq!(bytes, malformed);
+    assert!(compile_macos_parser(&bytes).is_err());
     drop(snapshot);
     assert_eq!(
         std::fs::read_dir(&snapshots)

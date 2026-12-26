@@ -1734,45 +1734,49 @@ mod recording_page_tests {
 
     #[tokio::test]
     async fn recording_pages_bind_states_cursor_capture_bound_and_limit_independently() {
-        let v160 = SqliteStore::open_migrated_through(160).expect("v160 recording page fixture");
-        for (id, start, capture, state) in [
-            ("a", 300, 290, "scheduled"),
-            ("b", 300, 280, "done"),
-            ("c", 200, 190, "deleted"),
-            ("d", 100, 90, "scheduled"),
-            ("e", 50, 40, "done"),
-        ] {
-            v160.execute(
-                "INSERT INTO dvr_recordings(id,origin,channel_id,guide_number,channel_name,airing_start,airing_end,capture_start,capture_end,title,state,created_at_ms,updated_at_ms) VALUES(?1,'manual',?1,'1','Channel',?2,?2+20,?3,?2+20,'Recording',?4,1,1)",
-                params![id, start, capture, state],
-            )
-            .expect("seed independent ordering and state fixtures");
-        }
-        let store = SqliteStore::init(v160).expect("upgrade populated v160 recording page fixture");
-        store
-            .with_conn(|connection| {
-                let plan = with_recording_page(
-                    (300, "a"),
-                    None,
-                    false,
-                    None,
-                    2,
-                    |sql, values| -> rusqlite::Result<String> {
-                        let mut statement =
-                            connection.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
-                        let rows = statement.query_map(values, |row| row.get::<_, String>(3))?;
-                        Ok(rows.collect::<Result<Vec<_>, _>>()?.join("\n"))
-                    },
+        fn seed(connection: &Connection) -> rusqlite::Result<()> {
+            for (id, start, capture, state) in [
+                ("a", 300, 290, "scheduled"),
+                ("b", 300, 280, "done"),
+                ("c", 200, 190, "deleted"),
+                ("d", 100, 90, "scheduled"),
+                ("e", 50, 40, "done"),
+            ] {
+                connection.execute(
+                    "INSERT INTO dvr_recordings(id,origin,channel_id,guide_number,channel_name,airing_start,airing_end,capture_start,capture_end,title,state,created_at_ms,updated_at_ms) VALUES(?1,'manual',?1,'1','Channel',?2,?2+20,?3,?2+20,'Recording',?4,1,1)",
+                    params![id,start,capture,state],
                 )?;
-                assert!(
-                    plan.contains("SEARCH dvr_recordings USING INDEX dvr_recordings_airing_page")
-                        && !plan.contains("TEMP B-TREE"),
-                    "{plan}"
-                );
-                Ok(())
-            })
+            }
+            Ok(())
+        }
+        let store = SqliteStore::open_in_memory().expect("recording page fixture");
+        store
+            .with_conn(|connection| Ok(seed(connection)?))
             .await
-            .expect("populate, upgrade and seek the recording cursor");
+            .expect("seed independent ordering and state fixtures");
+        // A populated v160 database gains the v161 paging index on upgrade and
+        // seeks the recording cursor through it.
+        let connection = SqliteStore::open_migrated_through(160).expect("v160 predecessor");
+        seed(&connection).expect("seed the v160 predecessor");
+        SqliteStore::migrate(&connection).expect("upgrade the populated predecessor");
+        let plan = with_recording_page(
+            (300, "a"),
+            None,
+            false,
+            None,
+            2,
+            |sql, values| -> rusqlite::Result<String> {
+                let mut statement = connection.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+                let rows = statement.query_map(values, |row| row.get::<_, String>(3))?;
+                Ok(rows.collect::<Result<Vec<_>, _>>()?.join("\n"))
+            },
+        )
+        .expect("recording page plan");
+        assert!(
+            plan.contains("SEARCH dvr_recordings USING INDEX dvr_recordings_airing_page")
+                && !plan.contains("TEMP B-TREE"),
+            "{plan}"
+        );
         fn ids(rows: &[DvrRecording]) -> Vec<&str> {
             rows.iter().map(|row| row.id.as_str()).collect()
         }

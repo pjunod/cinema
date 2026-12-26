@@ -86,6 +86,7 @@ function profileMenuHtml(){
     +`<button onclick="showConnectQr()">Show server QR code</button><button onclick="showDiagnostics()">Help · Report a problem</button>`
     +settings
     +`<button onclick="location.hash='#/settings/remotes';closeMenus()">Device preferences</button><button onclick="location.hash='#/remote';closeMenus()">Phone remote</button>`
+    +`<button onclick="location.hash='#/link-device';closeMenus()">Sign in another device</button>`
     +`<button onclick="logout()">Sign out</button>`;
 }
 function toggleProfileMenu(e){ if(e) e.stopPropagation(); closeMenus("profilemenu"); const m=document.getElementById("profilemenu"); if(!m) return;

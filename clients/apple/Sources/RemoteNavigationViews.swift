@@ -88,6 +88,12 @@ struct RemotePresentationProbe: UIViewRepresentable {
             }
             return presented(root)
         }
+        navigation.presentsAnything = { [weak probe] in
+            @MainActor func presents(_ controller: UIViewController) -> Bool {
+                controller.presentedViewController != nil || controller.children.contains(where: presents)
+            }
+            return probe?.window?.rootViewController.map(presents) ?? false
+        }
         return probe
     }
     func updateUIView(_ uiView: Probe, context: Context) {}

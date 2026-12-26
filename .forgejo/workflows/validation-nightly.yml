@@ -115,7 +115,7 @@ jobs:
     name: bounded PGS parser fuzz campaign
     runs-on: [ci-fleet-plurx-light-v1]
     container:
-      image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
+      image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:0bceeb18293884dc3dd0fb4a8b1516d8083f69bdde97f7ad779c81d2945b34bc
       options: --memory 7g --cpus 3 --pids-limit 4096
       credentials:
         username: noirr
@@ -199,7 +199,7 @@ jobs:
     name: bounded ${{ matrix.target }} fuzz campaign
     runs-on: [ci-fleet-plurx-light-v1]
     container:
-      image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
+      image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:0bceeb18293884dc3dd0fb4a8b1516d8083f69bdde97f7ad779c81d2945b34bc
       options: --memory 7g --cpus 3 --pids-limit 4096
       credentials:
         username: noirr

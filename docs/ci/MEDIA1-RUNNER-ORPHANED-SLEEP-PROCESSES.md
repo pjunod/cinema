@@ -121,7 +121,7 @@ later cleanup must observe these guardrails:
    not an idle signal; use the same Forgejo task-state check that protects the
    cache janitor.
 2. **Restart one runner service at a time.** Its `KillMode=control-group`
-   setting makes systemd own every descendant, including the adopted sleeps.
+   setting (`mixed` once the runner installers have run, with the same result here) makes systemd own every descendant, including the adopted sleeps.
    Do not kill individual PIDs by hand.
 3. **Verify both outcomes.** The unit must return to `active (running)`, and
    the stopped-process count for that unit must become zero.

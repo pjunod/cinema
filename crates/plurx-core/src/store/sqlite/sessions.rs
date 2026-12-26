@@ -54,12 +54,29 @@ impl attempts::Backend for SqliteStore {
         .await
     }
 
-    async fn attempt_transaction(&self, statements: Vec<String>) -> Result<(), StoreError> {
+    async fn attempt_transaction(
+        &self,
+        statements: attempts::Statements,
+    ) -> Result<(), StoreError> {
         self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
             route_projection(&tx)?;
-            for sql in statements {
-                tx.execute(&sql, [])?;
+            for (sql, values) in statements {
+                if values.is_empty() {
+                    tx.execute(&sql, [])?;
+                    continue;
+                }
+                let values = values.into_iter().map(|value| match value {
+                    crate::store::sharing::Value::Integer(value) => {
+                        rusqlite::types::Value::Integer(value)
+                    }
+                    crate::store::sharing::Value::Text(value) => {
+                        rusqlite::types::Value::Text(value)
+                    }
+                });
+                // Bound so that its text repeats: keep the compiled statement.
+                tx.prepare_cached(&sql)?
+                    .execute(rusqlite::params_from_iter(values))?;
             }
             tx.commit()?;
             Ok(())

@@ -15,6 +15,7 @@ mod cache;
 mod classification;
 mod coordination;
 mod curation;
+mod device_sign_ins;
 mod dv_conversion;
 mod dvr;
 mod file_grants;
@@ -79,43 +80,43 @@ pub(crate) const OFFLINE_AUDIO_RECIPE_SCHEMA: i64 = 92;
 pub(crate) const OFFLINE_STORED_SUBTITLE_SCHEMA: i64 = 149;
 /// The Plex tables' own migrations: a source older than one has no such
 /// table, which the Hiqlite import skips.
-pub(crate) const PLEX_ACCOUNTS_TABLE_SCHEMA: i64 = 168;
+pub(crate) const PLEX_ACCOUNTS_TABLE_SCHEMA: i64 = 180;
 const _: () = assert!(migration_is(
     PLEX_ACCOUNTS_TABLE_SCHEMA,
     super::plex_accounts::PLEX_ACCOUNTS_SCHEMA,
 ));
-pub(crate) const SHARING_PLEX_IMPORTS_TABLE_SCHEMA: i64 = 169;
+pub(crate) const SHARING_PLEX_IMPORTS_TABLE_SCHEMA: i64 = 181;
 const _: () = assert!(migration_is(
     SHARING_PLEX_IMPORTS_TABLE_SCHEMA,
     super::plex_accounts::SHARING_PLEX_IMPORTS_SCHEMA,
 ));
-pub(crate) const SHARING_PLEX_SESSIONS_TABLE_SCHEMA: i64 = 170;
+pub(crate) const SHARING_PLEX_SESSIONS_TABLE_SCHEMA: i64 = 182;
 const _: () = assert!(migration_is(
     SHARING_PLEX_SESSIONS_TABLE_SCHEMA,
     super::plex_accounts::SHARING_PLEX_SESSIONS_SCHEMA,
 ));
-pub(crate) const PLEX_SERVER_EPOCHS_TABLE_SCHEMA: i64 = 171;
+pub(crate) const PLEX_SERVER_EPOCHS_TABLE_SCHEMA: i64 = 183;
 const _: () = assert!(migration_is(
     PLEX_SERVER_EPOCHS_TABLE_SCHEMA,
     super::plex_accounts::PLEX_SERVER_EPOCHS_SCHEMA,
 ));
-/// The Plex session player key (v172); an older source has none, which the
+/// The Plex session player key (v184); an older source has none, which the
 /// Hiqlite import projects as NULL.
-pub(crate) const PLEX_PLAYER_KEY_SCHEMA: i64 = 172;
+pub(crate) const PLEX_PLAYER_KEY_SCHEMA: i64 = 184;
 const _: () = assert!(migration_is(
     PLEX_PLAYER_KEY_SCHEMA,
     super::plex_accounts::SHARING_PLEX_SESSIONS_PLAYER_KEY,
 ));
-/// The Plex session predecessor (v173); an older source has none, which the
+/// The Plex session predecessor (v185); an older source has none, which the
 /// Hiqlite import projects as NULL.
-pub(crate) const PLEX_PREDECESSOR_SCHEMA: i64 = 173;
+pub(crate) const PLEX_PREDECESSOR_SCHEMA: i64 = 185;
 const _: () = assert!(migration_is(
     PLEX_PREDECESSOR_SCHEMA,
     super::plex_accounts::SHARING_PLEX_SESSIONS_PREDECESSOR,
 ));
-/// The Plex session's playing account uuid (v174); an older source has
+/// The Plex session's playing account uuid (v186); an older source has
 /// none, which the Hiqlite import projects as NULL.
-pub(crate) const PLEX_ACCOUNT_UUID_SCHEMA: i64 = 174;
+pub(crate) const PLEX_ACCOUNT_UUID_SCHEMA: i64 = 186;
 const _: () = assert!(migration_is(
     PLEX_ACCOUNT_UUID_SCHEMA,
     super::plex_accounts::SHARING_PLEX_SESSIONS_ACCOUNT_UUID,
@@ -171,6 +172,48 @@ const _: () = assert!(
         super::offload::SQLITE_MIGRATION
     ),
     "offload::SQLITE_INTRODUCED_SCHEMA does not name its migration"
+);
+const _: () = assert!(
+    migration_is(
+        super::watch_signal::SQLITE_INTRODUCED_SCHEMA,
+        super::watch_signal::SQLITE_MIGRATION
+    ),
+    "watch_signal::SQLITE_INTRODUCED_SCHEMA does not name its migration"
+);
+const _: () = assert!(
+    migration_is(
+        super::binge::SQLITE_INTRODUCED_SCHEMA,
+        super::binge::SQLITE_MIGRATION
+    ),
+    "binge::SQLITE_INTRODUCED_SCHEMA does not name its migration"
+);
+const _: () = assert!(
+    migration_is(
+        super::watch_signal::SQLITE_V2_SCHEMA,
+        super::watch_signal::SQLITE_V2_MIGRATION
+    ),
+    "watch_signal::SQLITE_V2_SCHEMA does not name its migration"
+);
+const _: () = assert!(
+    migration_is(
+        super::watch_signal::SQLITE_V3_SCHEMA,
+        super::watch_signal::SQLITE_V3_MIGRATION
+    ),
+    "watch_signal::SQLITE_V3_SCHEMA does not name its migration"
+);
+const _: () = assert!(
+    migration_is(
+        super::binge::SQLITE_V2_SCHEMA,
+        super::binge::SQLITE_V2_MIGRATION
+    ),
+    "binge::SQLITE_V2_SCHEMA does not name its migration"
+);
+const _: () = assert!(
+    migration_is(
+        super::binge::SQLITE_V3_SCHEMA,
+        super::binge::SQLITE_V3_MIGRATION
+    ),
+    "binge::SQLITE_V3_SCHEMA does not name its migration"
 );
 const _: () = assert!(
     migration_is(
@@ -251,9 +294,29 @@ const _: () = assert!(migration_is(
     super::subtitle_translation_indexes::JOB_OPERATION_INDEX
 ));
 const WAITER_CONSUMER_INDEX_VERSION: i64 = 165;
+const HISTORY_SWEEP_V3_VERSION: i64 = 175;
+const _: () = assert!(migration_is(
+    HISTORY_SWEEP_V3_VERSION,
+    super::analysis_history_sweep::MIGRATION_V3
+));
 const _: () = assert!(migration_is(
     WAITER_CONSUMER_INDEX_VERSION,
     super::background_job_waiter_indexes::CONSUMER_INDEX
+));
+/// Steps that delete stored rows and rely on `ON DELETE CASCADE` for the rows
+/// that reference them. They run with foreign keys on, as the replicated store
+/// always does; with them off the delete would orphan those rows and the
+/// step's integrity check would refuse it. None of them rebuilds a table that
+/// another table references.
+const CASCADING_VERSIONS: [i64; 2] = [HISTORY_SWEEP_V2_VERSION, HISTORY_SWEEP_V3_VERSION];
+const MAINTENANCE_INDEXES_VERSION: i64 = 168;
+const _: () = assert!(migration_is(
+    MAINTENANCE_INDEXES_VERSION,
+    super::background_job_maintenance_indexes::SCHEMA
+));
+const _: () = assert!(migration_is(
+    super::reader_turns::SQLITE_INTRODUCED_SCHEMA,
+    super::reader_turns::SCHEMA
 ));
 const _: () = assert!(migration_is(
     JOB_RESOURCES_VERSION,
@@ -1592,19 +1655,52 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     // as unconfirmed until the background re-proof of its digest, and each
     // core it publishes meanwhile names that node and boot.
     super::subtitle_translation_schema::UNCONFIRMED_MIGRATION,
-    // v168: linked Plex accounts (Plex source connector).
+    // v168: queue maintenance and enqueue read fewer finished rows.
+    super::background_job_maintenance_indexes::SCHEMA,
+    // v169: watch signals for Curator are decided in the watch write itself,
+    // sequenced per user and show, and claimed head-of-line.
+    super::watch_signal::SQLITE_MIGRATION,
+    // v170: binge plans (phase 2): the replicated plan-show mirror, members,
+    // invitations, skips and holder refs, and the outbox's plan and consent.
+    super::binge::SQLITE_MIGRATION,
+    // v171: watch-signal object set version 2: binge-plan consent from
+    // active membership, the anonymous `holder`, and the user-delete leave.
+    super::watch_signal::SQLITE_V2_MIGRATION,
+    // v172: binge object set version 2: which plan joins were queued, so a
+    // user delete leaves only plans Curator may have seen.
+    super::binge::SQLITE_V2_MIGRATION,
+    // v173: binge object set version 3: the plans people started, kept until
+    // Curator names them as requester, and the user-delete detach.
+    super::binge::SQLITE_V3_MIGRATION,
+    // v174: watch-signal object set version 3: a `holder` only for a regular
+    // episode, never a special Curator refuses.
+    super::watch_signal::SQLITE_V3_MIGRATION,
+    // v175: repeats of a failed forced analysis go at its next run, and
+    // history for a removed node is no longer protected. After v160, which
+    // recreates the version 2 sweep trigger.
+    super::analysis_history_sweep::MIGRATION_V3,
+    // v176: requests to sign in a new device from a signed-in one.
+    super::device_sign_ins::SCHEMA,
+    // v177: which of those requests nearby signed-in devices are offered.
+    super::device_sign_ins::NEARBY_SCHEMA,
+    // v178: additive per-engine speech model receipts (GPU proof and the
+    // measured cold window time). The model receipt table is unchanged.
+    super::subtitle_engine_receipts_schema::SCHEMA,
+    // v179: kinds of background work take turns at a full disk's readers.
+    super::reader_turns::SCHEMA,
+    // v180: linked Plex accounts (Plex source connector).
     super::plex_accounts::PLEX_ACCOUNTS_SCHEMA,
-    // v169: Plex imports beside their sharing_imports rows.
+    // v181: Plex imports beside their sharing_imports rows.
     super::plex_accounts::SHARING_PLEX_IMPORTS_SCHEMA,
-    // v170: Plex playback sessions.
+    // v182: Plex playback sessions.
     super::plex_accounts::SHARING_PLEX_SESSIONS_SCHEMA,
-    // v171: each Plex server's durable catalogue epoch.
+    // v183: each Plex server's durable catalogue epoch.
     super::plex_accounts::PLEX_SERVER_EPOCHS_SCHEMA,
-    // v172: the viewer's player on each Plex session row.
+    // v184: the viewer's player on each Plex session row.
     super::plex_accounts::SHARING_PLEX_SESSIONS_PLAYER_KEY,
-    // v173: the predecessor a make-before-break Plex successor names.
+    // v185: the predecessor a make-before-break Plex successor names.
     super::plex_accounts::SHARING_PLEX_SESSIONS_PREDECESSOR,
-    // v174: the Plex account a session plays as, under a user's own link.
+    // v186: the Plex account a session plays as, under a user's own link.
     super::plex_accounts::SHARING_PLEX_SESSIONS_ACCOUNT_UUID,
 ];
 
@@ -1981,6 +2077,8 @@ impl SqliteStore {
         // Authored HDR10+ in Dolby Vision titles, the same additive shape. File
         // reads project it, so it is installed before the store is handed out.
         super::hdr10plus_authored::install_sqlite(&conn)?;
+        // Each movie and show's own artwork logo, the same additive shape.
+        super::title_logos::install_sqlite(&conn)?;
         // Files a scan published, ahead of index discovery's backlog: the
         // same additive extension shape.
         super::fragment_index_fresh::install_sqlite(&conn)?;
@@ -2359,6 +2457,9 @@ impl SqliteStore {
                     "terminal history sweep version 2 needs version 1 installed".into(),
                 ));
             }
+            if version == HISTORY_SWEEP_V3_VERSION {
+                super::analysis_history_sweep::verify_sqlite_at(&tx, 2)?;
+            }
             if version == ANALYSIS_HISTORY_SWEEP_VERSION
                 && super::analysis_history_sweep::sqlite_version(&tx)?.is_some()
             {
@@ -2370,7 +2471,10 @@ impl SqliteStore {
                 super::subtitle_translation_schema::verify_sqlite_at(&tx, version)?;
                 // Published v158 and v159 precede the identity table; a
                 // private native predecessor must have replayed both.
-                super::analysis_history_sweep::verify_sqlite(&tx)?;
+                super::analysis_history_sweep::verify_sqlite_at(
+                    &tx,
+                    super::analysis_history_sweep::BEFORE_DISPATCH,
+                )?;
                 if Self::later_run_index_count(&tx)? != 2 {
                     return Err(StoreError::Migration(
                         "Activity later-run indexes are missing".into(),
@@ -2415,15 +2519,18 @@ impl SqliteStore {
             ));
         }
         if version == HISTORY_SWEEP_V2_VERSION {
-            super::analysis_history_sweep::verify_sqlite(&tx)?;
+            super::analysis_history_sweep::verify_sqlite_at(&tx, 2)?;
+        }
+        if version == HISTORY_SWEEP_V3_VERSION {
+            super::analysis_history_sweep::verify_sqlite_at(&tx, 3)?;
         }
         if version == LATER_RUN_INDEXES_VERSION && Self::later_run_index_count(&tx)? != 2 {
             return Err(StoreError::Migration(
                 "Activity later-run indexes are missing".into(),
             ));
         }
-        // Foreign keys are OFF for the step (see the caller), so integrity is
-        // checked here, before the step can commit.
+        // Foreign keys are OFF for most steps (see `run_migration_step`), so
+        // integrity is checked here, before the step can commit.
         let dangling: i64 =
             tx.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
                 row.get(0)
@@ -2439,14 +2546,33 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Run one step under the foreign-key setting it needs, and leave
+    /// enforcement on whether or not the step succeeds.
+    ///
+    /// A table rebuild (v6) has to DROP a table its children reference, so a
+    /// step runs with foreign keys off unless it is one of
+    /// [`CASCADING_VERSIONS`]. `PRAGMA foreign_keys` is a no-op *inside* a
+    /// transaction — which is where the step itself runs — so the toggle has
+    /// to happen out here. Either way `apply_migration_step` checks the whole
+    /// database before the step can commit.
+    fn run_migration_step(
+        conn: &Connection,
+        version: i64,
+        sql: &str,
+        already_applied: bool,
+    ) -> Result<(), StoreError> {
+        let enforced = CASCADING_VERSIONS.contains(&version);
+        conn.pragma_update(None, "foreign_keys", if enforced { "ON" } else { "OFF" })?;
+        let applied = Self::apply_migration_step(conn, version, sql, already_applied);
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        applied
+    }
+
     /// A fresh in-memory database migrated through `version`.
     pub(crate) fn open_migrated_through(version: usize) -> Result<Connection, StoreError> {
         let conn = Connection::open_in_memory()?;
         for (index, sql) in MIGRATIONS.iter().enumerate().take(version) {
-            conn.pragma_update(None, "foreign_keys", "OFF")?;
-            let applied = Self::apply_migration_step(&conn, index as i64 + 1, sql, false);
-            conn.pragma_update(None, "foreign_keys", "ON")?;
-            applied?;
+            Self::run_migration_step(&conn, index as i64 + 1, sql, false)?;
         }
         Ok(conn)
     }
@@ -2550,13 +2676,6 @@ impl SqliteStore {
         };
         for (index, sql) in MIGRATIONS.iter().enumerate().skip(current as usize) {
             let version = index as i64 + 1;
-            // Foreign keys are off for the duration of a migration. A table
-            // rebuild (v6) has to DROP a table its children reference, and
-            // `PRAGMA foreign_keys` is a no-op *inside* a transaction — which
-            // is where the migration itself runs — so the toggle has to happen
-            // out here. Integrity is re-checked below instead of enforced
-            // statement by statement.
-            conn.pragma_update(None, "foreign_keys", "OFF")?;
             // The DDL, the integrity check and the `user_version` bump commit
             // as one transaction. `PRAGMA user_version` writes the database
             // header through the pager, so it rolls back with the DDL when it
@@ -2581,9 +2700,7 @@ impl SqliteStore {
                     && super::subtitle_translation_schema::retarget_already_applied(conn)?)
                 || (version == 119
                     && super::subtitle_translation_schema::continuity_already_applied(conn)?);
-            let applied = Self::apply_migration_step(conn, version, sql, already_applied);
-            conn.pragma_update(None, "foreign_keys", "ON")?;
-            applied?;
+            Self::run_migration_step(conn, version, sql, already_applied)?;
             tracing::info!(version, "applied schema migration");
         }
 
@@ -2613,7 +2730,9 @@ impl SqliteStore {
         super::dv_title_jobs_schema::verify_sqlite(conn)?;
         super::subtitle_text_translation_schema::verify_sqlite(conn)?;
         super::shared_caption_schema::verify_sqlite(conn)?;
+        super::subtitle_engine_receipts_schema::verify_sqlite(conn)?;
         super::playback_handoffs::verify_sqlite(conn)?;
+        super::device_sign_ins::verify_sqlite(conn)?;
         super::access_tokens::verify_sqlite(conn)?;
         super::apply_indexes::verify_sqlite(conn)?;
         super::analysis_history_sweep::verify_sqlite(conn)?;
@@ -2625,6 +2744,7 @@ impl SqliteStore {
         super::dv_m7_attempts::verify_sqlite(conn)?;
         super::dv_m7_outcomes::verify_sqlite(conn)?;
         super::dv_active_area::verify_sqlite(conn)?;
+        super::reader_turns::verify_sqlite(conn)?;
         if !Self::native_authority_schema_exists(conn)? {
             return Err(StoreError::Migration(
                 "missing native storage identity schema".into(),
@@ -3242,6 +3362,32 @@ impl SettingsStore for SqliteStore {
                 .query_map(params![keys], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
                 .collect::<Result<_, _>>().map_err(StoreError::from)
         }).await
+    }
+
+    async fn settings_with_prefix(
+        &self,
+        prefix: &str,
+    ) -> Result<std::collections::BTreeMap<String, String>, StoreError> {
+        let prefix = prefix.to_owned();
+        self.with_read(move |conn| {
+            conn.prepare("SELECT key, value FROM settings WHERE key >= ?1 AND key < ?1 || char(1114111) ORDER BY key")?
+                .query_map(params![prefix], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+                .collect::<Result<_, _>>().map_err(StoreError::from)
+        })
+        .await
+    }
+
+    async fn delete_settings(&self, keys: &[&str]) -> Result<(), StoreError> {
+        crate::resource_settings::validate_legacy_keys(keys.iter().copied())?;
+        let keys = super::selected_settings_json(keys)?;
+        self.with_conn(move |conn| {
+            conn.execute(
+                "DELETE FROM settings WHERE key IN (SELECT value FROM json_each(?1))",
+                params![keys],
+            )?;
+            Ok(())
+        })
+        .await
     }
 
     async fn local_setting_hint(&self, key: &str) -> Result<Option<String>, StoreError> {

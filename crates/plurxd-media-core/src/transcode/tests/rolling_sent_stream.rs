@@ -38,6 +38,7 @@ fn context(codecs: &str, codec_facts: Option<FrozenHlsCodecFacts>) -> HlsContext
         file_id: 7,
         start_seconds: 0.0,
         media_origin_seconds: 0.0,
+        film_zero_seconds: 0,
         codecs: codecs.into(),
         supplemental_codecs: None,
         frame_rate: Some(23.976),

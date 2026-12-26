@@ -123,6 +123,11 @@ class MeridianProductionHostTest {
         compose.waitForIdle()
     }
 
+    /** A library card is read as one phrase that starts with its name. */
+    private fun openLibraryCard(name: String) {
+        compose.onNode(hasContentDescription(name, substring = true) and hasClickAction()).performClick()
+    }
+
     @Test fun actualHostRestoresSearchBranchReplacesSourceAndRetiresProfile() {
         start()
         primary("Search")
@@ -134,7 +139,7 @@ class MeridianProductionHostTest {
         compose.onNode(hasSetTextAction()).assertTextContains("glass")
         assertEquals(searchEntry, nav.currentBackStackEntry!!.id)
         primary("Libraries")
-        compose.onAllNodesWithText("Fixture films").onFirst().performClick()
+        openLibraryCard("Fixture films")
         compose.waitForIdle()
         assertEquals("7", nav.currentBackStackEntry!!.arguments!!.getString("ids"))
         val sourceEntry = nav.currentBackStackEntry!!.id
@@ -144,7 +149,7 @@ class MeridianProductionHostTest {
         compose.runOnIdle { nav.popBackStack() }
         compose.waitForIdle()
         assertEquals("libraries", nav.currentDestination!!.route)
-        compose.onAllNodesWithText("Fixture films").onFirst().performClick()
+        openLibraryCard("Fixture films")
         compose.waitForIdle()
         assertEquals("7", nav.currentBackStackEntry!!.arguments!!.getString("ids"))
         val configuration = InstrumentationRegistry.getInstrumentation().targetContext.resources.configuration

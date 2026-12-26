@@ -14,6 +14,8 @@ final class TVNavigationServer: @unchecked Sendable {
     private let homeTitles: Bool
     private let activeDvrRecording: Bool
     private let guideChannelCount: Int
+    private let titleBackdrop: Bool
+    private let titleLogo: Bool
     private var failHome = false
     private var failConnection = false
     func setHomeFailure(_ value: Bool) { queue.sync { failHome = value } }
@@ -21,13 +23,16 @@ final class TVNavigationServer: @unchecked Sendable {
 
     func allowSearchSuccess() { queue.sync { failSearch = false } }
     private var requestCounts: [String: Int] = [:]
+    /// The reader state of movie 1, as the long-press menu changes it.
+    private var movieWatched = false
+    private var movieListed = false
     private let epoch = Int64(Date().timeIntervalSince1970 * 1000)
     // Stay beyond the 240-second native case budget, including authentication and focus setup.
     private let channelProgrammeDurationMs: Int64 = 600_000
 
     func requestCount(_ path: String) -> Int { queue.sync { requestCounts[path, default: 0] } }
 
-    init(itemCount: Int = 416, includeShows: Bool = false, failSearch: Bool = false, playableTitles: Bool = false, playableShared: Bool = false, homeTitles: Bool = false, guideChannelCount: Int = 2, activeDvrRecording: Bool = false) throws {
+    init(itemCount: Int = 416, includeShows: Bool = false, failSearch: Bool = false, playableTitles: Bool = false, playableShared: Bool = false, homeTitles: Bool = false, guideChannelCount: Int = 2, activeDvrRecording: Bool = false, titleBackdrop: Bool = false, titleLogo: Bool = false) throws {
         self.itemCount = itemCount
         self.includeShows = includeShows
         self.failSearch = failSearch
@@ -35,6 +40,8 @@ final class TVNavigationServer: @unchecked Sendable {
         self.playableShared = playableShared
         self.homeTitles = homeTitles
         self.guideChannelCount = guideChannelCount
+        self.titleBackdrop = titleBackdrop
+        self.titleLogo = titleLogo
         self.activeDvrRecording = activeDvrRecording
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
@@ -93,6 +100,15 @@ final class TVNavigationServer: @unchecked Sendable {
                 self.serveVideo(connection, headers: headers)
                 return
             }
+            if plainPath == "/api/v1/images/title-logo.png" || plainPath == "/api/v1/images/title-backdrop.png" {
+                let name = String(plainPath.split(separator: "/").last!.dropLast(4))
+                let asset = Bundle(for: TVNavigationServer.self).url(forResource: name, withExtension: "png")!
+                let body = try! Data(contentsOf: asset)
+                var response = Data("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n".utf8)
+                response.append(body)
+                connection.send(content: response, completion: .contentProcessed { _ in connection.cancel() })
+                return
+            }
             if plainPath == "/api/v1/live-tv/sessions/fixture-live/master.m3u8" || (plainPath.hasPrefix("/api/v1/live-tv/sessions/fixture-live/navigation-live") && plainPath.hasSuffix(".ts")) {
                 let filename = plainPath.hasSuffix("master.m3u8") ? "navigation-live.m3u8" : String(plainPath.split(separator: "/").last!)
                 let ext = (filename as NSString).pathExtension
@@ -103,6 +119,13 @@ final class TVNavigationServer: @unchecked Sendable {
                 response.append(body)
                 connection.send(content: response, completion: .contentProcessed { _ in connection.cancel() })
                 return
+            }
+            switch String(request.prefix(while: { $0 != " " })) + " " + plainPath {
+            case "POST /api/v1/items/1/scrobble": self.movieWatched = true
+            case "POST /api/v1/items/1/unscrobble": self.movieWatched = false
+            case "PUT /api/v1/items/1/watchlist": self.movieListed = true
+            case "DELETE /api/v1/items/1/watchlist": self.movieListed = false
+            default: break
             }
             let body = self.response(path, requestBody: requestBody)
             let status = (plainPath == "/api/v1/search" && self.failSearch) || (plainPath == "/api/v1/hubs" && self.failHome) || (plainPath == "/api/v1/me" && self.failConnection) ? "500 Internal Server Error" : "200 OK"
@@ -183,7 +206,7 @@ final class TVNavigationServer: @unchecked Sendable {
                 "Synopsis section \(index + 1). " + String(repeating: "A synthetic sentence for television reading. ", count: 5)
                 + (index == 3 ? "FINAL SYNOPSIS LINE." : "")
             }
-            value = ["item": ["id": 1, "library_id": 1, "kind": "movie", "title": "A Movie 0",
+            value = ["item": ["id": 1, "library_id": 1, "kind": "movie", "title": "A Movie 0", "watch": ["watched": movieWatched],
                               "overview": paragraphs.joined(separator: "\n\n")], "files": playableTitles ? [["id": 1, "filename": "fixture.mp4", "duration_ms": 120000, "container": "mp4", "video_codec": "h264", "width": 640, "height": 360]] : []]
         case "/api/v1/items/10001":
             value = ["item": ["id": 10001, "library_id": 2, "kind": "show", "title": "Fixture show"],
@@ -196,6 +219,9 @@ final class TVNavigationServer: @unchecked Sendable {
         case "/api/v1/items/10003":
             value = ["item": ["id": 10003, "library_id": 2, "kind": "episode", "title": "Fixture episode",
                               "overview": "Synthetic episode information without starting playback."], "files": []]
+        case "/api/v1/items/1/scrobble", "/api/v1/items/1/unscrobble": value = ["ok": true, "updated": 1]
+        case "/api/v1/lists/watchlist":
+            value = ["items": movieListed ? [["id": 1, "library_id": 1, "kind": "movie", "title": "A Movie 0"]] : []]
         case "/api/v1/search":
             value = ["results": [["id": 1, "library_id": 1, "kind": "movie", "title": "A Movie 0"]]]
         case "/api/v1/shared/libraries":
@@ -304,13 +330,22 @@ final class TVNavigationServer: @unchecked Sendable {
                 let letter = String(UnicodeScalar(65 + min(25, id * 26 / itemCount))!)
                 let title = "\(letter) Movie \(id)"
                 return ["id": id + 1, "library_id": 1, "kind": "movie", "title": title,
-                        "sort_title": title.lowercased(), "year": 2000 + id / 16]
+                        "sort_title": title.lowercased(), "year": 2000 + id / 16,
+                        "watch": ["watched": id == 0 && movieWatched]]
             }
             if query["sort"] == "year" { items.reverse() }
             value = ["items": Array(items.dropFirst(offset).prefix(limit)), "total": items.count]
         default: value = [:]
         }
-        return try! JSONSerialization.data(withJSONObject: value)
+        return try! JSONSerialization.data(withJSONObject: path == "/api/v1/items/1" ? withTitleArtwork(value) : value)
+    }
+
+    private func withTitleArtwork(_ value: Any) -> Any {
+        guard var page = value as? [String: Any], var item = page["item"] as? [String: Any] else { return value }
+        if titleBackdrop { item["backdrop"] = "/api/v1/images/title-backdrop.png?v=1" }
+        if titleLogo { item["logo"] = "/api/v1/images/title-logo.png?v=1" }
+        page["item"] = item
+        return page
     }
 }
 #endif

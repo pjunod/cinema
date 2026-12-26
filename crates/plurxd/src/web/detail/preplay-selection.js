@@ -341,6 +341,8 @@ function episodeRow(ep){
   const epw=ep.watch, epdur=itemDurMs(ep);
   if(epw && !epw.watched && epw.position_ms>3000 && epdur) bits.push(`<span class="epleft">${esc(fmtDur(Math.max(0,epdur-epw.position_ms))+" left")}</span>`);
   if(ep.watch&&ep.watch.watched) bits.push('<span class="epwatched">✓ Watched</span>');
+  // Filled by paintBingeStrip from the show's binge read, matched by number.
+  bits.push(bingeBadgeSlot(ep));
   return `<div class="eprow" data-remote-item="${itemId}" onclick="location.hash='#/item/${itemId}'">
     ${epThumb(ep)}
     <div style="min-width:0">
@@ -753,6 +755,7 @@ async function viewItem(id,isCurrent=()=>true){
   pollDvFileActions(DV_FILE_PAGE_FILES,generation,true);
   paintItemAnnotations(id,generation);
   paintItemTags(id,generation);
+  paintBingeStrip(id,generation);
   restoreScroll();
   // One-click play from an episode list lands here and starts immediately.
   if(AUTOPLAY===String(id)){
@@ -863,7 +866,7 @@ function classicItemBody(p){
   } else if(p.shape==="episodes"){
     // Season: episodes as a list.
     const acts=watchControls(it);
-    body+=`${acts?`<div class="actions">${acts}</div>`:''}${offloadContainerActions(it)}
+    body+=`${bingeStripSlot(it)}${acts?`<div class="actions">${acts}</div>`:''}${offloadContainerActions(it)}
       <h2 class="section" style="margin:18px 0 0">${d.children.length} episode${d.children.length>1?'s':''}</h2>
       <div class="eplist">${d.children.map(episodeRow).join("")}</div>`;
   } else if(p.shape==="children"){
@@ -872,7 +875,7 @@ function classicItemBody(p){
     const label = it.kind==='folder'? 'Contents'
                 : p.childLabel==='Seasons'? 'Seasons' : 'Episodes';
     const acts=watchControls(it);
-    body+=`${acts?`<div class="actions">${acts}</div>`:''}${offloadContainerActions(it)}
+    body+=`${bingeStripSlot(it)}${acts?`<div class="actions">${acts}</div>`:''}${offloadContainerActions(it)}
       <h2 class="section" style="margin:18px 0 12px">${label}</h2>${grid(d.children)}`;
   } else if(p.shape==="folder"){
     body+=`<div class="empty">This folder is empty.</div>`;
@@ -883,7 +886,7 @@ function classicItemBody(p){
   return `<div class="hero">${bg}
     <div class="dwrap">
       <div class="poster">${artHtml(it)}</div>
-      <div class="dhead">${crumbs}<h1>${esc(it.title)}${editable?` <button class="ghost sm" title="Edit details" aria-label="Edit details" onclick='openEdit(${esc(JSON.stringify(it))})'>✎ Edit</button>`:''}${artBtn}${p.canFixMatch?fixMatchButton(p):""}</h1>${bookByline(it)}
+      <div class="dhead">${crumbs}<h1>${itemTitleHtml(it)}${editable?` <button class="ghost sm" title="Edit details" aria-label="Edit details" onclick='openEdit(${esc(JSON.stringify(it))})'>✎ Edit</button>`:''}${artBtn}${p.canFixMatch?fixMatchButton(p):""}</h1>${bookByline(it)}
         <div class="chips">${chips.join("")}</div>
         ${ratingsSlot(it)}
         ${(it.tags&&it.tags.length)?`<div class="chips">${it.tags.map(t=>`<span>${esc(t)}</span>`).join("")}</div>`:''}

@@ -257,6 +257,12 @@ pub async fn create(
         .store
         .create_user(username, &hash, req.is_admin)
         .await?;
+    // A binge holder ref for every open plan now, so the watch triggers find
+    // one the first time this person starts an episode of a planned show.
+    // The poll repeats it if this fails.
+    if let Err(error) = plurxd_app::binge::refresh_holder_refs(state.store.as_ref()).await {
+        tracing::warn!(target: "plurxd::integrate", %error, "binge holder refs for a new user");
+    }
     Ok(Json(user.into()))
 }
 

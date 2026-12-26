@@ -492,3 +492,32 @@ test("fixture assigned_libraries: the link marker shows only where the row asks 
   if(!r.link_required)assert.match(html,/Fixture library/,r.id);
  }
 });
+
+// The sizes, the address and the picture itself are checked in a real browser
+// by shared-watch-stage.browser.cjs; this keeps the ownership rule in CI.
+function watchHarness(hash){
+  const el={classList:{add(){},remove(){},toggle(){},contains:()=>false},style:{},setAttribute(){},removeAttribute(){},inert:true};
+  const calls=[],context={calls,console,JSON,Object,String,location:{hash},localStorage:{getItem:()=>null,setItem(){}},
+    window:{innerWidth:1440,innerHeight:900,scrollY:0,addEventListener(){}},document:{getElementById:()=>el,addEventListener(){}},
+    exactWireId:value=>String(value.id),sharedCatalogueHref:r=>"#/shared/item/"+r.item_id};
+  vm.createContext(context);
+  vm.runInContext(fs.readFileSync("crates/plurxd/src/web/player/watch-presentation.js","utf8"),context);
+  vm.runInContext(`watchLayout=()=>{};watchMount=()=>calls.push("local");watchMountShared=()=>calls.push("shared");
+    WATCH_ITEM_PAGE={item:{id:20,kind:"movie"},files:[{id:120}]};`,context);
+  return context;
+}
+test("a Shared play begun on its page takes that page's slot and never the local item with the same file number",()=>{
+  const meta={title:"Shared film",kind:"movie",sharedReference:{item_id:"5"},sharedCrumbs:[{label:"Shared film"}]};
+  const c=watchHarness("#/shared/item/5");c.meta=meta;
+  const run=code=>vm.runInContext(code,c);
+  assert.equal(run('watchPrepare("120",meta).page'),null);
+  assert.deepEqual(Array.from(c.calls),["shared"]);
+  assert.equal(run("WATCH.mode"),"slot");
+  assert.equal(run('watchPrepare("120",meta).page'),null,"a reopen for quality or retry stays Shared");
+  assert.equal(run('watchPrepare("120",{...meta,sharedCrumbs:undefined,title:"Next"}).shared.crumbs.at(-1).label'),"Next");
+  const elsewhere=watchHarness("#/shared");elsewhere.meta=meta;
+  assert.equal(vm.runInContext('watchPrepare("120",meta);WATCH.mode',elsewhere),"full","no page of its own, no slot");
+  const local=watchHarness("#/item/20");
+  assert.equal(vm.runInContext('watchPrepare("120",{}).page===WATCH_ITEM_PAGE&&WATCH.mode',local),"slot");
+  assert.deepEqual(Array.from(local.calls),["local"]);
+});

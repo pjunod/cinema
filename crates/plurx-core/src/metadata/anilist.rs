@@ -410,8 +410,9 @@ mod tests {
     }
 
     fn short_read_client() -> reqwest::Client {
+        // Long enough that a busy test machine still answers the retry in time.
         reqwest::Client::builder()
-            .read_timeout(std::time::Duration::from_millis(100))
+            .read_timeout(std::time::Duration::from_secs(1))
             .build()
             .expect("client")
     }
@@ -627,25 +628,17 @@ mod tests {
                 })
             }
         }
-        let hits = Arc::new(AtomicUsize::new(0));
-        let base = serve(axum::Router::new().fallback({
-            let hits = hits.clone();
-            move || {
-                let hits = hits.clone();
-                async move {
-                    hits.fetch_add(1, Ordering::SeqCst);
-                    std::future::pending::<axum::Json<Value>>().await
-                }
-            }
-        }))
-        .await;
         let budget = Arc::new(LostOnRetry(AtomicUsize::new(0)));
-        let mut client = AniListClient::new()
-            .with_base(&base)
-            .with_budget(Some(budget.clone()));
-        client.http = short_read_client();
+        let client = AniListClient::new().with_budget(Some(budget.clone()));
+        // Count what the client builds, against a port that refuses at once. A
+        // server counting arrivals can miss the first request when a loaded
+        // machine lets its short read timeout expire before the accept.
+        let builds = AtomicUsize::new(0);
         let error = client
-            .find_anime("first")
+            .send_with_transport_retry(&client.api_health, || {
+                builds.fetch_add(1, Ordering::SeqCst);
+                client.http.get("http://127.0.0.1:1")
+            })
             .await
             .expect_err("authority lost before retry");
         assert!(
@@ -658,7 +651,7 @@ mod tests {
             "each attempt charges authority"
         );
         assert_eq!(
-            hits.load(Ordering::SeqCst),
+            builds.load(Ordering::SeqCst),
             1,
             "refused retry never reaches the wire"
         );

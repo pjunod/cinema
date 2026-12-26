@@ -7,6 +7,9 @@ struct VodCacheOwner(Weak<Shared>);
 impl VodServe {
     pub(crate) fn register_playback_cache(self: &Arc<Self>, budget: &Arc<PlaybackCacheBudget>) {
         budget.register(Arc::new(VodCacheOwner(Arc::downgrade(&self.shared))));
+        budget.register(Arc::new(super::copied_audio::CopiedAudioCache {
+            root: super::copied_audio::evidence_root(&self.shared.runtime_cache),
+        }));
     }
 }
 

@@ -35,7 +35,7 @@ head guard anyway (33 of the 117 analysed preflight failures). It is now
 |---|---|
 | paperwork, scope | rerun (about a minute) |
 | preflight Python/Node units | successes from earlier *finished* runs are adopted as before; successes the cancelled run earned are not (it publishes no final journal) and run again |
-| fast Rust gate | reruns; the runner-local Cargo cache it had filled stays warm |
+| fast Rust gate | reused when a pass exists on the same Rust inputs ([RUST-GATE-IMAGE.md](RUST-GATE-IMAGE.md#reusing-a-pass)); otherwise it reruns, and the runner-local Cargo cache it had filled stays warm |
 | Apple, Android, web | rerun; native receipts only adopt other PRs' merged sources, so a superseded head never reused them |
 | worker controller proof | reruns, resuming from the evidence of earlier finished runs only; runs at all only when the PR touches its inputs (validation/worker_control_scope.py) |
 
@@ -211,9 +211,9 @@ the build slice (11 GiB) and plurxd exceed 30 GiB.
 
 ### 3. The Rust gate
 
-Pinned image, cgroup-sized parallelism and a single type-check; it stays on
-the nonvoter compile pool because the idle high-CPU runners do not apply the
-job's CPU, PID and swap limits. Details and timings:
+Pinned image, cgroup-sized parallelism and a single type-check; it runs in a
+one-job VM of the `ci-fleet-plurx-heavy-v1` label class, not on the idle
+high-CPU runners, which do not apply the job's CPU, PID and swap limits. Details and timings:
 [RUST-GATE-IMAGE.md](RUST-GATE-IMAGE.md).
 
 ### 4. The general lane

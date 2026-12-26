@@ -78,6 +78,20 @@ class Http:
         except (urllib.error.URLError, OSError, ValueError):
             return None
 
+    def read_file(self, path, limit):
+        """A small file from this server, or None when it is not there or too large."""
+        request = urllib.request.Request(
+            self.url(path), headers={"User-Agent": self.user_agent, "Authorization": f"Bearer {self.token}"})
+        try:
+            with self._opener.open(request, timeout=self.timeout) as response:
+                raw = response.read(limit + 1)
+                return raw if response.status == 200 and len(raw) <= limit else None
+        except urllib.error.HTTPError as error:
+            error.close()
+            return None
+        except (urllib.error.URLError, OSError, ValueError) as error:
+            raise ApiError(f"GET {self.path_of(path)}: {getattr(error, 'reason', error)}") from None
+
     def request(self, method, path, body=None, auth=True, timeout=None, headers=None):
         """Return ``(status, json_or_none)``; raise ApiError only when nothing answered."""
         headers = {**(headers or {}), "Accept": "application/json", "User-Agent": self.user_agent}

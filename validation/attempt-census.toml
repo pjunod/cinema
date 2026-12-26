@@ -129,6 +129,8 @@ seekPreparationDestination = { function = "ownsSeekPreparation", scopes = ["view
 blackFrameDecodeFailure = { function = "queueBlackFrameRecovery", scopes = ["lifecycle", "viewerAction"] }
 stallRecovery = { function = "retrySameDeliveryAfterStall", scopes = ["open", "viewerAction"] }
 itemFailureLadder = { function = "handleItemFailure", scopes = ["open", "viewerAction"] }
+itemFailureAfterNodeRetry = { function = "handleItemFailure", scopes = ["open", "viewerAction"] }
+mediaNodeRetryVerified = { function = "retryMediaOnNextNode", scopes = ["open"] }
 startupSurfaceFrame = { function = "sampleStartupSurfaceFrame", scopes = ["open", "viewerAction"] }
 displaySwitchObservation = { function = "recoverDolbyVisionAfterDisplaySwitch", scopes = ["open", "viewerAction"] }
 displaySwitchRetry = { function = "recoverDolbyVisionAfterDisplaySwitch", scopes = ["open", "viewerAction"] }

@@ -616,6 +616,86 @@ mod background_pass_tests {
         }
     }
 
+    /// A submitted request is as stranded as a queued one while its build
+    /// names a retired engine: no worker takes that build. One whose engine
+    /// still runs is the worker's.
+    #[tokio::test]
+    async fn a_submitted_request_of_a_retired_engine_is_replaced() {
+        let (_, state) = crate::http::tests::test_app_with_state();
+        let (live, old) = ("a".repeat(64), "b".repeat(64));
+        let local = state.node_id.clone();
+        let mut rows = Vec::new();
+        for (name, engine) in [("built-current", &live), ("built-retired", &old)] {
+            let row = queued(&state, name, engine, &local).await;
+            let claimed = state
+                .store
+                .claim_analysis_request(&local, row.not_before_ms.max(10), i64::MAX / 2)
+                .await
+                .expect("claim")
+                .expect("claimable");
+            assert_eq!(claimed.request_id, row.request_id);
+            let (source, pipeline) = ("c".repeat(64), engine.replace(['a', 'b'], "d"));
+            let job = plurx_core::store::NewClusterFragmentIndexJob {
+                cache_key: plurx_core::store::cluster_fragment_index_key(
+                    claimed.file_id,
+                    claimed.source_size,
+                    claimed.source_mtime,
+                    &source,
+                    &pipeline,
+                )
+                .expect("cache key"),
+                file_id: claimed.file_id,
+                source_size: claimed.source_size,
+                source_mtime: claimed.source_mtime,
+                source_sha256: source,
+                pipeline_sha256: pipeline,
+                priority: claimed.priority.clone(),
+                trigger: claimed.trigger.clone(),
+                target_node_id: claimed.target_node_id.clone(),
+                not_before_ms: 11,
+                created_at_ms: 11,
+            };
+            assert!(state
+                .store
+                .submit_fragment_index_analysis(&claimed, &job, 11)
+                .await
+                .expect("submit"));
+            rows.push(row.request_id);
+        }
+        let engines = inventory(&[(local.as_str(), live.as_str())], Some(&[local.as_str()]));
+        let mut cursor = String::new();
+        let report =
+            reconcile_retired_against(state.reconcile_context(), &engines, &mut cursor, 400, false)
+                .await
+                .expect("pass");
+        assert_eq!((report.retired, report.replaced), (1, 1));
+        for (id, expected) in rows.iter().zip(["submitted", "cancelled"]) {
+            let after = state
+                .store
+                .analysis_request(id)
+                .await
+                .expect("read")
+                .expect("row");
+            assert_eq!(after.state, expected);
+        }
+        let current = state
+            .store
+            .analysis_request(&rows[0])
+            .await
+            .expect("read")
+            .expect("row");
+        let preview = candidate_in(state.reconcile_context(), &current, &engines.engines, false)
+            .await
+            .expect("preview");
+        assert_eq!((preview.reason, preview.eligible), ("worker_owned", false));
+        let mut cursor = String::new();
+        let again =
+            reconcile_retired_against(state.reconcile_context(), &engines, &mut cursor, 400, false)
+                .await
+                .expect("pass");
+        assert_eq!((again.retired, again.replaced), (0, 0));
+    }
+
     /// No inventory, no retirement: an empty map is unknown, not "every
     /// engine retired".
     #[tokio::test]

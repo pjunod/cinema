@@ -15,8 +15,14 @@
 
 mod codec;
 pub(crate) mod codec_v2;
+#[cfg(any(target_os = "linux", test))]
+mod container_exit;
+#[cfg(target_os = "linux")]
+pub(crate) use container_exit::outside_pid_namespace;
 #[cfg(target_os = "linux")]
 mod direct_exit;
+#[cfg(any(target_os = "linux", test))]
+mod ended_processes;
 mod planning_exit;
 #[cfg(target_os = "linux")]
 mod reboot_exit;
@@ -48,6 +54,9 @@ use uuid::Uuid;
 #[cfg(target_os = "linux")]
 pub(crate) use worker::owned_operation_requested_bytes;
 pub use worker::{CustodyJournal, PendingOperation};
+
+/// The journal refuses new obligations beyond this many unsettled ones.
+pub const ACTIVE_OBLIGATION_LIMIT: usize = codec::ACTIVE_LIMIT;
 
 // Numeric projection only. A caller must separately hold one of the two
 // accepted extinction proofs for this exact local rolling-copy graph:

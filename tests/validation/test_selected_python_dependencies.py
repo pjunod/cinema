@@ -58,6 +58,26 @@ class SelectedPythonDependencyTests(unittest.TestCase):
                     self.assertRaisesRegex(r.ReceiptError, message):
                 d.archive_files(changed)
 
+    def test_the_image_wheel_replaces_the_download_and_is_still_verified(self):
+        with tempfile.TemporaryDirectory() as root:
+            wheel = Path(root) / 'numpy.whl'
+            response = io.BytesIO(b'downloaded')
+            with patch.object(d, 'IMAGE_WHEEL', wheel), \
+                    patch.object(d.urllib.request, 'build_opener') as opener:
+                opener.return_value.open.return_value = response
+                self.assertEqual(d.wheel_bytes(), b'downloaded')
+                opener.return_value.open.assert_called_once_with(d.URL, timeout=60)
+                opener.reset_mock()
+                wheel.write_bytes(b'corrupt image copy')
+                self.assertEqual(d.wheel_bytes(), b'corrupt image copy')
+                opener.assert_not_called()
+                # A bad image copy fails; it never falls back to the network.
+                with patch.object(d, 'host_profile'), \
+                        patch.object(d, 'STAGING', Path(root) / 'staging'), \
+                        self.assertRaisesRegex(r.ReceiptError, 'differs from the official pin'):
+                    d.stage(d.PROFILE, {})
+                opener.assert_not_called()
+
     def test_runtime_identity_rejects_wrong_profile_interpreter_and_package(self):
         value = {'profile': dict(d.PROFILE), 'root': '/owned/selected-python-numpy-fixture',
                  'python_sha256': 'a' * 64, 'python_version': '3.12.12', 'python_implementation': 'cpython',

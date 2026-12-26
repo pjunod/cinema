@@ -1890,6 +1890,7 @@ printf '%s\n' '{}'
         source_tick,
         source_origin,
         native_bl: (64, 64),
+        enhancement_index: None,
         source_clock,
         source_mastering: Ok(None),
         source_mastering_minimum: Ok(None),

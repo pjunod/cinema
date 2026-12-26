@@ -11,6 +11,7 @@ use crate::{
 };
 use std::{
     ffi::OsStr,
+    io::Write,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -209,17 +210,24 @@ pub fn lifecycle(i: &InstallationV1, operation: Operation) -> Result<ControlResu
     require_owner(i)?;
     let store = TransactionStore::locked(i)?;
     if operation == Operation::Start {
+        // A journal that wants the server running stays until it is.
+        store.settle_unchanged(i, false)?;
         if let Some(j) = store.active()?.filter(|j| !j.terminal()) {
-            return Err(Error::new(
-                ErrorCode::RecoveryRequired,
-                transaction::recovery_message(
-                    i,
-                    &j,
-                    "unresolved transaction holds startup; run explicit recovery".into(),
-                ),
-            ));
+            if !transaction::starts_unchanged(i, &j) {
+                return Err(Error::new(
+                    ErrorCode::RecoveryRequired,
+                    transaction::recovery_message(
+                        i,
+                        &j,
+                        "unresolved transaction holds startup; run explicit recovery".into(),
+                    ),
+                ));
+            }
+            // Never start files that are not the ones the journal stopped.
+            transaction::verify_unchanged(i, &store, &j)?;
         }
         let after = supervisor::start(i)?;
+        store.settle_unchanged(i, after.process.is_some())?;
         return Ok(ControlResultV1::Operation {
             operation,
             service_state: after.state,
@@ -249,7 +257,7 @@ pub fn lifecycle(i: &InstallationV1, operation: Operation) -> Result<ControlResu
         })
     })();
     if let Err(e) = &result {
-        record_failure(&store, &mut j, e)?;
+        record_start_failure(i, &store, &mut j, e)?;
     }
     result
 }
@@ -257,27 +265,38 @@ pub(crate) fn authorize_start(store: &TransactionStore, j: &mut JournalV1) -> Re
     let me = process::inspect(std::process::id())?;
     j.worker_pid = Some(me.pid);
     j.worker_generation = Some(me.generation);
-    j.start_permit_expires = Some(crate::unix_time()?.saturating_add(90));
+    // The permit covers the whole wait it authorizes. The guard also requires
+    // this worker to be alive, and every end of the wait withdraws the permit.
+    j.start_permit_expires = Some(crate::unix_time()?.saturating_add(STARTING_WAIT.as_secs() + 30));
     store.save(j)
+}
+/// What an authenticated daemon's identity says about the start being waited for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Readiness {
+    Ready,
+    /// The expected daemon, still starting.
+    Starting(&'static str),
+    /// Not the daemon this start was for. Waiting cannot change that.
+    Wrong(&'static str),
 }
 /// Identity is already authenticated by BoundDaemon; readiness additionally pins
 /// source/version and the pre-stop node rather than trusting systemctl's exit.
-fn readiness_problem(
+fn readiness(
     expected_version: &str,
     expected_commit: Option<&str>,
     expected_node: Option<&str>,
     id: &DaemonIdentityV1,
-) -> Option<&'static str> {
+) -> Readiness {
     if id.version != expected_version {
-        Some("authenticated daemon reports a different version")
+        Readiness::Wrong("authenticated daemon reports a different version")
     } else if expected_commit.is_some_and(|commit| id.build != commit) {
-        Some("authenticated daemon reports a different build")
+        Readiness::Wrong("authenticated daemon reports a different build")
     } else if expected_node.is_some_and(|node| id.node_id != node) {
-        Some("authenticated daemon reports a different node")
+        Readiness::Wrong("authenticated daemon reports a different node")
     } else if !id.ready {
-        Some("authenticated daemon matches the expected identity but is not ready; check /readyz and the daemon log, then retry recovery once the daemon is ready")
+        Readiness::Starting("authenticated daemon matches the expected identity but is not ready; check /readyz and the daemon log, then retry recovery once the daemon is ready")
     } else {
-        None
+        Readiness::Ready
     }
 }
 #[cfg(test)]
@@ -287,13 +306,98 @@ pub(crate) fn readiness_matches(
     id: &DaemonIdentityV1,
     expected_commit: Option<&str>,
 ) -> bool {
-    readiness_problem(
+    readiness(
         &i.current_version,
         expected_commit,
         j.expected_node_id.as_deref(),
         id,
-    )
-    .is_none()
+    ) == Readiness::Ready
+}
+
+/// Every start gets this long, whatever is observed meanwhile: launchd or
+/// systemd may take a moment to show the process, and may start it twice.
+const READY_WAIT: Duration = Duration::from_secs(60);
+/// A daemon that is still alive and still starting is given this long in all.
+/// Startup validates encoders and media pipelines before it listens. That is
+/// under a minute on an idle machine and several on one busy with other work,
+/// so elapsed time alone says nothing about whether the start failed.
+const STARTING_WAIT: Duration = Duration::from_secs(600);
+const STARTING_NOTICE: Duration = Duration::from_secs(30);
+
+/// One look at a start that is not ready yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StartView {
+    /// The supervisor's process, with nothing yet showing it is the wrong one.
+    Alive(process::KernelProcess),
+    /// The supervisor has no process.
+    Gone,
+    /// The supervisor's process is not the daemon this start was for.
+    Wrong,
+    /// The supervisor could not be asked this time.
+    Unknown,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StartVerdict {
+    Wait,
+    /// Stop waiting; the reason, when the last look does not already give it.
+    GiveUp(Option<String>),
+}
+/// Decides how long an unready start is waited for. After `READY_WAIT` only
+/// the process then starting is followed: the wait ends when it exits, when it
+/// proves to be the wrong daemon, or at `STARTING_WAIT`.
+#[derive(Debug, Default)]
+struct StartWait {
+    /// What the last answered look inside `READY_WAIT` showed.
+    seen: Option<process::KernelProcess>,
+    followed: Option<process::KernelProcess>,
+}
+impl StartWait {
+    fn after(&mut self, elapsed: Duration, view: StartView) -> StartVerdict {
+        if elapsed < READY_WAIT {
+            match view {
+                StartView::Alive(now) => self.seen = Some(now),
+                StartView::Gone | StartView::Wrong => self.seen = None,
+                StartView::Unknown => (),
+            }
+            return StartVerdict::Wait;
+        }
+        if elapsed >= STARTING_WAIT {
+            return StartVerdict::GiveUp(Some(format!(
+                "the server was still starting after {} s",
+                STARTING_WAIT.as_secs()
+            )));
+        }
+        match (view, &self.followed) {
+            (StartView::Alive(now), Some(followed)) if now == *followed => StartVerdict::Wait,
+            (StartView::Alive(now), None) => {
+                self.followed = Some(now);
+                StartVerdict::Wait
+            }
+            (StartView::Alive(_) | StartView::Gone, Some(followed)) => {
+                StartVerdict::GiveUp(Some(format!(
+                    "the server process {} ended before it became ready",
+                    followed.pid
+                )))
+            }
+            // One unanswered query, as a busy machine gives, decides nothing
+            // while the last answer showed a process.
+            (StartView::Unknown, followed) if followed.is_some() || self.seen.is_some() => {
+                StartVerdict::Wait
+            }
+            (StartView::Gone | StartView::Wrong | StartView::Unknown, _) => {
+                StartVerdict::GiveUp(None)
+            }
+        }
+    }
+}
+/// A daemon that cannot be bound is not reachable yet, unless the refusal says
+/// the socket or its peer is not the supervisor's process.
+fn view_after_refusal(view: StartView, refusal: &Error) -> StartView {
+    if refusal.code == ErrorCode::IdentityMismatch && matches!(view, StartView::Alive(_)) {
+        StartView::Wrong
+    } else {
+        view
+    }
 }
 
 pub(crate) fn wait_ready(
@@ -309,28 +413,77 @@ fn wait_bound_ready(
     j: &JournalV1,
     expected_commit: Option<&str>,
 ) -> Result<BoundDaemon> {
-    let until = Instant::now() + Duration::from_secs(60);
+    let started = Instant::now();
+    let mut wait = StartWait::default();
+    let mut noticed = READY_WAIT;
     loop {
-        let detail = match BoundDaemon::connect(i) {
-            Ok(bound) => match readiness_problem(
-                &i.current_version,
-                expected_commit,
-                j.expected_node_id.as_deref(),
-                &bound.identity,
-            ) {
-                None => return Ok(bound),
-                Some(problem) => problem.to_string(),
-            },
-            Err(error) => format!(
+        let unverified = |error: &Error| {
+            format!(
                 "could not verify the daemon through native control: {}",
                 error.message
-            ),
+            )
         };
-        if Instant::now() >= until {
+        let (view, detail) = match supervisor::observe(i) {
+            Err(error) => (StartView::Unknown, unverified(&error)),
+            Ok(observed) => {
+                let view = observed
+                    .process
+                    .clone()
+                    .map_or(StartView::Gone, StartView::Alive);
+                match BoundDaemon::connect_observed(i, observed) {
+                    Ok(bound) => match readiness(
+                        &i.current_version,
+                        expected_commit,
+                        j.expected_node_id.as_deref(),
+                        &bound.identity,
+                    ) {
+                        Readiness::Ready => return Ok(bound),
+                        Readiness::Starting(problem) => (view, problem.to_string()),
+                        Readiness::Wrong(problem) => (StartView::Wrong, problem.to_string()),
+                    },
+                    Err(error) => (view_after_refusal(view, &error), unverified(&error)),
+                }
+            }
+        };
+        let elapsed = started.elapsed();
+        if let StartVerdict::GiveUp(reason) = wait.after(elapsed, view) {
+            let detail = match reason {
+                Some(reason) => format!("{reason}; {detail}"),
+                None => detail,
+            };
             return Err(supervisor::explain_failed_start(i, detail));
+        }
+        if let Some(followed) = wait.followed.as_ref().filter(|_| elapsed >= noticed) {
+            // The only output of a wait that can last minutes; stdout carries
+            // the response. Whoever was reading may be gone, and the wait goes on.
+            let _ = writeln!(
+                std::io::stderr(),
+                "The server is still starting (process {}, {} s so far); waiting for it to become ready.",
+                followed.pid,
+                elapsed.as_secs()
+            );
+            noticed = elapsed + STARTING_NOTICE;
         }
         std::thread::sleep(Duration::from_millis(250));
     }
+}
+/// A restart replaces nothing, so once its new daemon is up there is nothing to
+/// recover, however long it takes to become ready. An open journal would hold
+/// every later operation and the tray's controls. With no daemon the journal
+/// stays open: it is the only record that the server should be running.
+fn restart_is_over(j: &JournalV1, observed: &supervisor::Observation) -> bool {
+    j.operation == Operation::Restart && j.phase == Phase::Restoring && observed.process.is_some()
+}
+fn record_start_failure(
+    i: &InstallationV1,
+    store: &TransactionStore,
+    j: &mut JournalV1,
+    e: &Error,
+) -> Result<()> {
+    if supervisor::observe(i).is_ok_and(|observed| restart_is_over(j, &observed)) {
+        j.transition(Phase::Committed)?;
+    }
+    record_failure(store, j, e)
 }
 pub(crate) fn record_failure(store: &TransactionStore, j: &mut JournalV1, e: &Error) -> Result<()> {
     j.detail = Some(e.message.clone());
@@ -356,12 +509,18 @@ pub fn update_status(i: &InstallationV1, id: Option<&str>) -> Result<ControlResu
     }
     Ok(match j {
         None => update_result(UpdateState::Idle, None, None, None),
-        Some(j) => update_result(
-            j.state(),
-            j.target_version,
-            Some(j.transaction_id),
-            j.failed.then(|| "Operation requires inspection; authorized recovery CLI provides private diagnostics".into()),
-        ),
+        Some(j) => {
+            // A server restart that ended only outlasted its wait; an upgrade
+            // that failed and still committed keeps its caveat.
+            let needs_inspection =
+                j.failed && (j.phase != Phase::Committed || j.target_version.is_some());
+            let detail = needs_inspection.then(|| {
+                "Operation requires inspection; \
+                 authorized recovery CLI provides private diagnostics"
+                    .into()
+            });
+            update_result(j.state(), j.target_version, Some(j.transaction_id), detail)
+        }
     })
 }
 fn update_result(
@@ -853,10 +1012,7 @@ fn restart_unchanged(
     j: &mut JournalV1,
 ) -> Result<()> {
     let result = (|| {
-        if j.initial_running
-            && j.operation != Operation::Stop
-            && !disabled_since(j, &supervisor::observe(i)?)
-        {
+        if transaction::wants_running(j) && !disabled_since(j, &supervisor::observe(i)?) {
             authorize_start(store, j)?;
             supervisor::request_start(i)?;
             wait_ready(i, j, None)?;
@@ -867,7 +1023,7 @@ fn restart_unchanged(
         store.save(j)
     })();
     if let Err(error) = &result {
-        record_failure(store, j, error)?;
+        record_start_failure(i, store, j, error)?;
     }
     result
 }
@@ -949,6 +1105,23 @@ mod readiness_tests {
             },
             policy_revision: "fixture".into(),
         };
+        let mut up = now(StartupState::Enabled);
+        assert!(
+            !restart_is_over(&j, &up),
+            "with no daemon the journal still says one should run"
+        );
+        up.process = Some(process::KernelProcess {
+            pid: 1,
+            uid: 501,
+            generation: String::new(),
+        });
+        assert!(restart_is_over(&j, &up), "a slow daemon needs no recovery");
+        j.operation = Operation::Upgrade;
+        assert!(
+            !restart_is_over(&j, &up),
+            "an upgrade still has files to prove"
+        );
+        j.operation = Operation::Restart;
         assert!(disabled_since(&j, &now(StartupState::Disabled)));
         assert!(!disabled_since(&j, &now(StartupState::Enabled)));
         j.initial_startup = StartupStateV1::new(StartupState::Disabled);
@@ -981,18 +1154,157 @@ mod readiness_tests {
             },
             ready: false,
         };
-        let problem = |identity: &DaemonIdentityV1| {
-            readiness_problem("0.9.3", Some("commit"), Some("node"), identity)
+        let state = |identity: &DaemonIdentityV1| {
+            readiness("0.9.3", Some("commit"), Some("node"), identity)
         };
-        assert!(problem(&identity).is_some_and(|detail| detail.contains("/readyz")));
+        assert!(
+            matches!(state(&identity), Readiness::Starting(detail) if detail.contains("/readyz"))
+        );
         identity.ready = true;
-        assert_eq!(problem(&identity), None);
+        assert_eq!(state(&identity), Readiness::Ready);
         identity.node_id = "other".into();
-        assert!(problem(&identity).is_some_and(|detail| detail.contains("different node")));
+        assert!(
+            matches!(state(&identity), Readiness::Wrong(detail) if detail.contains("different node"))
+        );
         identity.build = "other".into();
-        assert!(problem(&identity).is_some_and(|detail| detail.contains("different build")));
+        assert!(
+            matches!(state(&identity), Readiness::Wrong(detail) if detail.contains("different build"))
+        );
         identity.version = "0.9.4".into();
-        assert!(problem(&identity).is_some_and(|detail| detail.contains("different version")));
+        assert!(
+            matches!(state(&identity), Readiness::Wrong(detail) if detail.contains("different version"))
+        );
+        // A daemon that is not this start's is never waited for as "starting".
+        identity.ready = false;
+        assert!(matches!(state(&identity), Readiness::Wrong(_)));
+    }
+
+    fn daemon(pid: u32) -> process::KernelProcess {
+        process::KernelProcess {
+            pid,
+            uid: 501,
+            generation: format!("generation-{pid}"),
+        }
+    }
+    const EARLY: Duration = Duration::from_secs(59);
+    const LATE: Duration = Duration::from_secs(127);
+
+    #[test]
+    fn a_start_slower_than_the_ordinary_wait_is_followed_while_its_process_lives() {
+        // The 2026-12-24 install: socket open 127 s after the start request.
+        let mut wait = StartWait::default();
+        assert_eq!(
+            wait.after(EARLY, StartView::Alive(daemon(7))),
+            StartVerdict::Wait
+        );
+        assert_eq!(
+            wait.after(READY_WAIT, StartView::Alive(daemon(7))),
+            StartVerdict::Wait
+        );
+        assert_eq!(
+            wait.after(LATE, StartView::Alive(daemon(7))),
+            StartVerdict::Wait
+        );
+        assert_eq!(wait.after(LATE, StartView::Unknown), StartVerdict::Wait);
+        assert_eq!(
+            wait.after(
+                STARTING_WAIT - Duration::from_secs(1),
+                StartView::Alive(daemon(7))
+            ),
+            StartVerdict::Wait
+        );
+        assert!(matches!(
+            wait.after(STARTING_WAIT, StartView::Alive(daemon(7))),
+            StartVerdict::GiveUp(Some(reason)) if reason.contains("still starting after 600 s")
+        ));
+    }
+
+    #[test]
+    fn a_start_with_no_process_fails_at_the_ordinary_wait() {
+        for last in [StartView::Gone, StartView::Wrong] {
+            let mut wait = StartWait::default();
+            // Launch races and a supervisor's own second attempt stay inside it.
+            assert_eq!(wait.after(EARLY, StartView::Gone), StartVerdict::Wait);
+            assert_eq!(
+                wait.after(EARLY, StartView::Alive(daemon(7))),
+                StartVerdict::Wait
+            );
+            assert_eq!(
+                wait.after(EARLY, StartView::Alive(daemon(8))),
+                StartVerdict::Wait
+            );
+            assert_eq!(
+                wait.after(READY_WAIT, last.clone()),
+                StartVerdict::GiveUp(None)
+            );
+            // Nothing was alive at the last answer, so silence proves nothing.
+            let mut wait = StartWait::default();
+            assert_eq!(wait.after(EARLY, last), StartVerdict::Wait);
+            assert_eq!(
+                wait.after(READY_WAIT, StartView::Unknown),
+                StartVerdict::GiveUp(None)
+            );
+        }
+    }
+
+    #[test]
+    fn an_unanswered_supervisor_query_as_the_ordinary_wait_ends_does_not_fail_a_live_start() {
+        let mut wait = StartWait::default();
+        assert_eq!(
+            wait.after(EARLY, StartView::Alive(daemon(7))),
+            StartVerdict::Wait
+        );
+        assert_eq!(wait.after(EARLY, StartView::Unknown), StartVerdict::Wait);
+        assert_eq!(
+            wait.after(READY_WAIT, StartView::Unknown),
+            StartVerdict::Wait
+        );
+        assert_eq!(
+            wait.after(LATE, StartView::Alive(daemon(7))),
+            StartVerdict::Wait
+        );
+        assert_eq!(wait.followed, Some(daemon(7)));
+    }
+
+    #[test]
+    fn a_followed_process_that_is_not_this_starts_daemon_ends_the_wait_as_wrong_not_as_ended() {
+        let mut wait = StartWait::default();
+        assert_eq!(
+            wait.after(READY_WAIT, StartView::Alive(daemon(7))),
+            StartVerdict::Wait
+        );
+        assert_eq!(
+            wait.after(LATE, StartView::Wrong),
+            StartVerdict::GiveUp(None)
+        );
+        let alive = StartView::Alive(daemon(7));
+        let mismatch = Error::new(ErrorCode::IdentityMismatch, "peer");
+        let closed = Error::new(ErrorCode::Unavailable, "not listening");
+        assert_eq!(
+            view_after_refusal(alive.clone(), &mismatch),
+            StartView::Wrong
+        );
+        assert_eq!(view_after_refusal(alive.clone(), &closed), alive);
+        // With no process there is nothing to call wrong.
+        assert_eq!(
+            view_after_refusal(StartView::Gone, &mismatch),
+            StartView::Gone
+        );
+    }
+
+    #[test]
+    fn a_followed_start_fails_as_soon_as_its_process_ends_or_is_replaced() {
+        for view in [StartView::Gone, StartView::Alive(daemon(8))] {
+            let mut wait = StartWait::default();
+            assert_eq!(
+                wait.after(READY_WAIT, StartView::Alive(daemon(7))),
+                StartVerdict::Wait
+            );
+            assert!(matches!(
+                wait.after(LATE, view),
+                StartVerdict::GiveUp(Some(reason)) if reason.contains("process 7 ended")
+            ));
+        }
     }
 }
 

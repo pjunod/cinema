@@ -37,7 +37,7 @@ pub enum Feature {
     ReplicaReads,
     ClockGuard,
     JobDistribution,
-    LivetvOwnership,
+    LivetvWorkers,
     ActivityAggregation,
 }
 
@@ -60,7 +60,6 @@ pub enum Reason {
     Local,
     LeaderFallback,
     Done,
-    Owned,
     Reported,
     Unreachable,
 }
@@ -87,7 +86,7 @@ impl Feature {
         Self::ReplicaReads,
         Self::ClockGuard,
         Self::JobDistribution,
-        Self::LivetvOwnership,
+        Self::LivetvWorkers,
         Self::ActivityAggregation,
     ];
 
@@ -103,7 +102,7 @@ impl Feature {
             Self::ReplicaReads => "replica_reads",
             Self::ClockGuard => "clock_guard",
             Self::JobDistribution => "job_distribution",
-            Self::LivetvOwnership => "livetv_ownership",
+            Self::LivetvWorkers => "livetv_workers",
             Self::ActivityAggregation => "activity_aggregation",
         }
     }
@@ -127,7 +126,7 @@ impl Feature {
             Self::ReplicaReads => &[Local, LeaderFallback],
             Self::ClockGuard => &[Refused],
             Self::JobDistribution => &[Done, Failed],
-            Self::LivetvOwnership => &[Owned],
+            Self::LivetvWorkers => &[Started, Refused, Failed],
             Self::ActivityAggregation => &[Reported, Unreachable],
         }
     }
@@ -171,7 +170,6 @@ impl Reason {
             Self::Local => "local",
             Self::LeaderFallback => "leader_fallback",
             Self::Done => "done",
-            Self::Owned => "owned",
             Self::Reported => "reported",
             Self::Unreachable => "unreachable",
         }
@@ -187,7 +185,6 @@ impl Reason {
             | Self::Served
             | Self::Local
             | Self::Done
-            | Self::Owned
             | Self::Reported => ReasonKind::Success,
             Self::LeaderFallback => ReasonKind::Fallback,
             Self::AdmissionRefused
@@ -253,6 +250,12 @@ static RECORDER: LazyLock<Recorder> = LazyLock::new(Recorder::default);
 /// kept only for refusals. Cheap: callers may use it on any request path.
 pub fn record(feature: Feature, reason: Reason, detail: &str) {
     RECORDER.record_at(unix_now(), feature, reason, detail, None);
+}
+
+/// The process-wide recorder, for a caller that holds one so a test can
+/// give it its own.
+pub fn recorder() -> &'static Recorder {
+    &RECORDER
 }
 
 /// [`record`] for an outcome that names the peer node involved.
@@ -355,6 +358,11 @@ fn bounded(text: &str, limit: usize) -> String {
 }
 
 impl Recorder {
+    /// [`record`] into this recorder.
+    pub fn record(&self, feature: Feature, reason: Reason, detail: &str) {
+        self.record_at(unix_now(), feature, reason, detail, None);
+    }
+
     pub fn record_at(
         &self,
         now_unix: i64,
@@ -947,6 +955,10 @@ pub struct FeatureCell {
     pub last_refusal_unix: Option<i64>,
     #[serde(default)]
     pub recent_refusals: Vec<RecentRefusal>,
+    /// Work the node is carrying now, for a feature with a gauge (Live TV:
+    /// tuner streams held). Absent from older peers and other features.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -1034,16 +1046,10 @@ pub fn derive_state(
 struct FeatureFacts {
     setting: FeatureSetting,
     applicable: bool,
-    /// A state read from the node itself rather than derived from outcome
-    /// counters (Live TV ownership is a gauge, not an event).
-    observed: Option<Observed>,
-}
-
-/// A feature's state as the node observes it now.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Observed {
-    Working,
-    CannotAdmit,
+    /// Work this node is carrying now, read from the node itself rather than
+    /// from outcome events: the tuner streams a Live TV channel worker holds.
+    /// `None` for a feature with no such gauge.
+    active: Option<u64>,
 }
 
 /// What the daemon read about this node for its own answer: the operator
@@ -1058,9 +1064,12 @@ pub struct LocalFeatureInputs {
     pub shared_subtitles: bool,
     pub replica_reads: bool,
     pub clock_enforced: bool,
-    /// Live TV: enabled, owned by this node, device proved. `None` when the
-    /// settings could not be read.
-    pub live_tv: Option<(bool, bool, bool)>,
+    /// Whether Live TV is enabled; `false` when the settings could not be
+    /// read. Any node may be chosen as a channel worker, so there is no
+    /// per-node ownership to read.
+    pub live_tv: bool,
+    /// Tuner streams this node holds now as a Live TV channel worker.
+    pub live_tv_streams: u64,
     /// This node runs the adaptive resource ledger.
     pub resource_ledger: bool,
     /// This node reads through a bounded local replica.
@@ -1080,9 +1089,7 @@ fn feature_facts(inputs: &LocalFeatureInputs, feature: Feature) -> FeatureFacts 
             enabled: inputs.clock_enforced,
             ..FeatureSetting::enforced()
         },
-        Feature::LivetvOwnership => {
-            FeatureSetting::toggle(inputs.live_tv.is_some_and(|(enabled, _, _)| enabled))
-        }
+        Feature::LivetvWorkers => FeatureSetting::toggle(inputs.live_tv),
         _ => FeatureSetting::always(),
     };
     let applicable = match feature {
@@ -1091,20 +1098,16 @@ fn feature_facts(inputs: &LocalFeatureInputs, feature: Feature) -> FeatureFacts 
         Feature::RemotePlacement => cfg!(target_os = "linux") && inputs.resource_ledger,
         // Only a replicated reader has a local replica to read.
         Feature::ReplicaReads => inputs.replica_reader,
-        // One node owns the tuner; on the others there is nothing to show.
-        Feature::LivetvOwnership => inputs.live_tv.is_some_and(|(_, owner, _)| owner),
         _ => true,
     };
-    let observed = match (feature, inputs.live_tv) {
-        (Feature::LivetvOwnership, Some((_, _, true))) => Some(Observed::Working),
-        // The owner that has not proved its device cannot start a tuner.
-        (Feature::LivetvOwnership, Some((_, _, false))) => Some(Observed::CannotAdmit),
+    let active = match feature {
+        Feature::LivetvWorkers => Some(inputs.live_tv_streams),
         _ => None,
     };
     FeatureFacts {
         setting,
         applicable,
-        observed,
+        active,
     }
 }
 
@@ -1142,7 +1145,7 @@ fn local_features_from(
             let FeatureFacts {
                 setting,
                 applicable,
-                observed,
+                active,
             } = facts(feature);
             let counters = recorder.cell(now_unix, feature);
             let mut state = derive_state(feature, &setting, applicable, &counters.outcomes_window);
@@ -1153,14 +1156,17 @@ fn local_features_from(
                 state = cell_state::CANNOT_ADMIT;
             }
             let live = applicable && setting.enabled;
-            match observed.filter(|_| live) {
-                Some(Observed::Working) => state = cell_state::WORKING,
-                Some(Observed::CannotAdmit) => state = cell_state::CANNOT_ADMIT,
-                None => {}
+            // Work the node is carrying right now is a success the window may
+            // not hold yet (a stream started an hour ago). It can lift the
+            // state, never lower it: refusals stay visible beside it.
+            if live && active.is_some_and(|held| held > 0) {
+                if state == cell_state::IDLE {
+                    state = cell_state::WORKING;
+                } else if state == cell_state::CANNOT_ADMIT {
+                    state = cell_state::REFUSING_SOME;
+                }
             }
-            let ready = live
-                && (!feature.admission_gated() || can_admit)
-                && observed != Some(Observed::CannotAdmit);
+            let ready = live && (!feature.admission_gated() || can_admit);
             LocalFeature {
                 id: feature.id().to_owned(),
                 cell: FeatureCell {
@@ -1172,6 +1178,7 @@ fn local_features_from(
                     last_success_unix: counters.last_success_unix,
                     last_refusal_unix: counters.last_refusal_unix,
                     recent_refusals: counters.recent_refusals,
+                    active: active.filter(|_| live),
                 },
                 setting,
             }
@@ -1274,6 +1281,7 @@ pub fn assemble(now_unix: i64, reports: Vec<NodeReport>) -> ClusterFeatures {
                     last_success_unix: None,
                     last_refusal_unix: None,
                     recent_refusals: Vec::new(),
+                    active: None,
                 });
             }
         }

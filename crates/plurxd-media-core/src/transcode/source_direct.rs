@@ -66,8 +66,9 @@ impl<F: Future> Future for BudgetedSourceWorker<F> {
 }
 
 /// A published direct session with no open body and no new byte request for
-/// this long retires, the same idle bound the VOD presentation uses. Status
-/// renews the lease but is never viewer activity.
+/// this long retires, the same idle bound the VOD presentation uses. It runs
+/// from the last byte open or the end of the last byte body, whichever is
+/// later. Status renews the lease but is never viewer activity.
 pub(crate) const SOURCE_DIRECT_IDLE: Duration = Duration::from_secs(300);
 
 /// Prepared by current Source authority and the actual decision engine with
@@ -355,6 +356,7 @@ impl SourceViewerActor {
             source: None,
             source_request: None,
             writer: std::sync::OnceLock::new(),
+            direct_bytes: false,
         })
     }
     /// The published direct session for Start replay and status. It renews
@@ -547,6 +549,7 @@ impl SourceViewerActor {
             .lock()
             .expect("Source worker state")
             .direct_activity = Some(Instant::now());
+        guard.direct_bytes = true;
         Ok(SourceDirectOpened {
             payload: {
                 #[cfg(target_os = "linux")]
@@ -873,6 +876,16 @@ impl TranscodeManager {
             let runtime = deps.resource_runtime.as_ref().ok_or_else(|| {
                 SourceWorkerNoAdmission::refused(&assignment, SourceWorkerError::Unavailable)
             })?;
+            // A read domain that is still settling refuses a new source. Wait
+            // for it here, before the registry locks below.
+            runtime
+                .direct_read_domain_open(deadline)
+                .await
+                .map_err(|error| {
+                    tracing::debug!(target: "plurxd::transcode", ?error,
+                        "Source direct read domain stayed closing");
+                    SourceWorkerNoAdmission::refused(&assignment, SourceWorkerError::Unavailable)
+                })?;
             let epoch = runtime
                 .refresh_admission_capacity(deadline)
                 .await
@@ -1002,6 +1015,11 @@ impl TranscodeManager {
         };
         #[cfg(not(target_os = "linux"))]
         let restart_admission = SourceRestartAdmission::new(restart_admission);
+        let subject = super::activity::SourceActivitySubject::new(
+            &prepared.file,
+            &prepared.target.library_id,
+            crate::delivery::Method::Direct,
+        );
         let direct_file = prepared.into_direct_file();
         #[cfg(target_os = "linux")]
         let mut direct_file = direct_file;
@@ -1028,6 +1046,7 @@ impl TranscodeManager {
             )),
             retirement_deadline: Default::default(),
             direct: true,
+            subject,
             state: std::sync::Mutex::new(SourceViewerState {
                 direct: Some(Arc::new(direct_file)),
                 restart_admission: Some(restart_admission),
@@ -1035,6 +1054,7 @@ impl TranscodeManager {
                 start: None,
                 retirement_requested: false,
                 retirement_mode: crate::sharing_connection_custody::DriverCloseMode::Drain,
+                admin_stopped: false,
                 settled: None,
                 finished: false,
                 bodies: 0,
@@ -1287,13 +1307,15 @@ impl TranscodeManager {
                     _ = notification => {},
                     () = shutdown.cancelled() => break,
                     _ = renewal.tick() => {
-                        let idle = {
-                            let current = owner.state.lock().expect("Source worker state");
-                            current.responses_closed()
-                                && current
-                                    .direct_activity
-                                    .is_none_or(|at| at.elapsed() >= SOURCE_DIRECT_IDLE)
+                        #[cfg(any(test, feature = "test-support"))]
+                        let Ok(_tick) = owner.gate.direct_tick.try_lock() else {
+                            continue;
                         };
+                        let idle = owner
+                            .state
+                            .lock()
+                            .expect("Source worker state")
+                            .direct_idle();
                         if idle {
                             break;
                         }

@@ -1657,7 +1657,11 @@ async fn settle_preparation_control(
     let status = context.status.as_ref();
     let executor = preparation_executor_for_context(&context);
     let now = tokio::time::Instant::now();
-    let deadline = now + PREPARATION_SETTLEMENT_RETRY_BUDGET;
+    let deadline = now
+        + state.hls_route_hooks.get().preparation_settlement_budget(
+            &route.incarnation_id,
+            PREPARATION_SETTLEMENT_RETRY_BUDGET,
+        );
     state
         .hls_route_hooks
         .get()
@@ -3472,7 +3476,7 @@ pub(crate) fn control_error(
         .into_response();
     response
         .extensions_mut()
-        .insert(crate::http::error::ApiErrorCode(code));
+        .insert(crate::http::error::ApiErrorCode::new(code));
     response
 }
 

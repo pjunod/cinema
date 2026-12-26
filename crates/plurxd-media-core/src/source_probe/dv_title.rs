@@ -351,7 +351,7 @@ async fn scan_owned(
     let expected = census.map(|(source, _)| source.object_version());
     let source = crate::fragment_index_cluster::open_source_playback_fence(file, expected).await?;
     let document: serde_json::Value = serde_json::from_str(document).map_err(|e| e.to_string())?;
-    let index = selected_video_index(&document).ok_or("unknown selected video stream")?;
+    let index = rpu_stream_index(&document).ok_or("unknown selected video stream")?;
     if !tools.is_current().await {
         return Err("DV scanner identity changed".into());
     }
@@ -669,19 +669,20 @@ pub(crate) async fn publish_title_with_tools_for_control(
 
 #[cfg(any(unix, test))]
 fn selected_video_stream(document: &serde_json::Value) -> Option<&serde_json::Value> {
-    document.get("streams")?.as_array()?.iter().find(|stream| {
-        stream.get("codec_type").and_then(serde_json::Value::as_str) == Some("video")
-            && stream
-                .get("disposition")
-                .and_then(|v| v.get("attached_pic"))
-                .and_then(serde_json::Value::as_i64)
-                .unwrap_or(0)
-                == 0
-    })
+    plurx_core::scan::dv_layers::picture_stream(document)
 }
 
 pub(super) fn selected_video_index(document: &serde_json::Value) -> Option<u8> {
     u8::try_from(selected_video_stream(document)?.get("index")?.as_u64()?).ok()
+}
+
+/// The stream whose access units carry the title's RPUs: the selected picture,
+/// or the enhancement track beside it when the source keeps the layers apart.
+/// Both present the same pictures at the same times, so a complete read of
+/// either covers the title.
+pub(super) fn rpu_stream_index(document: &serde_json::Value) -> Option<u8> {
+    let stream = plurx_core::scan::dv_layers::rpu_stream(document)?;
+    u8::try_from(stream.get("index")?.as_u64()?).ok()
 }
 
 /// The selected video stream's displayed width and height as probed: ffprobe
@@ -708,6 +709,7 @@ mod tests {
             {"index":1,"codec_type":"audio"},{"index":2,"codec_type":"video"},{"index":3,"codec_type":"video"}
         ]});
         assert_eq!(selected_video_index(&document), Some(2));
+        assert_eq!(rpu_stream_index(&document), Some(2));
         assert_eq!(selected_video_frame(&document), None);
         let sized = serde_json::json!({"streams":[
             {"index":0,"codec_type":"video","disposition":{"attached_pic":1},"width":600,"height":800},

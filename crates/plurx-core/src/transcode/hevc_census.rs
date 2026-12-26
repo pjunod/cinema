@@ -33,16 +33,28 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::domain::MediaFile;
-use crate::fmp4::{self, FragmentReader, InBandParameterSets, Unit};
+use crate::fmp4::{self, FragmentReader, InBandParameterSets, SampledParameterSets, Unit};
 
 use super::CopyVideoProbeSource;
 
 /// The stored probe document's key for the census record.
 pub const PROBE_KEY: &str = "plurx_hevc_parameter_sets";
 
-/// Bumped when the measurement changes meaning. A record from another revision
-/// is treated as absent, so the next copy of that file measures it again.
+/// Bumped when a stored verdict stops being true. A record from another
+/// revision is treated as absent, so the next copy of that file measures it
+/// again: every HEVC file in the library, and on a mixed-version cluster each
+/// side ignores the other's records. A better reader does not need that
+/// ([`READER`]).
 pub const REVISION: u32 = 1;
+
+/// Which reader an inconclusive record is about. A verdict is a fact about
+/// the source and outlives the reader that reached it; "could not tell" is a
+/// fact about the reader, so a newer one tries those files again.
+///
+/// 1: samples keep the source's own decoder configuration record. Before it
+/// (absent, 0) ffmpeg wrote the 23-byte minimum record as an empty `hvcC` and
+/// every run over such a source ended inconclusive.
+pub const READER: u32 = 1;
 
 /// How many index measurements an inconclusive revision gets before index
 /// work accepts it as it stands: the same count the analysis queue gives any
@@ -68,7 +80,8 @@ pub enum Verdict {
     /// the samples carried none. Deleting them loses nothing.
     Constant,
     /// At least one observed in-band parameter set redefines what the sample
-    /// entry says. The decoder has to receive them.
+    /// entry says or, for a type the entry does not configure, what another
+    /// sample said. The decoder has to receive them.
     Varying,
     /// A run that finished without seeing all of the film (a sample failed
     /// or the budget ran out) and saw no disagreement in what it did see.
@@ -97,6 +110,10 @@ pub struct Census {
     /// shape.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub index_attempts: u32,
+    /// For an inconclusive record, the [`READER`] that could not conclude.
+    /// Absent from the stored JSON when zero, like `index_attempts`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub reader: u32,
 }
 
 fn is_zero(count: &u32) -> bool {
@@ -111,14 +128,22 @@ impl Census {
     /// is only concluded from a complete run with at least one observation,
     /// because an interrupted census that saw nothing wrong has not shown that
     /// nothing is wrong; that run is [`Verdict::Inconclusive`].
+    ///
+    /// `observations` are in film order: a copy fills the types its record
+    /// lacks from the first fragment that has them, so a later sample is held
+    /// against the first one before it that carries the same type.
     pub fn from_observations(
         source: &MediaFile,
-        observations: &[InBandParameterSets],
+        observations: &[SampledParameterSets],
         complete: bool,
     ) -> Census {
         let differing = observations
             .iter()
-            .filter(|observed| **observed == InBandParameterSets::DifferFromSampleEntry)
+            .enumerate()
+            .filter(|(at, observed)| {
+                observed.against_entry == InBandParameterSets::DifferFromSampleEntry
+                    || observed.redefines_unconfigured(&observations[..*at])
+            })
             .count();
         let verdict = if differing > 0 {
             Verdict::Varying
@@ -135,6 +160,11 @@ impl Census {
             samples: u32::try_from(observations.len()).unwrap_or(u32::MAX),
             differing: u32::try_from(differing).unwrap_or(u32::MAX),
             index_attempts: 0,
+            reader: if verdict == Verdict::Inconclusive {
+                READER
+            } else {
+                0
+            },
         }
     }
 
@@ -154,6 +184,14 @@ impl Census {
     /// for a measurement that has yet to see the whole film.
     pub fn is_conclusive(&self) -> bool {
         self.verdict != Verdict::Inconclusive
+    }
+
+    /// Whether this analyzer still believes the record.
+    ///
+    /// An older reader's verdict stands; its inconclusive record does not, so
+    /// only those files are measured again, not the whole library.
+    fn is_current(&self) -> bool {
+        self.revision == REVISION && (self.is_conclusive() || self.reader >= READER)
     }
 
     /// The record as the JSON value stored under [`PROBE_KEY`].
@@ -182,7 +220,7 @@ fn stored_for(source: CopyVideoProbeSource, probe_json: Option<&str>) -> Option<
     }
     let document: serde_json::Value = serde_json::from_str(raw).ok()?;
     let census: Census = serde_json::from_value(document.get(PROBE_KEY)?.clone()).ok()?;
-    (census.revision == REVISION && census.size == source.size && census.mtime == source.mtime)
+    (census.is_current() && census.size == source.size && census.mtime == source.mtime)
         .then_some(census)
 }
 
@@ -244,8 +282,11 @@ pub fn sample_points(duration_ms: Option<i64>) -> Vec<f64> {
 /// fragmented MP4 on stdout.
 ///
 /// No bitstream filter, deliberately: the question is what the source's own
-/// samples carry. `-frames:v 1` bounds the read to one packet, and `V:0`
-/// (capital) skips an attached cover picture the way the scan probe does.
+/// samples carry. `hev1` for the same reason: it writes the source's decoder
+/// configuration record as it is, where `hvc1` rewrites it and turns the
+/// 23-byte minimum record into an empty box no reader accepts. `-frames:v 1`
+/// bounds the read to one packet, and `V:0` (capital) skips an attached cover
+/// picture the way the scan probe does.
 pub fn sample_args(path: &Path, at_seconds: f64) -> Vec<OsString> {
     let mut args: Vec<OsString> = ["-hide_banner", "-nostdin", "-v", "error"]
         .into_iter()
@@ -272,7 +313,7 @@ pub fn sample_args(path: &Path, at_seconds: f64) -> Vec<OsString> {
         "-c:v",
         "copy",
         "-tag:v",
-        "hvc1",
+        "hev1",
         "-f",
         "mp4",
         "-movflags",
@@ -286,7 +327,7 @@ pub fn sample_args(path: &Path, at_seconds: f64) -> Vec<OsString> {
 
 /// Read one sample's output and say how its in-band parameter sets compare
 /// with the sample entry it was muxed under.
-pub fn observe(output: &[u8]) -> Result<InBandParameterSets, String> {
+pub fn observe(output: &[u8]) -> Result<SampledParameterSets, String> {
     let mut reader = FragmentReader::new();
     reader.push(output);
     let mut init = None;
@@ -308,7 +349,7 @@ pub fn observe(output: &[u8]) -> Result<InBandParameterSets, String> {
                 {
                     continue;
                 }
-                return fmp4::compare_in_band_parameter_sets(init, &fragment)
+                return fmp4::sampled_parameter_sets(init, &fragment)
                     .map_err(|error| error.to_string());
             }
             Ok(Some(Unit::Trailer)) => {}
@@ -362,6 +403,103 @@ mod tests {
         }
     }
 
+    fn seen<const N: usize>(observed: [InBandParameterSets; N]) -> Vec<SampledParameterSets> {
+        observed.into_iter().map(Into::into).collect()
+    }
+
+    /// A sample whose entry configures nothing and which carries these PPS.
+    fn unconfigured(pps: &[&[u8]]) -> SampledParameterSets {
+        SampledParameterSets {
+            against_entry: InBandParameterSets::Absent,
+            unconfigured: pps.iter().map(|nal| nal.to_vec()).collect(),
+        }
+    }
+
+    /// A source with the 23-byte minimum record has nothing in its sample
+    /// entry to disagree with, so its samples are held against each other.
+    #[test]
+    fn sets_the_record_does_not_configure_are_compared_across_the_film() {
+        let file = hevc();
+        let (first, second): (&[u8], &[u8]) = (&[0x44, 1, 0xc1], &[0x44, 1, 0xc2]);
+        let same = [unconfigured(&[first]), unconfigured(&[first])];
+        assert_eq!(
+            Census::from_observations(&file, &same, true).verdict,
+            Verdict::Constant
+        );
+        assert_eq!(
+            Census::from_observations(&file, &same, false).verdict,
+            Verdict::Inconclusive
+        );
+        // Whichever definition comes first, and even in a partial run.
+        for pair in [[first, second], [second, first]] {
+            let changed = pair.map(|pps| unconfigured(&[pps]));
+            let census = Census::from_observations(&file, &changed, false);
+            assert_eq!(census.verdict, Verdict::Varying);
+            assert_eq!((census.samples, census.differing), (2, 1));
+        }
+        // A sample that carries none says nothing against the others.
+        let bare = [InBandParameterSets::Absent.into(), unconfigured(&[first])];
+        assert_eq!(
+            Census::from_observations(&file, &bare, true).verdict,
+            Verdict::Constant
+        );
+        // Each type has its own first carrier: the opening sample has no PPS,
+        // and the change is between the two after it.
+        let sps: &[u8] = &[0x42, 1, 0xa1];
+        let late = [
+            unconfigured(&[sps]),
+            unconfigured(&[sps, first]),
+            unconfigured(&[sps, second]),
+        ];
+        assert_eq!(
+            Census::from_observations(&file, &late, true).verdict,
+            Verdict::Varying
+        );
+        // The first carrier is what a copy promotes: a later sample may
+        // repeat part of it, but not add to it.
+        let fewer = [unconfigured(&[first, second]), unconfigured(&[first])];
+        assert_eq!(
+            Census::from_observations(&file, &fewer, true).verdict,
+            Verdict::Constant
+        );
+        let more = [unconfigured(&[first]), unconfigured(&[first, second])];
+        assert_eq!(
+            Census::from_observations(&file, &more, true).verdict,
+            Verdict::Varying
+        );
+    }
+
+    /// The earlier reader could not read some sources at all. Those are
+    /// measured again with a fresh attempt count; a verdict it reached
+    /// stands, so the library is not swept.
+    #[test]
+    fn an_older_readers_verdict_stands_and_its_inconclusive_record_does_not() {
+        let file = hevc();
+        let mut record = Census::from_observations(&file, &[], false);
+        assert_eq!(
+            stored(&file, Some(&probe_with(&record))),
+            Some(record.clone())
+        );
+        record.reader = 0;
+        assert!(!record.to_json().contains("reader"));
+        record.index_attempts = INDEX_ATTEMPTS;
+        let probe = probe_with(&record);
+        assert_eq!(stored(&file, Some(&probe)), None);
+        assert!(needs_census(&file, Some(&probe)));
+        assert!(needs_conclusive_census(&file, Some(&probe)));
+        for verdict in [Verdict::Constant, Verdict::Varying] {
+            record.verdict = verdict;
+            record.index_attempts = 0;
+            let probe = probe_with(&record);
+            assert!(!needs_census(&file, Some(&probe)));
+            assert!(!needs_conclusive_census(&file, Some(&probe)));
+            assert_eq!(
+                in_band_parameter_sets_vary(&file, Some(&probe)),
+                verdict == Verdict::Varying
+            );
+        }
+    }
+
     fn probe_with(census: &Census) -> String {
         format!(
             r#"{{"streams":[{{"codec_type":"video","codec_name":"hevc"}}],"{PROBE_KEY}":{}}}"#,
@@ -373,8 +511,11 @@ mod tests {
     fn one_disagreement_is_conclusive_but_agreement_needs_a_complete_run() {
         use InBandParameterSets::*;
         let file = hevc();
-        let varying =
-            Census::from_observations(&file, &[MatchSampleEntry, DifferFromSampleEntry], false);
+        let varying = Census::from_observations(
+            &file,
+            &seen([MatchSampleEntry, DifferFromSampleEntry]),
+            false,
+        );
         assert_eq!(
             varying.verdict,
             Verdict::Varying,
@@ -382,7 +523,7 @@ mod tests {
         );
         assert_eq!((varying.samples, varying.differing), (2, 1));
 
-        let constant = Census::from_observations(&file, &[MatchSampleEntry, Absent], true);
+        let constant = Census::from_observations(&file, &seen([MatchSampleEntry, Absent]), true);
         assert_eq!(
             constant.verdict,
             Verdict::Constant,
@@ -390,7 +531,7 @@ mod tests {
         );
 
         assert_eq!(
-            Census::from_observations(&file, &[MatchSampleEntry], false).verdict,
+            Census::from_observations(&file, &seen([MatchSampleEntry]), false).verdict,
             Verdict::Inconclusive,
             "an interrupted run that saw nothing wrong has not shown nothing is wrong"
         );
@@ -407,7 +548,7 @@ mod tests {
     fn an_inconclusive_record_answers_starts_but_not_the_index() {
         let file = hevc();
         let census =
-            Census::from_observations(&file, &[InBandParameterSets::MatchSampleEntry], false);
+            Census::from_observations(&file, &seen([InBandParameterSets::MatchSampleEntry]), false);
         let probe = probe_with(&census);
         assert_eq!(stored(&file, Some(&probe)), Some(census.clone()));
         assert!(!needs_census(&file, Some(&probe)));
@@ -428,18 +569,25 @@ mod tests {
             assert_eq!(record.index_attempts, attempt);
         }
         assert!(!needs_conclusive_census(&file, Some(&probe_with(&record))));
-        let conclusive =
-            Census::from_observations(&file, &[InBandParameterSets::DifferFromSampleEntry], true)
-                .counted_for_index(Some(&record));
+        let conclusive = Census::from_observations(
+            &file,
+            &seen([InBandParameterSets::DifferFromSampleEntry]),
+            true,
+        )
+        .counted_for_index(Some(&record));
         assert_eq!(conclusive.index_attempts, 0);
         assert!(!conclusive.to_json().contains("index_attempts"));
+        assert!(!conclusive.to_json().contains("reader"));
     }
 
     #[test]
     fn a_record_counts_only_for_the_revision_it_measured() {
         let file = hevc();
-        let census =
-            Census::from_observations(&file, &[InBandParameterSets::DifferFromSampleEntry], true);
+        let census = Census::from_observations(
+            &file,
+            &seen([InBandParameterSets::DifferFromSampleEntry]),
+            true,
+        );
         let probe = probe_with(&census);
         assert!(in_band_parameter_sets_vary(&file, Some(&probe)));
         assert!(!needs_census(&file, Some(&probe)));
@@ -526,6 +674,7 @@ mod tests {
             "{joined}"
         );
         assert!(!joined.contains("-bsf"), "{joined}");
+        assert!(joined.contains("-tag:v hev1"), "{joined}");
         assert!(!sample_args(Path::new("/m/film.mkv"), 0.0)
             .iter()
             .any(|arg| arg == "-ss"));

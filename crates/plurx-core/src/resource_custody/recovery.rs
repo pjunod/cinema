@@ -4,6 +4,7 @@ use super::*;
 use crate::resource_custody::codec_v2::scratch::bootstrap::{rolling_copy_scratch, BootstrapFold};
 use crate::resource_custody::codec_v2::{self as v2, scratch::bootstrap::FrozenScratchV3};
 use rusqlite::Connection;
+use std::collections::BTreeSet;
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::sync::Mutex;
@@ -264,6 +265,67 @@ pub(crate) struct PositivePreviousNamespaceExtinction {
     current_owner: OwnerIdentity,
 }
 
+/// How an earlier daemon instance ended. Each way proves something different
+/// about the processes that the instance left behind.
+pub(crate) enum PreviousInstanceEnd {
+    /// This daemon runs in the same PID namespace and the old daemon's process
+    /// is gone. A child of it may have survived, so a root needs its own proof.
+    SameNamespaceExit(Box<PositivePreviousOwnerExit>),
+    /// The old daemon was init of a PID namespace that is destroyed, and with
+    /// it every process in that namespace.
+    NamespaceExtinct(Box<PositivePreviousNamespaceExtinction>),
+}
+
+impl PreviousInstanceEnd {
+    fn old_owner(&self) -> &OwnerIdentity {
+        match self {
+            Self::SameNamespaceExit(exit) => &exit.old_owner,
+            Self::NamespaceExtinct(end) => &end.old_owner,
+        }
+    }
+
+    pub(crate) fn owner_id(&self) -> Uuid {
+        self.old_owner().owner_id
+    }
+
+    fn matches(&self, recovered: &RecoverySnapshot, current: &OwnerIdentity) -> bool {
+        match self {
+            Self::SameNamespaceExit(exit) => exit.matches(recovered, current, exit.owner_id()),
+            Self::NamespaceExtinct(end) => end.matches_recorded(recovered, current, end.owner_id()),
+        }
+    }
+
+    /// Whether the journal registered the owners of this proof in its order.
+    pub(super) fn registered_in_order(&self, connection: &Connection) -> bool {
+        match self {
+            Self::NamespaceExtinct(end) => end.registered_in_order(connection),
+            _ => true,
+        }
+    }
+
+    /// Whether no process that this instance recorded in `namespace` is left.
+    /// `exited` decides for a namespace that still exists.
+    fn ended_process(
+        &self,
+        namespace: &str,
+        current: &OwnerIdentity,
+        exited: impl FnOnce() -> bool,
+    ) -> bool {
+        let old = &self.old_owner().platform_domain;
+        if old.continuity_provider.as_deref() != Some(PID_NAMESPACE_PROVIDER)
+            || old.namespace.as_deref() != Some(namespace)
+        {
+            return false;
+        }
+        match self {
+            Self::SameNamespaceExit(_) => current_namespace_is(namespace, current) && exited(),
+            // The proof holds only for the namespace's own init, and a PID of
+            // a destroyed namespace names nothing in this one.
+            Self::NamespaceExtinct(_) => true,
+        }
+    }
+}
+
 fn same_owner(left: &OwnerIdentity, right: &OwnerIdentity) -> bool {
     left.owner_id == right.owner_id
         && left.node_id == right.node_id
@@ -290,6 +352,28 @@ impl PositivePreviousNamespaceExtinction {
         current: &OwnerIdentity,
         old_owner_id: Uuid,
     ) -> bool {
+        self.matches_recorded(recovered, current, old_owner_id)
+            && self.registered_in_order(connection)
+    }
+
+    /// Everything but the registration order, which only the journal knows.
+    fn matches_recorded(
+        &self,
+        recovered: &RecoverySnapshot,
+        current: &OwnerIdentity,
+        old_owner_id: Uuid,
+    ) -> bool {
+        self.journal_id == recovered.journal_id
+            && self.installation_id == recovered.installation_id
+            && self.old_owner.owner_id == old_owner_id
+            && self.old_owner.owner_id != current.owner_id
+            && same_owner(&self.current_owner, current)
+            && self.old_owner.node_id == current.node_id
+            && self.old_owner.cluster_id == current.cluster_id
+            && super::planning_exit::previous_init_exited(&self.old_owner, &self.witness)
+    }
+
+    fn registered_in_order(&self, connection: &Connection) -> bool {
         // Reconstruction lists only the owners active custody names; the
         // witness is usually not one of them, so read the owner table itself.
         let Ok(owners) = super::planning_exit::recorded_owners(connection) else {
@@ -306,17 +390,72 @@ impl PositivePreviousNamespaceExtinction {
             rank(&self.witness),
             rank(&self.current_owner),
         );
-        self.journal_id == recovered.journal_id
-            && self.installation_id == recovered.installation_id
-            && self.old_owner.owner_id == old_owner_id
-            && self.old_owner.owner_id != current.owner_id
-            && same_owner(&self.current_owner, current)
-            && self.old_owner.node_id == current.node_id
-            && self.old_owner.cluster_id == current.cluster_id
-            && super::planning_exit::previous_init_exited(&self.old_owner, &self.witness)
-            && matches!(ranks, (Some(old), Some(witness), Some(current))
-                if old < witness && witness <= current)
+        matches!(ranks, (Some(old), Some(witness), Some(current))
+            if old < witness && witness <= current)
     }
+}
+
+/// The earliest recorded owner after `old` whose registration proves that
+/// `old`'s PID namespace was destroyed.
+fn namespace_exit_witness<'a>(
+    options: &OpenOptions,
+    owners: &'a [(i64, OwnerIdentity)],
+    (old_rank, old): (i64, &OwnerIdentity),
+    current_rank: i64,
+) -> Option<&'a OwnerIdentity> {
+    let current = &options.owner;
+    let _held_installation_lock = &options.daemon_lock;
+    let current_is_live_init = || {
+        std::process::id() == 1
+            && current.daemon_process.pid == 1
+            && current.platform_domain.namespace.is_some()
+            && current.platform_domain.namespace == current_pid_namespace_token()
+    };
+    // `owners` is in registration order, so the first match is the earliest.
+    owners
+        .iter()
+        .filter(|(rank, _)| *rank > old_rank && *rank <= current_rank)
+        .map(|(_, candidate)| candidate)
+        .find(|candidate| {
+            super::planning_exit::previous_init_exited(old, candidate)
+                && (candidate.owner_id != current.owner_id
+                    || (same_owner(candidate, current) && current_is_live_init()))
+        })
+}
+
+/// Every recorded earlier daemon instance none of whose processes can still
+/// run: the machine has rebooted since, or that daemon was the init of a PID
+/// namespace that has been destroyed. An instance that is missing here may
+/// have left live children, so absence proves nothing about it.
+pub(crate) fn exited_previous_instances(
+    options: &OpenOptions,
+    connection: &Connection,
+) -> Result<BTreeSet<Uuid>, CustodyError> {
+    let current = &options.owner;
+    let owners = super::planning_exit::recorded_owners(connection)?;
+    let Some(current_rank) = owners
+        .iter()
+        .find(|(_, owner)| same_owner(owner, current))
+        .map(|(rank, _)| *rank)
+    else {
+        return Ok(BTreeSet::new());
+    };
+    Ok(owners
+        .iter()
+        .filter(|(_, old)| {
+            old.owner_id != current.owner_id
+                && old.node_id == current.node_id
+                && old.cluster_id == current.cluster_id
+        })
+        .filter(|(rank, old)| {
+            super::planning_exit::earlier_boot_of_same_node(old, current)
+                // Only an init's exit ends its children on the same boot.
+                || (old.daemon_process.pid == 1
+                    && namespace_exit_witness(options, &owners, (*rank, old), current_rank)
+                        .is_some())
+        })
+        .map(|(_, old)| old.owner_id)
+        .collect())
 }
 
 /// Select a witness for the old owner's PID namespace destruction from the
@@ -356,30 +495,8 @@ pub(crate) fn prove_previous_namespace_extinction(
     {
         return Err(unavailable());
     }
-    let _held_installation_lock = &options.daemon_lock;
-    let current_is_live_init = || {
-        std::process::id() == 1
-            && current.daemon_process.pid == 1
-            && current.platform_domain.namespace.is_some()
-            && current.platform_domain.namespace == current_pid_namespace_token()
-    };
-    let mut witness: Option<(i64, &OwnerIdentity)> = None;
-    for (rank, candidate) in &owners {
-        let rank = *rank;
-        if !super::planning_exit::previous_init_exited(old, candidate) {
-            continue;
-        }
-        if rank <= old_rank
-            || rank > current_rank
-            || (candidate.owner_id == current.owner_id
-                && !(same_owner(candidate, current) && current_is_live_init()))
-            || witness.is_some_and(|(earliest, _)| earliest <= rank)
-        {
-            continue;
-        }
-        witness = Some((rank, candidate));
-    }
-    let (_, witness) = witness.ok_or_else(unavailable)?;
+    let witness = namespace_exit_witness(options, &owners, (old_rank, old), current_rank)
+        .ok_or_else(unavailable)?;
     let proof = PositivePreviousNamespaceExtinction {
         journal_id: recovered.journal_id,
         installation_id: recovered.installation_id,
@@ -394,7 +511,7 @@ pub(crate) fn prove_previous_namespace_extinction(
 }
 
 /// A positive observation that one committed fixed software root cannot still
-/// own a process on this kernel/PID namespace. It closes no scratch object and
+/// own a process on this kernel. It closes no scratch object and
 /// grants no ledger credit; the full old R remains held until native cleanup.
 #[must_use]
 pub(crate) struct PositivePreviousRootExit {
@@ -402,7 +519,7 @@ pub(crate) struct PositivePreviousRootExit {
     installation_id: Uuid,
     obligation_id: Uuid,
     graph_id: Uuid,
-    old_owner: OwnerIdentity,
+    daemon_end: PreviousInstanceEnd,
     current_owner: OwnerIdentity,
     root_member_id: Uuid,
     pid: u32,
@@ -435,10 +552,14 @@ impl PositivePreviousRootExit {
     pub(crate) fn creation_marker(&self) -> u64 {
         self.creation_marker
     }
+    /// How the daemon that started this root ended.
+    pub(super) fn daemon_end(&self) -> &PreviousInstanceEnd {
+        &self.daemon_end
+    }
     pub(crate) fn effective_previous_owner_id(&self) -> Uuid {
         self.previous_holder
             .as_ref()
-            .map_or(self.old_owner.owner_id, |holder| holder.current_owner_id)
+            .map_or(self.daemon_end.owner_id(), |holder| holder.current_owner_id)
     }
     pub(crate) fn matches(
         &self,
@@ -459,24 +580,22 @@ impl PositivePreviousRootExit {
             && self.current_owner.os_boot == current.os_boot
             && self.current_owner.daemon_process == current.daemon_process
             && self.current_owner.platform_domain == current.platform_domain
-            && self.pid_namespace == current.platform_domain.namespace.as_deref().unwrap_or("")
-            && current.platform_domain.continuity_provider.as_deref()
-                == Some(PID_NAMESPACE_PROVIDER)
+            // This process exists, so its own namespace needs no second look.
+            && self
+                .daemon_end
+                .ended_process(&self.pid_namespace, current, || true)
             && self.pid != 0
             && self.creation_marker != 0
             && !self.executable_binding.is_empty()
-            && recovered.owners.iter().any(|owner| {
-                owner.owner_id == self.old_owner.owner_id
-                    && owner.node_id == self.old_owner.node_id
-                    && owner.cluster_id == self.old_owner.cluster_id
-                    && owner.os_boot == self.old_owner.os_boot
-                    && owner.daemon_process == self.old_owner.daemon_process
-                    && owner.platform_domain == self.old_owner.platform_domain
-            })
+            && self.daemon_end.matches(recovered, current)
+            && recovered
+                .owners
+                .iter()
+                .any(|owner| same_owner(owner, self.daemon_end.old_owner()))
             && recovered.obligations.iter().any(|record| {
                 record.obligation_id == obligation_id
                     && record.graph_id == graph_id
-                    && record.owner_id == self.old_owner.owner_id
+                    && record.owner_id == self.daemon_end.owner_id()
             })
             && match (&self.previous_holder, &self.previous_holder_exit) {
                 (None, None) => !recovered
@@ -491,16 +610,6 @@ impl PositivePreviousRootExit {
                 _ => false,
             }
     }
-}
-
-fn fixed_executable_binding(value: &str) -> bool {
-    let Some(hex) = value.strip_prefix("software-avc-executable-sha256:") else {
-        return false;
-    };
-    hex.len() == 64
-        && hex
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
 fn fixed_root_task_relation(
@@ -557,6 +666,16 @@ pub(super) fn rolling_copy_local_output<'a>(
     graph_id: Uuid,
     installation_id: Uuid,
 ) -> Option<&'a std::path::Path> {
+    local_copy_output(manifest, owner, graph_id, installation_id, false)
+}
+
+fn local_copy_output<'a>(
+    manifest: &'a v2::Manifest,
+    owner: &OwnerIdentity,
+    graph_id: Uuid,
+    installation_id: Uuid,
+    namespace_ended: bool,
+) -> Option<&'a std::path::Path> {
     let (scratch_member, scratch) = rolling_copy_scratch(manifest)?;
     if manifest.graph_id.uuid() != graph_id
         || manifest.owner_id.uuid() != owner.owner_id
@@ -574,19 +693,13 @@ pub(super) fn rolling_copy_local_output<'a>(
         }
         _ => None,
     })?;
-    let RecoveryMethod::TrustedFixedSoftwareSameBootV1 {
-        pid_namespace,
-        executable_binding,
-    } = &root.recovery
-    else {
-        return None;
-    };
+    let (pid_namespace, executable_binding) =
+        super::container_exit::recorded_root(manifest, root, owner, namespace_ended)?;
     if root.maximum_cardinality != 1
         || root.domain != "local_process_observation_v1"
         || root.owned_by.is_some()
         || !root.depends_on.is_empty()
-        || owner.platform_domain.namespace.as_ref() != Some(pid_namespace)
-        || !fixed_executable_binding(executable_binding)
+        || owner.platform_domain.namespace.as_deref() != Some(pid_namespace)
     {
         return None;
     }
@@ -643,14 +756,8 @@ pub(super) fn rolling_copy_local_output<'a>(
         .then(|| std::path::Path::new(&scratch.bootstrap().protected_child_path))
 }
 
-fn fixed_root_namespace_matches(
-    expected: &str,
-    old: &OwnerIdentity,
-    current: &OwnerIdentity,
-) -> bool {
-    old.platform_domain.continuity_provider.as_deref() == Some(PID_NAMESPACE_PROVIDER)
-        && current.platform_domain.continuity_provider.as_deref() == Some(PID_NAMESPACE_PROVIDER)
-        && old.platform_domain.namespace.as_deref() == Some(expected)
+fn current_namespace_is(expected: &str, current: &OwnerIdentity) -> bool {
+    current.platform_domain.continuity_provider.as_deref() == Some(PID_NAMESPACE_PROVIDER)
         && current.platform_domain.namespace.as_deref() == Some(expected)
         && current_pid_namespace_token().as_deref() == Some(expected)
 }
@@ -662,7 +769,7 @@ fn fixed_root_namespace_matches(
 pub(crate) fn prove_previous_fixed_root_exit(
     options: &OpenOptions,
     recovered: &RecoverySnapshot,
-    daemon_exit: &PositivePreviousOwnerExit,
+    daemon_end: PreviousInstanceEnd,
     previous_holder_exit: Option<PositivePreviousOwnerExit>,
     obligation_id: Uuid,
 ) -> Result<PositivePreviousRootExit, CustodyError> {
@@ -672,9 +779,10 @@ pub(crate) fn prove_previous_fixed_root_exit(
             "previous fixed root exit unproven",
         )
     };
-    if !daemon_exit.matches(recovered, &options.owner, daemon_exit.owner_id()) {
+    if !daemon_end.matches(recovered, &options.owner) {
         return Err(unavailable());
     }
+    let old_owner = daemon_end.old_owner();
     let previous_holder = recovered
         .recovered_r_holders
         .iter()
@@ -693,7 +801,7 @@ pub(crate) fn prove_previous_fixed_root_exit(
         .obligations
         .iter()
         .find(|record| {
-            record.obligation_id == obligation_id && record.owner_id == daemon_exit.owner_id()
+            record.obligation_id == obligation_id && record.owner_id == old_owner.owner_id
         })
         .ok_or_else(unavailable)?;
     if !matches!(
@@ -729,18 +837,10 @@ pub(crate) fn prove_previous_fixed_root_exit(
     {
         return Err(unavailable());
     }
-    let RecoveryMethod::TrustedFixedSoftwareSameBootV1 {
-        pid_namespace,
-        executable_binding,
-    } = &root.recovery
-    else {
-        return Err(unavailable());
-    };
-    if !fixed_executable_binding(executable_binding)
-        || !fixed_root_namespace_matches(pid_namespace, &daemon_exit.old_owner, &options.owner)
-    {
-        return Err(unavailable());
-    }
+    let namespace_ended = matches!(daemon_end, PreviousInstanceEnd::NamespaceExtinct(_));
+    let (pid_namespace, executable_binding) =
+        super::container_exit::recorded_root(manifest, root, old_owner, namespace_ended)
+            .ok_or_else(unavailable)?;
     let root_record = members
         .iter()
         .find(|member| member.envelope.planned.member_id() == root.member_id)
@@ -757,7 +857,7 @@ pub(crate) fn prove_previous_fixed_root_exit(
         || process.domain != root.domain
         || process.pid == 0
         || creation_marker == 0
-        || process.pid == daemon_exit.old_owner.daemon_process.pid
+        || process.pid == old_owner.daemon_process.pid
         || identity.object_identity != format!("{}:{}", process.pid, creation_marker)
     {
         return Err(unavailable());
@@ -776,9 +876,7 @@ pub(crate) fn prove_previous_fixed_root_exit(
                 slot,
                 task: planned,
             } if task.is_none() => {
-                if planned.actor != v2::VodActor::VodGenerationV1
-                    || !fixed_root_task_relation(root, slot, planned, manifest.graph_id)
-                {
+                if !fixed_root_task_relation(root, slot, planned, manifest.graph_id) {
                     return Err(unavailable());
                 }
                 task = Some(planned);
@@ -788,15 +886,10 @@ pub(crate) fn prove_previous_fixed_root_exit(
                 if slot.owned_by.is_some()
                     || !slot.depends_on.is_empty()
                     || plan.filesystem_domain.daemon_owner_id.uuid() != record.owner_id
-                    || plan.filesystem_domain.os_boot != daemon_exit.old_owner.os_boot
+                    || plan.filesystem_domain.os_boot != old_owner.os_boot
                     || !matches!(
                         &plan.filesystem_domain.mount_namespace,
                         v2::NativeValue::Known { .. }
-                    )
-                    || !matches!(
-                        &plan.outputs.naming,
-                        v2::scratch::OutputNamingV1::FiniteVodMetadataV2 { .. }
-                            | v2::scratch::OutputNamingV1::StaticArtifactV1 { .. }
                     )
                     || plan.bootstrap().authority.installation_id.uuid()
                         != recovered.installation_id
@@ -818,7 +911,7 @@ pub(crate) fn prove_previous_fixed_root_exit(
                     || *graph_id != manifest.graph_id
                     || *filesystem_domain != source.filesystem_domain
                     || source.filesystem_domain.daemon_owner_id.uuid() != record.owner_id
-                    || source.filesystem_domain.os_boot != daemon_exit.old_owner.os_boot
+                    || source.filesystem_domain.os_boot != old_owner.os_boot
                     || source.planned_copies.len() != 2
                 {
                     return Err(unavailable());
@@ -860,7 +953,30 @@ pub(crate) fn prove_previous_fixed_root_exit(
     let task_slot = task_slot.ok_or_else(unavailable)?;
     let scratch = scratch.ok_or_else(unavailable)?;
     let scratch_slot = scratch_slot.ok_or_else(unavailable)?;
-    if executable_sources != 1
+    let supported_output = match (&task.actor, &scratch.outputs.naming) {
+        (
+            v2::VodActor::VodGenerationV1,
+            v2::scratch::OutputNamingV1::FiniteVodMetadataV2 { .. }
+            | v2::scratch::OutputNamingV1::StaticArtifactV1 { .. },
+        ) => super::container_exit::finite_output_is_bound(task, scratch, namespace_ended),
+        // Only the end of a whole namespace also ends what a copy root could
+        // have started. Its rendition has a recipe key of its own.
+        #[cfg(target_os = "linux")]
+        (v2::VodActor::RollingCopyV1, v2::scratch::OutputNamingV1::CopyRollingV1) => {
+            namespace_ended
+                && local_copy_output(
+                    manifest,
+                    old_owner,
+                    record.graph_id,
+                    recovered.installation_id,
+                    namespace_ended,
+                )
+                .is_some()
+        }
+        _ => false,
+    };
+    if !supported_output
+        || executable_sources != 1
         || !(1..=2).contains(&media_sources)
         || !task_slot.depends_on.contains(&scratch_slot.member_id)
         || !manifest
@@ -877,9 +993,10 @@ pub(crate) fn prove_previous_fixed_root_exit(
             })
         || task.asset_id != scratch.asset_id
         || task.generation_epoch != scratch.generation_epoch
-        || task.source_association.recipe_source_binding != scratch.rendition_id
         || root_copy_acquisition.is_none()
-        || !old_process_exited(process.pid, creation_marker)
+        || !daemon_end.ended_process(pid_namespace, &options.owner, || {
+            old_process_exited(process.pid, creation_marker)
+        })
     {
         return Err(unavailable());
     }
@@ -888,15 +1005,15 @@ pub(crate) fn prove_previous_fixed_root_exit(
         installation_id: recovered.installation_id,
         obligation_id,
         graph_id: record.graph_id,
-        old_owner: daemon_exit.old_owner.clone(),
         current_owner: options.owner.clone(),
         root_member_id: root.member_id,
         pid: process.pid,
         creation_marker,
-        pid_namespace: pid_namespace.clone(),
-        executable_binding: executable_binding.clone(),
+        pid_namespace: pid_namespace.to_owned(),
+        executable_binding: executable_binding.to_owned(),
         previous_holder,
         previous_holder_exit,
+        daemon_end,
     })
 }
 
@@ -991,7 +1108,9 @@ pub(crate) fn select_active_finite_r(
         exit.obligation_id,
         exit.graph_id,
         exit.root_member_id,
-    ) {
+    ) || !matches!(exit.daemon_end, PreviousInstanceEnd::SameNamespaceExit(_))
+    {
+        // `container_exit` removes what an ended container left.
         return Err(unavailable());
     }
     let record = recovered
@@ -1005,7 +1124,7 @@ pub(crate) fn select_active_finite_r(
         record.phase,
         Phase::AcquisitionPossible | Phase::Sealed | Phase::UnknownHeld
     ) || record.sequence < 1
-        || record.owner_id != exit.old_owner.owner_id
+        || record.owner_id != exit.daemon_end.owner_id()
     {
         return Err(unavailable());
     }
@@ -1505,6 +1624,17 @@ mod namespace_tests {
             rolling_copy_local_output(&manifest, &owner, graph_id.uuid(), installation),
             Some(std::path::Path::new("/cache/film")),
         );
+        let mut contained = manifest.clone();
+        let v2::MemberPlan::LegacyV1 { planned } = &mut contained.members[0] else {
+            unreachable!();
+        };
+        planned.recovery = RecoveryMethod::LiveOnly {
+            reason: v2::FINITE_NATIVE_LIVE_ONLY_REASON.into(),
+        };
+        let contained =
+            |ended| local_copy_output(&contained, &owner, graph_id.uuid(), installation, ended);
+        assert_eq!(contained(true), Some(std::path::Path::new("/cache/film")));
+        assert_eq!(contained(false), None);
         let v2::MemberPlan::SourceV1 { source, .. } = &mut manifest.members[4] else {
             unreachable!();
         };
@@ -1644,7 +1774,7 @@ mod namespace_tests {
     }
 
     #[test]
-    fn root_namespace_check_refuses_unknown_and_other_pid_namespaces() {
+    fn a_root_ends_only_with_the_namespace_that_recorded_it() {
         let token = current_pid_namespace_token().expect("Linux proc namespace");
         let boot = Uuid::new_v4();
         let current = owner(
@@ -1653,22 +1783,42 @@ mod namespace_tests {
             boot,
             Some(token.clone()),
         );
-        let old = owner(Uuid::new_v4(), u32::MAX - 1, boot, Some(token.clone()));
-        assert!(fixed_root_namespace_matches(&token, &old, &current));
-        let old_unknown = owner(old.owner_id, old.daemon_process.pid, boot, None);
-        assert!(!fixed_root_namespace_matches(
-            &token,
-            &old_unknown,
-            &current
-        ));
-        let old_other = owner(
-            old.owner_id,
-            old.daemon_process.pid,
-            boot,
-            Some("1:1".into()),
-        );
-        assert!(!fixed_root_namespace_matches(&token, &old_other, &current));
-        assert!(!fixed_root_namespace_matches("1:1", &old, &current));
+        let same = |namespace: Option<&str>| {
+            PreviousInstanceEnd::SameNamespaceExit(Box::new(PositivePreviousOwnerExit {
+                journal_id: Uuid::nil(),
+                installation_id: Uuid::nil(),
+                old_owner: owner(
+                    Uuid::new_v4(),
+                    u32::MAX - 1,
+                    boot,
+                    namespace.map(Into::into),
+                ),
+                current_owner: current.clone(),
+            }))
+        };
+        assert!(same(Some(&token)).ended_process(&token, &current, || true));
+        assert!(!same(Some(&token)).ended_process(&token, &current, || false));
+        assert!(!same(None).ended_process(&token, &current, || true));
+        assert!(!same(Some("1:1")).ended_process(&token, &current, || true));
+        assert!(!same(Some(&token)).ended_process("1:1", &current, || true));
+        assert!(!same(Some("1:1")).ended_process("1:1", &current, || true));
+
+        let extinct = |namespace: Option<&str>| {
+            PreviousInstanceEnd::NamespaceExtinct(Box::new(PositivePreviousNamespaceExtinction {
+                journal_id: Uuid::nil(),
+                installation_id: Uuid::nil(),
+                old_owner: owner(Uuid::new_v4(), 1, boot, namespace.map(Into::into)),
+                witness: current.clone(),
+                current_owner: current.clone(),
+            }))
+        };
+        // Its PID means nothing here, so nothing looks for the process.
+        let unused = || -> bool { unreachable!("a PID of a destroyed namespace") };
+        assert!(extinct(Some("1:1")).ended_process("1:1", &current, unused));
+        // The root ran in a namespace whose end nobody proved.
+        assert!(!extinct(Some("1:1")).ended_process("1:2", &current, unused));
+        assert!(!extinct(Some("1:1")).ended_process(&token, &current, unused));
+        assert!(!extinct(None).ended_process("1:1", &current, unused));
     }
 
     #[test]

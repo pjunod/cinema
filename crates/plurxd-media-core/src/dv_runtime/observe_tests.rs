@@ -48,6 +48,9 @@ impl Fixture {
             "profile":7,"fel_contributed":fel,"creative_trims_applied":false,
             "polynomial_segments":3,"mmr_segments":0
         });
+        if fel {
+            rendered["composition"] = "ccm001-integer-v1".into();
+        }
         let mut events = vec![
             json!({"kind":"gpu_runtime","api_version":1,"vendor_id":1,"device_id":2,
                 "driver_version":3,"device_type":1,"device_uuid":"a".repeat(32),"driver_uuid":"b".repeat(32)}),
@@ -254,6 +257,9 @@ async fn held_renderer_observation_refuses_duplicate_missing_and_malformed_evide
         ("rendered_frame", "width", json!(128)),
         ("rendered_frame", "render_errors", json!(1)),
         ("rendered_frame", "polynomial_segments", json!(4)),
+        // A picture composed any other way, or not naming how, is refused.
+        ("rendered_frame", "composition", json!("bilinear")),
+        ("rendered_frame", "composition", json!(null)),
         ("coded_window_input", "duration_ticks", json!(2)),
         ("coded_window_input", "packet_sha256", json!("short")),
         ("accepted_source_pair", "rpu_sha256", json!("f".repeat(64))),
@@ -311,6 +317,7 @@ async fn base_renderer_observation_refuses_fel_claims_and_operations_not_in_raw_
         ("rendered_frame", "creative_trims_applied", json!(true)),
         ("rendered_frame", "applied_operations", json!([])),
         ("rendered_frame", "mmr_segments", json!(999)),
+        ("rendered_frame", "composition", json!("ccm001-integer-v1")),
     ] {
         let mut changed = fixture.events.clone();
         event_mut(&mut changed, kind)[field] = value;
