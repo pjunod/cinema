@@ -113,13 +113,22 @@ pub(super) struct LogicalOutput {
 }
 
 /// Whether sealed output may resume a session it was already issued to. An
-/// unrecorded layout is allowed there: the segments locate their own samples,
-/// so they play on beside new ones, while a refusal would end the session at
-/// the first restart after an upgrade. A new viewer needs equality.
+/// older muxed layout, recorded or not, is allowed there: the segments locate
+/// their own samples, so they play on beside new ones, while a refusal would
+/// end the session at the first restart after an upgrade. A new viewer needs
+/// equality.
 pub(super) fn resumes(sealed: &Option<LogicalOutput>, requested: &Option<LogicalOutput>) -> bool {
     match (sealed, requested) {
         (Some(sealed), Some(requested)) if sealed.copy_layout.is_none() => {
             *sealed == requested.clone().without_soundtrack()
+        }
+        (Some(sealed), Some(requested))
+            if sealed.copy_layout == Some(CopyLayout::AudioFirstV1)
+                && requested.copy_layout.is_some() =>
+        {
+            let mut requested = requested.clone();
+            requested.copy_layout = sealed.copy_layout;
+            *sealed == requested
         }
         _ => sealed == requested,
     }
@@ -128,7 +137,9 @@ pub(super) fn resumes(sealed: &Option<LogicalOutput>, requested: &Option<Logical
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum CopyLayout {
+    /// Sealed by older servers. mpv lost a segment's sound after a seek.
     AudioFirstV1,
+    SoundAfterFirstPictureV1,
 }
 
 impl PartialEq for LogicalOutput {
@@ -417,7 +428,9 @@ impl LogicalOutput {
                 .candidate_context
                 .as_ref()
                 .and_then(|c| c.owner_node_id.clone()),
-            copy_layout: encoding.is_none().then_some(CopyLayout::AudioFirstV1),
+            copy_layout: encoding
+                .is_none()
+                .then_some(CopyLayout::SoundAfterFirstPictureV1),
             production: encoding.map(|e| LogicalProduction {
                 dv_processing: match &e.dv_processing {
                     plurx_core::transcode::dv_processing::DvSelection::Selected(plan) => {

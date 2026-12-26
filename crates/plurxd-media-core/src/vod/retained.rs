@@ -3773,11 +3773,17 @@ mod tests {
         assert!(manifest.observation().is_err());
     }
 
-    /// A copy sealed before the sample order was recorded still resumes the
+    /// A copy sealed with an older sample order, recorded or not, still resumes the
     /// session it was issued to, so an upgrade does not end that session. It
     /// is not offered to a new viewer, and any other difference still refuses.
     #[tokio::test]
-    async fn a_copy_sealed_without_its_layout_only_resumes_an_issued_session() {
+    async fn a_copy_sealed_with_an_older_layout_only_resumes_an_issued_session() {
+        for older in [None, Some("audio_first_v1")] {
+            an_older_layout_only_resumes_an_issued_session(older).await;
+        }
+    }
+
+    async fn an_older_layout_only_resumes_an_issued_session(older: Option<&str>) {
         let (temp, old, rendition, mut facts) = durable_fixture().await;
         let directory = old
             .shared
@@ -3790,11 +3796,13 @@ mod tests {
         drop(old);
         let mut manifest: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).expect("manifest")).expect("JSON");
-        manifest["logical"]
-            .as_object_mut()
-            .expect("logical fields")
+        let logical = manifest["logical"].as_object_mut().expect("logical fields");
+        logical
             .remove("copy_layout")
             .expect("a copy records its layout");
+        if let Some(older) = older {
+            logical.insert("copy_layout".into(), older.into());
+        }
         std::fs::write(&path, serde_json::to_vec(&manifest).expect("encode"))
             .expect("manifest of the older build");
         // The older build issued the identity of the manifest it sealed.
@@ -3823,11 +3831,9 @@ mod tests {
             .expect("the issued session resumes");
         assert!(artifact.logical != requested, "a new viewer needs equality");
         // The shared video of a split copy never had an order to record.
-        assert!(
-            artifact.logical
-                == requested
-                    .map(super::super::retained_manifest::LogicalOutput::without_soundtrack)
-        );
+        let split =
+            requested.map(super::super::retained_manifest::LogicalOutput::without_soundtrack);
+        assert_eq!(artifact.logical == split, older.is_none());
     }
 
     #[tokio::test]

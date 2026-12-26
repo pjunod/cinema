@@ -106,6 +106,7 @@ impl Segmenter {
                 &self.init,
                 self.retain_hevc_parameter_sets,
                 limits.merge,
+                self.payload_order,
             )?;
             batch_bytes = batch_bytes
                 .checked_add(preflight.output_bytes)
@@ -318,19 +319,31 @@ mod tests {
         }
     }
 
-    /// A copy sends its sound first whichever merge publishes it, and moves
-    /// only bytes: the timing and samples each track declares are unchanged.
+    /// Every merge that publishes a copy sends the first picture, then the
+    /// sound, then the other pictures. It moves only bytes: the timing and
+    /// samples each track declares are unchanged.
     #[test]
-    fn every_copy_merge_path_leads_with_the_soundtrack() {
+    fn every_copy_merge_path_sends_sound_after_the_first_picture() {
         let policy = CutPolicy::new(1, 1, 64 * 1024, 24, 24_000);
         let mut source = boundary_fragment();
         for track in &mut source.tracks {
             track.base_decode_time = 0;
         }
-        source.bytes[8..16].fill(1);
-        source.bytes[16..32].fill(2);
-        let publish = |segmenter: Segmenter, lead: bool| {
-            let mut segmenter = segmenter.leading_with_soundtrack(lead);
+        let pictures = &mut source.tracks[0].runs[0].samples;
+        let whole = pictures[0];
+        *pictures = [(5, 0), (2, 1_000), (1, -500)]
+            .map(|(size, cto)| Sample {
+                size,
+                cto,
+                duration: whole.duration / 3,
+                ..whole
+            })
+            .to_vec();
+        source.bytes[8..32].copy_from_slice(&[
+            1, 1, 1, 1, 1, 3, 3, 4, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+        ]);
+        let publish = |segmenter: Segmenter, early: bool| {
+            let mut segmenter = segmenter.sound_after_first_picture(early);
             assert!(segmenter.push(source.clone()).expect("buffer").is_none());
             let mut published = segmenter.finish().expect("publish");
             assert_eq!(published.len(), 1);
@@ -344,32 +357,61 @@ mod tests {
             Segmenter::new_copy_bounded(muxed_init(), policy, Vec::with_capacity(2), 4096, 4096)
                 .unwrap()
         };
-        let led = publish(ordinary(), true);
-        assert_eq!(led, publish(bounded(), true));
-        assert_eq!(led, publish(rolling(), true));
+        let early = publish(ordinary(), true);
+        assert_eq!(early, publish(bounded(), true));
+        assert_eq!(early, publish(rolling(), true));
         let plain = publish(ordinary(), false);
 
-        let mdat = led.len() - 24;
-        assert_eq!(led[mdat..], [[2; 16].as_slice(), &[1; 8]].concat());
-        assert_eq!(plain[mdat..], [[1; 8].as_slice(), &[2; 16]].concat());
-        let read = |bytes: &[u8]| {
+        assert!(early.ends_with(&[[1; 5].as_slice(), &[2; 16], &[3, 3, 4]].concat()));
+        assert!(plain.ends_with(&[[1; 5].as_slice(), &[3, 3, 4], &[2; 16]].concat()));
+        let budget = merge_budget::copy_output_bytes(
+            &[],
+            &source,
+            &muxed_init(),
+            PayloadOrder::SoundAfterFirstPicture,
+        );
+        assert_eq!(budget.unwrap(), early.len());
+        let read = |bytes: &[u8], runs: [usize; 2]| {
             let moof = bytes.windows(4).position(|w| w == b"moof").expect("moof") - 4;
+            let mdat = bytes.len() - 24;
             let tracks = parse_moof(&bytes[moof..mdat - 8], 8, &muxed_init().tracks).unwrap();
-            let samples = |id: u32| {
+            let samples = |id: u32, runs: usize| {
                 let track = tracks.iter().find(|t| t.track_id == id).expect("track");
-                let run = &track.runs[0];
-                let end = run.data_offset + run.byte_len();
-                let timing: Vec<_> = run
-                    .samples
-                    .iter()
+                assert_eq!(track.runs.len(), runs);
+                let timing: Vec<_> = track
+                    .samples()
                     .map(|s| (s.duration, s.size, s.flags, s.cto))
                     .collect();
-                let payload = bytes[moof + run.data_offset..moof + end].to_vec();
+                let payload: Vec<u8> = track
+                    .runs
+                    .iter()
+                    .flat_map(|run| {
+                        let start = moof + run.data_offset;
+                        bytes[start..start + run.byte_len()].to_vec()
+                    })
+                    .collect();
                 (track.base_decode_time, timing, payload)
             };
-            (samples(1), samples(2))
+            (samples(1, runs[0]), samples(2, runs[1]))
         };
-        assert_eq!(read(&led), read(&plain));
+        assert_eq!(read(&early, [2, 1]), read(&plain, [1, 1]));
+
+        // One picture leaves nothing to put behind the sound.
+        source.tracks[0].runs[0].samples = vec![whole];
+        let segment = merge_retaining_inner(
+            &[source],
+            &muxed_init(),
+            1,
+            false,
+            Some(limits().merge),
+            None,
+            PayloadOrder::SoundAfterFirstPicture,
+        )
+        .unwrap();
+        let moof = segment.bytes.windows(4).position(|w| w == b"moof").unwrap() - 4;
+        let end = segment.bytes.len() - 32;
+        let tracks = parse_moof(&segment.bytes[moof..end], 8, &muxed_init().tracks).unwrap();
+        assert!(tracks.iter().all(|track| track.runs.len() == 1));
     }
 
     #[test]

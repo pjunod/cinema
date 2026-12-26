@@ -1558,9 +1558,7 @@ mod tests {
         }
     }
 
-    /// A materialized segment's `mdat` payload. The merger copies each
-    /// track's samples contiguously, and a copy's soundtrack leads, so the
-    /// film's video bytes are the payload's suffix.
+    /// A materialized segment's `mdat` payload.
     fn mdat_payload(segment: &[u8]) -> &[u8] {
         let mut found = None;
         box_walk(segment, |name, body| {
@@ -1569,6 +1567,31 @@ mod tests {
             }
         });
         found.expect("a materialized segment carries an mdat")
+    }
+
+    /// A materialized segment as its one media fragment.
+    fn read_segment(film: &Film, segment: &[u8]) -> plurx_core::fmp4::Fragment {
+        let mut reader = FragmentReader::new();
+        reader.push(&muxer_init(&film.feed).bytes);
+        reader.push(segment);
+        assert!(matches!(reader.next_unit(), Ok(Some(Unit::Init(_)))));
+        let Ok(Some(Unit::Fragment(fragment))) = reader.next_unit() else {
+            panic!("a materialized segment holds one media fragment");
+        };
+        fragment
+    }
+
+    /// The film's video bytes in a materialized segment, in decode order. A
+    /// muxed copy holds its sound between the first picture and the rest.
+    fn video_payload(film: &Film, segment: &[u8]) -> Vec<u8> {
+        let fragment = read_segment(film, segment);
+        let video = fragment.track(film.video_id).expect("a video track");
+        let mut payload = Vec::new();
+        for run in &video.runs {
+            let len: usize = run.samples.iter().map(|sample| sample.size as usize).sum();
+            payload.extend_from_slice(&fragment.bytes[run.data_offset..run.data_offset + len]);
+        }
+        payload
     }
 
     /// The video `tfdt` a materialized segment actually carries, read off the
@@ -1679,17 +1702,10 @@ mod tests {
         };
         let writes = sink.taken();
         assert_eq!(writes.len(), film.plan.len(), "an entry per plan entry");
-        let init = muxer_init(&film.feed);
         let mut muxed = 0;
         for (offset, (entry, bytes)) in writes.iter().enumerate() {
             assert_eq!(*entry as usize, offset, "entries must arrive in order");
-            let mut reader = FragmentReader::new();
-            reader.push(&init.bytes);
-            reader.push(bytes);
-            assert!(matches!(reader.next_unit(), Ok(Some(Unit::Init(_)))));
-            let Ok(Some(Unit::Fragment(fragment))) = reader.next_unit() else {
-                panic!("entry {entry} must hold one media fragment");
-            };
+            let fragment = read_segment(&film, bytes);
             let Some(video) = fragment.track(film.video_id) else {
                 continue;
             };
@@ -1698,10 +1714,12 @@ mod tests {
                 .iter()
                 .find(|track| track.track_id != film.video_id)
                 .expect("the fixture is muxed");
-            assert_eq!(audio.runs[0].data_offset, fragment.mdat_payload.start);
+            let sound = audio.runs[0].data_offset;
+            assert_eq!(video.runs[0].data_offset, fragment.mdat_payload.start);
+            assert_eq!(video.runs[0].samples.len(), 1);
             assert!(
-                video.runs[0].data_offset > audio.runs[0].data_offset,
-                "entry {entry} must send its sound before its picture"
+                video.runs[0].data_offset < sound && sound < video.runs[1].data_offset,
+                "entry {entry} must send its sound after its first picture"
             );
             muxed += 1;
         }
@@ -1871,12 +1889,11 @@ mod tests {
         // what the full-film run put under the same index.
         let payload = video_payload_len(&film, start_entry);
         assert!(payload > 0);
-        let of_full = mdat_payload(&full[start_entry as usize].1);
-        let of_mid = mdat_payload(&writes[0].1);
-        assert!(of_full.len() >= payload && of_mid.len() >= payload);
-        assert_eq!(
-            of_mid[of_mid.len() - payload..],
-            of_full[of_full.len() - payload..],
+        let of_full = video_payload(&film, &full[start_entry as usize].1);
+        let of_mid = video_payload(&film, &writes[0].1);
+        assert_eq!(of_full.len(), payload);
+        assert!(
+            of_mid == of_full,
             "entry {start_entry}'s video bytes differ between generations"
         );
     }
@@ -2310,12 +2327,11 @@ mod tests {
         assert_eq!(writes.first().map(|(entry, _)| *entry), Some(start_entry));
         let payload = video_payload_len(&film, start_entry);
         assert!(payload > 0);
-        let of_full = mdat_payload(&full[start_entry as usize].1);
-        let of_far = mdat_payload(&writes[0].1);
-        assert!(of_full.len() >= payload && of_far.len() >= payload);
-        assert_eq!(
-            of_far[of_far.len() - payload..],
-            of_full[of_full.len() - payload..],
+        let of_full = video_payload(&film, &full[start_entry as usize].1);
+        let of_far = video_payload(&film, &writes[0].1);
+        assert_eq!(of_full.len(), payload);
+        assert!(
+            of_far == of_full,
             "entry {start_entry} must carry its own video, not the fragments in front of it"
         );
     }

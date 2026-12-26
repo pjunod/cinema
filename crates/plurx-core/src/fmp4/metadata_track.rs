@@ -481,6 +481,7 @@ impl MetadataTrack {
                 samples.push(sample);
             }
             plans.push(Plan {
+                second_run_at: None,
                 track_id: id,
                 base_decode_time,
                 samples,
@@ -696,6 +697,7 @@ mod tests {
                     run.extend_from_slice(&bytes);
                 }
                 plans.push(Plan {
+                    second_run_at: None,
                     track_id,
                     base_decode_time,
                     samples: kept,

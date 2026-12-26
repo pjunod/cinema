@@ -282,7 +282,9 @@ see [STUTTER-4K.md](STUTTER-4K.md) §3, §5 and its §6 harnesses.
 ```
 
 **The merger is the core.** Merging fragments A,B,…: one new `moof` with a
-`traf` per track. Do not try to preserve ffmpeg's compact encoding —
+`traf` per track. (Since 2026-12-26 a muxed copy's video has two `trun`s, with
+the sound between its first picture and the rest: `PayloadOrder` in `fmp4.rs`.)
+Do not try to preserve ffmpeg's compact encoding —
 **normalize**: `tfhd` carries only `default-base-is-moof` (0x020000) +
 track id; `tfdt` v1 = A's base decode time per track; a single `trun` per
 track, version 0, flags `0x000701` (data-offset + duration + size + flags

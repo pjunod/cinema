@@ -3799,7 +3799,7 @@ mod tests {
     /// The rolling session asks for the copy's sample order itself, so this
     /// reads the order off the segments it published.
     #[tokio::test]
-    async fn a_rolling_copy_publishes_its_sound_ahead_of_its_pictures() {
+    async fn a_rolling_copy_publishes_its_sound_after_its_first_picture() {
         let limits = Limits {
             floor_seconds: 3,
             first_floor_seconds: 1,
@@ -3835,8 +3835,10 @@ mod tests {
                 panic!("fragment");
             };
             if let (Some(audio), Some(video)) = (fragment.track(audio), fragment.track(video)) {
-                assert_eq!(audio.runs[0].data_offset, fragment.mdat_payload.start);
-                assert!(video.runs[0].data_offset > audio.runs[0].data_offset);
+                let sound = audio.runs[0].data_offset;
+                assert_eq!(video.runs[0].data_offset, fragment.mdat_payload.start);
+                assert_eq!(video.runs[0].samples.len(), 1);
+                assert!(video.runs[0].data_offset < sound && sound < video.runs[1].data_offset);
                 both += 1;
             }
         }

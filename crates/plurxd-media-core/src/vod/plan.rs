@@ -27,7 +27,7 @@ pub(super) fn rendition_key(recipe: &Recipe, identity: &SourceIdentity) -> Strin
     if recipe.encoding.is_none() {
         // The copy pipe maps the first audio stream even when the probe did
         // not record one, so every copy here can hold the reordered payload.
-        hasher.update(b"muxed-copy-audio-first-v1\0");
+        hasher.update(b"muxed-copy-sound-after-first-picture-v1\0");
         if copy_has_audio(recipe) {
             // The final muxed segment may now contain audio packets that
             // an older producer discarded after the last video sample.

@@ -1,0 +1,1 @@
+- **2026-12-26 · Copied films lost their opening sound in mpv:** Owner Claude, effort E-AA7E9A5CE9. Copies now send the first picture, then the sound (after PR 2907). FFmpeg 8.1 can still lose it on some MP4 seeks. Next: lane, shared-start check or owner's exception, landing, full film on the Linux player.

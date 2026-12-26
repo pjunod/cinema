@@ -363,6 +363,7 @@ fn project_track(
         samples.push(*sample);
     }
     let plan = Plan {
+        second_run_at: None,
         track_id: track.track_id,
         base_decode_time: track.base_decode_time,
         samples,
