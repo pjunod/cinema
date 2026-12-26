@@ -7573,6 +7573,7 @@ pattern = "use\\s+tokio::time"
 
 [[module_structures]]
 id = "process-command-construction"
+# Probe exit classification (#3027): scan/probe.rs +1, a test runs a stub ffprobe script once per exit kind through the bounded capture and waits for it.
 # Client ingress origins (2026-12-24): http/cluster.rs +1, the test re-runs its own binary once under a fixture node name and waits for it.
 # No-fork copy root (#2736): deny_process_creation only configures a caller-owned
 # Command (process_group, pre_exec seccomp install); its tests spawn /bin/sh and
@@ -8120,7 +8121,7 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 "crates/plurx-core/src/process/reaped.rs" = 3
 "crates/plurx-core/src/process/rlimit.rs" = 2
 "crates/plurx-core/src/process/source_lifetime/policy.rs" = 2
-"crates/plurx-core/src/scan/probe.rs" = 4
+"crates/plurx-core/src/scan/probe.rs" = 5
 # §5.11 record-less Dolby Vision promotion: one bounded ffprobe packet sample
 # (scan/probe/dv_sample.rs read_sample), run through the existing probe output
 # helper with a 30 s timeout and 1 MiB cap, and reaped before the scan continues.

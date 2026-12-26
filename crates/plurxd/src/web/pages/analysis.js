@@ -21,7 +21,6 @@ function analysisErrorInfo(code){
     queue_write_failed:["Queue update failed","The analysis request could not be handed to the shared index queue.","Check database or cluster health; the request will retry automatically.","bad"],
     queue_full_or_busy:["Analysis queue is busy","The shared index queue could not accept another handoff yet.","No action is needed; this request retries automatically.","warn"],
     job_terminal:["The index job for this file already failed","A worker job for exactly this source and pipeline is already terminal, so this request cannot hand off to it. Repeating would retry forever without ever getting further.","Read the attempt history on that job for what it hit, fix that, then reopen the failed work in bulk from the Attention filter.","bad"],
-    worker_changed:["The server restarted","This model operation was made for a worker run that ended when the server restarted, so it was stopped, not failed.","The restarted worker installs the models it needs by itself. Run an Install or Verify you asked for again.","warn"],
     lease_expired:["The claim lapsed","The node that claimed this work stopped renewing its lease before it finished.","Another node reclaims it automatically; repeated lapses mean the owner is overloaded, restarting, or losing the store.","warn"],
     queue_expired:["Waited too long for a slot","The job sat queued past its eligibility window without any node claiming it.","Check that the target node is up and analysis is not paused in Activity › Work, then retry.","warn"],
     node_local_refusal:["Returned by the node that held it","This node could not reach the source, so it handed the claim back without spending a retry.","No action: another node with the mount will take it. Persisting means no node can read the file.","warn"],
@@ -49,7 +48,9 @@ function analysisErrorInfo(code){
     copy_publication_retry:["Copy index publication failed","Sealing or publishing the copy index from its observations did not complete.","Retries automatically; repeated failures need server-log inspection.","bad"],
     copy_observation_refused:["Copy observations refused","The observed copy fragments can never seal this source as they are.","No retry will help with these observations; a fresh copy of the title records new ones.","bad"],
   };
-  const parts=known[code]||[String(code||"Analysis failed").replace(/_/g," "),"The analysis pipeline reported an unrecognized error code.","Copy the diagnostics and inspect the server logs before retrying.","bad"];
+  // Ends of jobs that are not analysis failures; kept out of `known`, which mirrors the server's analysis failure codes.
+  const other={worker_changed:["The server restarted","This model operation was made for a worker run that ended when the server restarted, so it was stopped, not failed.","The restarted worker installs the models it needs by itself. Run an Install or Verify you asked for again.","warn"]};
+  const parts=known[code]||other[code]||[String(code||"Analysis failed").replace(/_/g," "),"The analysis pipeline reported an unrecognized error code.","Copy the diagnostics and inspect the server logs before retrying.","bad"];
   return {title:parts[0],detail:parts[1],next:parts[2],tone:parts[3]};
 }
 // The queue's own verdict, in one sentence, before any of the counts.
