@@ -18,6 +18,8 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import tv.plurx.app.data.Net
+import tv.plurx.app.data.Session
+import tv.plurx.app.diagnostics.DiagnosticRequest
 
 /** Captured-profile JSON transport for bootstrap, family and schedule work.
  * Paths cannot redirect or resolve outside the captured origin. */
@@ -28,6 +30,9 @@ internal class ContinuousProfileHttp(val origin: String, token: String) : AutoCl
         require(it.username.isEmpty() && it.password.isEmpty() && it.query == null && it.fragment == null)
     }
     internal val http = Net.profileClient(token).newBuilder().callTimeout(14, TimeUnit.SECONDS).build()
+
+    /** The sign-in these requests belong to, when it is the app's own. */
+    private val generation = Session.playbackAuthorization().takeIf { it.token == token && Session.isSameServer(origin) }?.generation
 
     suspend fun request(path: String, body: JsonObject? = null, limit: Int = MAX_BYTES): JsonObject {
         require(limit in 1..MAX_BYTES && path.startsWith("/api/v1/"))
@@ -42,17 +47,19 @@ internal class ContinuousProfileHttp(val origin: String, token: String) : AutoCl
         }.build()
         return suspendCancellableCoroutine { continuation ->
             val call = http.newCall(request)
+            val observed = DiagnosticRequest(request, generation)
             calls.add(call)
             if (closed.get()) call.cancel()
             continuation.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
                     calls.remove(call)
+                    observed.unanswered(call, e)
                     continuation.resumeWith(Result.failure(e))
                 }
                 override fun onResponse(call: Call, response: Response) {
                     val result = runCatching {
-                        response.use {
+                        observed.answered(response).use {
                             if (!it.isSuccessful) {
                                 val seconds = it.header("Retry-After")?.toLongOrNull()?.coerceIn(0, 1) ?: 1L
                                 throw ContinuousQualityHttpFailure(it.code, seconds * 1000)

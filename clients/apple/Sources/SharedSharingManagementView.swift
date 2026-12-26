@@ -8,6 +8,7 @@ struct SharedSharingManagementView: View {
     @StateObject private var secrets = SharedSharingSecretDraft()
     @StateObject private var networkSecrets = SharedSharingSecretDraft()
     @State private var networkLinks: [SharedSharingManagementClient.NetworkShare] = []
+    @State private var networkReasons: [String] = []
     @State private var networkWaiting = false
     @State private var libraries: [SharedSharingLocalLibrary] = []
     @State private var imports: [SharedSharingImport] = []
@@ -63,7 +64,8 @@ struct SharedSharingManagementView: View {
                 // other action until it ends or is stopped.
                 if networkWaiting {
                     Section {
-                        Text("Sign in with the Tailscale account the other server uses. This continues by itself once the two servers can reach each other.").font(.caption).foregroundStyle(Palette.muted)
+                        ForEach(networkReasons, id: \.self) { Text($0).font(.caption).foregroundStyle(Palette.muted) }
+                        Text(networkLinks.isEmpty ? (networkReasons.isEmpty ? "Cinema authorized the Tailscale connection with the saved API key. " : "") + "This continues by itself once the two servers can reach each other." : "Sign in with the Tailscale account the importing server uses. This continues by itself once the two servers can reach each other.").font(.caption).foregroundStyle(Palette.muted)
                         ForEach(networkLinks, id: \.tsFqdn) { share in
                             if let url = URL(string: share.inviteUrl) { Link("Allow the connection to \(share.tsFqdn)", destination: url) }
                         }
@@ -363,25 +365,31 @@ struct SharedSharingManagementView: View {
         do { let client = try SharedSharingManagementClient(); try await client.authorizeNetwork(request.invitation); try client.requireCurrent(); message = "Tailscale is connected on this server." }
         catch { message = error.localizedDescription }
     }
-    private func importSource() async { await consumeInvitation { try await $0.importSource(invitation: $1) } }
+    private func importSource() async { await consumeInvitation(accept: true) { try await $0.importSource(invitation: $1) } }
     private func rePair(_ row: SharedSharingImport) async { await consumeInvitation { try await $0.rePair(row.import, invitation: $1) } }
-    private func consumeInvitation(_ operation: (SharedSharingManagementClient, String) async throws -> SharedSharingImport) async {
+    /// `accept` only for the administrator's own Import: it lets Cinema accept
+    /// the invitation's Tailscale shares with the saved key.
+    private func consumeInvitation(accept: Bool = false, _ operation: (SharedSharingManagementClient, String) async throws -> SharedSharingImport) async {
         guard let request = secrets.snapshot() else { return }; busy = true; defer { networkWaiting = false; networkLinks = []; busy = false }
         do {
             let client = try SharedSharingManagementClient()
             if request.invitation.hasPrefix("cinema-connect-v1:") {
-                var connection = try await client.connection(request.invitation)
+                let first = accept ? try await client.acceptConnection(request.invitation) : try await client.connection(request.invitation)
+                var connection = first
                 guard secrets.accepts(request.revision) else { return }
                 if !connection.connected && !connection.network.isEmpty {
-                    networkLinks = connection.network; networkWaiting = true
-                    message = "Waiting for the connection to be allowed in Tailscale."
-                    for _ in 0..<100 {
+                    networkLinks = first.links; networkReasons = first.reasons(late: false); networkWaiting = true
+                    message = networkLinks.isEmpty ? "Connecting to the other server." : "Waiting for the connection to be allowed in Tailscale."
+                    for attempt in 0..<100 {
+                        // An accepted share connects within seconds. After
+                        // that, say what to check.
+                        if attempt == 10 { networkReasons = first.reasons(late: true) }
                         try await Task.sleep(for: .seconds(3))
                         guard networkWaiting, secrets.accepts(request.revision) else { return }
                         connection = try await client.connection(request.invitation, probe: true)
                         if connection.connected { break }
                     }
-                    guard connection.connected else { throw SharedSharingManagementError.invalid("The two servers can't reach each other yet. Finish allowing the connection in Tailscale, then try this invitation again.") }
+                    guard connection.connected else { throw SharedSharingManagementError.invalid(first.links.isEmpty ? "The other server did not answer. Check that it is running, then try this invitation again." : "The two servers can't reach each other yet. Finish allowing the connection in Tailscale, then try this invitation again.") }
                 }
             }
             guard secrets.accepts(request.revision) else { return }

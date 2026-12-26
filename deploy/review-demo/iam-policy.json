@@ -1,0 +1,35 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "CinemaReviewDemo",
+      "Effect": "Allow",
+      "Action": [
+        "lightsail:AllocateStaticIp",
+        "lightsail:GetStaticIp",
+        "lightsail:ReleaseStaticIp",
+        "lightsail:ImportKeyPair",
+        "lightsail:GetKeyPair",
+        "lightsail:DeleteKeyPair",
+        "lightsail:CreateInstances",
+        "lightsail:GetInstance",
+        "lightsail:DeleteInstance",
+        "lightsail:AttachStaticIp",
+        "lightsail:DetachStaticIp",
+        "lightsail:PutInstancePublicPorts",
+        "lightsail:GetInstancePortStates",
+        "lightsail:CloseInstancePublicPorts",
+        "lightsail:GetOperation",
+        "lightsail:GetOperations",
+        "lightsail:TagResource",
+        "lightsail:UntagResource"
+      ],
+      "Resource": "*",
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestedRegion": "us-east-1"
+        }
+      }
+    }
+  ]
+}

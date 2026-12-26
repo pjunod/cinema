@@ -869,6 +869,12 @@ pub(super) async fn spawn_copy_reader_owner(
                 media_sequence: takeover.media_sequence,
                 owner_epoch: takeover.owner_epoch,
             });
+        // The clock the command was built for, which captions are cut against.
+        let film_zero_seconds = session
+            .frozen_presentation
+            .as_ref()
+            .map(|frozen| frozen.context.film_zero_seconds)
+            .filter(|seconds| *seconds > 0);
         let worker_measurement = Arc::clone(&measurement);
         let measurement_dir = dir.clone();
         // The completion barrier is installed *before* the worker is spawned
@@ -930,6 +936,7 @@ pub(super) async fn spawn_copy_reader_owner(
                 picture_clock,
                 hdr10plus,
                 epoch,
+                film_zero_seconds,
                 cancellation,
             )
             .await

@@ -3434,6 +3434,7 @@ mod snapshot_catalog_regression {
         file.dolby_vision.rpu_present = Some(true);
         file.audio_streams = vec![plurx_core::domain::AudioStream {
             stream_id: None,
+            sample_entry: None,
             commentary: false,
             descriptions: false,
             profile: None,
@@ -4163,6 +4164,7 @@ mod snapshot_catalog_regression {
         snapshot.file.dolby_vision.rpu_present = Some(true);
         snapshot.file.audio_streams = vec![plurx_core::domain::AudioStream {
             stream_id: None,
+            sample_entry: None,
             commentary: false,
             descriptions: false,
             profile: None,
@@ -4342,6 +4344,7 @@ mod snapshot_catalog_regression {
         snapshot.file.dolby_vision.el_present = Some(true);
         snapshot.file.audio_streams = vec![plurx_core::domain::AudioStream {
             stream_id: None,
+            sample_entry: None,
             commentary: false,
             descriptions: false,
             profile: None,
@@ -7184,6 +7187,7 @@ case "$*" in *-show_data*) cat "$(dirname "$PLURX_TEST_PROBE_PATH")/configuratio
         file.video_codec = Some("mpeg4".into());
         file.audio_streams = vec![plurx_core::domain::AudioStream {
             stream_id: None,
+            sample_entry: None,
             commentary: false,
             descriptions: false,
             profile: None,

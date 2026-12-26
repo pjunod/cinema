@@ -287,7 +287,7 @@ map are as in revision 3. What changed is below; every rendering was redrawn.
 
 | Reference rule | Revision 3 | Revision 4 |
 |---|---|---|
-| §4 and Marquee §5: one playback-method badge, Direct Play · Direct Stream · Transcode, with a glyph, and Transcode names its reason | "Direct play", "Remux", "Transcode", "Downloaded" as bare text | The method line is that badge: same four words the clients' badge uses (Offline is the fourth), same glyph, same colour role (`ok`, `info`, `warn` (Android `info`), `ok`). The reason sentence is the badge's reason. Where a layout shows the badge beside the title, activating it opens Playback info |
+| §4 and Marquee §5: one playback-method badge, Direct Play · Direct Stream · Transcode, with a glyph, and Transcode names its reason | "Direct play", "Remux", "Transcode", "Downloaded" as bare text | The method line is that badge: same four words the clients' badge uses (Offline is the fourth), same glyph, same colour role (`ok`, `info`, `info`, `ok`). The reason sentence is the badge's reason. Where a layout shows the badge beside the title, activating it opens Playback info |
 | §2: status is colour plus icon plus label | A coloured dot for the state; amber text alone for a buffering warning | State, method, warnings and server state each carry a glyph and a word. Nothing is told by colour alone |
 | §5: one status vocabulary for jobs | Server state "Active" | Queued · Running · Paused · Completed · Stalled · Failed, with the suite's glyphs |
 | §1.1: at most three type levels and two weights per view | Five sizes, three weights, a second typeface for values | Three levels: title (the method, or the page title on televisions), body, secondary. Two weights: regular and semibold. Values are body size with tabular figures |
@@ -336,8 +336,7 @@ picture.** The pinned strip against the burn-in rule (above, under Stats
 strip). The Marquee television player's Media info tab, which describes the
 file: Playback info keeps the file's values only as the Source column of a
 comparison, so the two do not become the same list twice. And in Marquee the
-`warn` and `accent` colours are close (amber and gold), visible on the
-[Marquee web board](playback-info-design/renderings/WebOverviewMarquee.png); the glyph and word
+`warn` and `accent` colours are close (amber and gold); the glyph and word
 carry the meaning, and the closeness is a note for the Marquee trial, not a
 change here.
 

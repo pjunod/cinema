@@ -856,6 +856,30 @@ impl DeviceCaps {
             if evidence.objects && !matches!(codec.as_str(), "truehd" | "eac3" | "dts") {
                 return Err("audio_sinks objects require a codec that carries object audio");
             }
+            if !evidence.lossless_encode_layouts.is_empty()
+                && !(matches!(codec.as_str(), "flac" | "alac")
+                    && (evidence.decode || evidence.offload))
+            {
+                return Err(
+                    "audio_sinks lossless_encode_layouts requires a decoded flac or alac sink",
+                );
+            }
+            if !evidence.lossless_encode_layouts.names().all(|layout| {
+                super::audio::LosslessLayouts::channels(layout)
+                    .is_some_and(|channels| super::audio::lossless_layout(&codec, channels, layout))
+            }) {
+                return Err("audio_sinks lossless_encode_layouts names a layout the codec is not written at");
+            }
+            if !evidence.object_render_layouts.is_empty()
+                && !(codec == super::audio::OBJECT_RENDER_CODEC
+                    && evidence.decode
+                    && evidence.decode_max_channels.unwrap_or(sink.max_channels)
+                        >= super::audio::OBJECT_RENDER_CHANNELS)
+            {
+                return Err(
+                    "audio_sinks object_render_layouts requires a pcm_s24le sink that decodes 12 channels",
+                );
+            }
         }
         Ok(())
     }

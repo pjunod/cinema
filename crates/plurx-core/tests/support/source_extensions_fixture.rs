@@ -971,8 +971,10 @@ fn published_statement(migration: &str, opening: &str) -> String {
 // Inventory every lease-owned object (including foreign-named indexes/triggers)
 // and every existing object the rewind replaces. Validate before any DROP can
 // hide hostile drift from the older extensions' own strict validators.
+// The reader turns charge from two triggers on `source_leases` and are
+// rewound on their own.
 pub(crate) const SOURCE_LEASE_REWIND_SHAPE_SQL: &str = "SELECT type,name,sql FROM sqlite_master
- WHERE sql IS NOT NULL AND (
+ WHERE sql IS NOT NULL AND name NOT GLOB 'reader_turn_*' AND (
  name GLOB 'source_lease*' OR tbl_name GLOB 'source_lease*'
  OR name IN (
  'background_job_required_resources','analysis_required_resources',
@@ -1457,11 +1459,51 @@ pub(super) fn rewind_watch_signals_to_v168(conn: &rusqlite::Connection) {
     .expect("remove watch signals");
 }
 
+/// Drop the v177 nearby-prompt opt-ins, which must be empty.
+fn rewind_device_sign_in_nearby_to_v176(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("nearby ordinal");
+    if version != 177 {
+        return;
+    }
+    let rows: i64 = conn
+        .query_row("SELECT count(*) FROM device_sign_in_nearby", [], |r| {
+            r.get(0)
+        })
+        .expect("nearby inventory");
+    assert_eq!(rows, 0, "nearby opt-ins cannot be discarded");
+    conn.execute_batch("DROP TABLE device_sign_in_nearby; PRAGMA user_version=176;")
+        .expect("remove nearby opt-ins");
+}
+
+/// Drop the v176 device sign-in requests, which must be empty.
+fn rewind_device_sign_ins_to_v175(conn: &rusqlite::Connection) {
+    rewind_device_sign_in_nearby_to_v176(conn);
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("device sign-in ordinal");
+    if version != 176 {
+        return;
+    }
+    let rows: i64 = conn
+        .query_row("SELECT count(*) FROM device_sign_ins", [], |r| r.get(0))
+        .expect("device sign-in inventory");
+    assert_eq!(rows, 0, "device sign-ins cannot be discarded");
+    conn.execute_batch(
+        "DROP TABLE device_sign_ins; \
+         DROP TABLE device_sign_ins_schema; \
+         PRAGMA user_version=175;",
+    )
+    .expect("remove device sign-ins");
+}
+
 /// Step the v174 watch-signal object set (version 3) back: its insert and
 /// update triggers go and the marker returns to version 2. The version-2
 /// bodies are not restored, because every caller continues past v171, whose
 /// rewind drops them; triggers hold no data.
 fn rewind_watch_signal_v3_to_v173(conn: &rusqlite::Connection) {
+    rewind_history_sweep_v3_to_v174(conn);
     let version = conn
         .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
         .expect("watch signal v3 ordinal");
@@ -2099,6 +2141,63 @@ fn rewind_ai_authority_to_v144(conn: &rusqlite::Connection) {
         .expect("published AI authority rewind");
 }
 
+/// Remove the v179 reader turns. A want lasts a minute and a charge only as
+/// long as wants do, so the rewind discards no durable state.
+fn rewind_reader_turns_to_v178(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("reader turn ordinal");
+    if version != 179 {
+        return;
+    }
+    conn.execute_batch(
+        "DROP TRIGGER reader_turn_charge;
+         DROP TRIGGER reader_turn_start;
+         DROP TABLE reader_turn_wants;
+         DROP TABLE reader_turn_service;
+         PRAGMA user_version=178;",
+    )
+    .expect("rewind the reader turns");
+}
+
+/// Step v175 (terminal history sweep version 3) back to the version-2
+/// trigger and marker. Requests and the cursor stay.
+fn rewind_history_sweep_v3_to_v174(conn: &rusqlite::Connection) {
+    rewind_reader_turns_to_v178(conn);
+    rewind_empty_engine_receipts_to_v177(conn);
+    rewind_device_sign_ins_to_v175(conn);
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("history sweep v3 ordinal");
+    if version != 175 {
+        return;
+    }
+    let mut plan = history_sweep_v3_rewind();
+    plan.push("PRAGMA user_version=174".to_owned());
+    conn.execute_batch(&plan.join(";\n"))
+        .expect("restore history sweep v2 trigger and marker");
+}
+
+/// The statements that turn history sweep version 3 into version 2.
+pub(crate) fn history_sweep_v3_rewind() -> Vec<String> {
+    const V2: &str = include_str!("../../src/store/analysis_history_sweep_v2.sql");
+    let published = |needle: &str| {
+        V2.split("-- next statement")
+            .find(|sql| sql.contains(needle))
+            .unwrap_or_else(|| panic!("published history sweep statement {needle}"))
+            .trim()
+            .trim_end_matches(';')
+            .to_owned()
+    };
+    vec![
+        "DROP TRIGGER analysis_requests_bound_terminal_history".to_owned(),
+        published("CREATE TRIGGER analysis_requests_bound_terminal_history\n"),
+        "DROP TABLE analysis_history_sweep_schema".to_owned(),
+        published("CREATE TABLE analysis_history_sweep_schema"),
+        "INSERT INTO analysis_history_sweep_schema (singleton, version) VALUES (1, 2)".to_owned(),
+    ]
+}
+
 /// Remove the v168 queue maintenance indexes. Indexes hold no data, so the
 /// rewind discards nothing.
 fn rewind_maintenance_indexes_to_v167(conn: &rusqlite::Connection) {
@@ -2118,6 +2217,29 @@ fn rewind_maintenance_indexes_to_v167(conn: &rusqlite::Connection) {
          PRAGMA user_version=167;",
     )
     .expect("rewind the queue maintenance indexes");
+}
+
+/// Step v178 (speech engine receipts) back to v177. Only the empty tables can
+/// be discarded.
+fn rewind_empty_engine_receipts_to_v177(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("engine receipt ordinal");
+    if version != 178 {
+        return;
+    }
+    let receipts: i64 = conn
+        .query_row("SELECT count(*) FROM subtitle_engine_receipts", [], |r| {
+            r.get(0)
+        })
+        .expect("engine receipt rows");
+    assert_eq!(receipts, 0, "engine receipts cannot be discarded");
+    conn.execute_batch(
+        "DROP TABLE subtitle_engine_receipts;
+         DROP TABLE subtitle_engine_receipts_schema;
+         PRAGMA user_version=177;",
+    )
+    .expect("rewind engine receipt schema");
 }
 
 /// Step v167 (unconfirmed AI subtitle source bindings) back to v166. Only a
@@ -2244,11 +2366,14 @@ pub(super) fn rewind_empty_native_identity_to_v161(conn: &rusqlite::Connection) 
 /// Restore the published v136 views and managed marker without discarding
 /// queued work or reservations.
 fn rewind_file_root_scope_to_v136(conn: &rusqlite::Connection) {
-    // Rewind appended extensions in reverse order: binge and watch signals
-    // (v174 through v169), the queue maintenance indexes (v168), unconfirmed
-    // bindings (v167), the DV active-area table (v166), the waiter consumer
-    // index (v165), the subtitle scheduling indexes (v164, v163), native
-    // identity (v162), then DVR paging (v161) and dispatch (v160), the Activity
+    // Rewind appended extensions in reverse order: the reader turns (v179),
+    // speech engine receipts (v178), device sign-ins and their nearby opt-ins
+    // (v177, v176), terminal history sweep version 3 (v175), binge and watch
+    // signals (v174 through v169), the queue maintenance indexes (v168),
+    // unconfirmed bindings (v167), the DV
+    // active-area table (v166), the waiter consumer index (v165), the subtitle
+    // scheduling indexes (v164, v163), native identity (v162), then DVR paging
+    // (v161) and dispatch (v160), the Activity
     // later-run indexes (v159), then terminal history sweep version 2 (v158),
     // then provisional subtitle source proofs (v157), then F+ retention by key
     // (v156), then the terminal history sweep (v155), then the apply-path

@@ -28,8 +28,26 @@ class SharingInvitationQRTest {
             val decodedImage = ImageIO.read(ByteArrayInputStream(png))
             val pixels = decodedImage.getRGB(0, 0, decodedImage.width, decodedImage.height, null, 0, decodedImage.width)
             val source = RGBLuminanceSource(decodedImage.width, decodedImage.height, pixels)
-            assertEquals(invitation, QRCodeReader().decode(BinaryBitmap(HybridBinarizer(source))).text)
+            assertEquals(invitation, sharingInvitationQRText(source))
         }
+    }
+    /** Each seed gives a four-node sized code that ZXing's finder search refuses with and without TRY_HARDER. */
+    @Test fun savedFourNodeInvitationsDecodeWhenDataLooksLikeAFinderPattern() {
+        val alphabet = ('A'..'Z') + ('a'..'z') + ('0'..'9') + '-' + '_'
+        val prefix = "cinema-connect-v1:"
+        for (seed in listOf(2, 25, 29, 40, 53, 69)) {
+            val random = kotlin.random.Random(seed)
+            val invitation = prefix + String(CharArray(2777 - prefix.length) { alphabet.random(random) })
+            val matrix = sharingInvitationQR(invitation)
+            val pixels = IntArray(matrix.width * matrix.height) { if (matrix[it % matrix.width, it / matrix.width]) 0 else 0xFFFFFF }
+            assertEquals("seed $seed", invitation, sharingInvitationQRText(RGBLuminanceSource(matrix.width, matrix.height, pixels)))
+        }
+    }
+    @Test fun uploadedInvertedInvitationsStillDecode() {
+        val invitation = "cinema-share-v1:" + "abc123_-".repeat(40)
+        val matrix = sharingInvitationQR(invitation)
+        val pixels = IntArray(matrix.width * matrix.height) { if (matrix[it % matrix.width, it / matrix.width]) 0xFFFFFF else 0 }
+        assertEquals(invitation, sharingInvitationQRText(RGBLuminanceSource(matrix.width, matrix.height, pixels)))
     }
     /** `tests/sharing/protocol-cases.json` `invitation_qr`: the QR-only compact form restores the exact
      *  invitation text after an image round trip; a malformed or oversized one is refused. */
@@ -43,7 +61,7 @@ class SharingInvitationQRTest {
         for (row in rows("accepted")) {
             val matrix = QRCodeWriter().encode(row.text("qr"), BarcodeFormat.QR_CODE, 768, 768, mapOf(EncodeHintType.MARGIN to 4))
             val pixels = IntArray(matrix.width * matrix.height) { if (matrix[it % matrix.width, it / matrix.width]) 0 else 0xFFFFFF }
-            val read = QRCodeReader().decode(BinaryBitmap(HybridBinarizer(RGBLuminanceSource(matrix.width, matrix.height, pixels)))).text
+            val read = sharingInvitationQRText(RGBLuminanceSource(matrix.width, matrix.height, pixels))
             assertEquals(row.text("id"), row.text("invitation"), SharedSharingValidation.scannedInvitation(read))
             assertEquals(row.text("invitation"), SharedSharingValidation.scannedInvitation(row.text("invitation")))
             // Only a scan reads the compact form: the text path stays v1.

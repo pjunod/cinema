@@ -366,6 +366,237 @@ fn hevc_direct_or_remuxes_when_browser_reports_it() {
     );
 }
 
+/// An Android TV box on a receiver: it decodes nothing Dolby itself and
+/// passes AC-3 and E-AC-3 through, up to 7.1.
+fn passthrough_tv() -> DeviceProfile {
+    claimed_profile(
+        r#"{"v":2,"video":[{"codec":"h264"},{"codec":"hevc"}],
+                "audio":["aac","ac3","eac3"],
+                "containers":["mkv","mp4"],
+                "audio_sinks":[
+                  {"codec":"aac","max_channels":6,"sample_rates_hz":[44100,48000]},
+                  {"codec":"ac3","max_channels":6,"passthrough":true,"sample_rates_hz":[48000]},
+                  {"codec":"eac3","max_channels":8,"passthrough":true,"sample_rates_hz":[48000]}]}"#,
+    )
+}
+
+/// Blu-ray Dolby Digital Plus 7.1 in MP4: E-AC-3 essence, 8 channels, under
+/// the sample entry `entry` (`None` for a row probed before it was kept).
+fn ddp71_mp4(entry: Option<&str>) -> MediaFile {
+    let mut source = with_audio(file("mp4", "hevc", "eac3"), 8, Some(48_000));
+    source.audio_streams[0].sample_entry = entry.map(str::to_owned);
+    source
+}
+
+const AC3_LABEL_COPIED: &str = "audio track is labelled AC-3 in this MP4 but carries E-AC-3; \
+                                relabelled through copy delivery";
+const AC3_LABEL_REPLACED: &str = "audio track is labelled AC-3 in this MP4 but carries E-AC-3, \
+                                  so the file is not sent as it is";
+
+/// The measured fault. The box claims E-AC-3 passthrough, so everything about
+/// the essence is playable; what is not is the file, whose entry tells the
+/// player to open AC-3. A copy remux keeps every byte of both tracks.
+#[test]
+fn an_ac3_labelled_eac3_track_is_copied_instead_of_direct_played() {
+    let decision = decide(
+        &ddp71_mp4(Some("ac-3")),
+        &passthrough_tv(),
+        &RenderCaps::proven(true),
+    );
+    assert_eq!(decision.method, PlaybackMethod::Remux);
+    assert_eq!(decision.reasons, [AC3_LABEL_COPIED]);
+    assert!(!decision.transcode_audio);
+    assert_eq!(
+        decision.delivered_audio.action,
+        audio::AudioAction::Copy {
+            codec: "eac3".to_owned(),
+            channels: 8
+        }
+    );
+}
+
+/// The same essence under its own entry, and a row that cannot say which
+/// entry it has, keep the direct play they had.
+#[test]
+fn a_correct_or_unknown_audio_sample_entry_still_direct_plays() {
+    for entry in [Some("ec-3"), None] {
+        let decision = decide(
+            &ddp71_mp4(entry),
+            &passthrough_tv(),
+            &RenderCaps::proven(true),
+        );
+        assert_eq!(
+            decision.method,
+            PlaybackMethod::DirectPlay,
+            "{entry:?}: {:?}",
+            decision.reasons
+        );
+        assert!(decision.reasons.is_empty(), "{entry:?}");
+    }
+    // An AC-3 track under an AC-3 entry is what the label says.
+    let mut ac3 = with_audio(file("mp4", "hevc", "ac3"), 6, Some(48_000));
+    ac3.audio_streams[0].sample_entry = Some("ac-3".into());
+    let decision = decide(&ac3, &passthrough_tv(), &RenderCaps::proven(true));
+    assert_eq!(decision.method, PlaybackMethod::DirectPlay);
+}
+
+/// No client reads a mislabelled entry, so none is exempt: not a profile that
+/// takes everything, and not a client that decodes E-AC-3 itself.
+#[test]
+fn a_mislabelled_audio_entry_is_not_a_client_capability() {
+    let decoder = caps_profile(
+        vec!["mp4".into()],
+        vec!["hevc".into()],
+        vec!["aac".into(), "eac3".into()],
+        None,
+        true,
+        false,
+    );
+    for profile in [profile("directplay-any").expect("built in"), &decoder] {
+        let decision = decide(&ddp71_mp4(Some("ac-3")), profile, &RenderCaps::proven(true));
+        assert_eq!(
+            decision.method,
+            PlaybackMethod::Remux,
+            "{}: {:?}",
+            profile.name,
+            decision.reasons
+        );
+        assert!(
+            decision
+                .reasons
+                .iter()
+                .any(|reason| reason.starts_with("audio track is labelled AC-3 in this MP4")),
+            "{}: {:?}",
+            profile.name,
+            decision.reasons
+        );
+    }
+}
+
+/// A client that cannot take E-AC-3 at all was already remuxed with the
+/// track converted. The label is still why the file is not sent, but nothing
+/// is relabelled: the reason must not claim a copy that does not happen.
+#[test]
+fn a_mislabelled_entry_whose_audio_is_converted_claims_no_relabel() {
+    let aac_only = caps_profile(
+        vec!["mp4".into()],
+        vec!["hevc".into()],
+        vec!["aac".into()],
+        None,
+        true,
+        false,
+    );
+    let decision = decide(
+        &ddp71_mp4(Some("ac-3")),
+        &aac_only,
+        &RenderCaps::proven(true),
+    );
+    assert_eq!(decision.method, PlaybackMethod::Remux);
+    assert!(decision.transcode_audio);
+    assert_eq!(
+        decision.reasons,
+        ["audio codec eac3 unsupported", AC3_LABEL_REPLACED]
+    );
+}
+
+/// Original means no video re-encode, which a copy honours. A forced
+/// transcode replaces the picture and says why the file itself was not an
+/// option in the delivery's own terms.
+#[test]
+fn forced_decisions_do_not_direct_play_a_mislabelled_audio_entry() {
+    let node = RenderCaps::proven(true);
+    let source = ddp71_mp4(Some("ac-3"));
+    let original = decide_forced(&source, &passthrough_tv(), Force::Original, &node);
+    assert_eq!(original.method, PlaybackMethod::Remux);
+    assert_eq!(
+        original.reasons,
+        [
+            "forced original quality (no video transcode)",
+            AC3_LABEL_COPIED
+        ]
+    );
+    assert!(!original.transcode_audio);
+
+    let auto = decide_forced(&source, &passthrough_tv(), Force::Auto, &node);
+    assert_eq!(auto.method, PlaybackMethod::Remux);
+
+    let transcode = decide_forced(&source, &passthrough_tv(), Force::Transcode, &node);
+    assert_eq!(transcode.method, PlaybackMethod::Transcode);
+    // The television takes E-AC-3 as it is, so the forced transcode still
+    // copies the soundtrack and the copy is what relabels it.
+    assert_eq!(
+        transcode.delivered_audio.action,
+        audio::AudioAction::Copy {
+            codec: "eac3".into(),
+            channels: 8
+        }
+    );
+    assert_eq!(
+        transcode.reasons,
+        [
+            "forced transcode (manual quality)",
+            "audio track is labelled AC-3 in this MP4 but carries E-AC-3; relabelled through \
+             copy delivery"
+        ]
+    );
+
+    // An unlabelled row is as it was under every force.
+    let unknown = ddp71_mp4(None);
+    assert_eq!(
+        decide_forced(&unknown, &passthrough_tv(), Force::Original, &node).method,
+        PlaybackMethod::DirectPlay
+    );
+}
+
+/// The verdict covers the whole file. A direct play hands over every track,
+/// and the player may start on, or be switched to, another than the server
+/// judged, so one mislabelled track anywhere refuses it. The reason speaks
+/// of the judged track only when that is the mislabelled one.
+#[test]
+fn one_mislabelled_track_refuses_direct_play_whichever_track_is_judged() {
+    let mut source = with_audio(file("mp4", "hevc", "aac"), 2, Some(48_000));
+    source.audio_streams[0].sample_entry = Some("mp4a".into());
+    source.audio_streams.push(AudioStream {
+        index: 1,
+        codec: "eac3".into(),
+        channels: Some(8),
+        sample_rate: Some(48_000),
+        sample_entry: Some("ac-3".into()),
+        ..Default::default()
+    });
+    let node = RenderCaps::proven(true);
+    let container_default = decide(&source, &passthrough_tv(), &node);
+    assert_eq!(container_default.method, PlaybackMethod::Remux);
+    assert_eq!(
+        container_default.reasons,
+        [
+            "another audio track is labelled AC-3 in this MP4 but carries E-AC-3, so the file is \
+          not sent as it is"
+        ]
+    );
+    assert!(!container_default.transcode_audio);
+    let original = decide_forced(&source, &passthrough_tv(), Force::Original, &node);
+    assert_eq!(original.method, PlaybackMethod::Remux);
+
+    source.audio_streams[0].default = false;
+    source.audio_streams[1].default = true;
+    let selected = decide(&source, &passthrough_tv(), &node);
+    assert_eq!(selected.method, PlaybackMethod::Remux);
+    assert_eq!(selected.reasons, [AC3_LABEL_COPIED]);
+
+    // With every label right, or unknown, the file is sent as it is.
+    source.audio_streams[1].sample_entry = Some("ec-3".into());
+    assert_eq!(
+        decide(&source, &passthrough_tv(), &node).method,
+        PlaybackMethod::DirectPlay
+    );
+    source.audio_streams[1].sample_entry = None;
+    assert_eq!(
+        decide(&source, &passthrough_tv(), &node).method,
+        PlaybackMethod::DirectPlay
+    );
+}
+
 fn constrained_hevc_profile(entries: &[&str]) -> DeviceProfile {
     let mut profile = caps_profile(
         vec!["mp4".into(), "m4v".into(), "mov".into(), "mkv".into()],

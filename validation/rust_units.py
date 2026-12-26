@@ -49,7 +49,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 
-from validation import evidence
+from validation import crash_evidence, evidence
 from validation.runner import matches
 
 
@@ -787,6 +787,12 @@ def baseline_outcomes(log):
     return outcomes
 
 
+def logged_seconds(log):
+    """How long each test took, from the same nextest status lines."""
+    line = re.compile(r"(?m)^(?:\d{4}-\d\d-\d\dT[0-9:.]+Z )? *[A-Z]+ \[ *([0-9.]+)s\] (?:\( *\d+/\d+\) )?(\S+ \S+)$")
+    return {test: seconds for seconds, test in line.findall(log)}
+
+
 merge_outcomes = evidence.merge_outcomes
 verify_exit = evidence.verify_exit
 evidence_digest = evidence.digest
@@ -1460,11 +1466,16 @@ def run_shard_tests(plan, archive, index, count, threads, test_tmp, *, checked):
                      ["--run-ignored", "only", "--test-threads", "1"]))
     EXTRACT.mkdir(parents=True, exist_ok=True)
     planned = {t for crate in plan["crates"].values() for t in crate["remaining"] + crate["serial"]}
+    crashes = crash_evidence.CrashEvidence()
     for label, filters, extra in runs:
         command = nextest_command(archive, filters, extra)
         print(f"::group::nextest {label}: shard {index}/{count}")
         started = time.monotonic()
-        returncode, seen = run_nextest(command, planned)
+        try:
+            returncode, seen = run_nextest(command, planned)
+        finally:
+            aborted = crash_evidence.aborted_tests(JUNIT_REPORT)
+            crashes.finish(aborted.values(), ", ".join(list(aborted)[:3]))
         print(f"::endgroup::\nnextest {label} exited {returncode} after "
               f"{time.monotonic() - started:.0f}s")
         merge_outcomes(outcomes, seen)
@@ -1813,8 +1824,69 @@ def command_baseline_filter(args):
     return 0
 
 
+# Long enough for every failing test of an ordinary red run at two threads; a
+# head that breaks more than this is not a machine question.
+HEAD_RERUN_SECONDS = 30 * 60
+
+
+def run_logged(command, log, seconds):
+    """Run `command` with its output in `log`; its exit status, or None when it was stopped."""
+    with open(log, "wb") as output:
+        process = subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT)
+        try:
+            return process.wait(timeout=seconds)
+        except subprocess.TimeoutExpired:
+            # nextest stops its tests on SIGTERM; killed outright it would
+            # leave them running beside the merge-base's.
+            process.terminate()
+            try:
+                process.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+            return None
+
+
+def command_head_rerun(args):
+    """Run the shards' failing tests again at the head, on the merge-base check's machine.
+
+    From the run's own archive, so these are the binaries the shards ran. The
+    result only tells `classify` whether the machine explains a failure: it
+    is plain nextest output, never the framed evidence a receipt is read
+    from, and the shard's failure stands whatever happens here.
+    """
+    failures = read_json(args.failures)["failures"]
+    tests = sorted(t for tests in failures.values() for t in tests)
+    require(tests, "no failures to rerun")
+    require_archive(read_json(args.plan), args.archive)
+    # As the merge-base run: the same threads, and ignored tests admitted.
+    command = nextest_command(args.archive, filter_expressions(tests, {}),
+                              ["--run-ignored", "all", "--test-threads", str(args.threads)])
+    scratch = use_checkout_test_tmp()
+    try:
+        EXTRACT.mkdir(parents=True, exist_ok=True)
+        status = run_logged(command, args.log, HEAD_RERUN_SECONDS)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+        shutil.rmtree(EXTRACT, ignore_errors=True)
+    print(Path(args.log).read_text(encoding="utf-8", errors="replace"))
+    # 100 is nextest's "tests failed": an answer, like 0. After anything else
+    # only the tests that finished have one, and `classify` says so.
+    print("head rerun " + (f"stopped after {HEAD_RERUN_SECONDS}s" if status is None else f"nextest exited {status}"))
+    return 0 if status in (0, 100) else 1
+
+
 def command_classify(args):
-    """Classify failure provenance for diagnostics, never promotion authority."""
+    """Classify failure provenance for diagnostics, never promotion authority.
+
+    A shard and this check are different machines with different CPU budgets,
+    so a pass at the merge-base alone does not blame the change. With the
+    head rerun beside it, the two commits are compared on one machine: a test
+    that passes here at both is environment-sensitive: this machine does not
+    reproduce the failure. The change may still have made the test slower or
+    racier, so it is neither cleared nor passed: this command still fails on
+    it and the shard's failure stands.
+    """
     failures = read_json(args.failures)
     head_failures = failures["failures"]
     suites = base_suites(args.base_listing) if args.base_listing else None
@@ -1846,13 +1918,27 @@ def command_classify(args):
             require(head_key not in base_outcomes,
                     f"merge-base log reports {head_key} under both its old and new binary id")
             base_outcomes[head_key] = status
-    pre_existing, new = {}, {}
+    head_outcomes, head_seconds = {}, {}
+    if args.head_log and Path(args.head_log).exists():
+        head_text = Path(args.head_log).read_text(encoding="utf-8", errors="replace")
+        head_outcomes, head_seconds = baseline_outcomes(head_text), logged_seconds(head_text)
+    pre_existing, environment, new = {}, {}, {}
     for crate, tests in sorted(head_failures.items()):
         for test in tests:
-            (pre_existing if base_outcomes.get(test) == "FAIL" else new).setdefault(crate, []).append(test)
+            outcomes = (head_outcomes.get(test), base_outcomes.get(test))
+            kind = (pre_existing if outcomes[1] == "FAIL" else
+                    environment if outcomes == ("PASS", "PASS") else new)
+            kind.setdefault(crate, []).append(test)
     lines = ["Rust units: failures checked at merge-base " + failures["base"][:12] + "."]
     for crate, tests in sorted(pre_existing.items()):
         lines += [f"- pre-existing on main (`{crate}`, diagnostic only): `{t}`" for t in tests]
+    for crate, tests in sorted(environment.items()):
+        lines += [f"- ENVIRONMENT-SENSITIVE failure (`{crate}`, failed on its shard, passes on this machine at both "
+                  f"the head and the merge-base; {head_seconds.get(t, '?')} s at the head): `{t}`" for t in tests]
+    if environment:
+        lines.append("- An environment-sensitive failure was not reproduced here at either commit. The shard's load or "
+                     "size may explain it, or the change may have made the test slower or racier. It is not a pass: "
+                     "the test still needs one on a shard.")
     for crate, tests in sorted(new.items()):
         for test in tests:
             if base_outcomes.get(test) == "PASS":
@@ -1862,10 +1948,14 @@ def command_classify(args):
                 state = f"new at head: its {subject} is absent at the merge-base"
             else:
                 state = "not run at the merge-base (absent there, or it did not build)"
+            if args.head_log:
+                state += {"PASS": "; the head passes on this machine", "FAIL": "; the head fails again on this machine",
+                          None: "; the head was not rerun on this machine"}[head_outcomes.get(test)]
             lines.append(f"- NEW failure (`{crate}`, {state}): `{test}`")
     summarize(lines)
-    write_json(STATE / "classification.json", {"pre_existing": pre_existing, "new": new})
-    return 1 if new else 0
+    write_json(STATE / "classification.json", {"pre_existing": pre_existing, "environment_sensitive": environment,
+                                               "new": new})
+    return 1 if new or environment else 0
 
 
 def command_check_graph(args):
@@ -2071,9 +2161,17 @@ def main(argv=None):
     p.add_argument("--failures", default=str(STATE / "failures.json"))
     p.add_argument("--base-listing", help="the merge-base's `cargo nextest list --message-format json`")
     p.set_defaults(func=command_baseline_filter)
-    p = sub.add_parser("classify", help="pre-existing versus new failures")
+    p = sub.add_parser("head-rerun", help="run the failures again at the head, beside the merge-base run")
+    p.add_argument("--failures", default=str(STATE / "failures.json"))
+    p.add_argument("--plan", default=str(STATE / "plan.json"))
+    p.add_argument("--archive", required=True)
+    p.add_argument("--log", required=True, help="where to write the nextest output")
+    p.add_argument("--threads", type=int, default=2)
+    p.set_defaults(func=command_head_rerun)
+    p = sub.add_parser("classify", help="pre-existing, environment-sensitive and new failures")
     p.add_argument("--failures", default=str(STATE / "failures.json"))
     p.add_argument("--log", required=True, help="the merge-base nextest output")
+    p.add_argument("--head-log", help="the head-rerun output from the same job")
     p.add_argument("--base-listing", help="the merge-base's `cargo nextest list --message-format json`")
     p.set_defaults(func=command_classify)
     p = sub.add_parser("devcheck-filter", help="nextest archive filterset for a development check's crates")

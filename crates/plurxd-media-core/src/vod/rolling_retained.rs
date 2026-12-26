@@ -727,6 +727,16 @@ impl VodServe {
         self.shared.retained_artifacts.remaining(budget)
     }
 
+    /// [`Self::retained_remaining`] when it is what the next claim will find.
+    pub(crate) fn settled_retained_remaining(&self, budget: u64) -> Option<u64> {
+        self.shared.retained_artifacts.settled_remaining(budget)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn test_finish_retained_startup(&self) {
+        self.shared.retained_artifacts.test_finish_startup();
+    }
+
     #[allow(clippy::too_many_arguments)] // one collection's complete admission
     pub(crate) async fn begin_rolling_collection(
         &self,

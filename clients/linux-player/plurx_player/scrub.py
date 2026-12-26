@@ -25,7 +25,7 @@ MAX_SHEET_BYTES = 8 << 20
 SHEETS_KEPT = 4
 RETRY_S = 10.0
 # An unfinished set grows while the server works on it.
-REFRESH_S = 60.0
+REFRESH_S = 15.0
 DECODE_TIMEOUT_S = 10
 
 

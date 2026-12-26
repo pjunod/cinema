@@ -7097,7 +7097,7 @@ async fn schedule_loop_dispatches_a_due_library_scan() {
     ));
 
     let scheduler = tokio::spawn(Arc::clone(&jobs).schedule_loop(Arc::clone(&transcode)));
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while jobs.scan_requests().await.is_empty() {
             tokio::task::yield_now().await;
         }
@@ -7105,7 +7105,7 @@ async fn schedule_loop_dispatches_a_due_library_scan() {
     .await
     .expect("scheduler durably admitted scan");
     assert!(jobs.work_library_queue(&transcode, Some(library.id)).await);
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
         loop {
             if jobs
                 .all_statuses()

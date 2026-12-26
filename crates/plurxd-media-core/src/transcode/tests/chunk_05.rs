@@ -1165,6 +1165,8 @@ fn write_real_video(path: &std::path::Path, seconds: u32) {
         "ultrafast",
         "-g",
         "15",
+        "-bf",
+        "2",
         "-y",
     ])
     .arg(path)
@@ -1376,6 +1378,34 @@ async fn rolling_real_copy_complete_retention_attaches_new_owner_and_verified_bo
     assert!(std::str::from_utf8(&playlist)
         .expect("playlist")
         .contains("#EXT-X-ENDLIST"));
+    // The replay names the lead and the caption clock its producer had.
+    let live = manager
+        .playlist(&initial.session_id)
+        .await
+        .expect("live playlist");
+    let leads = |playlist: &[u8]| {
+        String::from_utf8_lossy(playlist)
+            .lines()
+            .filter(|line| line.starts_with(plurx_core::fmp4::PICTURE_LEAD_TAG))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(leads(&live).len(), 1, "one lead: {live:?}");
+    assert_eq!(leads(&live), leads(&playlist));
+    let film_zero = |session: &Session| {
+        session
+            .frozen_presentation
+            .as_ref()
+            .expect("frozen presentation")
+            .context
+            .film_zero_seconds
+    };
+    let source_file = &first.frozen_presentation.as_ref().expect("frozen").file;
+    assert_eq!(
+        Some(film_zero(&first)),
+        plurx_core::transcode::rolling_copy_film_zero_seconds(source_file, 0.0)
+    );
+    assert_eq!(film_zero(&first), film_zero(&second));
     let manifest = artifact.manifest().expect("verified inventory");
     let media_name = manifest
         .objects
@@ -1607,16 +1637,9 @@ async fn rolling_real_put_complete_ts_attaches_exact_new_owner() {
         .await
         .expect("allowance");
     store
-        // Unpaced publication may legally refuse retention while a prior
-        // capture owns its gate; pacing spaces them, as in `d3_copy_session`.
-        .put_setting(keys::HLS_READRATE, "1")
+        .put_setting(keys::HLS_READRATE, "0")
         .await
-        .expect("paced");
-    store
-        // The default burst would read this whole short source unpaced.
-        .put_setting(keys::HLS_BURST_SECS, "0")
-        .await
-        .expect("no burst");
+        .expect("unpaced");
     let work = crate::test_tempdir().expect("work");
     let manager = Arc::new(TranscodeManager::new(
         Arc::clone(&store),
@@ -2082,6 +2105,7 @@ async fn browser_hdr10_split_recoverable_local_start_failures_offer_vod() {
                 "browser-start",
                 true,
                 None,
+                None,
                 Some(false),
                 false,
                 false,
@@ -2175,6 +2199,7 @@ async fn d3_start(
             None,
             playback_id,
             false,
+            None,
             None,
             (!retention).then_some(false),
             false,
@@ -2828,15 +2853,9 @@ async fn rolling_retained_transcode_resolves_before_full_software_and_scratch_ad
         .await
         .expect("allowance");
     store
-        // Paced so each capture releases its gate before the next.
-        .put_setting(keys::HLS_READRATE, "1")
+        .put_setting(keys::HLS_READRATE, "0")
         .await
-        .expect("paced");
-    store
-        // The default burst would read this whole short source unpaced.
-        .put_setting(keys::HLS_BURST_SECS, "0")
-        .await
-        .expect("no burst");
+        .expect("unpaced");
     let work = crate::test_tempdir().expect("work");
     let manager = Arc::new(TranscodeManager::new(
         Arc::clone(&store),
@@ -4325,6 +4344,7 @@ fn hls_master_advertises_the_output_frame_size_or_omits_it() {
         file_id: 91,
         start_seconds: 0.0,
         media_origin_seconds: 0.0,
+        film_zero_seconds: 0,
         codecs: "avc1.640028,mp4a.40.2".into(),
         supplemental_codecs: None,
         frame_rate: None,
@@ -5364,4 +5384,93 @@ async fn terminal_producer_failure_is_not_taken_without_authority_or_during_drai
         manager.rolling_terminal_failures().is_empty(),
         "and takes no new one"
     );
+}
+
+/// FFmpeg's own HLS muxer writes the retry's playlist and names no lead, so the
+/// session reads it from the first segment, once, and only for its own output.
+#[tokio::test]
+async fn a_retry_playlist_names_the_lead_its_first_segment_shows() {
+    use plurx_core::fmp4::{FragmentReader, Unit};
+    let mut reader = FragmentReader::new();
+    reader.push(&plurx_core::testfixtures::pipe("h264"));
+    let Some(Unit::Init(init)) = reader.next_unit().expect("init") else {
+        panic!("no init");
+    };
+    let Some(Unit::Fragment(fragment)) = reader.next_unit().expect("fragment") else {
+        panic!("no fragment");
+    };
+    let earliest = fragment
+        .tracks
+        .iter()
+        .map(|track| {
+            let scale = init
+                .tracks
+                .iter()
+                .find(|known| known.id == track.track_id)
+                .expect("known track")
+                .timescale;
+            track.base_decode_time as f64 / f64::from(scale)
+        })
+        .fold(f64::INFINITY, f64::min);
+    let expected = ((10.0 - earliest) * 1_000.0).round() as i64;
+    let playlist = b"#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:2.0,\nseg00000.m4s\n";
+    let session = |film_zero_seconds| {
+        let dir = crate::test_tempdir().expect("session dir");
+        let mut session = test_session(dir.path().to_path_buf());
+        session.frozen_presentation = Some(FrozenHlsPresentation::new(
+            execution_file_for_retry(),
+            HlsContext {
+                codec_facts: None,
+                bandwidth: None,
+                file_id: 91,
+                start_seconds: 0.0,
+                media_origin_seconds: 0.0,
+                film_zero_seconds,
+                codecs: "avc1.640028,mp4a.40.2".into(),
+                supplemental_codecs: None,
+                frame_rate: None,
+            },
+            &SessionKind::Copy {
+                aac: false,
+                preserve_dolby_vision: false,
+                convert_dolby_vision: false,
+                dual_layer_as_copied: false,
+            },
+        ));
+        (dir, session)
+    };
+    let (dir, retry) = session(10);
+    // Not written yet: no lead, and the answer is not remembered.
+    assert_eq!(retry.served_picture_lead_ms(playlist).await, 0);
+    std::fs::write(dir.path().join("init.mp4"), &init.bytes).expect("init");
+    std::fs::write(dir.path().join("seg00000.m4s"), &fragment.bytes).expect("segment");
+    // A name that leaves the session's folder is never opened.
+    let outside = b"#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:2.0,\n../seg00000.m4s\n";
+    assert_eq!(retry.served_picture_lead_ms(outside).await, 0);
+    // The segmenter's own line is copied from its header instead.
+    let named = b"#EXTM3U\n#PLURX-PICTURE-LEAD-MS:83\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:2.0,\nseg00000.m4s\n";
+    assert_eq!(retry.served_picture_lead_ms(named).await, 0);
+    assert_eq!(retry.served_picture_lead_ms(playlist).await, expected);
+    // And a viewer's playlist carries it.
+    let ended = [&playlist[..], b"#EXT-X-ENDLIST\n"].concat();
+    let ended = String::from_utf8(ended).expect("playlist").replace(
+        "#EXTM3U\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:16\n#EXT-X-PLAYLIST-TYPE:EVENT\n",
+    );
+    std::fs::write(dir.path().join("index.m3u8"), ended).expect("writer playlist");
+    retry
+        .publication_cycle("retry-lead")
+        .await
+        .expect("publication");
+    let clock = retry.publication.lock().await;
+    let served = clock.served.as_ref().expect("a finished film is served");
+    let tag = plurx_core::fmp4::picture_lead_line(u32::try_from(expected).expect("lead"));
+    assert_eq!(String::from_utf8_lossy(&served.raw).matches(&tag).count(), 1);
+    drop(clock);
+    // Remembered after the window has moved past the first segment.
+    std::fs::remove_file(dir.path().join("seg00000.m4s")).expect("prune");
+    assert_eq!(retry.served_picture_lead_ms(playlist).await, expected);
+    // Any other output's clock starts at its own zero.
+    let (_dir, other) = session(0);
+    assert_eq!(other.served_picture_lead_ms(playlist).await, 0);
 }

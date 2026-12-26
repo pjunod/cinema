@@ -38,6 +38,9 @@ targets:
         buildPhase: resources
       - path: Resources/Assets.xcassets        # iOS app icon
       - path: Resources/PrivacyInfo.xcprivacy  # required-reason API manifest
+      # The fixed speech clip Settings → Developer times transcription with.
+      - path: ../../crates/plurxd-media-core/src/subtitle_models/self-test.wav
+        buildPhase: resources
     settings:
       base:
         PRODUCT_NAME: plurx
@@ -112,6 +115,8 @@ targets:
       - path: Sources
       - path: Resources/tvOS.xcassets          # layered Brand Assets + Top Shelf
       - path: Resources/PrivacyInfo.xcprivacy  # required-reason API manifest
+      - path: ../../crates/plurxd-media-core/src/subtitle_models/self-test.wav
+        buildPhase: resources
     dependencies:
       - target: plurx-tvOSTopShelf
     settings:
@@ -200,6 +205,10 @@ targets:
         # Same reasoning as the app — docs/PUBLISHING.md §4.
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
+        # Xcode adds this to the app but not to an extension, and App Store
+        # Connect refuses the upload of a 64-bit bundle without it.
+        UIRequiredDeviceCapabilities:
+          - arm64
         NSExtension:
           NSExtensionPointIdentifier: com.apple.tv-top-shelf
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).ContentProvider

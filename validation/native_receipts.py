@@ -119,6 +119,7 @@ APPLE_EXTERNAL_INPUTS = [
     'tests/playback/live-tv-start-cases.json', 'tests/playback/pgs-overlay-cases.json',
     'tests/playback/dvr-visibility-cases.json', 'tests/sharing/protocol-cases.json',
     'tests/contracts/binge/**',
+    'crates/plurxd-media-core/src/subtitle_models/self-test.wav',
 ]
 BUILD_SPECS = {
     # The Makefile is pinned by recipe in validation/recipe-pins, not here.
@@ -149,7 +150,12 @@ BUILD_SPECS = {
     # the phone Live TV journey can serve the bundled live stream that
     # plurx-tvOSUITests already carries. No script, flag, package or outside
     # path changes.
-    'clients/apple/project.yml': '28cd40562d042c1be44a6d99a08759bdac88c2e29212af40c77424a799a4ebfb',
+    # On-device captions bundle one fixed speech clip, the self-test input,
+    # from crates/plurxd-media-core into both app targets as a resource; it
+    # joins APPLE_EXTERNAL_INPUTS. No script, flag or package changes.
+    # Top Shelf declares arm64 in its Info.plist, which App Store Connect
+    # requires. No script, flag, package or outside path changes.
+    'clients/apple/project.yml': '0beb5c523879d9f57f7434591cca8bfbb4d4e571e751e03d25a2d8652f2f37b8',
     'validation/apple_simulator_runtime.py': '76b4169a6c3dab2dbf32c28ee5f765f0c0b09a24ca9d83abce5cfa2e7ec95a32',
     'scripts/apple-tv-navigation-test': 'c758a25eb73a8991508d5ed165e615dd12c49b5e8edbb990f97826ddc1dc0b4e',
     'clients/server-tray/macos/Package.swift': '8e5ac76e4b9bece61bd85f3f92ecdceca2482bd99cfbd23bbdf4e0b6dee0c322',
@@ -202,7 +208,7 @@ def ci_producer(commit, current):
 # The reviewed input closure is unchanged by the generated positive integer
 # build counter. Actual input fingerprints and case compatibility still use
 # complete Git blobs, so this does not transfer passes between build numbers.
-APPLE_PROJECT_SHAPE = "91023d8e685100b356f706c124c275519420f1a556bb67e38db52446cd5fddc3"
+APPLE_PROJECT_SHAPE = "e6c9482e0651b67261fc184eb3332dd97ce7b0b5d8222950f99169c707712592"
 APPLE_BUILD_COUNTER = re.compile(rb'(?m)^(    CURRENT_PROJECT_VERSION: ")[1-9][0-9]*(")$')
 
 

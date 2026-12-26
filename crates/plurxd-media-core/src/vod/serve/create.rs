@@ -4109,8 +4109,8 @@ impl VodServe {
             &pending.file,
             &pending.settings,
             VodAttribution {
-                user_name: "Shared viewer",
-                item_title: "Shared playback",
+                user_name: SHARED_VIEWER_NAME,
+                item_title: SHARED_PLAYBACK_TITLE,
                 supersession_user: &principal_scope,
             },
             session_id.into(),

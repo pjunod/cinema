@@ -7919,6 +7919,7 @@ async fn run_failure_case(
     let mut loss_started = None;
     let mut recovery_millis = None;
     let mut request_errors = 0_u64;
+    let mut unknown_outcome_replays = 0_u64;
     let mut raw_write_latency_millis = Vec::with_capacity(usize::try_from(
         failure_drills::FAILURE_DRILL_WRITE_OPERATIONS,
     )?);
@@ -7926,7 +7927,10 @@ async fn run_failure_case(
     // Keep one fixed-cadence workload running across the process loss. There
     // is deliberately no readiness wait between kill and write 33: the first
     // surviving request absorbs the election, and its acknowledged completion
-    // is the recovery point retained in the artifact.
+    // is the recovery point retained in the artifact. That request can reach
+    // the dead leader's stream before the client sees it close. The client
+    // must not replay a write whose outcome is unknown, so the drill does what
+    // an idempotent caller does: write the same value once more, on record.
     for ordinal in 0..failure_drills::FAILURE_DRILL_WRITE_OPERATIONS {
         if ordinal == failure_drills::FAILURE_DRILL_WRITE_OPERATIONS / 2 {
             loss_started = Some(Instant::now());
@@ -7939,10 +7943,25 @@ async fn run_failure_case(
         };
         let value = format!("failure-drill-{failure_name}-{ordinal:02}");
         let attempt_started = Instant::now();
-        let outcome = cluster
-            .request(request_target, Request::TopologyWrite { ordinal, value })
+        let write = || Request::TopologyWrite {
+            ordinal,
+            value: value.clone(),
+        };
+        let mut outcome = cluster
+            .request(request_target, write())
             .await
             .and_then(Response::require_ok);
+        if let Err(error) = &outcome {
+            let error = format!("{error:#}");
+            if failure_drills::write_outcome_is_unknown(&failure_name, ordinal, &error) {
+                eprintln!("cluster-check: {failure_name} workload write {ordinal} is written once more: {error}");
+                unknown_outcome_replays += 1;
+                outcome = cluster
+                    .request(request_target, write())
+                    .await
+                    .and_then(Response::require_ok);
+            }
+        }
         raw_write_latency_millis.push(u64::try_from(attempt_started.elapsed().as_millis())?);
         if let Err(error) = outcome {
             request_errors = request_errors.saturating_add(1);
@@ -8174,7 +8193,7 @@ async fn run_failure_case(
     }
     cluster.assert_running().await?;
 
-    let request_attempts = u64::try_from(raw_write_latency_millis.len())?;
+    let request_attempts = u64::try_from(raw_write_latency_millis.len())? + unknown_outcome_replays;
     let observation = failure_drills::FailureDrillObservation {
         target: failure_name,
         initial_leader: leader,
@@ -8183,6 +8202,7 @@ async fn run_failure_case(
         write_operations: failure_drills::FAILURE_DRILL_WRITE_OPERATIONS,
         request_attempts,
         request_errors,
+        unknown_outcome_replays,
         raw_write_latency_millis,
         recovery_millis,
         writes_preserved,
@@ -8709,6 +8729,10 @@ impl Request {
     fn response_timeout(&self) -> Duration {
         match self {
             Self::SeedRecoveryImage { .. } => Duration::from_secs(900),
+            // Bootstrap builds the whole replicated schema. It takes about 4 s
+            // and has taken 11 s on a loaded host, so it is held to the start
+            // limit rather than to an ordinary request's.
+            Self::Bootstrap => START_TIMEOUT,
             Self::ForceCompaction { .. } => COMPACTION_RESPONSE_TIMEOUT,
             Self::WriteWithoutQuorum => WRITE_WITHOUT_QUORUM_RESPONSE_TIMEOUT,
             Self::ShutdownHandoff => SHUTDOWN_HANDOFF_RESPONSE_TIMEOUT,
@@ -12656,7 +12680,10 @@ async fn membership_manager_with_identity_artwork_url(
             api_address: local.api.clone(),
         },
         "https://shared-join-lb.invalid".to_owned(),
-        artwork_http,
+        plurx_core::cluster::membership::NodeHttpOrigins {
+            artwork: artwork_http,
+            client: None,
+        },
         JoinSecrets {
             raft: RAFT_SECRET.to_owned(),
             api: API_SECRET.to_owned(),

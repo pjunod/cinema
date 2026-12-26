@@ -15,8 +15,8 @@ use axum::Json;
 use futures_util::future::try_join_all;
 use plurx_core::curation::{
     clean_color, clean_row_title, clean_suggest_terms, clean_tag_name, parse_row_key, tag_key,
-    Grant, HomeEntry, HomeLayout, NewTag, RowSort, RowSpec, RuleQuery, SavedRow, Scope, Tag,
-    TagEdit, TagSource, Term, MAX_BULK_ITEMS, TAG_COLORS,
+    Grant, HomeEntry, HomeLayout, NewTag, RowRewrite, RowSort, RowSpec, RuleQuery, SavedRow, Scope,
+    Tag, TagEdit, TagSource, Term, MAX_BULK_ITEMS, TAG_COLORS,
 };
 use plurx_core::domain::{Item, ItemKind, ItemPresence, User, WatchState};
 use plurx_core::store::keys;
@@ -344,23 +344,6 @@ fn rewrite_rule(spec: &RowSpec, from: i64, into: Option<i64>) -> Option<RowSpec>
     spec.validate().ok().map(|()| spec)
 }
 
-async fn rewrite_rows(state: &AppState, from: i64, into: Option<i64>) -> Result<(), ApiError> {
-    for row in state.store.rows_naming_tag(from).await? {
-        match rewrite_rule(&row.spec, from, into) {
-            Some(spec) => {
-                state
-                    .store
-                    .update_row(row.id, &row.title, &spec, now_ms())
-                    .await?;
-            }
-            None => {
-                state.store.delete_row(row.id).await?;
-            }
-        }
-    }
-    Ok(())
-}
-
 /// DELETE /api/v1/tags/{id} — refused while rows use it unless `?force=1`.
 /// Rows are left as they are: a condition on a deleted tag matches nothing
 /// (an `all_of` row empties and leaves Home, `any_of`/`none_of` lose one
@@ -422,8 +405,21 @@ pub async fn merge_tag(
     if from.owner_user_id != into.owner_user_id {
         return Err(bad("Only tags in the same scope can be merged.".into()));
     }
-    rewrite_rows(&state, id, Some(body.into)).await?;
-    state.store.merge_tags(id, body.into).await?;
+    let rows: Vec<RowRewrite> = state
+        .store
+        .rows_naming_tag(id)
+        .await?
+        .into_iter()
+        .map(|row| RowRewrite {
+            id: row.id,
+            title: row.title,
+            spec: rewrite_rule(&row.spec, id, Some(body.into)),
+        })
+        .collect();
+    state
+        .store
+        .merge_tags(id, body.into, &rows, now_ms())
+        .await?;
     let merged = visible_tag(&state, &user, body.into).await?;
     Ok(Json(tag_dto(
         merged,
@@ -470,8 +466,23 @@ pub async fn item_tags(
     }))
 }
 
-fn taggable(kind: ItemKind) -> bool {
-    !matches!(kind, ItemKind::Season | ItemKind::Episode)
+/// Which titles a tag can be put on: the store's `taggable_titles!`, asked
+/// before the write so a title it would skip is refused instead of ignored.
+fn check_taggable(kind: ItemKind, parent_id: Option<i64>) -> Result<(), ApiError> {
+    match kind {
+        ItemKind::Movie
+        | ItemKind::Show
+        | ItemKind::Book
+        | ItemKind::Audiobook
+        | ItemKind::Video => Ok(()),
+        ItemKind::Season | ItemKind::Episode => Err(bad(
+            "Tag the show; its seasons and episodes follow it.".into(),
+        )),
+        ItemKind::Folder | ItemKind::Photo if parent_id.is_none() => Ok(()),
+        ItemKind::Folder | ItemKind::Photo => {
+            Err(bad("Tag the top folder this belongs to.".into()))
+        }
+    }
 }
 
 /// PUT /api/v1/items/{id}/tags — make the caller-*editable* tags on the
@@ -488,11 +499,7 @@ pub async fn put_item_tags(
         .get_item(id)
         .await?
         .ok_or(ApiError::NotFound("item"))?;
-    if !taggable(item.kind) {
-        return Err(bad(
-            "Tag the show; its seasons and episodes follow it.".into()
-        ));
-    }
+    check_taggable(item.kind, item.parent_id)?;
     let curate = can_curate(&state, &user).await?;
     let wanted: BTreeSet<i64> = body.tag_ids.into_iter().collect();
     let on: BTreeSet<i64> = state
@@ -516,20 +523,23 @@ pub async fn put_item_tags(
     }) {
         return Err(ApiError::Forbidden);
     }
-    let now = now_ms();
-    for tag in tags
+    let editable: BTreeSet<i64> = tags
         .iter()
         .filter(|t| may_edit(t.owner_user_id, &user, curate))
-    {
-        let add = wanted.contains(&tag.id) && !on.contains(&tag.id);
-        let remove = !wanted.contains(&tag.id) && on.contains(&tag.id);
-        if add || remove {
-            let (a, r): (&[i64], &[i64]) = if add { (&[id], &[]) } else { (&[], &[id]) };
-            state
-                .store
-                .set_tag_members(tag.id, a, r, user.id, TagSource::Manual, now)
-                .await?;
-        }
+        .map(|t| t.id)
+        .collect();
+    let changed = |to: &BTreeSet<i64>, from: &BTreeSet<i64>| -> Vec<i64> {
+        to.difference(from)
+            .filter(|t| editable.contains(t))
+            .copied()
+            .collect()
+    };
+    let (add, remove) = (changed(&wanted, &on), changed(&on, &wanted));
+    if !add.is_empty() || !remove.is_empty() {
+        state
+            .store
+            .set_item_tags(id, &add, &remove, user.id, TagSource::Manual, now_ms())
+            .await?;
     }
     Ok(Json(ItemTagsResponse {
         tags: item_tags_for(&state, &user, id).await?,
@@ -639,7 +649,7 @@ pub async fn tag_item_ids(
             break;
         }
     }
-    Ok(Json(ItemIdsResponse { item_ids }))
+    Ok(Json(ItemIdsResponse::new(item_ids)))
 }
 
 #[derive(Serialize)]
@@ -1075,12 +1085,16 @@ pub async fn update_row(
     };
     let mut spec = patch.spec.unwrap_or_else(|| row.spec.clone());
     check_rule(&state, &user, &mut spec, scope).await?;
-    state.store.update_row(id, &title, &spec, now_ms()).await?;
-    let row = state
-        .store
-        .curation_row(id)
-        .await?
-        .ok_or(ApiError::NotFound("row"))?;
+    let now = now_ms();
+    if !state.store.update_row(id, &title, &spec, now).await? {
+        return Err(ApiError::NotFound("row"));
+    }
+    let row = SavedRow {
+        title,
+        spec,
+        updated_at_ms: now,
+        ..row
+    };
     let tags = state.store.visible_tags(user.id).await?;
     let curate = can_curate(&state, &user).await?;
     Ok(Json(layout_row(&state, &user, row, &tags, curate).await?))

@@ -127,13 +127,16 @@ email. Device sharing permits network access according to the tailnet policy;
 library authority still requires the existing explicit pairing approval and
 viewer assignments. Restrict the serving device's network policy accordingly.
 
-A recipient pastes that one invitation into Cinema. Import presents Tailscale's
-consent page inside the workflow, using the account of the **importing Cinema
+A recipient pastes that one invitation into Cinema. Choosing Import is the
+recipient's consent: Cinema accepts the device shares with the saved API key
+when that key's user owns the importing server's own Tailscale device
+([own node](SHARING-OWN-NODE.md), `accept`). Otherwise it says why and presents
+Tailscale's consent page, using the account of the **importing Cinema
 server**, which can differ from the account on a phone. A bounded read-only
 probe observes pinned reachability; success automatically continues import once.
 Browser return alone grants nothing. Route/account/draft changes retire the
 attempt; an uncertain import POST is never automatically replayed. Tailscale
-installation/sign-in and the recipient's account consent remain necessary.
+installation and sign-in remain necessary.
 Personal device shares cannot be consumed by externally tagged recipient nodes;
 Cinema does not silently change either tailnet's policy or device ownership.
 

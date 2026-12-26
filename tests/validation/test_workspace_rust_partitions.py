@@ -363,6 +363,7 @@ class OfficialWorkspaceRustTests(unittest.TestCase):
             with patch.object(release, "OUTPUT", output), patch.object(release, "PLAN", plan), \
                     patch.object(release.sys, "platform", "linux"), \
                     patch.dict(sys.modules, {"resource": resource}), \
+                    patch.object(release.crash_evidence, "CrashEvidence"), \
                     patch.object(release, "run_daemon_shard") as run:
                 def check_launch(*_args, **_kwargs):
                     resource.setrlimit.assert_called_once_with(

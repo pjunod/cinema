@@ -364,6 +364,15 @@ pub struct SavedRow {
     pub updated_at_ms: i64,
 }
 
+/// What a tag merge does to one row that named the merged tag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowRewrite {
+    pub id: i64,
+    pub title: String,
+    /// The rule with the tag swapped; `None` deletes the row.
+    pub spec: Option<RowSpec>,
+}
+
 impl SavedRow {
     pub fn visible_to(&self, user_id: i64) -> bool {
         self.owner_user_id.is_none_or(|owner| owner == user_id)

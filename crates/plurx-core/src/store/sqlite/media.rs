@@ -22,9 +22,10 @@ use crate::store::{
     ArtworkRepairFence, BoundedPlaybackPlanningSnapshot, DvPacketSampleCandidate,
     IdentityRepairBlocker, IdentityRepairFile, IdentityRepairItem, IdentityRepairSnapshot,
     IdentityRepairWatch, MediaStore, MissingFieldOrder, MissingVideoCodecTag, ReconcileOutcome,
-    RootFingerprintStatus, RootRemovalOutcome, SeriesHintOutcome, IDENTITY_REPAIR_EPISODES_MAX,
-    IDENTITY_REPAIR_FILES_MAX, IDENTITY_REPAIR_SEASONS_MAX, IDENTITY_REPAIR_SHOWS_MAX,
-    IDENTITY_REPAIR_SHOWS_MIN, IDENTITY_REPAIR_WATCHES_MAX, TOP_LEVEL_ITEM_PREDICATE,
+    RootFingerprintStatus, RootRemovalOutcome, SeriesHintOutcome, StoredAudioStreams,
+    IDENTITY_REPAIR_EPISODES_MAX, IDENTITY_REPAIR_FILES_MAX, IDENTITY_REPAIR_SEASONS_MAX,
+    IDENTITY_REPAIR_SHOWS_MAX, IDENTITY_REPAIR_SHOWS_MIN, IDENTITY_REPAIR_WATCHES_MAX,
+    TOP_LEVEL_ITEM_PREDICATE,
 };
 
 /// One row of the artwork inventory: item, poster, backdrop, title logo.
@@ -2447,6 +2448,69 @@ impl MediaStore for SqliteStore {
                 })
             })?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+
+    async fn files_with_stored_audio_streams(
+        &self,
+        after_id: i64,
+        limit: i64,
+    ) -> Result<Vec<StoredAudioStreams>, StoreError> {
+        self.with_conn(move |conn| {
+            Ok(conn
+                .prepare(
+                    "SELECT id, path, size, mtime, probe_json, audio_streams FROM files
+                      WHERE probe_json IS NOT NULL
+                        AND audio_streams IS NOT NULL AND audio_streams != '[]'
+                        AND instr(audio_streams, '\"sample_entry\":') = 0
+                        AND EXISTS (
+                              SELECT 1 FROM (
+                                SELECT ',' || CASE WHEN json_valid(files.probe_json)
+                                    THEN json_extract(files.probe_json, '$.format.format_name')
+                                    END || ',' AS names)
+                               WHERE instr(names, ',mp4,') > 0 OR instr(names, ',mov,') > 0)
+                        AND id > ?1
+                      ORDER BY id
+                      LIMIT ?2",
+                )?
+                .query_map(params![after_id, limit.max(0)], |row| {
+                    Ok(StoredAudioStreams {
+                        id: row.get(0)?,
+                        path: row.get(1)?,
+                        size: row.get(2)?,
+                        mtime: row.get(3)?,
+                        probe_json: row.get(4)?,
+                        audio_streams: row.get(5)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+
+    async fn set_file_audio_streams(
+        &self,
+        candidate: &StoredAudioStreams,
+        audio_streams: &str,
+    ) -> Result<bool, StoreError> {
+        let candidate = candidate.clone();
+        let audio_streams = audio_streams.to_owned();
+        self.with_conn(move |conn| {
+            Ok(conn.execute(
+                "UPDATE files SET audio_streams = ?1
+                  WHERE id = ?2 AND path = ?3 AND size = ?4 AND mtime = ?5
+                    AND probe_json = ?6 AND audio_streams = ?7",
+                params![
+                    audio_streams,
+                    candidate.id,
+                    candidate.path,
+                    candidate.size,
+                    candidate.mtime,
+                    candidate.probe_json,
+                    candidate.audio_streams,
+                ],
+            )? == 1)
         })
         .await
     }

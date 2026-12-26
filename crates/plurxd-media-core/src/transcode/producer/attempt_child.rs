@@ -152,6 +152,9 @@ impl FrozenHlsPresentation {
             "supplemental_codecs": &context.supplemental_codecs,
             "frame_rate": context.frame_rate,
         });
+        if context.film_zero_seconds > 0 {
+            identity["film_zero_seconds"] = serde_json::json!(context.film_zero_seconds);
+        }
         // Preserve the exact legacy shape when component evidence is absent.
         if let Some(facts) = &context.codec_facts {
             identity["codec_facts"] = serde_json::json!(facts);

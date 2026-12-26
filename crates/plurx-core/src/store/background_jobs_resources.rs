@@ -308,6 +308,22 @@ fn is_scrub_read(owner: &BackgroundSourceOwner) -> bool {
     matches!(owner, BackgroundSourceOwner::ReadAttestation { lease, .. }
         if lease.resource.starts_with("scrub-read:"))
 }
+/// Playback that needs the source now: as [`foreground_blocks`], but not a
+/// stream whose last look, at most 15 s ago, found more than its low mark
+/// buffered. A stream read by a child process never proves that it paused, so
+/// it is in `refill` for the whole film, however far ahead it is. One keyframe
+/// at a time beside it costs nothing its buffer does not cover.
+fn hungry_playback(resource: &str, now: &str) -> String {
+    format!(
+        "({resource} LIKE 'source_io%' AND EXISTS(SELECT 1 FROM source_lease_permissions fg JOIN source_leases stream ON stream.lease_id=fg.lease_id
+           WHERE (fg.resource_key={resource} OR fg.resource_key='source_io' OR {resource}='source_io')
+             AND ((fg.expires_at_ms>{now} AND COALESCE(fg.permits_through_ms,0)<={now}
+                 AND NOT COALESCE(stream.phase IN ('refill','sharing')
+                   AND json_extract(stream.projection_json,'$.contiguous_lead_ms')>json_extract(stream.projection_json,'$.low_ms')
+                   AND json_extract(stream.projection_json,'$.observed_at_ms')>{now}-15000,0))
+               OR (fg.expires_at_ms<={now} AND fg.expires_at_ms>{now}-60000 AND fg.source_quiescent=0))))"
+    )
+}
 /// What stops a scrub read, besides [`viewer_demand`]: playback and any other
 /// viewer preparation.
 fn scrub_read_blocks(resource: &str, now: &str) -> String {
@@ -315,7 +331,7 @@ fn scrub_read_blocks(resource: &str, now: &str) -> String {
         "({resource} LIKE 'source_io%' AND ({} OR EXISTS(SELECT 1 FROM source_leases prep JOIN source_lease_effective_resources prep_key ON prep_key.lease_id=prep.lease_id
            WHERE prep.owner_kind='lease' AND prep.phase!='paused' AND prep.work_id NOT LIKE 'scrub-read:%' AND prep.expires_at_ms>{now}
              AND (prep_key.resource_key={resource} OR prep_key.resource_key='source_io' OR {resource}='source_io'))))",
-        foreground_blocks(resource, now),
+        hungry_playback(resource, now),
     )
 }
 /// The preview sweep, in either class, gives way to [`viewer_demand`].

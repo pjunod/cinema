@@ -240,31 +240,181 @@ pub(super) async fn serve_peer_variant(
         .ok_or(ApiError::NotFound("artwork variant"))
 }
 
+/// The peers that were asked for a copy none of them supplied, and those
+/// among them (by base URL) that gave no answer.
+#[derive(Debug, Default)]
+struct PeersAsked {
+    peers: Vec<plurx_core::cluster::membership_types::ActivityPeer>,
+    silent: Vec<String>,
+}
+
+/// Copy `location`'s bytes from a peer into the local cache. `Err(Some(_))`
+/// when the peers were asked and none supplied it; `Err(None)` when they were
+/// not asked or the copy failed here.
 async fn copy_from_peer(
     state: &AppState,
     location: &ArtworkLocation,
     cancel: &CancellationToken,
-) -> Option<()> {
-    let _peer = state.artwork_fetch.peer_permit()?;
-    let _bytes = state.artwork_fetch.local_permit(MAX_ARTWORK_BYTES).await?;
-    let client = state.artwork_fetch.client()?;
+) -> Result<(), Option<PeersAsked>> {
+    let _peer = state.artwork_fetch.peer_permit().ok_or(None)?;
+    let _bytes = state
+        .artwork_fetch
+        .local_permit(MAX_ARTWORK_BYTES)
+        .await
+        .ok_or(None)?;
+    let client = state.artwork_fetch.client().ok_or(None)?;
     let name = format!("variant-{}", location.artifact_key);
-    let auth = state.cluster.artwork().sign(&name).ok()?;
-    let peers = state.cluster.artwork().targets().await.ok()?;
-    let bytes = tokio::select! {
-        () = cancel.cancelled() => return None,
-        bytes = fetch_peer_artwork_checked(&client, &peers, &name, &auth, Some((&location.blob_sha256, location.bytes))) => bytes?,
+    let auth = state.cluster.artwork().sign(&name).map_err(|_| None)?;
+    let peers = state.cluster.artwork().peers().await.map_err(|_| None)?;
+    let bases = peers
+        .iter()
+        .filter_map(|peer| peer.http_base.clone())
+        .collect::<Vec<_>>();
+    let found = tokio::select! {
+        () = cancel.cancelled() => return Err(None),
+        found = fetch_peer_artwork_answers(&client, &bases, &name, &auth, Some((&location.blob_sha256, location.bytes))) => found,
     };
     if cancel.is_cancelled() {
-        return None;
+        return Err(None);
     }
-    let directory = ensure_derived_dir(&state.artwork_dir).await.ok()?;
-    let local_name = location_filename(location)?;
+    let Some(bytes) = found.bytes else {
+        return Err(Some(PeersAsked {
+            peers,
+            silent: found.silent,
+        }));
+    };
+    let directory = ensure_derived_dir(&state.artwork_dir)
+        .await
+        .map_err(|_| None)?;
+    let local_name = location_filename(location).ok_or(None)?;
     plurx_core::fs_secure::atomic_write_child(&directory, &local_name, &bytes)
         .await
-        .ok()?;
+        .map_err(|_| None)?;
     state.artwork_fetch.forget(&local_name).await;
-    Some(())
+    Ok(())
+}
+
+/// The holder a copy no peer supplied waits for, when it was missed because a
+/// node that holds it could not be asked: a holder that is still a member of the cluster and
+/// either is not offered by the peer directory (it is not serving) or gave no
+/// answer. That says nothing about the artwork, so the attempt is not charged
+/// and the job waits for the holder. A holder that has left the cluster is not
+/// waited for, and holders that all answered without the bytes are a verdict.
+fn unreachable_holder<'a>(
+    holders: &[&'a str],
+    members: &[plurx_core::cluster::membership_types::ClusterNodeRecord],
+    asked: &PeersAsked,
+) -> Option<&'a str> {
+    holders.iter().copied().find(|holder| {
+        members
+            .iter()
+            .any(|member| member.node_id == *holder && !member.removal_pending)
+            && asked
+                .peers
+                .iter()
+                .find(|peer| peer.node_id == *holder)
+                .and_then(|peer| peer.http_base.as_ref())
+                .is_none_or(|base| asked.silent.contains(base))
+    })
+}
+
+/// The uncharged yield code of a hydration whose holder could not be asked.
+const HOLDER_UNREACHABLE: &str = "artwork_holder_unreachable";
+
+/// Why a preparation published nothing.
+#[derive(Debug)]
+enum PrepareError {
+    /// The node that holds the bytes could not be asked
+    /// ([`unreachable_holder`]).
+    HolderUnreachable(String),
+    /// A verdict on the work itself.
+    Failed(String),
+}
+
+impl From<String> for PrepareError {
+    fn from(reason: String) -> Self {
+        Self::Failed(reason)
+    }
+}
+
+impl From<&str> for PrepareError {
+    fn from(reason: &str) -> Self {
+        Self::Failed(reason.to_owned())
+    }
+}
+
+impl std::fmt::Display for PrepareError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::HolderUnreachable(holder) => {
+                write!(f, "artwork holder {holder} is unreachable")
+            }
+            Self::Failed(reason) => f.write_str(reason),
+        }
+    }
+}
+
+/// The checkpoint field naming the node a handed-back job waits for. The
+/// store's blocked rule reads it for a job whose last attempt was handed back
+/// as [`HOLDER_UNREACHABLE`].
+const WAITING_FOR_NODE: &str = "waiting_for_node";
+
+/// How many times in a row the job was handed back under `code` up to now:
+/// its finished attempts, newest first (`job_attempts`), until one that
+/// ended another way. The store retains a job's last sixteen attempts, more
+/// than the back-off distinguishes.
+fn consecutive_hand_backs(
+    attempts: &[plurx_core::store::background_jobs::JobAttemptObservation],
+    code: &str,
+) -> i64 {
+    attempts
+        .iter()
+        .filter(|attempt| attempt.finished_at_ms.is_some())
+        .take_while(|attempt| {
+            attempt.outcome.as_deref() == Some("yielded")
+                && attempt.error_code.as_deref() == Some(code)
+        })
+        .count() as i64
+}
+
+/// How an attempt of job `id` that published nothing settles. An interrupted
+/// worker and an unreachable holder hand the job back uncharged. The wait for
+/// a holder grows with `hand_backs`, the consecutive hand-backs for it so far
+/// ([`consecutive_hand_backs`]), and the job's `checkpoint` gains the holder's
+/// id. Anything else is a charged failure of the work, backed off by the
+/// `failed` attempts so far.
+fn unpublished_settlement(
+    result: &Result<bool, PrepareError>,
+    interrupted: bool,
+    (id, failed, hand_backs, checkpoint): (&str, i64, i64, Option<&serde_json::Value>),
+    now_ms: i64,
+) -> JobSettlement {
+    if interrupted {
+        JobSettlement::Yield {
+            error_code: Some("worker_interrupted".into()),
+            not_before_ms: now_ms.saturating_add(5000),
+            checkpoint: None,
+        }
+    } else if let Err(PrepareError::HolderUnreachable(holder)) = result {
+        // The checkpoint replaces the job's, so what it held is kept.
+        let mut waiting = match checkpoint {
+            Some(serde_json::Value::Object(kept)) => kept.clone(),
+            _ => serde_json::Map::new(),
+        };
+        waiting.insert(WAITING_FOR_NODE.into(), holder.as_str().into());
+        JobSettlement::Yield {
+            error_code: Some(HOLDER_UNREACHABLE.into()),
+            not_before_ms: now_ms
+                .saturating_add(crate::background_jobs::retry_delay_ms(id, hand_backs)),
+            checkpoint: Some(waiting.into()),
+        }
+    } else {
+        JobSettlement::Retry {
+            error_code: "artwork_unavailable".into(),
+            not_before_ms: now_ms
+                .saturating_add(crate::background_jobs::retry_delay_ms(id, failed)),
+        }
+    }
 }
 
 async fn prepare(
@@ -272,10 +422,12 @@ async fn prepare(
     job: &plurx_core::store::background_jobs::BackgroundJob,
     fence: &crate::background_jobs::JobFence,
     cancel: &CancellationToken,
-) -> Result<bool, String> {
+) -> Result<bool, PrepareError> {
     let payload = job.supported_payload().map_err(|e| e.to_string())?;
     if let JobPayload::ArtifactVerify { artifact_key, .. } = &payload {
-        return verify_location(state, artifact_key, fence, cancel).await;
+        return verify_location(state, artifact_key, fence, cancel)
+            .await
+            .map_err(PrepareError::from);
     }
     let (key, supplied) = match payload {
         JobPayload::ArtworkDerivative { artifact_key, spec } => (artifact_key, Some(spec)),
@@ -321,6 +473,8 @@ async fn prepare(
         .await;
     let mut verified = None;
     let mut generated = false;
+    // The peers a copy was asked of when none of them supplied it.
+    let mut asked = None;
     let staging = format!(
         ".work-{}-{}.{}",
         job.id,
@@ -344,19 +498,24 @@ async fn prepare(
                 verified = Some(bytes);
             }
         }
-        if verified.is_none() && copy_from_peer(state, &destination, cancel).await.is_some() {
-            if let LocalArtworkRead::Verified(bytes) = read_verified_local_artwork(
-                &state.artwork_fetch,
-                directory.join(&ready_name),
-                &ready_name,
-            )
-            .await
-            {
-                if hex::encode(bytes.digest) == original.blob_sha256
-                    && bytes.bytes.len() as i64 == original.bytes
-                {
-                    verified = Some(bytes);
+        if verified.is_none() {
+            match copy_from_peer(state, &destination, cancel).await {
+                Ok(()) => {
+                    if let LocalArtworkRead::Verified(bytes) = read_verified_local_artwork(
+                        &state.artwork_fetch,
+                        directory.join(&ready_name),
+                        &ready_name,
+                    )
+                    .await
+                    {
+                        if hex::encode(bytes.digest) == original.blob_sha256
+                            && bytes.bytes.len() as i64 == original.bytes
+                        {
+                            verified = Some(bytes);
+                        }
+                    }
                 }
+                Err(missed) => asked = missed,
             }
         }
     }
@@ -364,6 +523,21 @@ async fn prepare(
         // Delivery never starts a second encoder. Only the one canonical
         // derivative job may rebuild an output whose holders are unavailable.
         if supplied.is_none() {
+            // A holder that is down says nothing about the artwork: the job
+            // waits for it uncharged. Only holders that answered without the
+            // bytes, or that left the cluster, make this a failure.
+            if let Some(asked) = &asked {
+                let holders = locations
+                    .iter()
+                    .map(|location| location.node_id.as_str())
+                    .filter(|holder| *holder != state.node_id)
+                    .collect::<Vec<_>>();
+                if let Ok(roster) = state.cluster.membership_status().await {
+                    if let Some(holder) = unreachable_holder(&holders, &roster.nodes, asked) {
+                        return Err(PrepareError::HolderUnreachable(holder.to_owned()));
+                    }
+                }
+            }
             return Err("artwork holders unavailable".into());
         }
         if spec.pipeline != pipeline(&spec.format).await
@@ -756,24 +930,35 @@ async fn pass(
         }
         let published = matches!(result, Ok(true));
         if !published {
-            let settlement = if cancel.is_cancelled() {
-                JobSettlement::Yield {
-                    error_code: Some("worker_interrupted".into()),
-                    not_before_ms: now_ms().saturating_add(5000),
-                    checkpoint: None,
+            let interrupted = cancel.is_cancelled();
+            if let (false, Err(error)) = (interrupted, &result) {
+                tracing::warn!(job = job.id, %error, "artwork preparation failed");
+            }
+            // `yield_count` counts only attempts the store has compacted away,
+            // so the hand-backs so far are read from the attempts themselves.
+            let hand_backs = match (&result, interrupted) {
+                (Err(PrepareError::HolderUnreachable(_)), false) => {
+                    match state.store.job_attempts(&job.id).await {
+                        Ok(attempts) => consecutive_hand_backs(&attempts, HOLDER_UNREACHABLE),
+                        Err(error) => {
+                            tracing::warn!(job = job.id, %error, "artwork attempts unavailable");
+                            0
+                        }
+                    }
                 }
-            } else {
-                if let Err(error) = result {
-                    tracing::warn!(job = job.id, %error, "artwork preparation failed");
-                }
-                JobSettlement::Retry {
-                    error_code: "artwork_unavailable".into(),
-                    not_before_ms: now_ms().saturating_add(crate::background_jobs::retry_delay_ms(
-                        &job.id,
-                        job.failed_attempts,
-                    )),
-                }
+                _ => 0,
             };
+            let settlement = unpublished_settlement(
+                &result,
+                interrupted,
+                (
+                    &job.id,
+                    job.failed_attempts,
+                    hand_backs,
+                    job.checkpoint.as_ref(),
+                ),
+                now_ms(),
+            );
             if let Err(error) = fence.settle(settlement).await {
                 tracing::warn!(%error, "artwork settlement unavailable");
             }
@@ -796,6 +981,197 @@ pub(super) async fn run_one(state: &AppState) -> Result<bool, StoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn member(
+        id: &str,
+        removal_pending: bool,
+    ) -> plurx_core::cluster::membership_types::ClusterNodeRecord {
+        serde_json::from_value(serde_json::json!({
+            "node_id": id, "hostname": id, "advertised_host": id, "raft_id": 1,
+            "role": "voter", "is_voter": true, "is_leader": false, "reachable": true,
+            "last_seen_at": 0, "removal_pending": removal_pending, "bounded_read_ready": true,
+            "maintenance": false,
+        }))
+        .expect("node record")
+    }
+
+    fn peer(id: &str) -> plurx_core::cluster::membership_types::ActivityPeer {
+        plurx_core::cluster::membership_types::ActivityPeer {
+            node_id: id.into(),
+            raft_id: 1,
+            http_base: Some(format!("https://{id}.invalid")),
+            reachable: true,
+        }
+    }
+
+    /// A hydration waits, uncharged, only for a holder that is still a member
+    /// and could not be asked: one the directory does not offer, or one that
+    /// gave no answer. Holders that answered without the bytes, and a holder
+    /// that left the cluster, are a verdict.
+    #[test]
+    fn only_a_member_holder_that_could_not_be_asked_is_unreachable() {
+        let members = [member("holder", false), member("other", false)];
+        let asked = |peers: &[&str], silent: &[&str]| PeersAsked {
+            peers: peers.iter().map(|id| peer(id)).collect(),
+            silent: silent
+                .iter()
+                .map(|id| format!("https://{id}.invalid"))
+                .collect(),
+        };
+        assert!(
+            unreachable_holder(&["holder"], &members, &asked(&["other"], &[])) == Some("holder"),
+            "a member the directory does not offer is not serving"
+        );
+        assert!(
+            unreachable_holder(
+                &["holder"],
+                &members,
+                &asked(&["holder", "other"], &["holder"])
+            ) == Some("holder"),
+            "the holder gave no answer"
+        );
+        assert!(
+            unreachable_holder(&["holder"], &members, &asked(&["holder", "other"], &[])).is_none(),
+            "the holder answered without the bytes"
+        );
+        assert!(
+            unreachable_holder(
+                &["holder"],
+                &members,
+                &asked(&["holder", "other"], &["other"])
+            )
+            .is_none(),
+            "a silent node that holds nothing does not matter"
+        );
+        assert!(
+            unreachable_holder(&["holder"], &[member("holder", true)], &asked(&[], &[])).is_none(),
+            "a holder being removed is not waited for"
+        );
+        assert!(
+            unreachable_holder(&["gone"], &members, &asked(&["other"], &[])).is_none(),
+            "a holder that left the cluster is not waited for"
+        );
+        assert!(unreachable_holder(&[], &members, &asked(&[], &[])).is_none());
+    }
+
+    /// An unreachable holder hands the job back under its own code without
+    /// charging an attempt; a verdict on the work is still charged as
+    /// `artwork_unavailable`, and an interrupted worker still yields.
+    #[test]
+    fn an_unreachable_holder_is_handed_back_uncharged() {
+        use plurx_core::store::background_jobs::JobAttemptObservation;
+        let attempt =
+            |fence: i64, outcome: Option<&str>, code: Option<&str>| JobAttemptObservation {
+                fence,
+                node_id: "node".into(),
+                started_at_ms: fence,
+                finished_at_ms: outcome.map(|_| fence + 1),
+                outcome: outcome.map(str::to_owned),
+                error_code: code.map(str::to_owned),
+            };
+        let waited = |fence| attempt(fence, Some("yielded"), Some(HOLDER_UNREACHABLE));
+        // Newest first, as the store returns them, the running attempt on top.
+        let running = attempt(9, None, None);
+        let history = [
+            running.clone(),
+            waited(8),
+            waited(7),
+            attempt(6, Some("yielded"), Some("worker_interrupted")),
+            waited(5),
+        ];
+        assert_eq!(
+            consecutive_hand_backs(std::slice::from_ref(&running), HOLDER_UNREACHABLE),
+            0
+        );
+        assert_eq!(
+            consecutive_hand_backs(&history, HOLDER_UNREACHABLE),
+            2,
+            "another outcome ends the run"
+        );
+        assert_eq!(
+            consecutive_hand_backs(
+                &[
+                    running,
+                    attempt(8, Some("retry"), Some("artwork_unavailable")),
+                    waited(7)
+                ],
+                HOLDER_UNREACHABLE
+            ),
+            0
+        );
+
+        // The wait grows with the hand-backs: 5 s, 30 s, 2 min, then 10 min.
+        let unreachable = Err(PrepareError::HolderUnreachable("holder".into()));
+        let kept = serde_json::json!({"kept": 1});
+        let mut waits = Vec::new();
+        for hand_backs in 0..5 {
+            let attempts = std::iter::once(attempt(99, None, None))
+                .chain((0..hand_backs).map(|at| waited(98 - at)))
+                .collect::<Vec<_>>();
+            let job = (
+                "job",
+                0,
+                consecutive_hand_backs(&attempts, HOLDER_UNREACHABLE),
+                Some(&kept),
+            );
+            let JobSettlement::Yield {
+                error_code,
+                not_before_ms,
+                checkpoint,
+            } = unpublished_settlement(&unreachable, false, job, 1_000)
+            else {
+                panic!("an unreachable holder is handed back uncharged");
+            };
+            assert_eq!(error_code.as_deref(), Some("artwork_holder_unreachable"));
+            assert_eq!(
+                checkpoint,
+                Some(serde_json::json!({"kept": 1, "waiting_for_node": "holder"})),
+                "the row names the holder and keeps what its checkpoint held"
+            );
+            waits.push((not_before_ms - 1_000) / 1_000);
+        }
+        for (wait, floor) in waits.iter().zip([5, 30, 120, 600, 600]) {
+            assert!(
+                (floor..floor + floor / 5 + 1).contains(wait),
+                "{waits:?}: {wait} s is not the {floor} s step"
+            );
+        }
+
+        let job = ("job", 0, 0, None);
+        for verdict in [
+            Err("artwork manifest unavailable".into()),
+            Err("invalid artwork output".into()),
+            Ok(false),
+        ] {
+            let charged = unpublished_settlement(&verdict, false, job, 1_000);
+            assert!(
+                matches!(&charged, JobSettlement::Retry { error_code, .. } if error_code == "artwork_unavailable"),
+                "{verdict:?}: {charged:?}"
+            );
+        }
+        let interrupted = unpublished_settlement(&unreachable, true, job, 1_000);
+        assert!(
+            matches!(&interrupted, JobSettlement::Yield { error_code: Some(code), .. } if code == "worker_interrupted"),
+            "{interrupted:?}"
+        );
+    }
+
+    /// A peer that cannot be reached is reported as silent, apart from one
+    /// that answers without the artwork.
+    #[tokio::test]
+    async fn a_peer_that_does_not_answer_is_reported_silent() {
+        let client = reqwest::Client::new();
+        let auth = plurx_core::cluster::membership_types::ArtworkPeerAuth {
+            node_id: "node".into(),
+            timestamp_ms: 0,
+            signature: String::new(),
+        };
+        // Nothing listens on the discard port of the loopback address.
+        let peers = ["http://127.0.0.1:9".to_owned()];
+        let found = fetch_peer_artwork_answers(&client, &peers, "variant-x", &auth, None).await;
+        assert!(found.bytes.is_none());
+        assert_eq!(found.silent, peers);
+    }
     #[tokio::test]
     async fn a_renamed_but_unpublished_variant_cannot_be_served() {
         let state = super::super::tests::derivative_state();

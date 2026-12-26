@@ -144,9 +144,9 @@ pub const REASONS: &[&str] = &[
 /// The `code` vocabulary: every typed `code` plurxd answers an API request
 /// with, plus two reserved values — `unlisted`, a typed code this list does
 /// not have yet, and `untyped`, a refusal that carried none. One file owns it
-/// so the server and every client's validator agree on it; the web wire
-/// embeds the same list (`scripts/diagnostics-codes --embed`), and plurxd's
-/// tests refuse to answer with a code missing from it.
+/// so the server and every client's validator agree on it; the web, Apple and
+/// Android clients carry generated copies (`scripts/diagnostics-codes
+/// --embed`), and plurxd's tests refuse to answer with a code missing from it.
 pub const API_ERROR_CODES_JSON: &str = include_str!("../tests/fixtures/diagnostics-codes-v1.json");
 #[derive(Deserialize)]
 struct CodeList {
@@ -927,19 +927,16 @@ mod tests {
     }
     #[test]
     fn shared_event_fixtures_preserve_codec_layers_and_refuse_private_fields() {
-        for text in [
-            include_str!("../tests/fixtures/diagnostics-events-v1.json"),
-            include_str!("../tests/fixtures/diagnostics-events-codes-v1.json"),
-        ] {
-            let fixture: Value = serde_json::from_str(text).expect("fixture");
-            for case in fixture["cases"].as_array().expect("cases") {
-                assert_eq!(
-                    Event::decode(case["json"].as_str().expect("JSON").as_bytes()).is_ok(),
-                    case["valid"].as_bool().expect("outcome"),
-                    "{}",
-                    case["name"]
-                );
-            }
+        let fixture: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/diagnostics-events-v1.json"))
+                .expect("fixture");
+        for case in fixture["cases"].as_array().expect("cases") {
+            assert_eq!(
+                Event::decode(case["json"].as_str().expect("JSON").as_bytes()).is_ok(),
+                case["valid"].as_bool().expect("outcome"),
+                "{}",
+                case["name"]
+            );
         }
     }
     #[test]

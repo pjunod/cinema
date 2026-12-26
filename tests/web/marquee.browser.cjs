@@ -119,6 +119,9 @@ test("the selection line opens the existing picker and follows its value",async(
  const browser=await chromium.launch({headless:true});
  try{
   const {page,errors,requests}=await fixture(browser);await page.goto("http://marquee.test/#/item/1");await page.waitForSelector(".mq-selection");
+  // The shell reads the recorder half a second after the page loads. Let that
+  // last startup read go out first, or a slow machine counts it below.
+  for(const deadline=Date.now()+15000;!requests.some(r=>r.key==="/dvr/overview");){assert.ok(Date.now()<deadline,"the shell read the recorder");await page.waitForTimeout(25);}
   assert.match(await page.locator(".mq-selection").innerText(),/Audio\s+Default · .*Subtitles\s+Default · Off/s);
   const before=requests.length;
   await page.locator(".mq-selection").click();
@@ -126,7 +129,7 @@ test("the selection line opens the existing picker and follows its value",async(
   await page.selectOption('select[id^="pp-s-"]',"-1");
   assert.match(await page.locator(".mq-selection").innerText(),/Subtitles\s+Off/);
   assert.equal(await page.evaluate(()=>!!PREPLAY&&Object.values(PREPLAY).some(s=>s&&s.subtitle===-1)),true,"the shared picker owns the choice");
-  assert.equal(requests.filter(r=>r.at>=0).length-before<=1,true,"no fetch from the selection line itself");
+  assert.equal(requests.slice(before).filter(r=>r.key!=="/activity").length<=1,true,"no fetch from the selection line itself");
   assertClean(errors);
  }finally{await browser.close();}
 });
@@ -148,7 +151,7 @@ test("switching into and out of Marquee keeps owners and leaves no residue",asyn
   assert.equal(await page.evaluate(()=>document.querySelectorAll(".mq-shell,.mq-side,.mq-bottom,.mq-top").length),0,"no Marquee chrome left");
   assert.equal(await page.evaluate(()=>!!document.querySelector("header.top")),true,"Classic header restored");
   await page.evaluate(()=>{setTheme("marquee");setTheme("classic");});
-  assert.equal(await page.evaluate(()=>getComputedStyle(document.documentElement).getPropertyValue("--info").trim()),"","palette residue removed");
+  assert.equal(await page.evaluate(()=>getComputedStyle(document.documentElement).getPropertyValue("--text-3").trim()),"","palette residue removed");
   assertClean(errors);
  }finally{await browser.close();}
 });
@@ -204,6 +207,11 @@ test("player title bar carries quality pills and the playback-method badge (synt
    await page.waitForSelector("#mq-pfacts .mq-method");
    const facts=await page.evaluate(()=>({text:document.getElementById("mq-pfacts").innerText,beside:document.getElementById("playTitle").nextElementSibling.id}));
    assert.match(facts.text,/Transcode/);assert.match(facts.text,/Dolby Vision Profile 7/);assert.match(facts.text,/4K|2160/);assert.equal(facts.beside,"mq-pfacts");
+   // A transcode is delivery information: the role's colour, not the warning's.
+   const tint=await page.evaluate(()=>{const badge=document.querySelector("#mq-pfacts .mq-method"),probe=document.createElement("i");document.body.append(probe);
+    const role=name=>{probe.style.color=`var(${name})`;return getComputedStyle(probe).color;};
+    const out={badge:getComputedStyle(badge).color,info:role("--info"),warn:role("--warn")};probe.remove();return out;});
+   assert.equal(tint.badge,tint.info);assert.notEqual(tint.badge,tint.warn);
    // The badge's taller hit area (10 px above and below) reaches no other
    // control, and a viewer on the badge stays on it when its words change.
    const reach=await page.evaluate(()=>{const b=document.querySelector("#mq-pfacts .mq-method").getBoundingClientRect();

@@ -2216,7 +2216,7 @@ commits = ["a1e666719c3f54aaec7a1fc4cddbb78bdfb0e052"]
 source = "clients/apple/Sources/SettingsView.swift"
 source_anchor = "struct SettingsDisclosure<Content: View>: View {"
 test = "clients/apple/Tests/LiveTvTests.swift"
-test_anchor = "testDeveloperIsGoneAndItsCardsLiveInTheirOwnSections"
+test_anchor = "testDeveloperHoldsOnlyUnbuiltWorkAndFinishedCardsLiveInTheirSections"
 
 [[fixes]]
 id = "android.retain-output-mid-playback-explicit-false"
@@ -2560,9 +2560,9 @@ test_anchor = "current nonretryable range failure preserves coverage and relevan
 id = "sharing.abandoned-network-invitation-cleanup"
 commits = ["e94b4f7af012d2e94dd95b5f68484fb14fa3e2f4"]
 source = "crates/plurxd-http/src/sharing_network.rs"
-source_anchor = "fn abandon_file(path: &Path) -> Result<()>"
-test = "crates/plurxd-http/src/sharing_network.rs"
-test_anchor = "fn abandoned_completed_network_job_keeps_durable_cleanup_intent()"
+source_anchor = "async fn abandon(state: &AppState, invitation: Uuid) -> Result<()>"
+test = "crates/plurxd-http/src/sharing_network/record_tests.rs"
+test_anchor = "async fn abandoned_completed_record_keeps_durable_cleanup_intent()"
 
 # PR #1326: external recipients explicitly authorize the private connection before import.
 [[fixes]]
@@ -2736,14 +2736,16 @@ test = "clients/apple/Tests/PlaybackControlReporterTests.swift"
 test_anchor = "testProcessedHdr10PreferenceRequiresQualifiedProductionAndCodec"
 
 # The native Developer screen retired in PR #1802. Verify its removal and the replacements.
+# A Developer heading returned for on-device captions (advisory, no switch), so the
+# anchor is the retired tvOS category, which stays absent.
 [[fixes]]
 id = "https.apple-developer-graduation-fixture"
 commits = []
 supplements = "https.apple-unit-current-contracts"
 source = "clients/apple/Tests/LiveTvTests.swift"
-source_anchor = 'XCTAssertFalse(settings.contains("Section(\"Developer\")"))'
+source_anchor = 'XCTAssertFalse(settings.contains("case developer"))'
 test = "clients/apple/Tests/LiveTvTests.swift"
-test_anchor = 'testDeveloperIsGoneAndItsCardsLiveInTheirOwnSections'
+test_anchor = 'testDeveloperHoldsOnlyUnbuiltWorkAndFinishedCardsLiveInTheirSections'
 
 [[fixes]]
 id = "https.apple-native-adaptive-sidebar-fixture"
@@ -8906,7 +8908,7 @@ commits = ["7e38cadc0c73de80f73de23e66bd951371a16306"]
 source = 'clients/apple/Sources/SettingsView.swift'
 source_anchor = 'Toggle("Enable Cinema remotes on this installation", isOn: $cinemaRemoteEnabled)'
 test = "clients/apple/Tests/LiveTvTests.swift"
-test_anchor = 'testDeveloperIsGoneAndItsCardsLiveInTheirOwnSections'
+test_anchor = 'testDeveloperHoldsOnlyUnbuiltWorkAndFinishedCardsLiveInTheirSections'
 
 [[fixes]]
 id = "android.dolby-vision-profile-badge-parity"
@@ -10040,7 +10042,7 @@ supplements = "https.qualification-client-corrections"
 source = 'clients/apple/Sources/SettingsView.swift'
 source_anchor = 'DiagnosticReportButton()'
 test = "clients/apple/Tests/LiveTvTests.swift"
-test_anchor = 'testDeveloperIsGoneAndItsCardsLiveInTheirOwnSections'
+test_anchor = 'testDeveloperHoldsOnlyUnbuiltWorkAndFinishedCardsLiveInTheirSections'
 
 [[fixes]]
 id = "https.apple-auto-tick-source-contract-retains-parameterized-function"

@@ -32,6 +32,19 @@ function takeAutoplayNextPreparation(id){
   return prepared&&autoNextOn()&&prepared.page.id===String(id)
     &&performance.now()-prepared.began<NEXT_EPISODE_METADATA_MS?prepared:null;
 }
+// Where the episode just watched sits, for the Up next card: the plan may
+// know what follows it before the library does.
+function upNextAfter(itemId,data){
+  const show=(data.ancestors||[]).find(a=>a&&a.kind==="show");
+  return {itemId,season:Number(data.item?.season_number)||0,episode:Number(data.item?.episode_number)||0,
+    showId:show?exactWireId(show):null};
+}
+// The same for a player at its end, when the library has nothing after it.
+async function resolveEndedEpisode(p,preparation){
+  const itemId=ITEM_FOR_FILE[playbackFileKey(playbackFileContextForPlayer(p))];if(!itemId)return null;
+  const data=await preparation.run(signal=>api(`/items/${itemId}`,{signal}));
+  return data.item?.kind==="episode"?upNextAfter(itemId,data):null;
+}
 async function resolveNextEpisodePage(itemId,preparation){
   const read=path=>preparation.run(signal=>api(path,{signal}));
   const cur=await read(`/items/${itemId}`);
@@ -57,7 +70,7 @@ async function resolveNextEpisodePage(itemId,preparation){
   const id=exactWireId(next);
   const data=await read(`/items/${id}`);
   const libs=await preparation.run(()=>libsCached());
-  return itemPageModel(id,data,libs);
+  return Object.assign(itemPageModel(id,data,libs),{after:upNextAfter(itemId,cur)});
 }
 function prepareNextEpisodeIfNearEnd(p,video){
   const state=p?.nextEpisodePreparation;

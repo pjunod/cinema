@@ -72,3 +72,8 @@ scripts/*.fleet.json
 # every `git status` and every search.
 /Claude outputs/
 /_stage_stats/
+
+# Review demo stack: local Terraform working files and any state kept here.
+deploy/review-demo/.terraform/
+deploy/review-demo/*.tfstate*
+deploy/review-demo/*.tfvars

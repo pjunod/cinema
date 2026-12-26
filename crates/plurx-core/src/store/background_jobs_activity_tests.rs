@@ -189,7 +189,7 @@ async fn overview_pace_churn_and_causes_follow_known_attempts() {
                 .expect("seed failure");
         }
     }
-    let observation = store.job_overview(now).await.expect("overview");
+    let observation = store.job_overview(now, None).await.expect("overview");
     let fragment = observation
         .attempts
         .iter()
@@ -296,7 +296,7 @@ async fn overview_eta_is_queued_work_at_the_group_pace() {
     for _ in 0..3 {
         store.enqueue_job(fragment_job(now)).await.expect("queued");
     }
-    let mut observation = store.job_overview(now).await.expect("overview");
+    let mut observation = store.job_overview(now, None).await.expect("overview");
     observation.attempts.push(KindAttemptWindow {
         kind: "fragment_index_build".into(),
         paced: 6,
@@ -577,7 +577,7 @@ async fn a_pin_to_a_removed_node_is_refused_and_a_pin_can_be_cleared() {
         .await
         .expect("pin"));
     assert!(listed(&store, "node-a", 3).await.is_empty());
-    let observation = store.job_overview(3).await.expect("overview");
+    let observation = store.job_overview(3, None).await.expect("overview");
     assert_eq!(
         observation.nodes,
         vec![NodeJobCount {
@@ -588,7 +588,7 @@ async fn a_pin_to_a_removed_node_is_refused_and_a_pin_can_be_cleared() {
     );
     assert!(store.pin_background_job(&id, None, 3).await.expect("unpin"));
     assert_eq!(listed(&store, "node-a", 4).await, std::slice::from_ref(&id));
-    let observation = store.job_overview(4).await.expect("overview");
+    let observation = store.job_overview(4, None).await.expect("overview");
     assert!(
         observation.nodes.is_empty(),
         "nothing pinned, nothing running"
@@ -770,7 +770,7 @@ async fn blocked_rows_are_repeated_node_local_refusals() {
             suggested_node: None,
         })
     );
-    let observation = store.job_overview(now).await.expect("overview");
+    let observation = store.job_overview(now, None).await.expect("overview");
     assert_eq!(observation.kinds[0].blocked, 1);
 }
 
@@ -846,6 +846,16 @@ fn file_store() -> (tempfile::TempDir, SqliteStore, rusqlite::Connection) {
     let store = SqliteStore::open(&path).expect("store");
     let db = rusqlite::Connection::open(&path).expect("fixture connection");
     (directory, store, db)
+}
+
+/// File 1, at the revision (size 100, mtime 10) most requests here name.
+fn seed_file_one(db: &rusqlite::Connection) {
+    db.execute_batch(
+        "INSERT INTO libraries (id, name, kind, paths) VALUES (1, 'films', 'movies', '[]');
+         INSERT INTO items (id, library_id, kind, title, sort_title) VALUES (1, 1, 'movie', 'one', 'one');
+         INSERT INTO files (id, item_id, path, size, mtime) VALUES (1, 1, '/one.mkv', 100, 10);",
+    )
+    .expect("seed file");
 }
 
 /// An analysis request for file 1 (size 100) at `mtime`.
@@ -1014,7 +1024,7 @@ async fn error_code_filter_lists_retained_failures_and_drops_superseded_ones() {
     );
     assert_eq!(store.latest_job_run(&old).await.expect("run"), None);
 
-    let summary = summarize_activity(&store.job_overview(now).await.expect("overview"));
+    let summary = summarize_activity(&store.job_overview(now, None).await.expect("overview"));
     let boom = cause(&summary, "prep", "boom").expect("boom");
     assert_eq!((boom.count, boom.retry_count), (1, 1));
     assert_eq!(
@@ -1067,7 +1077,7 @@ async fn retry_count_leaves_out_kinds_without_retry_and_live_retries() {
     )
     .await;
 
-    let summary = summarize_activity(&store.job_overview(now).await.expect("overview"));
+    let summary = summarize_activity(&store.job_overview(now, None).await.expect("overview"));
     let failed = cause(&summary, "prep", "worker_failed").expect("cause");
     assert_eq!((failed.count, failed.retry_count), (3, 1));
     assert!(failed.retryable);
@@ -1111,7 +1121,7 @@ async fn retry_count_leaves_out_kinds_without_retry_and_live_retries() {
         [],
     )
     .expect("clear");
-    let summary = summarize_activity(&store.job_overview(now).await.expect("overview"));
+    let summary = summarize_activity(&store.job_overview(now, None).await.expect("overview"));
     let failed = cause(&summary, "prep", "worker_failed").expect("cause");
     assert_eq!((failed.count, failed.retry_count), (1, 0));
     assert!(!failed.retryable);
@@ -1149,7 +1159,7 @@ async fn a_fragment_failure_is_retried_and_superseded_by_a_later_request() {
             updated: now - 11 * MINUTE,
         },
     );
-    let summary = summarize_activity(&store.job_overview(now).await.expect("overview"));
+    let summary = summarize_activity(&store.job_overview(now, None).await.expect("overview"));
     let budget = cause(&summary, "analysis", "index_budget_exceeded").expect("cause");
     assert_eq!((budget.count, budget.retry_count), (1, 1));
     assert_eq!(store.latest_job_run(&failed).await.expect("run"), None);
@@ -1167,7 +1177,7 @@ async fn a_fragment_failure_is_retried_and_superseded_by_a_later_request() {
             updated: now - 2 * MINUTE,
         },
     );
-    let summary = summarize_activity(&store.job_overview(now).await.expect("overview"));
+    let summary = summarize_activity(&store.job_overview(now, None).await.expect("overview"));
     let budget = cause(&summary, "analysis", "index_budget_exceeded").expect("cause");
     assert_eq!((budget.count, budget.retry_count), (1, 0), "a live retry");
     assert_eq!(
@@ -1183,7 +1193,7 @@ async fn a_fragment_failure_is_retried_and_superseded_by_a_later_request() {
         [],
     )
     .expect("ready");
-    let summary = summarize_activity(&store.job_overview(now).await.expect("overview"));
+    let summary = summarize_activity(&store.job_overview(now, None).await.expect("overview"));
     assert!(cause(&summary, "analysis", "index_budget_exceeded").is_none());
     assert!(failed_with(&store, "index_budget_exceeded", true)
         .await
@@ -1196,6 +1206,7 @@ async fn a_fragment_failure_is_retried_and_superseded_by_a_later_request() {
 #[tokio::test]
 async fn request_only_analysis_failures_are_causes_until_a_later_request_succeeds() {
     let (_directory, store, db) = file_store();
+    seed_file_one(&db);
     let now = 100 * 24 * 60 * MINUTE;
     insert_request(
         &db,
@@ -1210,7 +1221,7 @@ async fn request_only_analysis_failures_are_causes_until_a_later_request_succeed
             updated: now - 9 * MINUTE,
         },
     );
-    let summary = summarize_activity(&store.job_overview(now).await.expect("overview"));
+    let summary = summarize_activity(&store.job_overview(now, None).await.expect("overview"));
     let unavailable = cause(&summary, "analysis", "source_unavailable").expect("cause");
     assert_eq!(
         (
@@ -1225,7 +1236,7 @@ async fn request_only_analysis_failures_are_causes_until_a_later_request_succeed
     assert!(unavailable.nodes.is_empty());
     assert_eq!(
         store
-            .analysis_request_failures("source_unavailable", None, None, 10)
+            .analysis_request_failures("source_unavailable", None, None, 10, None)
             .await
             .expect("failures"),
         vec![RequestFailure {
@@ -1234,7 +1245,7 @@ async fn request_only_analysis_failures_are_causes_until_a_later_request_succeed
         }]
     );
     assert!(store
-        .analysis_request_failures("other", None, None, 10)
+        .analysis_request_failures("other", None, None, 10, None)
         .await
         .expect("failures")
         .is_empty());
@@ -1256,11 +1267,11 @@ async fn request_only_analysis_failures_are_causes_until_a_later_request_succeed
             updated: now - 2 * MINUTE,
         },
     );
-    let summary = summarize_activity(&store.job_overview(now).await.expect("overview"));
+    let summary = summarize_activity(&store.job_overview(now, None).await.expect("overview"));
     let unavailable = cause(&summary, "analysis", "source_unavailable").expect("cause");
     assert_eq!((unavailable.count, unavailable.retry_count), (1, 0));
     assert!(store
-        .analysis_request_failures("source_unavailable", None, None, 10)
+        .analysis_request_failures("source_unavailable", None, None, 10, None)
         .await
         .expect("failures")
         .is_empty());
@@ -1270,7 +1281,7 @@ async fn request_only_analysis_failures_are_causes_until_a_later_request_succeed
         [],
     )
     .expect("ready");
-    let summary = summarize_activity(&store.job_overview(now).await.expect("overview"));
+    let summary = summarize_activity(&store.job_overview(now, None).await.expect("overview"));
     assert!(cause(&summary, "analysis", "source_unavailable").is_none());
 }
 
@@ -1282,7 +1293,7 @@ async fn group_eta_leaves_out_blocked_work_and_churn_is_per_group() {
     for _ in 0..3 {
         store.enqueue_job(fragment_job(now)).await.expect("queued");
     }
-    let mut observation = store.job_overview(now).await.expect("overview");
+    let mut observation = store.job_overview(now, None).await.expect("overview");
     for row in &mut observation.kinds {
         if row.kind == "fragment_index_build" {
             row.blocked = 1;
@@ -1380,12 +1391,7 @@ async fn a_draining_group_declines_new_work_and_keeps_its_queue() {
         ClaimOutcome::Claimed { .. }
     ));
 
-    db.execute_batch(
-        "INSERT INTO libraries (id, name, kind, paths) VALUES (1, 'films', 'movies', '[]');
-         INSERT INTO items (id, library_id, kind, title, sort_title) VALUES (1, 1, 'movie', 'one', 'one');
-         INSERT INTO files (id, item_id, path, size, mtime) VALUES (1, 1, '/one.mkv', 100, 10);",
-    )
-    .expect("seed file");
+    seed_file_one(&db);
     let analysis = NewAnalysisRequest {
         request_id: "drained".to_owned(),
         file_id: 1,
@@ -1441,7 +1447,7 @@ fn served_by(db: &rusqlite::Connection, job: &str, request: &str) {
 
 /// The `index_budget_exceeded` analysis cause's `(count, retry_count)`.
 async fn budget_cause(store: &SqliteStore, now: i64) -> (i64, i64) {
-    let summary = summarize_activity(&store.job_overview(now).await.expect("overview"));
+    let summary = summarize_activity(&store.job_overview(now, None).await.expect("overview"));
     let cause = cause(&summary, "analysis", "index_budget_exceeded").expect("cause");
     (cause.count, cause.retry_count)
 }
@@ -1525,7 +1531,7 @@ async fn a_fragment_failure_is_not_superseded_by_a_request_for_other_work() {
         ["c".repeat(64)],
     )
     .expect("ready");
-    let summary = summarize_activity(&store.job_overview(now).await.expect("overview"));
+    let summary = summarize_activity(&store.job_overview(now, None).await.expect("overview"));
     assert!(cause(&summary, "analysis", "index_budget_exceeded").is_none());
 }
 
@@ -1549,10 +1555,10 @@ async fn subtitle_source_failures_are_not_analysis_causes() {
             updated: now - 9 * MINUTE,
         },
     );
-    let summary = summarize_activity(&store.job_overview(now).await.expect("overview"));
+    let summary = summarize_activity(&store.job_overview(now, None).await.expect("overview"));
     assert!(cause(&summary, "analysis", "extract_failed").is_none());
     assert!(store
-        .analysis_request_failures("extract_failed", None, None, 10)
+        .analysis_request_failures("extract_failed", None, None, 10, None)
         .await
         .expect("failures")
         .is_empty());
@@ -1565,6 +1571,7 @@ async fn subtitle_source_failures_are_not_analysis_causes() {
 #[tokio::test]
 async fn a_failure_whose_retry_failed_again_is_counted_once() {
     let (_directory, store, db) = file_store();
+    seed_file_one(&db);
     let now = 100 * 24 * 60 * MINUTE;
     let mut newest = String::new();
     for attempt in 0..3 {
@@ -1579,7 +1586,7 @@ async fn a_failure_whose_retry_failed_again_is_counted_once() {
             now - (29 - 10 * attempt) * MINUTE,
         )
         .await;
-        let summary = summarize_activity(&store.job_overview(now).await.expect("overview"));
+        let summary = summarize_activity(&store.job_overview(now, None).await.expect("overview"));
         let boom = cause(&summary, "prep", "boom").expect("boom");
         assert_eq!((boom.count, boom.retry_count), (1, 1), "attempt {attempt}");
     }
@@ -1625,12 +1632,12 @@ async fn a_failure_whose_retry_failed_again_is_counted_once() {
             },
         );
     }
-    let summary = summarize_activity(&store.job_overview(now).await.expect("overview"));
+    let summary = summarize_activity(&store.job_overview(now, None).await.expect("overview"));
     let unavailable = cause(&summary, "analysis", "source_unavailable").expect("cause");
     assert_eq!((unavailable.count, unavailable.retry_count), (1, 1));
     assert_eq!(
         store
-            .analysis_request_failures("source_unavailable", None, None, 10)
+            .analysis_request_failures("source_unavailable", None, None, 10, None)
             .await
             .expect("failures")
             .iter()

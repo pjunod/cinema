@@ -51,10 +51,11 @@ pub fn verify_windows_source_path(
 pub use plurxd_media::ffmpeg_process::{bound_ffprobe_bin, DoviPixelProof, PacingCaps};
 use plurxd_media::ffmpeg_process::{
     burst_probe_args, classify_burst, declares_bsf, declares_filter_option, dovi_pixel_probe_args,
-    dovi_pixel_probe_graph, dovi_reshape_probe_args, hardware_main10_probe_args,
-    held_probe_outcome, hevc_main10_decode_probe_args, main10_probe_backoff, merged_output,
-    parse_pacing_caps, read_bounded_with_limit, read_packet_probe_pipe, resolve_executable_path,
-    BoundedCommandOutcome, HARDWARE_ENCODE_PROOF_RASTER,
+    dovi_pixel_probe_graph, dovi_reshape_probe_args, fold_packet_probe_pipe,
+    hardware_main10_probe_args, held_probe_outcome, hevc_main10_decode_probe_args,
+    main10_probe_backoff, merged_output, parse_pacing_caps, read_bounded_with_limit,
+    read_packet_probe_pipe, resolve_executable_path, BoundedCommandOutcome,
+    HARDWARE_ENCODE_PROOF_RASTER,
 };
 pub use plurxd_media::ffmpeg_process::{
     classify_diagnostic, dovi_pixel_probe_frames, dovi_pixel_verdict, drain_diagnostics,
@@ -995,8 +996,34 @@ pub(crate) async fn held_source_packet_probe_json(
     timeout: Duration,
     max_stdout_bytes: u64,
 ) -> Result<Vec<u8>, HeldPacketProbeError> {
-    held_source_packet_probe(source, request, timeout, max_stdout_bytes, false).await
+    let stdout = PacketProbeStdout::Retained(max_stdout_bytes);
+    held_source_packet_probe(source, request, timeout, stdout, false).await
 }
+
+/// [`held_source_packet_probe_json`] for a caller that reduces the packets as
+/// they arrive. The document is not retained, so its length is no limit: a
+/// read to EOF describes as many packets as the source has there.
+pub(crate) async fn held_source_packet_probe_fold(
+    source: &std::fs::File,
+    request: HeldPacketProbeRequest,
+    timeout: Duration,
+    fold: plurx_core::process::bounded::StdoutFold,
+) -> Result<(), HeldPacketProbeError> {
+    let stdout = PacketProbeStdout::Folded(fold);
+    held_source_packet_probe(source, request, timeout, stdout, false)
+        .await
+        .map(drop)
+}
+
+/// What a packet probe does with the document its child prints.
+enum PacketProbeStdout {
+    /// Return it, refusing one longer than this many bytes.
+    Retained(u64),
+    /// Hand it over as it arrives and return nothing.
+    Folded(plurx_core::process::bounded::StdoutFold),
+}
+
+const PACKET_PROBE_STDERR_MAX_BYTES: u64 = 64 * 1_024;
 
 /// Read packet clocks and payload identity from an independently opened held input.
 pub(crate) async fn held_source_audio_packets(
@@ -1013,10 +1040,57 @@ pub(crate) async fn held_source_audio_packets(
             packet_limit: None,
         },
         timeout,
-        max_stdout_bytes,
+        PacketProbeStdout::Retained(max_stdout_bytes),
         true,
     )
     .await
+}
+
+/// [`held_source_audio_packets`] for a caller that can deliver another form:
+/// the read ends with [`HeldPacketProbeError::Timeout`] as soon as its pace
+/// shows that `expected` packets cannot arrive inside `timeout`. The child is
+/// reaped and the source input joined before this returns, as on any other
+/// exit.
+pub(crate) async fn held_source_audio_packets_in_time(
+    source: &std::fs::File,
+    stream_index: u32,
+    timeout: Duration,
+    max_stdout_bytes: usize,
+    expected: u64,
+) -> Result<Vec<u8>, HeldPacketProbeError> {
+    use plurx_core::process::bounded;
+
+    let scan = std::sync::Arc::new(crate::copy_analysis::packet_scan::PacketScan::new(
+        max_stdout_bytes,
+    ));
+    let deadline = tokio::time::Instant::now() + timeout;
+    let stop = bounded::cancellation().unwrap_or_default().child_token();
+    let printed = std::sync::Arc::clone(&scan);
+    let mut read = Box::pin(bounded::cancellable(
+        stop.clone(),
+        held_source_packet_probe(
+            source,
+            HeldPacketProbeRequest {
+                stream_index,
+                start_seconds: None,
+                packet_limit: None,
+            },
+            timeout,
+            PacketProbeStdout::Folded(Box::new(move |chunk| printed.push(chunk))),
+            true,
+        ),
+    ));
+    let reason = tokio::select! {
+        biased;
+        read = &mut read => return read.and_then(|_| scan.finish()),
+        reason = scan.stopped(expected, deadline) => reason,
+    };
+    stop.cancel();
+    // It may have finished before it noticed.
+    match read.await {
+        Ok(_) => scan.finish(),
+        Err(_) => Err(reason),
+    }
 }
 
 /// A payload census authorizes copying the whole track, and the packets
@@ -1036,7 +1110,7 @@ async fn held_source_packet_probe(
     source: &std::fs::File,
     request: HeldPacketProbeRequest,
     timeout: Duration,
-    max_stdout_bytes: u64,
+    stdout_target: PacketProbeStdout,
     payload_hash: bool,
 ) -> Result<Vec<u8>, HeldPacketProbeError> {
     #[cfg(windows)]
@@ -1121,9 +1195,13 @@ async fn held_source_packet_probe(
         .kill_on_drop(true);
 
     if let Some(input) = input {
+        let (max_stdout_bytes, fold) = match stdout_target {
+            PacketProbeStdout::Retained(max) => (max, None),
+            PacketProbeStdout::Folded(fold) => (PACKET_PROBE_STDERR_MAX_BYTES, Some(fold)),
+        };
         let cap = usize::try_from(max_stdout_bytes.saturating_add(1))
             .map_err(|error| HeldPacketProbeError::Process(error.to_string()))?;
-        let output = brokered_packet_probe_output(&mut command, timeout, cap).await;
+        let output = brokered_packet_probe(&mut command, timeout, cap, fold).await;
         // FFprobe exits successfully when its input ends early, so a failed
         // read leaves a shorter census that looks complete. The input checks
         // the source revision around every read and records any failure.
@@ -1164,8 +1242,15 @@ async fn held_source_packet_probe(
     })?;
     let collect = async {
         tokio::try_join!(
-            read_packet_probe_pipe(stdout, max_stdout_bytes),
-            read_packet_probe_pipe(stderr, 64 * 1_024),
+            async {
+                match stdout_target {
+                    PacketProbeStdout::Retained(max) => read_packet_probe_pipe(stdout, max).await,
+                    PacketProbeStdout::Folded(fold) => fold_packet_probe_pipe(stdout, fold)
+                        .await
+                        .map(|()| Vec::new()),
+                }
+            },
+            read_packet_probe_pipe(stderr, PACKET_PROBE_STDERR_MAX_BYTES),
             async {
                 child.wait().await.map_err(|error| {
                     HeldPacketProbeError::Process(format!("waiting for packet probe: {error}"))
@@ -1173,7 +1258,20 @@ async fn held_source_packet_probe(
             }
         )
     };
-    let collected = tokio::time::timeout(timeout, collect).await;
+    // Only a payload census is stopped early by its caller.
+    let stopped = plurx_core::process::bounded::cancellation().filter(|_| payload_hash);
+    let collected = tokio::select! {
+        biased;
+        collected = tokio::time::timeout(timeout, collect) => collected,
+        () = async {
+            match &stopped {
+                Some(stopped) => stopped.cancelled().await,
+                None => std::future::pending().await,
+            }
+        } => Ok(Err(HeldPacketProbeError::Interrupted(
+            "the packet probe was stopped".to_owned(),
+        ))),
+    };
     let result = match collected {
         Ok(Ok((stdout, stderr, status))) if status.success() => {
             if payload_hash {
@@ -1223,6 +1321,16 @@ pub(crate) async fn brokered_packet_probe_output(
     timeout: Duration,
     cap: usize,
 ) -> std::io::Result<plurx_core::process::bounded::Output> {
+    brokered_packet_probe(command, timeout, cap, None).await
+}
+
+/// `cap` bounds each retained pipe; with a `fold`, that is stderr alone.
+async fn brokered_packet_probe(
+    command: &mut tokio::process::Command,
+    timeout: Duration,
+    cap: usize,
+    fold: Option<plurx_core::process::bounded::StdoutFold>,
+) -> std::io::Result<plurx_core::process::bounded::Output> {
     use plurx_core::process::{bounded, source_lifetime, ChildWork};
 
     // Only the broker URL is an input. Avoid the daemon's ambient cwd for
@@ -1232,13 +1340,21 @@ pub(crate) async fn brokered_packet_probe_output(
     }
     let manifest = crate::producer_spawn::Descriptors::default()
         .prepare(command, crate::producer_spawn::ChildStdios::CAPTURED)?;
-    source_lifetime::brokered(bounded::output_command_with_descriptors(
-        command,
-        timeout,
-        cap,
-        ChildWork::background("fragment index packet probe"),
-        manifest,
-    ))
+    let work = ChildWork::background("fragment index packet probe");
+    source_lifetime::brokered(async {
+        match fold {
+            Some(fold) => {
+                bounded::output_command_folding_stdout_with_descriptors(
+                    command, timeout, cap, work, manifest, fold,
+                )
+                .await
+            }
+            None => {
+                bounded::output_command_with_descriptors(command, timeout, cap, work, manifest)
+                    .await
+            }
+        }
+    })
     .await
 }
 
@@ -4247,25 +4363,39 @@ pub async fn has_hevc_main10_vaapi_decode() -> bool {
         .await
 }
 
+/// The shipped clip as a held file the decoder inherits. On Linux, the only
+/// platform with VA-API, it lives in memory: the shipped unit's system
+/// temporary directory is read-only, and a 16 KiB clip needs no directory.
+async fn hevc_main10_probe_clip() -> std::io::Result<std::fs::File> {
+    use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+    let mut clip = plurx_core::fs_secure::anonymous_memory_file()?;
+    clip.write_all(HEVC_MAIN10_PROBE_CLIP).await?;
+    // `write_all` returns before the write lands; `flush` reports its failure.
+    clip.flush().await?;
+    clip.rewind().await?;
+    Ok(clip.into_std().await)
+}
+
 async fn probe_hevc_main10_vaapi_decode() -> bool {
     let device = plurx_core::transcode::vaapi_device();
     if !std::path::Path::new(&device).exists() {
         return false;
     }
-    let Ok(scratch) = tempfile::tempdir() else {
-        return false;
+    let clip = match hevc_main10_probe_clip().await {
+        Ok(clip) => clip,
+        Err(error) => {
+            tracing::warn!(%error, "the HEVC Main10 VA-API decode probe has no clip");
+            return false;
+        }
     };
-    let clip = scratch.path().join("main10.mkv");
-    if tokio::fs::write(&clip, HEVC_MAIN10_PROBE_CLIP)
-        .await
-        .is_err()
-    {
-        return false;
-    }
     let mut decode = tokio::process::Command::new(ffmpeg_bin());
     decode
-        .args(hevc_main10_decode_probe_args(&device, &clip))
+        .args(hevc_main10_decode_probe_args(
+            &device,
+            std::path::Path::new("/dev/fd/3"),
+        ))
         .kill_on_drop(true);
+    inherit_file_descriptors(&mut decode, &[(&clip, 3)]);
     tokio::time::timeout(
         HEVC_MAIN10_PROBE_DEADLINE,
         crate::process_control::status_job_owned(
