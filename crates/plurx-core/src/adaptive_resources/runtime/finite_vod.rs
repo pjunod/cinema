@@ -2294,7 +2294,10 @@ impl NodeResourceRuntime {
             }
             #[cfg(target_os = "linux")]
             {
-                if request.native_plan.is_none() {
+                let contained = request.native_plan.is_some();
+                #[cfg(all(test, feature = "fixtures"))]
+                let contained = contained || UNCONTAINED_INDEXED.try_with(|()| ()).is_ok();
+                if !contained {
                     return Err(invalid());
                 }
                 self.require_no_recovered_output_conflict(&request.rendition_id)
@@ -2863,6 +2866,13 @@ impl NodeResourceRuntime {
             application,
         ))
     }
+}
+
+#[cfg(all(test, target_os = "linux", feature = "fixtures"))]
+tokio::task_local! {
+    /// Admits an indexed copy without a cgroup of its own, which the hosts of
+    /// the ordinary lane cannot give it. Everything else is the real copy.
+    static UNCONTAINED_INDEXED: ();
 }
 
 #[cfg(all(test, target_os = "linux"))]

@@ -1921,6 +1921,8 @@ impl RuntimeCacheOwner {
         };
         (parent == self.root.join(crate::fontenv::FONT_ENVIRONMENT_DIR) && !name.starts_with('.'))
             || (parent == self.root.join("subtitle-transcription") && name.starts_with("attempt-"))
+            // Compiled pipelines; the next run rebuilds them.
+            || parent == self.root.join(crate::subtitle_models::recognizer_child::SHADER_CACHE)
             || (parent == store_root(&self.root)
                 && (name.starts_with(".stage-") || name.starts_with(".selftest-")))
     }
@@ -1935,6 +1937,8 @@ impl crate::playback_cache::CacheOwner for RuntimeCacheOwner {
             self.root.clone(),
             self.root.join(crate::fontenv::FONT_ENVIRONMENT_DIR),
             self.root.join("subtitle-transcription"),
+            self.root
+                .join(crate::subtitle_models::recognizer_child::SHADER_CACHE),
             store_root(&self.root),
         ] {
             let parent = match plurx_core::fs_secure::SecureDirectory::open(&root).await {
@@ -2138,10 +2142,8 @@ impl crate::playback_cache::CacheOwner for SubtitleCacheOwner {
 }
 
 pub async fn subtitle_source_pipeline_version() -> String {
-    format!(
-        "subtitle-source:{}:{}",
-        crate::subtitle_source::MANIFEST_VERSION,
-        crate::ffmpeg::fragment_index_engine_digest().await
+    plurx_core::store::subtitle_source_pipeline_version(
+        &crate::ffmpeg::fragment_index_engine_digest().await,
     )
 }
 

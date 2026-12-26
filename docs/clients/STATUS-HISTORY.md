@@ -2,7 +2,7 @@
 
 **Status:** done · records moved verbatim from `STATUS.md` on 2026-09-24
 
-**Moved here from [STATUS.md](../../STATUS.md) on 2026-09-24**, verbatim, by
+**Moved here from [STATUS.md](../status/STATUS.md) on 2026-09-24**, verbatim, by
 [LEDGER-TEXT-CONTRACTS-AND-RELEASE-TAGS.md](../ci/LEDGER-TEXT-CONTRACTS-AND-RELEASE-TAGS.md)
 M6. Each section keeps its original heading under the date it was first
 recorded in `STATUS.md`; relative links are re-based to this folder and
@@ -11,6 +11,41 @@ describes the state on the day it was written, and
 `tests/operations/test_status_pr_claims.py` keeps holding it to the same
 merged-pull-request rule it held in `STATUS.md`.
 
+
+## 2026-11-17 · Web prepared-switch ownership
+
+- **2026-11-17 · Web prepared-switch ownership:** owner GPT. New Moon's exposed
+  successor could report Waiting under its predecessor's control generation,
+  causing the server to cancel the prepared stream. Actual-source reproduction
+  confirms the mechanism; Astra reviewed the root cause and repair direction.
+  Generation-bound observation and immutable final commit are implemented;
+  33 focused regressions and independent Astra review pass. Runtime Safari
+  continuity after deployment and the preparation-deadline follow-up remain
+  open. Twilight's earlier Profile 8.1 FEL metadata upgrade was accepted.
+
+## 2026-11-09 · Cinema uses the system renderer
+
+0.5.0 source selects system mpv and packages only Python/Lua Cinema controls.
+CLI/environment overrides, isolated config and scoped session ownership remain.
+Code, package and system-renderer interface qualification passed; coordinated
+installation and physical acceptance pending;
+[canonical ledger](../clients/LINUX-PLAYER-CINEMA-UI.md).
+
+## 2026-10-26 · Linux player (Dolby Vision through plurx)
+
+- **2026-10-26 · Linux player (Dolby Vision through plurx):** [plan and milestones](../clients/LINUX-PLAYER-PLAN.md). Owner Claude (Linux Dolby Vision session). M1–M5 (#1285, #1288, #1290, #1291) merged to `main` by [#1295](http://forge.lan:3000/noirr/plurx/pulls/1295); not deployed. Package 0.3.0 verified in a fresh container and rebuilds byte-identical; on the ROG (CI runners paused) both the RTX and the Arc iGPU play 4K CM v4.0, CM v2.9 and FEL clips without dropped frames. Paul's first real playback (Avatar, from the web app) found four faults, fixed in 0.3.1 ([#1297](http://forge.lan:3000/noirr/plurx/pulls/1297)): no display from the portal, the NVIDIA driver's colour surface closing the window, control capabilities missing (400/409), and copies narrowing Profile 7 to HDR10 for a client that names it (server). Deployed 2026-10-27; Avatar and Twilight now play in Dolby Vision from the web app. 0.3.2 ([#1298](http://forge.lan:3000/noirr/plurx/pulls/1298)) adds the Profile 7 enhancement layer over HLS (mpv's lavf demuxer path never split it), the whole film on the seek bar of a live session (mpv patch 0005), and a package build that survives snapshot.ubuntu.com outages. Next: M6 acceptance on the ROG.
+
+## 2026-10-21 · Avatar Dolby Vision
+
+- **2026-10-21 · Avatar Dolby Vision:** [live diagnosis and evidence](../clients/AVATAR-WEB-PLAYBACK-STATUS.md); Intel repair #1250 deployed and Apple TV confirmed. Follow-up corrects shared capability/timeline contracts; Astra approved, Rust regression and 38 web tests passed; injected Safari reports FEL/RPU/DYN and 3,010 frames / zero drops. [Automatic frame-drop capture](../clients/FRAME-DROP-RECORDER.md) is built; production acceptance, slow startup and original display-drop trigger remain open. Paul owns deployment.
+
+## 2026-10-20 · System settings
+
+- **2026-10-20 · System settings:** [approved layout and comparison ledger](../clients/SYSTEM-SETTINGS-STATUS.md); built and independently rendered; native macOS comparison passes, Linux hardware acceptance open.
+
+## 2026-10-20 · Safari resume
+
+- **2026-10-20 · Safari resume:** [reviewed fix and 108 passing tests](../clients/SAFARI-PLAYBACK-ACTIVATION.md); physical Safari/HEVC acceptance pending.
 
 ## 2026-10-04 · Jellyfin facade: both pinned clients can now finish a play (J5)
 

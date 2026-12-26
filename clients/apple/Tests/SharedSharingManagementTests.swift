@@ -44,6 +44,36 @@ final class SharedSharingManagementTests: XCTestCase {
     private func exportWire() -> String { """
         {"exports":[{"grant":{"id":"\(uuid)","recipient_server_id":"\(server)","state":"pending","scope_generation":1,"credential_generation":1,"catalogue_generation":1,"mutation_generation":\(precise),"pending_expires_at_ms":1},"recipient_name":"Recipient B","invitation_id":"\(uuid)","claim_id":"\(epoch)","library_ids":["\(precise)"],"pairing_code":"1234567890abcdef"}],"next":null}
         """ }
+    private func connectionWire(_ outcome: String?) -> Data {
+        let rows = outcome.map { "[{\"ts_fqdn\":\"a.tail1.ts.net\",\"outcome\":\"\($0)\"}]" } ?? "null"
+        return Data("{\"network\":[{\"ts_fqdn\":\"a.tail1.ts.net\",\"invite_url\":\"https://login.tailscale.com/admin/invite/code\"}],\"connected\":false,\"acceptance\":\(rows)}".utf8)
+    }
+    func testOnlyAnExplicitImportAsksCinemaToAcceptAndEachOutcomeKeepsOrDropsItsLink() async throws {
+        let client = try client(), invitation = "cinema-connect-v1:AAAA"
+        SharedManagementHTTP.body = connectionWire("accepted")
+        let accepted = try await client.acceptConnection(invitation)
+        XCTAssertEqual(try requestJSON()["accept"], .bool(true)); XCTAssertTrue(accepted.links.isEmpty)
+        XCTAssertTrue(accepted.reasons(late: false).isEmpty); XCTAssertEqual(accepted.reasons(late: true).count, 1)
+        SharedManagementHTTP.body = connectionWire("unexpected_device")
+        let unexpected = try await client.acceptConnection(invitation)
+        XCTAssertTrue(unexpected.links.isEmpty); XCTAssertEqual(unexpected.reasons(late: false).count, 1)
+        SharedManagementHTTP.body = connectionWire("different_account")
+        let refused = try await client.acceptConnection(invitation)
+        XCTAssertEqual(refused.links.count, 1)
+        XCTAssertTrue(try XCTUnwrap(refused.reasons(late: false).first).contains("different Tailscale account"))
+        SharedManagementHTTP.body = connectionWire(nil)
+        let probed = try await client.connection(invitation, probe: true)
+        XCTAssertNil(try requestJSON()["accept"]); XCTAssertEqual(probed.links.count, 1); XCTAssertTrue(probed.reasons(late: true).isEmpty)
+    }
+    func testAServerThatPredatesAcceptanceIsAskedAgainWithoutIt() async throws {
+        let client = try client()
+        SharedManagementHTTP.status = 400; SharedManagementHTTP.body = Data("{\"code\":\"sharing_invalid_request\",\"message\":\"Invalid\"}".utf8)
+        SharedManagementHTTP.beforeResponse = { [wire = connectionWire(nil)] in
+            if SharedManagementHTTP.requests.count == 2 { SharedManagementHTTP.status = 200; SharedManagementHTTP.body = wire }
+        }
+        let fallback = try await client.acceptConnection("cinema-connect-v1:AAAA")
+        XCTAssertEqual(SharedManagementHTTP.requests.count, 2); XCTAssertNil(try requestJSON()["accept"]); XCTAssertEqual(fallback.links.count, 1)
+    }
     func testSavedInvitationQRCodeRoundTripsExactPayload() throws {
         let invitation = "cinema-share-v1:" + String(repeating: "Ab09_-", count: 120)
         let image = try XCTUnwrap(SharedSharingInvitationQR.image(for: invitation))
@@ -52,14 +82,46 @@ final class SharedSharingManagementTests: XCTestCase {
         XCTAssertEqual(image.scale, 1)
         XCTAssertGreaterThan(image.size.width, 256)
     }
+    /// `tests/sharing/protocol-cases.json` `invitation_qr`: the QR-only compact form, read from an image and
+    /// from a camera payload, restores the exact invitation text; a malformed or oversized one is refused.
+    func testScannedCompactQRCodeRestoresTheExactInvitationText() throws {
+        let url = try XCTUnwrap(Bundle(for: SharedSharingManagementTests.self).url(forResource: "protocol-cases", withExtension: "json"))
+        let fixture = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        let cases = try XCTUnwrap(fixture["invitation_qr"] as? [String: Any])
+        let accepted = try XCTUnwrap(cases["accepted"] as? [[String: Any]]), refused = try XCTUnwrap(cases["refused"] as? [[String: Any]])
+        XCTAssertFalse(accepted.isEmpty || refused.isEmpty)
+        for row in accepted {
+            let compact = try XCTUnwrap(row["qr"] as? String), invitation = try XCTUnwrap(row["invitation"] as? String)
+            XCTAssertEqual(try SharedSharingInvitationQR.scanned(compact), invitation)
+            XCTAssertEqual(try SharedSharingInvitationQR.scanned(invitation), invitation)
+            let filter = CIFilter.qrCodeGenerator(); filter.message = Data(compact.utf8); filter.correctionLevel = "M"
+            let code = try XCTUnwrap(filter.outputImage).transformed(by: CGAffineTransform(scaleX: 6, y: 6))
+            let framed = code.composited(over: CIImage(color: .white).cropped(to: code.extent.insetBy(dx: -24, dy: -24)))
+            let image = try XCTUnwrap(CIContext().createCGImage(framed, from: framed.extent))
+            XCTAssertEqual(try SharedSharingInvitationQR.decode(XCTUnwrap(UIImage(cgImage: image).pngData())), invitation)
+            // Only a scan reads the compact form: the text path stays v1.
+            XCTAssertThrowsError(try SharedSharingInvitationQR.invitation(compact))
+        }
+        for row in refused { XCTAssertThrowsError(try SharedSharingInvitationQR.scanned(XCTUnwrap(row["qr"] as? String)), "\(row["id"] ?? "")") }
+        let small = try XCTUnwrap(accepted[0]["qr"] as? String), parts = small.split(separator: "\n")
+        func sized(_ bytes: Int) -> String { parts[0].dropLast() + String(repeating: " ", count: bytes - small.utf8.count) + "}\n" + parts[1] }
+        XCTAssertNoThrow(try SharedSharingInvitationQR.scanned(sized(SharedSharingInvitationQR.maximumQRBytes)))
+        XCTAssertThrowsError(try SharedSharingInvitationQR.scanned(sized(SharedSharingInvitationQR.maximumQRBytes + 1)))
+    }
     func testInvitationQRRejectsUnrelatedOrAmbiguousImagesAndOversizedPayloads() throws {
         XCTAssertNil(SharedSharingInvitationQR.image(for: "https://example.test/invitation"))
         for whitespace in ["\n", "\r", "\r\n", "\t", " "] {
             XCTAssertThrowsError(try SharedSharingInvitationQR.invitation("cinema-share-v1:abc123" + whitespace))
             XCTAssertNil(SharedSharingInvitationQR.image(for: "cinema-share-v1:abc123" + whitespace))
         }
+        for size in [SharedSharingInvitationQR.mediumQRBytes, SharedSharingInvitationQR.mediumQRBytes + 1] {
+            let boundary = "cinema-share-v1:" + String(repeating: "a", count: size - 16)
+            let png = try XCTUnwrap(SharedSharingInvitationQR.image(for: boundary)?.pngData())
+            XCTAssertEqual(try SharedSharingInvitationQR.decode(png), boundary)
+        }
         let largest = "cinema-share-v1:" + String(repeating: "a", count: SharedSharingInvitationQR.maximumQRBytes - 16)
-        XCTAssertNotNil(SharedSharingInvitationQR.image(for: largest))
+        let largestPNG = try XCTUnwrap(SharedSharingInvitationQR.image(for: largest)?.pngData())
+        XCTAssertEqual(try SharedSharingInvitationQR.decode(largestPNG), largest)
         XCTAssertNil(SharedSharingInvitationQR.image(for: largest + "a"))
         XCTAssertThrowsError(try SharedSharingInvitationQR.decode(Data("not an image".utf8)))
         XCTAssertThrowsError(try SharedSharingInvitationQR.decode(Data(repeating: 0, count: SharedSharingInvitationQR.maximumImageBytes + 1)))

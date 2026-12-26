@@ -65,6 +65,15 @@ final class PlayerController: ObservableObject {
                 toleranceBefore: .zero, toleranceAfter: .zero
             )
         }
+        #if os(tvOS)
+        var display: @MainActor (AVPlayerItem, () -> Bool) async -> Void = {
+            await PlaybackDisplayCriteria.match(asset: $0.asset, isCurrent: $1)
+        }
+        /// Asks for the mode of an attached item; false until it is ready.
+        var applyDisplay: @MainActor (AVPlayerItem) -> Bool = {
+            PlaybackDisplayCriteria.apply(item: $0, itemIsCurrent: true, openIsCurrent: true)
+        }
+        #endif
     }
 
     struct SeekPreparationOwner {
@@ -84,6 +93,19 @@ final class PlayerController: ObservableObject {
         case .transcode:
             guard !forceCompatibilityTranscode else { return }
             forceCompatibilityTranscode = true
+            // The standing Auto candidate may name the bytes this device just
+            // refused. `autoCatalog` drops the copy routes from here on; the
+            // withdrawn candidate leaves the encoded route to the server.
+            // A successor already staged for a copy route is given up too: left
+            // alone it could commit beside the rescue's own reopen.
+            if standingAutoCandidate(autoDesiredCandidate, compatibilityTranscode: true) == nil {
+                preparedReplacement.abandonWithoutFallback(.aborted)
+                autoDesiredCandidate = nil
+                autoPreparing = false
+                autoUpgradeSinceMs = nil
+            }
+            autoBoundaryAttempt = nil
+            autoBoundaryReplan.clear()
         }
         recipeRevision.change()
     }
@@ -191,8 +213,20 @@ final class PlayerController: ObservableObject {
         captionOutputObservation = progressiveCaptions.$selected.removeDuplicates().dropFirst().sink { [weak self] selected in
             guard let self else { return }
             if !selected { self.manualStoredAIChoice = nil }
-            self.player.allowsExternalPlayback = !selected && !self.pgsOverlayIsActive
+            self.player.allowsExternalPlayback = !selected && !self.deviceCaptions.selected && !self.pgsOverlayIsActive
         }
+        deviceCaptions.$selected.removeDuplicates().dropFirst().sink { [weak self] selected in
+            guard let self else { return }
+            self.player.allowsExternalPlayback = !selected && !self.progressiveCaptions.selected && !self.pgsOverlayIsActive
+        }.store(in: &deviceCaptionObservations)
+        deviceCaptions.objectWillChange.sink { [weak self] in
+            self?.objectWillChange.send()
+        }.store(in: &deviceCaptionObservations)
+        // Download progress and failure, busy, thermal pause and stopping are
+        // said on the player's own notice banner.
+        deviceCaptions.$notice.removeDuplicates().compactMap { $0 }.sink { [weak self] notice in
+            self?.showPlaybackNotice(notice)
+        }.store(in: &deviceCaptionObservations)
         progressiveCaptionObservation = progressiveCaptions.objectWillChange.sink { [weak self] in
             self?.objectWillChange.send()
         }
@@ -367,6 +401,14 @@ final class PlayerController: ObservableObject {
     /// Immutable facts used to obtain `decision`; every session opened by this
     /// controller repeats them even if another screen probes in the meantime.
     private var autoDesiredCandidate: QualityCandidate?
+    /// The Auto candidates this playback may still choose and name. Every
+    /// reader of the catalog goes through here, so a compatibility transcode
+    /// narrows them all at once (`autoCandidatesFor`).
+    private var autoCatalog: [QualityCandidate]? {
+        decision?.qualityCandidates.map {
+            autoCandidatesFor($0, compatibilityTranscode: forceCompatibilityTranscode)
+        }
+    }
     private var autoActiveCandidateId: String?
     private var autoRouteProtocol: String?
     private var autoNextTickMs = 0
@@ -554,6 +596,9 @@ final class PlayerController: ObservableObject {
         }
     }
     let progressiveCaptions = ProgressiveCaptionSession()
+    /// Captions recognized on this device; see `DeviceCaptionSession`.
+    let deviceCaptions = DeviceCaptionSession()
+    private var deviceCaptionObservations: Set<AnyCancellable> = []
     let subtitleTextTranslation = SubtitleTextTranslation()
     private var textTranslationObservation: AnyCancellable?
     private var progressiveCaptionObservation: AnyCancellable?
@@ -563,9 +608,12 @@ final class PlayerController: ObservableObject {
     // New ordinary sessions have fresh catalogs. Carry the handoff identity
     // until a different subtitle choice takes ownership.
     private var handedOffSubtitleID: String?
-    var progressiveCaptionOutputSelected: Bool { progressiveCaptions.selected || progressiveCaptionTask != nil }
+    var progressiveCaptionOutputSelected: Bool {
+        progressiveCaptions.selected || deviceCaptions.selected || progressiveCaptionTask != nil
+    }
     var captionIntent: CaptionIntent {
         if progressiveCaptions.selected { return .progressive(progressiveCaptions.assetId) }
+        if deviceCaptions.selected { return .progressive(nil) }
         return selectedSubtitle.map(CaptionIntent.source) ?? .off
     }
     @Published private(set) var selectedSubtitle: Int? {
@@ -734,7 +782,20 @@ final class PlayerController: ObservableObject {
     /// This attachment has presented a frame (or, without a local picture,
     /// progressed). Playback info's Starting phase reads this, not TTFF.
     var hasPresentedFirstOutput: Bool { firstOutput.presented }
-    @Published private var firstOutput = PlaybackFirstOutputFact()
+    @Published private var firstOutput = PlaybackFirstOutputFact() {
+        // After the first picture, so asking never competes with the start.
+        didSet { if firstOutput.presented, !oldValue.presented { openScrubPreviews() } }
+    }
+    /// The seek bar's pictures. A downloaded film has none: its player makes
+    /// no requests, and shows the time alone.
+    let scrubPreviews = ScrubPreviews()
+    private func openScrubPreviews() {
+        #if os(iOS)
+        guard offlineId == nil else { return }
+        #endif
+        guard let model, let fileContext else { return }
+        scrubPreviews.open(ScrubPreviews.Source(model: model, context: fileContext))
+    }
     /// Which sessions' first status answer was a finished, admitted encode.
     /// Recorded with the panel's poll, which publishes in the same change.
     private var cachedTranscodes = CachedTranscodeDecisions()
@@ -1085,7 +1146,7 @@ final class PlayerController: ObservableObject {
         let enabled = model?.displayAwareAuto == true && model?.autoAbr == true &&
             model?.displayAwareAutoProtocol == "route-v1" && decision?.displayAwareAutoProtocol == "route-v1" &&
             autoRouteProtocol == "route-v1" && selectedHeight == nil && !selectedQualityIsOriginal
-        let current = enabled ? measuredCostCatalog(decision?.qualityCandidates ?? []).first(where: {
+        let current = enabled ? measuredCostCatalog(autoCatalog ?? []).first(where: {
             $0.hasValidIdentity && $0.id == owner.candidate
         }) : nil
         let cost = current.flatMap { autoDownsideCostBps($0, sample: sample, sessionId: owner.session, nowMs: now) }
@@ -1205,7 +1266,7 @@ final class PlayerController: ObservableObject {
     }
 
     private func reportAutoRecoveryCause(_ cause: AutoRecoveryCause) {
-        guard let sessionId, let current = decision?.qualityCandidates?.first(where: {
+        guard let sessionId, let current = autoCatalog?.first(where: {
             $0.hasValidIdentity && $0.id == autoActiveCandidateId
         }) else { return }
         postClientLog(AppleCandidateRecoveryLog(session_id: sessionId, candidate_recovery: .init(
@@ -1361,7 +1422,13 @@ final class PlayerController: ObservableObject {
     /// can expire the override without trusting `timeControlStatus`.
     private var controlEvidencePositionMs: Int?
     private var sessionId: String?
-    private var activeMediaPath: String?
+    private var activeMediaPath: String? {
+        // Its control channel, session and transfer measurements are bound to
+        // the API origin, so the origin stays put while a delivery is open.
+        // Media keeps its own per-stream failover.
+        didSet { originHold = activeMediaPath == nil ? nil : (originHold ?? Session.shared.holdOrigin()) }
+    }
+    private var originHold: Session.OriginHold?
     private var activeMediaAuthenticated = false
     /// The native subtitle selection the *current item* was opened with. When
     /// the viewer's choice is burned into the transcode this is nil, and a
@@ -1687,7 +1754,7 @@ final class PlayerController: ObservableObject {
     var audioTracks: [AudioTrack] { decision?.audio ?? [] }
     var qualityRungs: [QualityRung] {
         guard decision?.displayAwareAutoProtocol == "route-v1", autoRouteProtocol == "route-v1",
-              let candidates = decision?.qualityCandidates else { return decision?.ladder ?? [] }
+              let candidates = autoCatalog else { return decision?.ladder ?? [] }
         return manualCatalogHeights(candidates).map { QualityRung(height: $0, totalKbps: 0, peakKbps: 0) }
     }
     var activeMarker: Marker? {
@@ -1717,7 +1784,7 @@ final class PlayerController: ObservableObject {
             fallbackMode: decision.map(Self.playbackMode) ?? "transcode",
             cachedTranscode: isCachedTranscode, pgsOverlay: pgsOverlayIsActive,
             activeCandidateId: autoActiveCandidateId,
-            candidates: autoRouteProtocol == "route-v1" ? decision?.qualityCandidates : nil,
+            candidates: autoRouteProtocol == "route-v1" ? autoCatalog : nil,
             sessionHeight: sessionHeight, isDirectPlayback: isDirectPlayback)
     }
 
@@ -2921,6 +2988,7 @@ final class PlayerController: ObservableObject {
         // Every viewer, relative and marker discontinuity revokes the old
         // caption traversal. Ordinary item/quality attachments keep it alive.
         progressiveCaptions.mediaChanged(seek: true, positionMs: target)
+        deviceCaptions.mediaChanged(seek: true, positionMs: target)
         playbackRecoveryMonitor.reset()
         deliveryStarvation.reset()
         interactiveSeekTask?.cancel()
@@ -3096,6 +3164,7 @@ final class PlayerController: ObservableObject {
         // Only an admitted subtitle choice can displace generated captions.
         retireProgressiveCaptionSelection()
         progressiveCaptions.deselect()
+        deviceCaptions.deselect()
         player.allowsExternalPlayback = !pgsOverlayIsActive
         // The refused notice is not cleared here: a retirement reason is a
         // property of the class, and `degraded` retires on its own five-second
@@ -3829,7 +3898,7 @@ final class PlayerController: ObservableObject {
             autoRouteProtocol = fresh.decision.displayAwareAutoProtocol
             autoDesiredCandidate = quality == .auto && model.displayAwareAuto &&
                 model.displayAwareAutoProtocol == "route-v1" && autoRouteProtocol == "route-v1"
-                ? Self.initialAutoCandidate(fresh.decision) : nil
+                ? Self.initialAutoCandidate(fresh.decision, compatibilityTranscode: forceCompatibilityTranscode) : nil
             if Self.playbackMode(fresh.decision) == "direct" {
                 directAudioRoute.install(claim)
                 return
@@ -3840,7 +3909,8 @@ final class PlayerController: ObservableObject {
             if !attached, isCurrentLifecycle(lifecycle), player.currentItem === item, sessionId == nil {
                 decision = previous
                 decisionCaps = previousCaps
-                autoDesiredCandidate = candidate
+                autoDesiredCandidate = standingAutoCandidate(
+                    candidate, compatibilityTranscode: forceCompatibilityTranscode)
                 autoActiveCandidateId = active
                 autoRouteProtocol = policy
                 refused = !Task.isCancelled && !player.isExternalPlaybackActive &&
@@ -3934,12 +4004,8 @@ final class PlayerController: ObservableObject {
 
     private func applyDisplayCriteria(for item: AVPlayerItem, generation: Int) {
         #if os(tvOS)
-        let applied = PlaybackDisplayCriteria.apply(
-            item: item,
-            itemIsCurrent: player.currentItem === item,
-            openIsCurrent: !isSuperseded(generation)
-        )
-        if applied {
+        guard player.currentItem === item, !isSuperseded(generation) else { return }
+        if itemPreparation.applyDisplay(item) {
             NSLog("plurx display_criteria_applied %@", String(describing: item.asset.preferredDisplayCriteria))
         }
         #endif
@@ -3949,6 +4015,7 @@ final class PlayerController: ObservableObject {
         handedOffSubtitleID = nil
         progressiveCaptionTask?.cancel(); progressiveCaptionTask = nil
         progressiveCaptions.retire()
+        deviceCaptions.retire()
         subtitleTextTranslation.retire()
         let position = positionForPlaybackStop()
         recordDiagnosticPlayback("terminal", action: "stop")
@@ -3965,6 +4032,7 @@ final class PlayerController: ObservableObject {
         requestedSeekGeneration = nil
         resetSurface()
         surfaceLifecycleObservation.removeAll()
+        scrubPreviews.close()
         let wasStarted = started
         manualQualityRetention.clear()
         qualityChangeRetained = false
@@ -4334,7 +4402,7 @@ final class PlayerController: ObservableObject {
         )
         if routeV1, decision.displayAwareAutoProtocol == "route-v1" {
             guard let target = caps.display.presentationTarget else { return nil }
-            let candidate = quality == .auto ? initialAutoCandidate(decision) : nil
+            let candidate = quality == .auto ? initialAutoCandidate(decision, compatibilityTranscode: false) : nil
             let intentQuality: QualitySelection
             if original {
                 intentQuality = .original
@@ -4357,8 +4425,9 @@ final class PlayerController: ObservableObject {
     }
     #endif
 
-    private static func initialAutoCandidate(_ decision: Decision) -> QualityCandidate? {
-        decision.qualityCandidates?.first { $0.hasValidIdentity && $0.id == decision.qualityCandidateId }
+    private static func initialAutoCandidate(_ decision: Decision, compatibilityTranscode: Bool) -> QualityCandidate? {
+        autoCandidatesFor(decision.qualityCandidates ?? [], compatibilityTranscode: compatibilityTranscode)
+            .first { $0.hasValidIdentity && $0.id == decision.qualityCandidateId }
     }
 
     private func load(
@@ -4411,7 +4480,8 @@ final class PlayerController: ObservableObject {
             if request.quality == .auto, selectedHeight == nil,
                model.displayAwareAuto, model.displayAwareAutoProtocol == "route-v1",
                decision.displayAwareAutoProtocol == "route-v1" {
-                autoDesiredCandidate = Self.initialAutoCandidate(decision)
+                autoDesiredCandidate = Self.initialAutoCandidate(
+                    decision, compatibilityTranscode: forceCompatibilityTranscode)
             }
             // `default` on a decision track is the server's own shared-policy
             // pick, not the muxer's flag (crates/plurxd http/stream.rs
@@ -4735,7 +4805,9 @@ final class PlayerController: ObservableObject {
                     recipeRevision: autoRecipeRevision, destinationRevision: autoDestinationRevision,
                     transportRevision: autoTransportRevision, selection: envelopeSelection)
                 Self.applyNativeRoute(to: &body, target: presentationTarget, envelope: envelope,
-                    candidate: autoDesiredCandidate, selectedHeight: selectedHeight, original: selectedQualityIsOriginal)
+                    candidate: standingAutoCandidate(
+                        autoDesiredCandidate, compatibilityTranscode: forceCompatibilityTranscode),
+                    selectedHeight: selectedHeight, original: selectedQualityIsOriginal)
             }
             // The rung this open is stepping down *from*, read before the
             // successor overwrites it. Only a strictly lower answer proves the
@@ -4957,8 +5029,9 @@ final class PlayerController: ObservableObject {
                     guard Self.isTransportPlaybackFailure(error: error as NSError,
                               eventDomain: nil, eventStatus: httpStatus),
                           let path = activeMediaPath,
-                          let successor = Session.shared.nextMediaFailoverURL(path,
+                          let successor = await ClusterFailover.nextMediaURL(path,
                               authenticated: activeMediaAuthenticated) else { throw error }
+                    guard !isSuperseded(generation), started, !Task.isCancelled else { return }
                     url = successor
                 }
             }
@@ -4998,6 +5071,18 @@ final class PlayerController: ObservableObject {
         // player chrome and does not need item-level external metadata.
         item.externalMetadata = [titleMetadata(title)]
         #endif
+        #if os(tvOS)
+        // Nothing drives a Match Content switch for a paused item, so the
+        // display has to be ready before a paused reopen attaches one.
+        if !wantsPlayback {
+            await itemPreparation.display(item) { [self] in started && !isSuperseded(generation) }
+            guard !isSuperseded(generation) else { return }
+            guard started else {
+                isChangingStream = false
+                return
+            }
+        }
+        #endif
         retireItemObserver()
         pgsOverlayItemGeneration &+= 1
         pgsOverlayWindowTask?.cancel()
@@ -5033,6 +5118,7 @@ final class PlayerController: ObservableObject {
         baseMs = nextBaseMs
         baseMsExact = nextBaseExact
         progressiveCaptions.mediaChanged()
+        deviceCaptions.mediaChanged()
         if seekAfterAttach == nil {
             ttffMeasurement.rebasePosition(at: realPositionMs())
         }
@@ -5205,6 +5291,80 @@ final class PlayerController: ObservableObject {
                 guard let self else { return (0, 0, 1, true) }
                 return (self.realPositionMs(), self.baseMs, Double(self.preferredRate), !self.wantsPlayback)
             }, current: { [weak self] in self?.isCurrentLifecycle(lifecycle) == true })
+        configureDeviceCaptions()
+    }
+
+    /// The soundtrack on-device captions would transcribe. Only this account's
+    /// own files: a shared library's audio is not offered.
+    private func configureDeviceCaptions() {
+        guard started, let model,
+              Self.deviceCaptionsEligible(fileId: fileId, decisionMethod: decision?.method,
+                                          shared: fileContext?.reference != nil),
+              let track = audioTracks.first(where: { $0.index == selectedAudio })
+                  ?? audioTracks.first(where: \.default) ?? audioTracks.first
+        else {
+            deviceCaptions.retire()
+            return
+        }
+        let lifecycle = lifecycleGeneration
+        deviceCaptions.configure(DeviceCaptionSession.Source(
+            fileId: fileId, audioIndex: track.index,
+            language: DeviceCaptionLanguage.normalized(track.language),
+            durationMs: { [weak self] in self?.knownDurationMs ?? 0 },
+            sample: { [weak self] in
+                guard let self else { return .init(position: 0, base: 0, rate: 1, audioOffsetMs: 0) }
+                return .init(position: self.positionForPlaybackIntent(), base: self.baseMs,
+                             rate: Double(self.preferredRate),
+                             audioOffsetMs: Self.deviceCaptionOffsetMs(direct: self.isDirectPlayback,
+                                                                       decided: self.decision?.audioOffsetMs))
+            },
+            current: { [weak self] in self?.isCurrentLifecycle(lifecycle) == true },
+            backend: .live(api: model.requireAPI())))
+    }
+
+    /// This account's own files, played from the server: not a shared
+    /// library's, and not a downloaded copy.
+    nonisolated static func deviceCaptionsEligible(fileId: Int, decisionMethod: String?, shared: Bool) -> Bool {
+        fileId > 0 && !shared && decisionMethod != nil && decisionMethod != "offline"
+    }
+
+    /// The audio offset the viewer hears. Direct play is the file's own bytes,
+    /// so no server offset is in them.
+    nonisolated static func deviceCaptionOffsetMs(direct: Bool, decided: Int?) -> Int {
+        direct ? 0 : decided ?? 0
+    }
+
+    /// Device captions are offered only when no stored or server-generated
+    /// track serves this viewer; those are always preferred.
+    var offersDeviceCaptions: Bool {
+        if deviceCaptions.selected { return true }
+        guard deviceCaptions.source != nil, !progressiveCaptions.selected,
+              progressiveCaptions.aiOptions?.existingIndex == nil else { return false }
+        let usable = subtitles.filter {
+            !Self.subtitleBurnWouldDiscardHDR($0.index, tracks: subtitles, deliveredRange: deliveredRange)
+        }
+        return !DeviceCaptionLanguage.storedTrackFits(usable, spoken: deviceCaptions.language,
+                                                      preferred: model?.subLang)
+    }
+
+    func selectDeviceCaptions(language: String? = nil) {
+        if deviceCaptions.selected && language == nil { selectSubtitle(nil); return }
+        if case .unavailable(let reason) = deviceCaptions.support {
+            let server = progressiveCaptions.aiOptions?.canStart == true
+                ? " AI subtitles from the server are still available." : ""
+            showPlaybackNotice(reason + server)
+            return
+        }
+        guard language != nil || deviceCaptions.language != nil else {
+            deviceCaptions.choosingLanguage.toggle()
+            if deviceCaptions.choosingLanguage { deviceCaptions.start() }
+            return
+        }
+        deviceCaptions.choosingLanguage = false
+        prepareProgressiveCaptionSelection(replacingAI: true) { [deviceCaptions] in
+            deviceCaptions.start(language: language)
+            return deviceCaptions.selected
+        }
     }
 
     private func retireProgressiveCaptionSelection() {
@@ -5241,6 +5401,7 @@ final class PlayerController: ObservableObject {
         }
         retireProgressiveCaptionSelection()
         if replacingAI { progressiveCaptions.deselect() }
+        deviceCaptions.deselect()
         let actionEpoch = beginViewerAction(), lifecycle = lifecycleGeneration
         let captionAttempt = snapshotAttempt()
         let route = Self.subtitleSelectionRoute(for: nil, tracks: subtitles,
@@ -5345,6 +5506,7 @@ final class PlayerController: ObservableObject {
             return
         }
         retireProgressiveCaptionSelection()
+        deviceCaptions.deselect()
         let actionEpoch = beginViewerAction(), lifecycle = lifecycleGeneration
         let captionAttempt = snapshotAttempt()
         let route = Self.subtitleSelectionRoute(for: nil, tracks: subtitles,
@@ -5505,7 +5667,7 @@ final class PlayerController: ObservableObject {
         pgsOverlayImageCache.removeAll(keepingCapacity: false)
         pgsOverlayImageBytes.removeAll(keepingCapacity: false)
         pgsOverlayImageLRU.removeAll(keepingCapacity: false)
-        player.allowsExternalPlayback = !progressiveCaptions.selected
+        player.allowsExternalPlayback = !progressiveCaptions.selected && !deviceCaptions.selected
     }
 
     /// Why a window refresh was asked for. Only `.force` skips the policy.
@@ -7757,6 +7919,7 @@ final class PlayerController: ObservableObject {
                 self.playbackControlPlayerChanged()
                 self.pgsOverlayPeriodicTick(currentMs: self.currentMs)
                 self.progressiveCaptions.mediaChanged()
+                self.deviceCaptions.mediaChanged()
                 // The last rate the viewer was genuinely playing at, so a
                 // pause at 1.5× is restored as 1.5× and not as the 0 the
                 // transport reports while paused (P2-5).
@@ -7907,7 +8070,7 @@ final class PlayerController: ObservableObject {
         lastItemFailureDetail = nil
     }
 
-    private func installItemObserver(for item: AVPlayerItem) {
+    func installItemObserver(for item: AVPlayerItem) {
         installAutoTransferMetrics(for: item)
         let observer = AVPlayerItemObserver(item: item, player: player)
         itemObserver = observer
@@ -7927,6 +8090,15 @@ final class PlayerController: ObservableObject {
                     // The existing recovery evidence poll owns the stall
                     // policy; this notification is never a terminal rung.
                     break
+                case .status(.readyToPlay):
+                    // A growing session that starts at zero attaches and plays
+                    // without waiting for readiness, so its open asked for the
+                    // display mode too early and got nothing. While a newer
+                    // open prepares its successor, this item no longer decides
+                    // the mode.
+                    guard !self.isChangingStream || !self.isSuperseded(self.surfaceAttachedGeneration)
+                    else { break }
+                    self.applyDisplayCriteria(for: item, generation: self.openGeneration)
                 case .newErrorLogEntry, .timeControl, .interruption, .routeLost, .status:
                     break
                 }
@@ -8213,6 +8385,12 @@ final class PlayerController: ObservableObject {
             )
             reportedFailure = true
             if await retryMediaOnNextNode(item) { return }
+            // Asking a node who it is may have suspended. "No other node" and
+            // "this failure is no longer ours" both answer false, and only
+            // the first may go on to replace or blame the player's item.
+            guard attemptStillCurrent(failureAttempt, fence: .itemFailureAfterNodeRetry),
+                  player.currentItem === item,
+                  !isChangingStream else { return }
         }
         // Evaluated before anything recovers, because the log has to go out
         // before the ladder's own reopen replaces this item. An established
@@ -8293,12 +8471,17 @@ final class PlayerController: ObservableObject {
         #if os(iOS)
         if offlineId != nil { return false }
         #endif
+        let attempt = snapshotAttempt()
         guard player.currentItem === failedItem,
               let path = activeMediaPath,
-              let url = Session.shared.nextMediaFailoverURL(
+              let url = await ClusterFailover.nextMediaURL(
                 path,
                 authenticated: activeMediaAuthenticated
-              ) else { return false }
+              ),
+              // Verifying a node may have suspended; a stop or another open
+              // that happened meanwhile owns the player now.
+              attemptStillCurrent(attempt, fence: .mediaNodeRetryVerified),
+              player.currentItem === failedItem, activeMediaPath == path else { return false }
         openGeneration &+= 1
         let generation = openGeneration
         // A growing session's playlist cannot be resumed by seeking to a film
@@ -10551,12 +10734,13 @@ extension PlayerController {
 
     func playbackControlSelection() -> ClientSelection {
         Self.sessionControlSelection(
-            quality: manualQualityRetention.retained?.incumbent ?? selectedHeight.map { .manual(height: $0) }
-                ?? (selectedQualityIsOriginal ? .original :
-                    (model?.displayAwareAuto == true &&
-                     model?.displayAwareAutoProtocol == "route-v1" && autoRouteProtocol == "route-v1"
-                        ? autoControlQualitySelection(desired: autoDesiredCandidate,
-                            installedId: autoActiveCandidateId, candidates: decision?.qualityCandidates) : .auto)),
+            quality: sessionQualitySelection(
+                retained: manualQualityRetention.retained?.incumbent, selectedHeight: selectedHeight,
+                original: selectedQualityIsOriginal,
+                namesCandidates: model?.displayAwareAuto == true &&
+                    model?.displayAwareAutoProtocol == "route-v1" && autoRouteProtocol == "route-v1",
+                desired: autoDesiredCandidate, installedId: autoActiveCandidateId,
+                catalog: decision?.qualityCandidates, compatibilityTranscode: forceCompatibilityTranscode),
             audio: selectedAudio, subtitleMode: playbackControlSubtitleMode(), subtitle: selectedSubtitle
         )
     }
@@ -10671,7 +10855,7 @@ extension PlayerController {
               let owner = autoCostCatalogOwner(), let context = fileContext,
               (try? context.localID(expected: owner.file)) != nil,
               let item = player.currentItem,
-              autoNeedsEncodedCostRefresh(decision?.qualityCandidates ?? [],
+              autoNeedsEncodedCostRefresh(autoCatalog ?? [],
                   outputs: decision?.measuredCandidateOutputs, current: owner.candidate) else { return }
         autoCostRefreshNextMs = now + 30_000
         autoCostRefreshGeneration &+= 1
@@ -10739,7 +10923,7 @@ extension PlayerController {
               let sessionId, currentLinkReceipt() != nil,
               let sample = latestAutoCompletedTransfer,
               let link = autoCompletedTransferBps(sample, nowMs: now, maximumAgeMs: 15_000),
-              let offered = decision?.qualityCandidates,
+              let offered = autoCatalog,
               let current = measuredCostCatalog(offered).first(where: { $0.id == autoActiveCandidateId })
         else { return nil }
         // Only a fresh body's actual negative can veto a boundary. The old
@@ -10795,7 +10979,7 @@ extension PlayerController {
         guard model?.displayAwareAuto == true, model?.autoAbr == true,
               model?.displayAwareAutoProtocol == "route-v1", decision?.displayAwareAutoProtocol == "route-v1", autoRouteProtocol == "route-v1",
               selectedHeight == nil, !selectedQualityIsOriginal, wantsPlayback,
-              seekState.pendingMs == nil, let offered = decision?.qualityCandidates,
+              seekState.pendingMs == nil, let offered = autoCatalog,
               case let candidates = measuredCostCatalog(offered),
               let current = candidates.first(where: { $0.hasValidIdentity && $0.id == autoActiveCandidateId })
         else { return }
@@ -10858,7 +11042,7 @@ extension PlayerController {
         guard model?.displayAwareAuto == true, model?.autoAbr == true,
               model?.displayAwareAutoProtocol == "route-v1", decision?.displayAwareAutoProtocol == "route-v1", autoRouteProtocol == "route-v1",
               selectedHeight == nil, !selectedQualityIsOriginal,
-              let candidates = decision?.qualityCandidates,
+              let candidates = autoCatalog,
               let current = candidates.first(where: { $0.id == autoActiveCandidateId }),
               let sessionId, let item = player.currentItem else { return false }
         let observedAt = PlaybackControlSession.monotonicMs()
@@ -10921,7 +11105,7 @@ extension PlayerController {
                 && sample.producerPaced == false && sample.ageMs(nowMs: now) <= 15_000
                 && (sample.bodyDurationSeconds ?? 0) > 0 && sample.bodyBytes > 0
         }
-        let costed = measuredCostCatalog(decision?.qualityCandidates ?? [])
+        let costed = measuredCostCatalog(autoCatalog ?? [])
             .first(where: { $0.id == desired.id && $0.recipeDigest == desired.recipeDigest }) ?? desired
         if autoUnknownOriginalTrial(costed, outputs: decision?.measuredCandidateOutputs) {
             guard let intervals = observation.intervals else { return false }
@@ -10970,7 +11154,7 @@ extension PlayerController {
               player.rate > 0, surface.presenting, seekState.pendingMs == nil, !autoPreparing,
               preparedPlayer == nil, preparedReplacement.shouldAskForPreparation,
               let target = presentationTarget,
-              let offered = decision?.qualityCandidates,
+              let offered = autoCatalog,
               case let candidates = measuredCostCatalog(offered),
               let current = candidates.first(where: { $0.hasValidIdentity && $0.id == autoActiveCandidateId })
         else { if !pressureOnly { autoUpgradeSinceMs = nil }; return }
@@ -11146,7 +11330,7 @@ extension PlayerController: PreparedSuccessorHost {
             effective: action.effectiveSelection, processedTransition: action.processedTransition,
             installedCandidateId: autoActiveCandidateId)
         let safeCandidate = { (id: String?) -> String in
-            guard let id, let candidate = self.decision?.qualityCandidates?.first(where: {
+            guard let id, let candidate = self.autoCatalog?.first(where: {
                 $0.hasValidIdentity && $0.id == id
             }) else { return "unknown" }
             return candidate.id
@@ -11154,7 +11338,7 @@ extension PlayerController: PreparedSuccessorHost {
         let fingerprint = { (value: String) in
             SHA256.hash(data: Data(value.utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
         }
-        let response = decision?.qualityCandidates?.first {
+        let response = autoCatalog?.first {
             $0.hasValidIdentity && $0.id == action.effectiveSelection.candidateId
         }
         let recipe = response?.recipeDigest.map { String(format: "%02x", $0) }.joined() ?? "unknown"
@@ -11297,7 +11481,7 @@ extension PlayerController: PreparedSuccessorHost {
             let readiness = remaining.map(String.init) ?? "unknown"
             let itemStatus = preparedItem?.status.rawValue.description ?? "missing"
             let playerStatus = preparedPlayer?.status.rawValue.description ?? "missing"
-            let candidate = decision?.qualityCandidates?.first {
+            let candidate = autoCatalog?.first {
                 $0.hasValidIdentity && $0.id == preparedReplacement.activeAction?.effectiveSelection.candidateId
             }
             let route = candidate.map { ["original", "remux", "encode"].contains($0.route) ? $0.route : "unknown" } ?? "unknown"
@@ -11411,7 +11595,7 @@ extension PlayerController: PreparedSuccessorHost {
                 }
                 if self.autoPreparing && self.autoVoluntary {
                     let now = PlaybackControlSession.monotonicMs()
-                    let current = self.measuredCostCatalog(self.decision?.qualityCandidates ?? [])
+                    let current = self.measuredCostCatalog(self.autoCatalog ?? [])
                         .first { $0.id == self.autoActiveCandidateId }
                     let pressure = current.map { autoActiveProductionPressure(status: self.sessionStatus,
                         observedAtMs: self.sessionStatusAgeMs.map { now - $0 }, nowMs: now,
@@ -11968,6 +12152,7 @@ extension PlayerController: PreparedSuccessorHost {
         // The prepare action can carry the requested resume point.
         baseMsExact = false
         progressiveCaptions.mediaChanged()
+        deviceCaptions.mediaChanged()
         isVOD = stagedFilmLocalVOD
         usesDirectTimeline = stagedFilmLocalVOD
         activeMediaPath = clusterRelativeMediaPath(action.playlistUrl)
@@ -12028,6 +12213,7 @@ extension PlayerController: PreparedSuccessorHost {
                 baseMs = incumbentState.baseMs
                 baseMsExact = incumbentState.baseExact
                 progressiveCaptions.mediaChanged()
+                deviceCaptions.mediaChanged()
                 activeMediaPath = incumbentState.path
                 activeMediaAuthenticated = incumbentState.authenticated
                 sessionHeight = incumbentState.height

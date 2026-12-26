@@ -31,9 +31,12 @@ function cinemaRemotePlaybackSummary(){
 }
 function cinemaRemoteSafeState(){
   const snapshot=CinemaRemote.snapshot();
-  const routes={home:"home",library:"library",category:"library",item:"details",search:"search",player:"playback","live-tv":"playback"};
+  const routes={home:"home",library:"library",category:"library",item:"details",search:"search",player:"playback","live-tv":"playback",info:"playback"};
   const route=snapshot.route_category.startsWith("tracks:")?"tracks":routes[snapshot.route_category];
   if(snapshot.blocked||!route)return {...snapshot,route:"restricted",capabilities:[],focused_label:null,text_nonce:null,playback:null};
+  // Playback info is read and closed from a phone, nothing more, and what it
+  // shows stays on the screen it is open on.
+  if(snapshot.route_category==="info")return {...snapshot,route,capabilities:["navigate","back"],focused_label:null,text_nonce:null,playback:null};
   const capabilities=["navigate","back","home"];
   if(snapshot.focused_id)capabilities.push("select");
   if(snapshot.text_nonce)capabilities.push("text_replace");

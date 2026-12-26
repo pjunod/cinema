@@ -188,7 +188,7 @@ internal fun isCompatibilityPlaybackError(errorCode: Int): Boolean = errorCode i
 /** AudioTrack errors are sink failures, not proof that the media codec is unsupported. */
 internal enum class AudioSinkFailure { InitFailed, WriteFailed, OffloadInitFailed, None }
 
-internal enum class AudioSinkRecovery { ReSnapshotAndRetry, TranscodeRescue, FailDisconnected, Fail }
+internal enum class AudioSinkRecovery { ReSnapshotAndRetry, UntunneledRetry, TranscodeRescue, FailDisconnected, Fail }
 
 internal fun audioSinkFailure(errorCode: Int): AudioSinkFailure = when (errorCode) {
     5001 -> AudioSinkFailure.InitFailed
@@ -197,17 +197,33 @@ internal fun audioSinkFailure(errorCode: Int): AudioSinkFailure = when (errorCod
     else -> AudioSinkFailure.None
 }
 
-/** One route refresh and the existing one-shot transcode rescue are the whole budget. */
+/**
+ * One route refresh, one untunnelled retry and the existing one-shot transcode
+ * rescue are the whole budget.
+ *
+ * [untunneledRetryAvailable] is [TunnelingRecovery.blamesSinkFailure]: the
+ * track failed to open or write while its selection ran tunnelled and
+ * tunnelling has not been shown to work for that kind of sound, or the open
+ * began tunnelled before a known refusal was applied. The same media
+ * untunnelled comes before a transcode,
+ * which would replace sound the device can play. The retry turns tunnelling
+ * off, so the failure that follows it takes the rest of the ladder; it can
+ * come again only after a track of the other kind has turned tunnelling back
+ * on.
+ */
 internal fun audioSinkAction(
     failure: AudioSinkFailure,
     outputDevicePresent: Boolean,
     routeChangedSinceSnapshot: Boolean,
     sinkRetryUsed: Boolean,
     transcodeRescueAlreadyUsed: Boolean,
+    untunneledRetryAvailable: Boolean = false,
 ): AudioSinkRecovery = when {
     failure == AudioSinkFailure.None -> AudioSinkRecovery.Fail
     !outputDevicePresent -> AudioSinkRecovery.FailDisconnected
     routeChangedSinceSnapshot && !sinkRetryUsed -> AudioSinkRecovery.ReSnapshotAndRetry
+    untunneledRetryAvailable && failure in setOf(AudioSinkFailure.InitFailed, AudioSinkFailure.WriteFailed) ->
+        AudioSinkRecovery.UntunneledRetry
     failure in setOf(AudioSinkFailure.InitFailed, AudioSinkFailure.OffloadInitFailed) &&
         !transcodeRescueAlreadyUsed -> AudioSinkRecovery.TranscodeRescue
     else -> AudioSinkRecovery.Fail
@@ -395,13 +411,17 @@ internal data class QualityOption(val quality: PlaybackQuality, val label: Strin
  * source — never an upscale, and never a rung the ladder dropped. An empty
  * ladder means an older server, so the stored enum is the fallback menu.
  */
-internal fun qualityOptions(ladder: List<Rung>): List<QualityOption> {
-    val head = listOf(
+internal fun qualityOptions(ladder: List<Rung>, originalRefused: Boolean = false): List<QualityOption> {
+    // A title whose own bytes the device refused does not offer them again:
+    // picking Original reopened the refused stream and failed a second time.
+    val head = listOfNotNull(
         QualityOption(PlaybackQuality.Auto, PlaybackQuality.Auto.label),
-        QualityOption(PlaybackQuality.Original, PlaybackQuality.Original.label),
+        QualityOption(PlaybackQuality.Original, PlaybackQuality.Original.label).takeUnless { originalRefused },
     )
     if (ladder.isEmpty()) {
-        return PlaybackQuality.entries.map { QualityOption(it, it.label) }
+        return PlaybackQuality.entries
+            .filterNot { originalRefused && it == PlaybackQuality.Original }
+            .map { QualityOption(it, it.label) }
     }
     val rungs = ladder
         .sortedByDescending { it.height }

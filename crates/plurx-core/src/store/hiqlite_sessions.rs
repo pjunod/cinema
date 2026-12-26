@@ -55,14 +55,18 @@ impl attempts::Backend for HiqliteAuthStore {
             .collect())
     }
 
-    async fn attempt_transaction(&self, statements: Vec<String>) -> Result<(), StoreError> {
+    async fn attempt_transaction(
+        &self,
+        statements: attempts::Statements,
+    ) -> Result<(), StoreError> {
+        let statements = statements
+            .into_iter()
+            .map(|(sql, values)| (sql, source_params(values)))
+            .collect::<Vec<_>>();
         let expected = statements.len();
         let result = self
             .session_client()
-            .txn(
-                "adaptive_attempt_transaction",
-                statements.into_iter().map(|sql| (sql, params!())),
-            )
+            .txn("adaptive_attempt_transaction", statements)
             .await?;
         if result.len() != expected {
             return Err(StoreError::Database(
@@ -2004,16 +2008,17 @@ fn source_statement(
     statement: super::sharing::Statement,
 ) -> Result<(String, hiqlite::Params), StoreError> {
     let (sql, values) = super::sharing::ordered(&statement.0, statement.1)?;
-    Ok((
-        sql,
-        values
-            .into_iter()
-            .map(|value| match value {
-                super::sharing::Value::Integer(value) => Param::Integer(value),
-                super::sharing::Value::Text(value) => Param::Text(value),
-            })
-            .collect(),
-    ))
+    Ok((sql, source_params(values)))
+}
+
+fn source_params(values: Vec<super::sharing::Value>) -> hiqlite::Params {
+    values
+        .into_iter()
+        .map(|value| match value {
+            super::sharing::Value::Integer(value) => Param::Integer(value),
+            super::sharing::Value::Text(value) => Param::Text(value),
+        })
+        .collect()
 }
 
 fn ordered_source_lifecycle_statement(

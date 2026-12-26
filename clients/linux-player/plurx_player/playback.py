@@ -22,6 +22,7 @@ from .mpv import CLOSED, MpvClosed, MpvError, audio_driver_for
 from .speaker_atmos import SpeakerAtmos
 from .badges import NATIVE_MAPPER, video_facts
 from .output_chain import output_chain
+from .scrub import ScrubPreviews
 from .cinema import context as cinema_context, display_title, quality_choices
 from .title_controls import OUTPUT_SETTLE_S, TitleControls
 from .title_choices import embedded_ids
@@ -305,6 +306,7 @@ class Playback:
         self.hdr_base = False
         self.hdr_base_filter = False
         self.title = TitleControls(self, handoff)
+        self.scrub = ScrubPreviews(http, mpv, self.file_id, clock, self.log)
         self.awaiting_file = False
         self.changing = False
         self.chrome_error = None
@@ -1620,6 +1622,7 @@ class Playback:
             if first:
                 self.require_video_output()
                 self.capture_facts()
+                self.scrub.open()
             else:
                 self.progress("seek")
             if self.deferred_film_seek is not None:
@@ -1664,6 +1667,8 @@ class Playback:
             args = event.get("args") or []
             if args and args[0] == "osc-film-seek":
                 self.on_film_seek(args)
+            elif len(args) == 2 and args[0] == "cinema-scrub":
+                self.scrub.want(args[1])
             else:
                 self.cinema_action(args)
         return True
@@ -1683,6 +1688,7 @@ class Playback:
             self.title.restore()
             self.refresh_tone_mapping(start_probe=False)
             self.observe_split_audio()
+            self.scrub.observe()
             now = self.clock()
             if self.pending_quality is not None and now >= self.pending_quality["deadline"]:
                 self.settle_quality("The quality change timed out; restored the previous quality")
@@ -1732,7 +1738,7 @@ class Playback:
 
     def finish(self):
         """Teardown, each step independent: final progress, the mapper line, the release."""
-        for step in (self._final_progress, self._final_mapper, self._report_failure):
+        for step in (self.scrub.close, self._final_progress, self._final_mapper, self._report_failure):
             try:
                 step()
             except (ApiError, MpvError, ServerStop, OSError) as error:

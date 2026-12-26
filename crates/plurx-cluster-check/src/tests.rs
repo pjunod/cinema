@@ -354,6 +354,7 @@ fn test_launch(root: &Path, read_pool_size: usize) -> NodeLaunch {
         emulate_p3a_watermark_handler: false,
         role: ClusterRole::Voter,
         emulate_pre_learner_heartbeat: false,
+        hold_apply_at_start_ms: 0,
     }
 }
 

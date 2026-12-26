@@ -701,6 +701,10 @@ end
 local function bind_mouse(wanted)
     if wanted == S.mouse_bound then return end
     S.mouse_bound = wanted
+    -- mpv 0.39 and later take a press that moves as a drag of the window and
+    -- cancel the binding, so the timeline could be clicked but never dragged.
+    -- Off a control the window still drags; an older mpv has no such option.
+    mp.set_property_native('input-builtin-dragging', not wanted)
     if wanted then
         mp.add_forced_key_binding('MBTN_LEFT', 'cinema-click', click, {complex=true})
         mp.add_forced_key_binding('MBTN_LEFT_DBL', 'cinema-double', function() end)
@@ -721,6 +725,51 @@ local function report_visibility(shown)
     visibility, transition = shown, transition + 1
     mp.set_property_native('user-data/cinema-controls', {shown=shown, transition=transition})
 end
+-- The picture over the timeline while the viewer scrubs. The launcher
+-- publishes which tile belongs to a position and the raw sheets it has; one
+-- tile is drawn straight out of its sheet's file, in window pixels. A sheet
+-- that is not here yet is asked for, and the time is shown meanwhile.
+local TILE_OVERLAY = 7
+local drawn_tile, asked_sheet
+local function remove_tile()
+    if drawn_tile then drawn_tile=nil; mp.commandv('overlay-remove',TILE_OVERLAY) end
+end
+local function ask_for(sheet)
+    if asked_sheet~=sheet then
+        asked_sheet=sheet; mp.commandv('script-message','cinema-scrub',tostring(sheet))
+    end
+end
+local function hide_tile()
+    remove_tile()
+    -- Nothing is worth fetching for a viewer who has let go.
+    if asked_sheet then asked_sheet=nil; mp.commandv('script-message','cinema-scrub','none') end
+end
+local function show_tile(target, x, bottom)
+    local set=table_of(prop('user-data/cinema-scrub'))
+    -- -1 is no sheet, only word that a viewer is scrubbing: the server may
+    -- have made more tiles since it was last asked.
+    if not number(set.interval_ms) then remove_tile(); return ask_for(-1) end
+    local per_sheet=set.columns*set.rows
+    local tile=math.min(math.floor(target*1000/set.interval_ms),set.tile_count-1)
+    if tile<0 or tile>=set.ready_tiles then remove_tile(); return ask_for(-1) end
+    local sheet,cell=math.floor(tile/per_sheet),tile%per_sheet
+    ask_for(sheet)
+    local file=table_of(set.sheets)[tostring(sheet)]
+    if type(file)~='string' then return remove_tile() end
+    local ow,oh=mp.get_osd_size(); local scale=oh/H
+    local tw,th=set.tile_width,set.tile_height
+    local left=math.floor(clamp(x*scale-tw/2,math.min(8,ow-tw),math.max(8,ow-tw-8)))
+    local top=math.floor(bottom*scale-th)
+    -- A window too small for the picture shows the time alone.
+    if left<0 or top<0 then return remove_tile() end
+    local stride=tw*set.columns*4
+    local offset=math.floor(cell/set.columns)*th*stride+cell%set.columns*tw*4
+    local key=table.concat({file,offset,left,top},':')
+    if drawn_tile~=key then
+        drawn_tile=key
+        mp.commandv('overlay-add',TILE_OVERLAY,left,top,file,offset,'bgra',tw,th,stride)
+    end
+end
 render = function()
     local w, h = mp.get_osd_size()
     if not w or not h or w <= 0 or h <= 0 then return end
@@ -730,6 +779,7 @@ render = function()
     S.buttons = {}
     if not S.shown then
         overlay:remove()
+        hide_tile()
         report_visibility(false)
         bind_mouse(false)
         return
@@ -844,6 +894,9 @@ render = function()
             end
         end
     end
+    if S.preview then
+        show_tile(S.preview, left+(right-left)*clamp(d>0 and S.preview/d or 0,0,1), H-132)
+    else hide_tile() end
     if S.preview then text(a, W/2, H-117, time(S.preview)..'  ·  Enter to seek / Esc to cancel', 16, nil, 2) end
     if S.menu then
         local items = rows()
@@ -952,7 +1005,7 @@ for _, pair in ipairs({{'TAB','tab'},{'Shift+TAB','backtab'},{'ENTER','enter'},{
 end
 mp.add_forced_key_binding('WHEEL_UP','cinema-wheel-up',function() if S.menu then key('up') else mp.commandv('add','volume',5); activity() end end)
 mp.add_forced_key_binding('WHEEL_DOWN','cinema-wheel-down',function() if S.menu then key('down') else mp.commandv('add','volume',-5); activity() end end)
-for _, name in ipairs({'time-pos','duration','pause','track-list','sid','aid','fullscreen','osd-dimensions','user-data/osc/film','force-media-title','demuxer-cache-state','speed','audio-delay','video-params','video-target-params','user-data/cinema-video','audio-params'}) do
+for _, name in ipairs({'time-pos','duration','pause','track-list','sid','aid','fullscreen','osd-dimensions','user-data/osc/film','force-media-title','demuxer-cache-state','speed','audio-delay','video-params','video-target-params','user-data/cinema-video','user-data/cinema-scrub','audio-params'}) do
     mp.observe_property(name,'native',invalidate)
 end
 mp.observe_property('native-dovi-target-state','native',function(_,value) S.native=table_of(value); invalidate() end)
@@ -976,7 +1029,7 @@ mp.add_periodic_timer(0.2,function()
         S.shown=false; S.focus=nil; invalidate()
     end
 end)
-mp.register_event('shutdown',function() overlay:remove() end)
+mp.register_event('shutdown',function() overlay:remove(); hide_tile() end)
 mp.register_idle(function()
     if dirty then dirty=false; render() end
 end)

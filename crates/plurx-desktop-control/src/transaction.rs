@@ -176,20 +176,80 @@ pub fn ensure_resolved(i: &InstallationV1, active: Option<&JournalV1>) -> Result
 pub fn native_recoverable(i: &InstallationV1, j: &JournalV1) -> bool {
     match j.phase {
         Phase::Prepared | Phase::ShutdownCommitted | Phase::CleanStop => true,
-        Phase::Restoring => {
-            j.operation == Operation::Upgrade
-                && i.last_transaction_id.as_deref() == Some(&j.transaction_id)
-        }
+        Phase::Restoring => promoted_by(i, j) || restores_unchanged(i, j),
         Phase::Installing => j.rollback == Rollback::BinaryCompatible,
         _ => false,
     }
 }
-fn recovery_message(i: &InstallationV1, j: &JournalV1, mut message: String) -> String {
+fn promoted_by(i: &InstallationV1, j: &JournalV1) -> bool {
+    j.operation == Operation::Upgrade && i.last_transaction_id.as_deref() == Some(&j.transaction_id)
+}
+/// A journal at `Restoring` that only starts the same files again: a restart,
+/// or recovery of an operation that stopped the daemon and went no further.
+/// Its files were never touched, so nothing but the start is unfinished: every
+/// path that replaces them, native or packaged, records its transaction in the
+/// installation before it reaches `Restoring`.
+pub(crate) fn restores_unchanged(i: &InstallationV1, j: &JournalV1) -> bool {
+    j.phase == Phase::Restoring && !promoted_by(i, j) && i.current_version == j.old_version
+}
+/// Whether the daemon is meant to run once `j` is over. A restart always ends
+/// with one, even if it found the daemon down between two crashes.
+pub(crate) fn wants_running(j: &JournalV1) -> bool {
+    match j.operation {
+        Operation::Restart => true,
+        Operation::Stop => false,
+        _ => j.initial_running,
+    }
+}
+/// The start `j` waits for runs the installed files as they are, so anyone may
+/// perform it.
+pub(crate) fn starts_unchanged(i: &InstallationV1, j: &JournalV1) -> bool {
+    j.installation_id == i.installation_id && restores_unchanged(i, j) && wants_running(j)
+}
+/// How a journal that changed no files ends: an upgrade that never installed
+/// anything did not complete.
+pub(crate) fn unchanged_outcome(j: &JournalV1) -> Phase {
+    if j.operation == Operation::Upgrade {
+        Phase::Cancelled
+    } else {
+        Phase::Committed
+    }
+}
+/// The installation retained when `j` began is still the one installed. `i`
+/// was validated when it loaded; the retained copy is only compared with it.
+pub(crate) fn verify_unchanged(
+    i: &InstallationV1,
+    store: &TransactionStore,
+    j: &JournalV1,
+) -> Result<()> {
+    if i.current_version != j.old_version {
+        return Err(Error::new(
+            ErrorCode::RecoveryRequired,
+            "old binary identity changed; explicit repair required",
+        ));
+    }
+    let retained: InstallationV1 = store
+        .dir(&j.transaction_id)?
+        .json("installation-before.json")?;
+    if retained.installation_id != i.installation_id
+        || retained.current_commit != i.current_commit
+        || retained.current_version != j.old_version
+        || retained.owner_uid != i.owner_uid
+        || retained.service_uid != i.service_uid
+    {
+        return Err(Error::new(
+            ErrorCode::RecoveryRequired,
+            "retained installation identity changed; explicit repair required",
+        ));
+    }
+    Ok(())
+}
+pub(crate) fn recovery_message(i: &InstallationV1, j: &JournalV1, mut message: String) -> String {
     if matches!(i.method, InstallMethod::LinuxDeb | InstallMethod::LinuxRpm)
-        && matches!(
+        && (matches!(
             j.phase,
             Phase::Prepared | Phase::ShutdownCommitted | Phase::CleanStop
-        )
+        ) || restores_unchanged(i, j))
     {
         message.push_str(&format!(
             "; run sudo {RECOVERY} --transaction {}",
@@ -260,13 +320,48 @@ impl TransactionStore {
             .write_json("journal.json", journal)?;
         crate::progress::publish(&self.root, journal)
     }
+    /// Close an active journal that changed no files and only waits for the
+    /// daemon it started again: its controller ended before it could. This
+    /// store's lock proves that, so the start is the supervisor's business and
+    /// must not hold the next operation. Every other journal is left as it is,
+    /// and so is one whose daemon should run when the caller would leave it
+    /// down (`keeps_running` is false).
+    pub fn settle_unchanged(&self, i: &InstallationV1, keeps_running: bool) -> Result<()> {
+        let Some(mut j) = self.active()?.filter(|j| {
+            j.installation_id == i.installation_id
+                && restores_unchanged(i, j)
+                && (keeps_running || !wants_running(j))
+        }) else {
+            return Ok(());
+        };
+        verify_unchanged(i, self, &j).map_err(|e| {
+            Error::new(
+                e.code,
+                format!("transaction {}: {}", j.transaction_id, e.message),
+            )
+        })?;
+        j.transition(unchanged_outcome(&j))?;
+        j.start_permit_expires = None;
+        let handover = "installed files verified; a later operation took over its daemon start";
+        j.detail = Some(match j.detail.take() {
+            Some(failure) => format!("{failure}; {handover}"),
+            None => handover.into(),
+        });
+        self.save(&j)
+    }
     pub fn create(
         &self,
         i: &InstallationV1,
         operation: Operation,
         candidate: Option<&VerifiedManifest>,
     ) -> Result<JournalV1> {
-        ensure_resolved(i, self.active()?.as_ref())?;
+        let active = self.active()?;
+        if !active
+            .as_ref()
+            .is_some_and(|j| j.installation_id == i.installation_id && restores_unchanged(i, j))
+        {
+            ensure_resolved(i, active.as_ref())?;
+        }
         let observed = supervisor::observe(i)?;
         if !observed.stopped() && observed.process.is_none() {
             return Err(Error::new(
@@ -274,6 +369,13 @@ impl TransactionStore {
                 "unknown process state cannot start a transaction",
             ));
         }
+        // An upgrade restores the running state it finds; stop and restart
+        // say themselves whether the daemon runs afterwards.
+        self.settle_unchanged(
+            i,
+            operation != Operation::Upgrade || observed.process.is_some(),
+        )?;
+        ensure_resolved(i, self.active()?.as_ref())?;
         let id = uuid::Uuid::new_v4().to_string();
         let dir = self.transactions.child(&id, true)?;
         let j = JournalV1 {
@@ -413,6 +515,39 @@ pub fn revalidate_policy(i: &InstallationV1, j: &JournalV1) -> Result<supervisor
     }
     Ok(o)
 }
+/// The daemon's receipt for this committed stop. A process that exited
+/// without one never proved that it drained and closed its store.
+pub(crate) fn shutdown_receipt(i: &InstallationV1, j: &JournalV1) -> Result<ShutdownReceiptV1> {
+    i.receipt_dir()?
+        .json(&format!("{}.json", j.transaction_id))
+        .map_err(|e: Error| {
+            if e.os_error != Some(libc::ENOENT) {
+                return e;
+            }
+            let alive = j.process.as_ref().is_some_and(|p| {
+                process::still_same(&process::KernelProcess {
+                    pid: p.pid,
+                    uid: p.uid,
+                    generation: p.start_generation.clone(),
+                })
+                .unwrap_or(true)
+            });
+            if alive {
+                Error::new(
+                    ErrorCode::Busy,
+                    "the daemon is still shutting down; wait for it to exit and retry",
+                )
+            } else {
+                Error::new(
+                    ErrorCode::UnsafeShutdown,
+                    format!(
+                        "no clean-shutdown receipt exists for transaction {}; the daemon log shows how it exited",
+                        j.transaction_id
+                    ),
+                )
+            }
+        })
+}
 pub fn clean_receipt_matches(j: &JournalV1, r: &ShutdownReceiptV1) -> bool {
     r.schema_version == 1
         && r.operation_id == j.transaction_id
@@ -491,9 +626,7 @@ pub fn stop_clean(i: &InstallationV1, store: &TransactionStore, j: &mut JournalV
         return Err(error);
     }
     process::wait_gone(daemon.peer(), Duration::from_secs(60))?;
-    let receipt: ShutdownReceiptV1 = i
-        .receipt_dir()?
-        .json(&format!("{}.json", j.transaction_id))?;
+    let receipt = shutdown_receipt(i, j)?;
     if let Some(survivors) = receipt
         .children_reaped
         .as_ref()
@@ -535,6 +668,12 @@ pub fn guard(i: &InstallationV1) -> Result<()> {
         ));
     }
     match j.recovery_action() {
+        // The start this journal waits for is the one being guarded, whoever
+        // asks for it. Its controller may be gone, and after a power cut the
+        // boot that follows must not need it.
+        RecoveryAction::HoldCandidateHealth if restores_unchanged(i, &j) && wants_running(&j) => {
+            Ok(())
+        }
         RecoveryAction::HoldCandidateHealth
             if crate::unix_time().is_ok_and(|now| j.permits_start(&i.current_version, now)) =>
         {
@@ -547,8 +686,9 @@ pub fn guard(i: &InstallationV1) -> Result<()> {
                         "missing restoration worker identity",
                     )
                 })?;
-            let live = process::inspect(worker.0)?;
-            if live.uid != i.owner_uid || live.generation != *worker.1 {
+            if !process::inspect(worker.0)
+                .is_ok_and(|live| live.uid == i.owner_uid && live.generation == *worker.1)
+            {
                 return Err(Error::new(
                     ErrorCode::RecoveryRequired,
                     "restoration worker is no longer the verified process",
@@ -566,7 +706,7 @@ pub fn guard(i: &InstallationV1) -> Result<()> {
                 ));
             }
             revalidate_policy(i, &j)?;
-            if j.initial_running && j.operation != Operation::Stop {
+            if wants_running(&j) {
                 Ok(())
             } else {
                 Err(Error::new(

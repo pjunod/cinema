@@ -754,6 +754,41 @@ const TABLES: &[TablePlan] = &[
         sealed_columns: &[],
         parent_first: false,
     },
+    // Device sign-in requests; the tokens they became are rows in `tokens`.
+    TablePlan {
+        name: "device_sign_ins",
+        columns: &[
+            "id",
+            "secret_hash",
+            "code_hash",
+            "device",
+            "address",
+            "address_key",
+            "address_proxied",
+            "created_at",
+            "expires_at",
+            "claimed_user_id",
+            "claimed_token_hash",
+            "claimed_at",
+            "approved_at",
+            "denied_at",
+            "redeemed_at",
+        ],
+        order_by: "id",
+        minimum_schema: 176,
+        import_filter: None,
+        sealed_columns: &[],
+        parent_first: false,
+    },
+    TablePlan {
+        name: "device_sign_in_nearby",
+        columns: &["sign_in_id", "closed_at"],
+        order_by: "sign_in_id",
+        minimum_schema: 177,
+        import_filter: None,
+        sealed_columns: &[],
+        parent_first: false,
+    },
     TablePlan {
         name: "jellyfin_plays",
         columns: &[
@@ -973,6 +1008,8 @@ const TABLES: &[TablePlan] = &[
             "end_ms",
             "accepted_revision",
             "created_at_ms",
+            "unproved_node",
+            "unproved_boot",
         ],
         order_by: "asset_id, core_index",
         minimum_schema: 112,
@@ -1112,6 +1149,9 @@ const TABLES: &[TablePlan] = &[
             "updated_at",
             "manual_revision",
             "manual_origin",
+            "signal_phase",
+            "signal_watched",
+            "signal_source",
         ],
         order_by: "user_id, item_id",
         minimum_schema: 2,
@@ -1168,9 +1208,106 @@ const TABLES: &[TablePlan] = &[
             "created_at",
             "updated_at",
             "claim_until",
+            "event",
+            "user_ref",
+            "show_ref",
+            "seq",
+            "plan_show",
+            "plan_ref",
+            "consent",
+            "anon_user",
         ],
         order_by: "id",
         minimum_schema: 10,
+        import_filter: None,
+        sealed_columns: &[],
+        parent_first: false,
+    },
+    TablePlan {
+        name: "watched_seq",
+        columns: &["user_id", "show_id", "seq"],
+        order_by: "user_id, show_id",
+        minimum_schema: super::watch_signal::SQLITE_INTRODUCED_SCHEMA,
+        import_filter: None,
+        sealed_columns: &[],
+        parent_first: false,
+    },
+    // Binge plans (phase 2): who joined or asked to join which plan, who was
+    // invited, what a member chose to skip, and the starts this server sent
+    // are people's choices and are imported. A start travels with its queued
+    // `binge_start` (the outbox is imported), and a withdrawn one still owes
+    // Curator its leave. The plan-show mirror and the holder refs and sends
+    // are rebuilt by the plan-show poller, so they are not.
+    TablePlan {
+        name: "binge_member",
+        columns: &[
+            "plan_id",
+            "user_id",
+            "from_season",
+            "from_episode",
+            "joined_at",
+            "state",
+        ],
+        order_by: "plan_id, user_id",
+        minimum_schema: super::binge::SQLITE_INTRODUCED_SCHEMA,
+        import_filter: None,
+        sealed_columns: &[],
+        parent_first: false,
+    },
+    TablePlan {
+        name: "binge_invitation",
+        columns: &[
+            "id",
+            "show_tmdb",
+            "show_imdb",
+            "show_item",
+            "inviter",
+            "invitee",
+            "plan_id",
+            "created_at",
+            "state",
+        ],
+        order_by: "id",
+        minimum_schema: super::binge::SQLITE_INTRODUCED_SCHEMA,
+        import_filter: None,
+        sealed_columns: &[],
+        parent_first: false,
+    },
+    TablePlan {
+        name: "binge_join_queued",
+        columns: &["plan_id", "user_id"],
+        order_by: "plan_id, user_id",
+        minimum_schema: super::binge::SQLITE_V2_SCHEMA,
+        import_filter: None,
+        sealed_columns: &[],
+        parent_first: false,
+    },
+    TablePlan {
+        name: "binge_skip",
+        columns: &["user_id", "item_id", "at"],
+        order_by: "user_id, item_id",
+        minimum_schema: super::binge::SQLITE_INTRODUCED_SCHEMA,
+        import_filter: None,
+        sealed_columns: &[],
+        parent_first: false,
+    },
+    TablePlan {
+        name: "binge_start_intent",
+        columns: &[
+            "start_id",
+            "user_id",
+            "wire_id",
+            "show_item",
+            "show_tmdb",
+            "show_imdb",
+            "from_season",
+            "from_episode",
+            "at",
+            "settled",
+            "left_plan",
+        ],
+        order_by: "start_id",
+        minimum_schema: super::binge::SQLITE_V3_SCHEMA,
         import_filter: None,
         sealed_columns: &[],
         parent_first: false,
@@ -3063,6 +3200,18 @@ impl HiqliteAuthStore {
             }
         }
 
+        // The files insert trigger noted every imported file as freshly
+        // published. An import publishes nothing: the discovery backlog walk
+        // covers these files, and a real scan after the import must not queue
+        // behind the whole library.
+        self.client()
+            .execute(
+                "import_sqlite_backup_inner",
+                "DELETE FROM fragment_index_fresh_r1 WHERE true",
+                params!(),
+            )
+            .await?;
+
         use super::adaptive_resource_attempts::dvr_capture_custody as custody;
         if metadata.empty_modern_dvr_custody {
             // The verified source proved zero outstanding grants. The incoming
@@ -3189,6 +3338,28 @@ impl HiqliteAuthStore {
                     .execute("import_sqlite_backup_inner", *sql, params!())
                     .await?;
             }
+        }
+        if schema_version >= super::subtitle_translation_schema::SQLITE_UNCONFIRMED_SCHEMA {
+            // Source bindings are never imported, so no boot can confirm a
+            // core published under an unconfirmed one. Discard exactly those
+            // cores after parity, as the sweep discards a dead boot's, and
+            // keep their assets, keys and proved cores.
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| {
+                    i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+                });
+            // One transaction, so accounting, ranges and cores move together
+            // (a failed import is discarded with its incoming target anyway).
+            let body = serde_json::json!({ "now_ms": now_ms }).to_string();
+            super::background_jobs::QueueSql::queue_transaction(
+                self,
+                super::subtitle_translation_publication::discard_imported_unproved()
+                    .into_iter()
+                    .map(|sql| (sql, body.clone()))
+                    .collect(),
+            )
+            .await?;
         }
         if schema_version < super::subtitle_translation_schema::SQLITE_FINISH_SCHEMA {
             // A read-only backup predates the SQLite migration that ended legacy
@@ -3652,25 +3823,25 @@ fn open_validated_source(
     {
         // The private native v158 has the published v157 proofs, the version-1
         // history sweep and no later-run indexes: project it as v157.
-        super::subtitle_translation_schema::verify_sqlite(&source)?;
+        super::subtitle_translation_schema::verify_sqlite_at(&source, schema_version)?;
         schema_version - 1
     } else if schema_version == super::PRE_PROMOTION_NATIVE_WITH_LATER_RUN_VERSION
         && super::SqliteStore::is_native_preview_v160(&source)?
     {
         // The private native v160 has the published v159 indexes and no
         // command dispatch catalogue: project it as v159.
-        super::subtitle_translation_schema::verify_sqlite(&source)?;
+        super::subtitle_translation_schema::verify_sqlite_at(&source, schema_version)?;
         schema_version - 1
     } else if schema_version == super::PRE_PROMOTION_NATIVE_WITH_DISPATCH_VERSION
         && super::SqliteStore::is_native_preview_v161(&source)?
     {
         // The private native v161 has the published v160 dispatch catalogue
         // and no DVR airing page index: project it as v160.
-        super::subtitle_translation_schema::verify_sqlite(&source)?;
+        super::subtitle_translation_schema::verify_sqlite_at(&source, schema_version)?;
         schema_version - 1
     } else {
         if schema_version >= provisional_version {
-            super::subtitle_translation_schema::verify_sqlite(&source)?;
+            super::subtitle_translation_schema::verify_sqlite_at(&source, schema_version)?;
         }
         schema_version
     };
@@ -4171,7 +4342,18 @@ fn value_projection(table: TablePlan, schema_version: i64, qualify: bool) -> Str
         .columns
         .iter()
         .map(|column| {
-            if table.name == "watch_state" && *column == "manual_origin" {
+            if let Some(projection) = super::watch_signal::import_projection(
+                table.name,
+                column,
+                schema_version,
+                qualify,
+            ) {
+                projection.to_owned()
+            } else if let Some(projection) =
+                super::binge::import_projection(table.name, column, schema_version)
+            {
+                projection.to_owned()
+            } else if table.name == "watch_state" && *column == "manual_origin" {
                 // Origin is mutation context, never restored authority. Replaying
                 // it could advance an otherwise fenced binding during import.
                 "NULL".to_owned()
@@ -4187,6 +4369,13 @@ fn value_projection(table: TablePlan, schema_version: i64, qualify: bool) -> Str
                 && *column == "promoted_sha256"
                 && schema_version < super::subtitle_translation_schema::SQLITE_PROVISIONAL_SCHEMA
             {
+                "NULL".to_owned()
+            } else if table.name == "subtitle_translation_segments"
+                && (*column == "unproved_node" || *column == "unproved_boot")
+                && schema_version < super::subtitle_translation_schema::SQLITE_UNCONFIRMED_SCHEMA
+            {
+                // Every core before the unconfirmed binding was published
+                // under a complete hash.
                 "NULL".to_owned()
             } else if table.name == "watch_state" && *column == "manual_revision" && schema_version < 101 {
                 "0".to_owned()

@@ -63,6 +63,7 @@
     "player/surface.js",
     "player/projection-chrome.js",
     "player/transport.js",
+    "player/scrub-preview.js",
     "player/autoplay-next.js",
     "player/menus.js",
     "player/audio-sync.js",
@@ -120,6 +121,10 @@
     "pages/activity-starts.js",
     "curator-login.js",
     "pages/curation.js",
+    "pages/binge-model.js",
+    "pages/binge.js",
+    "player/up-next.js",
+    "pages/device-sign-in.js",
     "router.js"
   ]
 }

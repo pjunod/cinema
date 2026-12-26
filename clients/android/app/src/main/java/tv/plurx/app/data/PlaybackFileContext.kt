@@ -53,7 +53,7 @@ class PlaybackFileContext private constructor(
     fun path(resource: String, query: Map<String, String> = emptyMap()): String {
         requireCurrent()
         require(resource == "subs/stored.vtt" && reference == null && query.keys == setOf("track_id") ||
-            Regex("(decision|hls/sessions|direct|stream\\.mp4|subs/[0-9]{1,6}(\\.vtt|/overlay\\.json|/overlay/[0-9a-f]{64}/objects/[0-9a-f]{64}\\.png)?|chapters/[0-9]{1,6}/thumb|captions(/[0-9a-f]{64}/(manifest|segments/[0-9a-f]{64}))?)").matches(resource))
+            Regex("(decision|hls/sessions|direct|stream\\.mp4|subs/[0-9]{1,6}(\\.vtt|/overlay\\.json|/overlay/[0-9a-f]{64}/objects/[0-9a-f]{64}\\.png)?|chapters/[0-9]{1,6}/thumb|scrub-previews(/[0-9a-f]{16}/[0-9]{1,4})?|captions(/[0-9a-f]{64}/(manifest|segments/[0-9a-f]{64}))?)").matches(resource))
         // A Shared track or chapter index is the Source wire grammar: canonical
         // decimal 0..4095, the bound B and every Source enforce. Local keeps its own.
         if (resource == "captions" || resource.startsWith("captions/")) require(reference != null)
@@ -172,12 +172,12 @@ class PlaybackFileContext private constructor(
                 require(valid)
             }
         }
-        private val sharedSuffix = Regex("decision|hls/sessions|direct|stream\\.mp4|subs/(0|[1-9][0-9]{0,3})(\\.vtt|/overlay\\.json|/overlay/[0-9a-f]{64}/objects/[0-9a-f]{64}\\.png)?|chapters/(0|[1-9][0-9]{0,3})/thumb")
+        private val sharedSuffix = Regex("decision|hls/sessions|direct|stream\\.mp4|subs/(0|[1-9][0-9]{0,3})(\\.vtt|/overlay\\.json|/overlay/[0-9a-f]{64}/objects/[0-9a-f]{64}\\.png)?|chapters/(0|[1-9][0-9]{0,3})/thumb|scrub-previews(/[0-9a-f]{16}/(0|[1-9][0-9]{0,3}))?")
         /** The closed Shared file-suffix grammar, as B and every Source parse it. */
         internal fun sharedFileSuffix(resource: String): Boolean {
             if (resource == "captions" || resource.matches(Regex("captions/[0-9a-f]{64}/(manifest|segments/[0-9a-f]{64})"))) return true
             val match = sharedSuffix.matchEntire(resource) ?: return false
-            return listOf(1, 3).all { group -> match.groupValues[group].let { it.isEmpty() || it.toInt() <= 4095 } }
+            return listOf(1, 3, 5).all { group -> match.groupValues[group].let { it.isEmpty() || it.toInt() <= 4095 } }
         }
         fun canonicalId(value: String): Boolean = value.toLongOrNull()?.let { it >= 0 && it.toString() == value } == true
         fun canonicalUuid(value: String): Boolean = runCatching { UUID.fromString(value).toString() == value }.getOrDefault(false)

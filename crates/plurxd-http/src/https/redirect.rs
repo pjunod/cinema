@@ -16,21 +16,7 @@ pub(crate) fn port(
     active: Option<u16>,
     published: Result<String, VarError>,
 ) -> anyhow::Result<Option<u16>> {
-    let Some(active) = active else {
-        return Ok(None);
-    };
-    let port = match published {
-        Err(VarError::NotPresent) => active,
-        Ok(value) => value
-            .parse::<u16>()
-            .ok()
-            .filter(|port| *port != 0)
-            .ok_or_else(|| {
-                anyhow::anyhow!("PLURX_HTTPS_REDIRECT_PORT must be a port between 1 and 65535")
-            })?,
-        Err(VarError::NotUnicode(_)) => anyhow::bail!("PLURX_HTTPS_REDIRECT_PORT must be UTF-8"),
-    };
-    Ok(Some(port))
+    Ok(plurx_core::config::https::visible_port(active, published)?)
 }
 
 pub(crate) fn router(app: Router, port: Option<u16>) -> Router {

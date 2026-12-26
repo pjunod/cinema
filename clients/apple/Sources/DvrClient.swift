@@ -453,7 +453,7 @@ final class DvrAPI: @unchecked Sendable {
         self.origin = origin
         self.token = token
         let captured = Session.shared.readAfterAuthorization
-        receiptAuthorization = captured.origin == origin && captured.token == token ? captured : nil
+        receiptAuthorization = Session.shared.isSameServer(origin) && captured.token == token ? captured : nil
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 15
         configuration.timeoutIntervalForResource = 15
@@ -479,7 +479,7 @@ final class DvrAPI: @unchecked Sendable {
         request.httpBody = body
         if let timeout { request.timeoutInterval = timeout }
         if body != nil { request.setValue("application/json", forHTTPHeaderField: "Content-Type") }
-        if let token { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        if let token, Session.shared.mayReceive(token, at: base) { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
         if let receiptAuthorization { ReadAfterHTTP.bind(receiptAuthorization, to: &request) }
         let (data, response) = try await ReadAfterHTTP.shared.data(for: request, using: control, refuseRedirects: true)
         guard let response = response as? HTTPURLResponse else { throw DvrFailure(code: "dvr_unavailable") }

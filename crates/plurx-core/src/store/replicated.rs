@@ -166,7 +166,8 @@ pub const SQLITE_TRANSACTION_SITES: &[SqliteTransactionSite] = &[
         mechanism: TransactionMechanism::RusqliteTransaction,
         shape: TransactionShape::BatchWrite,
     },
-    // Memberships and rejections move before the merged tag goes.
+    // Rows are rewritten, and memberships and rejections move, before the
+    // merged tag goes.
     SqliteTransactionSite {
         module: "curation.rs",
         method: "merge_tags",
@@ -178,6 +179,14 @@ pub const SQLITE_TRANSACTION_SITES: &[SqliteTransactionSite] = &[
     SqliteTransactionSite {
         module: "curation.rs",
         method: "set_tag_members",
+        is_async: true,
+        mechanism: TransactionMechanism::RusqliteTransaction,
+        shape: TransactionShape::BatchWrite,
+    },
+    // One title's checklist comes off and goes on in one boundary.
+    SqliteTransactionSite {
+        module: "curation.rs",
+        method: "set_item_tags",
         is_async: true,
         mechanism: TransactionMechanism::RusqliteTransaction,
         shape: TransactionShape::BatchWrite,
@@ -296,6 +305,26 @@ pub const SQLITE_TRANSACTION_SITES: &[SqliteTransactionSite] = &[
     SqliteTransactionSite {
         module: "playback_handoffs.rs",
         method: "redeem_playback_handoff",
+        is_async: true,
+        mechanism: TransactionMechanism::RusqliteTransaction,
+        shape: TransactionShape::BatchWrite,
+    },
+    // Device sign-in start: the request, and its opt-in to the nearby prompt
+    // when it has one. The replicated twin sends the same statements as one
+    // transaction.
+    SqliteTransactionSite {
+        module: "device_sign_ins.rs",
+        method: "create_device_sign_in",
+        is_async: true,
+        mechanism: TransactionMechanism::RusqliteTransaction,
+        shape: TransactionShape::BatchWrite,
+    },
+    // Device sign-in redemption: the login token and the request it spends,
+    // tied by the new token's digest. The replicated twin sends the same two
+    // statements as one transaction.
+    SqliteTransactionSite {
+        module: "device_sign_ins.rs",
+        method: "redeem_device_sign_in",
         is_async: true,
         mechanism: TransactionMechanism::RusqliteTransaction,
         shape: TransactionShape::BatchWrite,
@@ -1116,6 +1145,13 @@ pub const SQLITE_TRANSACTION_SITES: &[SqliteTransactionSite] = &[
         // retiring its predecessor. The final row count is returned after commit.
         shape: TransactionShape::BatchWrite,
     },
+    SqliteTransactionSite {
+        module: "fragment_index_cluster.rs",
+        method: "retire_stranded_subtitle_requests",
+        is_async: true,
+        mechanism: TransactionMechanism::RusqliteTransaction,
+        shape: TransactionShape::BatchWrite,
+    },
 ];
 
 /// hiqlite 0.14.0 `store/state_machine/sqlite/state_machine.rs:401-510`
@@ -1428,6 +1464,10 @@ mod tests {
             include_str!("sqlite/playback_handoffs.rs"),
         ),
         (
+            "device_sign_ins.rs",
+            include_str!("sqlite/device_sign_ins.rs"),
+        ),
+        (
             "background_jobs.rs",
             include_str!("sqlite/background_jobs.rs"),
         ),
@@ -1707,12 +1747,17 @@ mod tests {
         // Playback handoff redemption adds one fixed claim/mint batch.
         // Node removal retires the removed node's analysis requests and their
         // attempts in one batch (`retire_analysis_requests_for_node`).
-        // Curation adds three: tag merge, bulk membership, suggestion rejections.
+        // Curation adds four: tag merge, bulk membership, one title's checklist,
+        // suggestion rejections.
         // Adaptive resources add three: the attempt authority's read snapshot
         // and statement batch, and the guarded resource-capacity update.
         // Enhancement admin priority adds one atomic catalogue check and install.
         // Native Source startup checks the layout before publishing authority.
-        assert_eq!(methods.len(), 125);
+        // Retiring stranded subtitle requests bumps the repair epoch and
+        // cancels the rows in one batch (`retire_stranded_subtitle_requests`).
+        // Device sign-in redemption adds one fixed mint/spend batch, and the
+        // start one for the request with its nearby-prompt opt-in.
+        assert_eq!(methods.len(), 129);
     }
 
     mod source_inventory {

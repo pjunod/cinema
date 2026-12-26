@@ -145,7 +145,7 @@ function marqueeChrome(active,inner){
       </div>
     </aside>
     <header class="mq-top">
-      <div class="mq-top-lead"><a class="mq-brand mq-top-brand" href="#/"><span class="mq-dot" aria-hidden="true"></span><span class="mq-word">${APP_NAME}</span></a></div>
+      <div class="mq-top-lead"><a class="mq-brand mq-top-brand" href="#/"><span class="mq-dot" aria-hidden="true"></span><span class="mq-word">${APP_NAME}</span></a></div>${nodeLabelHtml()}
       <nav class="mq-tabs" id="marquee-tabs" aria-label="Main">${marqueeTabsHtml()}</nav>
       ${headerSearchHtml(MARQUEE_SEARCH_PLACEHOLDER)}
       <div class="mq-ctl">${settings}
@@ -284,7 +284,7 @@ function marqueePlaybackMethod(player){
   const reason=Array.isArray(player.reasons)&&player.reasons.length?String(player.reasons[0]):"";
   if(player.method==="direct_play")return {label:"Direct Play",tone:"ok",icon:"✓",reason:""};
   if(player.method==="remux")return {label:"Direct Stream",tone:"info",icon:"⇄",reason:""};
-  if(player.method==="transcode")return {label:"Transcode",tone:"warn",icon:"⚠",reason};
+  if(player.method==="transcode")return {label:"Transcode",tone:"info",icon:"ⓘ",reason};
   return null;
 }
 function marqueePlayerFacts(){

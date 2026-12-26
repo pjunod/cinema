@@ -704,6 +704,16 @@ impl DeviceCaps {
             .is_some_and(|entries| entries.iter().any(|entry| entry == "hev1"))
     }
 
+    /// Whether this client plays newly encoded HEVC over HLS: fMP4 segments
+    /// with an `hvc1` sample entry. Processed HDR output needs it.
+    pub fn accepts_hvc1_fmp4_hls(&self) -> bool {
+        self.hls_hevc_sample_entries
+            .as_ref()
+            .is_some_and(|entries| entries.iter().any(|entry| entry == "hvc1"))
+            && self.containers.iter().any(|container| container == "mp4")
+            && self.transports.iter().any(|transport| transport == "hls")
+    }
+
     /// True when this document claims nothing at all — the shape a client
     /// that sent only a named profile produces, which must keep taking the
     /// named-profile path rather than being read as "decodes nothing".
@@ -865,6 +875,30 @@ impl DeviceCaps {
             let codec = sink.codec.trim().to_ascii_lowercase();
             if evidence.objects && !matches!(codec.as_str(), "truehd" | "eac3" | "dts") {
                 return Err("audio_sinks objects require a codec that carries object audio");
+            }
+            if !evidence.lossless_encode_layouts.is_empty()
+                && !(matches!(codec.as_str(), "flac" | "alac")
+                    && (evidence.decode || evidence.offload))
+            {
+                return Err(
+                    "audio_sinks lossless_encode_layouts requires a decoded flac or alac sink",
+                );
+            }
+            if !evidence.lossless_encode_layouts.names().all(|layout| {
+                super::audio::LosslessLayouts::channels(layout)
+                    .is_some_and(|channels| super::audio::lossless_layout(&codec, channels, layout))
+            }) {
+                return Err("audio_sinks lossless_encode_layouts names a layout the codec is not written at");
+            }
+            if !evidence.object_render_layouts.is_empty()
+                && !(codec == super::audio::OBJECT_RENDER_CODEC
+                    && evidence.decode
+                    && evidence.decode_max_channels.unwrap_or(sink.max_channels)
+                        >= super::audio::OBJECT_RENDER_CHANNELS)
+            {
+                return Err(
+                    "audio_sinks object_render_layouts requires a pcm_s24le sink that decodes 12 channels",
+                );
             }
         }
         Ok(())
@@ -1394,6 +1428,29 @@ impl LearnedLimit {
 #[cfg(test)]
 mod display_geometry_tests {
     use super::*;
+
+    /// A decoder that trades size for cadence sends one entry per rectangle
+    /// (Android: 3840x2160 at 30 beside 1920x1080 at 60, same profile). The
+    /// entries are read as a union: 1080p at the broadcast cadence fits the
+    /// second, and neither admits 2160p60.
+    #[test]
+    fn same_profile_entries_for_two_rectangles_are_read_as_a_union() {
+        let caps: DeviceCaps = serde_json::from_value(serde_json::json!({
+            "v": 2,
+            "video": [
+                {"codec":"h264","profiles":["high"],"present":["sdr"],"max_width":3840,"max_height":2160,"max_frame_rate":{"numerator":30,"denominator":1}},
+                {"codec":"h264","profiles":["high"],"present":["sdr"],"max_width":1920,"max_height":1080,"max_frame_rate":{"numerator":60,"denominator":1}}
+            ]
+        }))
+        .expect("two-rectangle capabilities");
+        let admits = |size, rate| caps.admits_h264_sdr_output("high", size, Some(rate), None);
+        assert!(admits((1920, 1080), (60000, 1001)));
+        assert!(admits((1920, 1080), (60, 1)));
+        assert!(admits((3840, 2160), (30, 1)));
+        assert!(admits((3840, 2160), (24000, 1001)));
+        assert!(!admits((3840, 2160), (60000, 1001)));
+        assert!(!admits((2560, 1440), (60, 1)));
+    }
 
     #[test]
     fn decoder_geometry_limits_remain_per_profile_and_missing_claims_unknown() {

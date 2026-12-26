@@ -21,6 +21,7 @@ internal data class DiagnosticEvent(val run_id: String, val sequence: String, va
         require(utc.length == 20 && Instant.parse(utc).toString() == utc && elapsed_ms in 0..604800000)
         require(domain in DiagnosticFields.domains && kind in DiagnosticFields.kinds && facts.size <= 16)
         require(facts.all { (key, value) -> value is JsonPrimitive && DiagnosticFields.allowed(key, value) })
+        require("code" !in facts || DiagnosticFields.mayCarryCode(domain, kind, facts))
     }.isSuccess
 }
 
@@ -38,11 +39,15 @@ internal object DiagnosticFields {
         "mode" to setOf("unknown","direct","remux","transcode"), "failure" to failures, "reason" to failures,
         "action" to setOf("play","pause","stop","seek","audio","subtitle","quality","navigate","report","reproduce","cancel","check"),
         "state" to setOf("unknown","starting","playing","paused","waiting","stalled","recovered","failed","stopped","foreground","background","interrupted","clean_shutdown"),
-        "route" to setOf("auth","browse","playback","settings","diagnostics","support","other"),
-        "method" to setOf("GET","POST","PUT","DELETE","HEAD"), "phase" to setOf("dns","connect","tls","auth","readiness","delivery","unavailable")
+        "route" to setOf("auth","browse","playback","live_tv","settings","diagnostics","support","other"),
+        "method" to setOf("GET","POST","PUT","DELETE","HEAD"), "code" to DiagnosticCodes.codes + DiagnosticCodes.reserved, "phase" to setOf("dns","connect","tls","auth","readiness","delivery","unavailable")
     )
     private val correlation = Regex("s-[a-f0-9]{64}")
     private val node = Regex("node-[1-8]")
+    /** A code is what a server answered a refused request with; on any other
+     * event it would name nothing. */
+    fun mayCarryCode(domain: String, kind: String, facts: Map<String, JsonElement>): Boolean =
+        domain == "network" && kind == "request" && ((facts["status"] as? JsonPrimitive)?.longOrNull ?: 0) >= 400
     fun allowed(key: String, value: JsonPrimitive): Boolean {
         if (value.isString) return when (key) {
             in counters -> DiagnosticWire.decimal(value.content)
@@ -119,8 +124,9 @@ internal class DiagnosticRecorder(
         if (!lock.tryLock()) { contention.updateAndGet { if (it == Long.MAX_VALUE) it else it + 1 }; return false }
         try {
             if (!history() && reproduction == null || auth != null && auth != generation || sequence == ULong.MAX_VALUE) return false
+            val kept = facts.filter { (key, value) -> DiagnosticFields.allowed(key, value) }
             val event = DiagnosticEvent(run, (++sequence).toString(), DiagnosticFields.utc(), (monotonic() - started).coerceIn(0,604800000), domain, kind,
-                JsonObject(facts.filter { (key, value) -> DiagnosticFields.allowed(key, value) }))
+                JsonObject(if (DiagnosticFields.mayCarryCode(domain, kind, kept)) kept else kept - "code"))
             append(event)
             if (reproduction != null) {
                 val row = Row(event, DiagnosticJson.encodeToString(DiagnosticEvent.serializer(), event).toByteArray().size + 1)

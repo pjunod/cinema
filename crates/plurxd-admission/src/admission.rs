@@ -160,6 +160,10 @@ struct PermitState {
     software_companion_permits: usize,
     /// The companion share of `software_background_used`.
     software_companion_used: usize,
+    /// Hardware sessions held by speech inference, which gives way to any
+    /// other holder and so is not counted in the used figures; see
+    /// [`YieldingHwSlot`]. Each is that holder's request to stop.
+    yielding: Vec<Arc<std::sync::atomic::AtomicBool>>,
     /// Threads granted over budget as foreground-helper headroom; counted in
     /// `software_live_used` too. See [`SwPool::take_helper_headroom`].
     software_helper_headroom: usize,
@@ -170,6 +174,10 @@ struct PermitState {
     /// The current disposable read's yield request. Its original permit still
     /// owns the capacity; waiting starts hold only a weak reference here.
     disposable_background: Weak<DisposableBackground>,
+    /// When a stream was last refused capacity while a companion held some.
+    /// Not every stream queues, and one that asks once and goes away would
+    /// otherwise never be noticed by the companion in its way.
+    refused_beside_companion: Option<std::time::Instant>,
     /// Capacity a predecessor handed to its own viewer's prepared successor.
     /// Created before the predecessor's permit is released, so between that
     /// reap and the successor's retry no other start can take it; only the
@@ -225,8 +233,30 @@ impl PermitState {
         }
     }
 
+    /// Whether one more yielding session may be taken, a playback trial aside.
+    fn yielding_fits(&self, max: usize) -> bool {
+        !self.family_blocked(None)
+            && self.live_waiting == 0
+            && !self.background_active()
+            && self.hardware_used() + self.yielding.len() < max
+    }
+
     fn live_active(&self) -> bool {
-        self.hardware_live > 0 || self.software_live_permits > 0
+        self.hardware_live > 0 || self.software_live_permits > 0 || !self.yielding.is_empty()
+    }
+
+    /// Ask yielding holders to stop once ordinary holders, `more` of them not
+    /// yet counted, and they no longer fit in `max` together.
+    fn displace_yielding_if_over(&self, max: usize, more: usize) {
+        if self.hardware_used() + more + self.yielding.len() > max {
+            for displaced in &self.yielding {
+                displaced.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    fn displace_yielding(&self, max: usize) {
+        self.displace_yielding_if_over(max, 0);
     }
 
     fn background_active(&self) -> bool {
@@ -238,6 +268,20 @@ impl PermitState {
     fn preempting_background_active(&self) -> bool {
         self.hardware_background > self.hardware_companion
             || self.software_background_permits > self.software_companion_permits
+    }
+
+    /// A successor runs beside a companion on the same terms as a live start,
+    /// and crosses neither a live waiter nor other background work.
+    fn speculative_blocked(&self) -> bool {
+        self.live_waiting > 0 || self.preempting_background_active()
+    }
+
+    fn note_refusal(&mut self, priority: Priority) {
+        if matches!(priority, Priority::Live | Priority::Speculative)
+            && (self.hardware_companion > 0 || self.software_companion_permits > 0)
+        {
+            self.refused_beside_companion = Some(std::time::Instant::now());
+        }
     }
 
     fn take_hardware(&mut self, priority: Priority) {
@@ -350,11 +394,16 @@ pub struct PoolSnapshot {
     pub software_used: usize,
     pub live_waiting: usize,
     pub background_active: bool,
+    /// Background work other than a companion, which a start must wait out.
+    pub preempting_background_active: bool,
     /// Unclaimed handoff reservations (counted in the used figures above).
     pub reservations: usize,
     /// Foreground-helper threads granted over budget (counted in
     /// `software_used`), which is how `software_used` can exceed the budget.
     pub helper_headroom: usize,
+    /// Hardware sessions speech inference holds and gives up on request; not
+    /// counted in `hardware_used`.
+    pub yielding: usize,
 }
 
 /// A held hardware slot. Releases on drop — which is what keeps the count
@@ -395,6 +444,33 @@ impl Drop for HwSlot {
                 }
             }
         }
+    }
+}
+
+/// A hardware session speculative speech inference holds. It bounds how much
+/// speech runs on the GPU and is otherwise invisible: placement and every
+/// other request see the slot as free, and the request that takes it asks the
+/// holder to stop.
+#[derive(Debug)]
+pub struct YieldingHwSlot {
+    permits: Arc<Mutex<PermitState>>,
+    displaced: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl YieldingHwSlot {
+    /// Another holder has taken this session; stop using the GPU.
+    pub fn displaced(&self) -> bool {
+        self.displaced.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for YieldingHwSlot {
+    fn drop(&mut self) {
+        self.permits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .yielding
+            .retain(|held| !Arc::ptr_eq(held, &self.displaced));
     }
 }
 
@@ -478,6 +554,17 @@ impl SwPool {
     /// session is over budget, and refusing all of them would turn the budget
     /// into a ban; one saturating session is the best that box can do.
     fn try_take(&self, budget: usize, weight: usize, priority: Priority) -> Option<SwPermit> {
+        let taken = self.try_take_once(budget, weight, priority);
+        if taken.is_none() {
+            self.permits
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .note_refusal(priority);
+        }
+        taken
+    }
+
+    fn try_take_once(&self, budget: usize, weight: usize, priority: Priority) -> Option<SwPermit> {
         let mut permits = self
             .permits
             .lock()
@@ -497,9 +584,7 @@ impl SwPool {
                 return None;
             }
             Priority::Companion if permits.companion_blocked() => return None,
-            Priority::Speculative if permits.live_waiting > 0 || permits.background_active() => {
-                return None;
-            }
+            Priority::Speculative if permits.speculative_blocked() => return None,
             _ => {}
         }
         let used = permits.software_used();
@@ -1074,6 +1159,50 @@ impl Admissions {
             .hardware_used()
     }
 
+    /// Take a yielding hardware session under the speculative rules: a single
+    /// try, never past a waiting viewer or background ownership.
+    pub fn try_admit_yielding_hardware(&self, max: usize) -> Option<YieldingHwSlot> {
+        let mut permits = self
+            .permits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg(target_os = "linux")]
+        if permits.blocks_playback_trial(false) {
+            return None;
+        }
+        if !permits.yielding_fits(max) {
+            return None;
+        }
+        let displaced = Arc::default();
+        permits.yielding.push(Arc::clone(&displaced));
+        Some(YieldingHwSlot {
+            permits: Arc::clone(&self.permits),
+            displaced,
+        })
+    }
+
+    /// Whether [`Self::try_admit_yielding_hardware`] would take a session now.
+    /// It takes nothing and changes nothing.
+    pub fn yielding_hardware_fits(&self, max: usize) -> bool {
+        let permits = self
+            .permits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg(target_os = "linux")]
+        if permits.playback_trial.is_some() {
+            return false;
+        }
+        permits.yielding_fits(max)
+    }
+
+    pub fn yielding_in_use(&self) -> usize {
+        self.permits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .yielding
+            .len()
+    }
+
     /// Encoder threads currently reserved from the software pool.
     pub fn software_in_use(&self) -> usize {
         self.permits
@@ -1206,6 +1335,22 @@ impl Admissions {
         priority: Priority,
         claim: Option<u64>,
     ) -> Option<Vec<TranscodePermit>> {
+        let admitted =
+            self.admit_bundles_once(hardware_max, software_budget, estimates, priority, claim);
+        if admitted.is_none() {
+            self.note_refusal(priority);
+        }
+        admitted
+    }
+
+    fn admit_bundles_once(
+        &self,
+        hardware_max: usize,
+        software_budget: usize,
+        estimates: &[TranscodeResourceEstimate],
+        priority: Priority,
+        claim: Option<u64>,
+    ) -> Option<Vec<TranscodePermit>> {
         if estimates.is_empty() || estimates.len() > 3 {
             return None;
         }
@@ -1247,7 +1392,8 @@ impl Admissions {
             }
             Priority::Companion if permits.companion_blocked() => return None,
             Priority::Speculative
-                if (permits.live_waiting > 0 && claim.is_none()) || permits.background_active() =>
+                if (permits.live_waiting > 0 && claim.is_none())
+                    || permits.preempting_background_active() =>
             {
                 return None;
             }
@@ -1279,6 +1425,7 @@ impl Admissions {
         for estimate in estimates {
             if estimate.hardware_slot {
                 permits.take_hardware(priority);
+                permits.displace_yielding(hardware_max);
             }
             if estimate.cpu_threads > 0 {
                 permits.take_software(priority, estimate.cpu_threads);
@@ -1319,6 +1466,22 @@ impl Admissions {
         retained: &[Option<RetainedTranscodePermit<'_>>],
         priority: Priority,
     ) -> Option<(u64, Vec<TranscodePermit>)> {
+        let admitted =
+            self.admit_family_once(hardware_max, software_budget, estimates, retained, priority);
+        if admitted.is_none() {
+            self.note_refusal(priority);
+        }
+        admitted
+    }
+
+    fn admit_family_once(
+        &self,
+        hardware_max: usize,
+        software_budget: usize,
+        estimates: &[TranscodeResourceEstimate],
+        retained: &[Option<RetainedTranscodePermit<'_>>],
+        priority: Priority,
+    ) -> Option<(u64, Vec<TranscodePermit>)> {
         if estimates.is_empty()
             || estimates.len() != retained.len()
             || estimates
@@ -1344,12 +1507,8 @@ impl Admissions {
             return None;
         }
         permits.prune();
-        // A live family fits beside companion work; see `Priority::Companion`.
-        if if priority == Priority::Live {
-            permits.preempting_background_active()
-        } else {
-            permits.background_active()
-        } {
+        // A family fits beside companion work; see `Priority::Companion`.
+        if permits.preempting_background_active() {
             return None;
         }
         let mut family_id = None;
@@ -1488,6 +1647,10 @@ impl Admissions {
             if let Some(software) = existing.software {
                 software.family.store(id, Ordering::Release);
             }
+        }
+        if missing_hardware > 0 {
+            // Every check has passed and the grants below cannot fail.
+            permits.displace_yielding_if_over(hardware_max, missing_hardware);
         }
         let mut admitted = Vec::new();
         for (estimate, existing) in estimates.iter().zip(retained) {
@@ -1631,6 +1794,23 @@ impl Admissions {
             .background_active()
     }
 
+    /// Whether a stream was refused capacity within `window` while companion
+    /// work held some. Work nobody waits for leaves on it and stays away.
+    pub fn refused_beside_companion_within(&self, window: std::time::Duration) -> bool {
+        self.permits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .refused_beside_companion
+            .is_some_and(|at| at.elapsed() < window)
+    }
+
+    fn note_refusal(&self, priority: Priority) {
+        self.permits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .note_refusal(priority);
+    }
+
     /// Does background work hold a permit a live start would have to wait
     /// out? Companion work does not count: it runs beside a live start that
     /// fits and yields to one that waits.
@@ -1687,8 +1867,10 @@ impl Admissions {
             software_used: permits.software_used(),
             live_waiting: permits.live_waiting,
             background_active: permits.background_active(),
+            preempting_background_active: permits.preempting_background_active(),
             reservations: permits.live_reservations(None).count(),
             helper_headroom: permits.software_helper_headroom,
+            yielding: permits.yielding.len(),
         }
     }
 
@@ -1707,14 +1889,18 @@ impl Admissions {
         wanted: &TranscodeResourceEstimate,
         released: &TranscodeResourceEstimate,
     ) -> bool {
-        let permits = self
+        let mut permits = self
             .permits
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if permits.live_waiting > 0 || permits.background_active() {
+        if permits.speculative_blocked() {
             return false;
         }
-        fits_after_release(&permits, hardware_max, software_budget, wanted, released)
+        let fits = fits_after_release(&permits, hardware_max, software_budget, wanted, released);
+        if !fits {
+            permits.note_refusal(Priority::Speculative);
+        }
+        fits
     }
 
     /// Would a queued live start for `wanted` be granted if a permit sized
@@ -1767,6 +1953,7 @@ impl Admissions {
             return None;
         }
         permits.hardware_live += 1;
+        permits.displace_yielding(max);
         drop(permits);
         Some(HwSlot {
             permits: Arc::clone(&self.permits),
@@ -1796,6 +1983,14 @@ impl Admissions {
     /// live permit remains. Live callers wait while background owns either
     /// pool, even if this hardware counter has numerical headroom.
     pub fn try_acquire(&self, max: usize, priority: Priority) -> Option<HwSlot> {
+        let slot = self.acquire_once(max, priority);
+        if slot.is_none() {
+            self.note_refusal(priority);
+        }
+        slot
+    }
+
+    fn acquire_once(&self, max: usize, priority: Priority) -> Option<HwSlot> {
         let mut permits = self
             .permits
             .lock()
@@ -1813,15 +2008,14 @@ impl Admissions {
                 return None;
             }
             Priority::Companion if permits.companion_blocked() => return None,
-            Priority::Speculative if permits.live_waiting > 0 || permits.background_active() => {
-                return None;
-            }
+            Priority::Speculative if permits.speculative_blocked() => return None,
             _ => {}
         }
         if permits.hardware_used() >= max {
             return None;
         }
         permits.take_hardware(priority);
+        permits.displace_yielding(max);
         drop(permits);
         Some(HwSlot {
             permits: Arc::clone(&self.permits),
@@ -2855,8 +3049,10 @@ mod tests {
                 software_used: 0,
                 live_waiting: 0,
                 background_active: false,
+                preempting_background_active: false,
                 reservations: 0,
                 helper_headroom: 0,
+                yielding: 0,
             }
         );
     }
@@ -3469,6 +3665,27 @@ mod tests {
         assert!(a.try_acquire(2, Priority::Background).is_some());
     }
 
+    /// Any request that needs the session takes it from speech, not only a
+    /// viewer's; and asking whether speech would get one takes nothing.
+    #[test]
+    fn a_speculative_hardware_request_displaces_a_yielding_session() {
+        let a = Admissions::new();
+        assert!(a.yielding_hardware_fits(1));
+        assert_eq!(a.snapshot().yielding, 0, "asking takes nothing");
+        let speech = a.try_admit_yielding_hardware(1).expect("idle session");
+        assert_eq!((a.snapshot().yielding, a.snapshot().hardware_used), (1, 0));
+        assert!(!a.yielding_hardware_fits(1));
+        assert!(!speech.displaced());
+        let other = a
+            .try_acquire(1, Priority::Speculative)
+            .expect("the yielding session does not hold the slot");
+        assert!(speech.displaced());
+        drop(speech);
+        assert!(!a.yielding_hardware_fits(1), "the slot is now ordinary");
+        drop(other);
+        assert!(a.yielding_hardware_fits(1));
+    }
+
     /// Software is the same priority boundary, not a fallback loophole. A
     /// background x264 process must terminate before a live x264 process can
     /// start even when both weights fit the configured pool.
@@ -3557,6 +3774,55 @@ mod tests {
             "preparation may try again after foreground demand settles",
         );
         drop(live);
+    }
+
+    #[test]
+    fn a_successor_runs_beside_a_companion_and_a_refused_stream_is_remembered() {
+        let window = std::time::Duration::from_secs(60);
+        let admissions = Admissions::new();
+        let threads = |cpu_threads| TranscodeResourceEstimate {
+            hardware_slot: false,
+            cpu_threads,
+            decoder_threads: None,
+        };
+        // Refused with no companion about: nobody has to leave.
+        let full = admissions.try_admit_software(4, 4, Priority::Live);
+        assert!(admissions
+            .try_admit_bundle(0, 4, &threads(1), Priority::Live)
+            .is_none());
+        assert!(!admissions.refused_beside_companion_within(window));
+        drop(full);
+        let companion = admissions
+            .try_admit_bundle(0, 4, &threads(1), Priority::Companion)
+            .expect("spare capacity");
+        let successor = admissions.try_admit_bundle(0, 4, &threads(3), Priority::Speculative);
+        assert!(successor.is_some(), "it fits beside the companion");
+        assert!(admissions.speculative_fits_after_release(0, 4, &threads(3), &threads(3)));
+        assert!(!admissions.refused_beside_companion_within(window));
+        drop(successor);
+        for priority in [Priority::Live, Priority::Speculative] {
+            admissions
+                .permits
+                .lock()
+                .expect("permits")
+                .refused_beside_companion = None;
+            assert!(admissions
+                .try_admit_bundle(0, 4, &threads(4), priority)
+                .is_none());
+            assert!(
+                admissions.refused_beside_companion_within(window),
+                "asked once and gone, {priority:?}"
+            );
+        }
+        drop(companion);
+        let background = admissions.try_admit_software(4, 1, Priority::Background);
+        assert!(
+            admissions
+                .try_admit_bundle(0, 4, &threads(1), Priority::Speculative)
+                .is_none(),
+            "other background work still goes first"
+        );
+        drop(background);
     }
 
     /// The preemption protocol, both halves. A queuing live start is the signal
