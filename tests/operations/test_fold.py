@@ -222,6 +222,129 @@ class PaperworkFoldCase(unittest.TestCase):
         crossed = self.PAPERWORK.check_folded_pages("main", ["tests/client-fixes.toml"], "fix: x")
         self.assertTrue(crossed.ok, crossed.detail)
 
+    def synced_effort(self):
+        """A task branch that merged main's fold into an effort that forked before it.
+
+        Returns (repo, git); the checkout is the task branch, `effort` its base.
+        """
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        repo = Path(temporary.name)
+
+        def git(*arguments):
+            return subprocess.run(["git", *arguments], cwd=repo, check=True,
+                                  capture_output=True, text=True).stdout.strip()
+
+        git("init", "-q", "-b", "main")
+        git("config", "user.name", "Fold sync test")
+        git("config", "user.email", "fold@example.invalid")
+        git("config", "commit.gpgsign", "false")
+        git("config", "core.hooksPath", "/dev/null")
+        for folder in (FOLD.STATUS_DIR, FOLD.CLIENT_FIXES_DIR, "scripts"):
+            (repo / folder).mkdir(parents=True)
+        shutil.copy(ROOT / "scripts/fold", repo / "scripts/fold")
+        (repo / FOLD.CLIENT_FIXES).write_text('version = 1\n[[fixes]]\nsha = "a"\n', encoding="utf-8")
+        (repo / FOLD.STATUS_PAGE).write_text(FOLD.render_status(repo), encoding="utf-8")
+        git("add", ".")
+        git("commit", "-qm", "shared")
+        git("switch", "-qc", "effort")
+        (repo / "effort.txt").write_text("effort work", encoding="utf-8")
+        git("add", ".")
+        git("commit", "-qm", "effort work")
+        git("switch", "-q", "main")
+        (repo / FOLD.STATUS_DIR / "2026-12-01-new.md").write_text(
+            "- **2026-12-01 · New:** x.\n", encoding="utf-8")
+        (repo / FOLD.CLIENT_FIXES_DIR / "b.toml").write_text('[[fixes]]\nsha = "b"\n', encoding="utf-8")
+        pages, removed = FOLD.changes(repo, everything=True)
+        for page, text in pages.items():
+            (repo / page).write_text(text, encoding="utf-8")
+        for path in removed:
+            (repo / path).unlink()
+        git("add", "-A")
+        git("commit", "-qm", "main folds")
+        git("update-ref", "refs/remotes/origin/main", "main")
+        git("switch", "-qc", "sync", "effort")
+        git("merge", "-q", "--no-edit", "main")
+        self.addCleanup(setattr, self.PAPERWORK, "ROOT", self.PAPERWORK.ROOT)
+        self.PAPERWORK.ROOT = repo
+        return repo, git
+
+    def judge(self, base="effort"):
+        return self.PAPERWORK.check_folded_pages(base, self.PAPERWORK.changed_paths(base), "chore: x")
+
+    def test_a_sync_of_main_into_an_effort_may_carry_mains_folds(self):
+        self.synced_effort()
+        self.assertLessEqual({FOLD.STATUS_PAGE, FOLD.CLIENT_FIXES},
+                             set(self.PAPERWORK.changed_paths("effort")))
+        synced = self.judge()
+        self.assertTrue(synced.ok, synced.detail)
+
+    def test_a_sync_may_carry_a_page_the_effort_never_had(self):
+        repo, git = self.synced_effort()
+        git("switch", "-q", "effort")
+        git("rm", "-q", FOLD.STATUS_PAGE)
+        git("commit", "-qm", "predates the page")
+        # Main's page lags its folder between folds, so it is not the fold here.
+        git("switch", "-q", "main")
+        (repo / FOLD.STATUS_DIR / "2026-12-02-later.md").write_text(
+            "- **2026-12-02 · Later:** x.\n", encoding="utf-8")
+        git("add", ".")
+        git("commit", "-qm", "an entry not folded yet")
+        git("update-ref", "refs/remotes/origin/main", "main")
+        git("switch", "-qC", "sync", "effort")
+        git("merge", "-q", "--no-commit", "-s", "ours", "main")
+        git("checkout", "main", "--", "docs", "tests")
+        git("commit", "-qm", "sync")
+        synced = self.judge()
+        self.assertTrue(synced.ok, synced.detail)
+
+    def test_a_hand_edit_on_top_of_a_sync_is_refused(self):
+        repo, git = self.synced_effort()
+        ledger, page = repo / FOLD.CLIENT_FIXES, repo / FOLD.STATUS_PAGE
+        merged = ledger.read_text(encoding="utf-8")
+        ledger.write_text(merged + '[[fixes]]\nsha = "hand"\n', encoding="utf-8")
+        page.write_text(page.read_text(encoding="utf-8") + "\nBy hand.\n", encoding="utf-8")
+        for state in ("uncommitted", "committed", "amended into the merge"):
+            with self.subTest(state):
+                if state == "committed":
+                    git("commit", "-qam", "by hand")
+                elif state != "uncommitted":
+                    git("reset", "-q", "--soft", "HEAD~1")
+                    git("commit", "-q", "--amend", "--no-edit")
+                refused = self.judge()
+                self.assertFalse(refused.ok)
+                self.assertIn("gained 2 [[fixes]] rows", refused.detail)
+                self.assertIn("generated from docs/status/", refused.detail)
+        # A hand row in place of one main folded leaves main's row count, not main's page.
+        ledger.write_text(merged.replace('"b"', '"hand"'), encoding="utf-8")
+        self.assertIn("gained 1 [[fixes]] row", self.judge().detail)
+        # So does a sync that dropped main's fold and kept a hand row instead.
+        git("reset", "-q", "--hard", "effort")
+        git("merge", "-q", "--no-edit", "-s", "ours", "main")
+        ledger.write_text('version = 1\n[[fixes]]\nsha = "hand"\n[[fixes]]\nsha = "a"\n', encoding="utf-8")
+        self.assertIn("gained 1 [[fixes]] row", self.judge().detail)
+
+    def test_mains_newer_page_copied_without_merging_main_is_refused(self):
+        repo, git = self.synced_effort()
+        git("reset", "-q", "--hard", "effort")
+        git("checkout", "main", "--", FOLD.CLIENT_FIXES, FOLD.STATUS_PAGE)
+        git("commit", "-qm", "copied")
+        self.assertFalse(self.judge().ok)
+
+    def test_a_sync_without_the_main_ref_fails_closed_and_says_why(self):
+        repo, git = self.synced_effort()
+        git("update-ref", "-d", "refs/remotes/origin/main")
+        # Neither the local branch nor a look-alike stands in for the remote's main.
+        git("branch", "origin/main", "main")
+        refused = self.judge()
+        self.assertFalse(refused.ok)
+        self.assertIn("git fetch origin main", refused.detail)
+
+    def test_the_effort_paperwork_job_fetches_main(self):
+        workflow = (ROOT / ".forgejo/workflows/paperwork.yml").read_text(encoding="utf-8")
+        before = workflow.split("python3 scripts/paperwork --base", 1)[0]
+        self.assertIn('"+refs/heads/main:refs/remotes/origin/main"', before)
+
     def test_only_a_raised_workspace_version_in_the_own_diff_is_a_release_cut(self):
         base = self.head()
         cargo = '[workspace.package]\nversion = "{}"\n'
