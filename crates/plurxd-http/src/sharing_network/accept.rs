@@ -187,7 +187,7 @@ fn key_id(token: &str) -> Option<&str> {
 }
 
 /// The login of the user who owns the key, from Tailscale.
-async fn key_login(account: &Account) -> std::result::Result<String, Outcome> {
+pub(super) async fn key_login(account: &Account) -> std::result::Result<String, Outcome> {
     let unconfirmed = |_| match read_failure(account) {
         Outcome::RateLimited => Outcome::RateLimited,
         _ => Outcome::AccountUnconfirmed,

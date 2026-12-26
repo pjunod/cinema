@@ -225,8 +225,11 @@ The account link belongs to the cluster, while the sealed key stays on one node.
   Where the device still exists, the invite is asked for: 404 means it is gone.
   For a user-owned key Tailscale answers 400 instead (seen on a running cluster,
   2026-12-26), which can mean other things too, so the share is finished only
-  when the device's own list of invites no longer has it. A share Tailscale
-  refuses to end is retried without holding up the others.
+  when the device's own list of invites no longer has it and the key's user owns
+  the device. **Also an assumption about the provider:** that list shows the
+  device's owner every invite, accepted ones included. A share Tailscale refuses
+  to end is retried without holding up the others; an outage, a rate limit or a
+  refused key ends the pass.
 - **Stranded records.** Settings lists a record that Cinema cannot finish for an
   administrator to discard, which removes Cinema's record only. There are three
   reasons: `other_account` (made under a tailnet other than the linked
