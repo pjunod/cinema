@@ -1529,7 +1529,7 @@ private fun PlayerContent(
                             when {
                                 next == null -> Unit
                                 // Seeked back while the next episode was looked up.
-                                controller.player.playbackState != Player.STATE_ENDED -> Unit
+                                !controller.restsAtEnd -> Unit
                                 isInPip && autoplayNext && next.playback != null -> playNext(next.playback)
                                 else -> upNext = next
                             }
