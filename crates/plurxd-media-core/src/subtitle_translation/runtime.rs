@@ -1,4 +1,4 @@
-//! Held-source, cancellable CPU execution for the reviewed translation profile.
+//! Held-source, cancellable execution for the reviewed translation profile.
 //!
 //! This module does not claim jobs, schedule demands, publish coverage, or make
 //! a model ready. The manager owns those transactions and passes one admitted,
@@ -6,6 +6,8 @@
 //! the caller's admission can retire.
 
 use super::artifacts;
+use crate::subtitle_models::artifacts::{RecognizerDevice, RECOGNIZER_CAPTION_BYTES};
+use crate::subtitle_models::recognizer_child;
 use crate::{
     background_jobs::JobFence,
     fragment_admission::FragmentAdmission,
@@ -46,7 +48,7 @@ pub struct Execution<'a> {
     pub(super) translation: &'a super::Runtime,
     /// This node and boot: the attester of every source the attempt holds.
     pub(super) boot: super::WorkerBoot<'a>,
-    pub(super) worker: &'a dyn crate::fragment_admission::FragmentWorker,
+    pub(super) worker: &'a dyn crate::fragment_admission::SubtitleCapacity,
     #[cfg(unix)]
     pub(super) model_root: &'a Path,
     #[cfg(unix)]
@@ -421,11 +423,26 @@ async fn child_output(
     limit: usize,
     inference: bool,
 ) -> Result<plurx_core::process::bounded::Output, StoreError> {
-    let output = plurx_core::process::bounded::output_command_clean_env(
+    child_output_on(command, RecognizerDevice::Cpu, None, wall, limit, inference).await
+}
+
+/// [`child_output`] for a recognizer run, adding what its device needs to the
+/// otherwise empty environment.
+async fn child_output_on(
+    command: &mut tokio::process::Command,
+    device: RecognizerDevice,
+    shader_cache: Option<&Path>,
+    wall: Duration,
+    limit: usize,
+    inference: bool,
+) -> Result<plurx_core::process::bounded::Output, StoreError> {
+    let spawned = std::time::Instant::now();
+    let output = plurx_core::process::bounded::output_command_bundle_env(
         command,
         wall,
         limit,
         plurx_core::process::ChildWork::background("progressive subtitle translation"),
+        &device.environment(shader_cache),
     )
     .await
     .map_err(|error| {
@@ -436,6 +453,9 @@ async fn child_output(
             _ => "decode_failed",
         })
     })?;
+    if inference {
+        crate::subtitle_models::selection::record_recognizer_run(spawned.elapsed(), &output.stderr);
+    }
     if output.status.success() {
         Ok(output)
     } else {
@@ -1405,9 +1425,10 @@ fn detected_language(output: &[u8]) -> Option<(&str, f32)> {
     })
 }
 
-pub(crate) struct LanguageProbe {
+pub(crate) struct LanguageProbe<'a> {
     pub audio_index: i64,
-    pub threads: usize,
+    /// Its threads, and the hardware session a GPU probe takes.
+    pub admission: &'a FragmentAdmission,
     pub use_vad: bool,
     pub playhead_ms: Option<i64>,
 }
@@ -1479,7 +1500,7 @@ pub(crate) async fn detect_spoken_language(
     execution: Execution<'_>,
     file: &MediaFile,
     source: &VerifiedSource,
-    probe: LanguageProbe,
+    probe: LanguageProbe<'_>,
     spec: &artifacts::CatalogModel,
     fence: &JobFence,
     cancel: &CancellationToken,
@@ -1487,10 +1508,11 @@ pub(crate) async fn detect_spoken_language(
     use plurx_core::store::background_jobs_transcription::{whisper_language, SubtitlePhase};
     let LanguageProbe {
         audio_index,
-        threads,
+        admission,
         use_vad,
         playhead_ms,
     } = probe;
+    let threads = admission.cpu_threads();
     let hint = file
         .audio_streams
         .iter()
@@ -1498,12 +1520,26 @@ pub(crate) async fn detect_spoken_language(
         .and_then(|audio| audio.language.as_deref())
         .map(crate::subtitle_transcription::normalized_language)
         .filter(|language| whisper_language(language));
-    let engine = artifacts::inspect_engine()
+    let engines = artifacts::inspect_engines()
         .await
         .map_err(StoreError::Task)?;
     let model = artifacts::open_model_cancellable(execution.model_root, spec, cancel)
         .await
         .map_err(StoreError::Task)?;
+    let proofs =
+        crate::subtitle_models::selection::Proofs::load(execution.store, execution.boot.node_id)
+            .await?;
+    let chosen = proofs.choose(
+        execution.translation,
+        execution.boot,
+        spec,
+        &engines,
+        model.identity,
+        crate::subtitle_models::selection::Work::Window,
+    );
+    let engine =
+        crate::subtitle_models::selection::admitted(execution.worker, admission, &engines, chosen)
+            .await;
     let vad = if use_vad {
         Some(
             artifacts::open_model_cancellable(
@@ -1525,8 +1561,13 @@ pub(crate) async fn detect_spoken_language(
         cancel,
     )
     .await?;
+    let job_id = fence
+        .snapshot()
+        .await
+        .map(|token| token.job_id)
+        .unwrap_or_default();
     let root = execution.cache_root.join("subtitle-translation");
-    let _reservation = crate::playback_cache::reserve(&root, scratch_allowance(&engine, 0))
+    let _reservation = crate::playback_cache::reserve(&root, scratch_allowance(engine, 0))
         .await
         .map_err(|_| failure("output_invalid"))?;
     tokio::fs::create_dir_all(&root)
@@ -1535,7 +1576,8 @@ pub(crate) async fn detect_spoken_language(
     let scratch = crate::subtitle_transcription::private_attempt(&root)
         .map_err(|_| failure("output_invalid"))?;
     let invocation =
-        crate::subtitle_transcription::engine_invocation(&engine, scratch.path(), cancel).await?;
+        crate::subtitle_transcription::engine_invocation(engine, scratch.path(), cancel).await?;
+    let shader_cache = recognizer_child::shader_cache(execution.cache_root, engine).await;
     let mut best = None;
     for (begin, end) in language_probe_windows(
         clock.audio_start_samples / 16,
@@ -1566,7 +1608,7 @@ pub(crate) async fn detect_spoken_language(
             continue;
         }
         phase(fence, SubtitlePhase::Transcribing, cancel).await?;
-        crate::subtitle_transcription::managed_artifacts_unchanged(&engine, &model)?;
+        crate::subtitle_transcription::managed_artifacts_unchanged(engine, &model)?;
         rewind(&decoded.file)?;
         rewind(&model.handle)?;
         let mut command = tokio::process::Command::new(&invocation.program);
@@ -1576,25 +1618,55 @@ pub(crate) async fn detect_spoken_language(
             "auto",
             "--threads",
             &threads.to_string(),
-            "--no-gpu",
             "--model",
             "/dev/fd/5",
             "--file",
             "/dev/fd/3",
         ]);
-        configure_recognizer(&mut command, &decoded, &model, &engine, vad.as_ref())?;
+        command.args(engine.device.arguments());
+        configure_recognizer(&mut command, &decoded, &model, engine, vad.as_ref())?;
+        if engine.device.captions_on_stdout() {
+            recognizer_child::seal_gpu_child(&mut command);
+        }
         let output = language_probe_result(
-            child_output(&mut command, Duration::from_secs(45), 64 * 1024, true).await,
+            child_output_on(
+                &mut command,
+                engine.device,
+                shader_cache.as_deref(),
+                Duration::from_secs(45),
+                64 * 1024,
+                true,
+            )
+            .await,
             hint.as_deref(),
-        )?;
+        )
+        .map_err(|error| {
+            execution.translation.attempt_error(
+                engine,
+                &spec.id,
+                &job_id,
+                super::recognizer_stage_error(engine.device, error),
+            )
+        })?;
         interrupted(cancel)?;
         check_vad(vad.as_ref())?;
+        if output
+            .as_ref()
+            .is_some_and(|output| !engine.device.initialized(&output.stderr))
+        {
+            return Err(execution.translation.attempt_error(
+                engine,
+                &spec.id,
+                &job_id,
+                super::recognizer_stage_error(engine.device, failure("inference_failed")),
+            ));
+        }
         if !invocation.unchanged()
             || local_file_identity(&decoded.file).ok() != Some(decoded.identity)
         {
             return Err(failure("artifact_changed"));
         }
-        crate::subtitle_transcription::managed_artifacts_unchanged(&engine, &model)?;
+        crate::subtitle_transcription::managed_artifacts_unchanged(engine, &model)?;
         source.recheck(execution.store, file, cancel).await?;
         let Some(output) = output else {
             interrupted(cancel)?;
@@ -1683,6 +1755,7 @@ async fn infer_window(
     vad: Option<&ManagedModel>,
     fast_decode: bool,
     scratch: &Path,
+    cache_root: &Path,
     fence: &JobFence,
     cancel: &CancellationToken,
 ) -> Result<Vec<TranslationCue>, StoreError> {
@@ -1704,7 +1777,6 @@ async fn infer_window(
                 &threads.to_string(),
                 "--processors",
                 "1",
-                "--no-gpu",
                 "--language",
                 language,
                 "--output-vtt",
@@ -1714,9 +1786,12 @@ async fn infer_window(
                 "/dev/fd/3",
                 "--output-file",
             ])
-            .arg(&output_base);
+            .arg(recognizer_child::output_file(engine.device, &output_base));
+        whisper.args(engine.device.arguments());
         if vad.is_none() {
-            whisper.arg("--no-prints");
+            whisper.args(crate::subtitle_models::selection::quiet_arguments(
+                engine.device,
+            ));
         }
         if fast_decode {
             whisper.args(["--beam-size", "2", "--best-of", "2"]);
@@ -1724,30 +1799,74 @@ async fn infer_window(
         if task.is_translation() {
             whisper.arg("--translate");
         }
-        constrain_child_file(&mut whisper, 256 * 1024);
-        configure_recognizer(&mut whisper, decoded, model, engine, vad)?;
-        let output =
-            child_output(&mut whisper, inference_budget(window)?, 256 * 1024, true).await?;
-        check_vad(vad)?;
-        if !invocation.unchanged() {
-            return Err(failure("packaged_engine_changed"));
+        let shader_cache = recognizer_child::shader_cache(cache_root, engine).await;
+        if engine.device.captions_on_stdout() {
+            recognizer_child::seal_gpu_child(&mut whisper);
+        } else {
+            // One past the bound, with `SIGXFSZ` ignored, so an oversize
+            // window is seen as one rather than as a crashed engine.
+            crate::subtitle_ride_along::configure_stage_file_limit(
+                &mut whisper,
+                RECOGNIZER_CAPTION_BYTES as u64 + 1,
+            )
+            .map_err(|_| failure("output_invalid"))?;
         }
-        let bytes = read_bounded(&output_base.with_extension("vtt"), 256 * 1024).await?;
-        let vtt = std::str::from_utf8(&bytes)
-            .map_err(|_| failure("output_invalid"))?
-            .replace("\r\n", "\n");
-        cues = signal_core_cues(
-            owned_cues(
-                &vtt,
-                asset_id,
-                core_index,
-                decoded.clock.anchor_sample,
-                decoded.clock.samples,
-                window.core_begin_ms,
-                window.core_end_ms,
-            )?,
-            vad.is_some() && vad_reports_no_speech(&output.stderr),
-        )?;
+        configure_recognizer(&mut whisper, decoded, model, engine, vad)?;
+        let budget = inference_budget(window)?;
+        // The recognizer stage: the child and the captions it leaves behind.
+        // Whatever goes wrong in here on a GPU engine is that engine's
+        // failure.
+        let recognized = async {
+            let output = child_output_on(
+                &mut whisper,
+                engine.device,
+                shader_cache.as_deref(),
+                budget,
+                // One past the bound: the pipe drops the rest without saying so.
+                RECOGNIZER_CAPTION_BYTES + 1,
+                true,
+            )
+            .await?;
+            check_vad(vad)?;
+            if !engine.device.initialized(&output.stderr) {
+                return Err(failure("inference_failed"));
+            }
+            if !invocation.unchanged() {
+                return Err(failure("packaged_engine_changed"));
+            }
+            let written;
+            let bytes = if engine.device.captions_on_stdout() {
+                &output.stdout
+            } else {
+                written = read_bounded(
+                    &output_base.with_extension("vtt"),
+                    RECOGNIZER_CAPTION_BYTES + 1,
+                )
+                .await?;
+                &written
+            };
+            if bytes.len() > RECOGNIZER_CAPTION_BYTES {
+                return Err(failure("output_too_large"));
+            }
+            let vtt = std::str::from_utf8(bytes)
+                .map_err(|_| failure("output_invalid"))?
+                .replace("\r\n", "\n");
+            signal_core_cues(
+                owned_cues(
+                    &vtt,
+                    asset_id,
+                    core_index,
+                    decoded.clock.anchor_sample,
+                    decoded.clock.samples,
+                    window.core_begin_ms,
+                    window.core_end_ms,
+                )?,
+                vad.is_some() && vad_reports_no_speech(&output.stderr),
+            )
+        };
+        cues = recognized
+            .await
+            .map_err(|error| super::recognizer_stage_error(engine.device, error))?;
     }
     crate::subtitle_transcription::managed_artifacts_unchanged(engine, model)?;
     if local_file_identity(&decoded.file).ok() != Some(decoded.identity) {
@@ -1881,6 +2000,7 @@ pub(crate) async fn translate_range(
             vad.as_ref(),
             super::profile::fast_decode(&recipe.profile),
             scratch.path(),
+            execution.cache_root,
             fence,
             &cancel,
         )
@@ -2083,6 +2203,7 @@ pub(crate) async fn self_test_translation(
             vad.as_ref(),
             false,
             scratch.path(),
+            execution.cache_root,
             fence,
             &cancel,
         )

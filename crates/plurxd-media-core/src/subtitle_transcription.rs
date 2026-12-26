@@ -3,6 +3,8 @@
 use crate::api_error::ApiError;
 #[cfg(test)]
 use crate::fragment_admission::OriginalDisposableSourceRead;
+use crate::subtitle_models::artifacts::{RecognizerDevice, RECOGNIZER_CAPTION_BYTES};
+use crate::subtitle_models::recognizer_child;
 #[cfg(all(test, unix))]
 use crate::subtitle_models::test_fixture::SubtitleWorkerFixture;
 #[cfg(test)]
@@ -419,6 +421,7 @@ async fn transcribe_selected(
     let vtt = pipeline(Pipeline {
         purpose: Purpose::Generation,
         runtime_cache_dir,
+        node_cache_dir: runtime_cache_dir,
         source: &source.handle,
         source_path: &file.path,
         model: &model.handle,
@@ -472,6 +475,8 @@ enum Purpose {
 struct Pipeline<'a> {
     purpose: Purpose,
     runtime_cache_dir: &'a Path,
+    /// The daemon's runtime cache, which holds what outlives this pipeline.
+    node_cache_dir: &'a Path,
     source: &'a std::fs::File,
     #[cfg_attr(not(windows), allow(dead_code))]
     source_path: &'a Path,
@@ -880,6 +885,7 @@ async fn pipeline(input: Pipeline<'_>) -> Result<String, StoreError> {
     use plurx_core::store::background_jobs_transcription::SubtitlePhase;
     let Pipeline {
         runtime_cache_dir,
+        node_cache_dir: _,
         source,
         source_path: _,
         model,
@@ -1032,6 +1038,7 @@ async fn pipeline(input: Pipeline<'_>) -> Result<String, StoreError> {
         },
         256 * 1024,
         plurx_core::process::ChildWork::background("subtitle transcription audio"),
+        None,
     );
     tokio::pin!(decoding);
     let output = tokio::select! {
@@ -1100,18 +1107,23 @@ async fn pipeline(input: Pipeline<'_>) -> Result<String, StoreError> {
     );
     let whisper_language = normalized_language(language);
     let whisper_threads = TRANSCRIPTION_THREADS.to_string();
-    whisper.args([
-        "--threads",
-        whisper_threads.as_str(),
-        "--processors",
-        "1",
-        "--no-gpu",
-        "--language",
-        &whisper_language,
-        "--output-vtt",
-        "--no-prints",
-        "--model",
-    ]);
+    // An explicitly configured command is not a packaged engine: CPU only.
+    let device = input
+        .engine
+        .map_or(RecognizerDevice::Cpu, |engine| engine.device);
+    whisper
+        .args([
+            "--threads",
+            whisper_threads.as_str(),
+            "--processors",
+            "1",
+            "--language",
+            &whisper_language,
+            "--output-vtt",
+        ])
+        .args(device.arguments())
+        .args(crate::subtitle_models::selection::quiet_arguments(device))
+        .arg("--model");
     #[cfg(unix)]
     {
         whisper.arg("/dev/fd/5");
@@ -1130,124 +1142,157 @@ async fn pipeline(input: Pipeline<'_>) -> Result<String, StoreError> {
             .map_err(StoreError::Task)?;
         whisper.arg(input.model_path);
     }
+    // A GPU child starts outside the daemon's directory, so it is handed an
+    // absolute path.
+    let audio = std::path::absolute(&wav).unwrap_or_else(|_| wav.clone());
     whisper
         .arg("--file")
-        .arg(&wav)
+        .arg(&audio)
         .arg("--output-file")
-        .arg(&output_base);
-    crate::subtitle_ride_along::configure_stage_file_limit(
-        &mut whisper,
-        (MAX_DOWNLOADED_SUBTITLE_BYTES + 1) as u64,
-    )
-    .map_err(|error| {
-        input.failure(
-            "output_invalid",
-            &format!("bounded transcription output unavailable: {error}"),
-        )
-    })?;
-    let output = pipeline_output(
-        &input,
-        &mut whisper,
-        if input.purpose == Purpose::SelfTest {
-            Duration::from_secs(120)
-        } else {
-            WALL
-        },
-        256 * 1024,
-        plurx_core::process::ChildWork::background("subtitle transcription whisper.cpp"),
-    )
-    .await
-    .map_err(|error| input.child_failure(error, true))?;
-    if cancel.is_cancelled() {
-        return Err(input.failure(
-            "worker_interrupted",
-            "transcription command failed or interrupted",
-        ));
-    }
-    if !output.status.success() {
-        return Err(input.failure(
-            "inference_failed",
-            "transcription command failed or interrupted",
-        ));
-    }
-    input.observe(SubtitlePhase::Validating).await?;
-    if invocation
-        .as_ref()
-        .is_some_and(|invocation| !invocation.unchanged())
-    {
-        return Err(StoreError::Task("packaged_engine_changed".into()));
-    }
-    if input.engine.is_some_and(|engine| {
-        plurx_core::fs_secure::local_file_identity(&engine.handle).ok() != Some(engine.identity)
-    }) {
-        return Err(StoreError::Task("packaged_engine_changed".into()));
-    }
-    if plurx_core::fs_secure::local_file_identity(model).ok() != Some(model_identity) {
-        return Err(StoreError::Task(if input.engine.is_some() {
-            "artifact_digest_mismatch".into()
-        } else {
-            "transcription model changed".into()
-        }));
-    }
-    if plurx_core::media_io::identity(source).await.ok() != Some(source_identity) {
-        return Err(input.source_failure());
-    }
-    let path = output_base.with_extension("vtt");
-    let meta = tokio::fs::symlink_metadata(&path)
-        .await
-        .map_err(|_| input.failure("output_invalid", "transcription produced no captions"))?;
-    if !meta.is_file() {
-        return Err(input.failure("output_invalid", "transcription output is not regular"));
-    }
-    if meta.len() > MAX_DOWNLOADED_SUBTITLE_BYTES as u64 {
-        return Err(input.failure(
-            "output_too_large",
-            "transcription caption output exceeds bound",
-        ));
-    }
-    let file = tokio::fs::File::open(&path).await.map_err(|_| {
-        input.failure(
-            "output_invalid",
-            "transcription filesystem operation failed",
-        )
-    })?;
-    let mut bytes = Vec::new();
-    file.take((MAX_DOWNLOADED_SUBTITLE_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)
-        .await
-        .map_err(|_| {
-            input.failure(
-                "output_invalid",
-                "transcription filesystem operation failed",
-            )
-        })?;
-    if bytes.len() > MAX_DOWNLOADED_SUBTITLE_BYTES {
-        return Err(input.failure(
-            "output_too_large",
-            "transcription caption output exceeds bound",
-        ));
-    }
-    let vtt = String::from_utf8(bytes)
-        .map_err(|_| input.failure("output_invalid", "transcription captions are not UTF-8"))?
-        .replace("\r\n", "\n");
-    if !complete_caption(&vtt) {
-        return Err(input.failure(
-            "output_invalid",
-            "transcription did not produce complete valid captions",
-        ));
-    }
-    if let Some(sample_count) = sample_count {
-        let normalized = intersect_caption_with_pcm(&vtt, sample_count).ok_or_else(|| {
-            input.failure(
-                "output_invalid",
-                "transcription captions exceed the media timeline",
-            )
-        })?;
-        tracing::debug!(raw_vtt_sha256 = %hex::encode(Sha256::digest(vtt.as_bytes())), clipped = normalized.clipped, discarded = normalized.discarded, "managed subtitle PCM timeline intersection");
-        Ok(normalized.vtt)
+        .arg(recognizer_child::output_file(device, &output_base));
+    let shader_cache = match input.engine {
+        Some(engine) => recognizer_child::shader_cache(input.node_cache_dir, engine).await,
+        None => None,
+    };
+    if device.captions_on_stdout() {
+        recognizer_child::seal_gpu_child(&mut whisper);
     } else {
-        Ok(vtt)
+        crate::subtitle_ride_along::configure_stage_file_limit(
+            &mut whisper,
+            (MAX_DOWNLOADED_SUBTITLE_BYTES + 1) as u64,
+        )
+        .map_err(|error| {
+            input.failure(
+                "output_invalid",
+                &format!("bounded transcription output unavailable: {error}"),
+            )
+        })?;
     }
+    // The recognizer stage: the child and the captions it leaves behind.
+    // Whatever goes wrong in here on a GPU engine is that engine's failure.
+    let captions = async {
+        let spawned = std::time::Instant::now();
+        let output = pipeline_output(
+            &input,
+            &mut whisper,
+            if input.purpose == Purpose::SelfTest {
+                Duration::from_secs(120)
+            } else {
+                WALL
+            },
+            // One past the bound: the pipe drops the rest without saying so.
+            RECOGNIZER_CAPTION_BYTES + 1,
+            plurx_core::process::ChildWork::background("subtitle transcription whisper.cpp"),
+            shader_cache.as_deref(),
+        )
+        .await
+        .map_err(|error| input.child_failure(error, true))?;
+        crate::subtitle_models::selection::record_recognizer_run(spawned.elapsed(), &output.stderr);
+        if cancel.is_cancelled() {
+            return Err(input.failure(
+                "worker_interrupted",
+                "transcription command failed or interrupted",
+            ));
+        }
+        if !output.status.success() {
+            return Err(input.failure(
+                "inference_failed",
+                "transcription command failed or interrupted",
+            ));
+        }
+        if !device.initialized(&output.stderr) {
+            return Err(input.failure(
+                "inference_failed",
+                "transcription engine did not initialize its GPU backend",
+            ));
+        }
+        input.observe(SubtitlePhase::Validating).await?;
+        if invocation
+            .as_ref()
+            .is_some_and(|invocation| !invocation.unchanged())
+        {
+            return Err(StoreError::Task("packaged_engine_changed".into()));
+        }
+        if input.engine.is_some_and(|engine| {
+            plurx_core::fs_secure::local_file_identity(&engine.handle).ok() != Some(engine.identity)
+        }) {
+            return Err(StoreError::Task("packaged_engine_changed".into()));
+        }
+        if plurx_core::fs_secure::local_file_identity(model).ok() != Some(model_identity) {
+            return Err(StoreError::Task(if input.engine.is_some() {
+                "artifact_digest_mismatch".into()
+            } else {
+                "transcription model changed".into()
+            }));
+        }
+        if plurx_core::media_io::identity(source).await.ok() != Some(source_identity) {
+            return Err(input.source_failure());
+        }
+        let bytes = if device.captions_on_stdout() {
+            output.stdout
+        } else {
+            let path = output_base.with_extension("vtt");
+            let meta = tokio::fs::symlink_metadata(&path).await.map_err(|_| {
+                input.failure("output_invalid", "transcription produced no captions")
+            })?;
+            if !meta.is_file() {
+                return Err(input.failure("output_invalid", "transcription output is not regular"));
+            }
+            if meta.len() > MAX_DOWNLOADED_SUBTITLE_BYTES as u64 {
+                return Err(input.failure(
+                    "output_too_large",
+                    "transcription caption output exceeds bound",
+                ));
+            }
+            let file = tokio::fs::File::open(&path).await.map_err(|_| {
+                input.failure(
+                    "output_invalid",
+                    "transcription filesystem operation failed",
+                )
+            })?;
+            let mut bytes = Vec::new();
+            file.take((MAX_DOWNLOADED_SUBTITLE_BYTES + 1) as u64)
+                .read_to_end(&mut bytes)
+                .await
+                .map_err(|_| {
+                    input.failure(
+                        "output_invalid",
+                        "transcription filesystem operation failed",
+                    )
+                })?;
+            bytes
+        };
+        if bytes.len() > MAX_DOWNLOADED_SUBTITLE_BYTES {
+            return Err(input.failure(
+                "output_too_large",
+                "transcription caption output exceeds bound",
+            ));
+        }
+        let vtt = String::from_utf8(bytes)
+            .map_err(|_| input.failure("output_invalid", "transcription captions are not UTF-8"))?
+            .replace("\r\n", "\n");
+        if !complete_caption(&vtt) {
+            return Err(input.failure(
+                "output_invalid",
+                "transcription did not produce complete valid captions",
+            ));
+        }
+        if let Some(sample_count) = sample_count {
+            let normalized = intersect_caption_with_pcm(&vtt, sample_count).ok_or_else(|| {
+                input.failure(
+                    "output_invalid",
+                    "transcription captions exceed the media timeline",
+                )
+            })?;
+            tracing::debug!(raw_vtt_sha256 = %hex::encode(Sha256::digest(vtt.as_bytes())), clipped = normalized.clipped, discarded = normalized.discarded, "managed subtitle PCM timeline intersection");
+            Ok(normalized.vtt)
+        } else {
+            Ok(vtt)
+        }
+    };
+    captions
+        .await
+        .map_err(|error| crate::subtitle_translation::recognizer_stage_error(device, error))
 }
 
 async fn pipeline_output(
@@ -1256,9 +1301,17 @@ async fn pipeline_output(
     wall: Duration,
     limit: usize,
     work: plurx_core::process::ChildWork,
+    shader_cache: Option<&Path>,
 ) -> std::io::Result<plurx_core::process::bounded::Output> {
-    if input.engine.is_some() {
-        plurx_core::process::bounded::output_command_clean_env(command, wall, limit, work).await
+    if let Some(engine) = input.engine {
+        plurx_core::process::bounded::output_command_bundle_env(
+            command,
+            wall,
+            limit,
+            work,
+            &engine.device.environment(shader_cache),
+        )
+        .await
     } else {
         plurx_core::process::bounded::output_command(command, wall, limit, work).await
     }
@@ -1400,6 +1453,7 @@ pub(crate) async fn transcribe_managed(
     let vtt = managed_pipeline(Pipeline {
         purpose: Purpose::Generation,
         runtime_cache_dir: &cache,
+        node_cache_dir: services.runtime_cache_dir,
         source: &source.handle,
         source_path: &file.path,
         model: &model.handle,
@@ -1479,6 +1533,7 @@ pub(crate) async fn self_test_managed(
     let vtt = managed_pipeline(Pipeline {
         purpose: Purpose::SelfTest,
         runtime_cache_dir: &cache,
+        node_cache_dir: services.runtime_cache_dir,
         source: &engine.self_test_handle,
         source_path: Path::new(""),
         model: &model.handle,
@@ -1870,6 +1925,7 @@ mod tests {
         let source_identity =
             plurx_core::fs_secure::local_file_identity(&source).expect("source identity");
         let engine = crate::subtitle_models::artifacts::Engine {
+            device: RecognizerDevice::Cpu,
             handle,
             identity,
             path: whisper.clone(),
@@ -1894,6 +1950,7 @@ mod tests {
             pipeline(Pipeline {
                 purpose: Purpose::Generation,
                 runtime_cache_dir: root.path(),
+                node_cache_dir: root.path(),
                 source: &source,
                 source_path: &file.path,
                 model: &model.handle,
@@ -2658,6 +2715,7 @@ mod tests {
         let fixture_identity =
             plurx_core::fs_secure::local_file_identity(&fixture).expect("fixture identity");
         let engine = crate::subtitle_models::artifacts::Engine {
+            device: RecognizerDevice::Cpu,
             handle,
             identity,
             path: root.path().join("missing-engine-path"),
@@ -2674,6 +2732,7 @@ mod tests {
         let input = Pipeline {
             purpose: Purpose::Generation,
             runtime_cache_dir: root.path(),
+            node_cache_dir: root.path(),
             source: &fixture,
             source_path: &file.path,
             model: &model.handle,
@@ -2698,8 +2757,13 @@ mod tests {
         assert!(
             matches!(input.child_failure(std::io::Error::from(std::io::ErrorKind::Interrupted), true), StoreError::Task(code) if code == "worker_interrupted")
         );
-        let output = pipeline(input).await.expect("held exact input pipeline");
-        assert!(output.contains("Synthetic speech."));
+        let (output, timing) = crate::subtitle_models::selection::timed(pipeline(input)).await;
+        assert!(output
+            .expect("held exact input pipeline")
+            .contains("Synthetic speech."));
+        assert!(timing
+            .window_ms
+            .is_some_and(|milliseconds| milliseconds >= 1));
         #[cfg(target_os = "macos")]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -2734,15 +2798,277 @@ mod tests {
             );
         }
     }
+    /// A GPU recognizer that exits cleanly over unusable captions is the
+    /// accelerator's failure; the CPU engine's same output is the job's.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unusable_captions_from_a_gpu_engine_are_the_accelerators_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        for (device, expected) in [
+            (RecognizerDevice::Vulkan, "accelerator_output_invalid"),
+            (RecognizerDevice::Cpu, "output_invalid"),
+        ] {
+            let root = crate::test_tempdir().expect("root");
+            let (file, model, decoder, whisper) = process_fixture(root.path()).await;
+            std::fs::write(
+                &decoder,
+                format!(
+                    "#!/bin/sh\nset -eu\nfor arg do last=$arg; done\n/bin/cp '{}' \"$last\"\n",
+                    root.path().join("decoded.wav").display()
+                ),
+            )
+            .expect("decoder");
+            // A GPU child's captions are its output; its log is a real run's
+            // (UHD 630, 2026-12-22, image built from 76dcf85ae4).
+            let script = if device == RecognizerDevice::Cpu {
+                "#!/bin/sh\nset -eu\nfor arg do last=$arg; done\nprintf 'garbage\\n' > \"$last.vtt\"\n".to_owned()
+            } else {
+                format!(
+                    "#!/bin/sh\nset -eu\n/bin/cat '{}' >&2\nprintf 'garbage\\n'\n",
+                    concat!(
+                        env!("CARGO_MANIFEST_DIR"),
+                        "/../../tests/fixtures/subtitle-engine/vulkan-uhd630.stderr"
+                    )
+                )
+            };
+            std::fs::write(&whisper, script).expect("engine");
+            for path in [&decoder, &whisper] {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+                    .expect("executable");
+            }
+            let handle = std::fs::File::open(&whisper).expect("held engine");
+            let identity = plurx_core::fs_secure::local_file_identity(&handle).expect("identity");
+            let fixture = std::fs::File::open(&file.path).expect("held source");
+            let fixture_identity =
+                plurx_core::fs_secure::local_file_identity(&fixture).expect("fixture identity");
+            let engine = crate::subtitle_models::artifacts::Engine {
+                device,
+                handle,
+                identity,
+                path: root.path().join("missing-engine-path"),
+                binary_sha256: hex::encode(Sha256::digest(
+                    std::fs::read(&whisper).expect("engine bytes"),
+                )),
+                adapter_contract: "whisper.cpp-1.9.2-cpu-v1".into(),
+                platform: "test".into(),
+                self_test_handle: fixture.try_clone().expect("fixture clone"),
+                self_test_identity: fixture_identity,
+                self_test_sha256: "test".into(),
+            };
+            let cancel = CancellationToken::new();
+            let error = pipeline(Pipeline {
+                purpose: Purpose::Generation,
+                runtime_cache_dir: root.path(),
+                node_cache_dir: root.path(),
+                source: &fixture,
+                source_path: &file.path,
+                model: &model.handle,
+                model_path: Path::new("missing-model-path"),
+                command: &engine.path,
+                engine: Some(&engine),
+                audio_index: 7,
+                language: "fr",
+                cancel: &cancel,
+                decoder: decoder.to_str().expect("decoder"),
+                managed: None,
+            })
+            .await
+            .expect_err("unusable captions");
+            assert!(
+                matches!(&error, StoreError::Task(code) if code == expected),
+                "{error}"
+            );
+        }
+    }
+
+    /// Captions past the bound are the same refusal from either engine, and
+    /// the CPU engine's clears the GPU engine's demotion.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn oversize_captions_are_one_refusal_that_clears_the_gpu_demotion() {
+        use std::os::unix::fs::PermissionsExt;
+        let translation = crate::subtitle_translation::Runtime::new();
+        let mut gpu_sha256 = String::new();
+        for (device, expected) in [
+            (RecognizerDevice::Vulkan, "accelerator_output_too_large"),
+            (RecognizerDevice::Cpu, "output_too_large"),
+        ] {
+            let root = crate::test_tempdir().expect("root");
+            let (file, model, decoder, whisper) = process_fixture(root.path()).await;
+            std::fs::write(
+                &decoder,
+                format!(
+                    "#!/bin/sh\nset -eu\nfor arg do last=$arg; done\n/bin/cp '{}' \"$last\"\n",
+                    root.path().join("decoded.wav").display()
+                ),
+            )
+            .expect("decoder");
+            // Cut at the bound, this is still a caption file.
+            let big = root.path().join("big.vtt");
+            let cue = "00:00:00.000 --> 00:00:00.500\nSynthetic recognized speech\n\n";
+            std::fs::write(&big, format!("WEBVTT\n\n{}", cue.repeat(5_000))).expect("oversize");
+            let script = format!(
+                "#!/bin/sh\nset -eu\nout=\nwhile [ $# -gt 0 ]; do\n if [ \"$1\" = --output-file ]; then out=$2; shift 2; else shift; fi\ndone\n/bin/cat '{log}' >&2\nif [ \"$out\" = - ]; then /bin/cat '{big}'; else /bin/cat '{big}' > \"$out.vtt\" || true; fi\n",
+                log = concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../tests/fixtures/subtitle-engine/vulkan-uhd630.stderr"
+                ),
+                big = big.display()
+            );
+            std::fs::write(&whisper, script).expect("engine");
+            for path in [&decoder, &whisper] {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+                    .expect("executable");
+            }
+            let handle = std::fs::File::open(&whisper).expect("held engine");
+            let identity = plurx_core::fs_secure::local_file_identity(&handle).expect("identity");
+            let fixture = std::fs::File::open(&file.path).expect("held source");
+            let fixture_identity =
+                plurx_core::fs_secure::local_file_identity(&fixture).expect("fixture identity");
+            let engine = crate::subtitle_models::artifacts::Engine {
+                device,
+                handle,
+                identity,
+                path: root.path().join("missing-engine-path"),
+                binary_sha256: hex::encode(Sha256::digest(
+                    std::fs::read(&whisper).expect("engine bytes"),
+                )),
+                adapter_contract: "whisper.cpp-1.9.2-cpu-v1".into(),
+                platform: "test".into(),
+                self_test_handle: fixture.try_clone().expect("fixture clone"),
+                self_test_identity: fixture_identity,
+                self_test_sha256: "test".into(),
+            };
+            let cancel = CancellationToken::new();
+            let error = pipeline(Pipeline {
+                purpose: Purpose::Generation,
+                runtime_cache_dir: root.path(),
+                node_cache_dir: root.path(),
+                source: &fixture,
+                source_path: &file.path,
+                model: &model.handle,
+                model_path: Path::new("missing-model-path"),
+                command: &engine.path,
+                engine: Some(&engine),
+                audio_index: 7,
+                language: "fr",
+                cancel: &cancel,
+                decoder: decoder.to_str().expect("decoder"),
+                managed: None,
+            })
+            .await
+            .expect_err("oversize captions");
+            assert!(
+                matches!(&error, StoreError::Task(code) if code == expected),
+                "{error}"
+            );
+            if device == RecognizerDevice::Vulkan {
+                gpu_sha256 = engine.binary_sha256.clone();
+            }
+            drop(translation.attempt_error(&engine, "base.en", "job", error));
+            assert_eq!(
+                translation.accelerator_failed(&gpu_sha256, "base.en"),
+                device == RecognizerDevice::Vulkan
+            );
+        }
+    }
+
+    /// Every English-only model is proved on the whole-file path. Its timed run
+    /// has to report compute time on each engine, or whole-track work could
+    /// never be given to the GPU.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_timed_whole_file_run_of_every_english_model_reports_compute_time() {
+        use crate::subtitle_models::selection::{capture_recognizer, timed};
+        use plurxd_media::subtitle_models::{self_test_for, SelfTest};
+        use std::os::unix::fs::PermissionsExt;
+        let mut covered = 0;
+        for spec in &crate::subtitle_models::catalog().models {
+            if self_test_for(spec) != SelfTest::English {
+                continue;
+            }
+            covered += 1;
+            for (device, capture, compute_ms) in [
+                (RecognizerDevice::Cpu, "cpu-avx2", 7960),
+                (RecognizerDevice::Metal, "metal-m5max", 168),
+                (RecognizerDevice::Vulkan, "vulkan-uhd630-warm-30s", 12226),
+            ] {
+                let root = crate::test_tempdir().expect("root");
+                let (file, model, decoder, whisper) = process_fixture(root.path()).await;
+                std::fs::write(
+                    &decoder,
+                    format!(
+                        "#!/bin/sh\nset -eu\nfor arg do last=$arg; done\n/bin/cp '{}' \"$last\"\n",
+                        root.path().join("decoded.wav").display()
+                    ),
+                )
+                .expect("decoder");
+                let vtt = "WEBVTT\n\n00:00:00.000 --> 00:00:00.500\nSynthetic speech.\n\n";
+                std::fs::write(&whisper, capture_recognizer(capture, vtt)).expect("engine");
+                for path in [&decoder, &whisper] {
+                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+                        .expect("executable");
+                }
+                let handle = std::fs::File::open(&whisper).expect("held engine");
+                let identity =
+                    plurx_core::fs_secure::local_file_identity(&handle).expect("identity");
+                let fixture = std::fs::File::open(&file.path).expect("held source");
+                let fixture_identity =
+                    plurx_core::fs_secure::local_file_identity(&fixture).expect("fixture identity");
+                let engine = crate::subtitle_models::artifacts::Engine {
+                    device,
+                    handle,
+                    identity,
+                    path: root.path().join("missing-engine-path"),
+                    binary_sha256: hex::encode(Sha256::digest(
+                        std::fs::read(&whisper).expect("engine bytes"),
+                    )),
+                    adapter_contract: "whisper.cpp-1.9.2-cpu-v1".into(),
+                    platform: "test".into(),
+                    self_test_handle: fixture.try_clone().expect("fixture clone"),
+                    self_test_identity: fixture_identity,
+                    self_test_sha256: "test".into(),
+                };
+                let cancel = CancellationToken::new();
+                let (result, timing) = timed(pipeline(Pipeline {
+                    purpose: Purpose::Generation,
+                    runtime_cache_dir: root.path(),
+                    node_cache_dir: root.path(),
+                    source: &fixture,
+                    source_path: &file.path,
+                    model: &model.handle,
+                    model_path: Path::new("missing-model-path"),
+                    command: &engine.path,
+                    engine: Some(&engine),
+                    audio_index: 7,
+                    language: "en",
+                    cancel: &cancel,
+                    decoder: decoder.to_str().expect("decoder"),
+                    managed: None,
+                }))
+                .await;
+                result.expect("captions");
+                assert_eq!(
+                    timing.compute_ms,
+                    Some(compute_ms),
+                    "{} {device:?}",
+                    spec.id
+                );
+            }
+        }
+        assert!(covered > 0);
+    }
+
     /// Explicit local qualification: uses the installed package and immutable
     /// base.en model, while the actual children receive only LC_ALL=C.
     #[cfg(unix)]
     #[tokio::test]
     #[ignore = "requires PLURX_SUBTITLE_ENGINE, PLURX_TEST_SUBTITLE_MODEL and packaged ffmpeg"]
     async fn managed_real_engine_held_fd_clean_environment_recognizes_fixture() {
-        let engine = crate::subtitle_models::artifacts::inspect_engine()
+        let engine = crate::subtitle_models::artifacts::inspect_engines()
             .await
-            .expect("qualified engine package");
+            .expect("qualified engine package")
+            .cpu;
         let catalog: Value =
             serde_json::from_str(include_str!("subtitle_models/catalog.json")).expect("catalog");
         let spec: crate::subtitle_models::artifacts::CatalogModel = serde_json::from_value(
@@ -2773,6 +3099,7 @@ mod tests {
             pipeline(Pipeline {
                 purpose: Purpose::SelfTest,
                 runtime_cache_dir: root.path(),
+                node_cache_dir: root.path(),
                 source: &engine.self_test_handle,
                 source_path: Path::new(""),
                 model: &model.handle,
@@ -3148,6 +3475,7 @@ for last do :; done
         let fixture_identity =
             plurx_core::fs_secure::local_file_identity(&fixture).expect("fixture identity");
         let engine = crate::subtitle_models::artifacts::Engine {
+            device: RecognizerDevice::Cpu,
             handle,
             path: whisper,
             binary_sha256: hex::encode(Sha256::digest(script)),

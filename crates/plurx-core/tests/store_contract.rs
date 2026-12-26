@@ -895,6 +895,7 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "observe_subtitle_job",
     "publish_subtitle_model",
     "subtitle_model_receipts",
+    "subtitle_engine_receipts",
     // Covered on both backends by
     // `background_jobs_transcription_publication_is_atomic_namespaced_and_stop_fenced`
     // (store_contract/background_jobs.rs).
@@ -14823,7 +14824,7 @@ async fn replicated_maintenance_indexes_install_and_reopen() {
     }
 }
 
-/// A voter adds the reader turns (standalone v178) to a catalog that predates
+/// A voter adds the reader turns (standalone v179) to a catalog that predates
 /// them, reopening keeps them, and an incomplete set refuses.
 #[cfg(feature = "hiqlite-contract-tests")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -24336,7 +24337,10 @@ fn contract_inventory_matches_every_store_method() {
     // removes together, in one transaction. Named in CURATION_METHODS, covered
     // on both backends by curation_contract_runs_through_dyn_store.
     // No new trait or supertrait of `Store`.
-    // 713 -> 717: reader turns (E-FEC6AF02B6): `jobs_waiting_for_reader`,
+    // 713 -> 714: `subtitle_engine_receipts` reads a node's bounded proofs per
+    // speech engine. Named in `BACKGROUND_JOB_METHODS`, covered on both
+    // backends by the managed_subtitle_model_operations contract.
+    // 714 -> 718: reader turns (E-FEC6AF02B6): `jobs_waiting_for_reader`,
     // `want_reader_for_jobs`,
     // `want_reader_for_analysis` and `reader_turn_is_over` share a full
     // disk's readers between kinds of background work. Named in
@@ -24344,7 +24348,7 @@ fn contract_inventory_matches_every_store_method() {
     // reader_turns::kinds_of_background_work_take_turns_at_a_full_disk_on_every_backend
     // and analysis_requests_take_turns_and_a_viewer_does_not_wait_on_every_backend.
     // No new trait or supertrait of `Store`.
-    assert_eq!(declared.len(), 717, "review the Store method count");
+    assert_eq!(declared.len(), 718, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"

@@ -15,7 +15,11 @@ A partial census cannot justify sending a source copy. When the bounded
 probe has not finished at an advisory share of the startup deadline, or
 overflows, a Unix cache node requests a local packet proof. Only a verified
 proof replaces the bounded probe; a queued or failed job never does. The
-foreground keeps its existing startup deadline and fallback. A whole-file
+foreground keeps its existing startup deadline and fallback. A fresh start
+that can deliver another form also stops its probe early: once packets have
+arrived for 250 ms, a pace at least four times too slow for the rest of the
+window ends the read, because it would time out anyway. An issued layout has
+no other form, so its read is never stopped early. A whole-file
 read that exceeds the worker's wall limit fails for a day, not an hour. The
 idle soundtrack worker shares one admission slot with TrueHD preparation.
 It reads the held source under the background job budget and applies
@@ -31,7 +35,8 @@ each census it proves in the foreground (least recently used first out,
 64 MiB in all), and a replay on the same node reads it back. A replay
 without a kept proof loads the prepared one, or reads the packets, within its
 own request deadline, not the two seconds a fresh start allows itself before
-falling back. Requests for one track take turns, so they share one read. A
+falling back. Requests for one track take turns, so they share one
+finished read; one that was stopped or timed out leaves the next to try. A
 read that fails part way proves nothing, even when the probe exits cleanly.
 A long-form layout replayed when no reachable node holds a prepared proof can
 still be refused.
