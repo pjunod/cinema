@@ -5,12 +5,12 @@
     "show-open": {
       "role": "outsider", "join_kind": "join", "member_state": null, "can_end": false, "can_skip": false,
       "state_line": "Open binge · anyone can join", "waiting_line": "Waiting for someone to join", "pause": null,
-      "up_next": {"next": {"season": 1, "episode": 7, "playable": false}, "state": "almost", "line": "Almost ready", "reason": null, "can_skip": false}
+      "up_next": {"next": {"season": 1, "episode": 7, "playable": false}, "state": "almost", "line": "Almost ready", "reason": "You can play it once it's ready.", "can_skip": false}
     },
     "show-open-joining": {
       "role": "asked", "join_kind": "join", "member_state": null, "can_end": false, "can_skip": false,
       "state_line": "Binging · keeping 3 episodes ready", "waiting_line": null, "pause": null,
-      "up_next": {"next": {"season": 1, "episode": 8, "playable": false}, "state": "almost", "line": "Almost ready · 62%", "reason": null, "can_skip": false}
+      "up_next": {"next": {"season": 1, "episode": 8, "playable": false}, "state": "almost", "line": "Almost ready · 62%", "reason": "You can play it once it's ready.", "can_skip": false}
     },
     "show-none": {
       "role": "no_plan", "join_kind": "ask", "member_state": null, "can_end": false, "can_skip": false,
@@ -31,7 +31,7 @@
         "1:7": "Ready", "1:8": "Downloading 62%", "1:9": "Searching", "1:10": "Not downloaded yet",
         "2:1": "Airs Jan 8, 2027", "1:11": null
       },
-      "up_next": {"next": {"season": 1, "episode": 8, "playable": false}, "state": "almost", "line": "Almost ready · 62%", "reason": null, "can_skip": true}
+      "up_next": {"next": {"season": 1, "episode": 8, "playable": false}, "state": "almost", "line": "Almost ready · 62%", "reason": "You can play it once it's ready.", "can_skip": true}
     },
     "show-member-paused": {
       "role": "member", "join_kind": "ask", "member_state": "paused", "can_end": false, "can_skip": false,
@@ -68,7 +68,7 @@
       "role": "member", "join_kind": "ask", "member_state": "active", "can_end": false, "can_skip": true,
       "state_line": "Binging · keeping 3 episodes ready", "waiting_line": "Waiting for sam to catch up",
       "pause": "You'll stop holding episodes in 2 days",
-      "up_next": {"next": {"season": 1, "episode": 10, "playable": false}, "state": "group", "line": "Waiting for sam to catch up", "reason": null, "can_skip": false}
+      "up_next": {"next": {"season": 1, "episode": 10, "playable": false}, "state": "group", "line": "Waiting for sam to catch up", "reason": "The binge is out of space until they catch up, pause or leave.", "can_skip": false}
     },
     "show-pending-approval": {
       "role": "member", "join_kind": "ask", "member_state": "active", "can_end": true, "can_skip": true,

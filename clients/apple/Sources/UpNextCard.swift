@@ -5,9 +5,9 @@ import SwiftUI
 // show: one end-of-episode path, with a binge plan's states as extra states.
 //
 //   Ready              a playable file: 10 s countdown (autoplay on), Play now, Cancel
-//   Almost ready       Curator is fetching it: progress, countdown held, Skip, Close
+//   Almost ready       Curator is fetching it: progress, countdown held, what happens then, Skip, Close
 //   Not available yet  searching, not aired, removed…: the reason, Skip, Close
-//   Waiting on group   the plan waits for someone: their names, Close
+//   Waiting on group   the plan waits for someone: their names, why, Close
 //
 // The next episode is found by `AppModel.upNextTarget(after:)`, the rule
 // autoplay always used. The library learns of an episode only once its file is
@@ -103,7 +103,9 @@ final class UpNextModel: ObservableObject {
         syncCountdown()
     }
 
-    var view: BingeUpNextView { bingeUpNextState(status, target.facts, viewer, people: BingePeopleCache.current(user: viewer.id)) }
+    var view: BingeUpNextView {
+        bingeUpNextState(status, target.facts, viewer, people: BingePeopleCache.current(user: viewer.id), autoplay: autoplay)
+    }
 
     var title: String {
         let item = target.item

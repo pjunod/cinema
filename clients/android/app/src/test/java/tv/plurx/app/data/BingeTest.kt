@@ -342,7 +342,9 @@ class BingeTest {
         assertTrue(cards[2] is BingeRailCard.OpenPlan)
         val people = Net.json.decodeFromString(BingePeople.serializer(), text("people")).people
         assertEquals(listOf("sam invited you to binge Severance"), bingeRailLines(cards[0], "Severance", overview.me, people))
-        assertEquals(listOf("Binging · keeping 3 episodes ready", "Next S1 E7"), bingeRailLines(cards[1], "Show", overview.me, people))
+        assertEquals(listOf("Binging · keeping 3 episodes ready", "Next S1 E7", "With sam and guest"), bingeRailLines(cards[1], "Show", overview.me, people))
+        val held = overview.copy(plans = overview.plans.map { it.copy(waiting = "group", waiting_for = listOf(3)) })
+        assertEquals("Waiting for sam to catch up", bingeRailLines(bingeRailCards(held)[1], "Show", overview.me, people).first())
         assertEquals(listOf("Open to join"), bingeRailLines(cards[2], "Pluribus", overview.me, people))
         assertTrue(bingeRailCards(BingeOverview(supported = false)).isEmpty())
         assertEquals(listOf("inv-inv-3", "plan-41", "open-42"), cards.map { it.id })
@@ -410,5 +412,34 @@ class BingeTest {
         assertEquals(1111L, context.itemId)
         assertNull(bingePageContext(ItemDetail(Item(id = 1, kind = "movie", title = "Heat"))))
         assertNull(bingePageContext(ItemDetail(season.copy(season_number = 0), ancestors = listOf(show))))
+    }
+
+    @Test
+    fun aRailCardSaysWhatThePlanWaitsForAndWhoIsWatchingAlong() {
+        assertEquals("Waiting for sam to catch up", bingeRailLine(fixture("show-waiting-group")))
+        assertEquals("Binging · keeping 3 episodes ready", bingeRailLine(fixture("show-member-active")))
+        val pending = fixture("show-pending-approval")
+        assertEquals("This binge was declined", bingeRailLine(fixture("show-declined")))
+        assertEquals("the approver is named", bingeStatusLine(pending).state, bingeRailLine(pending))
+        fun person(id: Long?, name: String, state: String) = BingeMember(user_id = id, user = name, state = state)
+        val plan = pending.copy(members = listOf(person(2, "mia", "active"), person(3, "sam", "active"), person(4, "jo", "paused"), person(null, "guest", "active")))
+        assertEquals("With sam and guest", bingeRailWith(plan, 2))
+        assertEquals(null, bingeRailWith(plan.copy(members = plan.members.take(1)), 2))
+    }
+
+    @Test
+    fun thePersonTheGroupWaitsForIsNotToldToWaitForThemselves() {
+        val next = UpNextFacts(season = 1, episode = 10, playable = false)
+        val card = bingeUpNextState(fixture("show-waiting-group").copy(waiting_for = listOf(2)), next, viewer)
+        assertEquals(UpNextState.Group, card.state)
+        assertEquals(null, card.reason)
+    }
+
+    @Test
+    fun anAlmostReadyCardSaysWhetherItPlaysByItself() {
+        val next = UpNextFacts(season = 1, episode = 8, playable = false)
+        val status = fixture("show-member-active")
+        assertEquals("Plays by itself once it's ready.", bingeUpNextState(status, next, viewer, autoplay = true).reason)
+        assertEquals("You can play it once it's ready.", bingeUpNextState(status, next, viewer).reason)
     }
 }

@@ -283,15 +283,18 @@ extension PlurxAPI {
 
 /// Every string the binge screens show. `tests/contracts/binge/copy.json` is
 /// the same table and `BingeTests` holds them equal, so the three clients
-/// cannot drift. Provisional until checked against the owner's mockup.
+/// cannot drift. Checked against the owner's mockups on 2026-12-26.
 enum BingeCopy {
     static let table: [String: String] = [
-        "consent": "Joining shares what you watch of this show with Curator, by name, even if \"Send watch state to Curator\" is off.",
+        "consent": "Joining shares what you watch of this show with Curator, by name, even if \"Send watch state to Curator\" is off. The binge's members, whoever started it and this server's admins can see which episode you are on.",
         "just_watch_title": "Just watch, don't join",
         "just_watch_body": "Episodes you're watching are kept for up to 21 days. Curator is told someone is watching, not who. In a small household it may still be easy to guess.",
         "what_comes_back": "Episodes from your starting point that were removed will be downloaded again, as space allows.",
         "pause_rule": "If you stop watching for {pause_days} days while an episode is ready for you, you're paused and stop holding episodes. Play the show to pick up again.",
         "rules.window": "Keeps {lookahead} ready ahead of each person, and {keep_after} behind.",
+        "rules.removal": "An episode this binge downloaded is removed once nobody in it is waiting for it. Anyone who is paused or skipped it isn't waited for. It never removes episodes that were already in the library.",
+        "rules.approval": "{approver} approves a binge before it starts. After that, the first episode can take a while.",
+        "rules.approval_unnamed": "The server's owner approves a binge before it starts. After that, the first episode can take a while.",
         "state.pending_approval": "Waiting for {approver} to approve",
         "state.active": "Binging · keeping {lookahead} ready",
         "state.caught_up": "Caught up · new episodes arrive as they air",
@@ -339,6 +342,7 @@ enum BingeCopy {
         "ep.skipped": "Skipped",
         "act.start": "Start a binge",
         "act.start_submit": "Start",
+        "start.title": "Binge {show}",
         "act.ask": "Ask {approver}",
         "act.start_at": "Start at",
         "act.season": "Season",
@@ -373,6 +377,7 @@ enum BingeCopy {
         "invite.open_plan": "Open binge · join {show}",
         "rail.title": "Binging",
         "rail.next": "Next S{s} E{e}",
+        "rail.with": "With {names}",
         "rail.open": "Open to join",
         "upnext.kicker": "Up next",
         "upnext.ready": "Up next in {n}",
@@ -380,10 +385,13 @@ enum BingeCopy {
         "upnext.cancel": "Cancel",
         "upnext.almost": "Almost ready · {pct}%",
         "upnext.almost_plain": "Almost ready",
+        "upnext.almost_auto": "Plays by itself once it's ready.",
+        "upnext.almost_manual": "You can play it once it's ready.",
         "upnext.unavailable": "Not available yet",
         "upnext.missing": "The file for this episode is missing.",
         "upnext.group": "Waiting for {names} to catch up",
         "upnext.group_unknown": "Waiting for others to catch up",
+        "upnext.group_body": "The binge is out of space until they catch up, pause or leave.",
         "err.upgrading": "The server is being upgraded. Try again in a few minutes.",
         "err.unsupported": "This Curator doesn't support binge plans.",
         "err.no_curator": "Binge plans need Curator to be connected.",
@@ -604,6 +612,24 @@ func bingeStatusLine(_ status: BingeStatus?, people: [BingePerson] = []) -> (sta
     return (state, waiting)
 }
 
+/// The Home rail's line for a plan: what it is waiting for, else its state. A
+/// plan nobody approved keeps its state line, which names the approver.
+func bingeRailLine(_ plan: BingeStatus, people: [BingePerson] = []) -> String? {
+    let line = bingeStatusLine(plan, people: people)
+    return plan.state == .pendingApproval || plan.state == .declined ? line.state : line.waiting ?? line.state
+}
+
+/// "With Sam and Mia": the other people watching along, or nil when there are
+/// none. Someone paused holds nothing, so they are not named.
+func bingeRailWith(_ plan: BingeStatus, me: Int?) -> String? {
+    var names: [String] = []
+    for member in plan.members ?? [] where member.state == .active && (member.userId == nil || member.userId != me) {
+        guard let name = member.user, !name.isEmpty, !names.contains(name) else { continue }
+        names.append(name)
+    }
+    return names.isEmpty ? nil : BingeCopy.text("rail.with", ["names": bingeJoinNames(names)])
+}
+
 /// The read's entry for one episode, matched by number.
 func bingeEpisodeEntry(_ status: BingeStatus?, season: Int, episode: Int) -> BingeEpisodeEntry? {
     (status?.episodes ?? []).first { $0.season == season && $0.episode == episode }
@@ -761,7 +787,9 @@ struct BingeUpNextView: Equatable {
 /// What the Up next card shows for the next episode (PHASE3-PLAN §2.5).
 /// Playback never waits on binge: a playable file is Ready whatever the read
 /// says, and with no read the card is drawn from the library alone.
-func bingeUpNextState(_ status: BingeStatus?, _ next: BingeUpNextFacts, _ viewer: BingeViewer, people: [BingePerson] = []) -> BingeUpNextView {
+/// `autoplay`: whether the card counts down once it is Ready.
+func bingeUpNextState(_ status: BingeStatus?, _ next: BingeUpNextFacts, _ viewer: BingeViewer, people: [BingePerson] = [],
+                      autoplay: Bool = false) -> BingeUpNextView {
     let usable = status.flatMap { $0.isOff ? nil : $0 }
     let canSkip = usable != nil && next.season > 0 && !next.missing && bingeCanSkip(usable, viewer)
     if next.playable {
@@ -773,16 +801,19 @@ func bingeUpNextState(_ status: BingeStatus?, _ next: BingeUpNextFacts, _ viewer
     let inPlan = usable.map { [.member, .asked].contains(bingeRole($0, viewer)) } ?? false
     if let usable, inPlan, usable.waiting == .group, !(entry?.state == .ready || entry?.state == .kept) {
         let who = bingeNameText(bingeNames(usable, usable.waitingFor ?? [], people: people))
+        // The person waited for has nobody else to wait on.
+        let held = usable.me(viewer).map { (usable.waitingFor ?? []).contains($0) } ?? false
         return BingeUpNextView(state: .group, line: who.map { BingeCopy.text("upnext.group", ["names": $0]) } ?? BingeCopy.text("upnext.group_unknown"),
-                               reason: nil, pct: nil, canSkip: false)
+                               reason: held ? nil : BingeCopy.text("upnext.group_body"), pct: nil, canSkip: false)
     }
+    let then = BingeCopy.text(autoplay ? "upnext.almost_auto" : "upnext.almost_manual")
     if let entry, entry.state == .downloading {
         let pct = bingePercent(entry.progress)
-        return BingeUpNextView(state: .almost, line: BingeCopy.text("upnext.almost", ["pct": pct]), reason: nil, pct: pct, canSkip: canSkip)
+        return BingeUpNextView(state: .almost, line: BingeCopy.text("upnext.almost", ["pct": pct]), reason: then, pct: pct, canSkip: canSkip)
     }
     // Curator has it; the library has not caught up yet.
     if let entry, entry.state == .ready || entry.state == .kept {
-        return BingeUpNextView(state: .almost, line: BingeCopy.text("upnext.almost_plain"), reason: nil, pct: nil, canSkip: canSkip)
+        return BingeUpNextView(state: .almost, line: BingeCopy.text("upnext.almost_plain"), reason: then, pct: nil, canSkip: canSkip)
     }
     let badge = entry != nil ? bingeBadge(usable, season: next.season, episode: next.episode, people: people) : nil
     let reason = badge?.text ?? (next.offloaded ? BingeCopy.text("ep.offloaded") : BingeCopy.text("upnext.missing"))

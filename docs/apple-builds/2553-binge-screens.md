@@ -2,8 +2,8 @@
 
 Issue: #2553
 
-**Status:** built and simulator-tested; physical device acceptance and the
-owner's copy pass pending.
+**Status:** built and simulator-tested; copy checked against the mockups;
+physical device acceptance pending.
 
 A show page and its regular season pages carry the binge strip: start a binge,
 accept or decline an invitation, ask to join (or join at once a plan the owner
@@ -16,6 +16,6 @@ returned to the control that opened them. Home gains a Binging rail after Next
 Up, which also offers each plan the owner opened as an Open to join card. At the end of an episode the player shows an Up next card for every show:
 a 10-second countdown when autoplay is on, or why the next episode is not ready
 yet. An episode the plan is still fetching is named before it is in the library,
-and the card becomes playable when it lands. The screens follow the shared fixtures and provisional copy in
+and the card becomes playable when it lands. The screens follow the shared fixtures and copy in
 `tests/contracts/binge/`, which the web client uses too. No device deployment
 is claimed by this note.

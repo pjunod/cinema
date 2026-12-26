@@ -69,6 +69,7 @@ test("the card draws each of the four states with its own actions", () => {
   const almost = draw(fixture("show-member-active"), episode(8, 1, 8, {playable: false}));
   assert.match(almost, /data-upnext-state="almost">Almost ready · 62%/);
   assert.match(almost, /role="progressbar"[^>]*aria-valuenow="62"/);
+  assert.match(almost, /upnext-reason">Plays by itself once it's ready\./);
   assert.match(almost, /data-upnext-action="skip"/);
   assert.doesNotMatch(almost, /data-upnext-action="play"/);
   const unavailable = draw(fixture("show-outsider"), episode(21, 2, 1, {playable: false}));
@@ -113,6 +114,10 @@ test("with autoplay off the card shows with no countdown", async () => {
   assert.deepEqual(h.opened, []);
   await h.ctx.upNextAct("play");
   assert.deepEqual(h.opened, ["8"], "Play now still plays");
+  const waiting = harness({autoplay: false, status: fixture("show-member-active")});
+  waiting.ctx.openUpNext(episode(8, 1, 8, {playable: false}), () => true);
+  await flush();
+  assert.match(waiting.host.children[0].html, /You can play it once it's ready\./);
 });
 
 test("Almost ready holds the countdown, then turns Ready when the file lands", async () => {

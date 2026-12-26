@@ -82,6 +82,7 @@ test("binge strip and dialogs keep work on screen and focus where it belongs",as
    await page.waitForFunction(()=>document.querySelectorAll("#binge-people input").length===2);
    await onScreen(dialog,viewport,`${label} start dialog`);
    await onScreen(dialog.locator("[data-binge-primary]"),viewport,`${label} start primary action`);
+   await onScreen(dialog.locator(".binge-consent"),viewport,`${label} start consent line`);
    assert.equal(await page.evaluate(()=>document.querySelector("dialog#binge-start").contains(document.activeElement)),true,`${label}: focus moved into the dialog`);
    assert.equal(await page.evaluate(()=>{const d=document.querySelector("dialog#binge-start");return d.scrollWidth<=d.clientWidth+1;}),true,`${label}: no horizontal scroll`);
    for(const name of await page.$$eval("#binge-people .binge-person span",spans=>spans.map(s=>{const r=s.getBoundingClientRect();return {text:s.textContent,oneLine:r.height<30,wide:r.width>=s.scrollWidth-1};})))

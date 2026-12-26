@@ -396,6 +396,46 @@ final class BingeTests: XCTestCase {
         XCTAssertFalse(UpNextCard.refocus(held: "upnext:skip", last: "upnext:close", old: almost, new: ["upnext:skip"]))
     }
 
+    func testARailCardSaysWhatThePlanWaitsForAndWhoIsWatchingAlong() throws {
+        XCTAssertEqual(bingeRailLine(try Self.status("show-waiting-group")), "Waiting for sam to catch up")
+        XCTAssertEqual(bingeRailLine(try Self.status("show-member-active")), "Binging · keeping 3 episodes ready")
+        let pending = try Self.status("show-pending-approval")
+        XCTAssertEqual(bingeRailLine(pending), bingeStatusLine(pending).state, "the approver is named")
+        XCTAssertEqual(bingeRailLine(try Self.status("show-declined")), "This binge was declined")
+        var plan = BingeStatus(supported: true)
+        plan.members = [BingeMember(userId: 2, user: "mia", state: .active), BingeMember(userId: 3, user: "sam", state: .active),
+                        BingeMember(userId: 4, user: "jo", state: .paused), BingeMember(userId: nil, user: "guest", state: .active)]
+        XCTAssertEqual(bingeRailWith(plan, me: 2), "With sam and guest")
+        plan.members = [BingeMember(userId: 2, user: "mia", state: .active)]
+        XCTAssertNil(bingeRailWith(plan, me: 2))
+    }
+
+    func testAnAlmostReadyCardSaysWhetherItPlaysByItself() throws {
+        let status = try Self.status("show-member-active")
+        let next = BingeUpNextFacts(season: 1, episode: 8, playable: false)
+        XCTAssertEqual(bingeUpNextState(status, next, BingeViewer(), autoplay: true).reason, "Plays by itself once it's ready.")
+        XCTAssertEqual(bingeUpNextState(status, next, BingeViewer()).reason, "You can play it once it's ready.")
+    }
+
+    func testThePersonTheGroupWaitsForIsNotToldToWaitForThemselves() throws {
+        var status = try Self.status("show-waiting-group")
+        status.waitingFor = [2]
+        let card = bingeUpNextState(status, BingeUpNextFacts(season: 1, episode: 10, playable: false), BingeViewer())
+        XCTAssertEqual(card.state, .group)
+        XCTAssertNil(card.reason)
+    }
+
+    @MainActor
+    func testTheUpNextCardSaysWhatAutoplayWillDo() throws {
+        let status = try Self.status("show-member-active")
+        var item = Item(id: 8, kind: "episode", title: "Episode")
+        item.seasonNumber = 1
+        item.episodeNumber = 8
+        let target = UpNextTarget(item: item, showId: nil, context: nil, playable: false)
+        XCTAssertEqual(UpNextModel(target: target, autoplay: true, viewer: BingeViewer(), status: status).view.reason, "Plays by itself once it's ready.")
+        XCTAssertEqual(UpNextModel(target: target, autoplay: false, viewer: BingeViewer(), status: status).view.reason, "You can play it once it's ready.")
+    }
+
     func testTheHomeRailPutsInvitationsFirstThenPlansWithTheirOwnNextEpisode() throws {
         let overview = try Self.decode(BingeOverview.self, "overview")
         let people = try XCTUnwrap(Self.decode(BingePeopleAnswer.self, "people").people)
@@ -406,6 +446,11 @@ final class BingeTests: XCTestCase {
         XCTAssertEqual(cards[0].line, "sam invited you to binge Show C")
         XCTAssertEqual(cards[1].line, "Binging · keeping 3 episodes ready")
         XCTAssertEqual(cards[1].next, "Next S1 E7")
+        XCTAssertEqual(cards[1].company, "With sam and guest")
+        var held = overview
+        held.plans?[0].waiting = .group
+        held.plans?[0].waitingFor = [3]
+        XCTAssertEqual(BingeHomeModel.cards(held, items: items, people: people, viewer: BingeViewer())[1].line, "Waiting for sam to catch up")
         XCTAssertEqual(cards[2].kind, .open(planId: 42))
         XCTAssertEqual(cards[2].line, "Open to join")
         XCTAssertTrue(BingeHomeModel.cards(BingeOverview(supported: false), items: items, people: [], viewer: BingeViewer()).isEmpty)

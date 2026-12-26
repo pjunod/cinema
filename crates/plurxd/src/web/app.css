@@ -5072,6 +5072,13 @@ i.p1{background:#6ea8fe}i.p2{background:#8b7cf6}i.p3{background:#2dd4bf}i.p4{bac
 .binge-limit:empty{display:none}
 .binge-rules{color:var(--muted);font-size:14px;display:flex;flex-direction:column;gap:4px}
 .binge-consent{font-size:14px;color:var(--text);border-left:3px solid var(--accent);padding-left:10px}
+.binge-dialog-foot{display:flex;flex-direction:column}
+/* The consent line and the button it is for stay on screen together while the
+   rules scroll. A very short screen has no room for both, so there they scroll. */
+@media(min-height:600px){
+  .binge-dialog{scroll-padding-bottom:280px}
+  .binge-dialog-foot{position:sticky;bottom:-24px;margin-bottom:-24px;padding:8px 0 24px;background:var(--panel)}
+}
 .binge-subhead{margin:0;font-size:17px}
 button.binge-card{font:inherit;font-weight:inherit;color:inherit;text-align:left;padding:0;background:var(--panel2);display:block}
 a.binge-card{display:block;color:inherit;text-decoration:none}
