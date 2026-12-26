@@ -363,6 +363,14 @@ on, so a probe republish drops the record.
   - *Equivalent* needs at least 8 windows with signal, every block with
     NCC ≥ 0.85 and a gain-matched residual ≤ −12 dB, and every lag within
     1 ms of the median.
+  - Revision 3 forgives a block that misses those limits when both tracks
+    stay below −36 dBFS in it, at most one block in 50 is forgiven, and the
+    residual of all blocks together is ≤ −20 dB. An object mix can place a
+    faint bed differently from its channel mix; speech is far louder. A
+    record with missed blocks keeps their number, the level of the loudest
+    and the pooled residual, so the limits can be reviewed without reading
+    the sources again. The −36 dBFS limit rests on one measured title and
+    synthetic counterexamples.
   - Too few windows with signal is *inconclusive*, which is terminal for
     the algorithm revision.
   - Anything else is *different*.
@@ -408,12 +416,17 @@ on, so a probe republish drops the record.
   - Every source the pass reads gets a record, so none is selected again
     under the same algorithm: a source with no candidate pair is recorded
     with no pairs, and a title too short for the windows as inconclusive.
+  - Revision 3 only forgives more than revision 2, so of the revision 2
+    records just those with a *different* pair at one steady lag (within
+    1 ms) are measured again: 15 of 295 records on 2026-12-23. The others
+    stay in force. A node on an older build ignores a revision 3 record and
+    encodes, as it does without one.
   - A source that keeps failing is recorded as unreadable.
 - **Library evidence.** On 2026-12-23 one library held 98 *equivalent* and 43
   *different* pairs. The matching siblings were 6 ms earlier to 38.1 ms
   later, 55 of them by more than 10 ms, the limit until then. The Wild
   Robot is *different* on two quiet blocks of 164 although its E-AC-3 is the
-  same programme, about 24 ms late. Listening checks are still pending.
+  same programme, about 24 ms late; revision 3 answers that. Listening checks are still pending.
   The split rendition and encoded VOD still seal the selected index.
 
 ### 3.3 Object audio and profiles as facts

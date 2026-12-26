@@ -598,6 +598,7 @@ fn equivalence_record(lag_us: i64) -> plurx_core::scan::audio_equivalence::Audio
             max_residual_decibel_tenths: -160,
             windows: 12,
             voiced: 11,
+            misses: None,
         }],
     )
 }
