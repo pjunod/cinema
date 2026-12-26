@@ -34,6 +34,24 @@ async fn private_footprint_release_and_inflight_commit_stay_in_one_owned_domain(
     assert!(!base.path().join(key).exists());
 }
 
+/// Rows behind a running preparation wait for their turn, not for space: its
+/// cap says nothing until it ends. A leftover awaiting cleanup does take room.
+#[tokio::test]
+async fn a_running_preparation_is_not_reported_as_a_lack_of_room() {
+    let base = crate::test_tempdir().expect("settled room");
+    let serve = bare_serve(base.path());
+    let storage = private_storage_fixture(&serve, &"c".repeat(64), 8192, 8192).await;
+    assert_eq!(serve.retained_remaining(8192), 0, "the whole budget is reserved");
+    assert_eq!(serve.settled_retained_remaining(8192), None);
+    serve.shared.test_hooks().private_failures.lock().expect("fault").insert("unlink".into());
+    storage.release();
+    serve.shared.preparation_storage.maintain(&serve.shared).await;
+    assert_eq!(serve.settled_retained_remaining(8192), Some(0), "the next claim sees the leftover too");
+    serve.shared.test_hooks().private_failures.lock().expect("clear fault").clear();
+    drain_private_cleanup(&serve).await;
+    assert_eq!(serve.settled_retained_remaining(8192), Some(8192));
+}
+
 #[tokio::test]
 async fn private_unlink_failure_keeps_capacity_and_does_not_hold_an_in_budget_viewer() {
     let base = crate::test_tempdir().expect("private unlink");

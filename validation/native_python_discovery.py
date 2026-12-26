@@ -125,11 +125,6 @@ def source_cohort(record, text, kind, command, discovery, candidate):
 # platform's native binaries. Extending this set requires reviewing the inputs
 # a body consumes before applying a Darwin result to the Linux preflight.
 MEASURED_PORTABLE_CASES = {
-    'test_qualification_unit_continuation.NativeTopologyWorkflowTailCase.test_native_topology_tail_requires_reviewed_workflow_and_stays_outside_unit_coverage',
-    'test_native_wal_openraft.NativeWalOpenraftCase.test_native_source_recipe_keeps_actual_unprinted_outcome_scope',
-    'test_native_wal_openraft.NativeWalOpenraftCase.test_rejects_unbound_origin_neighbor_target_or_partial_terminal',
-    'test_native_wal_openraft.NativeWalOpenraftCase.test_preceding_command_cannot_absorb_the_unprinted_openraft_result',
-    'test_native_wal_openraft.NativeWalOpenraftCase.test_echoed_next_command_keeps_the_existing_boundary_path',
     'test_retained_lane_commands.NativePythonTransitionCase.test_only_reviewed_whole_preflight_transition_preserves_node_scope',
     'test_native_python_discovery.NativeDiscoveryCase.test_native_skips_remain_unnamed_and_nested_fixtures_do_not_supply_outcomes',
     'test_native_python_discovery.NativeDiscoveryCase.test_refuses_misplaced_adopted_failed_or_ambiguous_discovery',

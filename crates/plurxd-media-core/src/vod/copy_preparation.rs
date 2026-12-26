@@ -576,6 +576,11 @@ impl PreparationAllowance {
         state.released = true;
         let job_admission = state.job_admission.take();
         drop(state);
+        if let Some(shared) = self.shared.upgrade() {
+            shared.retained_artifacts.end_construction(self.nonce);
+        }
+        // Last: the freed slot lets the next claim look, and it must find this
+        // construction already over.
         drop(job_admission);
         if self.key().is_none() && self.finish() {
             return;

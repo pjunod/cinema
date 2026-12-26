@@ -165,6 +165,9 @@ impl PreparedSourcePlayback {
             Some(&self.copy_head_caps),
         )
     }
+    pub(crate) fn target(&self) -> &SourcePlaybackTarget {
+        &self.target
+    }
     pub fn file(&self) -> &MediaFile {
         &self.file
     }

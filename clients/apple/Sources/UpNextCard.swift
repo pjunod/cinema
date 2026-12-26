@@ -10,7 +10,10 @@ import SwiftUI
 //   Waiting on group   the plan waits for someone: their names, Close
 //
 // The next episode is found by `AppModel.upNextTarget(after:)`, the rule
-// autoplay always used. The binge read comes from the show's cache and is
+// autoplay always used. The library learns of an episode only once its file is
+// scanned, so the plan's own list says when one before it, or after its last,
+// is still on its way (`bingeUpNextMissing`): the card then names that one, and
+// becomes the library's episode when it lands. The binge read comes from the show's cache and is
 // re-read with the episode every 30 s while the card is up, so "Almost ready"
 // turns Ready (and starts counting) when the file lands. If the read fails or
 // is slow the card is drawn from the library alone: playback never waits on
@@ -26,10 +29,57 @@ struct UpNextTarget {
     let context: PlayContext?
     /// Whether the file can play now.
     let playable: Bool
+    /// The episode just watched, which the plan's list is read from.
+    var after: After? = nil
+    /// Only the plan knows this episode: `item` stands in for one the library
+    /// does not have yet.
+    var missing = false
+    /// How many polls it has been on disk in Curator and not in the library.
+    var landed = 0
+
+    struct After: Equatable {
+        let itemId: Int
+        let showId: Int?
+        let episode: BingeEpisodeRef
+    }
+
+    /// The episode the card should offer: the one the plan is still fetching,
+    /// or the library's. Nil when there is neither.
+    static func place(_ status: BingeStatus?, _ viewer: BingeViewer, after: After?, library: UpNextTarget?,
+                      landing: BingeEpisodeRef? = nil) -> UpNextTarget? {
+        guard let after, let gap = bingeUpNextMissing(status, viewer, after: after.episode, library: library?.ref, landing: landing)
+        else { return library }
+        // Never a server id, and stable for the episode.
+        var item = Item(id: -(gap.season * 100_000 + gap.episode), kind: "episode", title: "")
+        item.seasonNumber = gap.season
+        item.episodeNumber = gap.episode
+        return UpNextTarget(item: item, showId: after.showId, context: nil, playable: false, after: after, missing: true)
+    }
+
+    private var ref: BingeEpisodeRef { BingeEpisodeRef(season: item.seasonNumber ?? 0, episode: item.episodeNumber ?? 0) }
+
+    /// How many polls the card keeps naming an episode Curator has on disk
+    /// and the library still does not list. It is usually scanned within one;
+    /// it never is when its file is filed under another episode.
+    static let landingPolls = 4
+
+    /// What the card shows after a poll: `library` is the library's answer
+    /// now. Nil when nothing is coming after all.
+    func refreshed(_ status: BingeStatus?, _ viewer: BingeViewer, library: UpNextTarget?) -> UpNextTarget? {
+        guard let status else { return library ?? self }
+        var landed = self.landed
+        if missing, bingeOnDisk((status.episodes ?? []).first(where: { $0.season == ref.season && $0.episode == ref.episode })) {
+            landed += 1
+        }
+        var next = Self.place(status, viewer, after: after, library: library,
+                              landing: missing && landed <= Self.landingPolls ? ref : nil)
+        if next?.missing == true, next?.ref == ref { next?.landed = landed }
+        return next
+    }
 
     var facts: BingeUpNextFacts {
         BingeUpNextFacts(season: item.seasonNumber ?? 0, episode: item.episodeNumber ?? 0, itemId: item.id,
-                         playable: playable && context != nil, offloaded: item.isOffloaded)
+                         playable: playable && context != nil, offloaded: item.isOffloaded, missing: missing)
     }
 }
 
@@ -95,22 +145,35 @@ final class UpNextModel: ObservableObject {
     }
 
     /// Re-read the plan and the episode. A failed read keeps what is shown.
-    func refresh(_ app: AppModel) async {
+    /// False when nothing is coming after all.
+    @discardableResult
+    func refresh(_ app: AppModel) async -> Bool {
         let current = target
         if let showId = current.showId,
            let answer = try? await BingeShowStore.read(app.requireAPI(), show: showId, user: viewer.id) {
             if target.item.id == current.item.id { apply(status: answer) }
         }
-        if let fresh = await app.upNextTarget(item: current.item.id, showId: current.showId),
-           target.item.id == current.item.id {
-            apply(target: fresh)
+        var library: UpNextTarget?
+        if current.missing, let after = current.after {
+            // Its item is new when it lands, so it is looked for from the
+            // episode just watched.
+            guard let found = try? await app.libraryNext(after: after.itemId) else { return true }
+            library = found.target
+        } else {
+            library = await app.upNextTarget(item: current.item.id, showId: current.showId) ?? current
+            library?.after = current.after
         }
+        // A Skip may have moved the card on, or the card may be closing.
+        guard target.item.id == current.item.id, !Task.isCancelled else { return true }
+        guard let fresh = current.refreshed(status, viewer, library: library) else { return false }
+        apply(target: fresh)
+        return true
     }
 
     /// Skip this episode for the plan, then move to the one after it. False
     /// when there is nothing after it.
     func skip(_ app: AppModel) async -> Bool {
-        guard !busy else { return true }
+        guard !busy, !target.missing else { return true }
         busy = true
         error = nil
         defer { busy = false }
@@ -288,11 +351,11 @@ struct UpNextCard: View {
         }
         .task(id: scenePhase == .active) {
             guard scenePhase == .active else { return }
-            await card.refresh(model)
+            guard await card.refresh(model) else { onClose(); return }
             while !Task.isCancelled {
                 try? await Task.sleep(for: BingeShowModel.pollInterval)
                 guard !Task.isCancelled else { return }
-                await card.refresh(model)
+                guard await card.refresh(model) else { onClose(); return }
             }
         }
     }

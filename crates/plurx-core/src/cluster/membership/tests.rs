@@ -2657,6 +2657,19 @@ async fn aged_committed_learner_clock_response_fixture() {
     let mut identity = selected.identity.clone();
     identity.node_id.clone_from(&learner_id);
     identity.raft_id = token.raft_id;
+    // The state a voter's upgrade starts from when its release adds a
+    // membership table: no node has committed it, and observation, which may
+    // not install it, runs first. On 2026-12-25 that stopped two of three
+    // production voters.
+    leader
+        .client
+        .execute(
+            "membership_test_fixture",
+            "DROP TABLE cluster_node_client_origin",
+            params!(),
+        )
+        .await
+        .expect("cluster schema of the previous release");
     let learner = Box::pin(MembershipManager::clock_observation(
         learner_client.clone(),
         selected.replication_monitor(),
@@ -2681,6 +2694,18 @@ async fn aged_committed_learner_clock_response_fixture() {
     ))
     .await
     .expect("actual committed learner observation manager");
+    assert_eq!(
+        learner
+            .cluster_missing_membership_schema()
+            .await
+            .expect("committed schema"),
+        1,
+        "observation installs nothing"
+    );
+    learner
+        .clock_peers()
+        .await
+        .expect("the clock roster reads no table of the new release");
     let applied = learner_client
         .local_db_raft_metrics()
         .expect("actual local watch")
@@ -4139,6 +4164,24 @@ fn a_replica_missing_part_of_the_membership_schema_is_not_ready_for_a_heartbeat(
     connection
         .query_row(super::NODE_MAINTENANCE_COUNT_SQL, ["node-a"], |_| Ok(()))
         .expect_err("the first heartbeat's own read fails on this replica");
+}
+
+/// 2026-12-25: a binary with a new membership table was deployed to voters of
+/// a running cluster. Before it installs anything, each waited for its replica
+/// to hold that table, which no voter had created, and never started.
+#[test]
+fn a_replica_is_not_asked_for_schema_the_cluster_has_not_installed() {
+    let holds = super::replica_holds_the_cluster_schema;
+    // After this node installed the schema: only a complete replica is ready.
+    assert!(holds(Some(0), 0));
+    assert!(!holds(Some(1), 0));
+    // Before it installs: the cluster lacks the binary's one new table, and a
+    // replica lacking exactly that has caught up.
+    assert!(holds(Some(1), 1));
+    // Still replaying an older table as well: not yet.
+    assert!(!holds(Some(2), 1));
+    // No answer from the replica is never readiness.
+    assert!(!holds(None, 1));
 }
 
 #[test]

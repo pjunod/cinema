@@ -666,7 +666,13 @@ async fn bounded_native_indexed_s_startup_disposes_without_serving() {
             "one durable cleanup adoption preceded the close"
         );
     }
-    drop(runtime);
+    // Join the journal worker: a plain drop leaves SQLite's last close, which
+    // removes the WAL files, racing the reopen.
+    Arc::try_unwrap(runtime)
+        .ok()
+        .expect("the previous owner is gone")
+        .drain()
+        .expect("previous owner's journal worker joined");
 
     // The next daemon is a new process: reopening under the identity this one
     // already recorded must conflict.
@@ -814,7 +820,11 @@ async fn assert_next_boot_disposes(root: &std::path::Path, output: &std::path::P
             .unwrap();
         assert_eq!(holders, 0, "no same-boot adoption was needed");
     }
-    drop(runtime);
+    // Join the journal worker: a plain drop leaves SQLite's last close, which
+    // removes the WAL files, racing the reopen.
+    runtime
+        .drain()
+        .expect("rebooted owner's journal worker joined");
 
     // The next daemon is a new process: reopening under the identity this one
     // already recorded must conflict.
@@ -863,14 +873,16 @@ async fn encoded_s_disposes_after_a_container_restart() {
     };
     let held = start(true);
     assert!(output.join("init.mp4").exists(), "nothing is removed");
-    drop(held);
+    held.drain().expect("the held daemon's journal is closed");
     std::fs::remove_file(foreign).unwrap();
     let settled = start(false);
     settled
         .finish_daemon_startup()
         .await
         .expect("nothing is left to reconcile");
-    drop(settled);
+    settled
+        .drain()
+        .expect("the settled daemon's journal is closed");
     // The next start replays what this one wrote.
     drop(start(false));
 }
@@ -910,14 +922,16 @@ async fn encoded_s_that_is_not_complete_stays_after_a_reboot() {
     assert_eq!(held.accounting().unwrap().unknown_held, 1);
     assert!(held.protects_output_path(&output));
     assert_eq!(init.metadata().unwrap().len(), length - 1);
-    drop(held);
+    held.drain().expect("the held daemon's journal is closed");
     resize(length);
     let settled = start_again(root.path(), Some(boot));
     assert_eq!(settled.accounting().unwrap().unknown_held, 0);
     assert!(!output.exists(), "nothing else kept it");
 }
 
-/// The next daemon on this node, on this boot or on another one.
+/// The next daemon on this node, on this boot or on another one. Drain the one
+/// before it: a dropped runtime still closes its journal on another thread, and
+/// takes the write-ahead log away while the next one opens it.
 fn start_again(root: &std::path::Path, boot: Option<uuid::Uuid>) -> NodeResourceRuntime {
     use crate::resource_custody::{BootIdentity, InstallationContext};
     let mut current = super::super::daemon_owner(

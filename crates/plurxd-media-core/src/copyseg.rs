@@ -2115,6 +2115,8 @@ struct SessionDir {
     /// Media written so far, summed from every published segment's real
     /// duration — what the publish gate measures.
     published_secs: f64,
+    /// See `fmp4::picture_lead_line`.
+    picture_lead_ms: u32,
     /// Withhold `index.m3u8` until this many seconds of media exist.
     gate_secs: u32,
     /// Fixed before the first response and enforced on every segment.
@@ -2193,6 +2195,7 @@ impl SessionDir {
             split_discarded: false,
             entries: String::new(),
             published_secs: 0.0,
+            picture_lead_ms: 0,
             gate_secs,
             target_duration: target_duration.max(1),
             started: false,
@@ -2214,6 +2217,7 @@ impl SessionDir {
                 self.target_duration, self.first_media_sequence, self.init_name,
             )
         };
+        out.push_str(&fmp4::picture_lead_line(self.picture_lead_ms));
         out.push_str(&self.entries);
         if end {
             out.push_str("#EXT-X-ENDLIST\n");
@@ -3090,6 +3094,10 @@ async fn session_directory_gone(dir: &Path) -> bool {
 }
 
 impl CopyPublicationSink for SessionDir {
+    fn set_picture_lead(&mut self, lead_ms: u32) {
+        self.picture_lead_ms = lead_ms;
+    }
+
     fn first_media_sequence(&self) -> u64 {
         self.first_media_sequence
     }
@@ -3344,6 +3352,7 @@ pub(crate) async fn run_observed<R: AsyncRead + Unpin>(
         None,
         None,
         None,
+        None,
     )
     .await
 }
@@ -3371,6 +3380,7 @@ pub(crate) async fn run_observed_retained<R: AsyncRead + Unpin>(
     #[cfg(target_os = "linux")] picture_clock: Option<CopyPicturePipe>,
     hdr10plus: Option<crate::hdr10plus_rolling::RollingHdr10Plus>,
     epoch: Option<CopyWriterEpoch>,
+    film_zero_seconds: Option<u32>,
     cancellation: Option<&tokio_util::sync::CancellationToken>,
 ) -> Outcome {
     match tokio::fs::metadata(&dir).await {
@@ -3415,6 +3425,7 @@ pub(crate) async fn run_observed_retained<R: AsyncRead + Unpin>(
         limits,
         source,
         video,
+        film_zero_seconds,
         cancellation,
     )
     .await

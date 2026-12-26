@@ -449,7 +449,6 @@ class CatalogCase(unittest.TestCase):
             "crates/plurxd-version/build_support/source_date.rs",
             "scripts/build-static-ffprobe",
             "scripts/ci-buildkit-prune",
-            "scripts/ci-execution-mode",
             "scripts/rust-toolchain-image",
             ".forgejo/workflows/rust-toolchain-image.yml",
             "vendor/hiqlite/Cargo.toml",
@@ -2303,7 +2302,7 @@ class CatalogRoutingScopeCase(unittest.TestCase):
     """A `points.toml`-only routing edit runs the Store lane on its content.
 
     Touching any `CI_ROUTING_PATHS` entry used to force `cluster_auth`, and that
-    lane is `replicated Store contracts (legacy)` — 26-29 minutes, and on
+    lane was then `replicated Store contracts (legacy)` — 26-29 minutes, and on
     2026-09-02 a queue that reached 234-minute waits with 27 jobs cancelled
     before they started. Three of the four PRs that took a full `ci` run in a
     four-day sample pulled the lane in by that rule rather than by touching

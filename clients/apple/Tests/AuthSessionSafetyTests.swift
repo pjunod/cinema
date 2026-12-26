@@ -474,6 +474,228 @@ final class AuthSessionSafetyTests: XCTestCase {
         }
     }
 
+    private let deviceStart = #"{"id":"request-1","code":"K7QM-2XRD","secret":"poll-secret","expires_in":300,"interval":2}"#
+
+    func testAnApprovedDeviceSignInIsAdoptedLikeAPasswordSignIn() async throws {
+        AuthSessionHTTP.configure([
+            "/api/v1/server": .http(200, server),
+            "/api/v1/auth/device-sign-ins": .http(201, deviceStart),
+            "/api/v1/auth/device-sign-ins/request-1/poll":
+                .http(200, #"{"status":"approved","token":"device-bearer","user":{"id":7,"username":"viewer"}}"#)
+        ])
+        try await withModel { model, settings, vault, _, _ in
+            await model.connect("https://saved.invalid")
+            let controller = DeviceSignInController(sleep: { _ in })
+            await controller.run(model: model)
+            XCTAssertEqual(model.phase, .ready)
+            XCTAssertFalse(model.busy)
+            XCTAssertEqual(model.username, "viewer")
+            XCTAssertEqual(settings.userId, 7)
+            XCTAssertEqual(vault.value, "device-bearer")
+            XCTAssertEqual(Session.shared.credentials.token, "device-bearer")
+            let unauthenticated = AuthSessionHTTP.requests.filter { $0.url?.path.hasPrefix("/api/v1/auth/device-sign-ins") == true }
+            XCTAssertEqual(unauthenticated.count, 2)
+            XCTAssertTrue(unauthenticated.allSatisfy { $0.value(forHTTPHeaderField: "Authorization") == nil })
+        }
+    }
+
+    func testAServerWithoutDeviceSignInLeavesThePasswordForm() async throws {
+        AuthSessionHTTP.configure([
+            "/api/v1/server": .http(200, server),
+            "/api/v1/auth/device-sign-ins": .http(404, "{}")
+        ])
+        try await withModel { model, _, vault, _, _ in
+            await model.connect("https://saved.invalid")
+            let controller = DeviceSignInController(sleep: { _ in })
+            await controller.run(model: model)
+            XCTAssertEqual(controller.state, .hidden)
+            XCTAssertEqual(model.phase, .needLogin)
+            XCTAssertNil(model.authError)
+            XCTAssertNil(vault.value)
+        }
+    }
+
+    func testAPassingStartFailureIsRetriedWithBackoffUntilACodeArrives() async throws {
+        let unreachable: [AuthSessionHTTP.Answer] = [.http(429, "{}"), .failed(.notConnectedToInternet), .http(503, "{}")]
+        AuthSessionHTTP.configure(["/api/v1/server": .http(200, server), "/api/v1/auth/device-sign-ins": unreachable[0]])
+        try await withModel { model, _, _, _, _ in
+            await model.connect("https://saved.invalid")
+            var waits: [Int] = []
+            var states: [DeviceSignInController.State] = []
+            var controller: DeviceSignInController!
+            controller = DeviceSignInController(sleep: { [server, deviceStart] seconds in
+                waits.append(seconds)
+                states.append(controller.state)
+                guard seconds >= 30 else { return }
+                let next: AuthSessionHTTP.Answer = waits.count < unreachable.count
+                    ? unreachable[waits.count] : .http(201, deviceStart)
+                AuthSessionHTTP.replaceAnswers([
+                    "/api/v1/server": .http(200, server),
+                    "/api/v1/auth/device-sign-ins": next,
+                    "/api/v1/auth/device-sign-ins/request-1/poll": .http(200, #"{"status":"denied"}"#)
+                ])
+            })
+            await controller.run(model: model)
+            XCTAssertEqual(waits, [30, 60, 60, 2])
+            XCTAssertEqual(Array(states.prefix(3)), [.retrying, .retrying, .retrying])
+            XCTAssertEqual(controller.state, .denied)
+        }
+    }
+
+    func testLeavingDuringTheBackoffStopsAsking() async throws {
+        AuthSessionHTTP.configure(["/api/v1/server": .http(200, server), "/api/v1/auth/device-sign-ins": .http(500, "{}")])
+        try await withModel { model, _, _, _, _ in
+            await model.connect("https://saved.invalid")
+            let controller = DeviceSignInController(sleep: { _ in throw CancellationError() })
+            await controller.run(model: model)
+            XCTAssertEqual(controller.state, .retrying)
+            XCTAssertEqual(requestCount("/api/v1/auth/device-sign-ins"), 1)
+        }
+    }
+
+    func testADeclinedDeviceSignInStopsUntilANewCodeIsAsked() async throws {
+        AuthSessionHTTP.configure([
+            "/api/v1/server": .http(200, server),
+            "/api/v1/auth/device-sign-ins": .http(201, deviceStart),
+            "/api/v1/auth/device-sign-ins/request-1/poll": .http(200, #"{"status":"denied"}"#)
+        ])
+        try await withModel { model, _, vault, _, _ in
+            await model.connect("https://saved.invalid")
+            let controller = DeviceSignInController(sleep: { _ in })
+            await controller.run(model: model)
+            await controller.run(model: model)
+            XCTAssertEqual(controller.state, .denied)
+            XCTAssertEqual(requestCount("/api/v1/auth/device-sign-ins"), 1)
+            XCTAssertEqual(model.phase, .needLogin)
+            XCTAssertNil(vault.value)
+        }
+    }
+
+    #if !os(tvOS)
+    private let nearbyPath = "/api/v1/auth/device-sign-ins/nearby"
+    private let nearbyClaimPath = "/api/v1/auth/device-sign-ins/a/claim"
+    private let nearbyBoth = #"{"requests":[{"id":"a","device":"Apple TV","expires_in":120,"choices":[12,47,83]},{"id":"b","device":"iPad","expires_in":200,"choices":[21,54,90]}],"poll_after":10}"#
+    private let nearbyLast = #"{"requests":[],"poll_after":null}"#
+
+    private func signedIn(_ model: AppModel) {
+        model.phase = .ready
+        Session.shared.setCredentials(origin: model.origin, token: "saved-bearer")
+    }
+
+    func testNearbyPollingStopsWhenToldNotToAskAgain() async throws {
+        AuthSessionHTTP.configure([nearbyPath: .http(200, nearbyBoth)])
+        try await withModel { model, _, _, defaults, _ in
+            signedIn(model)
+            var waits: [Int] = []
+            var offers: [String?] = []
+            var controller: DeviceSignInNearbyController!
+            controller = DeviceSignInNearbyController(defaults: defaults, sleep: { [nearbyPath, nearbyLast] seconds in
+                waits.append(seconds)
+                offers.append(controller.offer?.id)
+                AuthSessionHTTP.replaceAnswers([nearbyPath: .http(200, nearbyLast)])
+            })
+            await controller.run(model: model, active: true)
+            XCTAssertEqual(waits, [10])
+            XCTAssertEqual(offers, ["a"])
+            XCTAssertNil(controller.offer)
+            XCTAssertEqual(requestCount(nearbyPath), 2)
+        }
+    }
+
+    func testNearbyPollingStopsOnARefusalAndStaysOffWhenTurnedOff() async throws {
+        for status in [401, 404] {
+            AuthSessionHTTP.configure([nearbyPath: .http(status, "{}")])
+            try await withModel { model, _, _, defaults, _ in
+                signedIn(model)
+                let controller = DeviceSignInNearbyController(defaults: defaults, sleep: { _ in
+                    XCTFail("kept polling after \(status)")
+                    throw CancellationError()
+                })
+                await controller.run(model: model, active: true)
+                XCTAssertEqual(requestCount(nearbyPath), 1)
+                XCTAssertEqual(model.phase, .ready)
+            }
+        }
+        AuthSessionHTTP.configure([nearbyPath: .http(200, nearbyBoth)])
+        try await withModel { model, _, _, defaults, _ in
+            signedIn(model)
+            let controller = DeviceSignInNearbyController(defaults: defaults, sleep: { _ in throw CancellationError() })
+            await controller.run(model: model, active: false)
+            defaults.set(false, forKey: DeviceSignInNearbyController.enabledKey)
+            await controller.run(model: model, active: true)
+            XCTAssertEqual(requestCount(nearbyPath), 0)
+            XCTAssertNil(controller.offer)
+        }
+    }
+
+    func testAWrongNearbyNumberIsNeverOfferedAgain() async throws {
+        AuthSessionHTTP.configure([
+            nearbyPath: .http(200, nearbyBoth),
+            nearbyClaimPath: .http(409, #"{"code":"sign_in_match_wrong","message":"wrong"}"#)
+        ])
+        try await withModel { model, _, _, defaults, _ in
+            signedIn(model)
+            let controller = DeviceSignInNearbyController(defaults: defaults, sleep: { _ in throw CancellationError() })
+            await controller.run(model: model, active: true)
+            XCTAssertEqual(controller.offer?.id, "a")
+            await controller.pick(12, model: model)
+            XCTAssertEqual(controller.notice, DeviceSignInNearbyController.wrongNumber)
+            XCTAssertNil(controller.offer)
+            XCTAssertNil(controller.claim)
+            // The next one follows the message, without waiting for a poll.
+            controller.dismissNotice()
+            XCTAssertEqual(controller.offer?.id, "b")
+            XCTAssertEqual(requestCount(nearbyPath), 1)
+            // The server still listing the wrong one changes nothing.
+            await controller.run(model: model, active: true)
+            XCTAssertEqual(controller.offer?.id, "b")
+        }
+    }
+
+    func testNotMeRetiresOneRequestAndMutesOnlyAfterTheLast() async throws {
+        AuthSessionHTTP.configure([nearbyPath: .http(200, nearbyBoth)])
+        try await withModel { model, _, _, defaults, _ in
+            signedIn(model)
+            let controller = DeviceSignInNearbyController(defaults: defaults, sleep: { _ in throw CancellationError() })
+            await controller.run(model: model, active: true)
+            controller.notMe()
+            XCTAssertEqual(controller.offer?.id, "b")
+            XCTAssertEqual(controller.muteRemaining, 0)
+            await controller.run(model: model, active: true)
+            XCTAssertEqual(controller.offer?.id, "b")
+            controller.notMe()
+            XCTAssertNil(controller.offer)
+            XCTAssertGreaterThan(controller.muteRemaining, 590)
+            // Neither comes back once the quiet is over.
+            defaults.removeObject(forKey: DeviceSignInNearbyController.mutedUntilKey)
+            await controller.run(model: model, active: true)
+            XCTAssertNil(controller.offer)
+        }
+    }
+
+    func testARightNearbyNumberOpensTheApprovalAndSignOutDropsIt() async throws {
+        AuthSessionHTTP.configure([
+            nearbyPath: .http(200, nearbyBoth),
+            nearbyClaimPath: .http(200, #"{"id":"a","device":"Apple TV","address":"192.168.1.9","same_network":true,"expires_in":100}"#)
+        ])
+        try await withModel { model, _, _, defaults, _ in
+            signedIn(model)
+            let controller = DeviceSignInNearbyController(defaults: defaults, sleep: { _ in throw CancellationError() })
+            await controller.run(model: model, active: true)
+            await controller.pick(47, model: model)
+            XCTAssertEqual(controller.claim?.id, "a")
+            XCTAssertNil(controller.offer)
+            // Going inactive under the approval sheet keeps it.
+            await controller.run(model: model, active: false)
+            XCTAssertEqual(controller.claim?.id, "a")
+            model.changeServer()
+            await controller.run(model: model, active: true)
+            XCTAssertNil(controller.claim)
+            XCTAssertNil(controller.offer)
+        }
+    }
+    #endif
+
     func testChangeServerWinsAgainstLateConnectSuccess() async throws {
         let entered = expectation(description: "candidate identity request pending")
         AuthSessionHTTP.configure(["/api/v1/server": .held], entered: { entered.fulfill() })

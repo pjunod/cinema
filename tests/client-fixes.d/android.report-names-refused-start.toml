@@ -1,0 +1,8 @@
+# A report from the native apps showed a refused start as a bare status, or not at all.
+[[fixes]]
+id = "android.report-names-refused-start"
+commits = ["a7914d5d8882602f4a0380b5dc79a314a0aac1d6"]
+source = "clients/android/app/src/main/java/tv/plurx/app/diagnostics/DiagnosticRequest.kt"
+source_anchor = "fun answered(response: Response, readRefusal: Boolean = true): Response {"
+test = "clients/android/app/src/test/java/tv/plurx/app/diagnostics/DiagnosticRequestTest.kt"
+test_anchor = "@Test fun refusedMovieStartNamesItsRouteAndTypedCode()"

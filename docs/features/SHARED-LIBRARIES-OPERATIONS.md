@@ -135,6 +135,18 @@ code and correlation UUIDs; they do not include invitation secrets, Tailscale
 consent links or peer credentials. A probe failure never substitutes for an
 actual import or pairing approval.
 
+### When Cinema shows an authorization link
+
+Import accepts the sender's Tailscale device share with the saved API key. The
+link appears only when that did not work, with the reason beside it. The usual
+ones are no saved key, an expired key, a key whose user does not own this
+Cinema's Tailscale device, and a share that expired or was already used. A
+share accepted by an interrupted attempt is recognized and not accepted twice.
+Re-pairing an existing import still asks for the link.
+
+Logs name each result as `Tailscale device share acceptance` with the
+invitation's UUID and the outcome, never the link.
+
 ### When shared playback cannot prepare
 
 On a private HTTP origin, playback request identities use `getRandomValues`

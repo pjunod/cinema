@@ -43,8 +43,10 @@ final class MeridianTests: XCTestCase {
             // Settings is behind the gear: it has a place in the bar only
             // while it is open, so leaving it takes it off the bar and its
             // screen is told it disappeared, once. Its stack and state are
-            // kept, which the check above has already required.
-            XCTAssertEqual(hostDisappearances, nativeDisappearances + (HomeTab.usesPhoneBar ? 1 : 0),
+            // kept, which the check above has already required. The native
+            // control has no gear, and its own count differs between iOS 26
+            // and 27, so a phone is not measured against it.
+            XCTAssertEqual(hostDisappearances, HomeTab.usesPhoneBar ? 1 : nativeDisappearances,
                 "Leaving a gear destination on a phone hides it exactly once")
         } else {
             XCTAssertEqual(hostDisappearances, 1, "The legacy container forwards disappearance")

@@ -8,6 +8,8 @@ mod census;
 mod child_limits;
 #[cfg(target_os = "linux")]
 pub(crate) mod contained_launch;
+#[cfg(target_os = "linux")]
+pub use contained_launch::{confine_writes, write_confinement_available};
 pub mod containment;
 #[cfg(target_os = "linux")]
 pub(crate) mod fixed_planning_engine;

@@ -37,11 +37,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.SemanticsPropertyKey
 import androidx.compose.ui.semantics.SemanticsPropertyReceiver
 import androidx.compose.ui.semantics.semantics
@@ -52,7 +55,10 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
@@ -73,8 +79,12 @@ internal var SemanticsPropertyReceiver.authTextEditing by AuthTextEditingKey
 private fun AuthScaffold(
     subtitle: String,
     error: String?,
+    aside: (@Composable () -> Unit)? = null,
     content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit,
 ) {
+    // A television (and any wide screen) puts the aside beside the form, where
+    // it is on screen without the form having to scroll to it.
+    val beside = LocalConfiguration.current.screenWidthDp >= 720
     Box(
         Modifier
             .fillMaxSize()
@@ -83,17 +93,25 @@ private fun AuthScaffold(
             .padding(24.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Column(
-            modifier = Modifier.widthIn(max = 420.dp).fillMaxWidth().verticalScroll(rememberScrollState()),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(48.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text("cinema", fontSize = 40.sp, color = Accent, style = MaterialTheme.typography.headlineMedium)
-            Text(subtitle, color = Muted, style = MaterialTheme.typography.bodyMedium)
-            content()
-            if (error != null) {
-                Text(error, color = Accent, style = MaterialTheme.typography.labelMedium)
+            Column(
+                modifier = Modifier.weight(1f, fill = false).widthIn(max = 420.dp).fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                Text("cinema", fontSize = 40.sp, color = Accent, style = MaterialTheme.typography.headlineMedium)
+                Text(subtitle, color = Muted, style = MaterialTheme.typography.bodyMedium)
+                content()
+                if (error != null) {
+                    Text(error, color = Accent, style = MaterialTheme.typography.labelMedium)
+                }
+                if (!beside) aside?.invoke()
             }
+            if (beside) aside?.invoke()
         }
     }
 }
@@ -312,7 +330,17 @@ private fun ServerRow(title: String, detail: String, enabled: Boolean, onClick: 
 fun LoginScreen(vm: AppViewModel, busy: Boolean, error: String?) {
     var user by rememberSaveable { mutableStateOf(vm.username ?: "") }
     var pass by remember { mutableStateOf("") }
-    AuthScaffold(vm.serverName ?: vm.origin, error) {
+    val deviceSignIn by vm.deviceSignIn.collectAsStateWithLifecycle()
+    var codeRequest by remember { mutableStateOf(0) }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val focus = LocalFocusManager.current
+    // Polls only while this screen is composed and the app is in front.
+    LaunchedEffect(vm, lifecycle, codeRequest) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) { vm.runDeviceSignIn() }
+    }
+    val panel: (@Composable () -> Unit)? = if (deviceSignIn == DeviceSignInState.Hidden) null
+    else ({ DeviceSignInPanel(deviceSignIn) })
+    AuthScaffold(vm.serverName ?: vm.origin, error, aside = panel) {
         AuthTextField(
             value = user,
             onValueChange = { user = it },
@@ -337,6 +365,16 @@ fun LoginScreen(vm: AppViewModel, busy: Boolean, error: String?) {
             else Text("Sign in")
         }
         TvTextButton(onClick = { vm.changeServer() }) { Text("Use a different server", color = Muted) }
+        // Last, so the form's D-pad order is the same with or without it.
+        val scanned = (deviceSignIn as? DeviceSignInState.Waiting)?.scanned == true
+        if (scanned || deviceSignIn == DeviceSignInState.Denied) {
+            TvTextButton(onClick = {
+                // This button goes away with the old code; leave focus behind.
+                focus.moveFocus(FocusDirection.Up)
+                vm.retryDeviceSignIn()
+                codeRequest++
+            }) { Text("Get a new code", color = Muted) }
+        }
     }
 }
 

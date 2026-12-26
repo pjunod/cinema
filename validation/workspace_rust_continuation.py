@@ -260,6 +260,12 @@ def job_body(raw, job, next_job):
     return raw[start:finish]
 
 
+def check_body(raw):
+    # The serial Store job followed `check` until it was retired.
+    legacy = b'\n  cluster_store_legacy:\n' in raw
+    return job_body(raw, 'check', 'cluster_store_legacy' if legacy else 'cluster_store_shards')
+
+
 # Reviewed delta (source lease plan step 2): the root-container source
 # recovery ownership step leaves the check job with the host recovery helper
 # and test it exercised. Nothing else in the predecessor's recipe changes.
@@ -611,7 +617,7 @@ def without_full_rust_fixture_storage(raw):
     if start not in raw:
         return raw
     end = b'      - name: Run the non-coverage Rust qualification checks\n'
-    check = job_body(raw, 'check', 'cluster_store_legacy')
+    check = check_body(raw)
     _, opening, remainder = check.partition(start)
     steps, closing, _ = remainder.partition(end)
     added = opening + steps
@@ -682,8 +688,8 @@ def continuation_preflight_recipe(raw):
     hdr_guard = (b'      - name: Validate HDR measurement colour conversion\n'
                  b"        if: needs.preflight.outputs.hdr_rgb_retained != 'true'\n")
     hdr_original = b'      - name: Validate HDR measurement colour conversion\n'
-    check = job_body(raw, 'check', 'cluster_store_legacy')
-    expected_check = job_body(original, 'check', 'cluster_store_legacy').replace(RETIRED_ROOT_RECOVERY_STEP, b'')
+    check = check_body(raw)
+    expected_check = check_body(original).replace(RETIRED_ROOT_RECOVERY_STEP, b'')
     if b'Run an official Rust partition' in check:
         expected_digest = (DAEMON_RECOVERY_OFFICIAL_RUST_CHECK_SHA256
                            if workflow_digest == DAEMON_RECOVERY_WORKFLOW_SHA256
@@ -733,7 +739,7 @@ def source_gate_workflow_compatible(before, after):
 def check_workflow_environment(workflow, expected):
     workflow = selected_preflight_projection(workflow.encode()).decode()
     commands.canonical_job_keys(workflow)
-    job = re.search(r'(?s)\n  check:\n.*?(?=\n  cluster_store_legacy:)', workflow)
+    job = re.search(r'(?s)\n  check:\n.*?(?=\n  cluster_store_(?:legacy|shards):)', workflow)
     global_env = re.findall(r'(?m)^env:\n((?:  [^\n]+\n)+)',workflow)
     roots = re.findall(r'(?m)^[^\s#][^\n]*$', workflow)
     accepted = expected if isinstance(expected, tuple) else (expected,)

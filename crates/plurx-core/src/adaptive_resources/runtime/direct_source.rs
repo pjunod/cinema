@@ -65,6 +65,11 @@ fn invalid_before_reservation() -> DirectSourceError {
         super::operations::PreReservationRefusal::Admission(AdmissionRefusal::InvalidBundle),
     ))
 }
+fn read_domain_closing() -> DirectSourceError {
+    DirectSourceError(OperationError::BeforeReservation(
+        super::operations::PreReservationRefusal::DirectReadDomainClosing,
+    ))
+}
 fn before_reservation_error(error: OperationError) -> DirectSourceError {
     match error {
         OperationError::BeforeReservation(_) => DirectSourceError(error),
@@ -83,6 +88,30 @@ impl DirectSourceError {
     /// reservation; their absence of a returned owner proves no nonentry.
     pub fn definitely_before_reservation(&self) -> bool {
         matches!(self.0, OperationError::BeforeReservation(_))
+    }
+
+    /// The last source of the shared read domain is retiring. Nothing was
+    /// reserved; the same request can be made again once
+    /// [`NodeResourceRuntime::direct_read_domain_open`] returns.
+    pub fn read_domain_closing(&self) -> bool {
+        matches!(
+            self.0,
+            OperationError::BeforeReservation(
+                super::operations::PreReservationRefusal::DirectReadDomainClosing
+            )
+        )
+    }
+
+    /// The capacity sample grew too old between its refresh and this
+    /// reservation. Nothing was reserved, and the node may have room: take a
+    /// new sample and make the same request again.
+    pub fn capacity_evidence_expired(&self) -> bool {
+        matches!(
+            self.0,
+            OperationError::BeforeReservation(
+                super::operations::PreReservationRefusal::CapacityEvidenceExpired
+            )
+        )
     }
 }
 impl fmt::Display for DirectSourceError {
@@ -124,6 +153,7 @@ pub struct DirectSourceRequest {
     clippy::large_enum_variant,
     reason = "This in-place pre-admission provenance value is consumed into the source plan before reservation; boxing Sharing adds a heap owner outside the current request projections."
 )]
+#[derive(Clone)]
 pub enum DirectSourceBinding {
     Sharing(SourceDispatchAssignment),
     Local {
@@ -416,6 +446,76 @@ impl Drop for DirectSourceBody {
 }
 
 impl NodeResourceRuntime {
+    /// Wait while the shared read domain is closing. The last source of a
+    /// domain closes it and then settles it in the journal, which takes a few
+    /// milliseconds; a source arriving in that window joins neither the old
+    /// domain nor a new one. A player asking for one range after another
+    /// lands there routinely.
+    ///
+    /// Another source can close the next domain before the caller prepares, so
+    /// a caller still checks [`DirectSourceError::read_domain_closing`].
+    pub async fn direct_read_domain_open(
+        &self,
+        deadline: Instant,
+    ) -> Result<(), DirectSourceError> {
+        loop {
+            let vacated = self.direct_read_domain_vacated.notified();
+            tokio::pin!(vacated);
+            // Listen before looking, or a domain that leaves in between is missed.
+            vacated.as_mut().enable();
+            let current = self
+                .direct_read_domain
+                .lock()
+                .map_err(|_| invalid_before_reservation())?
+                .clone();
+            let closing = match current {
+                Some(domain) => {
+                    domain
+                        .state
+                        .lock()
+                        .map_err(|_| invalid_before_reservation())?
+                        .closing
+                }
+                None => false,
+            };
+            if !closing {
+                return Ok(());
+            }
+            tokio::time::timeout_at(deadline.into(), vacated)
+                .await
+                .map_err(|_| read_domain_closing())?;
+        }
+    }
+
+    /// Name a refusal caused only by the age of the capacity sample, which the
+    /// ledger reports with the same value as capacity it cannot measure.
+    fn direct_reservation_error(
+        &self,
+        error: OperationError,
+        evidence: Option<Instant>,
+    ) -> DirectSourceError {
+        let expired = matches!(
+            error,
+            OperationError::BeforeReservation(super::operations::PreReservationRefusal::Admission(
+                AdmissionRefusal::InsufficientEvidence
+            ))
+        ) && evidence.is_some_and(|at| self.ledger.capacity_evidence_expired(at));
+        if expired {
+            DirectSourceError(OperationError::BeforeReservation(
+                super::operations::PreReservationRefusal::CapacityEvidenceExpired,
+            ))
+        } else {
+            error.into()
+        }
+    }
+
+    /// Judge capacity samples by a clock held `ahead` of now, so that a sample
+    /// is expired until real time catches up. No shipping build enables this.
+    #[cfg(any(test, feature = "fixtures"))]
+    pub fn fixture_hold_evidence_clock_ahead(&self, ahead: std::time::Duration) {
+        self.ledger.pin_evidence_clock(Instant::now() + ahead);
+    }
+
     /// Synchronous charge and durable-prepare registration precede every
     /// selected file open. The plan contains scanner facts, not invented S1.
     pub fn prepare_direct_source(
@@ -587,10 +687,15 @@ impl NodeResourceRuntime {
             .lock()
             .map_err(|_| invalid_before_reservation())?;
         let existing = domains.as_ref().cloned();
+        if existing
+            .as_ref()
+            .is_some_and(|domain| domain.state.lock().is_ok_and(|state| state.closing))
+        {
+            return Err(read_domain_closing());
+        }
         if existing.as_ref().is_some_and(|domain| {
             domain.state.lock().map_or(true, |state| {
-                state.closing
-                    || state.members.iter().all(Option::is_some)
+                state.members.iter().all(Option::is_some)
                     || state
                         .members
                         .iter()
@@ -599,6 +704,9 @@ impl NodeResourceRuntime {
         }) {
             return Err(invalid_before_reservation());
         }
+        // Read before the reservation is judged. A sample only ages, so one it
+        // was refused on for age is still expired when the refusal is named.
+        let evidence = self.ledger.capacity_evidence();
         let snapshot = self
             .ledger
             .snapshot()
@@ -683,7 +791,7 @@ impl NodeResourceRuntime {
                 Ok(preparation) => preparation,
                 Err(error) => {
                     let _ = self.remove_unused_family(source_family);
-                    return Err(error.into());
+                    return Err(self.direct_reservation_error(error, evidence));
                 }
             };
             (preparation, 0, domain)
@@ -739,7 +847,7 @@ impl NodeResourceRuntime {
                 Err(error) => {
                     let _ = self.remove_unused_family(domain_family);
                     let _ = self.remove_unused_family(source_family);
-                    return Err(error.into());
+                    return Err(self.direct_reservation_error(error, evidence));
                 }
             };
             let obligation_id = self.prepared_typed_obligation_id(&preparation, 0)?;
@@ -1368,6 +1476,8 @@ impl DirectSourceRetirementTicket {
                 .is_some_and(|current| Arc::ptr_eq(current, &self.domain))
             {
                 *registry = None;
+                drop(registry);
+                self.runtime.direct_read_domain_vacated.notify_waiters();
             }
         }
         self.inner.state.lock().map_err(|_| invalid())?.settled = true;

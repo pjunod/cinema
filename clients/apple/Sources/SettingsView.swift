@@ -535,6 +535,9 @@ struct SettingsView: View {
                 LabeledContent("Server", value: serverSettingsLabel(name: model.serverName, hostname: model.serverHostname) ?? model.origin)
                 Button("Change server") { model.changeServer() }
                     .focused($focusedEntry, equals: .account)
+                #if os(iOS)
+                DeviceSignInApprovalRow()
+                #endif
                 Button("Sign out", role: .destructive) {
                     if DiagnosticReportModel.shared.hasPendingUnsubmitted { diagnosticSignOutConfirmation = true; return }
                     #if os(iOS)
@@ -583,6 +586,14 @@ struct SettingsView: View {
 
             Section("About") {
                 LabeledContent("App version", value: AppBuildInfo.current)
+            }
+            .settingsCategory(.about, selection: category)
+
+            // Still being built, so it sits under a Developer heading. It
+            // reports and measures; nothing here turns captions on or off.
+            Section("Developer") {
+                NavigationLink("On-device captions") { DeviceCaptionSettingsView() }
+                    .accessibilityIdentifier("settings-device-captions")
             }
             .settingsCategory(.about, selection: category)
         }

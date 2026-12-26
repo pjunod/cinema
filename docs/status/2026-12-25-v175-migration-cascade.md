@@ -1,0 +1,1 @@
+- **2026-12-25 · Upgrades through SQLite v158 and v175:** Claude (E-D07FD2B7C4). The one-time history trims ran with foreign keys off and orphaned the deleted requests' rows, so the server refused to start. They now run with foreign keys on. Next: land, then reinstall on the affected Mac.

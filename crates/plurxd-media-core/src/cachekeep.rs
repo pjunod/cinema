@@ -382,19 +382,25 @@ fn staging_recipe(name: &str) -> &str {
 /// cache location. The recipe prefix still ensures one encoder identity per
 /// directory; the job suffix is the durable housekeeping authority.
 fn staging_queue_job(name: &str) -> Option<&str> {
-    let (recipe, job_id) = staging_recipe(name).rsplit_once("-j")?;
-    if recipe.len() != 64 || !recipe.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return None;
-    }
-    uuid::Uuid::parse_str(job_id).ok().map(|_| job_id)
+    staging_queue_parts(name).map(|(_, job_id)| job_id)
 }
 
 fn staging_queue_recipe(name: &str) -> Option<&str> {
-    let (recipe, job_id) = staging_recipe(name).rsplit_once("-j")?;
-    (recipe.len() == 64
-        && recipe.bytes().all(|byte| byte.is_ascii_hexdigit())
-        && uuid::Uuid::parse_str(job_id).is_ok())
-    .then_some(recipe)
+    staging_queue_parts(name).map(|(recipe, _)| recipe)
+}
+
+/// The recipe and job id of `RECIPE-jUUID`, with or without a `-fN` fence.
+/// The whole id is tried first: a UUID may itself end in `-f` and eleven
+/// digits, and reading that as a fence would disown a running job's bytes.
+fn staging_queue_parts(name: &str) -> Option<(&str, &str)> {
+    let (recipe, job) = name.rsplit_once("-j")?;
+    if recipe.len() != 64 || !recipe.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    [job, staging_recipe(job)]
+        .into_iter()
+        .find(|job_id| uuid::Uuid::parse_str(job_id).is_ok())
+        .map(|job_id| (recipe, job_id))
 }
 
 /// A queue generation renamed into its final fanout directory but not yet
@@ -1597,6 +1603,22 @@ mod tests {
     }
 
     #[test]
+    fn a_job_id_ending_like_a_fence_keeps_its_queue_identity() {
+        // The last UUID group is `f` and eleven digits, the shape of a fence.
+        let recipe = "a".repeat(64);
+        let job = "0f8fad5b-d9cb-469f-a165-f12345678901";
+        let staging = format!("{recipe}-j{job}");
+        let fenced = format!("{staging}-f7");
+        for name in [&staging, &fenced] {
+            assert_eq!(staging_queue_job(name), Some(job));
+            assert_eq!(staging_queue_recipe(name), Some(recipe.as_str()));
+        }
+        assert_eq!(final_queue_generation(&fenced), Some((job, 7)));
+        assert_eq!(final_queue_generation(&staging), None);
+        assert_eq!(final_recipe(&fenced), Some(recipe.as_str()));
+    }
+
+    #[test]
     fn distributed_staging_names_retain_their_queue_job_identity() {
         let job = "00000000-0000-4000-8000-000000000101";
         let recipe = "abcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcd";
@@ -2277,7 +2299,8 @@ mod tests {
         let (store, _) = store().await;
         let root = root();
         let recipe = "a".repeat(64);
-        let id = uuid::Uuid::new_v4().to_string();
+        // An id whose tail reads like a fence: the hardest name to own.
+        let id = "0f8fad5b-d9cb-469f-a165-f12345678901".to_owned();
         let now = unix_now() * 1000;
         store
             .enqueue_job(EnqueueJob {

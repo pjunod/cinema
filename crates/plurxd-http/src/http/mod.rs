@@ -8,6 +8,7 @@
 mod analysis;
 mod analysis_reconcile;
 pub(crate) mod annotations;
+mod audio_window;
 mod auth;
 pub(crate) mod background_jobs;
 mod backup;
@@ -15,7 +16,7 @@ pub(crate) mod curation;
 mod enhancement_work;
 pub(crate) mod playback_devices;
 mod preparation;
-pub(crate) use auth::{LoginThrottle, PasswordCapacity};
+pub(crate) use auth::{LoginThrottle, PasswordCapacity, SignInCodeThrottle};
 mod browse;
 pub(crate) mod channel_subjects;
 pub(crate) mod chapter_thumbs;
@@ -28,6 +29,7 @@ pub(crate) mod desktop_control;
 pub use comingsoon::ComingSoonCache;
 pub(crate) mod delegation;
 mod developer;
+mod device_sign_ins;
 pub(crate) mod diagnostics;
 mod diagnostics_delivery;
 pub(crate) mod dto;
@@ -43,6 +45,7 @@ pub(crate) mod ai_subtitles;
 pub(crate) mod subtitle_translation;
 // Activity controls (activity redesign)
 pub(crate) mod activity_controls;
+mod activity_shared;
 mod binge;
 mod fix_match;
 pub(crate) mod hls;
@@ -417,6 +420,14 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/setup"
         | "/api/v1/auth/login"
         | "/api/v1/auth/logout"
+        // Signing in a new device from a signed-in one.
+        | "/api/v1/auth/device-sign-ins"
+        | "/api/v1/auth/device-sign-ins/claim"
+        | "/api/v1/auth/device-sign-ins/nearby"
+        | "/api/v1/auth/device-sign-ins/{id}/claim"
+        | "/api/v1/auth/device-sign-ins/{id}/poll"
+        | "/api/v1/auth/device-sign-ins/{id}/approve"
+        | "/api/v1/auth/device-sign-ins/{id}/deny"
         | "/api/v1/users"
         | "/api/v1/users/{id}"
         | "/api/v1/users/{id}/grants"
@@ -618,6 +629,7 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/subtitle-translation/assets/{id}/coverage"
         | "/api/v1/subtitle-translation/assets/{id}/segments/{segment}"
         | "/api/v1/files/{id}/audio-offset"
+        | "/api/v1/files/{id}/audio-window"
         | "/api/v1/files/{id}/offline-options"
         | "/api/v1/files/{id}/offline-packages"
         | "/api/v1/files/{id}/publication"
@@ -840,6 +852,7 @@ fn http_route_group(path: &str) -> usize {
         | "/internal/media/copy-index-v3/{source_key}/{blob_sha256}"
         | "/internal/media/soundtrack-packets/{demand}"
         | "/internal/media/scrub-previews/{file_id}"
+        | "/internal/media/scrub-previews/{file_id}/make"
         | "/internal/media/scrub-previews/{file_id}/{generation}/{sheet}"
         | "/internal/media/subtitle-source/{file_id}/{ordinal}/{format}" => 7,
         crate::diagnostics::PEER_PATH
@@ -2016,6 +2029,32 @@ pub fn router(state: AppState) -> Router {
             post(auth::login).layer(DefaultBodyLimit::max(auth::MAX_LOGIN_BODY_BYTES)),
         )
         .route("/auth/logout", post(auth::logout))
+        .route(
+            "/auth/device-sign-ins",
+            post(device_sign_ins::start).layer(DefaultBodyLimit::max(auth::MAX_LOGIN_BODY_BYTES)),
+        )
+        .route(
+            "/auth/device-sign-ins/claim",
+            post(device_sign_ins::claim).layer(DefaultBodyLimit::max(auth::MAX_LOGIN_BODY_BYTES)),
+        )
+        .route("/auth/device-sign-ins/nearby", get(device_sign_ins::nearby))
+        .route(
+            "/auth/device-sign-ins/{id}/claim",
+            post(device_sign_ins::claim_nearby)
+                .layer(DefaultBodyLimit::max(auth::MAX_LOGIN_BODY_BYTES)),
+        )
+        .route(
+            "/auth/device-sign-ins/{id}/poll",
+            post(device_sign_ins::poll).layer(DefaultBodyLimit::max(auth::MAX_LOGIN_BODY_BYTES)),
+        )
+        .route(
+            "/auth/device-sign-ins/{id}/approve",
+            post(device_sign_ins::approve).layer(DefaultBodyLimit::max(auth::MAX_LOGIN_BODY_BYTES)),
+        )
+        .route(
+            "/auth/device-sign-ins/{id}/deny",
+            post(device_sign_ins::deny).layer(DefaultBodyLimit::max(auth::MAX_LOGIN_BODY_BYTES)),
+        )
         .route("/me/devices", get(users::list_my_devices))
         .route("/playback/devices", get(playback_devices::list))
         .route("/me/devices/{prefix}", delete(users::revoke_my_device))
@@ -2394,6 +2433,8 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/files/{id}/download", get(stream::download))
         .route("/files/{id}/content", get(stream::book_content))
+        // A bounded PCM window of one soundtrack for on-device captions.
+        .route("/files/{id}/audio-window", get(audio_window::window))
         .route("/grants/{token}/content", get(file_grants::content))
         .route("/publication/{session}", delete(publication::close))
         .route(
@@ -2792,6 +2833,10 @@ pub fn router(state: AppState) -> Router {
             get(scrub_previews::peer_manifest),
         )
         .route(
+            "/internal/media/scrub-previews/{file_id}/make",
+            post(scrub_previews::peer_make).layer(DefaultBodyLimit::max(0)),
+        )
+        .route(
             "/internal/media/scrub-previews/{file_id}/{generation}/{sheet}",
             get(scrub_previews::peer_sheet),
         )
@@ -2963,12 +3008,19 @@ fn maintenance_route_eligible(method: &Method, path: &str) -> bool {
     if method == Method::POST && matches!(path, "/api/v1/auth/login" | "/api/v1/auth/logout") {
         return true;
     }
+    if device_sign_ins::is_route(method, path) {
+        return true;
+    }
     if method == Method::POST && path == internal_auth_revocation::PATH {
         return true;
     }
     // The sharing key holder answers members whatever its own role, so a
     // member never falls back to a sign-in link while a holder is reachable.
     if method == Method::POST && path == crate::sharing_handoff::PATH {
+        return true;
+    }
+    // What the sharing page reads, from any node.
+    if method == Method::GET && sharing::SERVER_VIEWS.contains(&path) {
         return true;
     }
     if method == Method::POST && path == internal_activity::SOURCE_STOP_PATH {
@@ -3139,6 +3191,10 @@ fn learner_route_eligible(method: &Method, path: &str) -> bool {
     if method == Method::POST && path == crate::sharing_handoff::PATH {
         return true;
     }
+    // What the sharing page reads, from any node.
+    if method == Method::GET && sharing::SERVER_VIEWS.contains(&path) {
+        return true;
+    }
     if method == Method::POST && path == internal_activity::SOURCE_STOP_PATH {
         return true;
     }
@@ -3180,6 +3236,7 @@ fn learner_route_eligible(method: &Method, path: &str) -> bool {
             });
     if (method == Method::GET && transcode_copies::route_eligible(path))
         || (method == Method::GET && scrub_previews::peer_route_eligible(path))
+        || (method == Method::POST && scrub_previews::peer_make_eligible(path))
         || fragment_index_read
         || copy_index_read
         || soundtrack_packets_read

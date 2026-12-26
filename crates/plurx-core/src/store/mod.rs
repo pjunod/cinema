@@ -78,8 +78,13 @@ mod hiqlite_sharing;
 pub use classification::ClassificationStore;
 mod tmdb_match;
 pub use tmdb_match::TmdbMatchChange;
+mod audio_sample_entry_backfill;
 mod downloaded_subtitles;
 mod dv_conversion;
+pub use audio_sample_entry_backfill::{
+    audio_sample_entry_backfill_page, AudioSampleEntryBackfillCursor, AudioSampleEntryBackfillPage,
+    AudioSampleEntryBackfillPort,
+};
 mod field_order_backfill;
 pub use field_order_backfill::{
     field_order_backfill_page, FieldOrderBackfillPage, FieldOrderBackfillPort,
@@ -116,10 +121,19 @@ mod background_job_dispatch;
 mod background_job_maintenance_indexes;
 mod background_job_waiter_indexes;
 pub mod delegation;
+pub mod device_sign_ins;
+#[cfg(feature = "hiqlite-store")]
+mod hiqlite_device_sign_ins;
 #[cfg(feature = "hiqlite-store")]
 mod hiqlite_playback_handoffs;
 pub mod playback_handoffs;
 pub use delegation::DelegationStore;
+pub use device_sign_ins::{
+    ClaimedDeviceSignIn, DeviceSignInDecision, DeviceSignInDecisionOutcome, DeviceSignInProgress,
+    DeviceSignInRedemption, DeviceSignInStatus, DeviceSignInStore, NearbyDeviceSignIn,
+    NewDeviceSignIn, DEVICE_SIGN_IN_MAX_LIVE, DEVICE_SIGN_IN_MAX_PER_ADDRESS,
+    DEVICE_SIGN_IN_MAX_PER_PROXY, DEVICE_SIGN_IN_TTL_SECS,
+};
 pub use playback_handoffs::{
     NewPlaybackHandoff, PlaybackHandoff, PlaybackHandoffRedeemOutcome, PlaybackHandoffRedemption,
     PlaybackHandoffStore, PlaybackHandoffTokenScope, PLAYBACK_HANDOFF_CODE_TTL_SECS,
@@ -341,12 +355,14 @@ mod planning_capacity;
 pub mod replicated;
 mod resource_settings_schema;
 pub use planning_capacity::{CapacityInstallation, PlanningCapacity};
+pub mod reader_turns;
 pub mod scan_request_v2;
 mod source_leases;
 #[cfg(all(test, feature = "hiqlite-store"))]
 mod source_leases_tests;
 mod storage_domain_pending;
 pub(crate) mod storage_domain_pending_api;
+mod subtitle_engine_receipts_schema;
 mod subtitle_managed_schema;
 pub mod subtitle_text_translation;
 mod subtitle_text_translation_schema;
@@ -1592,6 +1608,22 @@ pub struct DvPacketSampleCandidate {
     pub probe_json: String,
 }
 
+/// One probed row as the audio sample-entry backfill reads it: the stored
+/// probe document and the audio streams the scan that stored it wrote.
+///
+/// The source identity, the probe snapshot and the audio document itself all
+/// fence the update, so a concurrent rescan, a replacement, or any other
+/// writer of the audio column cannot be overwritten from an older read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredAudioStreams {
+    pub id: i64,
+    pub path: String,
+    pub size: i64,
+    pub mtime: i64,
+    pub probe_json: String,
+    pub audio_streams: String,
+}
+
 /// One exact stored-probe snapshot eligible for the field-order backfill.
 ///
 /// The source identity fields fence the update against a concurrent rescan in
@@ -2203,6 +2235,13 @@ pub trait MetricsStore: Send + Sync + 'static {
 /// distinct digests, or NULL when the inventory is unknown.
 pub(crate) fn live_engines_param(live: Option<&LiveAnalysisEngines>) -> Option<String> {
     live.map(|live| serde_json::to_string(&live.digests()).unwrap_or_else(|_| "[]".to_owned()))
+}
+
+/// The JSON-object parameter both backends bind where a rule asks what a
+/// request's own target runs: node id to digest, or NULL when the inventory
+/// is unknown.
+pub(crate) fn live_engine_targets_param(live: Option<&LiveAnalysisEngines>) -> Option<String> {
+    live.map(|live| serde_json::to_string(&live.engines).unwrap_or_else(|_| "{}".to_owned()))
 }
 
 /// Shared SQL for the pre-worker request half of [`AnalysisQueueHealth`] and
@@ -2863,6 +2902,14 @@ pub mod keys {
     pub const JOB_FIELD_ORDER_BACKFILL_DONE: &str = "jobs.field_order_backfilled_v2";
     /// Node-local strictly-after cursor for the field-order backfill.
     pub const JOB_FIELD_ORDER_BACKFILL_CURSOR: &str = "jobs.field_order_backfill_v2_cursor";
+    /// Set after the bounded stored-probe walk has given every probed
+    /// ISO-BMFF audio stream the sample-entry label its retained document
+    /// carries (`AudioStream::sample_entry`). The scanner writes the label
+    /// for new and changed files; this covers an unchanged library.
+    pub const JOB_AUDIO_SAMPLE_ENTRY_BACKFILL_DONE: &str = "jobs.audio_sample_entry_backfilled";
+    /// Node-local strictly-after cursor for the audio sample-entry backfill.
+    pub const JOB_AUDIO_SAMPLE_ENTRY_BACKFILL_CURSOR: &str =
+        "jobs.audio_sample_entry_backfill_cursor";
     pub const JOB_LUMINANCE_BACKFILL_DONE: &str = "jobs.luminance_backfilled";
     pub const JOB_LUMINANCE_BACKFILL_CURSOR: &str = "jobs.luminance_backfill_cursor";
     /// Set after every HDR row the stored-document backfill left `none` has
@@ -2951,6 +2998,15 @@ pub trait SettingsStore: Send + Sync + 'static {
     /// recent save yet. It tells an idle reader whether a consistent read is
     /// owed at all; the consistent read stays the only thing that decides.
     async fn local_setting_hint(&self, key: &str) -> Result<Option<String>, StoreError>;
+    /// Every setting whose key starts with `prefix`, from one snapshot: a
+    /// family of records kept as settings, read without the whole table.
+    async fn settings_with_prefix(
+        &self,
+        prefix: &str,
+    ) -> Result<BTreeMap<String, String>, StoreError>;
+    /// Remove at most 32 named settings in one statement. Absent keys are
+    /// already removed.
+    async fn delete_settings(&self, keys: &[&str]) -> Result<(), StoreError>;
     async fn put_setting(&self, key: &str, value: &str) -> Result<(), StoreError>;
     /// Insert an immutable setting value. Returns false when the key already
     /// exists and leaves the first committed value unchanged.
@@ -4165,6 +4221,23 @@ pub trait MediaStore: Send + Sync + 'static {
         candidate: &MissingFieldOrder,
         field_order: &str,
     ) -> Result<bool, StoreError>;
+    /// Probed ISO-BMFF rows whose stored audio document carries no
+    /// `sample_entry` yet, strictly after `after_id` in ascending id order,
+    /// for the bounded audio sample-entry backfill. A labelled row leaves the
+    /// list, so walking it again is cheap; a row whose saved probe has no
+    /// usable tag stays in it, and the page steps over it by id.
+    async fn files_with_stored_audio_streams(
+        &self,
+        after_id: i64,
+        limit: i64,
+    ) -> Result<Vec<StoredAudioStreams>, StoreError>;
+    /// Replace the audio stream document only while the row is still the
+    /// exact source, probe snapshot and audio document returned above.
+    async fn set_file_audio_streams(
+        &self,
+        candidate: &StoredAudioStreams,
+        audio_streams: &str,
+    ) -> Result<bool, StoreError>;
     /// HDR rows whose additive luminance columns have not been classified.
     /// The same identity projection as the codec-tag backfill keeps the
     /// subsequent write fenced to this exact stored probe snapshot.
@@ -4930,10 +5003,16 @@ pub trait CurationStore: Send + Sync + 'static {
     ) -> Result<Option<crate::curation::Tag>, StoreError>;
     /// Deletes the tag with its memberships and rejections.
     async fn delete_tag(&self, id: i64) -> Result<bool, StoreError>;
-    /// Moves `from`'s memberships and rejections onto `into`, then deletes
-    /// `from`, in one transaction. Rows that named `from` are rewritten by
-    /// the caller.
-    async fn merge_tags(&self, from: i64, into: i64) -> Result<bool, StoreError>;
+    /// Applies `rows` (the rows that named `from`, rewritten by the caller),
+    /// moves `from`'s memberships and rejections onto `into`, then deletes
+    /// `from`, in one transaction.
+    async fn merge_tags(
+        &self,
+        from: i64,
+        into: i64,
+        rows: &[crate::curation::RowRewrite],
+        at_ms: i64,
+    ) -> Result<bool, StoreError>;
     /// The viewer-visible tags on one item, ascending.
     async fn item_tag_ids(&self, viewer: i64, item_id: i64) -> Result<Vec<i64>, StoreError>;
     /// Remove then add memberships of one tag, in one transaction. Items that
@@ -4941,6 +5020,16 @@ pub trait CurationStore: Send + Sync + 'static {
     async fn set_tag_members(
         &self,
         tag_id: i64,
+        add: &[i64],
+        remove: &[i64],
+        by: i64,
+        source: crate::curation::TagSource,
+        at_ms: i64,
+    ) -> Result<(), StoreError>;
+    /// Take tags off one item and put others on it, in one transaction.
+    async fn set_item_tags(
+        &self,
+        item_id: i64,
         add: &[i64],
         remove: &[i64],
         by: i64,
@@ -7242,6 +7331,7 @@ pub trait Store:
     + OfflinePackageStore
     + FileGrantStore
     + PlaybackHandoffStore
+    + DeviceSignInStore
     + DelegationStore
     + AccessTokenStore
     + BingeStore
@@ -7308,6 +7398,7 @@ impl<T> Store for T where
         + OfflinePackageStore
         + FileGrantStore
         + PlaybackHandoffStore
+        + DeviceSignInStore
         + DelegationStore
         + AccessTokenStore
         + BingeStore

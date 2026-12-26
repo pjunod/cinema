@@ -308,6 +308,16 @@ impl Spool {
         .unwrap_or_default()
     }
 
+    /// Whether the run under way has written a scene past the one it resumed
+    /// at, so stopping it now loses nothing it was asked for.
+    pub(super) async fn run_has_new_scene(&self) -> bool {
+        self.blocking(|spool| Self::read_bounded(&spool.path(".run")))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .is_some_and(|bytes| bytes.iter().filter(|&&byte| byte == b'\n').nth(1).is_some())
+    }
+
     pub(super) async fn keep_partial(&self, lines: Vec<String>) -> Result<(), String> {
         self.blocking(move |spool| {
             let mut text = lines.join("\n");

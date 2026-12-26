@@ -850,11 +850,11 @@ async fn skips_are_set_and_cleared_and_a_deleted_users_binge_rows_go_with_them()
             vec![(episode, 21)]
         );
         assert!(store
-            .binge_skip_clear(leaver, episode)
+            .binge_skip_clear(leaver, episode, 21)
             .await
             .expect("clear"));
         assert!(!store
-            .binge_skip_clear(leaver, episode)
+            .binge_skip_clear(leaver, episode, 21)
             .await
             .expect("clear again"));
         store
@@ -2059,6 +2059,123 @@ async fn settle_all(store: &dyn Store, status: &str) -> Vec<serde_json::Value> {
     }
 }
 
+/// A start counts as answered for its own sender and show once Curator took
+/// it, not while a plan is open there, and never for a new account that got
+/// a deleted sender's user id.
+#[tokio::test]
+async fn a_start_curator_took_is_answered_for_its_sender_alone() {
+    for_each_backend(|store, backend| async move {
+        let store = store.as_ref();
+        let bo = store.create_user("bo", "hash", false).await.expect("bo").id;
+        let ada = store
+            .create_user("ada", "hash", false)
+            .await
+            .expect("ada")
+            .id;
+        let ada_wire = wire(store, ada).await;
+        assert_ne!(ada_wire, wire(store, bo).await);
+        let (show_id, _) = show(store, "Asked", Some(95_396)).await;
+        let answered = |user, tmdb, imdb| async move {
+            store
+                .binge_start_answered(user, tmdb, imdb)
+                .await
+                .expect("read")
+        };
+        store
+            .binge_start(&start_of("s_ada", ada, show_id, &[], 100))
+            .await
+            .expect("start");
+        assert!(
+            !answered(ada, Some(95_396), None).await,
+            "{backend}: not sent yet"
+        );
+        settle_all(store, "ok").await;
+        assert!(answered(ada, Some(95_396), None).await, "{backend}");
+        assert!(
+            !answered(bo, Some(95_396), None).await,
+            "{backend}: someone else"
+        );
+        assert!(
+            !answered(ada, Some(7), Some("tt7")).await,
+            "{backend}: another show"
+        );
+        assert!(!answered(ada, None, None).await, "{backend}: no show");
+
+        store
+            .replace_plan_shows(&[plan(41, Some(95_396), None)], 200)
+            .await
+            .expect("open");
+        assert!(
+            !answered(ada, Some(95_396), None).await,
+            "{backend}: a plan is open"
+        );
+        store.replace_plan_shows(&[], 300).await.expect("gone");
+        assert!(answered(ada, Some(95_396), None).await, "{backend}");
+
+        store
+            .replace_plan_shows(&[plan(42, Some(95_396), None)], 400)
+            .await
+            .expect("theirs");
+        assert!(store
+            .binge_member_activate(
+                42,
+                ada,
+                BingeEpisode {
+                    season: 1,
+                    episode: 1
+                },
+                410
+            )
+            .await
+            .expect("in"));
+        store.binge_leave(ada, show_id, 420).await.expect("leave");
+        store.replace_plan_shows(&[], 500).await.expect("gone");
+        assert!(
+            !answered(ada, Some(95_396), None).await,
+            "{backend}: they left"
+        );
+        settle_all(store, "ok").await;
+        assert!(
+            !answered(ada, Some(95_396), None).await,
+            "{backend}: they left"
+        );
+        // The poller finishes the first start, whose plan is over.
+        let over = store.binge_starts_unplanned().await.expect("unplanned");
+        assert_eq!(
+            over.iter()
+                .map(|start| (start.start_id.as_str(), start.tmdb))
+                .collect::<Vec<_>>(),
+            vec![("s_ada", Some(95_396))],
+            "{backend}"
+        );
+        assert!(store.binge_start_over("s_ada").await.expect("over"));
+        assert!(!store.binge_start_over("s_ada").await.expect("once"));
+        assert_eq!(
+            store
+                .binge_start(&start_of("s_ada3", ada, show_id, &[], 600))
+                .await
+                .expect("asked again"),
+            BingeStartOutcome::Started { invitations: 0 },
+            "{backend}"
+        );
+        settle_all(store, "ok").await;
+        assert!(
+            answered(ada, Some(95_396), None).await,
+            "{backend}: asked again since"
+        );
+
+        assert!(store.delete_user(ada).await.expect("delete"), "{backend}");
+        let next = store.create_user("cy", "hash", false).await.expect("cy").id;
+        wire(store, next).await;
+        assert_eq!(next, ada, "{backend}: the id is reused");
+        assert!(
+            !answered(next, Some(95_396), None).await,
+            "{backend}: not their request"
+        );
+    })
+    .await;
+}
+
 /// A start queues the intent, the invitations it made (not the starter, not
 /// someone missing, not a repeated id) and one `binge_start` counting
 /// exactly those; once delivered and named by Curator as the plan's
@@ -2559,7 +2676,8 @@ async fn join_and_leave_follow_the_lowest_plan_and_what_curator_saw() {
 }
 
 /// *Skip this episode* is sent once, by an active member only, for a regular
-/// episode; clearing it sends nothing. Ending says `admin` only when set.
+/// episode; taking it back sends one `unwatched`, unless they watched it.
+/// Ending says `admin` only when set.
 #[tokio::test]
 async fn a_skip_is_sent_once_by_an_active_member_and_end_names_an_admin() {
     for_each_backend(|store, backend| async move {
@@ -2600,8 +2718,39 @@ async fn a_skip_is_sent_once_by_an_active_member_and_end_names_an_admin() {
         assert_eq!(bodies[0]["season"], 1);
         assert_eq!(bodies[0]["episode"], 1);
         assert_eq!(bodies[0]["tmdb"], 95_396);
-        assert!(store.binge_skip_clear(ada, episode).await.expect("clear"));
-        assert_eq!(store.watched_outbox_counts().await.expect("counts").0, 0);
+        assert!(store
+            .binge_skip_clear(ada, episode, 33)
+            .await
+            .expect("clear"));
+        assert!(!store
+            .binge_skip_clear(ada, episode, 34)
+            .await
+            .expect("clear again"));
+        let undone = settle_all(store.as_ref(), "ok").await;
+        assert_eq!(undone.len(), 1, "{backend}: sent once: {undone:?}");
+        assert_eq!(undone[0]["event"], "unwatched", "{backend}");
+        assert_eq!(undone[0]["skip_undone"], true, "{backend}");
+        assert!(bodies[0].get("skip_undone").is_none(), "{backend}");
+        assert_eq!(undone[0]["episode"], 1, "{backend}");
+        assert_eq!(undone[0]["user_id"], bodies[0]["user_id"], "{backend}");
+        assert!(
+            undone[0]["seq"].as_i64() > bodies[0]["seq"].as_i64(),
+            "{backend}: newer than the skip it takes back"
+        );
+
+        // Once watched, the watch is what counts: taking the skip back must
+        // not take the watch back with it.
+        assert!(store.binge_skip(ada, episode, 35).await.expect("skip"));
+        store
+            .set_watched(ada, episode, true)
+            .await
+            .expect("watched");
+        settle_all(store.as_ref(), "ok").await;
+        assert!(store
+            .binge_skip_clear(ada, episode, 37)
+            .await
+            .expect("clear a watched one"));
+        assert_eq!(settle_all(store.as_ref(), "ok").await.len(), 0, "{backend}");
 
         for admin in [false, true] {
             assert!(store
@@ -3239,6 +3388,80 @@ async fn the_holder_reconcile_catches_up_and_refreshes_a_day_old_hold() {
                 .expect("no progress since"),
             0,
             "{backend}: refreshed only while progress moves"
+        );
+    })
+    .await;
+}
+
+/// A member who leaves part-way through an episode is a `holder` of it
+/// before Curator reads the leave, so it is never free to go in between; an
+/// episode they finished is not held, and the reconcile pass that follows
+/// does not send the hold again.
+#[tokio::test]
+async fn leaving_part_way_through_queues_the_hold_ahead_of_the_leave() {
+    for_each_backend(|store, backend| async move {
+        store.instance_id().await.expect("issuer");
+        let cy = store.create_user("cy", "hash", false).await.expect("cy").id;
+        let di = store.create_user("di", "hash", false).await.expect("di").id;
+        wire(store.as_ref(), cy).await;
+        wire(store.as_ref(), di).await;
+        let (show_id, episode) = show(store.as_ref(), "Left", Some(95_396)).await;
+        store
+            .replace_plan_shows(&[plan(41, Some(95_396), None)], 10)
+            .await
+            .expect("mirror");
+        let refs = [(cy, "h_cy"), (di, "h_di")].map(|(user_id, r)| BingeHolderRef {
+            plan_id: 41,
+            user_id,
+            holder_ref: r.into(),
+        });
+        assert!(store
+            .merge_holder_refs(&wired(store.as_ref(), &refs).await, 0)
+            .await
+            .expect("refs"));
+        let now = unix_now() - 100;
+        for user in [cy, di] {
+            assert!(store
+                .binge_member_activate(41, user, FROM, 20)
+                .await
+                .expect("member"));
+            store
+                .put_progress_at(user, episode, 60_000, Some(100_000), Some(now - 50))
+                .await
+                .expect("started");
+        }
+        store
+            .set_watched(di, episode, true)
+            .await
+            .expect("finished");
+        settle_all(store.as_ref(), "ok").await;
+
+        for (user, want) in [
+            (cy, vec!["holder", "binge_leave"]),
+            (di, vec!["binge_leave"]),
+        ] {
+            assert_eq!(
+                store.binge_leave(user, show_id, now).await.expect("leave"),
+                BingeLeaveOutcome::Left { plans: 1 },
+                "{backend}"
+            );
+            let bodies = settle_all(store.as_ref(), "ok").await;
+            let events: Vec<_> = bodies
+                .iter()
+                .map(|body| body["event"].as_str().unwrap_or_default())
+                .collect();
+            assert_eq!(events, want, "{backend}: {bodies:?}");
+            if user == cy {
+                assert_eq!(bodies[0]["holder_ref"], "h_cy", "{backend}");
+                assert_eq!(bodies[0]["finished"], false, "{backend}");
+                assert_eq!(bodies[0]["episode"], 1, "{backend}");
+                assert!(bodies[0].get("user_id").is_none(), "{backend}: anonymous");
+            }
+        }
+        assert_eq!(
+            store.binge_holder_reconcile(now).await.expect("reconcile"),
+            0,
+            "{backend}: already sent"
         );
     })
     .await;

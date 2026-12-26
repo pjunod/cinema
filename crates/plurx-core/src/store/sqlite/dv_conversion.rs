@@ -1977,9 +1977,6 @@ mod tests {
             // v166 adds the empty DV active-area table; the shared rewind
             // drops it before v165.
             "CREATE TABLE dv_active_area",
-            // v175 adds the empty table of lost conversions and its triggers;
-            // the source-tail rewind drops them first.
-            "CREATE TABLE dv_lost_conversions",
             // v167 adds the unconfirmed binding and unproved core columns;
             // the source-tail rewind drops them while nothing is unproved.
             "ADD COLUMN unconfirmed",
@@ -2005,6 +2002,24 @@ mod tests {
             // v174 replaces two watch-signal triggers. The shared binge v3
             // rewind steps it back first.
             "INSERT INTO watch_signal_schema(singleton, version) VALUES (1, 3)",
+            // v175 adds the history sweep's version 3 rules; the source-tail
+            // rewind restores the version-2 trigger and marker.
+            "INSERT INTO analysis_history_sweep_schema (singleton, version) VALUES (1, 3)",
+            // v176 adds the device sign-in requests. The shared history sweep
+            // v3 rewind drops them first.
+            "CREATE TABLE IF NOT EXISTS device_sign_ins_schema",
+            // v177 adds the nearby-prompt opt-ins. The shared device sign-in
+            // rewind drops them first.
+            "CREATE TABLE IF NOT EXISTS device_sign_in_nearby",
+            // v178 adds the empty speech engine receipt tables; the
+            // source-tail rewind drops them first.
+            "CREATE TABLE subtitle_engine_receipts",
+            // v179 adds the reader turn tables and their charge triggers. The
+            // shared history sweep v3 rewind drops them before those three.
+            "CREATE TABLE reader_turn_wants",
+            // v180 adds the empty table of lost conversions and its triggers.
+            // The shared history sweep v3 rewind drops them first of all.
+            "CREATE TABLE dv_lost_conversions",
         ];
 
         assert!(

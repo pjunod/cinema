@@ -3,6 +3,7 @@ use super::{
 };
 use crate::source_probe::m7_title::Evaluated;
 use plurx_core::store::dv_m7_outcomes::M7OutcomeKind;
+use plurx_core::transcode::dv_m7_receipt::M7SourceProbe;
 
 const IDENTITY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
@@ -261,6 +262,40 @@ async fn retained_fel_head_rebuild_skips_m7_and_preserves_fenced_title_settlemen
     .await;
     assert!(published.get());
     assert!(outcome.is_ok());
+
+    // A probe document past the M7 size limit refuses the same way forever:
+    // it publishes the scanned facts instead of yielding `m7_retry_pending`.
+    let published = Cell::new(false);
+    let outcome = complete_title(
+        &ordinary,
+        aggregate.clone(),
+        IDENTITY,
+        async {
+            let document = super::super::m7_title::tests::subtitle_heavy_probe();
+            let error = M7SourceProbe::from_probe_json(&document).unwrap_err();
+            (Err(super::super::m7_title::source_probe_error(error)), None)
+        },
+        || false,
+        |output, m7| {
+            let published = &published;
+            let expected = &aggregate;
+            async move {
+                published.set(true);
+                assert_eq!(output.stats, expected.stats);
+                let m7 = m7.expect("the refusal is recorded");
+                assert_eq!(m7.outcome, M7OutcomeKind::Unsupported);
+                assert!(m7.gate.unwrap().starts_with("m7_source_probe_size: "));
+                Ok(JobPublishOutcome::Published {
+                    job_id: "fixture".into(),
+                    result_ref: "fixture".into(),
+                })
+            }
+        },
+        || panic!("no publication failure was injected"),
+    )
+    .await;
+    assert!(published.get());
+    assert!(outcome.is_ok(), "{outcome:?}");
 
     let outcome = complete_title(
         &ordinary,

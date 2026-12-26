@@ -197,6 +197,8 @@ data class ViewerPreferences(
     val closeBehaviour: CloseBehaviour = CloseBehaviour.Stop,
     /** Propped like a tent, open the bedside view without asking; set by choosing it there. */
     val bedsideOnTent: Boolean = false,
+    /** Show the card that offers to sign in a device on the same network. */
+    val nearbySignIn: Boolean = true,
 )
 
 /** What closing a foldable during a video does. Stop is what it always did. */

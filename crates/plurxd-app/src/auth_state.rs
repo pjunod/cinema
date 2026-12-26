@@ -16,6 +16,8 @@ const LOGIN_THROTTLE_IDLE: Duration = Duration::from_secs(15 * 60);
 const LOGIN_THROTTLE_WINDOW: Duration = Duration::from_secs(10 * 60);
 const LOGIN_FREE_FAILURES: usize = 5;
 const LOGIN_BACKOFF_CAP: Duration = Duration::from_secs(60);
+const SIGN_IN_CODE_FAILURES: usize = 5;
+const SIGN_IN_CODE_WINDOW: Duration = Duration::from_secs(10 * 60);
 const LOGIN_PROXY_OBSERVATION_WINDOW: Duration = Duration::from_secs(60 * 60);
 const LOGIN_PROXY_OBSERVATIONS: usize = 4_096;
 
@@ -292,6 +294,101 @@ impl LoginFailures {
     }
 }
 
+/// Wrong device sign-in codes per account: [`SIGN_IN_CODE_FAILURES`] in
+/// [`SIGN_IN_CODE_WINDOW`], then refused until the oldest leaves the window.
+/// In memory and per node, like [`LoginThrottle`], and bounded the same way. A
+/// right code does not clear the count: a guesser can always claim a request
+/// of their own.
+#[derive(Clone, Default)]
+pub struct SignInCodeThrottle {
+    inner: Arc<Mutex<HashMap<i64, VecDeque<tokio::time::Instant>>>>,
+}
+
+impl SignInCodeThrottle {
+    /// Count one attempt, or the seconds to wait. The attempt stands as a
+    /// failure unless [`Self::release`] takes it back.
+    pub fn begin(&self, user_id: i64) -> Result<tokio::time::Instant, u64> {
+        let now = tokio::time::Instant::now();
+        let mut accounts = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        accounts.retain(|_, failures| {
+            failures.retain(|at| now.saturating_duration_since(*at) < SIGN_IN_CODE_WINDOW);
+            !failures.is_empty()
+        });
+        if let Some(failures) = accounts.get(&user_id) {
+            if failures.len() >= SIGN_IN_CODE_FAILURES {
+                let waited = failures
+                    .front()
+                    .map_or(Duration::ZERO, |at| now.saturating_duration_since(*at));
+                let left = SIGN_IN_CODE_WINDOW.saturating_sub(waited);
+                return Err(left.as_secs() + u64::from(left.subsec_nanos() > 0));
+            }
+        } else if accounts.len() >= LOGIN_THROTTLE_ENTRIES {
+            let oldest = accounts
+                .iter()
+                .min_by_key(|(_, failures)| failures.back().copied())
+                .map(|(user_id, _)| *user_id);
+            if let Some(oldest) = oldest {
+                accounts.remove(&oldest);
+            }
+        }
+        accounts.entry(user_id).or_default().push_back(now);
+        Ok(now)
+    }
+
+    /// The attempt was not a wrong code.
+    pub fn release(&self, user_id: i64, attempt: tokio::time::Instant) {
+        let mut accounts = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(failures) = accounts.get_mut(&user_id) {
+            if let Some(index) = failures.iter().position(|at| *at == attempt) {
+                failures.remove(index);
+            }
+            if failures.is_empty() {
+                accounts.remove(&user_id);
+            }
+        }
+    }
+}
+
 fn username_key(username: &str) -> String {
     auth::hash_token(&username.to_lowercase())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn wrong_sign_in_codes_are_limited_per_account_and_window() {
+        let throttle = SignInCodeThrottle::default();
+        // A right code never counts.
+        for _ in 0..20 {
+            let attempt = throttle.begin(1).expect("free");
+            throttle.release(1, attempt);
+        }
+        for _ in 0..SIGN_IN_CODE_FAILURES {
+            throttle.begin(1).expect("free failure");
+            tokio::time::advance(Duration::from_secs(60)).await;
+        }
+        assert_eq!(throttle.begin(1), Err(300));
+        assert!(throttle.begin(2).is_ok(), "accounts are independent");
+        tokio::time::advance(Duration::from_secs(300)).await;
+        assert!(throttle.begin(1).is_ok(), "the oldest left the window");
+        assert!(throttle.begin(1).is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wrong_sign_in_code_history_is_bounded() {
+        let throttle = SignInCodeThrottle::default();
+        for user_id in 0..=LOGIN_THROTTLE_ENTRIES as i64 {
+            throttle.begin(user_id).expect("first failure");
+        }
+        let tracked = throttle.inner.lock().expect("throttle").len();
+        assert_eq!(tracked, LOGIN_THROTTLE_ENTRIES);
+    }
 }

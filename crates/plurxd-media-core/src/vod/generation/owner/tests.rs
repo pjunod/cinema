@@ -30,6 +30,7 @@ async fn output_notification_carries_no_sink_and_slot_retains_terminal_custody()
         _admission: None,
         _job_admission: None,
         _output: Arc::clone(&output),
+        _object_render: None,
     };
     let (notify, observer) = tokio::sync::oneshot::channel::<()>();
     drop(observer);

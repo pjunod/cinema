@@ -2782,7 +2782,9 @@ jq '{follower_loss,leader_loss,three_voter_plus_learner,hls_backend_loss,accepte
 ```
 
 The retained semantic artifact records every attempt, error, and latency from a
-fixed-cadence 64-write workload that continues through node loss. It proves
+fixed-cadence 64-write workload that continues through node loss. If leader
+loss leaves its first write's outcome unknown, that write is repeated once and
+counted in `unknown_outcome_replays`. It proves
 leader recovery inside the accepted 10-second election transition budget,
 lagged learner rotation, a response longer than the connect budget draining
 inside the 75-second ceiling, HLS takeover from a stopped backend with one
@@ -5097,20 +5099,20 @@ reports an unconfirmed connection. A saved key is not a live provider-authorizat
 check. The page continues checking host setup after it becomes ready so a later
 disconnect appears; stale or failed checks become unconfirmed.
 
-Cluster members share one Cinema identity, library grants and gateway address
-list. Host Tailscale state, listener certificates, the saved account API key and
-provider-invitation cleanup records currently belong to each node. Create external
-invitations through the node where the account key was saved; configuring it on
-one member does not install that key on the other members.
+Cluster members share one Cinema identity, library grants, addresses and
+Tailscale account link. The key stays on the server it was saved on; every
+member shows the same status and can invite other Tailscale accounts, except
+while it is unreachable. If it leaves the cluster, Cinema clears the link
+in about ten minutes; save a key again. Settings lists share records Cinema
+cannot finish. Tailscale state and certificates stay per server.
 
 Linux Compose needs no host component: the container joins Tailscale as its
 own device while sharing is on ([own node](features/SHARING-OWN-NODE.md)).
 Save an API key under Private network and that device signs in by itself and
-has key expiry turned off. In a cluster the key stays on the node it was saved
-on, and that node signs the other nodes' own devices in and turns their expiry
-off over the signed internal route. Only when no node in the cluster holds a
-usable key does a node show the sign-in link (sign in as the key's Tailscale
-user); its device key then keeps Tailscale's expiry, shown in Settings.
+has key expiry turned off; in a cluster the server that keeps the key does this
+for every member. Only with no usable key does a server show the sign-in link
+(sign in as the key's Tailscale user); its device key then keeps Tailscale's
+expiry, shown in Settings.
 `scripts/uninstall-sharing-host` removes an earlier release's host helper.
 **Advanced addresses** supports custom or older setups.
 
@@ -6093,21 +6095,14 @@ row in place as history, so without that rule the repaired file would still be
 offered tomorrow and every later press would re-force a library that is already
 indexed. "Nothing left to reopen" is the healthy answer, not an error.
 
+**Failures that cannot run again are left out**; see
+[which ones, and what stops a call](features/JOB-SERVICE.md#failures-that-cannot-run-again).
+
 The generic bulk action excludes **forced generations** on purpose:
 a forced request is somebody's deliberate one-off, not a queue fault to repair.
 The revisioned selected-video repair described below has a separate candidate
 model and can report standalone cluster jobs without folding them into this
 generic request-history action.
-
-The response says what stopped it. `skipped_unavailable` counts rows whose
-successor could not be created: the file changed underneath the request, so its
-identity is no longer reachable and discovery owns it now, or another actor
-inserted a successor between this call's read and its write.
-`stopped_at_headroom` means the active-request table was close enough to its
-4,096-row ceiling that continuing would have started refusing *every other*
-producer — discovery, playback's foreground enqueue, your own single-row Retry —
-so the call stopped early; run it again once the queue has drained.
-`scan_truncated` means more is reopenable than one call reads, so run it again.
 
 A reopen into a paused queue is refused (`409`) rather than silently piling up
 work nothing will claim.
