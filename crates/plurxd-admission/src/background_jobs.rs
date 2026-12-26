@@ -10,8 +10,8 @@ use plurx_core::cluster::coordination::ClusterJobAuthority;
 use plurx_core::error::StoreError;
 use plurx_core::store::background_jobs::{
     BackgroundJob, ClaimJob, ClaimOutcome, ClaimPath, ClaimResolution, JobPublishOutcome,
-    JobSettlement, JobToken, PublishTranscodeJob, RenewJobs, RenewOutcome, ResolveClaim, SettleJob,
-    TranscodeJobOutput, JOB_LEASE_MS, JOB_RENEW_INTERVAL_MS,
+    JobSettlement, JobToken, PublishTranscodeJob, ReaderWait, ReaderWaitCursor, RenewJobs,
+    RenewOutcome, ResolveClaim, SettleJob, TranscodeJobOutput, JOB_LEASE_MS, JOB_RENEW_INTERVAL_MS,
 };
 use plurx_core::store::Store;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -447,6 +447,55 @@ pub async fn want_reader(store: &dyn Store, node_id: &str, jobs: &[String]) {
     };
     if let Err(error) = store.want_reader_for_jobs(jobs, node_id, now_ms).await {
         tracing::debug!(target: "plurxd::background_jobs", %error, "reader want not recorded");
+    }
+}
+
+/// Where this node's search for a job to ask with stands on each full disk.
+///
+/// A queue can hold any number of jobs this node cannot make, so one page may
+/// have none it can. The next pass goes on from there instead of reading the
+/// same page again, which would leave the live jobs behind it unasked for.
+/// One worker owns one of these for one kind of job.
+#[derive(Debug, Default)]
+pub struct ReaderSearch(std::sync::Mutex<std::collections::BTreeMap<String, ReaderWaitCursor>>);
+
+impl ReaderSearch {
+    /// The next page of jobs of `kind` that wait on each full disk.
+    async fn page(
+        &self,
+        store: &dyn Store,
+        kind: plurx_core::store::background_jobs::JobKind,
+        node: &str,
+    ) -> Result<Vec<ReaderWait>, StoreError> {
+        let after = self.places().clone();
+        store
+            .jobs_waiting_for_reader(kind, node, unix_ms()?, &after)
+            .await
+    }
+
+    /// Stay at the job `asked` found on a disk, or move past a page that had
+    /// none. A disk that offered nothing keeps its place: its want is fresh.
+    fn settle(&self, page: &[ReaderWait], asked: &std::collections::BTreeMap<String, String>) {
+        let mut places = self.places();
+        for wait in page {
+            if asked.get(&wait.key).is_none_or(|id| *id == wait.job.id) {
+                places.insert(
+                    wait.key.clone(),
+                    ReaderWaitCursor {
+                        created_at_ms: wait.job.created_at_ms,
+                        id: wait.job.id.clone(),
+                    },
+                );
+            }
+        }
+    }
+
+    fn places(
+        &self,
+    ) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<String, ReaderWaitCursor>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -3109,6 +3158,7 @@ pub async fn claim_fragment(
     node: &str,
     excluded: &[String],
     worker: &impl FragmentCompatibility,
+    search: &ReaderSearch,
 ) -> Result<
     Option<(
         plurx_core::store::ClusterFragmentIndexJob,
@@ -3241,7 +3291,7 @@ pub async fn claim_fragment(
         }
     }
     if eligible_kinds.contains(&JobKind::FragmentIndexBuild) {
-        want_fragment_reader(store.as_ref(), node, excluded, worker).await?;
+        want_fragment_reader(store.as_ref(), node, excluded, worker, search).await?;
     }
     Ok(None)
 }
@@ -3253,13 +3303,14 @@ async fn want_fragment_reader(
     node: &str,
     excluded: &[String],
     worker: &impl FragmentCompatibility,
+    search: &ReaderSearch,
 ) -> Result<(), StoreError> {
     use plurx_core::store::background_jobs::{JobKind, JobPayload};
-    let waits = store
-        .jobs_waiting_for_reader(JobKind::FragmentIndexBuild, node, unix_ms()?)
+    let waits = search
+        .page(store, JobKind::FragmentIndexBuild, node)
         .await?;
     let mut asked = std::collections::BTreeMap::new();
-    for wait in waits {
+    for wait in &waits {
         if asked.contains_key(&wait.key) {
             continue;
         }
@@ -3269,9 +3320,10 @@ async fn want_fragment_reader(
         if matches!(&payload, JobPayload::FragmentIndexBuild { cache_key, .. } if !excluded.contains(cache_key))
             && fragment_candidate_compatible(store, &payload, worker).await?
         {
-            asked.insert(wait.key, wait.job.id);
+            asked.insert(wait.key.clone(), wait.job.id.clone());
         }
     }
+    search.settle(&waits, &asked);
     let jobs = asked.into_values().collect::<Vec<_>>();
     want_reader(store, node, &jobs).await;
     Ok(())
@@ -3933,6 +3985,7 @@ pub async fn claim_subtitle(
     node: &str,
     request_filter: Option<&str>,
     pipeline_digest: &str,
+    search: &ReaderSearch,
 ) -> Result<Option<(BackgroundJob, ActiveBackgroundJob)>, StoreError> {
     use plurx_core::store::background_jobs::{
         CandidateQuery, JobKind, JobPayload, MAX_ACTIVE_JOBS, MAX_PAGE_SIZE,
@@ -4027,10 +4080,10 @@ pub async fn claim_subtitle(
     // request is live demand and needs no turn.
     if request_filter.is_none() {
         let mut asked = std::collections::BTreeMap::new();
-        for wait in store
-            .jobs_waiting_for_reader(JobKind::SubtitleExtract, node, unix_ms()?)
-            .await?
-        {
+        let waits = search
+            .page(store.as_ref(), JobKind::SubtitleExtract, node)
+            .await?;
+        for wait in &waits {
             let Ok(JobPayload::SubtitleExtract {
                 file_id,
                 track: None,
@@ -4047,9 +4100,10 @@ pub async fn claim_subtitle(
                 continue;
             };
             if tokio::fs::File::open(&file.path).await.is_ok() {
-                asked.insert(wait.key, wait.job.id);
+                asked.insert(wait.key.clone(), wait.job.id.clone());
             }
         }
+        search.settle(&waits, &asked);
         let jobs = asked.into_values().collect::<Vec<_>>();
         want_reader(store.as_ref(), node, &jobs).await;
     }
@@ -4067,6 +4121,151 @@ pub(crate) mod tests {
     use super::*;
     use plurx_core::store::background_jobs::{CancelJob, JobKind, JobPayload, JobState};
     use plurx_core::store::SqliteStore;
+
+    /// Builds only recipes that are not `dead`, and counts what it is asked.
+    struct LiveRecipes(std::sync::atomic::AtomicUsize);
+
+    impl FragmentCompatibility for LiveRecipes {
+        async fn supports_pipeline(
+            &self,
+            _store: &dyn Store,
+            _file: &plurx_core::domain::MediaFile,
+            pipeline_digest: &str,
+        ) -> Result<bool, StoreError> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(!pipeline_digest.starts_with("dead"))
+        }
+    }
+
+    /// A changed recipe leaves queued builds no node can make. However many
+    /// stand before it, a build this node can make still asks for its turn.
+    #[tokio::test]
+    async fn a_live_build_asks_for_a_reader_behind_builds_nobody_can_make() {
+        use plurx_core::domain::{ItemKind, LibraryKind, NewItem, NewLibrary, ProbeResult};
+        use plurx_core::store::background_jobs::{EnqueueJob, JobRequest, WAITING_JOBS_PER_KEY};
+        const DEAD: usize = 300;
+        let store = SqliteStore::open_in_memory().expect("store");
+        store
+            .put_setting(plurx_core::store::keys::JOB_SOURCE_READERS_PER_ROOT, "1")
+            .await
+            .expect("one root reader");
+        let library = store
+            .create_library(&NewLibrary {
+                name: "dead recipes".into(),
+                kind: LibraryKind::Movies,
+                paths: vec!["/media".into()],
+                anime: false,
+            })
+            .await
+            .expect("library");
+        let item = store
+            .insert_item(&NewItem {
+                library_id: library.id,
+                kind: ItemKind::Movie,
+                parent_id: None,
+                title: "film".into(),
+                year: None,
+                season_number: None,
+                episode_number: None,
+            })
+            .await
+            .expect("item");
+        let file_id = store
+            .upsert_file(item, "/media/film.mkv", 4_096, 100, &ProbeResult::default())
+            .await
+            .expect("file");
+        let now = unix_ms().expect("clock");
+        let build = |n: usize, created_at_ms: i64, digest: &str| {
+            let id = format!("build-{n:04}");
+            store.enqueue_job(EnqueueJob {
+                id: id.clone(),
+                payload: JobPayload::FragmentIndexBuild {
+                    file_id,
+                    source_generation: format!("source:{n}"),
+                    source_size: 4_096,
+                    source_mtime: 100,
+                    source_sha256: "d".repeat(64),
+                    cache_key: format!("{n:064x}"),
+                    pipeline_digest: digest.repeat(16),
+                },
+                dedupe_key: id.clone(),
+                priority: 1,
+                not_before_ms: created_at_ms,
+                now_ms: created_at_ms,
+                request: JobRequest {
+                    scope: "dead-recipes".into(),
+                    request_id: id.clone(),
+                    request_digest: "b".repeat(64),
+                    consumer_kind: "analysis".into(),
+                    consumer_ref: id,
+                    target_node_id: None,
+                    deadline_ms: None,
+                    retain_identity: false,
+                },
+            })
+        };
+        // The oldest build of all has the disk's one reader.
+        build(0, now - 10_000, "cafe").await.expect("running build");
+        let running = store
+            .background_job("build-0000")
+            .await
+            .expect("read")
+            .expect("job");
+        assert!(matches!(
+            store
+                .claim_job(ClaimJob {
+                    job_id: running.id,
+                    expected_revision: running.revision,
+                    node_id: "node-b".into(),
+                    boot_id: uuid::Uuid::new_v4().to_string(),
+                    claim_id: uuid::Uuid::new_v4().to_string(),
+                    kind: JobKind::FragmentIndexBuild,
+                    payload_version: 1,
+                    now_ms: now,
+                    dispatched_at_ms: now,
+                })
+                .await
+                .expect("claim"),
+            ClaimOutcome::Claimed { .. }
+        ));
+        for n in 1..=DEAD {
+            build(n, now - 5_000, "dead").await.expect("dead build");
+        }
+
+        let (worker, search) = (LiveRecipes(Default::default()), ReaderSearch::default());
+        let asked = || async {
+            want_fragment_reader(&store, "node-a", &[], &worker, &search)
+                .await
+                .expect("pass");
+            // A group with a fresh want is offered nothing more.
+            store
+                .jobs_waiting_for_reader(
+                    JobKind::FragmentIndexBuild,
+                    "node-a",
+                    unix_ms().expect("clock"),
+                    &Default::default(),
+                )
+                .await
+                .expect("waiting")
+                .is_empty()
+        };
+        for pass in 1..=4 {
+            assert!(!asked().await, "pass {pass}: nothing here can be made");
+            assert!(
+                worker.0.load(Ordering::Relaxed) <= pass * WAITING_JOBS_PER_KEY,
+                "pass {pass} checks one page"
+            );
+        }
+
+        build(DEAD + 1, now - 1_000, "cafe")
+            .await
+            .expect("live build");
+        let mut passes = 1;
+        while !asked().await {
+            passes += 1;
+            assert!(passes <= 4, "the live build never asked for a reader");
+        }
+    }
 
     #[tokio::test]
     async fn library_readiness_rejects_observations_of_superseded_roots() {
