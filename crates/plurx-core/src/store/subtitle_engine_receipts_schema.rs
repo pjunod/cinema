@@ -110,17 +110,14 @@ mod tests {
         use crate::store::background_jobs::BackgroundJobStore as _;
         let directory = tempfile::tempdir().expect("data dir");
         let path = directory.path().join("plurx.db");
-        drop(crate::store::sqlite::SqliteStore::open(&path).expect("fresh store"));
         let existing = r#"{"node_id":"node","boot_id":"boot","model_id":"small","model_sha256":"m","adapter_contract":"c","engine_sha256":"e","model_file_identity":"a","engine_file_identity":"b","job_id":"j","fence":1,"verified_at_ms":1}"#;
         {
             // The schema the previous release left, with a receipt in it.
+            crate::store::sqlite::SqliteStore::open_migrated_through(177)
+                .expect("previous schema")
+                .execute("VACUUM INTO ?1", [path.to_str().expect("path")])
+                .expect("previous database");
             let conn = rusqlite::Connection::open(&path).expect("database");
-            conn.execute_batch(
-                "DROP TABLE subtitle_engine_receipts;DROP TABLE subtitle_engine_receipts_schema;",
-            )
-            .expect("previous schema");
-            conn.pragma_update(None, "user_version", 177)
-                .expect("previous version");
             conn.execute(
                 "INSERT INTO subtitle_model_receipts VALUES('node','small',?1)",
                 [existing],
