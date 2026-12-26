@@ -2575,6 +2575,37 @@ impl TranscodeManager {
         self.vod.retained_remaining(budget)
     }
 
+    /// The room an output preparation has on this node, from the inputs its
+    /// claim loop uses, for Activity. Never waits: the shared cache answers
+    /// from its last inventory. `None` when the loop would not reach a claim
+    /// (no cache, no budget, no fresh scratch sample), an inventory is not
+    /// settled, or a preparation is being built (the others wait their turn),
+    /// so an unknown is never reported as a lack of room.
+    pub fn observed_output_room(&self, budget: Option<u64>) -> Option<i64> {
+        let (root, _) = self.cache_location()?;
+        let scratch = self.pretranscode_capabilities().scratch_bytes;
+        if scratch <= 0 {
+            return None;
+        }
+        let shared = match crate::playback_cache::lookup(root) {
+            Some(cache) => cache.last_known_available(root)?,
+            None => u64::MAX,
+        };
+        let capacity = self.vod.settled_retained_remaining(budget?)?.min(shared);
+        Some(crate::background_jobs::output_preparation_room(
+            scratch,
+            i64::try_from(capacity).unwrap_or(i64::MAX),
+        ))
+    }
+
+    /// Give this node a fresh scratch sample and finished inventories.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_settle_output_room(&self, scratch_bytes: i64) {
+        self.scratch_bytes_free.store(scratch_bytes, Relaxed);
+        self.scratch_sampled_at_unix_ms.store(unix_ms(), Relaxed);
+        self.vod.test_finish_retained_startup();
+    }
+
     pub fn copy_preparation_attachment_observation(&self) -> u64 {
         self.vod.preparation_attachment_observation()
     }
