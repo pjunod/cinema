@@ -56,11 +56,11 @@ A start is four choices in a row. Each row of the tables is one choice and what 
 
 | Client | direct | remux | transcode |
 |---|---|---|---|
-| Chrome / Firefox / Edge | range request | copy HLS through hls.js; progressive `/stream.mp4` only if bitrate unknown or MSE refuses the codec pair | HLS through hls.js |
+| Chrome / Firefox / Edge | range request; with 2+ soundtracks and no proven default, the remux route instead | copy HLS through hls.js; progressive `/stream.mp4` if the server does not prefer segments, MSE refuses the codec pair, the viewer chose one stream, or the index is pending | HLS through hls.js |
 | Safari (web) | range request | HEVC: copy HLS, native player. H.264: copy HLS through hls.js | HLS through hls.js |
 | Apple app (iOS, tvOS, macOS) | AVPlayer on the file, only with one audio track, no subtitle session | copy HLS, native | HLS, native |
-| Android / Android TV | Media3 on the file | progressive `/stream.mp4`, or copy HLS when the server says `requires_hls` | HLS |
-| Linux player (mpv) | claims every codec, so nearly always direct | copy HLS | HLS |
+| Android / Android TV | Media3 on the file | progressive `/stream.mp4`, or copy HLS when the server says `requires_hls` or a subtitle needs a native session (that also moves a direct title to copy HLS) | HLS; a burned subtitle always lands here |
+| Linux player (mpv) | claims HEVC, H.264 and AV1 video, so direct for most titles | copy HLS | HLS |
 | Jellyfin clients | same direct handler | copy HLS, index only, no rolling fallback | same |
 
 ### 2.3 Server engine for an HLS session
@@ -68,7 +68,7 @@ A start is four choices in a row. Each row of the tables is one choice and what 
 | Engine | Picked when | What must exist before the first picture |
 |---|---|---|
 | Indexed copy (`vod`) | a fragment index matches this source and this output recipe | nothing; the whole playlist exists, first segment is cut on request |
-| Rolling copy | an explicit live request, a preferred native FEL or browser HDR10 split route, or an index attempt that declined (`vod_index_pending`, `hevc_configuration_unverified`, `vod_index_unavailable`, `vod_source_unsupported`, cadence or geometry unknown) | produced media: 16 s for hls.js, **48 s for native HLS** (Apple app, Android app, Safari native), or the [mpv reload budget](MPV-LIVE-STARTUP.md) when requested |
+| Rolling copy | an explicit live request, a preferred native FEL or browser HDR10 split route, or an index attempt that declined with a code that may fall back (`vod_index_pending`, `vod_index_unavailable`, `vod_source_unsupported`, `vod_transcode_unavailable`, `vod_subtitle_burn_unavailable`, `hevc_configuration_unverified`, `hevc_configuration_unsupported`, `vod_frame_cadence_unknown`, `vod_video_geometry_unknown`, `vod_disabled`). Any other code is a refusal. Index-only requests, and servers with live recovery off, never fall back | produced media: 16 s for hls.js, **48 s for native HLS** (Apple app, Android app, Safari native), or the [mpv reload budget](MPV-LIVE-STARTUP.md) for the Linux player, which returns to 48 s when the producer's speed is unknown or below playback rate |
 | Indexed encode | transcode verdict, encoded-VOD available | first 2 s segment; a 5 s held-source probe is paid per start |
 | Rolling encode | encoded-VOD declined | 2 segments and 4 s of media; hardware start has 12 s before software takes over |
 | Completed cache | an identical finished encode exists | nothing |
@@ -78,7 +78,8 @@ A start is four choices in a row. Each row of the tables is one choice and what 
 | Variation | Effect on start |
 |---|---|
 | Audio the client cannot take (TrueHD, DTS; AC-3 on some browsers) | `aac` recipe: a different index identity from the plain copy |
-| H.264 copy with 2+ soundtracks on hls.js | split audio/video: per-soundtrack probe and AAC encode at start |
+| Split audio and video | hls.js asks for it on H.264 copies with 2+ soundtracks; the Apple, Android and Linux players advertise it for any title. Each soundtrack is probed at start and normally encoded; only a continuous-quality session can copy one |
+| Continuous quality (SDR transcode on web and Android) | extra serial calls before the player attaches: see section 4, item 9 |
 | DV Profile 7 for a Profile 8 client | conversion runs in the copy pipe; its own index identity |
 | DV Profile 5 off Apple | transcode with a per-source pixel proof, up to 2 x 30 s, repaid after every daemon restart |
 | HEVC, first play of a file revision | parameter-set census, up to 6 s |
@@ -216,7 +217,10 @@ Ordered by measured cost.
 
 2. **The index does not exist for most of the library at first play.** 58 of the titles
    started in the window were served only or first by the rolling writer. Plan lanes A1
-   (first play produces the index) and C1/C3 (queue coverage) are still open.
+   (first play produces the index) and C1/C3 (queue coverage) are still open. Two causes
+   have fixes: index work now takes turns on a full disk (PR 2960, live since
+   26 December), and the HEVC census no longer spends its read limit on bytes that a seek
+   discards (PR 3036). Neither is re-measured yet.
 3. **Titles shown as indexed can have used the rolling writer.** The initial
    reading had 14 HDR titles alternating between indexed and rolling starts.
    In the December 17 reading, 59 of 64 rolling starts recorded
@@ -232,13 +236,16 @@ Ordered by measured cost.
    (4.1–5.1 s against 1.1–1.4 s). The cost is client side: Safari fetches master, media and
    audio playlists serially before assigning the source; the Apple app awaits the
    predecessor's delete and waits on AVPlayer's own stall-avoidance buffer.
-6. **Resume costs 2.4 s more than a cold start on the indexed engine.**
+6. **Resume costs 2.4 s more than a cold start on the indexed engine.** One cause is fixed:
+   a resumed title first started a producer at the previous stopping point, which the
+   first request then killed (PR 3037, live since 26 December). Not re-measured yet.
 7. **182 refused starts, 113 never recovered within a minute.** 59 codeless `http_500`
    (39 on 30 Nov), 80 `media_owner_transition`, 24 `startup_timeout` at the 10 s create
    budget, 12 `transcode_capacity_pending`.
 8. **Android DV P7 on the rolling route fails outright**: 12 `playback_error` out of 16.
-9. **SDR transcodes on web and Android take three extra serial calls** (continuous-quality
-   enrolment) before the player attaches; HDR10 transcodes and all copies skip it. From
+9. **SDR transcodes on web and Android make three serial calls** (candidates, session,
+   family) before the player attaches. The session call replaces the ordinary create, so
+   two are extra; HDR10 transcodes and all copies skip it. From
    the code; too few SDR transcodes in the window to measure.
 10. **Safari + H.264 with no index and no rolling fallback** drops to progressive
     `/stream.mp4`, which Safari cannot play from MKV sources. From the code; reachable only
