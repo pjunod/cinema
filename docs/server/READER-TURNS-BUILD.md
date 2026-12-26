@@ -41,7 +41,7 @@ translation).
 The other groups are neither charged nor refused. Library scans have a turn
 mechanism of their own (`dispatch_turn_*`). Output preparation learns of work
 only when a reader is already free, so it could not ask for its turn, and it
-keeps today's first-come rule. A probe of a new file takes seconds and may
+keeps today's first-come rule, except for its soundtrack checks (§2.1). A probe of a new file takes seconds and may
 already interrupt Dolby Vision work, so it is outside too.
 
 1. **Want.** A worker that is ready to run, and whose due work is refused only
@@ -63,6 +63,38 @@ already interrupt Dolby Vision work, so it is outside too.
 Work a viewer is waiting on ignores the rule. A job an administrator moved to
 the front is still background work and waits its turn, within the bounds
 below. The reader limits do not change.
+
+### 2.1 Soundtrack checks
+
+`audio_packet_prepare` and `split_true_hd_prepare` read a whole file once so
+that later starts can copy its surround soundtrack instead of converting it.
+A viewer's start queues them for one node. Measured on 2026-12-24: two checks
+on the domain of §1 made no attempt in more than two hours.
+
+They ask for a reader under a want group of their own, `soundtracks`. The
+installed triggers do not know that group, so it is never charged and its
+claims are never refused. The rules that keep it from taking more than a turn
+are therefore on the asking side:
+
+- **Who asks.** Only the node a check is meant for, when the check is due and
+  unpaused. It asks also while its own background slot is taken, because the
+  job in that slot may be the one that holds the reader. It then queues for
+  the slot and renews its want every 20 s, so the end of that job hands it
+  both. A want is written only while the reader is taken, so a node that
+  cannot use the reader in time keeps it idle for at most 60 s before other
+  work gets it.
+- **Level.** When the group starts to wait on a key, it joins at the charge of
+  the least-served group already waiting there, or of the most-served group
+  when none waits. Refreshing the want does not move it. Once the groups at
+  that level have read and been charged, it is the check's turn at the latest.
+  The want and the level are one transaction. Joining at zero would hold every
+  other group at the same 30-minute cap and erase their turns among themselves.
+- **One at a time.** No check asks while another check reads from the key, so
+  nothing is kept for a second one when the first ends. A second one may still
+  win a free reader first, as output preparation always could.
+
+A check is not sliced, so it holds the reader for one read of the file, within
+the job's own wall limit.
 
 ## 3. Bounds
 
@@ -104,6 +136,8 @@ the HDR10+ extension.
 - Store contract tests on both backends: a waiting group gets the next reader;
   service is charged by time; the cap; expiry of a want; a viewer's claim; a
   second key; no want from paused or not-due work.
+- A soundtrack check gets a turn, one at a time, and the other groups keep
+  theirs; its worker asks on a full disk, also while its node's slot is taken.
 - The verdict and the claim agree on `turn`.
 - A refit past its slice yields only with a new scene kept and another
   group's turn due.

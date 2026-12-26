@@ -11,7 +11,7 @@ const ACTIVITY_DATA={
   overview:null,overviewAt:0,overviewError:null,overviewBusy:false,
   work:null,workAt:0,workError:null,workBusy:false,workKey:"",
   starts:null,startsAt:0,startsError:null,startsBusy:false,
-  recEvents:new Map(),jobDetail:new Map(),
+  recEvents:new Map(),jobDetail:new Map(),causeRequests:new Map(),
   acting:new Set(),
 };
 const ACTIVITY_TAB_IDS=["now","work","starts","nodes","disks"];
@@ -56,7 +56,7 @@ function resetActivityWork(){
   Object.assign(ACTIVITY_UI.work,{group:"all",state:"active",node:"",by:"",q:"",cause:null,limit:50});
   Object.assign(ACTIVITY_UI.starts,{outcome:"all",slow:false,q:"",route:"",node:""});
   Object.assign(ACTIVITY_DATA,{detail:null,detailAt:0,detailError:null,overview:null,overviewAt:0,overviewError:null,work:null,workAt:0,workError:null,workKey:"",starts:null,startsAt:0,startsError:null,detailBusy:false,overviewBusy:false,workBusy:false,startsBusy:false});
-  ACTIVITY_DATA.recEvents.clear();ACTIVITY_DATA.jobDetail.clear();ACTIVITY_DATA.acting.clear();
+  ACTIVITY_DATA.recEvents.clear();ACTIVITY_DATA.jobDetail.clear();ACTIVITY_DATA.causeRequests.clear();ACTIVITY_DATA.acting.clear();
   Object.assign(ACTIVITY_ANALYSIS,{settings:null,settingsAt:0,coverage:null,coverageAt:0,repairs:null,repairsAt:0,busy:false});
   Object.assign(ACTIVITY_CLUSTER,{status:null,at:0,busy:false,error:null});
   Object.assign(ACTIVITY_STARTS,{cursor:null,history:[]});ACTIVITY_STARTS.epoch++;
@@ -111,6 +111,7 @@ async function activityPoll(generation,first){
     const rec=activityRecKeyId(key);
     if(rec!=null)jobs.push(activityLoadRecEvents(rec,generation));
     else if(key.startsWith("job:"))jobs.push(activityLoadJob(key.slice(4),generation));
+    else if(activityCauseRequestsCode(key))jobs.push(activityLoadCauseRequests(activityCauseRequestsCode(key),generation));
   }
   await Promise.all(jobs);
 }
@@ -187,11 +188,37 @@ async function activityLoadJob(id,generation){
   finally{if(epoch===ACTIVITY_EPOCH)activityRepaint();}
 }
 
+// The failed analysis requests behind a cause that has no job rows: requests
+// that never had a job are not in the Work list, so the cause lists them in
+// place. The key is the one the cause opens under, on Now (attn:cause:…) or in
+// Work's "Failed, by cause" (cause-requests:…); only analysis has such causes.
+function activityCauseRequestsCode(key){const m=/^(?:attn:cause|cause-requests):analysis:(.+)$/.exec(key);return m?m[1]:null;}
+// One page of the failed requests the overview counts under its request-only
+// causes (the analysis history's `counted` filter: the same rule, so the list
+// holds what the cause counts and no failure a later request superseded) with
+// this code. The history's search also matches titles and node names, so the
+// rows are narrowed to the code itself here.
+async function activityLoadCauseRequests(code,generation,force=false){
+  const cached=ACTIVITY_DATA.causeRequests.get(code);
+  if(cached&&(cached.busy||!force&&Date.now()-cached.at<15000))return;
+  ACTIVITY_DATA.causeRequests.set(code,{...(cached||{rows:[]}),busy:true,at:cached?cached.at:0});
+  const epoch=ACTIVITY_EPOCH;
+  try{
+    const page=await api(`/analysis/jobs?filter=counted&limit=100&q=${encodeURIComponent(code)}`);
+    if(epoch!==ACTIVITY_EPOCH)return;
+    if(!activityCurrent(generation)){const c=ACTIVITY_DATA.causeRequests.get(code);if(c)c.busy=false;return;}
+    const rows=(page.rows||[]).filter(r=>(r.job_error_code||r.request_error_code)===code);
+    ACTIVITY_DATA.causeRequests.set(code,{rows,more:!!page.next_cursor,at:Date.now(),busy:false});
+  }catch(e){if(epoch===ACTIVITY_EPOCH)ACTIVITY_DATA.causeRequests.set(code,{rows:cached?cached.rows:[],more:!!(cached&&cached.more),error:e.message,at:Date.now(),busy:false});}
+  finally{if(epoch===ACTIVITY_EPOCH)activityRepaint();}
+}
+
 // A row that opens loads what only its detail shows.
 function activityOnOpen(key){
-  const rec=activityRecKeyId(key);
+  const rec=activityRecKeyId(key),cause=activityCauseRequestsCode(key);
   if(rec!=null)activityLoadRecEvents(rec,PAGE_RENDER_GENERATION);
   else if(key.startsWith("job:"))activityLoadJob(key.slice(4),PAGE_RENDER_GENERATION);
+  else if(cause)activityLoadCauseRequests(cause,PAGE_RENDER_GENERATION);
 }
 
 // ---- actions ------------------------------------------------------------------
@@ -204,7 +231,7 @@ async function activityAct(id,label,request,after="all"){
   catch(e){toast(e.message||String(e));}
   finally{
     ACTIVITY_DATA.acting.delete(id);
-    ACTIVITY_DATA.overviewAt=0;ACTIVITY_DATA.workAt=0;ACTIVITY_DATA.jobDetail.clear();
+    ACTIVITY_DATA.overviewAt=0;ACTIVITY_DATA.workAt=0;ACTIVITY_DATA.jobDetail.clear();ACTIVITY_DATA.causeRequests.clear();
     await activityPoll(PAGE_RENDER_GENERATION,after==="all");
     activityRepaint();
   }
@@ -281,16 +308,19 @@ function activitySetGroupState(group,target){
 function activityRetryCause(group,code,node=null){
   const epoch=ACTIVITY_EPOCH;
   return activityAct(`cause:${group}:${code}`,"Retry requested",async()=>{
-    let retried=0,existing=0,skipped=0,last=null,calls=0,cursor=null;
+    let retried=0,released=0,existing=0,skipped=0,last=null,calls=0,cursor=null;
     for(;calls<40&&epoch===ACTIVITY_EPOCH;calls++){
       last=await api("/cluster/jobs/retry-cause",{method:"POST",body:{group,code,...(node?{node_id:node}:{}),...(cursor?{cursor}:{})}});
-      retried+=Number(last&&last.retried)||0;existing+=Number(last&&last.existing)||0;skipped+=Number(last&&last.skipped)||0;
+      retried+=Number(last&&last.retried)||0;released+=Number(last&&last.released)||0;existing+=Number(last&&last.existing)||0;skipped+=Number(last&&last.skipped)||0;
       cursor=last&&last.cursor||null;
       if(!last||!last.more||!cursor){calls++;break;}
     }
     // One answer carries the server's own note; several are summed.
     if(!last||calls<=1)return last;
-    return {note:`Retried ${actPlural(retried,"failed job")}${existing?`; ${existing} already had a retry`:""}${skipped?`; ${skipped} skipped`:""}${last.more?"; more remain":""}.`};
+    // A released copy index request is not running again: nothing is queued
+    // for it until its title is next played as a copy.
+    const did=[retried||!released?`Retried ${actPlural(retried,"failed job")}`:"",released?`${retried?"released":"Released"} ${actPlural(released,"failed copy index request")}, rebuilt when the title is next played as a copy`:""].filter(Boolean).join("; ");
+    return {note:`${did}${existing?`; ${existing} already had a retry`:""}${skipped?`; ${skipped} skipped`:""}${last.more?"; more remain":""}.`};
   });
 }
 function activityNodeIntake(node,accepting){

@@ -5,10 +5,12 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import tv.plurx.app.data.BingeLocal
 import tv.plurx.app.data.BingePageContext
+import tv.plurx.app.data.BingeRole
 import tv.plurx.app.data.BingeStarting
 import tv.plurx.app.data.BingeStatus
 import tv.plurx.app.data.BingeViewer
 import tv.plurx.app.data.Net
+import tv.plurx.app.data.bingeRole
 import tv.plurx.app.data.bingeStripActions
 
 /**
@@ -28,6 +30,7 @@ class BingeRemoteOrderTest {
     @Test fun everyRoleOffersItsOwnActions() {
         assertEquals(listOf("binge:start"), keys("show-none"))
         assertEquals(listOf("binge:withdraw"), keys("show-starting"))
+        assertEquals("a declined request is not asked again at once", emptyList<String>(), keys("show-declined"))
         assertEquals("an accepted start not yet absorbed offers only Withdraw", listOf("binge:withdraw"), keys("show-start-accepted"))
         assertEquals(listOf("binge:ask"), keys("show-waiting-group-outsider"))
         assertEquals(listOf("binge:accept", "binge:decline"), keys("show-invited"))
@@ -52,6 +55,12 @@ class BingeRemoteOrderTest {
         // A declined plan says so and offers no new start; an ended one does.
         assertEquals(emptyList<String>(), bingeStripActions(BingeStatus(state = "declined"), viewer, now))
         assertEquals(listOf("binge:start"), bingeStripActions(BingeStatus(state = "ended"), viewer, now))
+        // The poller may not have cleared the membership or the start yet.
+        val declined = fixture("show-declined")
+        fun role(local: BingeLocal) = bingeRole(declined.copy(local = local), viewer)
+        assertEquals(BingeRole.NoPlan, role(BingeLocal(joined = listOf(41))))
+        assertEquals(BingeRole.NoPlan, role(BingeLocal(starting = listOf(BingeStarting(show = 100, accepted = true)))))
+        assertEquals("a request still on its way is a newer one", BingeRole.Starting, role(BingeLocal(starting = listOf(BingeStarting(show = 100)))))
     }
 
     @Test fun theStripSitsAboveTheActionsExceptInMarqueeAndSkipIsTheLastAction() {

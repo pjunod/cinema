@@ -15,8 +15,8 @@
 # 2026-09-02 that lane took 45 attempts, started 15, and had 27 cancelled while
 # still queued, with waits reaching 234 minutes. Separately,
 # `.forgejo/workflows/store-shards.yml` pinned a shard to `ci-store-shard-1`, a
-# label no runner has ever carried; flipping `CI_EXECUTION_MODE` to
-# `accelerated` would have parked every pull request behind a job that can
+# label no runner has ever carried; making the shards required then
+# would have parked every pull request behind a job that can
 # never be scheduled. Neither is a syntax error, neither fails fast, and
 # neither was visible to any check.
 #

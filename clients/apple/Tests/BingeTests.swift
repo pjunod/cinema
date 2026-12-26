@@ -88,7 +88,8 @@ final class BingeTests: XCTestCase {
     func testEverySharedFixtureDecodes() throws {
         for name in ["show-none", "show-member-active", "show-member-paused", "show-outsider", "show-invited",
                      "show-starting", "show-waiting-group", "show-pending-approval", "show-unsupported",
-                     "show-start-accepted", "show-waiting-group-outsider", "show-open", "show-open-joining"] {
+                     "show-start-accepted", "show-waiting-group-outsider", "show-open", "show-open-joining",
+                     "show-declined"] {
             XCTAssertNoThrow(try Self.status(name), name)
         }
         let overview = try Self.decode(BingeOverview.self, "overview")
@@ -305,6 +306,16 @@ final class BingeTests: XCTestCase {
         }
         XCTAssertEqual(try keys("show-none"), ["binge:start"])
         XCTAssertEqual(try keys("show-starting"), ["binge:withdraw"])
+        XCTAssertEqual(try keys("show-declined"), [], "a declined request is not asked again at once")
+        // The poller may not have cleared the membership or the start yet.
+        var declined = try Self.status("show-declined")
+        declined.local?.joined = [41]
+        XCTAssertEqual(bingeRole(declined, BingeViewer()), .noPlan)
+        declined.local?.joined = []
+        declined.local?.starting = try Self.status("show-start-accepted").localState.starting
+        XCTAssertEqual(bingeRole(declined, BingeViewer()), .noPlan)
+        declined.local?.starting = try Self.status("show-starting").localState.starting
+        XCTAssertEqual(bingeRole(declined, BingeViewer()), .starting, "a request still on its way is a newer one")
         XCTAssertEqual(try keys("show-start-accepted"), ["binge:withdraw"], "an accepted start not yet absorbed offers only Withdraw")
         XCTAssertEqual(try keys("show-invited"), ["binge:accept", "binge:decline"])
         XCTAssertEqual(try keys("show-outsider"), ["binge:ask"])

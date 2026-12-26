@@ -484,6 +484,9 @@ pub struct SystemDto {
     /// different bug from one refused at 2 of 2.
     pub hw_slots_in_use: usize,
     pub hw_slots_max: usize,
+    /// Sessions speech inference holds beside those in use; any other request
+    /// for one takes it back.
+    pub hw_slots_speech: usize,
     /// Blocked-GET admission: what is parked, the ceiling it is against, and
     /// why requests were turned away. Reported for the same reason the
     /// hardware slots are reported as a pair, and then some — see
@@ -674,6 +677,7 @@ pub async fn system_info(
         replication,
         hw_slots_in_use: hw_in_use,
         hw_slots_max: hw_max,
+        hw_slots_speech: state.transcode.admissions().yielding_in_use(),
         blocked_gets: {
             let pool = state.transcode.blocked_get_metrics_handle().snapshot();
             BlockedGetsDto {

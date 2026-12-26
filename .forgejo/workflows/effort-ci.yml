@@ -76,7 +76,6 @@ jobs:
       android_jvm: ${{ steps.scope.outputs.android_jvm }}
       web_layout: ${{ steps.scope.outputs.web_layout }}
       docs_only: ${{ steps.scope.outputs.docs_only }}
-      execution_mode: ${{ steps.execution_mode.outputs.mode }}
       receipt_key: ${{ steps.receipts.outputs.receipt_key }}
       receipt_job: ${{ steps.receipts.outputs.receipt_job }}
     steps:
@@ -96,13 +95,6 @@ jobs:
         run: >-
           python3 -m validation.ci_scope
           --event workflow_dispatch >> "$GITHUB_OUTPUT"
-      - name: Resolve the fail-safe execution rollout mode
-        id: execution_mode
-        env:
-          REQUESTED_MODE: ${{ vars.CI_EXECUTION_MODE || 'legacy' }}
-        run: |
-          mode="$(scripts/ci-execution-mode resolve "$REQUESTED_MODE")"
-          echo "mode=$mode" >> "$GITHUB_OUTPUT"
       - name: Restore persistent runner workspace ownership
         if: always()
         run: |

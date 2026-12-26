@@ -5099,20 +5099,20 @@ reports an unconfirmed connection. A saved key is not a live provider-authorizat
 check. The page continues checking host setup after it becomes ready so a later
 disconnect appears; stale or failed checks become unconfirmed.
 
-Cluster members share one Cinema identity, library grants and gateway address
-list. Host Tailscale state, listener certificates, the saved account API key and
-provider-invitation cleanup records currently belong to each node. Create external
-invitations through the node where the account key was saved; configuring it on
-one member does not install that key on the other members.
+Cluster members share one Cinema identity, library grants, addresses and
+Tailscale account link. The key stays on the server it was saved on; every
+member shows the same status and can invite other Tailscale accounts, except
+while it is unreachable. If it leaves the cluster, Cinema clears the link
+in about ten minutes; save a key again. Settings lists share records Cinema
+cannot finish. Tailscale state and certificates stay per server.
 
 Linux Compose needs no host component: the container joins Tailscale as its
 own device while sharing is on ([own node](features/SHARING-OWN-NODE.md)).
 Save an API key under Private network and that device signs in by itself and
-has key expiry turned off. In a cluster the key stays on the node it was saved
-on, and that node signs the other nodes' own devices in and turns their expiry
-off over the signed internal route. Only when no node in the cluster holds a
-usable key does a node show the sign-in link (sign in as the key's Tailscale
-user); its device key then keeps Tailscale's expiry, shown in Settings.
+has key expiry turned off; in a cluster the server that keeps the key does this
+for every member. Only with no usable key does a server show the sign-in link
+(sign in as the key's Tailscale user); its device key then keeps Tailscale's
+expiry, shown in Settings.
 `scripts/uninstall-sharing-host` removes an earlier release's host helper.
 **Advanced addresses** supports custom or older setups.
 

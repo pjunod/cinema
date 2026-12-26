@@ -34,8 +34,9 @@ pub const SLICE_MS: i64 = 1_200_000;
 /// The scheduling group of a job kind: the Activity page's group, for the
 /// three groups whose workers record wants. `NULL` for the others, which are
 /// neither charged nor refused: a library scan has turns of its own, output
-/// preparation learns of work only once a reader is free, and a probe of a
-/// new file is seconds long and may already interrupt Dolby Vision work.
+/// preparation learns of work only once a reader is free (its soundtrack
+/// checks ask, see [`reader_want_group!`]), and a probe of a new file is
+/// seconds long and may already interrupt Dolby Vision work.
 macro_rules! reader_turn_group {
     ($kind:literal) => {
         concat!(
@@ -48,6 +49,26 @@ macro_rules! reader_turn_group {
     };
 }
 pub(crate) use reader_turn_group;
+
+/// The group a job kind records its wants for: [`reader_turn_group!`], and
+/// [`SOUNDTRACK_GROUP`] for the whole-file soundtrack checks a viewer's start
+/// queued. That group is not in the installed triggers, so it is never
+/// charged, and its claims are never refused.
+macro_rules! reader_want_group {
+    ($kind:literal) => {
+        concat!(
+            "(CASE WHEN ",
+            $kind,
+            " IN ('split_true_hd_prepare','audio_packet_prepare') THEN 'soundtracks' ELSE ",
+            $crate::store::reader_turns::reader_turn_group!($kind),
+            " END)"
+        )
+    };
+}
+pub(crate) use reader_want_group;
+
+/// The uncharged group of the soundtrack checks, as an SQL literal.
+pub(crate) const SOUNDTRACK_GROUP: &str = "'soundtracks'";
 
 /// It is another group's turn on `$key`: that group wants it and was charged
 /// less than `$group`. The generic `source_io` key overlaps every root and
@@ -156,7 +177,7 @@ BEGIN"#,
 );
 
 /// The SQLite schema version whose migration creates the objects.
-pub const SQLITE_INTRODUCED_SCHEMA: i64 = 178;
+pub const SQLITE_INTRODUCED_SCHEMA: i64 = 179;
 
 pub(crate) const SHAPE_SQL: &str = "SELECT name,sql FROM sqlite_master WHERE name GLOB 'reader_turn_*' AND sql IS NOT NULL ORDER BY name";
 
@@ -250,10 +271,55 @@ pub(crate) fn wanted_keys_cte(group: &str, node: &str, now: &str) -> String {
     )
 }
 
+/// A soundtrack check reads from `key` now. Another does not ask for the
+/// reader meanwhile, so nothing is kept for it when the first one ends. It
+/// may still take a free reader first, as output preparation always could.
+pub(crate) fn soundtrack_check_reads(key: &str, now: &str) -> String {
+    format!(
+        "EXISTS(SELECT 1 FROM source_leases held,json_each(held.resource_keys_json) held_key
+          WHERE held_key.value={key} AND held.owner_kind='job' AND held.expires_at_ms>{now}
+            AND {}={SOUNDTRACK_GROUP})",
+        reader_want_group!("json_extract(held.owner_json,'$.job_kind')"),
+    )
+}
+
+/// `group` is uncharged and starts to wait on `key` now, as a JSON boolean.
+pub(crate) fn starts_uncharged_wait(key: &str, group: &str, now: &str) -> String {
+    format!(
+        "json(CASE WHEN {group}={SOUNDTRACK_GROUP} AND NOT EXISTS(SELECT 1 FROM reader_turn_wants live
+          WHERE live.resource_key={key} AND live.grp={group} AND live.wanted_at_ms>{now}-{WANT_MS})
+         THEN 'true' ELSE 'false' END)"
+    )
+}
+
+/// Put each uncharged group that starts to wait level with the least-served
+/// group already waiting, or with the most-served one when none is (as a rule
+/// the holder). The next charge then makes it the newcomer's turn. Left at zero, the newcomer would
+/// pull every other group down to the same [`MAX_LEAD_MS`] and so erase
+/// their turns among themselves.
+fn join_level_sql() -> String {
+    format!(
+        "INSERT INTO reader_turn_service(resource_key,grp,served_ms)
+         SELECT json_extract(join_.value,'$.key'),json_extract(join_.value,'$.grp'),COALESCE(
+           (SELECT MIN(COALESCE(other.served_ms,0)) FROM reader_turn_wants want
+              LEFT JOIN reader_turn_service other ON other.resource_key=want.resource_key AND other.grp=want.grp
+              WHERE want.resource_key=json_extract(join_.value,'$.key') AND want.grp!=json_extract(join_.value,'$.grp')
+                AND want.wanted_at_ms>json_extract($1,'$.now_ms')-{WANT_MS}),
+           (SELECT MAX(served_ms) FROM reader_turn_service other
+              WHERE other.resource_key=json_extract(join_.value,'$.key') AND other.grp!=json_extract(join_.value,'$.grp')),
+           0)
+         FROM json_each($1,'$.joins') join_ WHERE 1
+         ON CONFLICT(resource_key,grp) DO UPDATE SET served_ms=excluded.served_ms"
+    )
+}
+
 #[derive(serde::Deserialize)]
 struct Blocked {
     key: String,
     grp: String,
+    /// [`starts_uncharged_wait`].
+    #[serde(default)]
+    joins: bool,
 }
 
 /// Record the wants `sql` finds. It is a read of this node's own rows
@@ -273,24 +339,32 @@ pub(super) async fn record<T: QueueSql + ?Sized>(
     if blocked.is_empty() {
         return Ok(false);
     }
-    let wants = blocked
-        .iter()
-        .map(|want| serde_json::json!({"key": want.key, "grp": want.grp}))
-        .collect::<Vec<_>>();
-    store
-        .queue_sql(
-            "INSERT INTO reader_turn_wants(resource_key,grp,wanted_at_ms)
+    let rows = |joining: bool| {
+        blocked
+            .iter()
+            .filter(|want| want.joins || !joining)
+            .map(|want| serde_json::json!({"key": want.key, "grp": want.grp}))
+            .collect::<Vec<_>>()
+    };
+    let (wants, joins) = (rows(false), rows(true));
+    // One transaction: a want without its level counts as zero until it lapses.
+    // The want is first, since a charge clears the levels of an unwanted key.
+    let mut statements = vec![(
+        "INSERT INTO reader_turn_wants(resource_key,grp,wanted_at_ms)
              SELECT json_extract(want.value,'$.key'),json_extract(want.value,'$.grp'),json_extract($1,'$.now_ms')
              FROM json_each($1,'$.wants') want WHERE 1
              ON CONFLICT(resource_key,grp) DO UPDATE SET wanted_at_ms=excluded.wanted_at_ms
-               WHERE excluded.wanted_at_ms>reader_turn_wants.wanted_at_ms
-             RETURNING json_quote(resource_key) AS result_json"
-                .to_owned(),
-            encode(&serde_json::json!({"wants": wants, "now_ms": now_ms}))?,
-            true,
-            true,
-        )
-        .await?;
+               WHERE excluded.wanted_at_ms>reader_turn_wants.wanted_at_ms"
+            .to_owned(),
+        encode(&serde_json::json!({"wants": wants, "now_ms": now_ms}))?,
+    )];
+    if !joins.is_empty() {
+        statements.push((
+            join_level_sql(),
+            encode(&serde_json::json!({"joins": joins, "now_ms": now_ms}))?,
+        ));
+    }
+    store.queue_transaction(statements).await?;
     Ok(true)
 }
 
@@ -519,6 +593,42 @@ mod tests {
             &["dv", "analysis", "subtitles"],
         );
         assert!(!disk.refused("dv"), "the lead is the longest exclusion");
+    }
+
+    #[test]
+    fn an_uncharged_group_joins_level_and_keeps_the_others_turns() {
+        let mut disk = Disk::new();
+        for _ in 0..6 {
+            disk.hold("dv_refit", 1_800_000, &["analysis"]);
+            disk.hold("fragment_index_build", 1_800_000, &["dv"]);
+        }
+        disk.hold("dv_refit", 600_000, &["analysis"]);
+        let (dv, analysis) = (disk.served("dv"), disk.served("analysis"));
+        assert!(dv > analysis && analysis > MAX_LEAD_MS);
+
+        disk.want("soundtracks");
+        disk.conn
+            .execute(
+                &join_level_sql(),
+                [serde_json::json!({
+                    "now_ms": disk.now,
+                    "joins": [{"key": DISK, "grp": "soundtracks"}],
+                })
+                .to_string()],
+            )
+            .expect("join");
+        assert_eq!(disk.served("soundtracks"), analysis, "level with who waits");
+        disk.hold(
+            "fragment_index_build",
+            20_000,
+            &["dv", "analysis", "soundtracks"],
+        );
+        assert!(disk.refused("dv") && disk.refused("analysis"));
+        assert_eq!(
+            disk.served("dv") - disk.served("analysis"),
+            dv - analysis - 30_000,
+            "the others keep their turns"
+        );
     }
 
     #[test]

@@ -696,6 +696,14 @@ pub struct BingeStartIntent {
     pub left: bool,
 }
 
+/// An accepted start on a show the mirror has no open plan for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BingeUnplannedStart {
+    pub start_id: String,
+    pub tmdb: Option<i64>,
+    pub imdb: Option<String>,
+}
+
 /// A plan event, as the person who acts sends it
 /// (Curator `PIPELINE_CONTRACT.md` §4.8, "Plan events").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1016,6 +1024,24 @@ pub trait BingeStore: Send + Sync {
     async fn binge_start_intent_expire(&self, now: i64) -> Result<usize, StoreError>;
     /// The plans the person's `binge_leave` is still on its way to.
     async fn binge_leaving(&self, user_id: i64) -> Result<Vec<i64>, StoreError>;
+    /// The starts Curator accepted whose show has no open plan in the mirror:
+    /// the plan is newer than the mirror, or was over before a poll saw it.
+    async fn binge_starts_unplanned(&self) -> Result<Vec<BingeUnplannedStart>, StoreError>;
+    /// The plan of this accepted start is over and no poll ever named it, so
+    /// nobody is in it and no leave is owed: the start goes, withdrawn or
+    /// not, and the invitations it made that no plan took expire.
+    async fn binge_start_over(&self, start_id: &str) -> Result<bool, StoreError>;
+    /// Whether Curator took a `binge_start` from this person (under the wire
+    /// id they have now) for the show in the last 30 days, which is how long
+    /// a delivered outbox row is kept, they have not left the show's plan
+    /// since, and the mirror has no open plan for it. Curator then already
+    /// knows they asked, and may have declined.
+    async fn binge_start_answered(
+        &self,
+        user_id: i64,
+        tmdb: Option<i64>,
+        imdb: Option<&str>,
+    ) -> Result<bool, StoreError>;
     /// Queue a `binge_sync` snapshot for each open plan that has an active
     /// member with a wire id and no snapshot row younger than
     /// [`SYNC_MIN_AGE_SECS`], after deleting snapshot rows of plans that left
@@ -2538,6 +2564,67 @@ impl<T: Backend> BingeStore for T {
         .iter()
         .map(|row| decode(row))
         .collect()
+    }
+
+    async fn binge_starts_unplanned(&self) -> Result<Vec<BingeUnplannedStart>, StoreError> {
+        self.sharing_read(
+            "SELECT json_object('start_id',x.start_id,'tmdb',x.show_tmdb,'imdb',x.show_imdb) AS payload \
+             FROM binge_start_intent x WHERE x.settled=1 AND NOT EXISTS(SELECT 1 FROM binge_plan_show p \
+             WHERE p.tmdb=x.show_tmdb OR p.imdb=x.show_imdb) ORDER BY x.at, x.start_id",
+            vec![],
+        )
+        .await?
+        .iter()
+        .map(|row| decode(row))
+        .collect()
+    }
+
+    async fn binge_start_over(&self, start_id: &str) -> Result<bool, StoreError> {
+        let counts = self
+            .sharing_txn(vec![
+                (
+                    "UPDATE binge_invitation SET state='expired' WHERE plan_id IS NULL AND state='pending' \
+                     AND EXISTS(SELECT 1 FROM binge_start_intent x WHERE x.start_id=$1 \
+                     AND x.user_id=binge_invitation.inviter AND x.show_item=binge_invitation.show_item)"
+                        .into(),
+                    vec![start_id.to_owned().into()],
+                ),
+                (
+                    "DELETE FROM binge_start_intent WHERE start_id=$1".into(),
+                    vec![start_id.to_owned().into()],
+                ),
+            ])
+            .await?;
+        Ok(counts.get(1).copied().unwrap_or(0) > 0)
+    }
+
+    async fn binge_start_answered(
+        &self,
+        user_id: i64,
+        tmdb: Option<i64>,
+        imdb: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        // The payload names who sent it: user ids are reused, and a deleted
+        // user's delivered rows stay.
+        Ok(!self
+            .sharing_read(
+                "SELECT 'true' AS payload FROM watched_outbox o JOIN jellyfin_entity_ids j \
+                 ON j.entity_kind='user' AND j.native_id=$1 AND j.retired=0 \
+                 WHERE o.user_ref=$1 AND o.event='binge_start' AND o.status='ok' \
+                 AND json_extract(o.payload,'$.user_id')=j.wire_id \
+                 AND (json_extract(o.payload,'$.tmdb')=$2 OR json_extract(o.payload,'$.imdb')=$3) \
+                 AND NOT EXISTS(SELECT 1 FROM watched_outbox l WHERE l.user_ref=$1 \
+                 AND l.event='binge_leave' AND l.show_ref=o.show_ref AND l.id>o.id) \
+                 AND NOT EXISTS(SELECT 1 FROM binge_plan_show p WHERE p.tmdb=$2 OR p.imdb=$3) LIMIT 1",
+                // A missing id matches nothing.
+                vec![
+                    user_id.into(),
+                    tmdb.unwrap_or(-1).into(),
+                    imdb.unwrap_or("-").to_owned().into(),
+                ],
+            )
+            .await?
+            .is_empty())
     }
 
     async fn binge_plan_opened(

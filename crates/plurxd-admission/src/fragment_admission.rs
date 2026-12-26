@@ -56,6 +56,14 @@ pub trait SubtitleCapacity: FragmentWorker {
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Option<FragmentAdmission>;
     async fn speech_capacity_observation(&self) -> (usize, usize, bool);
+    /// Take one of the node's hardware sessions for `admission`, so its
+    /// speech attempt can run on the GPU. It never waits: a refusal carries
+    /// why and the attempt runs on the CPU engine. The session gives way to
+    /// any other holder and is released with the admission.
+    async fn claim_speech_gpu(&self, admission: &FragmentAdmission) -> Result<(), &'static str>;
+    /// Why [`Self::claim_speech_gpu`] would be refused right now, if it
+    /// would be.
+    async fn speech_gpu_refusal(&self) -> Option<&'static str>;
 }
 
 /// Read verification can reacquire a speculative slot, without job or producer authority.
@@ -89,6 +97,8 @@ pub struct FragmentAdmission {
     /// (the FEL qualification's GPU graph inside a title scan). It is the
     /// job's own capacity, so the idle check counts it as the job's.
     extension: std::sync::Mutex<Option<FragmentExtension>>,
+    /// The hardware session a speech job's GPU engine runs under.
+    speech_gpu: std::sync::Mutex<Option<crate::admission::YieldingHwSlot>>,
     // Release resources before handing the shared gate to the next waiter.
     // Both are absent only for a probe admission.
     // A parked admission keeps its heavy lane while lending the CPU bundle.
@@ -136,6 +146,7 @@ impl FragmentAdmission {
             threads,
             coexist,
             extension: std::sync::Mutex::new(None),
+            speech_gpu: std::sync::Mutex::new(None),
             _permit: Some(permit).into(),
             _heavy: Some(heavy),
             _restart_admission: restart_admission,
@@ -177,6 +188,7 @@ impl FragmentAdmission {
             playback_qualification: false,
             maintenance: false,
             extension: std::sync::Mutex::new(None),
+            speech_gpu: std::sync::Mutex::new(None),
             _permit: std::sync::Mutex::new(None),
             _heavy: None,
             _restart_admission: restart_admission,
@@ -279,6 +291,19 @@ impl FragmentAdmission {
         }
         *slot = Some(extension);
         true
+    }
+
+    /// Whether the speech session this job holds still stands: `None` when
+    /// it holds none, false once another holder has taken it.
+    pub fn speech_gpu_standing(&self) -> Option<bool> {
+        locked(&self.speech_gpu)
+            .as_ref()
+            .map(|slot| !slot.displaced())
+    }
+
+    /// Keep `slot` until this admission drops.
+    pub fn hold_speech_gpu(&self, slot: crate::admission::YieldingHwSlot) {
+        *locked(&self.speech_gpu) = Some(slot);
     }
 
     /// Release the extension's capacity (the job's heavier step is over).

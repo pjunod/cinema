@@ -25,6 +25,8 @@ const BINGE_COPY=Object.freeze({
   "state.complete":"Finished · everyone has watched the last episode",
   "state.ended":"This binge has ended",
   "state.declined":"{approver} declined this binge",
+  "state.declined_unnamed":"This binge was declined",
+  "state.declined_reason":"Reason: {reason}",
   "waiting.space":"Waiting for space",
   "waiting.floor":"Waiting for space on the server",
   "waiting.approval":"Waiting for approval",
@@ -213,6 +215,9 @@ function bingeRole(status,me){
   // A start the person withdrew, or a plan they are leaving, is pending:
   // nothing else may be offered until Curator has taken it back.
   if(local.leaving.length||local.starting.some(s=>s&&s.leaving))return "leaving";
+  // Declined: the poller may not have cleared the membership or the accepted
+  // start yet. A start still on its way is a newer request.
+  if(status.state==="declined"&&!local.starting.some(s=>s&&!s.accepted))return "no_plan";
   if(local.joined.length)return "member";
   if(local.asked.length)return "asked";
   // A start that is not yet a membership: unanswered, or accepted by Curator
@@ -263,7 +268,8 @@ function bingeNameText(names){
 }
 
 /**
- * The plan's state line and waiting line for the strip and the Home rail.
+ * The plan's state line and waiting line for the strip and the Home rail. A
+ * declined plan waits for nothing; its second line is the owner's reason.
  * @param {any} status @param {Array<{id:number, username:string}>} [people]
  * @returns {{state:string|null, waiting:string|null}}
  */
@@ -276,11 +282,13 @@ function bingeStatusLine(status,people=[]){
     case "active": state=bingeText("state.active",{lookahead:bingeCount(Number(status.lookahead)||0,"episode","episodes")}); break;
     case "dormant": state=bingeText(status.open===true?"state.open":"state.dormant"); break;
     case "caught_up": case "complete": case "ended": state=bingeText(`state.${status.state}`); break;
-    case "declined": state=bingeText("state.declined",{approver}); break;
+    case "declined": state=status.approver?bingeText("state.declined",{approver}):bingeText("state.declined_unnamed"); break;
     default: state=null;
   }
   let waiting=null;
-  if(status.waiting==="group"){
+  if(status.state==="declined"){
+    if(status.declined_reason)waiting=bingeText("state.declined_reason",{reason:status.declined_reason});
+  }else if(status.waiting==="group"){
     const who=bingeNameText(bingeNames(status,status.waiting_for||[],people));
     waiting=who?bingeText("waiting.group",{names:who}):bingeText("waiting.group_unknown");
   }else if(typeof status.waiting==="string"&&Object.prototype.hasOwnProperty.call(BINGE_COPY,`waiting.${status.waiting}`)){
