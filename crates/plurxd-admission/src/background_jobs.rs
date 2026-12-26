@@ -4156,6 +4156,7 @@ pub(crate) mod tests {
     async fn a_live_build_asks_for_a_reader_behind_builds_nobody_can_make() {
         use plurx_core::domain::{ItemKind, LibraryKind, NewItem, NewLibrary, ProbeResult};
         use plurx_core::store::background_jobs::{EnqueueJob, JobRequest, WAITING_JOBS_PER_KEY};
+        use plurx_core::store::{BackgroundJobStore, LibraryStore, MediaStore, SettingsStore};
         const DEAD: usize = 300;
         let store = SqliteStore::open_in_memory().expect("store");
         store
