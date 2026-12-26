@@ -3,7 +3,8 @@
 **Status:** Metal and Vulkan variants and their selection are built (§9);
 review, merge and a daemon run are pending. The built engines have been
 measured on two Intel iGPUs and one Apple GPU (§7.3–§7.5), none of them
-through the daemon. · **Effort:** E-26E588CD7F
+through the daemon; on one of the Intel hosts the Linux write confinement was
+also run (§9). · **Effort:** E-26E588CD7F
 Extends [AI-SUBTITLES-PLAN.md](AI-SUBTITLES-PLAN.md) §3.4 ("GPU: a Vulkan
 variant of the engine … used only where its self-test passes on that node")
 and stays inside [PROGRESSIVE-SUBTITLE-TRANSLATION-PLAN.md](PROGRESSIVE-SUBTITLE-TRANSLATION-PLAN.md).
@@ -411,8 +412,9 @@ to remove there.
     cache's disk budget may reclaim it. If it cannot be prepared, the run has
     the driver cache disabled. NVIDIA's disk cache stays off
     (`__GL_SHADER_DISK_CACHE=0`), unmeasured. Metal's cache is macOS's own.
-  - This is not a filesystem sandbox. A GPU child that chose to write another
-    path the daemon's account can write would not be stopped by the kernel.
+  - On Linux the kernel confines the Vulkan child's writes with Landlock; the
+    allow-list and its limits are at the end of this section. The macOS Metal
+    child has no such sandbox.
 - **Warm cache.** The GPU proof's first run fills the cache and the timed run
   that follows measures the warm state, which is what later jobs see. After
   the cache is reclaimed or the engine replaced, the first job pays a cold
@@ -478,11 +480,85 @@ needs to expose the device. Captions on standard output, the run without a
 file limit and the shader cache were checked on Iris Xe through a harness
 (§7.5).
 
+**Write confinement on Linux:**
+
+- The Linux Vulkan child's filesystem writes are confined with Landlock
+  (`confine_writes`, in
+  `crates/plurx-core/src/process/contained_launch/sandbox.rs`), at every GPU
+  spawn: the proof, the timed run, a window, a whole file and language
+  detection. The complete allow-list:
+
+  | Path | Rights | Why |
+  |---|---|---|
+  | the engine's shader cache directory, when there is one | write, truncate, create file and directory, remove file and directory | Mesa creates, renames within one directory and evicts entries there |
+  | each `/dev/dri/renderD*` present at spawn | write | the driver opens it read-write |
+  | `/dev/null` | write | a sink that keeps nothing; not shown to be needed by the driver |
+
+  Anonymous memory files and the inherited output pipes are not filesystem
+  paths and need no rule. Reads, execution, `ioctl`, sockets and syscalls are
+  not restricted, and Landlock does not govern mode, owner, timestamp or
+  extended-attribute changes. Card nodes (`/dev/dri/card*`), `/dev/nvidia*`
+  and `/dev/kfd` are not granted, so the proprietary NVIDIA driver is expected
+  to fail its proof and leave the node on the CPU engine.
+- It needs Landlock ABI 3 (Linux 6.2), the first that handles truncation.
+  Below that, or where Landlock is disabled or blocked by the container's
+  seccomp profile, the node has no GPU engine and readiness says
+  `gpu_write_confinement_unavailable`. A rule or restriction that fails in the
+  child fails the spawn. There is no unconfined GPU run.
+- The launcher registers child priority again after the restriction. Its
+  write of `oom_score_adj` is refused with `EACCES` and skipped without a log
+  line; the registration made before the restriction, with the same background
+  values, has already taken effect.
+- **Measured 2026-12-24**, on one Intel UHD 630 host (lab7), model `small`, the
+  11 s self-test recording, at `e56512c12b` before its rebase. The product's
+  verification, window, whole-file and language-detection calls ran from a
+  test harness in the runtime image; the daemon was not started. Receipt not
+  committed.
+  - Kernel 7.3, Landlock ABI 11.
+  - All six Vulkan children made the Landlock calls before `execve`. After it
+    they wrote only in the shader cache (58 files, 2.6 MB), apart from the
+    render node opened read-write and the inherited output pipe.
+  - Warm window, median of 10: 5892 ms confined, 5895 ms unconfined.
+  - Through the same seal, a shell's writes outside the list (create,
+    overwrite, append, truncate, unlink, mkdir, `/dev/shm`) were refused with
+    `EACCES`; the unconfined control allowed them.
+  - With Landlock forced unavailable by a seccomp filter on the test process,
+    there was no GPU engine, readiness said
+    `gpu_write_confinement_unavailable` and only the CPU engine ran.
+  - `write_tests` passed 3/3 and `recognizer_child` 5/5, the latter only after
+    its refused redirect was made non-fatal under dash. The form committed
+    here was checked with dash on macOS, not rerun on Linux.
+- Not measured: a run through the daemon, a kernel below ABI 3, AMD, NVIDIA
+  and other models.
+- The three kernel tests are ignored by default, so no lane runs them. On
+  Linux with Landlock ABI 3:
+
+  ```
+  cargo test -p plurx-core --features hiqlite-store --lib write_tests -- --ignored
+  cargo test -p plurxd-media-core --features test-support,cluster --lib a_sealed_vulkan_child -- --ignored
+  ```
+
+  Since that run the test sources changed (the dash form, a direct
+  `truncate(2)` check) and the launcher's priority class is passed through to
+  the seal; none of it has run on Linux.
+
 **Open:**
 
-- A Landlock write allow-list for the Vulkan child (its shader cache and the
-  render node), built on
-  `crates/plurx-core/src/process/contained_launch/sandbox.rs`. This is the
-  follow-up that restores the write containment lost with the file-size limit.
+- Landlock bounds where the Vulkan child writes, not how much: inside the
+  shader cache, `MESA_SHADER_CACHE_MAX_SIZE` binds only a driver that honours
+  it.
+- The packaging self-test does not apply the write allow-list. A driver or
+  engine bump that needs another writable path would pass packaging and then
+  fail its proof on nodes.
+- The child resolves the granted paths itself; the parent does not hand it
+  descriptors it opened and checked.
+- A symlinked render node is not followed, so it gets no usable grant and the
+  GPU run fails closed.
+- No `REFER` right is granted: nothing can move between directories, which a
+  driver cache that did so would see refused.
+- The availability probe checks only the ABI number. A host that answers it
+  but refuses the restriction fails at the GPU proof's spawn instead.
+- The proprietary NVIDIA driver is expected to fall back to the CPU;
+  unmeasured.
 - A child that goes over the caption cap is not killed early: the pipe is
   drained to the end of the run and the result refused then.

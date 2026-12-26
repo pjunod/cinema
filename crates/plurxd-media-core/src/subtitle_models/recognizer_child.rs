@@ -76,8 +76,61 @@ pub(crate) fn output_file(device: RecognizerDevice, output_base: &Path) -> &Path
     }
 }
 
-/// Close what a GPU child could otherwise write without a file-size limit.
-pub(crate) fn seal_gpu_child(command: &mut tokio::process::Command) {
+/// The DRM render nodes under `directory`: what a Mesa driver opens read-write
+/// to reach the GPU. A host without the directory has none.
+#[cfg(any(target_os = "linux", test))]
+fn render_nodes(directory: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut nodes = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with("renderD"))
+        {
+            nodes.push(entry.path());
+        }
+    }
+    nodes.sort();
+    Ok(nodes)
+}
+
+/// The filesystem writes of a Vulkan child: its shader cache, the render
+/// nodes, and `/dev/null`. Anonymous memory files and inherited pipes are not
+/// filesystem paths and need no grant.
+#[cfg(target_os = "linux")]
+fn confine_vulkan_child(
+    command: &mut tokio::process::Command,
+    class: plurx_core::process::ChildClass,
+    shader_cache: Option<&Path>,
+) -> std::io::Result<()> {
+    // Registered here with the launcher's class, ahead of the restriction,
+    // because afterwards the child cannot open its own oom_score_adj for
+    // writing. The launcher registers the same values again; that open is
+    // refused with EACCES and skipped without a report.
+    plurx_core::process::priority::apply(command, class);
+    let nodes = render_nodes(Path::new("/dev/dri"))?;
+    let mut files = vec![Path::new("/dev/null")];
+    files.extend(nodes.iter().map(PathBuf::as_path));
+    let directories: Vec<&Path> = shader_cache.into_iter().collect();
+    plurx_core::process::confine_writes(command.as_std_mut(), &directories, &files)
+}
+
+/// Close what a GPU child could otherwise write without a file-size limit. On
+/// Linux the Vulkan child's writes are confined by the kernel; where that
+/// cannot be done the command must not run. `class` is the one the command
+/// will be launched with.
+pub(crate) fn seal_gpu_child(
+    command: &mut tokio::process::Command,
+    device: RecognizerDevice,
+    class: plurx_core::process::ChildClass,
+    shader_cache: Option<&Path>,
+) -> std::io::Result<()> {
     command.current_dir(GPU_CHILD_DIRECTORY);
     // SAFETY: the hook calls setrlimit with a live stack value; it neither
     // allocates nor touches descriptors.
@@ -95,6 +148,17 @@ pub(crate) fn seal_gpu_child(command: &mut tokio::process::Command) {
             }
         });
     }
+    #[cfg(target_os = "linux")]
+    match device {
+        RecognizerDevice::Vulkan => confine_vulkan_child(command, class, shader_cache)
+            .inspect_err(|error| tracing::warn!(%error, "cannot confine the GPU speech child"))?,
+        // The CPU child has its file-size limit instead, and there is no
+        // Metal on Linux.
+        RecognizerDevice::Cpu | RecognizerDevice::Metal => {}
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (device, class, shader_cache);
+    Ok(())
 }
 
 #[cfg(all(test, unix))]
@@ -157,7 +221,13 @@ mod tests {
             // when a redirection on one fails.
             "pwd -P; ulimit -c; true 2>/dev/null >created || echo refused",
         ]);
-        seal_gpu_child(&mut command);
+        seal_gpu_child(
+            &mut command,
+            RecognizerDevice::Metal,
+            plurx_core::process::ChildClass::Background,
+            None,
+        )
+        .expect("sealed");
         let output = command.output().await.expect("child");
         assert_eq!(
             String::from_utf8_lossy(&output.stdout),
@@ -165,8 +235,68 @@ mod tests {
         );
     }
 
-    /// The packaging self-test runs engines as the daemon does; its copy of
-    /// the child contract is this text.
+    #[test]
+    fn only_render_nodes_are_granted_from_the_dri_directory() {
+        let dri = crate::test_tempdir().expect("dri");
+        for name in ["card0", "renderD129", "renderD128", "by-path"] {
+            std::fs::write(dri.path().join(name), b"").expect("node");
+        }
+        assert_eq!(
+            render_nodes(dri.path()).expect("nodes"),
+            [dri.path().join("renderD128"), dri.path().join("renderD129")]
+        );
+        assert_eq!(
+            render_nodes(&dri.path().join("missing")).expect("no GPU"),
+            Vec::<PathBuf>::new()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires Landlock ABI3; run explicitly with --ignored"]
+    async fn a_sealed_vulkan_child_writes_its_shader_cache_and_nothing_else() {
+        let root = crate::test_tempdir().expect("root");
+        let cache = root.path().join("cache");
+        std::fs::create_dir(&cache).expect("cache");
+        let outside = root.path().join("outside");
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command.args([
+            "-c",
+            "echo a > \"$C/pipeline\" && echo cached\n\
+             true 2>/dev/null > \"$O\" || echo refused\n\
+             /bin/cat /proc/self/oom_score_adj",
+        ]);
+        let work = plurx_core::process::ChildWork::background("sealed child test");
+        seal_gpu_child(
+            &mut command,
+            RecognizerDevice::Vulkan,
+            work.class,
+            Some(&cache),
+        )
+        .expect("sealed");
+        let output = plurx_core::process::bounded::output_command_bundle_env(
+            &mut command,
+            std::time::Duration::from_secs(30),
+            4096,
+            work,
+            &[
+                ("C".into(), cache.into()),
+                ("O".into(), outside.clone().into()),
+            ],
+        )
+        .await
+        .expect("child");
+        let report = String::from_utf8_lossy(&output.stdout);
+        let lines: Vec<&str> = report.lines().collect();
+        assert_eq!(lines[..2], ["cached", "refused"]);
+        // The priority the launcher would have applied still was.
+        assert!(lines[2].parse::<i32>().expect("score") >= 800, "{report}");
+        assert!(!outside.exists());
+    }
+
+    /// The packaging self-test runs engines with the daemon's limits and
+    /// environment, without the write allow-list; its copy of that part of the
+    /// child contract is this text.
     #[test]
     fn the_packaging_self_test_uses_the_daemons_child_contract() {
         let script = include_str!("../../../../scripts/subtitle-engine-self-test");

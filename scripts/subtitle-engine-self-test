@@ -51,11 +51,13 @@ def recognizer_environment(facts, shader_cache):
 
 
 def run_recognizer(argv, facts, output_base, shader_cache, pass_fds=(), timeout=180):
-    """Run one recognizer contained as the daemon contains it.
+    """Run one recognizer with the daemon's limits, directory and environment.
 
     A CPU engine writes its captions under the kernel's file-size limit. A GPU
     driver cannot start under that limit, so a GPU engine writes them to its
     output, starts where nothing can be created and leaves no core file.
+    It does not apply the Landlock write allow-list the daemon puts on a
+    Linux Vulkan child, so a pass says nothing about what that list refuses.
     Returns the captions, the diagnostics and the environment used.
     """
     gpu = "gpu_backend" in facts
