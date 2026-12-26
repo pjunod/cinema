@@ -193,9 +193,9 @@ def client_fixes_merged(now: str, main: str, forks: list[str]) -> bool:
     try:
         mine = ids(now)
         known = {name for text in (main, *forks) for name in ids(text)}
+        return bool(mine) and None not in mine and len(set(mine)) == len(mine) and known.issuperset(mine)
     except (tomllib.TOMLDecodeError, AttributeError, TypeError):
         return False  # not a ledger; the guard and the history audit say what is wrong
-    return bool(mine) and None not in mine and len(set(mine)) == len(mine) and known.issuperset(mine)
 
 
 # -- the folds ------------------------------------------------------------------------
