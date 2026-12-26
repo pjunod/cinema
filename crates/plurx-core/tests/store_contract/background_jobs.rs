@@ -2994,6 +2994,181 @@ async fn activity_later_runs_request_failures_and_continuations_agree() {
     .await;
 }
 
+/// The self-install pass keys each model operation by the worker boot and its
+/// count of failures, so the operation that replaces a failed one never
+/// repeats its key. A newer operation for the same node and model is still
+/// the failed one's later run: queued it is the retry, failed it is the
+/// failure that is counted, and an operation for another node or another
+/// model is other work.
+#[tokio::test]
+async fn a_newer_model_operation_for_the_node_and_model_is_the_later_run() {
+    use plurx_core::store::background_jobs_transcription::ModelAction;
+    for_each_backend(|store, backend| async move {
+        let text = |node: &str, model: &str| JobPayload::SubtitleTextModelOperation {
+            action: ModelAction::Install,
+            model_id: model.into(),
+            catalog_revision: "plurx-marian-mul-en-v1".into(),
+            model_sha256: "a".repeat(64),
+            adapter_contract: "candle-marian-0.11-v1".into(),
+            target_node_id: node.into(),
+            target_boot_id: uuid::Uuid::new_v4().to_string(),
+            admin_user_id: 0,
+        };
+        let speech = |node: &str, model: &str| JobPayload::SubtitleModelOperation {
+            translation_profile: None,
+            action: ModelAction::Install,
+            model_id: model.into(),
+            catalog_revision: "whisper-catalog-v1".into(),
+            model_sha256: "c".repeat(64),
+            adapter_contract: "whisper-cpp-v1".into(),
+            target_node_id: node.into(),
+        };
+        let enqueue = |payload: JobPayload, at: i64| {
+            let store = store.clone();
+            async move {
+                let id = uuid::Uuid::new_v4().to_string();
+                let node = payload.target_node_id().map(str::to_owned);
+                let outcome = store
+                    .enqueue_job(EnqueueJob {
+                        id: id.clone(),
+                        payload,
+                        // As the self-install pass: no two operations share a key.
+                        dedupe_key: format!("model-operation:{id}"),
+                        priority: 0,
+                        not_before_ms: at,
+                        now_ms: at,
+                        request: JobRequest {
+                            scope: "model-operation-contract".into(),
+                            request_id: id.clone(),
+                            request_digest: "b".repeat(64),
+                            consumer_kind: "model_operation".into(),
+                            consumer_ref: id.clone(),
+                            target_node_id: node,
+                            deadline_ms: None,
+                            retain_identity: false,
+                        },
+                    })
+                    .await
+                    .expect("enqueue");
+                assert!(
+                    matches!(outcome, EnqueueOutcome::Accepted { .. }),
+                    "{backend}: {outcome:?}"
+                );
+                id
+            }
+        };
+        let fail = |id: String, kind: JobKind, at: i64| {
+            let store = store.clone();
+            async move {
+                let ClaimOutcome::Claimed { job } = store
+                    .claim_artifact_job(ClaimJob {
+                        job_id: id,
+                        expected_revision: 0,
+                        node_id: "worker".into(),
+                        boot_id: uuid::Uuid::new_v4().to_string(),
+                        claim_id: uuid::Uuid::new_v4().to_string(),
+                        kind,
+                        payload_version: 1,
+                        now_ms: at,
+                        dispatched_at_ms: at,
+                    })
+                    .await
+                    .expect("claim")
+                else {
+                    panic!("{backend}: the operation is claimable");
+                };
+                assert!(
+                    store
+                        .settle_job(SettleJob {
+                            token: job.token.expect("token"),
+                            settlement: JobSettlement::Fail {
+                                error_code: "model_verification_failed".into(),
+                            },
+                            now_ms: at + 1,
+                        })
+                        .await
+                        .expect("settle"),
+                    "{backend}"
+                );
+            }
+        };
+        let later = |id: String| {
+            let store = store.clone();
+            async move {
+                store
+                    .latest_job_run(&id)
+                    .await
+                    .expect("later run")
+                    .map(|run| (run.job_id, run.state))
+            }
+        };
+        let counted = |kind: &'static str| {
+            let store = store.clone();
+            async move {
+                store
+                    .job_overview(10_000, None)
+                    .await
+                    .expect("overview")
+                    .causes
+                    .into_iter()
+                    .filter(|cause| cause.kind == kind)
+                    .map(|cause| (cause.count, cause.retry_pending))
+                    .collect::<Vec<_>>()
+            }
+        };
+
+        // The text bundle is the one text model there is.
+        for (kind, name, payload, model, another) in [
+            (
+                JobKind::SubtitleTextModelOperation,
+                "subtitle_text_model_operation",
+                &text as &dyn Fn(&str, &str) -> JobPayload,
+                "opus-mt-mul-en",
+                None,
+            ),
+            (
+                JobKind::SubtitleModelOperation,
+                "subtitle_model_operation",
+                &speech,
+                "base",
+                Some("small"),
+            ),
+        ] {
+            let failed = enqueue(payload("worker", model), 1000).await;
+            fail(failed.clone(), kind, 1001).await;
+            assert_eq!(later(failed.clone()).await, None, "{backend}: {name}");
+            assert_eq!(counted(name).await, vec![(1, 1)], "{backend}: {name}");
+
+            // Other work: another node's operation, and another model's.
+            enqueue(payload("elsewhere", model), 1010).await;
+            if let Some(another) = another {
+                enqueue(payload("worker", another), 1011).await;
+            }
+            assert_eq!(later(failed.clone()).await, None, "{backend}: {name}");
+
+            // The replacement, queued: the failure is being retried.
+            let replacement = enqueue(payload("worker", model), 1020).await;
+            assert_eq!(
+                later(failed.clone()).await,
+                Some((Some(replacement.clone()), "queued".into())),
+                "{backend}: {name}"
+            );
+            assert_eq!(counted(name).await, vec![(1, 0)], "{backend}: {name}");
+
+            // The replacement failed: it is the one failure that is counted.
+            fail(replacement.clone(), kind, 1021).await;
+            assert_eq!(
+                later(failed.clone()).await,
+                Some((Some(replacement.clone()), "failed".into())),
+                "{backend}: {name}"
+            );
+            assert_eq!(later(replacement).await, None, "{backend}: {name}");
+            assert_eq!(counted(name).await, vec![(1, 1)], "{backend}: {name}");
+        }
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn background_candidates_rotate_scopes_and_offer_lower_work_after_eight_completions() {
     for_each_backend(|store, backend| async move {

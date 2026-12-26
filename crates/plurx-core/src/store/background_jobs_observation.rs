@@ -1126,6 +1126,11 @@ pub(crate) const SUPERSEDING_RUN_STATES_SQL: &str = "('succeeded','failed')";
 ///   no longer known (no `analysis` waiter) does the source alone decide.
 ///   `submitted` reads `running`, `ready` reads `succeeded`; once a request
 ///   has a job, that job is the later run.
+/// - `subtitle_text_model_operation` and `subtitle_model_operation` also: a
+///   newer operation for the same node and model (`target_node_id` and
+///   `model_id` of the payload), under any key. The self-install pass keys
+///   each operation by the worker boot and its count of failures, so the
+///   operation that replaces a failed one never repeats its key.
 ///
 /// A job whose newest later run succeeded is superseded; one whose newest
 /// later run is queued or running has a live retry. Both lookups seek on
@@ -1162,6 +1167,17 @@ pub(super) fn later_run_ctes(originals: &str) -> String {
         OR NOT EXISTS (SELECT 1 FROM background_job_waiters served JOIN analysis_requests own
             ON own.request_id = served.request_id
           WHERE served.job_id = original.id AND served.request_scope = 'analysis'))))
+  UNION ALL
+  SELECT original.id, run.id,
+    CASE run.state WHEN 'cancelling' THEN 'running' ELSE run.state END,
+    run.created_at_ms
+  FROM {originals} original JOIN background_jobs run ON run.kind = original.kind
+    AND run.dedupe_key != original.dedupe_key
+    AND (run.created_at_ms > original.created_at_ms
+      OR (run.created_at_ms = original.created_at_ms AND run.id > original.id))
+    AND json_extract(run.payload_json, '$.target_node_id') = json_extract(original.payload_json, '$.target_node_id')
+    AND json_extract(run.payload_json, '$.model_id') = json_extract(original.payload_json, '$.model_id')
+  WHERE original.kind IN ('subtitle_text_model_operation','subtitle_model_operation')
 ), newest_run AS (
   SELECT original_id, job_id, run_state, MAX(at_ms) AS at_ms FROM run_of GROUP BY original_id
 )"#
