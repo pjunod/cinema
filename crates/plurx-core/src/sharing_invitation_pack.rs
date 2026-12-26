@@ -27,8 +27,8 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 const PREFIX: &str = "CINEMA2:";
-/// The most alphanumeric characters one QR code holds.
-const MAX_TEXT: usize = 4296;
+/// The most alphanumeric characters one QR code holds at medium correction, which the icon needs.
+const MAX_TEXT: usize = 3391;
 const ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 const CODE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 const TAILNET_V6: [u8; 6] = [0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0];

@@ -95,7 +95,9 @@ function sharingQRIconModules(size){return Math.floor(size/10)*2+1;}
 function sharingQRIcon(ctx,left,width){
   const unit=width*.88/1024,edge=left+width*.06,at=v=>edge+v*unit;
   ctx.fillStyle="#fff";ctx.fillRect(left,left,width,width);
-  ctx.fillStyle="#0a0a0c";ctx.beginPath();ctx.roundRect(edge,edge,1024*unit,1024*unit,205*unit);ctx.fill();
+  ctx.fillStyle="#0a0a0c";ctx.beginPath();ctx.moveTo(at(512),at(0));
+  for(const [x1,y1,x2,y2] of [[1024,0,1024,512],[1024,1024,512,1024],[0,1024,0,512],[0,0,512,0]])ctx.arcTo(at(x1),at(y1),at(x2),at(y2),205*unit);
+  ctx.closePath();ctx.fill();
   ctx.lineCap="round";ctx.strokeStyle="#ededef";ctx.lineWidth=110*unit;ctx.beginPath();ctx.arc(at(512),at(512),250*unit,Math.PI/4,-Math.PI/4);ctx.stroke();
   ctx.strokeStyle="#e5484d";ctx.lineWidth=48*unit;ctx.beginPath();ctx.moveTo(at(445),at(650));ctx.lineTo(at(545),at(650));ctx.stroke();
 }

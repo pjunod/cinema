@@ -49,6 +49,8 @@ enum SharedSharingInvitationQR {
     }
 
     static let packedPrefix = "CINEMA2:"
+    /// Version 40 at medium correction, in the character mode the packed text uses.
+    private static let packedQRCharacters = 3_391
 
     /// The packed form a server sends as `invitation_qr`: base32 of the invitation's own values, laid out as in
     /// `crates/plurx-core/src/sharing_invitation_pack.rs`. A scan restores the v1 text, which the server then checks.
@@ -82,7 +84,9 @@ enum SharedSharingInvitationQR {
         }
         func byte() throws -> Int { Int(try take(1)[0]) }
         func string() throws -> String {
-            guard let value = String(validatingUTF8: try take(byte()).map { CChar(bitPattern: $0) } + [0]),
+            let bytes = try take(byte())
+            // A C string would end at an embedded NUL instead of refusing it.
+            guard !bytes.contains(0), let value = String(validatingUTF8: bytes.map { CChar(bitPattern: $0) } + [0]),
                   value.unicodeScalars.allSatisfy({ $0.properties.generalCategory != .control }) else { throw refused }
             return value
         }
@@ -96,7 +100,11 @@ enum SharedSharingInvitationQR {
                 .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
         }
         func quoted(_ value: String) -> String {
-            "\"" + value.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
+            // By scalar: string replacement skips a quote that a combining mark follows.
+            value.unicodeScalars.reduce(into: "\"") { out, scalar in
+                if scalar == "\"" || scalar == "\\" { out.unicodeScalars.append("\\") }
+                out.unicodeScalars.append(scalar)
+            } + "\""
         }
         let server = try uuid(), epoch = try uuid(), id = try uuid(), secret = encode(Data(try take(32)))
         let expiry = try take(6).reduce(0) { $0 << 8 | Int64($1) }
@@ -152,10 +160,10 @@ enum SharedSharingInvitationQR {
     static func image(for invitation: String) -> UIImage? {
         let packed = invitation.hasPrefix(packedPrefix)
         guard packed ? (try? scanned(invitation)) != nil : (try? self.invitation(invitation)) == invitation,
-              invitation.utf8.count <= maximumQRBytes else { return nil }
+              invitation.utf8.count <= (packed ? packedQRCharacters : maximumQRBytes) else { return nil }
         let filter = CIFilter.qrCodeGenerator()
         filter.message = Data(invitation.utf8)
-        filter.correctionLevel = invitation.utf8.count > mediumQRBytes ? "L" : "M"
+        filter.correctionLevel = !packed && invitation.utf8.count > mediumQRBytes ? "L" : "M"
         guard let output = filter.outputImage,
               let code = CIContext().createCGImage(output, from: output.extent) else { return nil }
         // Preserve integer modules and a four-module white quiet zone in saved images.
