@@ -20,6 +20,12 @@ _to_delete/
 deploy/docker-compose.override.yml
 deploy/docker-compose.sharing-host.json
 deploy/.env
+# Copies an operator keeps of those host files (.env.bak, .env.before-x,
+# docker-compose.override.yml.bak). They are host settings, not source, and an
+# untracked one makes scripts/shared-image treat the checkout as modified.
+deploy/.env.*
+!deploy/.env.example
+deploy/docker-compose.override.yml.*
 
 # The Apple project and Info.plists are generated from clients/apple/project.yml.
 clients/apple/plurx.xcodeproj/

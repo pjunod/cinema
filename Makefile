@@ -1954,7 +1954,9 @@ docker-startup-budget-check: # Prove the resolved Compose startup budget before 
 # should build and then `shared-image push --expect <sha>` the result for the
 # next host. It prints nothing (plain source build, nothing pushed) when the
 # setting is absent, the checkout is dirty, or an overlay pins its own image
-# (the Pi runtime). Neither step can fail the deploy.
+# (the Pi runtime). `shared-image turn` first makes hosts started together go
+# one after another, so the later ones find that image, and `settle` holds a
+# cluster member's turn until it is healthy. No step can fail the deploy.
 .PHONY: docker-up
 docker-up: ## Build + (re)start Compose after its startup budget passes
 	cd deploy && hardware="$$(mktemp "$${TMPDIR:-/tmp}/plurx-hardware.XXXXXX")" \
@@ -1964,6 +1966,7 @@ docker-up: ## Build + (re)start Compose after its startup budget passes
 	  && export COMPOSE_FILE="$$compose_files" COMPOSE_PATH_SEPARATOR=: \
 	  && variant="$$(python3 ../scripts/plurxd-variant --compose)" \
 	  && export PLURXD_VARIANT="$$variant" \
+	  && python3 ../scripts/shared-image turn --pid "$$$$" \
 	  && shared="$$(python3 ../scripts/shared-image pull)" \
 	  && case "$$shared" in "use "*) export PLURX_IMAGE="$${shared#use }" ;; esac \
 	  && PLURX_HEALTH_START_PERIOD="$$period" python3 ../scripts/validate-docker-startup-budget \
@@ -1973,7 +1976,8 @@ docker-up: ## Build + (re)start Compose after its startup budget passes
 	     *) \
 	       PLURX_MEDIA_RUNTIME_REPOSITORY_DEFAULT="$(PLURX_MEDIA_RUNTIME_REPOSITORY)" PLURX_HEALTH_START_PERIOD="$$period" PLURX_BUILD_REF="$(BUILD_REF)" PLURX_BUILD_SHA="$(BUILD_SHA)" SOURCE_DATE_EPOCH="$(SOURCE_DATE_EPOCH)" PLURX_NODE_HOSTNAME="$(HOST_SHORTNAME)" docker compose up -d --build \
 	         && case "$$shared" in "share "*) python3 ../scripts/shared-image push --expect "$${shared#share }" ;; esac ;; \
-	     esac
+	     esac \
+	  && python3 ../scripts/shared-image settle
 	@echo "up: $(VERSION) ($(BUILD_REF))"
 
 # Fleet voters consume the already-qualified registry image. Pulling is safe

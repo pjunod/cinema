@@ -32,6 +32,17 @@ and prints one verdict on stdout:
 built with the shared name and pushes it, so the next host pulls instead of
 compiling.
 
+`turn --pid <recipe shell>` runs before `pull` and `settle` after `push`. An
+operator usually starts every host at once, when no host has shared anything yet,
+so without an order each one compiles. Hosts therefore deploy one after another:
+`turn` waits until no other host holds the `deploy-turn` tag, takes it, and
+leaves a small holder process that refreshes it until the recipe's shell ends,
+however it ends. The next host then finds the finished image. `settle` keeps a
+cluster member's turn until its container is healthy, so two voters are never
+restarted together. The turn is advice, not a lock: a holder that stops
+refreshing is passed over, and a registry that cannot carry the turn leaves each
+host deploying on its own.
+
 Sharing applies only when it is safe to name the image by its commit:
 
 - the checkout is fully clean (no tracked or untracked changes) before the
@@ -41,7 +52,7 @@ Sharing applies only when it is safe to name the image by its commit:
   host override's `image:`) is a different image from the shared one, so it is
   neither replaced by a pulled image nor published as one.
 
-`build-` tags are a host's own build of a commit. Neither subcommand can fail
+`build-` tags are a host's own build of a commit. No subcommand can fail
 a deploy: an unreachable or unauthenticated registry, a refused push or any
 unexpected error is reported in one line on stderr and the deploy carries on
 with the local build.
@@ -54,9 +65,13 @@ from __future__ import annotations
 
 import argparse
 import os
+import random
 import re
+import socket
 import subprocess
 import sys
+import time
+import uuid
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -75,6 +90,20 @@ REPOSITORY_PATTERN = re.compile(
 SHA_PATTERN = re.compile(r"^[0-9a-f]{40}$")
 MISSING_PATTERN = re.compile(r"manifest unknown|name unknown|not found", re.IGNORECASE)
 TRANSFER_TIMEOUT = 900
+
+# One fixed tag, so taking turns never adds images to the registry.
+TURN_TAG = "deploy-turn"
+TURN_LABEL = "tv.plurx.deploy-turn"
+TURN_PLATFORM = "linux/amd64"   # it never runs; one value lets every host read it
+TURN_REFRESH = 30        # how often a holder rewrites its turn
+TURN_STALE = 150         # an unchanged turn this old has lost its holder
+TURN_SETTLE = 10         # after writing, how long a competing write may take to land
+TURN_POLL = 15
+TURN_JITTER = 3
+TURN_LIMIT = 3 * 3600    # one host holding on this long is stuck, not slow
+TURN_ERRORS = 3          # consecutive registry failures before deploying alone
+HEALTH_LIMIT = 1800
+EMPTY_TAR = bytes(10240)
 
 
 class Skip(Exception):
@@ -256,20 +285,181 @@ def push(expected: str) -> None:
     note(f"shared {ref}; other {arch} hosts deploying {sha[:12]} will pull it")
 
 
+def setting(name: str) -> str:
+    return os.environ[name].strip() if name in os.environ else env_file_value(name)
+
+
+class Registry:
+    """The turn as one label on an empty image: `<id> <beat> <host>`, or `free`."""
+
+    def __init__(self, name: str) -> None:
+        self.ref = f"{name}:{TURN_TAG}"
+
+    def read(self) -> str:
+        """The current turn, or "" when no host has ever taken one."""
+        result = run("docker", "pull", "--quiet", "--platform", TURN_PLATFORM, self.ref, timeout=60)
+        if result.returncode != 0:
+            detail = " ".join(result.stderr.split())
+            if MISSING_PATTERN.search(detail):
+                return ""
+            raise Skip(f"cannot read {self.ref} ({detail})")
+        value = inspect(self.ref, "{{ index .Config.Labels \"%s\" }}" % TURN_LABEL)
+        run("docker", "image", "rm", self.ref)
+        return value
+
+    def write(self, value: str) -> None:
+        made = subprocess.run(
+            ["docker", "import", "--platform", TURN_PLATFORM, "--change", f'LABEL {TURN_LABEL}="{value}"', "-", self.ref],
+            input=EMPTY_TAR, capture_output=True, timeout=60)
+        if made.returncode != 0:
+            raise Skip(f"cannot make {self.ref} ({made.stderr.decode(errors='replace').strip()})")
+        pushed = run("docker", "push", "--quiet", self.ref, timeout=60)
+        run("docker", "image", "rm", self.ref)
+        if pushed.returncode != 0:
+            raise Skip(f"cannot write {self.ref} ({' '.join(pushed.stderr.split())})")
+
+
+def held(value: str) -> bool:
+    return len(value.split()) == 3
+
+
+def take_turn(registry, me: str, host: str, delay: float, sleep=time.sleep,
+              clock=time.monotonic) -> None:
+    """Return once this host holds the turn; raise Skip when turns do not work."""
+    errors = 0
+    last, changed = None, clock()   # the turn as last seen, and when it last moved
+    holder, since = "", clock()
+    waited = False
+    while True:
+        try:
+            value = registry.read()
+            if value != last:
+                last, changed = value, clock()
+            owner = value.split()[0] if held(value) else ""
+            if owner == me:
+                return  # an earlier write landed although reading it back failed
+            if owner != holder:
+                holder, since = owner, clock()
+                if owner:
+                    note(f"{value.split()[2]} is deploying; waiting for its turn to end")
+            if owner and clock() - since >= TURN_LIMIT:
+                raise Skip(f"{value.split()[2]} has held the turn for {TURN_LIMIT // 3600} hours; not waiting")
+            if owner and clock() - changed < TURN_STALE:
+                errors = 0
+                sleep(TURN_POLL)
+                continue
+            if not waited:
+                # Lets a preferred builder go first, and spreads equal hosts.
+                waited = True
+                sleep(delay + random.uniform(0, TURN_JITTER))
+                continue
+            registry.write(f"{me} 0 {host}")
+            sleep(TURN_SETTLE)
+            # The last write wins; every competing host reads the same winner.
+            if registry.read().split()[:1] == [me]:
+                return
+            errors = 0
+        except (Skip, subprocess.TimeoutExpired) as error:
+            if clock() - since >= TURN_LIMIT:
+                raise
+            errors += 1
+            if errors >= TURN_ERRORS:
+                raise Skip(str(error)) from error
+            sleep(TURN_POLL)
+
+
+def alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def hold_turn(registry, me: str, host: str, pid: int, sleep=time.sleep,
+              clock=time.monotonic, running=alive) -> None:
+    """Refresh the turn until the deploy's shell ends, then free it."""
+    beat, refreshed = 0, clock()
+    while running(pid):
+        if clock() - refreshed >= TURN_REFRESH:
+            beat, refreshed = beat + 1, clock()
+            try:
+                registry.write(f"{me} {beat} {host}")
+            except (Skip, subprocess.TimeoutExpired):
+                pass  # the next refresh retries; waiting hosts allow for several misses
+        sleep(1)
+    for _ in range(TURN_ERRORS):
+        try:
+            # A host that passed over this one owns the turn now: leave it alone.
+            if registry.read().split()[:1] == [me]:
+                registry.write("free")
+            return
+        except (Skip, subprocess.TimeoutExpired):
+            sleep(2)
+
+
+def turn(pid: int) -> None:
+    registry = Registry(repository())
+    raw = setting("PLURX_DEPLOY_TURN_DELAY") or "0"
+    if not re.fullmatch(r"[0-9]{1,3}", raw):
+        raise Skip(f"PLURX_DEPLOY_TURN_DELAY {raw!r} is not a number of seconds from 0 to 999; "
+                   "deploying without taking turns")
+    me, host = uuid.uuid4().hex, re.sub(r"[^A-Za-z0-9.-]", "-", socket.gethostname()) or "host"
+    try:
+        take_turn(registry, me, host, int(raw))
+    except Skip as skip:
+        raise Skip(f"{skip}; deploying without taking turns") from skip
+    # Its own session: Ctrl-C ends the deploy, and the holder then frees the turn.
+    subprocess.Popen(
+        [sys.executable, str(Path(__file__).resolve()), "hold", "--pid", str(pid), "--me", me,
+         "--host", host], start_new_session=True,
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def settle(sleep=time.sleep, clock=time.monotonic) -> None:
+    """Keep a cluster member's turn until its new container is healthy."""
+    repository()
+    if variant() != "cluster":
+        return
+    started = clock()
+    while True:
+        container = run("docker", "compose", "ps", "--quiet", "plurxd", cwd=DEPLOY).stdout.strip()
+        state = run("docker", "inspect", "--format",
+                    "{{if .State.Health}}{{.State.Health.Status}}{{end}}", container).stdout.strip()
+        if state == "healthy":
+            return
+        if state != "starting":
+            raise Skip(f"plurxd is {state or 'not reporting its health'}; check this host")
+        if clock() - started >= HEALTH_LIMIT:
+            raise Skip(f"plurxd is not healthy after {HEALTH_LIMIT // 60} minutes; check this host")
+        sleep(5)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n", 1)[0])
-    parser.add_argument("action", choices=("pull", "push"))
+    parser.add_argument("action", choices=("turn", "pull", "push", "settle", "hold"))
     parser.add_argument("--expect", default="", help="push: the commit pull reported as shareable")
+    parser.add_argument("--pid", type=int, default=0, help="turn: the shell whose life is the deploy")
+    parser.add_argument("--me", default="", help=argparse.SUPPRESS)
+    parser.add_argument("--host", default="", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     try:
         if args.action == "pull":
             print(pull())
-        else:
+        elif args.action == "push":
             push(args.expect)
+        elif args.action == "turn":
+            turn(args.pid)
+        elif args.action == "hold":
+            hold_turn(Registry(repository()), args.me, args.host, args.pid)
+        else:
+            settle()
     except Unconfigured:
         pass
     except Skip as skip:
-        note(str(skip) if args.action == "pull" else f"{skip}; other hosts will build it themselves")
+        note(f"{skip}; other hosts will build it themselves" if args.action == "push" else str(skip))
     except Exception as error:  # noqa: BLE001 - sharing is an optimisation and never fails a deploy
         note(f"unexpected {type(error).__name__}: {error}; continuing with the local build")
     return 0

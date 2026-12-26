@@ -425,22 +425,36 @@ PLURX_IMAGE_REPOSITORY=registry.example:5000/you/plurxd
 Log each host in once (`docker login registry.example:5000`). For a plain-HTTP
 registry, also list it under `insecure-registries` in `/etc/docker/daemon.json`.
 
-Then deploy the first host as usual, check it, and run `make docker-up` on the
-others at the same commit:
+Then run `make docker-up` on every host at the same commit, together or one by
+one. Hosts take turns, so started together they still compile once:
 
-1. **The first host** finds nothing for this commit. It builds as before, then
-   pushes `registry.example:5000/you/plurxd:build-<commit>-<arch>`.
-2. **Every other host** checks for that tag after it resolves its hardware
+1. **The first host** takes the turn and finds nothing for this commit. It
+   builds as before, then pushes
+   `registry.example:5000/you/plurxd:build-<commit>-<arch>-<variant>`.
+2. **Every other host** waits, naming the host it is waiting for, while its old
+   container keeps running. On its turn it checks for that tag after it resolves its hardware
    overlay. It pulls the image and confirms the commit label matches its own
    `HEAD` and the platform matches its own. Then it proves the startup budget
    against that image and starts it without compiling. The log line names the
    image ID it used.
 
+A cluster member keeps the turn until its container is healthy, so two voters
+are never restarted together. The turn is one small image in the same
+repository, tagged `deploy-turn`, that the deploying host refreshes. It ends
+with the deploy, including after a failed build or Ctrl-C. If a host loses
+power, the next one goes ahead after about three minutes. If the registry
+cannot carry the turn, the host says so and deploys on its own.
+
+Any host may win the first turn. If one compiles much slower, make it wait
+longer to claim one, in seconds, in its `deploy/.env`: `PLURX_DEPLOY_TURN_DELAY=30`.
+
 Things to know:
 
 - **Same commit, clean checkout.** Hosts find each other's builds by commit,
   so check out the same commit everywhere. A checkout with any tracked or
-  untracked change builds locally and shares nothing.
+  untracked change builds locally and shares nothing. Copies you keep of
+  `deploy/.env` or `deploy/docker-compose.override.yml`, such as `.env.bak`,
+  are ignored and do not count.
 - **Same architecture.** An arm64 host does not use an amd64 build. The first
   host of each architecture builds and shares its own copy.
 - **Only the standard image.** Some hosts' Compose files pin their own image:
@@ -450,7 +464,7 @@ Things to know:
   a malformed setting or a refused push prints one line, and the host builds
   for itself. Without the setting nothing is printed and nothing changes.
 - **One build runs everywhere.** Every host then runs the image the first host
-  built, so check that host before deploying the rest.
+  built. To check a commit on one host first, deploy that host alone.
 - **Retention is yours.** Each shared commit adds one image per architecture.
   Use your registry's retention or cleanup policy to remove old `build-*` tags,
   for example keeping the last five.
