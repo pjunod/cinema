@@ -2142,6 +2142,7 @@ fn rewind_ai_authority_to_v144(conn: &rusqlite::Connection) {
 /// Step v175 (terminal history sweep version 3) back to the version-2
 /// trigger and marker. Requests and the cursor stay.
 fn rewind_history_sweep_v3_to_v174(conn: &rusqlite::Connection) {
+    rewind_empty_engine_receipts_to_v177(conn);
     rewind_device_sign_ins_to_v175(conn);
     let version = conn
         .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
@@ -2194,6 +2195,29 @@ fn rewind_maintenance_indexes_to_v167(conn: &rusqlite::Connection) {
          PRAGMA user_version=167;",
     )
     .expect("rewind the queue maintenance indexes");
+}
+
+/// Step v178 (speech engine receipts) back to v177. Only the empty tables can
+/// be discarded.
+fn rewind_empty_engine_receipts_to_v177(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("engine receipt ordinal");
+    if version != 178 {
+        return;
+    }
+    let receipts: i64 = conn
+        .query_row("SELECT count(*) FROM subtitle_engine_receipts", [], |r| {
+            r.get(0)
+        })
+        .expect("engine receipt rows");
+    assert_eq!(receipts, 0, "engine receipts cannot be discarded");
+    conn.execute_batch(
+        "DROP TABLE subtitle_engine_receipts;
+         DROP TABLE subtitle_engine_receipts_schema;
+         PRAGMA user_version=177;",
+    )
+    .expect("rewind engine receipt schema");
 }
 
 /// Step v167 (unconfirmed AI subtitle source bindings) back to v166. Only a
@@ -2320,7 +2344,8 @@ pub(super) fn rewind_empty_native_identity_to_v161(conn: &rusqlite::Connection) 
 /// Restore the published v136 views and managed marker without discarding
 /// queued work or reservations.
 fn rewind_file_root_scope_to_v136(conn: &rusqlite::Connection) {
-    // Rewind appended extensions in reverse order: device sign-ins and their
+    // Rewind appended extensions in reverse order: speech engine receipts
+    // (v178), device sign-ins and their
     // nearby opt-ins (v177, v176), terminal history sweep version 3 (v175), binge and watch signals (v174 through v169), the queue
     // maintenance indexes (v168), unconfirmed bindings (v167), the DV
     // active-area table (v166), the waiter consumer index (v165), the subtitle

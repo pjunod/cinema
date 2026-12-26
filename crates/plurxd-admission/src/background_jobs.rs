@@ -1791,6 +1791,7 @@ impl JobFence {
         &self,
         source: plurx_core::store::background_jobs::JobPayload,
         mut receipt: plurx_core::store::background_jobs_transcription::SubtitleModelReceipt,
+        mut engines: Vec<plurx_core::store::background_jobs_transcription::SubtitleEngineReceipt>,
     ) -> Result<bool, StoreError> {
         let mut state = self.0.state.lock().await;
         if !self.0.authority.may_execute_job(self.0.kind).await || !self.may_publish() {
@@ -1800,15 +1801,20 @@ impl JobFence {
             return Ok(false);
         };
         let now_ms = unix_ms()?;
-        receipt.node_id = token.node_id.clone();
-        receipt.boot_id = token.boot_id.clone();
-        receipt.job_id = token.job_id.clone();
-        receipt.fence = token.fence;
-        receipt.verified_at_ms = now_ms;
+        for receipt in std::iter::once(&mut receipt)
+            .chain(engines.iter_mut().map(|engine| &mut engine.receipt))
+        {
+            receipt.node_id = token.node_id.clone();
+            receipt.boot_id = token.boot_id.clone();
+            receipt.job_id = token.job_id.clone();
+            receipt.fence = token.fence;
+            receipt.verified_at_ms = now_ms;
+        }
         let mut request = plurx_core::store::background_jobs_transcription::PublishSubtitleModel {
             token,
             source,
             receipt,
+            engines,
             now_ms,
         };
         let result = match self.0.store.publish_subtitle_model(request.clone()).await {

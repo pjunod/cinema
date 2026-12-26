@@ -11237,6 +11237,7 @@ async fn developer_readiness_reports_what_it_reads_and_admits_what_it_cannot() {
             "subtitle_stored_sources",
             "subtitle_cluster_sources",
             "subtitle_backfill",
+            "subtitle_speech_engine",
             "chapter_thumbnails",
             "scrub_previews",
             "dolby_vision_convert",

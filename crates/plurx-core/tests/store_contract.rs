@@ -893,6 +893,7 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "observe_subtitle_job",
     "publish_subtitle_model",
     "subtitle_model_receipts",
+    "subtitle_engine_receipts",
     // Covered on both backends by
     // `background_jobs_transcription_publication_is_atomic_namespaced_and_stop_fenced`
     // (store_contract/background_jobs.rs).
@@ -24237,7 +24238,10 @@ fn contract_inventory_matches_every_store_method() {
     // removes together, in one transaction. Named in CURATION_METHODS, covered
     // on both backends by curation_contract_runs_through_dyn_store.
     // No new trait or supertrait of `Store`.
-    assert_eq!(declared.len(), 713, "review the Store method count");
+    // 713 -> 714: `subtitle_engine_receipts` reads a node's bounded proofs per
+    // speech engine. Named in `BACKGROUND_JOB_METHODS`, covered on both
+    // backends by the managed_subtitle_model_operations contract.
+    assert_eq!(declared.len(), 714, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"

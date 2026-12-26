@@ -360,6 +360,7 @@ mod source_leases;
 mod source_leases_tests;
 mod storage_domain_pending;
 pub(crate) mod storage_domain_pending_api;
+mod subtitle_engine_receipts_schema;
 mod subtitle_managed_schema;
 pub mod subtitle_text_translation;
 mod subtitle_text_translation_schema;

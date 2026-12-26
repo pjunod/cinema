@@ -1892,6 +1892,9 @@ mod tests {
             // v177 adds the nearby-prompt opt-ins. The shared device sign-in
             // rewind drops them first.
             "CREATE TABLE IF NOT EXISTS device_sign_in_nearby",
+            // v178 adds the empty speech engine receipt tables; the
+            // source-tail rewind drops them first.
+            "CREATE TABLE subtitle_engine_receipts",
         ];
 
         assert!(

@@ -86,12 +86,13 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     // binge plans (phase 2) reuse without adding a site.
     // Authored HDR10+ (E-A5CB6B03B7) checks its shape and marker: two more.
     // The DV active-area table checks its committed shape: one more.
+    // Speech engine receipts check their committed shape and marker: two more.
     // Fresh index files (E-D92D1C5E0C) check their shape and marker: two more.
     // Title logos check their shape and marker: two more.
     // The queue maintenance indexes check their committed statements.
     // Device sign-ins check their shape and marker: two more.
     // The nearby table of device sign-ins checks its committed shape: one more.
-    ("hiqlite.rs", 130),
+    ("hiqlite.rs", 132),
     // Dispatch installation and lost-ack reconciliation share one catalog probe.
     ("hiqlite/dispatch_turns.rs", 1),
     // Two rating-cache reads and three person-owned list membership/page reads.
@@ -661,6 +662,7 @@ const NOT_A_STORE_METHOD: &[(&str, &str)] = &[
     ("seal_legacy", STARTUP),
     ("settle_migration_attempt", STARTUP),
     ("shared_caption_schema_version", STARTUP),
+    ("subtitle_engine_receipts_schema_version", STARTUP),
     ("source_arbitration_shape", STARTUP),
     ("ai_subtitle_compat_installed", STARTUP),
     ("has_offline_stored_subtitle_column", STARTUP),

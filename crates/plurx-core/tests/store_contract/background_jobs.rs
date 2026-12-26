@@ -6260,7 +6260,8 @@ async fn background_jobs_transcription_publication_is_atomic_namespaced_and_stop
 #[tokio::test]
 async fn managed_subtitle_model_operations_are_node_bounded_stop_fenced_and_not_media_readers() {
     use plurx_core::store::background_jobs_transcription::{
-        ModelAction, ObserveSubtitleJob, PublishSubtitleModel, SubtitleModelReceipt, SubtitlePhase,
+        ModelAction, ObserveSubtitleJob, PublishSubtitleModel, SubtitleEngineReceipt,
+        SubtitleModelReceipt, SubtitlePhase,
     };
     for_each_backend(|store, backend| async move {
         let now = 1000;
@@ -6426,6 +6427,7 @@ async fn managed_subtitle_model_operations_are_node_bounded_stop_fenced_and_not_
                     token,
                     source,
                     receipt,
+                    engines: Vec::new(),
                     now_ms: now + 2
                 })
                 .await
@@ -6454,6 +6456,21 @@ async fn managed_subtitle_model_operations_are_node_bounded_stop_fenced_and_not_
         let publication = PublishSubtitleModel {
             token: token.clone(),
             source,
+            engines: vec![
+                SubtitleEngineReceipt {
+                    receipt: receipt.clone(),
+                    window_ms: Some(900),
+                    compute_ms: Some(700),
+                },
+                SubtitleEngineReceipt {
+                    receipt: SubtitleModelReceipt {
+                        engine_sha256: "c".repeat(64),
+                        ..receipt.clone()
+                    },
+                    window_ms: Some(300),
+                    compute_ms: Some(100),
+                },
+            ],
             receipt,
             now_ms: now + 2,
         };
@@ -6482,6 +6499,12 @@ async fn managed_subtitle_model_operations_are_node_bounded_stop_fenced_and_not_
         let mut wrong = publication.clone();
         wrong.receipt.boot_id = uuid::Uuid::new_v4().to_string();
         assert!(store.publish_subtitle_model(wrong).await.is_err());
+        let mut foreign = publication.clone();
+        foreign.engines[1].receipt.boot_id = uuid::Uuid::new_v4().to_string();
+        assert!(
+            store.publish_subtitle_model(foreign).await.is_err(),
+            "{backend}: a second engine's receipt is fenced like the first"
+        );
         assert!(store
             .publish_subtitle_model(publication.clone())
             .await
@@ -6508,7 +6531,20 @@ async fn managed_subtitle_model_operations_are_node_bounded_stop_fenced_and_not_
                 .await
                 .expect("subtitle store contract")
                 .len(),
-            1
+            1,
+            "{backend}: the model receipt stays one per model"
+        );
+        let engines = store
+            .subtitle_engine_receipts("node-b")
+            .await
+            .expect("subtitle store contract");
+        assert_eq!(
+            engines
+                .iter()
+                .map(|engine| engine.window_ms)
+                .collect::<Vec<_>>(),
+            [Some(900), Some(300)],
+            "{backend}: one row per engine that passed"
         );
         assert_eq!(
             store
