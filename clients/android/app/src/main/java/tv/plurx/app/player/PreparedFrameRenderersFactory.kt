@@ -14,7 +14,10 @@ import java.nio.ByteBuffer
 import androidx.media3.exoplayer.mediacodec.MediaCodecAdapter
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.ForwardingAudioSink
+import androidx.media3.exoplayer.audio.AudioRendererEventListener
 import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.audio.MediaCodecAudioRenderer
+import androidx.media3.exoplayer.RendererCapabilities
 import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.exoplayer.DefaultRenderersFactory
@@ -32,7 +35,22 @@ internal class PreparedFrameRenderersFactory(
     context: Context,
     private val continuousOutput: ContinuousOutputEvidence? = null,
     private val videoDecoderEvidence: VideoDecoderEvidence? = null,
+    /** Asked on the playback thread for each sound format a selection considers. */
+    private val refusesTunneling: ((Format) -> Boolean)? = null,
 ) : DefaultRenderersFactory(context) {
+    override fun buildAudioRenderers(
+        context: Context, extensionRendererMode: Int, mediaCodecSelector: MediaCodecSelector,
+        enableDecoderFallback: Boolean, audioSink: AudioSink, eventHandler: Handler,
+        eventListener: AudioRendererEventListener, out: ArrayList<Renderer>,
+    ) {
+        if (refusesTunneling == null || extensionRendererMode != EXTENSION_RENDERER_MODE_OFF) {
+            super.buildAudioRenderers(context, extensionRendererMode, mediaCodecSelector,
+                enableDecoderFallback, audioSink, eventHandler, eventListener, out)
+            return
+        }
+        out.add(RefusedTunnelingAudioRenderer(context, codecAdapterFactory, mediaCodecSelector,
+            enableDecoderFallback, eventHandler, eventListener, audioSink, refusesTunneling))
+    }
     override fun getCodecAdapterFactory(): MediaCodecAdapter.Factory {
         val original = super.getCodecAdapterFactory()
         return continuousOutput?.let { ContinuousCodecAdapterFactory(original, it) } ?: original
@@ -94,6 +112,35 @@ internal class PreparedFrameRenderersFactory(
             override fun reset() { super.reset(); evidence.emit(ContinuousOutputEvidence.Event.AudioSinkFlushed, audioOwner) }
             override fun release() { super.release(); evidence.emit(ContinuousOutputEvidence.Event.AudioSinkFlushed, audioOwner) }
         }
+    }
+}
+
+/**
+ * Media3's sound renderer, except that it does not offer tunnelling for a
+ * format whose tunnelled start is known to fail here ([refuses]).
+ *
+ * Media3 asks each renderer what it supports, and tunnels only what they all
+ * support, before it opens anything. Turning the request off once the tracks
+ * are known is too late: on a Ugoos AM9 Pro (2026-12-26) the tunnelled output
+ * was opened and closed again 0.2 s later, and sound written to it in that
+ * time would have taken the device's audio down.
+ */
+internal class RefusedTunnelingAudioRenderer(
+    context: Context,
+    codecAdapterFactory: MediaCodecAdapter.Factory,
+    mediaCodecSelector: MediaCodecSelector,
+    enableDecoderFallback: Boolean,
+    eventHandler: Handler?,
+    eventListener: AudioRendererEventListener?,
+    audioSink: AudioSink,
+    private val refuses: (Format) -> Boolean,
+) : MediaCodecAudioRenderer(context, codecAdapterFactory, mediaCodecSelector, enableDecoderFallback,
+    eventHandler, eventListener, audioSink) {
+    override fun supportsFormat(mediaCodecSelector: MediaCodecSelector, format: Format): Int {
+        val support = super.supportsFormat(mediaCodecSelector, format)
+        if (RendererCapabilities.getTunnelingSupport(support) == RendererCapabilities.TUNNELING_NOT_SUPPORTED ||
+            !refuses(format)) return support
+        return support and RendererCapabilities.TUNNELING_SUPPORT_MASK.inv()
     }
 }
 

@@ -1,0 +1,106 @@
+@file:androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+
+package tv.plurx.app.player
+
+import android.content.Context
+import androidx.media3.common.C
+import androidx.media3.common.Format
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.Timeline
+import androidx.media3.common.TrackGroup
+import androidx.media3.exoplayer.RendererCapabilities
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.mediacodec.MediaCodecAdapter
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
+import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.exoplayer.source.TrackGroupArray
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.exoplayer.trackselection.TrackSelector
+import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
+import java.lang.reflect.Proxy
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+
+/** Media3's own selector over the app's sound renderer: what the playback thread is told to open. */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = android.app.Application::class)
+class RefusedTunnelingSelectionTest {
+    private val context: Context = RuntimeEnvironment.getApplication()
+    private val trueHd = Format.Builder().setSampleMimeType(MimeTypes.AUDIO_TRUEHD).setChannelCount(6).setSampleRate(48_000).build()
+    private val eac3 = trueHd.buildUpon().setSampleMimeType(MimeTypes.AUDIO_E_AC3).build()
+    private val picture = Format.Builder().setSampleMimeType(MimeTypes.VIDEO_H264).setWidth(1_920).setHeight(1_080).build()
+
+    /** An output that takes every coded format as it is. */
+    private val sink = Proxy.newProxyInstance(javaClass.classLoader, arrayOf(AudioSink::class.java)) { _, method, _ ->
+        when (method.returnType) {
+            Boolean::class.javaPrimitiveType -> method.name == "supportsFormat"
+            Int::class.javaPrimitiveType -> 0
+            Long::class.javaPrimitiveType -> 0L
+            Float::class.javaPrimitiveType -> 0f
+            androidx.media3.exoplayer.audio.AudioOffloadSupport::class.java ->
+                androidx.media3.exoplayer.audio.AudioOffloadSupport.DEFAULT_UNSUPPORTED
+            else -> null
+        }
+    } as AudioSink
+
+    private val video = object : RendererCapabilities {
+        override fun getName() = "video"
+        override fun getTrackType() = C.TRACK_TYPE_VIDEO
+        override fun supportsFormat(format: Format) = if (MimeTypes.isVideo(format.sampleMimeType))
+            RendererCapabilities.create(C.FORMAT_HANDLED, RendererCapabilities.ADAPTIVE_SEAMLESS, RendererCapabilities.TUNNELING_SUPPORTED)
+            else RendererCapabilities.create(C.FORMAT_UNSUPPORTED_TYPE)
+        override fun supportsMixedMimeTypeAdaptation() = RendererCapabilities.ADAPTIVE_NOT_SUPPORTED
+    }
+
+    /** Whether each of picture and sound is configured tunnelled when [sound] is selected. */
+    private fun tunnels(sound: Format, refused: Set<String>): List<Boolean?> {
+        val renderer = RefusedTunnelingAudioRenderer(context, MediaCodecAdapter.Factory.getDefault(context),
+            MediaCodecSelector.DEFAULT, true, null, null, sink) { it.sampleMimeType in refused }
+        val selector = DefaultTrackSelector(context)
+        selector.init(TrackSelector.InvalidationListener { }, DefaultBandwidthMeter.Builder(context).build())
+        selector.setParameters(selector.buildUponParameters().setTunnelingEnabled(true))
+        val result = selector.selectTracks(arrayOf(video, renderer.capabilities),
+            TrackGroupArray(TrackGroup(picture), TrackGroup(sound)), MediaSource.MediaPeriodId(Any()), Timeline.EMPTY)
+        assertNotNull("the picture is still selected", result.selections[0])
+        assertNotNull("the sound is still selected", result.selections[1])
+        return result.rendererConfigurations.map { it?.tunneling }
+    }
+
+    @Test
+    fun aRememberedKindOfSoundIsNeverSelectedTunnelled() {
+        assertEquals(listOf(true, true), tunnels(trueHd, refused = emptySet()))
+        assertEquals(listOf(false, false), tunnels(trueHd, refused = setOf(MimeTypes.AUDIO_TRUEHD)))
+    }
+
+    @Test
+    fun anotherKindOfSoundKeepsTunnelling() {
+        assertEquals(listOf(true, true), tunnels(eac3, refused = setOf(MimeTypes.AUDIO_TRUEHD)))
+    }
+
+    /** Decoded sound: this environment's output passes nothing through. */
+    @Test
+    fun theBuiltPlayerReadsWhatTheDeviceRemembersForItsPresentOutput() {
+        val aac = trueHd.buildUpon().setSampleMimeType(MimeTypes.AUDIO_AAC).build()
+        // Sound the player itself takes here without a decoder.
+        val pcm = trueHd.buildUpon().setSampleMimeType(MimeTypes.AUDIO_RAW).setChannelCount(2)
+            .setPcmEncoding(C.ENCODING_PCM_16BIT).build()
+        val player = PlurxPlayerBuilder(context, PlayerRole.Finite)
+            .build(androidx.media3.datasource.okhttp.OkHttpDataSource.Factory(okhttp3.OkHttpClient()))
+        val sound = (0 until player.rendererCount).map(player::getRenderer).single { it.trackType == C.TRACK_TYPE_AUDIO }
+        fun offered() = RendererCapabilities.getTunnelingSupport(sound.capabilities.supportsFormat(pcm))
+        assertEquals(RendererCapabilities.TUNNELING_SUPPORTED, offered())
+        assertEquals(false, TunnelingMemory.refuses(context, aac))
+        TunnelingMemory.remember(context, "another-output", AudioPathKind.Decoded)
+        assertEquals(false, TunnelingMemory.refuses(context, aac))
+        TunnelingMemory.remember(context, TunnelingMemory.currentRoute(context), AudioPathKind.Decoded)
+        assertEquals(true, TunnelingMemory.refuses(context, aac))
+        assertEquals(RendererCapabilities.TUNNELING_NOT_SUPPORTED, offered())
+        assertEquals(C.FORMAT_HANDLED, RendererCapabilities.getFormatSupport(sound.capabilities.supportsFormat(pcm)))
+        player.release()
+    }
+}

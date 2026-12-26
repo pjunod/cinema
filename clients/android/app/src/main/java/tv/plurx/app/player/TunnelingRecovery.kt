@@ -1,7 +1,12 @@
+@file:androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+
 package tv.plurx.app.player
 
 import android.content.Context
 import android.os.Build
+import androidx.media3.common.Format
+import androidx.media3.exoplayer.audio.AudioCapabilities
+import tv.plurx.app.data.Caps
 
 /** PCM shares one refusal. A bitstream refusal applies to the sink's exact encoding. */
 @ConsistentCopyVisibility
@@ -19,6 +24,12 @@ internal data class AudioPathKind private constructor(val encoding: Int?) {
         }
     }
 }
+
+/** The encoding [format] is expected to be passed through as, by the sink's own rule; null when the app decodes it. */
+internal fun expectedPassthroughEncoding(context: Context, format: Format): Int? = runCatching {
+    AudioCapabilities.getCapabilities(context, PLURX_MEDIA_AUDIO_ATTRIBUTES, null)
+        .getEncodingAndChannelConfigForPassthrough(format, PLURX_MEDIA_AUDIO_ATTRIBUTES)?.first
+}.getOrNull()
 
 /** How a tunnelled start failed: its clock never ran, or its sound track would not open or write. */
 internal enum class TunnelingEvidence(val wire: String) { Stall("stall"), SinkFailure("sink") }
@@ -106,7 +117,8 @@ internal const val SOUND_OPEN_RETRY_GRACE_MS = 500L
  * A refusal already remembered for the device ([remembered]) is applied as
  * early as the kind of sound is known: when the tracks are selected
  * ([anticipates], a prediction) and again when the track opens
- * ([trackOpened], the fact).
+ * ([trackOpened], the fact). Both are told after the playback thread has gone
+ * on, so the selection itself also withholds it ([RefusedTunnelingAudioRenderer]).
  *
  * [owner] arguments are the player a fact came from. A prepared successor
  * opens its sound track before it serves, so facts are kept per player and a
@@ -190,7 +202,9 @@ internal class TunnelingRecovery(
      */
     fun anticipates(owner: Any, kind: AudioPathKind, selectorTunneling: Boolean): Boolean {
         if (!selectorTunneling || !refuses(kind)) return false
-        withheldBeforeOpen = owner
+        // A selection that is already untunnelled opens nothing tunnelled, so
+        // a failed open after it is not this request's doing.
+        if (selection?.takeIf { it.first === owner }?.second != false) withheldBeforeOpen = owner
         withheldFor += kind
         return true
     }
@@ -478,6 +492,24 @@ internal object TunnelingMemory {
             if (fingerprint != build || !key.startsWith(prefix) || !key.endsWith(suffix)) null
             else AudioPathKind.fromWire(key.removePrefix(prefix).removeSuffix(suffix))
         }
+    }
+
+    /** The output path sound takes now. Any thread. */
+    fun currentRoute(context: Context): String =
+        routeKey(Caps.audioOutputRoute(context)?.devices?.map { it.type })
+
+    /**
+     * Whether the sound [format] is expected to carry is remembered as one
+     * this output cannot start tunnelled. For the track selection on the
+     * playback thread, before anything opens; the first call in a process may
+     * read the file, so not for the main thread.
+     */
+    fun refuses(context: Context, format: Format): Boolean {
+        load(context)
+        if (entries.isEmpty()) return false
+        val refused = refused(currentRoute(context))
+        if (refused.isEmpty()) return false
+        return (expectedPassthroughEncoding(context, format)?.let(AudioPathKind::passthrough) ?: AudioPathKind.Decoded) in refused
     }
 
     /** The output path an entry is for: the sorted Android device types of the active media route. */
