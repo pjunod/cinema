@@ -135,6 +135,13 @@ player obeys, subtitles and overlays, layouts and themes.
 | [MARQUEE-IMPLEMENTATION.md](MARQUEE-IMPLEMENTATION.md) | Marquee web/Apple/Android layout and theme: entry points, file ownership per task, acceptance and delivery ledger. | built |
 | [MARQUEE-TV-FOCUS-MAPS.md](MARQUEE-TV-FOCUS-MAPS.md) | Where does the remote go on the player, library and Live TV screens under Marquee, on Apple TV and Android TV? | live |
 | [MARQUEE-DESIGN-CONTRACT.md](MARQUEE-DESIGN-CONTRACT.md) | What does Marquee look like? Identifiers, exact colours, navigation containers, components and screens, shared with Curator and Runner. | open |
+| [ENCORE-DESIGN-CONTRACT.md](ENCORE-DESIGN-CONTRACT.md) | What is the Encore layout? Theater home on Marquee for the five native clients: identifier, navigation, the Back rule, the screen each approved rendering fixes, and the shared defects fixed for every layout. | open |
+| [ENCORE-IMPLEMENTATION.md](ENCORE-IMPLEMENTATION.md) | Encore on Android and Apple: entry points, file ownership per task, acceptance and delivery ledger. | open |
+| [ENCORE-TV-FOCUS-MAPS.md](ENCORE-TV-FOCUS-MAPS.md) | Where does the remote go on each Encore screen on Google TV and Apple TV? | open |
+| [ENCORE-AUDIT-GOOGLE-TV.md](ENCORE-AUDIT-GOOGLE-TV.md) | What was janky or hard to navigate on Google TV on 2026-12-26? 35 findings with cause and rule. | done |
+| [ENCORE-AUDIT-APPLE-TV.md](ENCORE-AUDIT-APPLE-TV.md) | What was janky or hard to navigate on Apple TV on 2026-12-26, and how Theater and Marquee homes differ? 30 findings. | done |
+| [ENCORE-AUDIT-ANDROID.md](ENCORE-AUDIT-ANDROID.md) | What was janky or hard to navigate on Android phones and tablets on 2026-12-26? 30 findings. | done |
+| [ENCORE-AUDIT-IPHONE-IPAD.md](ENCORE-AUDIT-IPHONE-IPAD.md) | What was janky or hard to navigate on iPhone and iPad on 2026-12-26? 18 and 14 findings. | done |
 | [UI-DESIGN-REFERENCE.md](UI-DESIGN-REFERENCE.md) | What rules is every screen held to? Standing UI principles, platform numbers, anti-patterns and the pre-merge checklist. | live |
 | [UI-LAYOUTS-REVIEW.md](UI-LAYOUTS-REVIEW.md) | Ship a smaller, honest first slice. | done |
 | [UI-LAYOUTS-IMPLEMENTATION.md](UI-LAYOUTS-IMPLEMENTATION.md) | The accepted slice, as built. | built |

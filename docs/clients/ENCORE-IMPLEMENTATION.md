@@ -1,0 +1,99 @@
+# Encore in Cinema — plan, ownership and delivery ledger
+
+**Status:** in progress · **Effort:** `E-B20F24459D` · **Executes:**
+[ENCORE-DESIGN-CONTRACT.md](ENCORE-DESIGN-CONTRACT.md) · **Written:**
+2026-12-26 · **Source baseline:** `97fe704f67` · **Branch:**
+`claude/encore-layout` · **Owner:** Claude (Fable 5.2 coordinating; Opus 5.6
+agents building)
+
+Companion to the [UI design reference](UI-DESIGN-REFERENCE.md) (the rules)
+and the [design contract](ENCORE-DESIGN-CONTRACT.md) (the design) — this is
+*what Cinema builds, who owns which files, and where it stands*. Read this
+head, then the contract, then your task row. Encore is the fourth selectable
+native layout after Standard, Meridian and Marquee, so
+[MARQUEE-IMPLEMENTATION.md](MARQUEE-IMPLEMENTATION.md) §2 and
+[MERIDIAN-IMPLEMENTATION.md](MERIDIAN-IMPLEMENTATION.md) §2.1, §2.3 and §3
+are the precedent for every seam named here: the same registries, the same
+state-lifetime rules, the same prohibitions. If a step seems to need a
+changed default, a change to another layout's look, or any playback change,
+stop and record it in §6 instead of improvising.
+
+## 1. Objective
+
+Add `Encore` as a layout choice on the Android and Apple clients, built from
+the fifty renderings the owner approved on 2026-12-26, so he can use it,
+compare it with the other three, and switch back. Fix at their cause the
+shared defects the contract's §7 lists.
+
+## 2. Contract — the existing entry points
+
+Read at `97fe704f67`; re-verify each symbol against your actual base.
+
+| Surface | Where the choice lives today | What Encore adds |
+|---|---|---|
+| Android | `ViewerLayout` (`Standard` · `Meridian` · `Marquee`) in [ViewerPreferences.kt](../../clients/android/app/src/main/java/tv/plurx/app/data/ViewerPreferences.kt), stored as `viewer_layout`; unknown values fall back to `Standard` | `Encore("encore", "Encore")`, offered in the existing Layout picker on phone, tablet and Google TV |
+| Apple | `ViewerLayout` (`standard` · `meridian` · `marquee`) in [Models.swift](../../clients/apple/Sources/Models.swift), stored as `plurx.layout`; `TvHomeLayout` in [TvHomeLayout.swift](../../clients/apple/Sources/TvHomeLayout.swift) holds the Theater hero that Meridian uses and Standard may use | `.encore`, offered in the existing Layout picker on iPhone, iPad and Apple TV; the Theater hero drives Encore's home |
+| Web | `LAYOUTS` in `crates/plurxd/src/web/core/theme.js` | Nothing. Web is outside the contract |
+
+Carried over from Meridian and Marquee without restating them: changing
+layout keeps the current route, query, filter, sort, navigation history,
+selected library and any running playback session; no layout branch
+instantiates its own navigation-stack subtree; no layout branch hard-codes a
+colour.
+
+Encore shares Marquee's chrome and tokens. Where code today asks "is this
+Marquee?" to choose Marquee's shell, colours-on-accent or type floor, the
+question becomes "does this layout use the Marquee family?" and is answered
+in one place per client, so the two layouts cannot drift.
+
+## 3. Tasks and file ownership
+
+Both tasks work on `claude/encore-layout` in separate worktrees. They cannot
+collide because no file has two owners.
+
+| Task | Owns | Builds |
+|---|---|---|
+| D — Android | `clients/android/**` | Enum case, store, picker; contract §5.1 on Google TV, §5.2 on phone, §5.3 on tablet; §4 navigation; the Android rows of §7; the Google TV half of the focus maps |
+| A — Apple | `clients/apple/**` | Enum case, store, picker; contract §5.1 on Apple TV, §5.2 on iPhone, §5.3 on iPad; §4 navigation; the Apple row of §7; the Apple TV half of the focus maps |
+| Coordinator | This file, the contract, the audit pages, [ENCORE-TV-FOCUS-MAPS.md](ENCORE-TV-FOCUS-MAPS.md) structure, [README.md](README.md) rows, the backlog row, `docs/mockups/encore/`, `tests/client-fixes.d/` | Branch, integration, review, lane, landing |
+
+Neither task is written blind: Android is compiled and unit-tested with the
+pinned toolchain, Apple is compiled for iOS and tvOS and its focused tests
+run on simulators, and each built screen is captured from an emulator or
+simulator.
+
+## 4. Non-goals
+
+The contract's §8 applies in full. In this repository in particular: no
+playback, session or start-path change; no server change; no web, Curator or
+Runner work; no new theme; no change to the look or structure of Standard,
+Meridian or Marquee.
+
+## 5. Acceptance
+
+Contract §9, proved here by the Android and Apple compile and focused tests
+for the touched files (commands recorded below by each task as it runs
+them), `make paperwork`, a `tests/client-fixes.d/` anchor for each §7 fix,
+and captures of every §5 screen the owner can open.
+
+## 6. Decisions and delivery ledger
+
+- 2026-12-26 — Name `Encore`, id `encore`, chosen by the coordinator: the
+  Theater home returns on Marquee's design. No collision in the repository.
+  The owner asked for "a new layout with its own name"; the name is his to
+  change before it lands.
+- 2026-12-26 — No new theme. The renderings are drawn in Marquee's palette,
+  and a copy of it under a second name would be two palettes to keep equal.
+- 2026-12-26 — Web is left out. The audit covered the five native clients,
+  and the web client already has a Theater layout.
+- 2026-12-26 — One main-bound pull request rather than an `effort/` branch:
+  the change is two native clients and documents, the size #3071 was.
+- 2026-12-26 — Contract §7: navigation and focus defects in shared code are
+  fixed for every layout, each in its own commit with a regression test.
+  A Back rule that held only under Encore would be a patch over the fault.
+- 2026-12-26 — TV tabs: at most five. `Movies` and `Shows` when the server
+  has exactly one of each and nothing shared, otherwise one `Libraries` tab;
+  Recordings and library channels become views inside Live TV.
+- 2026-12-26 — Apple TV player: Playback info and Picture in Picture move
+  into the `More` panel. This is a design proposal the owner approved in the
+  renderings, not an audit finding.
