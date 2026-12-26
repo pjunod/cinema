@@ -3123,14 +3123,15 @@ pub trait FragmentCompatibility: Sync {
     ) -> Result<bool, StoreError>;
 }
 
-/// Whether this node can make the build. One it cannot answer for is not one
-/// it can make now: the error is about that file's facts, and must not end the
-/// pass for every build behind it.
+/// Whether this node can make the build. One whose recipe it cannot work out
+/// is not one it can make now: that is about the file's facts, and must not end
+/// the pass for every build behind it. A Store that cannot read the file at all
+/// does end the pass, or an outage would be retried once for each build.
 async fn fragment_candidate_compatible(
     store: &dyn Store,
     payload: &plurx_core::store::background_jobs::JobPayload,
     worker: &impl FragmentCompatibility,
-) -> bool {
+) -> Result<bool, StoreError> {
     use plurx_core::store::background_jobs::JobPayload;
     let JobPayload::FragmentIndexBuild {
         file_id,
@@ -3140,24 +3141,22 @@ async fn fragment_candidate_compatible(
         ..
     } = payload
     else {
-        return true; // Hydration consumes verified bytes, not this encoder.
+        return Ok(true); // Hydration consumes verified bytes, not this encoder.
     };
-    let supported = match store.get_file(*file_id).await {
-        // Let the claimed handler settle missing or globally stale input.
-        Ok(None) => Ok(true),
-        Ok(Some(file)) if file.size != *source_size || file.mtime != *source_mtime => Ok(true),
-        Ok(Some(file)) => {
-            worker
-                .supports_pipeline(store, &file, pipeline_digest)
-                .await
-        }
-        Err(error) => Err(error),
+    let Some(file) = store.get_file(*file_id).await? else {
+        return Ok(true);
     };
-    supported.unwrap_or_else(|error| {
-        tracing::debug!(target: "plurxd::background_jobs", file_id, %error,
-            "could not tell whether this node can make a build");
-        false
-    })
+    if file.size != *source_size || file.mtime != *source_mtime {
+        return Ok(true); // Let the claimed handler settle globally stale input.
+    }
+    Ok(worker
+        .supports_pipeline(store, &file, pipeline_digest)
+        .await
+        .unwrap_or_else(|error| {
+            tracing::debug!(target: "plurxd::background_jobs", file_id, %error,
+                "could not tell whether this node can make a build");
+            false
+        }))
 }
 
 /// Reserve this node's actual indexing capacity before acquiring a durable lease.
@@ -3212,7 +3211,7 @@ pub async fn claim_fragment(
             let Ok(payload) = candidate.supported_payload() else {
                 continue;
             };
-            if !fragment_candidate_compatible(store.as_ref(), &payload, worker).await {
+            if !fragment_candidate_compatible(store.as_ref(), &payload, worker).await? {
                 continue;
             }
             let (key, kind, artifact) = match &payload {
@@ -3328,7 +3327,7 @@ async fn want_fragment_reader(
             continue;
         };
         if matches!(&payload, JobPayload::FragmentIndexBuild { cache_key, .. } if !excluded.contains(cache_key))
-            && fragment_candidate_compatible(store, &payload, worker).await
+            && fragment_candidate_compatible(store, &payload, worker).await?
         {
             asked.insert(wait.key.clone(), wait.job.id.clone());
         }
@@ -3416,7 +3415,7 @@ pub async fn fragment_siblings(
                     .iter()
                     .any(|(job, _)| job.pipeline_sha256 == *pipeline_digest)
                 || excluded.contains(cache_key)
-                || !fragment_candidate_compatible(store.as_ref(), &payload, worker).await
+                || !fragment_candidate_compatible(store.as_ref(), &payload, worker).await?
             {
                 continue;
             }
