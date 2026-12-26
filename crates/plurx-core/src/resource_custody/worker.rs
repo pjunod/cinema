@@ -389,12 +389,13 @@ impl CustodyJournal {
     /// admission only: the row keeps full R, and nothing settles or refunds.
     /// The caller must hold the proof `joined_copy_extinct` establishes, and
     /// must record it BEFORE the ledger stops counting the copy, so a producer
-    /// the ledger admits always finds the same fact here.
+    /// the ledger admits always finds the same fact here. `false` means it was
+    /// not recorded, and the ledger must keep counting the copy.
     #[cfg(target_os = "linux")]
-    pub(crate) fn record_live_extinct_copy(&self, handle: &ObligationHandle) {
-        if handle.journal_id == self.journal_id && handle.owner_id == self.owner_id {
-            self.live_extinct_copies.record(handle.obligation_id);
-        }
+    pub(crate) fn record_live_extinct_copy(&self, handle: &ObligationHandle) -> bool {
+        handle.journal_id == self.journal_id
+            && handle.owner_id == self.owner_id
+            && self.live_extinct_copies.record(handle.obligation_id)
     }
 
     /// Whether every process of this earlier daemon instance has ended.

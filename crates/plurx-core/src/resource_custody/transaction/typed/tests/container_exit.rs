@@ -1107,7 +1107,7 @@ fn a_commit_that_fails_after_the_removal_is_repeated_by_the_next_start() {
 fn a_live_extinction_fact_exempts_only_this_owners_untrialed_rolling_copy() {
     use crate::adaptive_resources::MemoryClaim;
 
-    let admits_another_producer = |copy: bool, recorded: bool, own: bool, trial: bool| {
+    let admits_another_producer = |copy, recorded, own, trial: bool, phase: &str| {
         let mut job = Job::started(copy);
         let row = job.handle.obligation_id();
         let owner = job.fixture.owner;
@@ -1124,14 +1124,14 @@ fn a_live_extinction_fact_exempts_only_this_owners_untrialed_rolling_copy() {
             .connection
             .execute(
                 "UPDATE obligations
-                 SET memory_claim='unknown_producer',resources=?2,trial_group_id=?3
+                 SET memory_claim='unknown_producer',resources=?2,trial_group_id=?3,phase=?4
                  WHERE obligation_id=?1 AND phase='acquisition_possible'",
-                params![row.as_bytes(), codec::vector_bytes(resources), group],
+                params![row.as_bytes(), codec::vector_bytes(resources), group, phase],
             )
             .unwrap();
         assert_eq!(changed, 1, "the job is armed and unsettled");
         if recorded {
-            storage.live_extinct_copies.record(row);
+            assert!(storage.live_extinct_copies.record(row));
         }
         let extinct_copies = storage.live_extinct_copies.clone();
         let live = LiveOwner {
@@ -1149,14 +1149,16 @@ fn a_live_extinction_fact_exempts_only_this_owners_untrialed_rolling_copy() {
         }
     };
 
-    assert!(admits_another_producer(true, true, true, false));
-    for (copy, recorded, own, trial, name) in [
-        (false, true, true, false, "an encode"),
-        (true, false, true, false, "a copy that was not proven extinct"),
-        (true, true, false, false, "a copy of another owner"),
-        (true, true, true, true, "a copy in a trial"),
+    let armed = "acquisition_possible";
+    assert!(admits_another_producer(true, true, true, false, armed));
+    for (copy, recorded, own, trial, phase, name) in [
+        (false, true, true, false, armed, "an encode"),
+        (true, false, true, false, armed, "a copy not proven extinct"),
+        (true, true, false, false, armed, "a copy of another owner"),
+        (true, true, true, true, armed, "a copy in a trial"),
+        (true, true, true, false, "prepared", "a copy never armed"),
     ] {
-        let admitted = admits_another_producer(copy, recorded, own, trial);
+        let admitted = admits_another_producer(copy, recorded, own, trial, phase);
         assert!(!admitted, "{name}");
     }
 }

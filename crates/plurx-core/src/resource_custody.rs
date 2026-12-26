@@ -89,12 +89,15 @@ pub(crate) fn extinct_rolling_copy_capacity(
 #[derive(Clone, Default)]
 struct LiveExtinctCopies(Arc<std::sync::Mutex<std::collections::BTreeSet<Uuid>>>);
 impl LiveExtinctCopies {
-    /// A poisoned set records nothing: the row then keeps serializing.
+    /// A poisoned set records nothing: the row then keeps serializing, and
+    /// `false` tells the caller to keep the ledger's claim too.
     #[cfg(any(test, target_os = "linux"))]
-    fn record(&self, obligation: Uuid) {
-        if let Ok(mut copies) = self.0.lock() {
-            copies.insert(obligation);
-        }
+    fn record(&self, obligation: Uuid) -> bool {
+        let Ok(mut copies) = self.0.lock() else {
+            return false;
+        };
+        copies.insert(obligation);
+        true
     }
     fn settled(&self, obligation: Uuid) {
         if let Ok(mut copies) = self.0.lock() {

@@ -1286,8 +1286,9 @@ impl NodeResourceRuntime {
             crate::process::no_fork_root::process_group_absent,
         ) {
             if let Some(handle) = role.handle.as_ref() {
-                self.journal.record_live_extinct_copy(handle);
-                self.ledger.demote_extinct_copy(role.binding);
+                if self.journal.record_live_extinct_copy(handle) {
+                    self.ledger.demote_extinct_copy(role.binding);
+                }
             }
         }
         copy.terminal = Some(terminal);
