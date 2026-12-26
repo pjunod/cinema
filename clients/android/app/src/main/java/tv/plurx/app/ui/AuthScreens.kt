@@ -41,10 +41,12 @@ import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.semantics.SemanticsPropertyKey
 import androidx.compose.ui.semantics.SemanticsPropertyReceiver
 import androidx.compose.ui.semantics.semantics
@@ -333,7 +335,6 @@ fun LoginScreen(vm: AppViewModel, busy: Boolean, error: String?) {
     val deviceSignIn by vm.deviceSignIn.collectAsStateWithLifecycle()
     var codeRequest by remember { mutableStateOf(0) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    val focus = LocalFocusManager.current
     // Polls only while this screen is composed and the app is in front.
     LaunchedEffect(vm, lifecycle, codeRequest) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) { vm.runDeviceSignIn() }
@@ -368,14 +369,26 @@ fun LoginScreen(vm: AppViewModel, busy: Boolean, error: String?) {
         // Last, so the form's D-pad order is the same with or without it.
         val scanned = (deviceSignIn as? DeviceSignInState.Waiting)?.scanned == true
         if (scanned || deviceSignIn == DeviceSignInState.Denied) {
-            TvTextButton(onClick = {
-                // This button goes away with the old code; leave focus behind.
-                focus.moveFocus(FocusDirection.Up)
+            NewSignInCodeButton {
                 vm.retryDeviceSignIn()
                 codeRequest++
-            }) { Text("Get a new code", color = Muted) }
+            }
         }
     }
+}
+
+/** Goes away with the old code, so the focus of a remote or a hardware
+ *  keyboard moves to the form first. By touch that would open the on-screen
+ *  keyboard over the new code. */
+@Composable
+internal fun NewSignInCodeButton(onClick: () -> Unit) {
+    val focus = LocalFocusManager.current
+    val input = LocalInputModeManager.current
+    val television = currentFormFactor() == FormFactor.Television
+    TvTextButton(onClick = {
+        if (television || input.inputMode == InputMode.Keyboard) focus.moveFocus(FocusDirection.Up)
+        onClick()
+    }) { Text("Get a new code", color = Muted) }
 }
 
 @Composable
