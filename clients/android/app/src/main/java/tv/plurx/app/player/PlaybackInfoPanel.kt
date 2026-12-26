@@ -53,6 +53,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DownloadForOffline
 import androidx.compose.material.icons.filled.Error
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.IosShare
 import androidx.compose.material.icons.filled.OpenInFull
 import androidx.compose.material.icons.filled.Pause
@@ -224,6 +225,7 @@ internal fun InfoGlyph.icon(): ImageVector = when (this) {
     InfoGlyph.Pause -> Icons.Filled.Pause
     InfoGlyph.Clock -> Icons.Filled.AccessTime
     InfoGlyph.Warning -> Icons.Filled.Warning
+    InfoGlyph.Info -> Icons.Filled.Info
     InfoGlyph.Check -> Icons.Filled.CheckCircle
     InfoGlyph.Swap -> Icons.Filled.SwapHoriz
     InfoGlyph.Download -> Icons.Filled.DownloadForOffline

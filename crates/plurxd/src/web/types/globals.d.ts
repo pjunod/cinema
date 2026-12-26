@@ -18,7 +18,7 @@ interface CinemaQRErrorCorrection { readonly ordinal: number; readonly formatBit
 interface CinemaQRMatrix { readonly size: number; getModule(x: number, y: number): boolean }
 declare var qrcodegen: {
   QrCode: {
-    Ecc: {readonly MEDIUM: CinemaQRErrorCorrection};
+    Ecc: {readonly LOW: CinemaQRErrorCorrection; readonly MEDIUM: CinemaQRErrorCorrection};
     encodeBinary(data: readonly number[], level: CinemaQRErrorCorrection): CinemaQRMatrix;
   };
 };

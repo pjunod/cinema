@@ -4,7 +4,7 @@ use super::*;
 /// Private validated plan, never a deserializable activation capability.
 pub(crate) struct AdoptionPlan {
     pub(crate) input: AdaptiveAdoption,
-    statements: Vec<String>,
+    statements: Statements,
 }
 
 pub(super) fn route_json(alias: &str) -> String {
@@ -223,8 +223,29 @@ pub(crate) async fn adopt<B: Backend>(
     statements.push(schema::assertion(&format!("EXISTS(SELECT 1 FROM media_session_requests root WHERE {root_owner}={} AND root.request_id={} AND root.incarnation_id={} AND root.request_fingerprint={} AND root.playback_id={} AND root.state='starting' AND root.claim_expires_at_ms={} AND root.claim_expires_at_ms>{} AND EXISTS(SELECT 1 FROM users WHERE id={user}))",quote(&binding.principal.owner_key()),quote(&binding.key.request_id),quote(&binding.key.request_incarnation_id.to_string()),quote(&binding.request_fingerprint),quote(&binding.playback_id),binding.original_deadline_ms,input.context.now_ms)));
     statements.push(schema::assertion(&format!("EXISTS(SELECT 1 FROM media_sessions s JOIN job_leases l ON l.resource='session:'||s.incarnation_id WHERE s.incarnation_id={} AND s.session_id={} AND s.user_id={user} AND s.playback_id={} AND s.request_fingerprint={} AND s.recovery_epoch={} AND s.owner_node_id={} AND s.owner_epoch={} AND s.state='starting' AND s.publication_ready_at_ms={} AND l.owner_node_id=s.owner_node_id AND l.fence=s.owner_epoch AND l.expires_at_ms>{} AND l.revision<9223372036854775807)",quote(&key.route_incarnation_id.to_string()),quote(&key.session_id.to_string()),quote(&binding.playback_id),quote(&binding.request_fingerprint),quote(&binding.recovery_epoch.to_string()),quote(&key.worker_node_id),key.owner_epoch,crate::domain::MEDIA_SESSION_PUBLICATION_BLOCKED,input.context.now_ms)));
     statements.push(format!("UPDATE job_leases SET expires_at_ms={},revision=revision+1,updated_at_ms={} WHERE resource={} AND owner_node_id={} AND fence={}",activation.lease_expires_at_ms,input.context.now_ms,quote(&format!("session:{}",key.route_incarnation_id)),quote(&key.worker_node_id),key.owner_epoch));
-    statements.push(format!("UPDATE media_sessions SET state='active',recipe_json={},response_json={},media_origin_ms={},lease_expires_at_ms={},updated_at_ms={} WHERE incarnation_id={} AND state='starting'",quote(&activation.recipe_json),quote(&activation.response_json),activation.media_origin_ms,activation.lease_expires_at_ms,input.context.now_ms,quote(&key.route_incarnation_id.to_string())));
-    statements.push(format!("UPDATE media_sessions SET state='ended',terminal_reason='superseded',lease_expires_at_ms={},publication_ready_at_ms={},updated_at_ms={} WHERE incarnation_id={predecessor} AND user_id={user} AND playback_id={} AND state!='ended'",input.context.now_ms,crate::domain::MEDIA_SESSION_PUBLICATION_BLOCKED,input.context.now_ms,quote(&binding.playback_id)));
+    statements.push_bound(
+        "UPDATE media_sessions SET state='active',recipe_json=$1,response_json=$2,media_origin_ms=$3,lease_expires_at_ms=$4,updated_at_ms=$5 WHERE incarnation_id=$6 AND state='starting'",
+        vec![
+            activation.recipe_json.clone().into(),
+            activation.response_json.clone().into(),
+            activation.media_origin_ms.into(),
+            activation.lease_expires_at_ms.into(),
+            input.context.now_ms.into(),
+            key.route_incarnation_id.into(),
+        ],
+    )?;
+    if let Some(id) = binding.expected_predecessor_incarnation_id {
+        statements.push_bound(
+            "UPDATE media_sessions SET state='ended',terminal_reason='superseded',lease_expires_at_ms=$1,publication_ready_at_ms=$2,updated_at_ms=$1 WHERE incarnation_id=$3 AND user_id=$4 AND playback_id=$5 AND state!='ended'",
+            vec![
+                input.context.now_ms.into(),
+                crate::domain::MEDIA_SESSION_PUBLICATION_BLOCKED.into(),
+                id.into(),
+                user.into(),
+                binding.playback_id.clone().into(),
+            ],
+        )?;
+    }
     statements.push(format!("DELETE FROM cache_consumer_pins WHERE consumer_kind='media_session' AND consumer_id={predecessor}"));
     statements.push(format!("UPDATE job_leases SET expires_at_ms=min(expires_at_ms,{}),revision=revision+1,updated_at_ms={} WHERE resource='session:'||{predecessor} AND revision<9223372036854775807 AND EXISTS(SELECT 1 FROM media_sessions s WHERE s.incarnation_id={predecessor} AND s.owner_node_id=job_leases.owner_node_id AND s.owner_epoch=job_leases.fence)",input.context.now_ms,input.context.now_ms));
     let (column, columns, values) = if layout == Layout::Principal {
@@ -298,26 +319,52 @@ pub(crate) async fn publish<B: Backend>(
     let key = &input.key;
     let activation = &input.activation;
     let layout = store.attempt_layout().await?;
-    let owner = quote(&binding.principal.owner_key());
-    let playback = quote(&binding.playback_id);
-    let route = quote(&key.route_incarnation_id.to_string());
-    let worker = quote(&key.worker_node_id);
-    let attempt = quote(&key.attempt_id.to_string());
-    let response = quote(&activation.response_json);
-    let epoch = key.owner_epoch;
+    let mut values: Vec<Value> = Vec::new();
+    let mut bind = |value: Value| {
+        values.push(value);
+        format!("${}", values.len())
+    };
+    let owner = bind(binding.principal.owner_key().into());
+    let playback = bind(binding.playback_id.clone().into());
+    let route = bind(key.route_incarnation_id.into());
+    let worker = bind(key.worker_node_id.clone().into());
+    let attempt = bind(key.attempt_id.into());
+    let response = bind(activation.response_json.clone().into());
+    let epoch = bind(key.owner_epoch.into());
+    let now = bind(now_ms.into());
+    let user = bind(user.into());
+    let request = bind(binding.key.request_id.clone().into());
+    let request_incarnation = bind(binding.key.request_incarnation_id.into());
+    let binding_json = bind(encode(binding)?.into());
+    let key_json = bind(encode(key)?.into());
+    let worker_json = bind(encode(&input.worker)?.into());
+    let lease = bind(format!("session:{}", key.route_incarnation_id).into());
+    let session = bind(key.session_id.into());
+    let fingerprint = bind(binding.request_fingerprint.clone().into());
+    let recovery = bind(binding.recovery_epoch.to_string().into());
+    let recipe = bind(activation.recipe_json.clone().into());
+    let origin = bind(activation.media_origin_ms.into());
     let pointer_owner = layout.owner("pointer");
     let root_owner = layout.owner("root");
     // The committed Adopt's custody, re-asserted for a replay as well.
-    let custody=format!("EXISTS(SELECT 1 FROM media_playback_pointers pointer WHERE {pointer_owner}={owner} AND pointer.playback_id={playback} AND pointer.current_incarnation_id={route}) AND EXISTS(SELECT 1 FROM media_session_requests root WHERE {root_owner}={owner} AND root.request_id={} AND root.incarnation_id={route} AND root.owner_node_id={worker} AND root.state='resolved' AND root.response_json={response}) AND EXISTS(SELECT 1 FROM media_resource_requests r WHERE {} AND r.binding_json={} AND r.disposition='adopted' AND r.winner_attempt_id={attempt}) AND EXISTS(SELECT 1 FROM media_resource_attempts a WHERE a.attempt_id={attempt} AND a.key_json={} AND a.worker_json={}) AND EXISTS(SELECT 1 FROM job_leases l WHERE l.resource={} AND l.owner_node_id={worker} AND l.fence={epoch} AND l.expires_at_ms>{now_ms})",quote(&binding.key.request_id),request_predicate(binding,"r"),quote(&encode(binding)?),quote(&encode(key)?),quote(&encode(&input.worker)?),quote(&format!("session:{}",key.route_incarnation_id)));
-    let exact=format!("incarnation_id={route} AND session_id={} AND user_id={user} AND playback_id={playback} AND request_fingerprint={} AND recovery_epoch={} AND owner_node_id={worker} AND owner_epoch={epoch} AND state='active' AND recipe_json={} AND response_json={response} AND media_origin_ms={} AND lease_expires_at_ms>{now_ms} AND lease_expires_at_ms=(SELECT expires_at_ms FROM job_leases WHERE resource={} AND owner_node_id={worker} AND fence={epoch})",quote(&key.session_id.to_string()),quote(&binding.request_fingerprint),quote(&binding.recovery_epoch.to_string()),quote(&activation.recipe_json),activation.media_origin_ms,quote(&format!("session:{}",key.route_incarnation_id)));
-    let mut statements = vec![
-        schema::assertion(&schema::ready_guard_for(layout, store.attempt_outage_fence())),
-        // Attaching the rendition makes this exact owner renewable before
-        // publication. Compare the current route/job-lease copies above, not
-        // the immutable Adopt's original expiry, which renewal supersedes.
-        format!("UPDATE media_sessions SET publication_ready_at_ms=0,updated_at_ms={now_ms} WHERE {exact} AND publication_ready_at_ms={} AND ({custody})",crate::domain::MEDIA_SESSION_PUBLICATION_BLOCKED),
-        schema::assertion(&format!("EXISTS(SELECT 1 FROM media_sessions WHERE {exact} AND publication_ready_at_ms=0) AND ({custody})")),
-    ];
+    let custody=format!("EXISTS(SELECT 1 FROM media_playback_pointers pointer WHERE {pointer_owner}={owner} AND pointer.playback_id={playback} AND pointer.current_incarnation_id={route}) AND EXISTS(SELECT 1 FROM media_session_requests root WHERE {root_owner}={owner} AND root.request_id={request} AND root.incarnation_id={route} AND root.owner_node_id={worker} AND root.state='resolved' AND root.response_json={response}) AND EXISTS(SELECT 1 FROM media_resource_requests r WHERE r.owner_key={owner} AND r.request_id={request} AND r.request_incarnation_id={request_incarnation} AND r.binding_json={binding_json} AND r.disposition='adopted' AND r.winner_attempt_id={attempt}) AND EXISTS(SELECT 1 FROM media_resource_attempts a WHERE a.attempt_id={attempt} AND a.key_json={key_json} AND a.worker_json={worker_json}) AND EXISTS(SELECT 1 FROM job_leases l WHERE l.resource={lease} AND l.owner_node_id={worker} AND l.fence={epoch} AND l.expires_at_ms>{now})");
+    let exact=format!("incarnation_id={route} AND session_id={session} AND user_id={user} AND playback_id={playback} AND request_fingerprint={fingerprint} AND recovery_epoch={recovery} AND owner_node_id={worker} AND owner_epoch={epoch} AND state='active' AND recipe_json={recipe} AND response_json={response} AND media_origin_ms={origin} AND lease_expires_at_ms>{now} AND lease_expires_at_ms=(SELECT expires_at_ms FROM job_leases WHERE resource={lease} AND owner_node_id={worker} AND fence={epoch})");
+    let mut statements = Statements::default();
+    statements.push(schema::assertion(&schema::ready_guard_for(
+        layout,
+        store.attempt_outage_fence(),
+    )));
+    // Attaching the rendition makes this exact owner renewable before
+    // publication. Compare the current route/job-lease copies above, not
+    // the immutable Adopt's original expiry, which renewal supersedes.
+    statements.push_bound(
+        &format!("UPDATE media_sessions SET publication_ready_at_ms=0,updated_at_ms={now} WHERE {exact} AND publication_ready_at_ms={} AND ({custody})",crate::domain::MEDIA_SESSION_PUBLICATION_BLOCKED),
+        values.clone(),
+    )?;
+    statements.push_bound(
+        &schema::assertion(&format!("EXISTS(SELECT 1 FROM media_sessions WHERE {exact} AND publication_ready_at_ms=0) AND ({custody})")),
+        values,
+    )?;
     if trial_domain_ready {
         statements.push(trial_domain::release(key));
     }

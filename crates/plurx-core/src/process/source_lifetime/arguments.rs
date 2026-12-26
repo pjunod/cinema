@@ -1,5 +1,6 @@
 //! Audited argument grammars, not source-confinement capabilities.
 use super::descriptors::InheritedFd;
+use crate::transcode::dv_processing as dv;
 #[cfg(unix)]
 use std::fs::File;
 use std::io;
@@ -63,12 +64,17 @@ impl ArgumentProfile {
         match self {
             Self::Default => unreachable!(),
             Self::FelRendererWindowV1 => {
-                if args.len() != 20
+                // A source with a separate enhancement track names it last.
+                let separate = args.get(20) == Some(&"--enhancement-track");
+                if args.len() != if separate { 22 } else { 20 }
                     || args[9] != "bt2020-pq-master-clip"
-                    || !matches!(args[14], "fel" | "base-rpu")
                     || !matches!(
-                        args[17],
-                        "pq-bilinear-rgb48-v1" | "pq-bilinear-yuv420p10-v1"
+                        (args[14], args[17]),
+                        ("fel", dv::FEL_RGB48_EXPORT | dv::FEL_YUV420P10_EXPORT)
+                            | (
+                                "base-rpu",
+                                dv::BASE_RGB48_EXPORT | dv::BASE_YUV420P10_EXPORT
+                            )
                     )
                     || args[18] != "--held-source-origin"
                 {
@@ -89,6 +95,9 @@ impl ArgumentProfile {
                 let eh = number(7, 0, 2160)?;
                 number(8, 0, 1)?;
                 number(13, 0, 512)?;
+                if separate && number(21, 0, 255)? == number(2, 0, 255)? {
+                    return Err("renderer_argument_profile");
+                }
                 let outw = number(15, 32, w)?;
                 let outh = number(16, 32, h)?;
                 if [w, h, ew, eh, outw, outh].iter().any(|n| n % 2 != 0)
@@ -310,7 +319,7 @@ mod tests {
             "fel",
             "1920",
             "1080",
-            "pq-bilinear-rgb48-v1",
+            "pq-ccm001-rgb48-v1",
             "--held-source-origin",
             "0/1",
         ]
@@ -327,6 +336,22 @@ mod tests {
             roles.iter().filter(|r| **r == ArgumentRole::Scalar).count(),
             3
         );
+        let mut separate = args.clone();
+        separate.extend(["--enhancement-track", "1"]);
+        assert_eq!(
+            profile.argument_roles(&separate).expect("two tracks").len(),
+            22
+        );
+        for tail in [
+            &["--enhancement-track"][..],
+            &["--enhancement-track", "0"],
+            &["--enhancement-track", "256"],
+            &["--unknown", "1"],
+        ] {
+            let mut bad = args.clone();
+            bad.extend(tail);
+            assert!(profile.argument_roles(&bad).is_err(), "{tail:?}");
+        }
         for (index, value) in [
             (11, "0/0"),
             (11, "-1/1"),
@@ -337,6 +362,10 @@ mod tests {
             (15, "1921"),
             (14, "unknown"),
             (17, "movie=source.mkv"),
+            // Each mode has its own exports: FEL is never composed bilinearly,
+            // and a base-layer picture has nothing to compose.
+            (17, "pq-bilinear-rgb48-v1"),
+            (14, "base-rpu"),
         ] {
             let mut bad = args.clone();
             bad[index] = value;

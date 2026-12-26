@@ -157,6 +157,8 @@ class Controller internal constructor(
     retainedSubtitle: SubtitleChoice? = null,
     private val progressiveCaptionIntent: ProgressiveCaptionIntent = ProgressiveCaptionIntent(),
     subtitleTextIntent: SubtitleTextTranslationIntent = SubtitleTextTranslationIntent(),
+    /** Captions recognized on this device; the screen owns it across controllers. */
+    private val deviceCaptions: DeviceCaptionSession? = null,
     private val refreshStoredPlan: suspend (Controller, AISubtitlePlayback, String?, Long?) -> Unit,
     private val replan: (Long, String, PlaybackQuality) -> Unit,
 ) {
@@ -297,7 +299,8 @@ class Controller internal constructor(
      * The three rows the info panel shows, computed on demand. A closed panel
      * costs nothing, and the panel cannot change what it is reading.
      */
-    internal val preparedSwitchReading: PreparedSwitchReading get() = preparedSwitch.reading()
+    internal val preparedSwitchReading: PreparedSwitchReading?
+        get() = preparedSwitch.reading(monotonicNowMs())
 
     /**
      * The analytics listener each pipeline gets, tagged with that pipeline's
@@ -467,6 +470,31 @@ class Controller internal constructor(
 
     /** Once a real frame rendered, a later fault is transport, not capability. */
     private var establishedPlayback = false
+
+    /**
+     * The attached item had presented when the attempt now pending began.
+     *
+     * An attempt clears [establishedPlayback] before its create is answered.
+     * If nothing is attached in the end, the item it was to replace plays on
+     * and owes no second first frame, so this is what
+     * [settleUnattachedAttempt] goes by. It outlives an attempt begun over
+     * another, and ends when the player is given new media or an in-place
+     * seek, which owe a frame of their own.
+     */
+    private var incumbentPresented = false
+    private var latestAttempt: PlaybackAttempt? = null
+
+    /**
+     * What a pending create cleared about the session it kept alive.
+     *
+     * A typed reopen leaves [sessionId] naming the playing session until its
+     * successor attaches. If the server refuses, or the create was never sent,
+     * [restoreKeptIncumbent] puts this back. An answered create drops it,
+     * attached or not, because the server replaced the session when it
+     * answered. So does a create whose answer was lost, because it may have:
+     * a seek then opens a session instead of trusting one that may be gone.
+     */
+    private var keptIncumbent: KeptIncumbent? = null
     private var openingDestinationMs: Long? = null
 
     /** One reconnect of the exact HDR recipe; a repeated failure is visible. */
@@ -674,7 +702,17 @@ class Controller internal constructor(
     }
 
     private val sessionCreateCoordinator = SessionCreateCoordinator(
-        createSession = ::createOwnedSession,
+        createSession = { body ->
+            var refused = false
+            try {
+                createOwnedSession(body)
+            } catch (failure: Throwable) {
+                refused = refusalStatusOf(failure) != null
+                throw failure
+            } finally {
+                if (!refused) keptIncumbent = null
+            }
+        },
         // A refusal the server explained now arrives as RefusalException,
         // so "is this a 400" has to ask for the status rather than for one of
         // the two exception types that can carry it.
@@ -755,6 +793,7 @@ class Controller internal constructor(
         transport: PlaybackMediaTransport = recipe.recipe.desiredTransport,
     ) {
         recipeOwnership.attach(recipe, transport)
+        incumbentPresented = false
         if (transport == PlaybackMediaTransport.Direct || transport == PlaybackMediaTransport.ProgressiveRemux) {
             localAudioRevision = ++localAudioCounter
             sessionAudioClaim = decisionCaps.audio_sinks
@@ -944,10 +983,11 @@ class Controller internal constructor(
     // Playback info can outlive a route switch that changes no codec claim.
     private val audioTrackOutputs = AudioTrackOutputs<ExoPlayer>()
     private var activeRouteSummary by mutableStateOf(tv.plurx.app.data.deviceAudioSummary(Caps.audioOutputRoute(context)))
-    val currentDeviceAudio: String? get() = listOfNotNull(
-        audioTrackOutputs.summary(player, activeRouteSummary),
-        "tunnelling off: it could not start this sound on this device".takeIf { tunnelingWithheldOn === player },
-    ).joinToString(" · ").ifEmpty { null }
+    val currentDeviceAudio: String? get() = audioTrackOutputs.summary(player, activeRouteSummary)
+
+    /** What this app decided about that output; the device did not report it. */
+    val currentDeviceAudioNote: String?
+        get() = "Tunnelling off: it could not start this sound on this device".takeIf { tunnelingWithheldOn === player }
 
     /** Tunnelled playback that cannot start falls back to ordinary playback ([TunnelingRecovery]). */
     private val tunneling = TunnelingRecovery(
@@ -1360,6 +1400,9 @@ class Controller internal constructor(
     private var surfaceEvidenceSampledAtMs: Long? = null
     private var surfaceIntentSequence: Long? = null
 
+    /** Where the ledger counts its fault times from: the start of this player. */
+    internal val surfaceEpochMs = monotonicNowMs()
+
     /** Last 16 faults, for the ledger's SURFACE section. */
     internal val surfaceHistory: List<SurfaceLedgerRow> get() = surfaceOwner.history
 
@@ -1378,6 +1421,8 @@ class Controller internal constructor(
         get() = firstFrame.timeToFirstFrameMs
     val presentedFirstFrame: Boolean
         get() = firstFrame.presented
+    val startingElapsedMs: Long?
+        get() = firstFrame.startingElapsedMs(monotonicNowMs())
 
     /**
      * This player's passive control reporting. Nothing about playback depends
@@ -1536,7 +1581,63 @@ class Controller internal constructor(
         captionSelectionRevision = { progressiveCaptionIntent.selectionRevision },
         authorized = { Session.playbackAuthorization().generation == diagnosticAuthorizationGeneration },
     )
+    /** The soundtrack on-device captions would transcribe, rebound to this controller. */
+    internal fun configureDeviceCaptions() {
+        val session = deviceCaptions ?: return
+        val track = plan.audio.firstOrNull { it.index == selectedAudio }
+            ?: plan.audio.firstOrNull { it.default } ?: plan.audio.firstOrNull()
+        if (track == null || !deviceCaptionsEligible(true, fileContext.reference != null)) {
+            session.retire()
+            return
+        }
+        session.configure(DeviceCaptionSession.Source(
+            fileId = plan.fileId, audioIndex = track.index,
+            language = DeviceCaptionLanguage.normalized(track.language),
+            durationMs = { plan.durationMs.takeIf { it > 0 } ?: knownDurationMs() ?: 0L },
+            sample = {
+                DeviceCaptionSession.Sample(positionForPlaybackIntent(), player.playbackParameters.speed,
+                    // Direct play is the file's own bytes, so no correction is in them.
+                    if (directTransport) 0L else audioOffsetMs)
+            },
+            current = {
+                playbackControlBootstrapFence.isActive() &&
+                    Session.playbackAuthorization().generation == diagnosticAuthorizationGeneration
+            },
+            backend = LiveDeviceCaptionBackend(context) { vm.api() },
+            notify = ::raiseDegradedNotice,
+        ))
+    }
+
+    /** Whether the menu offers captioning on this device. */
+    internal val offersDeviceCaptions: Boolean
+        get() {
+            val session = deviceCaptions ?: return false
+            return offersDeviceCaptions(
+                selected = session.selected, hasSource = session.source != null, support = session.support,
+                serverCaptions = progressiveCaptions.selected != null || progressiveCaptions.aiSelected,
+                storedAiTrack = progressiveCaptions.aiOptions?.existing_index != null,
+                tracks = plan.subtitles, deliveredRange = deliveredRange,
+                spoken = session.language, preferred = vm.subLang,
+            )
+        }
+
+    /** The viewer's own choice: turn the current subtitle off, then caption here. */
+    internal fun startDeviceCaptions(language: String?, onSubtitleChanged: (SubtitleChoice) -> Unit) {
+        val session = deviceCaptions ?: return
+        if (!playbackControlBootstrapFence.isActive()) return
+        if (selectedSubtitle != null || progressiveCaptions.selected != null || progressiveCaptions.aiSelected) {
+            if (!switchSubtitle(null)) return
+            onSubtitleChanged(SubtitleChoice(null))
+        }
+        session.start(language)
+    }
+
+    internal val deviceCaptionsSelected: Boolean get() = deviceCaptions?.selected == true
+
+    internal fun showCaptionNotice(message: String) = raiseDegradedNotice(message)
+
     internal fun reloadTranslatedCaption() {
+        deviceCaptions?.deselect()
         progressiveCaptions.off()
         replan(positionForPlaybackIntent(), "subtitle-text-translation", playbackIntent.desiredQuality)
     }
@@ -1639,12 +1740,14 @@ class Controller internal constructor(
         val currentRoute = Caps.audioOutputRoute(context)
         val failedKind = failedAudioPathKind(error)
         val blame = tunneling.blamesSinkFailure(player, selectorTunneling(), failedKind)
+        // A failed route query is unknown, not evidence of disconnection.
+        val outputDevicePresent = currentRoute?.present ?: true
+        val routeChangedSinceSnapshot = currentRoute != null && plan.audioOutputRoute != null &&
+            currentRoute != plan.audioOutputRoute
         val action = audioSinkAction(
             failure = failure,
-            // A failed route query is unknown, not evidence of disconnection.
-            outputDevicePresent = currentRoute?.present ?: true,
-            routeChangedSinceSnapshot = currentRoute != null && plan.audioOutputRoute != null &&
-                currentRoute != plan.audioOutputRoute,
+            outputDevicePresent = outputDevicePresent,
+            routeChangedSinceSnapshot = routeChangedSinceSnapshot,
             sinkRetryUsed = sinkRetryUsed,
             // Reopening an existing transcode with the same recipe is not a rescue.
             transcodeRescueAlreadyUsed = compatibilityTranscodeUsed || deliveryMode == "transcode",
@@ -1657,8 +1760,13 @@ class Controller internal constructor(
             code = error.errorCode,
             detail = audioSinkDiagnostic(error, failure, action, currentRoute),
         )
-        // A sound track that fails again after the untunnelled retry proves
-        // nothing about tunnelling, whatever plays afterwards.
+        // A failed route query names no route to remember anything for.
+        if (currentRoute != null) tunneling.retryCouldNotOpen(
+            failure, blame, failedKind, outputDevicePresent, routeChangedSinceSnapshot,
+            route = TunnelingMemory.routeKey(currentRoute.devices.map { it.type }),
+        )
+        // A sound track that fails again after the untunnelled
+        // retry proves nothing about tunnelling, whatever plays afterwards.
         if (action != AudioSinkRecovery.UntunneledRetry) tunneling.abandonProof()
         when (action) {
             AudioSinkRecovery.ReSnapshotAndRetry -> {
@@ -1988,8 +2096,10 @@ class Controller internal constructor(
             establishedPlayback = true
             openingDestinationMs = null
             openStallTracker.reset()
-            // A seek's first frame is unmeasured and must not read as not started.
-            firstFrame.rendered(playbackTelemetry.firstFrame(monotonicNowMs())?.elapsedMs)
+            // The telemetry times each attempt; the panel times the opening.
+            val renderedAtMs = monotonicNowMs()
+            playbackTelemetry.firstFrame(renderedAtMs)
+            firstFrame.rendered(renderedAtMs)
             // The client's own presentation proof: an actual frame on the
             // surface, on the generation that is attached, foreground, with
             // playback requested (contract §3.4).
@@ -2306,6 +2416,8 @@ class Controller internal constructor(
         if (displayModeStartRequested) return
         displayModeStartRequested = true
         openingDestinationMs = position
+        // The wait starts here; a display-mode match is part of it.
+        firstFrame.opened(observedAtMs)
         val matcher = displayModeMatcher
         val owner = displayModeOwner
         if (matcher == null || owner == null) {
@@ -2416,6 +2528,7 @@ class Controller internal constructor(
         observedAtMs: Long = monotonicNowMs(),
     ): PlaybackAttempt {
         autoUpgradeEvidence.reset()
+        incumbentPresented = incumbentPresented || establishedPlayback
         establishedPlayback = false
         openStallTracker.reset()
         // Every open and every seek begins here, including the stream
@@ -2423,7 +2536,9 @@ class Controller internal constructor(
         // route change). Only the untunnelled retry's own attempt may go on to
         // prove that tunnelling was the fault.
         tunneling.reopened(untunneledRetry = reason == UNTUNNELED_RETRY)
+        firstFrame.attempt(observedAtMs, seekPending = playbackIntent.pendingSeek != null)
         return playbackTelemetry.begin(reason, observedAtMs, playbackIntent.pendingSeek?.sequence)
+            .also { latestAttempt = it }
     }
 
     fun seekTo(targetMs: Long) {
@@ -2458,6 +2573,7 @@ class Controller internal constructor(
             playbackControl.clearVerdict()
             val pending = begin()
             progressiveCaptions.viewerSeek()
+            deviceCaptions?.seek(pending.targetMs)
             sampleTargetPresentationDeadline()
             val publicationEpoch = mediaMutationEpoch
             seekJob?.cancel()
@@ -2524,6 +2640,7 @@ class Controller internal constructor(
         when (recipe.recipe.desiredTransport) {
             PlaybackMediaTransport.Direct -> {
                 progressiveCaptions.ownedMediaMutation { player.seekTo(t) }
+                incumbentPresented = false
                 playbackTelemetry.prepared(attempt)
                 markIntentExecuted(sequence)
             }
@@ -2547,6 +2664,7 @@ class Controller internal constructor(
             PlaybackMediaTransport.HlsCopy,
             PlaybackMediaTransport.HlsTranscode -> if (sessionIsVod) {
                 progressiveCaptions.ownedMediaMutation { player.seekTo(t) }
+                incumbentPresented = false
                 playbackTelemetry.prepared(attempt)
                 markIntentExecuted(sequence)
             } else {
@@ -2797,7 +2915,7 @@ class Controller internal constructor(
         )
         // M3. The switch's own measurements, for the developer screen, which
         // is not inside a playback session and so cannot ask this controller.
-        PreparedReplacementAdvisory.recordSwitch(preparedSwitch.reading())
+        preparedSwitch.reading(monotonicNowMs())?.let(PreparedReplacementAdvisory::recordSwitch)
         playbackTelemetry.report(
             event = "quality_switch",
             level = if (via == "prepared") "info" else "warn",
@@ -3060,6 +3178,7 @@ class Controller internal constructor(
         playbackControl.clearVerdict()
         progressiveCaptions.off()
         selectedAudio = index
+        configureDeviceCaptions()
         refreshAutoCatalogForViewerRecipe()
         val pending = playbackIntent.beginSeek(position, position)
         val recipe = currentRecipe()
@@ -3115,6 +3234,7 @@ class Controller internal constructor(
         stallGuard.invalidateForUserAction()
         playbackControl.clearVerdict()
         if (clearProgressive) progressiveCaptions.off()
+        deviceCaptions?.deselect()
         selectedSubtitle = index
         subtitleDelivery = route.delivery
         refreshAutoCatalogForViewerRecipe()
@@ -3298,10 +3418,6 @@ class Controller internal constructor(
             routeTicket?.let { applyRouteReopen(body, it, sessionId) } ?: body
         }
         val endingSession = sessionId
-        // A refused route reopen leaves the incumbent playing; these are what
-        // it needs back (the predecessor is kept through a typed create).
-        val incumbentEncoder = encoder
-        val incumbentIsVod = sessionIsVod
         var routeAttached = false
         // A typed Auto recovery keeps its predecessor alive through the create:
         // the server validates previous_session_id against a live session and
@@ -3312,9 +3428,7 @@ class Controller internal constructor(
             sessionId = null
             rebindMediaSessionTransport()
         }
-        clearStatusPolling()
-        encoder = null
-        sessionIsVod = false
+        clearSessionDescription()
         scope.launch {
             try {
                 // M5 §4.6.1: row 6 is the START context, so the whole sequence
@@ -3356,7 +3470,7 @@ class Controller internal constructor(
                     if (localRoute != null) return@launch
                     checkNotNull(attempt)
                     if (routeTicket != null && stallGuard.isCurrent(requestVersion) &&
-                        restoreIncumbentAfterRouteRefusal(endingSession, incumbentEncoder, incumbentIsVod)
+                        endingSession != null && sessionId == endingSession && predecessorAttached()
                     ) {
                         // Not a failure the viewer has to see: the incumbent
                         // keeps playing on the claim it was created with, and
@@ -3448,6 +3562,8 @@ class Controller internal constructor(
                     armTrackSelections()
                 }
             } finally {
+                settleUnattachedAttempt(attempt)
+                restoreKeptIncumbent(requestVersion)
                 stallGuard.finishRequest(requestVersion)
                 if (routeTicket != null) settleAudioRouteReopen(routeAttached)
                 if (localRoute != null && audioRouteReopen.inFlight === localRoute.attempt) {
@@ -3538,6 +3654,21 @@ class Controller internal constructor(
         tunnelingClockMs(player.bufferedPosition),
     )
 
+    /**
+     * This stall follows a tunnelled start whose untunnelled retry opened no
+     * sound track, with nothing played since: the start took the output down
+     * ([TunnelingRecovery.outputStayedDown]). The stall's own recovery goes on.
+     */
+    private fun rememberOutputTakenDown() {
+        val (kind, route) = tunneling.outputStayedDown(player.currentPosition, player.bufferedPosition) ?: return
+        if (TunnelingMemory.remember(context, route, kind)) playbackTelemetry.report(
+            event = "playback_tunneling",
+            level = "warn",
+            message = "A tunnelled start left the audio output unable to play; tunnelling stays off for this kind of sound on this output and system build.",
+            detail = "action=remember kind=${kind.wire} evidence=broke_output",
+        )
+    }
+
     private suspend fun onStall(event: OpenPlaybackStallTracker.Event) {
         if (stallGuard.defersPredecessorRecovery(recipeOwnership.needsMediaReplacement(currentRecipe()))) return
         // A tunnelled sound track that opened and never started its clock, with
@@ -3551,6 +3682,7 @@ class Controller internal constructor(
                 return
             }
         }
+        rememberOutputTakenDown()
         val positionMs = event.positionMs
         // The ask goes before the budget is consulted, and before anything
         // else this function does. The evidence is published from INSIDE it,
@@ -3676,9 +3808,7 @@ class Controller internal constructor(
             sessionId = null
             rebindMediaSessionTransport()
         }
-        clearStatusPolling()
-        encoder = null
-        sessionIsVod = false
+        clearSessionDescription()
         scope.launch {
             try {
                 val body = bindDecisionPlan(
@@ -3785,6 +3915,8 @@ class Controller internal constructor(
                     armTrackSelections()
                 }
             } finally {
+                settleUnattachedAttempt(attempt)
+                restoreKeptIncumbent(requestVersion)
                 stallGuard.finishRequest(requestVersion)
             }
         }
@@ -3983,8 +4115,10 @@ class Controller internal constructor(
                         progressiveStreamIdState = stream.takeIf { progressive }
                         activeMediaPath = relativeMediaPath(uri)
                         baseMs = origin
+                        // Before the attach: what presented was the player just replaced.
+                        val accepted = beginPlaybackAttempt("route")
                         attachRecipe(currentRecipe())
-                        playbackTelemetry.prepared(beginPlaybackAttempt("route"))
+                        playbackTelemetry.prepared(accepted)
                         applyEffectivePlayWhenReady()
                         armTrackSelections()
                     }
@@ -4136,24 +4270,6 @@ class Controller internal constructor(
             if (!playbackControlBootstrapFence.isActive()) return@launch
             audioRouteReopen.settle(attached, sessionId, sessionAudioClaim, claim, localAudioRevision)?.let(::startRouteReopen)
         }
-    }
-
-    /**
-     * A refused route reopen (a lost predecessor CAS answers 409) keeps the
-     * incumbent: put back what [openSession] cleared before its create.
-     * False when the incumbent is no longer what is playing, so the caller's
-     * ordinary failure handling decides instead.
-     */
-    private fun restoreIncumbentAfterRouteRefusal(
-        incumbentSession: String?,
-        incumbentEncoder: String?,
-        incumbentIsVod: Boolean,
-    ): Boolean {
-        if (incumbentSession == null || sessionId != incumbentSession || !predecessorAttached()) return false
-        encoder = incumbentEncoder
-        sessionIsVod = incumbentIsVod
-        startStatusPolling(incumbentSession)
-        return true
     }
 
     /** Playback ended: no route decision survives it. */
@@ -4460,6 +4576,24 @@ class Controller internal constructor(
                 ))
             }
         }
+    }
+
+    /**
+     * A create is about to be sent. The answer describes its own session, so
+     * nothing here may go on describing the old one, but a session the create
+     * keeps alive needs this back if the server refuses.
+     *
+     * No status poll means an earlier create already cleared the description,
+     * and what that one remembered is still the truth.
+     */
+    private fun clearSessionDescription() {
+        val session = sessionId
+        if (session != null && statusPollingJob != null) {
+            keptIncumbent = KeptIncumbent(session, encoder, sessionIsVod)
+        }
+        clearStatusPolling()
+        encoder = null
+        sessionIsVod = false
     }
 
     private fun clearStatusPolling() {
@@ -5649,6 +5783,7 @@ class Controller internal constructor(
         // cannot start it: play the destination untunnelled first, without
         // spending this deadline's one recovery on it.
         val tunneledSound = tunnelingBlamedForStall().takeIf { player.playWhenReady }
+        if (tunneledSound == null) rememberOutputTakenDown()
         if (tunneledSound != null &&
             targetPresentationDeadline.restartWait(event, now, expectedOwner = targetPresentationOwner)
         ) {
@@ -5713,6 +5848,41 @@ class Controller internal constructor(
      */
     private fun predecessorAttached(): Boolean =
         player.currentMediaItem != null && player.playbackState != Player.STATE_IDLE
+
+    /**
+     * An attempt's create is over. If it attached nothing (refused, or dropped
+     * because a viewer action revoked the request) and the item it was to
+     * replace had presented, that item is established again.
+     *
+     * Asked of the newest attempt, not of the current request: a text or
+     * quality choice revokes a request without beginning an attempt, so no
+     * later answer would come. A newer attempt settles for itself.
+     */
+    private fun settleUnattachedAttempt(attempt: PlaybackAttempt?) {
+        if (attempt == null || attempt !== latestAttempt) return
+        if (incumbentPresented && predecessorAttached()) establishedPlayback = true
+    }
+
+    /**
+     * The newest create is over. If the server left the playing session alone,
+     * describe that session again.
+     *
+     * Asked of the newest create, not of the newest attempt: a node failover
+     * begins an attempt on the same session and sends no create, so it would
+     * never settle this.
+     */
+    private fun restoreKeptIncumbent(requestVersion: Long) {
+        if (!stallGuard.isNewestRequest(requestVersion)) return
+        val kept = keptIncumbent ?: return
+        keptIncumbent = null
+        // A released or handed-over session is no longer the one named here.
+        if (sessionId != kept.session || !predecessorAttached()) return
+        encoder = kept.encoder
+        sessionIsVod = kept.isVod
+        startStatusPolling(kept.session)
+    }
+
+    private class KeptIncumbent(val session: String, val encoder: String?, val isVod: Boolean)
 
     /** A generation change: the faults about the old one stop being about anything. */
     private fun attachSurfaceGeneration() {
@@ -8372,6 +8542,10 @@ internal fun TrackMenu(
     progressiveCaptions: ProgressiveCaptions,
     onAISubtitles: (String, String?) -> Unit,
     onDismiss: () -> Unit,
+    deviceCaptions: DeviceCaptionSession? = null,
+    offersDeviceCaptions: Boolean = false,
+    /** Toggle, or start in the chosen language. True when the menu has nothing more to ask. */
+    onDeviceCaptions: (String?) -> Boolean = { true },
 ) {
     LaunchedEffect(progressiveCaptions) { progressiveCaptions.loadAIOptions() }
     var choosingSpokenLanguage by remember { mutableStateOf(false) }
@@ -8417,6 +8591,7 @@ internal fun TrackMenu(
                             modifier = initialFocusModifier(enabled),
                         ) {
                             progressiveCaptions.off()
+                            deviceCaptions?.deselect()
                             player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
                                 .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, i))
                                 .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
@@ -8444,7 +8619,7 @@ internal fun TrackMenu(
                 TrackRow(
                     label = "Off",
                     selected = progressiveCaptions.selected == null && !progressiveCaptions.aiSelected &&
-                        selectedServerSubtitle == null && (serverOwnsSubtitles || !tracks.isTypeSelected(C.TRACK_TYPE_TEXT)),
+                        deviceCaptions?.selected != true && selectedServerSubtitle == null && (serverOwnsSubtitles || !tracks.isTypeSelected(C.TRACK_TYPE_TEXT)),
                     enabled = true,
                     modifier = initialFocusModifier(enabled = true),
                 ) {
@@ -8477,6 +8652,7 @@ internal fun TrackMenu(
                                 modifier = initialFocusModifier(enabled),
                             ) {
                                 progressiveCaptions.off()
+                                deviceCaptions?.deselect()
                                 player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
                                     .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, i))
                                     .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
@@ -8511,6 +8687,22 @@ internal fun TrackMenu(
                     }
                     TrackRow("Earlier by 250 ms", false, true) { progressiveCaptions.setOffset(progressiveCaptions.offsetMs - 250) }
                     TrackRow("Later by 250 ms", false, true) { progressiveCaptions.setOffset(progressiveCaptions.offsetMs + 250) }
+                }
+            }
+
+            if (deviceCaptions != null && offersDeviceCaptions) {
+                val running = deviceCaptions.selected
+                TrackRow(if (running) "Stop device captions" else "Caption on this device", running, true) {
+                    if (onDeviceCaptions(null)) onDismiss()
+                }
+                Text(deviceCaptionDetail(deviceCaptions.support, deviceCaptions.language),
+                    color = Muted, style = MaterialTheme.typography.bodySmall)
+                if (deviceCaptions.choosingLanguage) {
+                    deviceCaptions.languages.forEach { language ->
+                        TrackRow("Spoken language: ${languageName(language) ?: language}", false, true) {
+                            if (onDeviceCaptions(language)) onDismiss()
+                        }
+                    }
                 }
             }
 
@@ -8620,6 +8812,13 @@ internal fun serverSubtitleLabel(track: SubTrack): String =
     // subtitle should carry the burn-in warning.
     if (track.isPgsOverlay) "Overlay" else if (!track.isNativeHls) "Burn-in" else null,
 ).distinct().joinToString(" · ").ifBlank { "Subtitle" }
+
+private fun deviceCaptionDetail(support: DeviceSpeechSupport?, language: String?): String = when {
+    support is DeviceSpeechSupport.Unavailable -> support.reason
+    support is DeviceSpeechSupport.Downloadable -> "Downloads a language model first"
+    support == null && language == null -> "Choose the spoken language"
+    else -> "Spoken language \u00B7 this device"
+}
 
 internal fun languageName(code: String?): String? {
     if (code.isNullOrBlank() || code == "und") return null
@@ -8906,8 +9105,11 @@ internal class SharedPlayerController(private val context: android.content.Conte
             }
         }
     }
+    private var originHold: tv.plurx.app.data.Session.OriginHold? = null
     private fun observeAuthorization() {
         if (authorizationObserver == null) authorizationObserver = tv.plurx.app.data.Session.observeAuthorizationChanges { beginStop() }.id
+        // The plan, its B control channel and its progress name one origin.
+        if (originHold == null) originHold = tv.plurx.app.data.Session.holdOrigin()
     }
     fun start(plan: tv.plurx.app.data.SharedPlaybackPlan) {
         if (stopped || owner.currentPlan != null || authorizationObserver != null) return
@@ -8947,6 +9149,7 @@ internal class SharedPlayerController(private val context: android.content.Conte
         stopped = true
         sharedCaptions.release()
         authorizationObserver?.let { tv.plurx.app.data.Session.removeAuthorizationObserver(it) }; authorizationObserver = null
+        originHold?.close(); originHold = null
         return owner.beginStop(watched)
     }
     suspend fun stop(watched: Boolean = false) { beginStop(watched).join() }

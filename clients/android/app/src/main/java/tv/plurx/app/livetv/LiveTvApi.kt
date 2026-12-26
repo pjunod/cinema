@@ -32,6 +32,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import tv.plurx.app.data.Net
+import tv.plurx.app.diagnostics.DiagnosticRequest
 import tv.plurx.app.data.Session
 import tv.plurx.app.data.DeveloperReadiness
 import tv.plurx.app.data.Caps
@@ -551,11 +552,12 @@ class LiveTvApi(origin: String, private val token: String, context: Context? = n
      */
     @Volatile private var protocols: LiveTvProtocolSupport = LiveTvProtocolSupport.legacy
     override val recoveryRoutes: Boolean get() = protocols.recoveryRoutes
-    private val client: OkHttpClient = Net.capabilityClient.newBuilder()
+    private val captured: Session.PlaybackAuthorization? = Session.playbackAuthorization()
+        .takeIf { Session.isSameServer(origin) && it.token == token }
+    private val client: OkHttpClient = Net.accountClient.newBuilder()
         .connectTimeout(8, TimeUnit.SECONDS).readTimeout(45, TimeUnit.SECONDS)
         .callTimeout(45, TimeUnit.SECONDS).build().let { transport ->
-            val captured = Session.playbackAuthorization()
-            if (captured.origin == origin && captured.token == token) Net.capturedReceiptClient(captured, transport) else transport
+            if (captured != null) Net.capturedReceiptClient(captured, transport) else transport
         }
     val mediaClient: OkHttpClient = Net.capabilityClient.newBuilder()
         .connectTimeout(8, TimeUnit.SECONDS).readTimeout(15, TimeUnit.SECONDS)
@@ -608,7 +610,12 @@ class LiveTvApi(origin: String, private val token: String, context: Context? = n
                 .apply { if (authenticated) header("Authorization", "Bearer $token") }.build()
             val call = client.newCall(request)
             call.timeout().timeout(timeout, TimeUnit.SECONDS)
-            call.execute().use { response ->
+            // This client keeps its own transport, so it records itself: a
+            // channel that will not start must show in a report as a refused
+            // Live TV request with the server's code, not be absent from it.
+            val observed = DiagnosticRequest(request, captured?.generation)
+            val answer = try { observed.answered(call.execute()) } catch (error: java.io.IOException) { observed.unanswered(call, error); throw error }
+            answer.use { response ->
                 if (method == "DELETE" && response.code in setOf(404, 410)) return@withContext ""
                 val source = response.body?.source()
                 if (source?.request(maxBytes + 1) == true) throw LiveTvFailure(if (starting) "no_answer" else "stream_failed")

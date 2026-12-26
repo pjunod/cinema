@@ -828,9 +828,20 @@ fn wire<T: Serialize>(value: &T) -> Result<Vec<u8>, ApiError> {
         .filter(|body| body.len() <= MAX_WIRE_BYTES)
         .ok_or_else(invalid)
 }
+/// A call the owner answers without registering the connection it came on.
 async fn bounded<T: Serialize>(
     state: &AppState,
     owner: &str,
+    path: &'static str,
+    value: &T,
+    deadline: Instant,
+) -> Result<crate::http::peer_transport::PeerResponse, ApiError> {
+    bounded_for(state, owner, None, path, value, deadline).await
+}
+async fn bounded_for<T: Serialize>(
+    state: &AppState,
+    owner: &str,
+    custody: Option<Uuid>,
     path: &'static str,
     value: &T,
     deadline: Instant,
@@ -839,6 +850,7 @@ async fn bounded<T: Serialize>(
         .media_sessions
         .source_forward_bounded(
             owner,
+            custody,
             path,
             wire(value)?,
             tokio::time::Instant::from_std(deadline),
@@ -1344,7 +1356,7 @@ fn decode_control(body: &[u8]) -> Result<Response, ApiError> {
     if let Some(code) = code {
         response
             .extensions_mut()
-            .insert(crate::http::error::ApiErrorCode(code));
+            .insert(crate::http::error::ApiErrorCode::new(code));
     }
     for (name, value) in reply.headers {
         let name = axum::http::HeaderName::try_from(name).map_err(|_| unavailable())?;
@@ -1705,6 +1717,11 @@ async fn route(
             &mut start_refusal_known,
         )
         .await;
+        // The owner registers the connection of every operation but an End or
+        // a cleanup Status, exactly those that carry no registration here.
+        let custody = ingress
+            .registration_sequence
+            .map(|_| authority.incarnation_id);
         let wire = ForwardRequest {
             path: path.clone(),
             canonical_body,
@@ -1720,6 +1737,7 @@ async fn route(
                 .media_sessions
                 .source_forward_stream(
                     &authority.owner_node_id,
+                    authority.incarnation_id,
                     self::wire(&wire)?,
                     tokio::time::Instant::from_std(deadline),
                 )
@@ -1727,9 +1745,10 @@ async fn route(
                 .map_err(|_| unavailable())?;
             return stream_response(response, permit, began);
         } else {
-            let response = bounded(
+            let response = bounded_for(
                 &state,
                 &authority.owner_node_id,
+                custody,
                 CONTROL_PATH,
                 &wire,
                 deadline,
@@ -1767,7 +1786,7 @@ fn record_forwarded_start(owner_node_id: &str, decoded: &Result<Response, ApiErr
             let code = response
                 .extensions()
                 .get::<crate::http::error::ApiErrorCode>()
-                .map(|code| code.0);
+                .map(|code| code.code());
             let (reason, detail) = match code {
                 Some("sharing_start_capacity" | "sharing_body_capacity") => (
                     Reason::AdmissionRefused,
@@ -2312,7 +2331,7 @@ mod tests {
                 response
                     .extensions()
                     .get::<crate::http::error::ApiErrorCode>()
-                    .map(|code| code.0),
+                    .map(|code| code.code()),
                 expected
             );
         }

@@ -3839,6 +3839,7 @@ mod tests {
         let mut audio_source = source.clone();
         audio_source.audio_streams.push(crate::domain::AudioStream {
             stream_id: None,
+            sample_entry: None,
             commentary: false,
             descriptions: false,
             profile: None,

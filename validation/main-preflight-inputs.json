@@ -72,6 +72,8 @@
       "id_prefix": "validation:test_store_shard.",
       "inputs": [
         "validation/__init__.py",
+        "validation/core_unwind.py",
+        "validation/crash_evidence.py",
         "validation/store_shard.py"
       ],
       "reason": "Temporary shard binaries/receipts; Makefile method override below."
@@ -317,7 +319,9 @@
         "Cargo.lock",
         "deny.toml",
         "scripts/vendor-audit-lock",
-        "validation/hiqlite_upstream_fixture.py"
+        "validation/hiqlite_upstream_fixture.py",
+        "scripts/provision-hiqlite-upstream",
+        "tests/operations/hiqlite-upstream-fixtures/**"
       ],
       "reason": "Reads the existing fork manifests and genuine upstream comparison. Optional effort fetch is bound to the helper’s immutable crates.io 0.14.0 size/SHA-256 pins; only this method opts into the external fixture."
     },
@@ -737,6 +741,8 @@
       "id_prefix": "validation:test_store_shard.StoreShardCase.test_the_store_binary_runs_its_test_threads_on_8_mib_stacks",
       "inputs": [
         "validation/__init__.py",
+        "validation/core_unwind.py",
+        "validation/crash_evidence.py",
         "validation/store_shard.py",
         "Makefile"
       ],
@@ -3261,9 +3267,9 @@
         "scripts/ci-cache-prune",
         "scripts/ci-cargo-cache-prepare",
         "scripts/ci-cargo-cache-refresh",
-        "scripts/ci-execution-mode",
         "scripts/ci-runner-cache-audit",
         "scripts/playback-lab",
+        "scripts/playwright-node",
         "scripts/ui-baseline"
       ],
       "reason": "Workflow/action reads and loaded/stubbed cache tools."
@@ -3784,6 +3790,7 @@
       "id_prefix": "operations:test_contracts.OperationsContractCase.test_browser_validation_never_claims_host_audio_or_media_controls",
       "inputs": [
         "scripts/playback-lab",
+        "scripts/playwright-node",
         "scripts/ui-baseline"
       ],
       "reason": "Reads the listed repository files; invoked scripts are bound only when loaded/executed, not when their names occur in asserted text."
@@ -3791,6 +3798,7 @@
     {
       "id_prefix": "operations:test_contracts.OperationsContractCase.test_ui_baseline_starts_poll_observation_after_route_settles",
       "inputs": [
+        "scripts/playwright-node",
         "scripts/ui-baseline"
       ],
       "reason": "Reads the listed repository files; invoked scripts are bound only when loaded/executed, not when their names occur in asserted text."
@@ -3798,6 +3806,7 @@
     {
       "id_prefix": "operations:test_contracts.OperationsContractCase.test_ui_baseline_preserves_exact_periodic_route_request_counts",
       "inputs": [
+        "scripts/playwright-node",
         "scripts/ui-baseline"
       ],
       "reason": "Reads the listed repository files; invoked scripts are bound only when loaded/executed, not when their names occur in asserted text."
@@ -3805,6 +3814,7 @@
     {
       "id_prefix": "operations:test_contracts.OperationsContractCase.test_ui_baseline_pins_vod_index_status_before_seeding_libraries",
       "inputs": [
+        "scripts/playwright-node",
         "scripts/ui-baseline"
       ],
       "reason": "Reads the listed repository files; invoked scripts are bound only when loaded/executed, not when their names occur in asserted text."
@@ -3812,6 +3822,7 @@
     {
       "id_prefix": "operations:test_contracts.OperationsContractCase.test_activity_capture_observes_one_real_tick_without_hiding_extra_requests",
       "inputs": [
+        "scripts/playwright-node",
         "scripts/ui-baseline",
         "crates/plurxd/src/web/router.js"
       ],
@@ -3820,6 +3831,7 @@
     {
       "id_prefix": "operations:test_contracts.OperationsContractCase.test_global_activity_capture_stops_before_runner_delay_adds_a_second_tick",
       "inputs": [
+        "scripts/playwright-node",
         "scripts/ui-baseline"
       ],
       "reason": "Reads the listed repository files; invoked scripts are bound only when loaded/executed, not when their names occur in asserted text."
@@ -3834,6 +3846,7 @@
     {
       "id_prefix": "operations:test_contracts.OperationsContractCase.test_ui_baseline_reserves_distinct_http_raft_and_api_ports",
       "inputs": [
+        "scripts/playwright-node",
         "scripts/ui-baseline"
       ],
       "reason": "Reads the listed repository files; invoked scripts are bound only when loaded/executed, not when their names occur in asserted text."
@@ -3841,6 +3854,7 @@
     {
       "id_prefix": "operations:test_contracts.OperationsContractCase.test_ui_baseline_releases_players_and_narrowly_retries_root_attachment",
       "inputs": [
+        "scripts/playwright-node",
         "scripts/ui-baseline"
       ],
       "reason": "Reads the listed repository files; invoked scripts are bound only when loaded/executed, not when their names occur in asserted text."
@@ -4149,18 +4163,11 @@
       "reason": "Reads the listed repository files; invoked scripts are bound only when loaded/executed, not when their names occur in asserted text."
     },
     {
-      "id_prefix": "operations:test_contracts.OperationsContractCase.test_store_shards_are_dynamic_disjoint_and_roll_out_behind_one_verdict",
+      "id_prefix": "operations:test_contracts.OperationsContractCase.test_store_shards_are_dynamic_disjoint_and_stand_behind_one_verdict",
       "inputs": [
         ".forgejo/workflows/ci.yml",
         ".forgejo/workflows/store-shards.yml",
         "docker/Dockerfile.store-shard"
-      ],
-      "reason": "Reads the listed repository files; invoked scripts are bound only when loaded/executed, not when their names occur in asserted text."
-    },
-    {
-      "id_prefix": "operations:test_contracts.OperationsContractCase.test_store_sharding_keeps_a_weekly_complete_unsharded_backstop",
-      "inputs": [
-        ".forgejo/workflows/cluster-store-backstop.yml"
       ],
       "reason": "Reads the listed repository files; invoked scripts are bound only when loaded/executed, not when their names occur in asserted text."
     },
@@ -4295,7 +4302,6 @@
     {
       "id_prefix": "operations:test_contracts.OperationsContractCase.test_every_actions_job_has_an_explicit_timeout",
       "inputs": [
-        ".forgejo/workflows/cluster-store-backstop.yml",
         ".forgejo/workflows/ci.yml",
         ".forgejo/workflows/effort-ci.yml",
         ".forgejo/workflows/lint.yml",
@@ -5309,6 +5315,27 @@
         "deploy/docker-compose.yml"
       ],
       "reason": "Executes the tracked docker-up recipe in temporary Git checkouts and reads Compose interpolation; the same public default must hold for GitHub, Forgejo, SSH/scp and absent origins. Docker and startup/hardware probes are explicit fixtures."
+    },
+    {
+      "id_prefix": "validation:test_recipe_pins.",
+      "inputs": [
+        "Makefile",
+        ".forgejo/workflows/*.yml",
+        ".github/workflows/*.yml",
+        ".config/nextest.toml",
+        "rust-toolchain.toml",
+        "validation/*.py",
+        "validation/rust-unit-inputs.toml",
+        "validation/recipe-pins/**",
+        "tests/web/*.test.js",
+        "tests/playback/*.test.js"
+      ],
+      "pathsets": [
+        "validation/recipe-pins/**",
+        "tests/web/*.test.js",
+        "tests/playback/*.test.js"
+      ],
+      "reason": "Compares every reviewed recipe with its pin and scans Node tests for paths the web receipt leaves out; merges run in temporary Git roots."
     }
   ]
 }
