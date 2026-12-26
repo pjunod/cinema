@@ -44,7 +44,8 @@ hold the pin to the tree:
   and the files it builds from. `tests/operations/test_subtitle_engine_package.py`
   fails when they change without a new pin. Run `pin` from a checkout of the
   published source revision. It refuses to record a changed recipe for the
-  digest already pinned.
+  digest already pinned. For any other digest it cannot tell: the image does
+  not record the stage it was built from.
 
 The builder script and its manifest also make the macOS engines. An edit meant
 only for macOS still needs a new runtime before any Linux image builds.

@@ -225,8 +225,8 @@ jobs:
     if: github.server_url != 'https://github.com'
     name: publish private index and candidate receipt
     needs: platform
-    # high-cpu selects a runner whose jobs reach the host's Docker daemon; the
-    # rest of the general pool runs jobs in containers without one.
+    # Buildx needs the host's Docker daemon. The high-cpu runners give their
+    # jobs one; plain general also selects container runners that do not.
     runs-on: [self-hosted, Linux, X64, lab, general, high-cpu]
     timeout-minutes: 10
     steps:
