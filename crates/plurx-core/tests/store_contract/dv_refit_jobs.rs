@@ -110,6 +110,18 @@ async fn title_with(store: &Arc<dyn Store>, name: &str, profile: i64, fel: bool)
         )
         .await
         .expect("DV probe");
+    complete_title(store, id, fel && profile == 7).await;
+    if fel && profile == 7 && !name.contains("no-recipe") {
+        assert!(store
+            .put_dv_fel_verdict(id, file.size, file.mtime, &verdict)
+            .await
+            .expect("FEL verdict"));
+    }
+    store.get_file(id).await.expect("file").expect("file")
+}
+/// Publishes complete title facts for the file's current source.
+async fn complete_title(store: &Arc<dyn Store>, id: i64, fel: bool) {
+    let file = store.get_file(id).await.expect("file").expect("file");
     let scanner = "a".repeat(64);
     let demand = store
         .dv_title_demands(&scanner, 0, now())
@@ -123,7 +135,7 @@ async fn title_with(store: &Arc<dyn Store>, name: &str, profile: i64, fel: bool)
         .await
         .expect("bind")
         .expect("bound");
-    let identity = format!("{:064x}", id);
+    let identity = format!("{:032x}{id:032x}", file.mtime);
     let EnqueueOutcome::Accepted { job_id, .. } = store
         .enqueue_job(EnqueueJob {
             id: uuid::Uuid::new_v4().to_string(),
@@ -165,7 +177,7 @@ async fn title_with(store: &Arc<dyn Store>, name: &str, profile: i64, fel: bool)
                     max_l1_pq: Some(3900),
                     mastering_luminance: TitleConstant::Unknown,
                     mastering_primaries: TitleConstant::Unknown,
-                    el_kind: if fel && profile == 7 {
+                    el_kind: if fel {
                         TitleConstant::Consistent(plurx_core::scan::dv_title::TitleElKind::Fel)
                     } else {
                         TitleConstant::Consistent(plurx_core::scan::dv_title::TitleElKind::Mel)
@@ -178,17 +190,16 @@ async fn title_with(store: &Arc<dyn Store>, name: &str, profile: i64, fel: bool)
         .await
         .expect("title facts");
     assert!(matches!(published, JobPublishOutcome::Published { .. }));
-    if fel && profile == 7 && !name.contains("no-recipe") {
-        assert!(store
-            .put_dv_fel_verdict(id, file.size, file.mtime, &verdict)
-            .await
-            .expect("FEL verdict"));
-    }
-    store.get_file(id).await.expect("file").expect("file")
 }
 async fn demand(store: &Arc<dyn Store>, file: i64, helper: &str) -> Option<RefitDemand> {
     store
-        .dv_refit_demands(helper, FIT_VERSION, true, 0, 16)
+        .dv_refit_demands(
+            helper,
+            FIT_VERSION,
+            true,
+            RefitWalk::Files { after_file_id: 0 },
+            16,
+        )
         .await
         .expect("F+ demand")
         .into_iter()
@@ -433,6 +444,97 @@ async fn refit_demand_selects_current_profile7_fel_titles() {
             demand(&store, fel.id, &helper()).await.is_none(),
             "{backend}: no title facts"
         );
+    })
+    .await;
+}
+
+/// The recent walk: whatever was last played, added or replaced comes first,
+/// it pages by position, and it selects the same titles as the file walk.
+#[tokio::test]
+async fn the_recent_walk_puts_played_and_added_titles_first() {
+    for_each_fresh_backend(|store, backend| async move {
+        let mut files = Vec::new();
+        for name in ["refit-recent-a", "refit-recent-b", "refit-recent-c"] {
+            files.push(title(&store, name, true).await);
+        }
+        let walk = |walk, limit| {
+            let store = Arc::clone(&store);
+            async move {
+                store
+                    .dv_refit_demands(&helper(), FIT_VERSION, true, walk, limit)
+                    .await
+                    .expect("F+ demand")
+            }
+        };
+        let ids = |page: &[RefitDemand]| page.iter().map(|d| d.file_id).collect::<Vec<_>>();
+        let (a, b, c) = (files[0].id, files[1].id, files[2].id);
+        // Added within one another's second or later: the newest file leads.
+        let added = walk(RefitWalk::Recent { after: None }, 16).await;
+        assert_eq!(ids(&added), [c, b, a], "{backend}");
+        // Another user's play counts, and outranks a later addition.
+        let user = store
+            .create_user("refit-viewer", "hash", false)
+            .await
+            .expect("user");
+        // Watch times are server seconds, so step past the additions' own.
+        while now() / 1_000 <= added[0].recent_at {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let played = store
+            .put_progress(user.id, files[0].item_id, 1_000, Some(9_000))
+            .await
+            .expect("play")
+            .updated_at;
+        let recent = walk(RefitWalk::Recent { after: None }, 16).await;
+        assert_eq!(ids(&recent), [a, c, b], "{backend}");
+        assert_eq!(recent[0].recent_at, played, "{backend}");
+        // Page by page, the walk reaches every title once.
+        let mut after = None;
+        let mut paged = Vec::new();
+        while let Some(next) = walk(RefitWalk::Recent { after }, 1).await.pop() {
+            after = Some(next.recent_position());
+            paged.push(next.file_id);
+        }
+        assert_eq!(paged, [a, c, b], "{backend}");
+        let in_file_order = walk(RefitWalk::Files { after_file_id: 0 }, 16).await;
+        assert_eq!(
+            ids(&in_file_order),
+            [a, b, c],
+            "{backend}: file order is unchanged"
+        );
+        // A replaced file counts from its own modification time, which a
+        // clock ahead of the scan cannot push past the scan itself.
+        let set_mtime = |file: MediaFile, mtime: i64| {
+            let store = Arc::clone(&store);
+            async move {
+                store
+                    .upsert_file(
+                        file.item_id,
+                        file.path.to_str().expect("path"),
+                        file.size,
+                        mtime,
+                        &probe(7, "{}"),
+                    )
+                    .await
+                    .expect("replaced file");
+                complete_title(&store, file.id, true).await;
+            }
+        };
+        while now() / 1_000 <= played {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let ahead = now() / 1_000 + 1_000_000;
+        set_mtime(files[1].clone(), ahead).await;
+        let replaced = walk(RefitWalk::Recent { after: None }, 16).await;
+        assert_eq!(ids(&replaced), [b, a, c], "{backend}");
+        assert!(
+            (played + 1..=now() / 1_000).contains(&replaced[0].recent_at),
+            "{backend}: bounded by the scan"
+        );
+        // One copied with an old time kept stays where its addition put it.
+        set_mtime(files[1].clone(), 2).await;
+        let kept = walk(RefitWalk::Recent { after: None }, 16).await;
+        assert_eq!(ids(&kept), [a, c, b], "{backend}");
     })
     .await;
 }
@@ -1487,6 +1589,172 @@ async fn legacy_m7_rate_stop_can_archive_and_replace_the_fenced_source_ledger_on
             M7CandidateAnchor::DifferentProtocol,
             "{backend}"
         );
+    })
+    .await;
+}
+
+/// The quick fit's table is an ordinary current table until the full
+/// method's replaces it. It never replaces one of the full method, and the
+/// two methods' queued jobs are told apart.
+#[tokio::test]
+async fn a_quick_table_yields_to_the_full_method_and_never_replaces_it() {
+    use plurx_core::transcode::dv_refit_quick::QUICK_FIT_VERSION;
+    async fn quick_demand(store: &Arc<dyn Store>, file: i64) -> Option<RefitDemand> {
+        let walk = RefitWalk::Files {
+            after_file_id: file - 1,
+        };
+        store
+            .dv_refit_demands(&"b".repeat(64), QUICK_FIT_VERSION, true, walk, 1)
+            .await
+            .expect("quick demand")
+            .into_iter()
+            .find(|d| d.file_id == file)
+    }
+    async fn enqueue_quick(store: &Arc<dyn Store>, demand: &RefitDemand, helper: &str) -> String {
+        let key = identity(demand.file_id, helper);
+        let JobPayload::DvRefit {
+            file_id,
+            source_size,
+            source_mtime,
+            video_index,
+            probe_revision,
+            helper_identity,
+            ..
+        } = payload(demand, helper)
+        else {
+            unreachable!("a fit's payload")
+        };
+        let outcome = store
+            .enqueue_job(EnqueueJob {
+                id: uuid::Uuid::new_v4().to_string(),
+                payload: JobPayload::DvRefit {
+                    file_id,
+                    source_size,
+                    source_mtime,
+                    video_index,
+                    probe_revision,
+                    helper_identity,
+                    fit_version: QUICK_FIT_VERSION.into(),
+                },
+                dedupe_key: key.clone(),
+                priority: 0,
+                not_before_ms: now(),
+                now_ms: now(),
+                request: request("dv-refit", key.trim_start_matches("dv-refit:").into()),
+            })
+            .await
+            .expect("enqueue quick fit");
+        match outcome {
+            EnqueueOutcome::Accepted { job_id, .. } => job_id,
+            other => panic!("quick fit accepted: {other:?}"),
+        }
+    }
+    for_each_backend(|store, backend| async move {
+        let file = title(&store, "refit-quick", true).await;
+        let (early, late) = ("b".repeat(64), "e".repeat(64));
+        let found = quick_demand(&store, file.id).await.expect("quick demand");
+        let quick_job = enqueue_quick(&store, &found, &early).await;
+        // Each method is shown its own queued job first.
+        let full = demand(&store, file.id, &helper()).await.expect("demand");
+        let key = identity(file.id, &helper());
+        let EnqueueOutcome::Accepted {
+            job_id: full_job, ..
+        } = store
+            .enqueue_job(EnqueueJob {
+                id: uuid::Uuid::new_v4().to_string(),
+                payload: payload(&full, &helper()),
+                dedupe_key: key.clone(),
+                priority: 0,
+                not_before_ms: now(),
+                now_ms: now(),
+                request: request("dv-refit", key.trim_start_matches("dv-refit:").into()),
+            })
+            .await
+            .expect("enqueue full fit")
+        else {
+            panic!("{backend}: full fit accepted");
+        };
+        let queued = |d: Option<RefitDemand>| d.and_then(|d| d.queued).map(|q| q.job_id);
+        assert_eq!(
+            queued(quick_demand(&store, file.id).await),
+            Some(quick_job.clone()),
+            "{backend}"
+        );
+        assert_eq!(
+            queued(demand(&store, file.id, &helper()).await),
+            Some(full_job),
+            "{backend}"
+        );
+        let quick_rows = |helper: &str| {
+            let mut rows = table_rows(&file, &found, helper, 3, RefitVerdict::Fitted, 7);
+            rows.0.fit_version = QUICK_FIT_VERSION.into();
+            rows
+        };
+        let job = claim(&store, &quick_job, JobKind::DvRefit).await;
+        assert!(
+            matches!(
+                publish(&store, &job, quick_rows(&early)).await,
+                JobPublishOutcome::Published { .. }
+            ),
+            "{backend}"
+        );
+        let quick = current(&store, file.id).await.expect("quick table");
+        assert_eq!(quick.title.fit_version, QUICK_FIT_VERSION, "{backend}");
+        assert!(quick_demand(&store, file.id).await.is_none(), "{backend}");
+        let found_full = demand(&store, file.id, &helper()).await.expect("still due");
+        let job = attempt(&store, &found_full, &helper()).await;
+        let rows = table_rows(&file, &found_full, &helper(), 3, RefitVerdict::Fitted, 0);
+        assert!(
+            matches!(
+                publish(&store, &job, rows.clone()).await,
+                JobPublishOutcome::Published { .. }
+            ),
+            "{backend}"
+        );
+        assert_eq!(
+            current(&store, file.id).await.expect("table").title,
+            rows.0,
+            "{backend}"
+        );
+        // A session that pinned the quick table still finds it.
+        assert!(
+            by_digest(&store, file.id, &quick.title.curve_digest)
+                .await
+                .is_some(),
+            "{backend}"
+        );
+        // A quick job left over from before publishes nothing, and stays its
+        // owner's to settle.
+        let left = enqueue_quick(&store, &found, &late).await;
+        // Until it is claimed, the title is listed only to cancel it.
+        let listed = quick_demand(&store, file.id).await.expect("a leftover");
+        assert!(listed.outranked, "{backend}");
+        assert_eq!(
+            listed.queued_quick.map(|queued| queued.job_id),
+            Some(left.clone()),
+            "{backend}"
+        );
+        assert!(!found.outranked, "{backend}");
+        let job = claim(&store, &left, JobKind::DvRefit).await;
+        assert!(
+            matches!(
+                publish(&store, &job, quick_rows(&late)).await,
+                JobPublishOutcome::ArtifactConflict
+            ),
+            "{backend}"
+        );
+        let job = store
+            .background_job(&left)
+            .await
+            .expect("job")
+            .expect("job");
+        assert_eq!(job.state, JobState::Running, "{backend}");
+        assert_eq!(
+            current(&store, file.id).await.expect("table").title,
+            rows.0,
+            "{backend}"
+        );
+        assert!(quick_demand(&store, file.id).await.is_none(), "{backend}");
     })
     .await;
 }

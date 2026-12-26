@@ -8,14 +8,16 @@ a document to this folder.
 | File | Answers | |
 |---|---|---|
 | [ENHANCEMENT-VISIBILITY-PLAN.md](ENHANCEMENT-VISIBILITY-PLAN.md) | How the item window, player and job view show Dolby Vision and HDR enhancements for the current device, and how Prepare queues their work. | open |
+| [DEVICE-CAPTIONS.md](DEVICE-CAPTIONS.md) | Captions recognized on the viewer's own iPhone, iPad, Apple TV or Android device: when offered, how it works, limits and what is unmeasured. | open |
 | [JOB-SERVICE.md](JOB-SERVICE.md) | How playback dependencies and library jobs share a durable scheduler in standalone and Raft deployments. | open |
 | [CURATOR-LOGIN-STATUS.md](CURATOR-LOGIN-STATUS.md) | Optional explicit household login into independent Curator accounts; authority, setup, migration, review and qualification. | open |
+| [DEVICE-SIGN-IN.md](DEVICE-SIGN-IN.md) | How a signed-out app is signed in by scanning its QR code with a signed-in Cinema app: flow, routes, QR payload, safety rules and storage. | open |
 | [PROJECT-BACKLOG.md](PROJECT-BACKLOG.md) | Cross-project to-do: designed but unbuilt work, remaining acceptance, reconciliations and deferred decisions. | live |
 | [HDR10PLUS-SOURCE-HANDLING.md](HDR10PLUS-SOURCE-HANDLING.md) | What each delivery route does to HDR10+ source metadata today, the scan detection fix, and what remains. | in progress |
 | [PIPELINE-CONTRACT.md](PIPELINE-CONTRACT.md) | What plurx promises Curator at the scan seam, and what it gets back. | built |
 | [PIPELINE-CONTRACT-REMOVED-PATHS.md](PIPELINE-CONTRACT-REMOVED-PATHS.md) | The scan request's removed-paths and probe-only detail: states, retained codes, retry rules, unreadable roots, mixed clusters. | built |
 | [PIPELINE-CONTRACT-OFFLOAD.md](PIPELINE-CONTRACT-OFFLOAD.md) | Offload and Get it back: `offloaded_paths`, kept titles, placement by ids, the reacquire webhook and its states. | built |
-| [PIPELINE-CONTRACT-BINGE.md](PIPELINE-CONTRACT-BINGE.md) | Binge plans: cinema's watch signals (`started`, `unwatched`, anonymous `holder`, `user_id`), plan events, the `binge_status` read and the screens; Curator owns the plan. | proposed |
+| [PIPELINE-CONTRACT-BINGE.md](PIPELINE-CONTRACT-BINGE.md) | Binge plans: cinema's watch signals (`started`, `unwatched`, anonymous `holder`, `user_id`), plan events, the `binge_status` read and the screens; Curator owns the plan. | phase 1 built; phase 2 store built; rest proposed |
 | [PIPELINE-CONTRACT-RUNNER-CURATOR.md](PIPELINE-CONTRACT-RUNNER-CURATOR.md) | Pipeline contract v2 §2–§3, verbatim: Runner's terminal fact and Curator's reducer, which plurx does not implement. | open |
 | [CUSTOM-TAGS-PLAN.md](CUSTOM-TAGS-PLAN.md) | Custom household/private tags on titles, tag filter and search, suggestions review queue, grantable `manage_tags`, and configurable tag-driven Home rows; data model, API, permissions and build order. | open |
 | [CUSTOM-TAGS-CLIENTS.md](CUSTOM-TAGS-CLIENTS.md) | What the Apple and Android clients draw for custom tags: Home order and custom rows from `/home/rows`, and the detail-screen Tags checklist. | open |
@@ -47,6 +49,7 @@ a document to this folder.
 | [SUBTITLE-GENERATION-USABILITY-IMPLEMENTATION.md](SUBTITLE-GENERATION-USABILITY-IMPLEMENTATION.md) | Managed model installation, immutable worker requests, playback completion, reviewed contracts and remaining exact-tree qualification. | built |
 | [SUBTITLE-RECOGNITION-QUALIFICATION.md](SUBTITLE-RECOGNITION-QUALIFICATION.md) | Which pinned speech, noise, silence and open-film cases measure recognition and CPU throughput, what failed, and which human/movie/service evidence remains missing. | open |
 | [AI-SUBTITLES-PLAN.md](AI-SUBTITLES-PLAN.md) | One AI subtitles feature: why the three subtitle AI features never reached viewers, the merged pipeline, self-installing models, automatic route and language, and the task list. | open |
+| [AI-SUBTITLES-ACCELERATION-PLAN.md](AI-SUBTITLES-ACCELERATION-PLAN.md) | How speech recognition uses a node's GPU: engine variants, proof, selection, what a GPU child may write (on Linux, Landlock write confinement), and the measurements. | open |
 | [PROGRESSIVE-SUBTITLE-TRANSLATION-PLAN.md](PROGRESSIVE-SUBTITLE-TRANSLATION-PLAN.md) | Foreign-speech-to-English captions during playback. First route built and accepted 2026-10-17 (web direct, one audio stream, Settings → Playback setup, packaged first cue/Stop/seek/Off evidence in the [completion record](PROGRESSIVE-SUBTITLE-TRANSLATION-LEDGER.md)); native, multi-audio, encoded, long-film and broader human quality stay open. | built |
 | [PROGRESSIVE-SUBTITLE-TRANSLATION-LEDGER.md](PROGRESSIVE-SUBTITLE-TRANSLATION-LEDGER.md) | The translation review ledger, integration checkpoints and the 2026-10-17 completion record: packaged acceptance evidence, review fixes and open follow-ups. | built |
 | [SUBTITLE-SETUP-REPAIR-STATUS.md](SUBTITLE-SETUP-REPAIR-STATUS.md) | Current owner, implementation state, evidence limits and merge path for the progressive subtitle setup repair. | live |

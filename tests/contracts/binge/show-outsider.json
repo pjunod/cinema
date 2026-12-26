@@ -1,0 +1,80 @@
+{
+  "matched": true,
+  "plan_id": 41,
+  "state": "active",
+  "waiting": null,
+  "approver": "Paul",
+  "lookahead": 3,
+  "keep_after": 1,
+  "pause_days": 21,
+  "lead": {
+    "season": 1,
+    "episode": 7
+  },
+  "trail": {
+    "season": 1,
+    "episode": 5
+  },
+  "episodes": [
+    {
+      "season": 1,
+      "episode": 4,
+      "state": "offloaded"
+    },
+    {
+      "season": 1,
+      "episode": 5,
+      "state": "kept",
+      "reason": "keep_after"
+    },
+    {
+      "season": 1,
+      "episode": 6,
+      "state": "kept",
+      "reason": "waiting_for",
+      "waiting_for": [
+        3,
+        null
+      ]
+    },
+    {
+      "season": 1,
+      "episode": 7,
+      "state": "ready"
+    },
+    {
+      "season": 1,
+      "episode": 8,
+      "state": "downloading",
+      "progress": 0.62
+    },
+    {
+      "season": 1,
+      "episode": 9,
+      "state": "searching"
+    },
+    {
+      "season": 1,
+      "episode": 10,
+      "state": "not_in_window"
+    },
+    {
+      "season": 2,
+      "episode": 1,
+      "state": "not_aired",
+      "air_date": "2027-01-08"
+    }
+  ],
+  "supported": true,
+  "show": 100,
+  "me": 5,
+  "local": {
+    "starting": [],
+    "asked": [],
+    "joined": [],
+    "leaving": [],
+    "invitations": [],
+    "invited": [],
+    "skips": []
+  }
+}

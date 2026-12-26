@@ -159,7 +159,7 @@
     "activate": "Press the focused control.",
     "toggle_play": "Play/pause. Chrome reveals if hidden and the hide timer restarts.",
     "skip": "Immediate relative seek of \u00b1`steps.skip_seconds`. Chrome reveals if hidden.",
-    "preview": "Enter or continue `scrub`: move the pending position by the acceleration ladder; no seek, no network.",
+    "preview": "Enter or continue `scrub`: move the pending position by the acceleration ladder; no seek and no playback request.",
     "commit": "Seek to the pending position; return to `timeline` with chrome visible.",
     "cancel": "Discard the pending position; return to `timeline`.",
     "cancel_then_focus_transport": "`cancel`, then `focus_transport`.",

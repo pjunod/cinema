@@ -19,7 +19,11 @@ pub const INDEX_RETRY_WINDOW_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
 /// 5: so are the F+ first-packet identity's own deadline, an outside kill of
 /// it, and a source read for it. Its deadline and kills recorded before 5 as
 /// terminal `index_completion_unverified` are due once more.
-pub const INDEX_FAILURE_POLICY_REVISION: u32 = 5;
+/// 6: the EOF packet probe is reduced as it arrives and has no output bound.
+/// Earlier revisions buffered it under one, and recorded a tail with more
+/// packets than fit as a terminal `index_completion_unverified`; those rows
+/// are due once more.
+pub const INDEX_FAILURE_POLICY_REVISION: u32 = 6;
 pub const MAX_INDEX_DIAGNOSTIC_BYTES: usize = 8 * 1_024;
 pub const MAX_INDEX_STDERR_BYTES: usize = 4 * 1_024;
 pub const MAX_INDEX_STDERR_LINES: usize = 16;

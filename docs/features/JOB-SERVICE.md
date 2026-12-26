@@ -57,3 +57,170 @@ The dispatch migration preserves wait credit and installs new trigger definition
 - Run the same claim and completion scenarios against SQLite and replicated storage. Restart the standalone daemon mid-attempt. In a real multi-node Raft fixture kill the worker, change leader, restore the stale worker, and verify a single visible result and retained attempt history. Record the nodes that actually ran distinct jobs concurrently.
 - Exercise subtitle extraction and incremental AI transcription during playback, a cold Dolby Vision request, disconnect/rejoin and a missed notification. Measure enqueue-to-first-usable-result, missed deadlines and oldest eligible background age. Establish per-workload budgets from player deadlines and measured worker capacity before promotion.
 - Inspect one file, request and attempt through the authenticated daemon. Show live ownership, expired ownership, physical custody, refusal or wait reason and next retry. Recover the exact entry without erasing existing valid work. Repeat the November queue observation against the deployed candidate when authorized.
+
+## Failures that cannot run again
+
+Needs attention, *Failed, by cause*, **Retry all** and
+[`analysis/reopen`](../OPERATIONS.md#putting-a-failed-queue-back-to-work) skip
+a failed analysis request when its target node currently reports a different
+index engine than the one it names and no reporting node runs that one, its
+target node was removed from the cluster, its source revision is no longer in
+the catalog, or it ended as `pipeline_superseded`, `source_superseded`,
+`source_changed`, `source_deleted` or `unsupported`. A retry copies the request, so it would
+only fail the same way. A failed copy-index coordinator (`coordination-contract`
+pipeline) is skipped too when the copy index that readers are served (healthy,
+published, its artifact recorded) was published at the very generation that
+coordinator was for, for the same file revision, origin node, object version,
+contract and video identity. A readable index of any other generation does not
+settle it: the coordinator of a repair generation that failed before it could
+quarantine a contradicted index stays in Needs attention, and Retry releases
+it. The rows stay in the analysis history as expected, and
+`plurx_analysis_queue_failed_by_code` still counts them, so that metric can
+exceed Needs attention. An idle node running the named engine may take the
+request, so any such node keeps the failure here. A target that is offline or
+restarting keeps its failures here, whatever other nodes run, and so does a
+request that names no target. While the worker inventory is unknown (no
+successful read in the last 90 seconds) no engine is treated as retired, so the
+count can rise until the next read.
+
+### Retrying a copy-index coordinator
+
+A coordinator is worked only by the copy-analysis worker of its origin node,
+through the coordination claim, for a title that worker has been asked for. A
+copy of its row would have no role and no claim would accept it, so the single
+Retry, **Retry all** and `analysis/reopen` do not copy a failed coordinator.
+They release it: the request ends as canceled with `coordination_stranded` and
+no attempts, which frees its generation, and the worker makes a new coordinator
+with a full attempt limit the next time the title is played as a copy. The
+release advances the request's fence, as every other retirement of a
+coordinator does. The source's other failed coordinators that a retry could
+help, the same work under earlier generations, are released with it. Nothing
+is queued until then, so a release needs no queue headroom and uses none. The
+failure leaves Needs attention at once, the single Retry returns the request
+itself, `analysis/reopen` counts it in `released` and reports its
+`successor_id` as `null`, and **Retry all** counts it in `released` and says
+that it is rebuilt when the title is next played as a copy, not that it was
+retried. A coordinator that was already released, or that joined another
+coordinator for the same source, is history: it is listed as expected and
+offered no retry, and the single Retry answers `409`.
+
+A failed or refused copy step (`copy_quarantine_retry`, `copy_gap_fill_retry`,
+`copy_publication_retry`, `copy_observation_refused`) is charged an attempt and
+waits the analysis backoff before its next one: the base interval doubled per
+attempt spent, with jitter, up to the cap (5 seconds and 5 minutes by default).
+A source that was only busy (`copy_index_busy`) is not charged and waits the
+base interval.
+
+The `analysis/reopen` response says what stopped it.
+`skipped_unavailable` counts rows whose
+successor could not be created: the request stopped being runnable since the
+read (for example its file changed, so discovery owns it now), or another actor
+inserted a successor between this call's read and its write.
+`stopped_at_headroom` means the active-request table was close enough to its
+4,096-row ceiling that continuing would have started refusing *every other*
+producer — discovery, playback's foreground enqueue, your own single-row Retry —
+so the call stopped early; run it again once the queue has drained.
+`scan_truncated` means more is reopenable than one call reads, so run it again.
+
+### Verdicts about the file
+
+Some failures say nothing went wrong with the run: the work ran to completion
+on good reads, and the answer is that this revision of the file cannot be
+done. Two codes mean that, and only that.
+
+A `fragment_index_build` ends `unsupported` only on what the index engine
+made of the file's bytes under one recipe: no video stream, a stream that
+cannot be classified or converted, a served init that cannot be built or
+validated, a recipe whose own inputs (a fitted curve table, a generated
+HDR10+ scan) are no longer kept. The engine is part of the build's identity,
+so another engine is other work. Anything of the host or the run (the
+source's I/O, the store, a permit or descriptor, cancellation, a limit of
+the pass) is an `index_source_io` or `index_process_failed` failure, which
+is retried and counted like any other.
+
+A `media_probe` ends `probe_refused` only when FFprobe ran, exited with its
+own refusal, and the reads behind it settled soundly. A probe killed by a
+signal, or one that could not be executed (exit 126 or 127), or whose reads
+did not settle, is a `probe_failed` retry.
+
+A verdict is a settled outcome. Its job is not a failure cause and is not in
+the group's failed count, so it is not in Needs attention or *Failed, by
+cause*; the single Retry answers `409`, **Retry all** and `analysis/reopen`
+skip it, and its row offers no Retry. It stays in the job list among the
+failed rows, marked `settled` and shown as Settled, and in the analysis
+history under its `unsupported` disposition. The verdict is about one
+revision of the file: a changed file is a new revision under a new key, and
+discovery gives it new work. A copy coordinator's request reads no file, so
+`unsupported` on one is not a verdict and a retry still releases it.
+
+### Work that waits for another server
+
+A job that waits for one server is blocked with the reason on its row, and
+Needs attention shows one line per server with the count of jobs that wait
+for it (`waiting_on_nodes` in the overview). The server marks each row it
+counted (`waits_for_node`), and the page groups exactly those rows; every
+other blocked job keeps its own line.
+
+A hydration (`artifact_hydrate`) copies artwork from a node that holds it.
+When a holder that is still a member of the cluster cannot be asked (the peer
+directory does not offer it, or it gave no answer), the job is handed back as
+`artwork_holder_unreachable` without charging an attempt, and the hand-back
+leaves the holder's id in the job's checkpoint. From the first hand-back the
+job is blocked as `holder_unreachable`, naming that holder. It is tried again
+after 5 seconds, then 30 seconds, then 2 minutes, then every 10 minutes for
+as long as the holder stays a member and cannot be asked: the step is the
+number of hand-backs in a row for this reason, read from the job's attempts.
+Holders that all answered without the bytes, a holder that has left the
+cluster, a missing manifest and bad output are still charged as
+`artwork_unavailable`.
+
+A job whose payload names the node it runs on (its own copy of the media:
+artifact verification and hydration, output and audio preparation, subtitle
+work, index publication) cannot run anywhere else, and no other node is
+offered for it. While that node is in maintenance, or is a learner that is
+not serving, each such queued job waits for it and says why the node takes no
+work. When the node is a serving learner that only does not run that kind of
+job, the row says that and is not counted as waiting. *Show them* on the
+line opens that server's queue in Work.
+
+A text model operation (`subtitle_text_model_operation`) names the worker boot
+it was made for. After a restart the operation of the boot that ended is
+stopped with `worker_changed` (the job ends cancelled, and its row says the
+server restarted). The restarted worker's self-install pass makes its own
+operations again for the new boot. An Install or Verify an administrator
+asked for is not made again by itself; it is run again from Settings.
+
+### A title scan handed back as a continuation
+
+A node's stale-FEL pass gives each stale title a `Requalify` turn, which
+measures this node's verdict under the title's one `dv_title_scan` job: its
+own reopen, or a queued job for no node in particular, which it borrows and
+hands back. A viewer's playback turn runs only the same measurement and hands
+the job back too. The job ends only when a maintenance turn runs its own work.
+
+The hand-back says how the measurement ended:
+
+| Code | The turn |
+|---|---|
+| `title_qualification_continuation` | stored its verdict, or found nothing due on this node, and no request for this node is left on the title |
+| `fel_recipe_pending` | left a measurement owed here: a request for this node (for a viewer's turn, one of that viewer's recipes) is still pending, because the render slot or the GPU was taken or the turn failed or was stopped after the request was stored |
+| `title_interrupted`, or the scheduler's reason (`title_playback_released` and the like) | was stopped by foreground work, a preempting play, shutdown or its viewer leaving, with nothing left pending |
+| `fel_qualification_failed` | ended in an error with nothing stored and nothing pending |
+| `fel_qualification_unavailable` | was asked for a measurement this node does not make as things are: FEL re-encoding is off, or the title's scan found no full layer |
+
+Both kinds of turn read the title's pending requests before they hand back.
+The job is offered again one second after a continuation or an interruption,
+and five seconds after the others. A viewer's request is claimed only while
+this node would measure it: with FEL re-encoding off, or on a title scanned
+without a full layer, the viewer's interest takes no turn. The request itself
+stays (the setting may return; the stale-FEL pass retires those of a title
+without a full layer), so `fel_qualification_unavailable` is seen only when
+the setting or the scan changes between the claim and the measurement.
+
+None of them is charged. Activity does not show a job as turned down for
+`title_qualification_continuation`, however often one node repeats it: the
+node did its part and the job is waiting for its own work. The same node
+handing a job back twice in a row under `fel_recipe_pending`,
+`fel_qualification_failed`, `fel_qualification_unavailable` or any other
+deferral (`m7_retry_pending`) is
+still shown as turned down.

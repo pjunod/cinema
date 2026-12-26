@@ -12,8 +12,8 @@ pub(in crate::transcode) async fn source_fixed_planning_fixture(
     assignment: &SourceDispatchAssignment,
 ) {
     let deadline = Instant::now() + Duration::from_secs(60);
-    runtime
-        .refresh_admission_capacity(deadline)
+    let (_, sample) = runtime
+        .refresh_admission_capacity_held(deadline)
         .await
         .expect("actual Linux admission observation");
     let snapshot = Arc::new(
@@ -42,6 +42,7 @@ pub(in crate::transcode) async fn source_fixed_planning_fixture(
     let operation =
         start_source_fixed_probe(&runtime, request, snapshot, assignment.clone(), deadline)
             .expect("synchronously register the original Source P/M");
+    drop(sample);
     let before = runtime
         .accounting()
         .expect("original admission accounting")
@@ -232,8 +233,8 @@ pub(in crate::transcode) async fn source_native_cancelled_collector_cleanup_fixt
     assignment: &SourceDispatchAssignment,
 ) {
     let deadline = Instant::now() + Duration::from_secs(90);
-    runtime
-        .refresh_admission_capacity(deadline)
+    let (_, sample) = runtime
+        .refresh_admission_capacity_held(deadline)
         .await
         .expect("actual admission observation");
     let snapshot = Arc::new(
@@ -264,6 +265,7 @@ pub(in crate::transcode) async fn source_native_cancelled_collector_cleanup_fixt
     let operation =
         start_source_fixed_probe(&runtime, request, snapshot, assignment.clone(), deadline)
             .expect("original P registered");
+    drop(sample);
     operation
         .prepare_fixed_inputs(deadline)
         .await
@@ -359,10 +361,11 @@ async fn original_source_request(
 ) -> (
     Arc<plurx_core::store::PlaybackPlanningSnapshot>,
     plurx_core::adaptive_resources::runtime::planning_probe::FixedPlanningProbeRequest,
+    plurx_core::adaptive_resources::HeldCapacitySample,
 ) {
     let deadline = Instant::now() + Duration::from_secs(60);
-    runtime
-        .refresh_admission_capacity(deadline)
+    let (_, sample) = runtime
+        .refresh_admission_capacity_held(deadline)
         .await
         .expect("actual capacity observation");
     let snapshot = Arc::new(
@@ -388,7 +391,7 @@ async fn original_source_request(
         bytes,
     )
     .expect("actual original P request");
-    (snapshot, request)
+    (snapshot, request, sample)
 }
 
 /// Expiry and an actually aged original membership observation refuse before
@@ -414,7 +417,7 @@ pub(in crate::transcode) async fn source_before_reservation_refusal_fixture(
     assignment
         .validate_observation_freshness(fresh_now_ms)
         .expect("original assignment observation starts genuinely fresh");
-    let (snapshot, request) = original_source_request(&runtime, manager, prepared).await;
+    let (snapshot, request, sample) = original_source_request(&runtime, manager, prepared).await;
     let before = runtime.accounting().expect("baseline").used;
     let failure = start_source_fixed_probe(
         &runtime,
@@ -425,6 +428,7 @@ pub(in crate::transcode) async fn source_before_reservation_refusal_fixture(
     )
     .err()
     .expect("actual expired constructor");
+    drop(sample);
     assert!(
         failure.into_parts().1.is_none(),
         "exact pre-P tag returns no held operation"
@@ -504,7 +508,8 @@ pub(in crate::transcode) async fn source_application_lease_refusal_cleanup_fixtu
     assignment: &SourceDispatchAssignment,
 ) {
     let deadline = Instant::now() + Duration::from_secs(60);
-    let (snapshot, mut request) = original_source_request(&runtime, manager, prepared).await;
+    let (snapshot, mut request, sample) =
+        original_source_request(&runtime, manager, prepared).await;
     let recipe_binding = request.recipe_source_binding.clone();
     request.application_metadata_bytes = request
         .application_metadata_bytes
@@ -519,6 +524,7 @@ pub(in crate::transcode) async fn source_application_lease_refusal_cleanup_fixtu
     let owner = runtime
         .prepare_fixed_planning_probe(request, deadline)
         .expect("ONE original P/M");
+    drop(sample);
     let charged = runtime.accounting().expect("original P/M charge").used;
     let application = owner
         .take_application_lease(requested)

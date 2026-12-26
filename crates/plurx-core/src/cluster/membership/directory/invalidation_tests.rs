@@ -397,6 +397,25 @@ async fn directory_invalidation_fixture() {
         Some(new_url)
     );
 
+    // So has the client origin: a changed row ends the held snapshot. This
+    // learner's origin is still never offered to a client.
+    leader
+        .client
+        .execute(
+            "directory_invalidation_fixture",
+            "INSERT INTO cluster_node_client_origin (node_id, origin) VALUES ($1, $2)",
+            params!(learner_id.as_str(), "https://media2.lan:32443"),
+        )
+        .await
+        .expect("client origin row");
+    let client_origin = directory.snapshot().await.expect("client origin read");
+    assert!(!Arc::ptr_eq(&endpoint, &client_origin));
+    assert_eq!(
+        client_origin.rows[0].client_origin.as_deref(),
+        Some("https://media2.lan:32443")
+    );
+    assert!(client_origin.client_ingress(t0).is_empty());
+
     assert_eq!(member.voter_count(), 1);
 
     // A progress row: ready, then unready. Each changes the next answer.

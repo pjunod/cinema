@@ -121,7 +121,7 @@ function clusterPanel(d){
   // Belt and braces: viewSettings already turns a non-admin away at the door,
   // and the endpoints behind this are admin-only on their own account.
   if(!ME||!ME.is_admin) return "";
-  if(!settingsClusterEnabled(d)) return setHead("Cluster","Clustering is not enabled.");
+  if(!settingsClusterEnabled(d)) return `<div class="clpage">${setHead("Cluster","Clustering is not enabled.")}<div class="system-settings clrows">${clusterSettingsSection(d)}${publicUrlCard(d.settings)}</div></div>`;
   const cluster=d.cluster;
   if(!cluster) return `${setHead("Cluster","")}<div class="empty">Loading…</div>`;
   const clustered=!cluster.unavailable;
@@ -137,7 +137,7 @@ function clusterPanel(d){
     : notClustered?"Not clustered":"Roster unavailable";
   const head=setHead("Cluster",summary,`<button class="ghost sm" onclick="refreshClusterPage(this)">Refresh</button>`);
   const store=clusterDatabasePanel(cluster,replication,ops);
-  const settings=clusterSettingsSection(d);
+  const settings=clusterSettingsSection(d)+publicUrlCard(d.settings);
   const backup=clusterBackupCard(d.settings,d.developerReadiness||DEVELOPER_READINESS);
   if(notClustered){
     const state=PlurxClusterPanel.clusterStateView(cluster);
@@ -174,6 +174,7 @@ async function refreshClusterPage(btn){
     SETTINGS_DATA.cluster=cluster; SETTINGS_LOADED.add("cluster"); CLUSTER_LOADED=true;
     if(ops){ SETTINGS_DATA.clusterOps=ops; SETTINGS_LOADED.add("clusterOps"); }
     repaintClusterPreserving(renderSettings);
+    refreshPublicUrlState(SETTINGS_DATA.settings);
   }catch(error){
     if(error&&error.status===401) return;
   }finally{ if(btn) btn.disabled=false; }

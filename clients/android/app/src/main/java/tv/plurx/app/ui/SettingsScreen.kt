@@ -58,6 +58,7 @@ import tv.plurx.app.ui.components.TvIconButton
 import tv.plurx.app.ui.components.tvFocusRing
 import tv.plurx.app.ui.theme.Muted
 import kotlinx.coroutines.launch
+import androidx.compose.runtime.saveable.rememberSaveable
 
 private val LANGS = listOf(
     "eng" to "English", "jpn" to "Japanese", "spa" to "Spanish", "fre" to "French",
@@ -90,6 +91,10 @@ fun SettingsScreen(
             text={ Text("Unsubmitted local captures and support credentials are cleared on sign-out. Export or finish a report first to keep it. Submitted reports remain at support.") },
             confirmButton={ TextButton(onClick={ diagnosticSignOutConfirmation=false; vm.logout() }) { Text("Clear local reports and sign out") } },
             dismissButton={ TextButton(onClick={ diagnosticSignOutConfirmation=false }) { Text("Cancel") } })
+    }
+    var approvingDevice by rememberEntryPresentation("settings:approvingDevice") { mutableStateOf(false) }
+    if (approvingDevice && formFactor != FormFactor.Television) {
+        DeviceSignInApprover(vm, onClose = { approvingDevice = false })
     }
     // A build fact, read once and shown in About: it has no switch, so it is
     // not a Developer entry (it left Developer on 2026-10-10).
@@ -268,6 +273,11 @@ fun SettingsScreen(
             SettingsSection("Account", null) {
                 LabeledValueRow("Signed in as", vm.username ?: "—")
                 LabeledValueRow("Server", serverSettingsLabel(vm.serverName, vm.serverHostname) ?: vm.origin)
+                // Approving from a television is out of scope, like scanning there.
+                if (formFactor != FormFactor.Television) {
+                    PreferenceAction("Sign in another device", onClick = { approvingDevice = true })
+                    PreferenceSwitch("Offer to sign in nearby devices", preferences.nearbySignIn, vm::setNearbySignIn)
+                }
                 PreferenceAction("Change server", onClick = vm::changeServer)
                 PreferenceAction(
                     "Sign out",
@@ -297,6 +307,14 @@ fun SettingsScreen(
                 }
                 Text("Release startup profile", style = MaterialTheme.typography.bodyLarge)
                 Text(profileStatus, style = MaterialTheme.typography.bodySmall, color = Muted)
+            }
+
+            // Still being built, so it sits under a Developer heading. It
+            // reports and measures; nothing here turns captions on or off.
+            SettingsSection("Developer", null) {
+                var deviceCaptionsOpen by rememberSaveable { mutableStateOf(false) }
+                PreferenceAction("On-device captions", onClick = { deviceCaptionsOpen = !deviceCaptionsOpen })
+                if (deviceCaptionsOpen) DeviceCaptionDeveloperRows()
             }
         }
     }
@@ -355,9 +373,12 @@ private fun PreparedReplacementEnable(
         // no switch here, nothing reads these back, and a condition that is not
         // met never blocks a quality change or the handoff above.
         advice.switch?.let { measured ->
-            LabeledValueRow("Frames at the switch", measured.frames)
-            LabeledValueRow("Audio at the switch", measured.audio)
-            LabeledValueRow("Tap to new quality", measured.visibleIn)
+            // A reading recorded with its window still open has nothing to say
+            // about what it lacks: that is pending, not "Not measured".
+            fun row(value: String?) = value ?: "Not measured".takeIf { measured.settled }
+            row(measured.frames)?.let { LabeledValueRow("Frames at the switch", it) }
+            row(measured.audio)?.let { LabeledValueRow("Audio at the switch", it) }
+            row(measured.visibleIn)?.let { LabeledValueRow("Tap to new quality", it) }
         }
         Text(
             "Measuring the switch — what it needs, and what it cannot have:",
@@ -445,7 +466,7 @@ private fun LabeledValueRow(label: String, value: String) {
  * colour, the one convention this app has for an irreversible action.
  */
 @Composable
-private fun PreferenceAction(label: String, destructive: Boolean = false, onClick: () -> Unit) {
+internal fun PreferenceAction(label: String, destructive: Boolean = false, onClick: () -> Unit) {
     Row(
         Modifier
             .fillMaxWidth()

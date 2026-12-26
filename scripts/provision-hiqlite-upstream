@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""Provision only the registry-checksummed public 0.14 sources for K08's oracle."""
+"""Provision only the registry-checksummed public 0.14 sources for K08's oracle.
+
+The packages are committed, so this never needs the network.
+"""
 from __future__ import annotations
 
 import argparse
 import hashlib
 import io
-import re
 from pathlib import Path, PurePosixPath
 import shutil
-import subprocess
 import tarfile
 import tempfile
 
@@ -16,39 +17,16 @@ CRATES = {
     "hiqlite": "8711815c093414290a5fcbc0bf74e1e70e3d6ef37e21735000178d25cee6fcf0",
     "hiqlite-wal": "247fc29e082f38fdf25270f6a5d7148284c9710384c3bce21636608dc104fddf",
 }
+ARCHIVES = Path(__file__).resolve().parents[1] / "tests/operations/hiqlite-upstream-fixtures"
 ARCHIVE_LIMIT = 1024 * 1024
 EXPANDED_LIMIT = 8 * 1024 * 1024
 MEMBER_LIMIT = 512
 
 
-def archive_bytes(crate: str, archive_dir: Path | None) -> bytes:
+def archive_bytes(crate: str, archive_dir: Path) -> bytes:
     name = f"{crate}-0.14.0.crate"
-    if archive_dir is not None:
-        with (archive_dir / name).open("rb") as source:
-            data = source.read(ARCHIVE_LIMIT + 1)
-    else:
-        url = f"https://static.crates.io/crates/{crate}/{name}"
-        # curl races address families; urllib tries each unreachable IPv6
-        # address for its full timeout before reaching a working IPv4 address.
-        # Keep one total download deadline and every existing trust/size check.
-        version = subprocess.run(
-            ["curl", "-q", "--version"], check=True, timeout=5,
-            stdout=subprocess.PIPE, text=True,
-        ).stdout
-        match = re.match(r"curl (\d+)\.(\d+)\.(\d+)\b", version)
-        if match is None or tuple(map(int, match.groups())) < (8, 4, 0):
-            raise ValueError("curl >= 8.4.0 is required for bounded unknown-length downloads")
-        with tempfile.TemporaryDirectory(prefix="hiqlite-download-") as stage:
-            archive = Path(stage) / name
-            subprocess.run(
-                ["curl", "-q", "--fail", "--silent", "--show-error", "--location",
-                 "--proto", "=https", "--proto-redir", "=https",
-                 "--connect-timeout", "5", "--max-time", "20",
-                 "--max-filesize", str(ARCHIVE_LIMIT), "--output", str(archive), url],
-                check=True, timeout=25,
-            )
-            with archive.open("rb") as source:
-                data = source.read(ARCHIVE_LIMIT + 1)
+    with (archive_dir / name).open("rb") as source:
+        data = source.read(ARCHIVE_LIMIT + 1)
     if len(data) > ARCHIVE_LIMIT:
         raise ValueError(f"{name}: public archive exceeds its bound")
     if hashlib.sha256(data).hexdigest() != CRATES[crate]:
@@ -88,8 +66,8 @@ def unpack(crate: str, data: bytes, root: Path) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path)
-    parser.add_argument("--archive-dir", type=Path,
-                        help="reuse public registry archives without network access")
+    parser.add_argument("--archive-dir", type=Path, default=ARCHIVES,
+                        help="directory holding the public registry archives (default: the committed ones)")
     args = parser.parse_args()
     destination = args.destination.absolute()
     if destination.exists():

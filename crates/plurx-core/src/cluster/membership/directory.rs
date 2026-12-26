@@ -3,13 +3,15 @@
 //!
 //! [`RosterSnapshot`] is one local statement — the union of what
 //! `activity_peers`, `media_peers` and `operations_peers` each read, without
-//! their `LIMIT` — paired with the applied Raft membership it was read under.
+//! their `LIMIT`, and each node's client origin — paired with the applied
+//! Raft membership it was read under.
 //! Each purpose's eligibility is a pure function over it
 //! ([`RosterSnapshot::voters`], [`RosterSnapshot::media_workers`],
 //! [`RosterSnapshot::operations`], [`RosterSnapshot::voter_count`],
 //! [`RosterSnapshot::local_is_voter`]) that reproduces its producer's rule
-//! exactly, caps included. Reachability and progress freshness take the
-//! clock as an argument, so a cached snapshot still ages.
+//! exactly, caps included. [`RosterSnapshot::client_ingress`] replaces no
+//! producer. Reachability and progress freshness take the clock as an
+//! argument, so a cached snapshot still ages.
 //!
 //! [`MembershipManager::roster_snapshot`] stamps a read with the rule
 //! `AppliedView` uses, against the node's applied mark (the handle the
@@ -28,13 +30,16 @@
 
 use super::*;
 
+const ROSTER_TABLE_COUNT: usize = 5;
+
 /// The tables the roster reads. When each has a slot in the applied mark the
-/// stamp tracks them table by table. Production registers all four; an
+/// stamp tracks them table by table. Production registers them all; an
 /// older or custom mark missing a slot falls back to the applied index,
 /// which moves on every applied entry.
-pub const ROSTER_TABLES: [&str; 4] = [
+pub const ROSTER_TABLES: [&str; ROSTER_TABLE_COUNT] = [
     "cluster_nodes",
     "cluster_node_http",
+    "cluster_node_client_origin",
     "cluster_node_removals",
     "cluster_node_progress",
 ];
@@ -44,11 +49,12 @@ pub const ROSTER_TABLES: [&str; 4] = [
 /// and `operations_peers` share; their `LIMIT` and membership filters are
 /// applied by the purpose functions below.
 const ROSTER_SQL: &str = "SELECT node.node_id, node.raft_id, node.last_seen_at, node.role, \
-            http.public_http_url, \
+            http.public_http_url, client.origin AS client_origin, \
             COALESCE(progress.bounded_read_ready, 0) AS bounded_read_ready, \
             progress.observed_at \
      FROM cluster_nodes node \
      LEFT JOIN cluster_node_http http ON http.node_id = node.node_id \
+     LEFT JOIN cluster_node_client_origin client ON client.node_id = node.node_id \
      LEFT JOIN cluster_node_progress progress ON progress.node_id = node.node_id \
      WHERE node.node_id != $1 AND node.removed_at IS NULL \
        AND NOT EXISTS (SELECT 1 FROM cluster_node_removals removal \
@@ -63,7 +69,7 @@ pub struct RosterStamp {
     /// Membership entry (leader term, leader node id, log index).
     membership_log: Option<(u64, u64, u64)>,
     /// One revision per [`ROSTER_TABLES`] entry, in that order.
-    revisions: [u64; 4],
+    revisions: [u64; ROSTER_TABLE_COUNT],
 }
 
 /// The applied roster of this node, as one read saw it.
@@ -85,6 +91,7 @@ pub struct TestRosterRow {
     pub last_seen_at: i64,
     pub role: Option<String>,
     pub http_base: Option<String>,
+    pub client_origin: Option<String>,
     pub bounded_read_ready: bool,
     pub observed_at: Option<i64>,
 }
@@ -138,6 +145,7 @@ impl RosterSnapshot {
                     raft_id: row.raft_id,
                     last_seen_at: row.last_seen_at,
                     http_base: row.http_base,
+                    client_origin: row.client_origin,
                     bounded_read_ready: row.bounded_read_ready,
                     observed_at: row.observed_at,
                 })
@@ -241,6 +249,26 @@ impl RosterSnapshot {
         rows.into_iter().map(|row| peer(now, row)).collect()
     }
 
+    /// Where a household client can go instead of this node: the other
+    /// committed voters heard from recently that publish a client origin, in
+    /// Raft id order. Each peer's `http_base` is that client origin, not the
+    /// endpoint other nodes use.
+    #[must_use]
+    pub fn client_ingress(&self, now: i64) -> Vec<ActivityPeer> {
+        self.rows
+            .iter()
+            .filter(|row| {
+                self.voters.contains(&row.raft_id)
+                    && row.client_origin.is_some()
+                    && row.last_seen_at >= reachable_after(now)
+            })
+            .map(|row| ActivityPeer {
+                http_base: row.client_origin.clone(),
+                ..peer(now, row)
+            })
+            .collect()
+    }
+
     /// Every other committed member, stale or not (`operations_peers`). A
     /// roster beyond the bounded operations limit fails closed.
     pub fn operations(&self, now: i64) -> Result<Vec<ActivityPeer>, MembershipError> {
@@ -339,13 +367,13 @@ struct DirectoryReads {
     uncached: AtomicU64,
 }
 
-/// The applied mark and the roster tables' four slots, resolved once.
+/// The applied mark and the roster tables' slots, resolved once.
 #[derive(Clone)]
 struct RosterMark {
     handle: hiqlite::AppliedMarkHandle,
     /// `None` when any roster table has no slot: the stamp then uses the
     /// applied index — coarser (any applied entry ends a hit), never stale.
-    slots: Option<[hiqlite::AppliedSlot; 4]>,
+    slots: Option<[hiqlite::AppliedSlot; ROSTER_TABLE_COUNT]>,
 }
 
 impl RosterMark {
@@ -358,12 +386,12 @@ impl RosterMark {
         Some(Self { handle, slots })
     }
 
-    /// The four revisions a stamp compares: one per roster table, or the
+    /// The revisions a stamp compares: one per roster table, or the
     /// applied index in each place when the tables have no slots.
-    fn revisions(&self) -> [u64; 4] {
+    fn revisions(&self) -> [u64; ROSTER_TABLE_COUNT] {
         match self.slots {
             Some(slots) => slots.map(|slot| self.handle.revision(slot)),
-            None => [self.handle.applied_index(); 4],
+            None => [self.handle.applied_index(); ROSTER_TABLE_COUNT],
         }
     }
 

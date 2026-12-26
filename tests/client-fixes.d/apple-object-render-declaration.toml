@@ -1,0 +1,11 @@
+# The tvOS build declares a 7.1.4 integer-PCM sink with object_render_layouts
+# so the server's live object render of TrueHD Atmos reaches a 12+ channel
+# route (Bedroom Apple TV receipt, effort E-292F8E56AD), and names it
+# "7.1.4 PCM (object render)", never Dolby Atmos.
+[[fixes]]
+id = "apple.object-render-declaration"
+commits = ["94b10613e42003529b29196b78ce8cef2f10ace0"]
+source = "clients/apple/Sources/Caps.swift"
+source_anchor = "decodeMaxChannels: 16, objectRenderLayouts: [\"7.1.4\"]"
+test = "clients/apple/Tests/AppleClientTests.swift"
+test_anchor = "testAudioSinkClaimFollowsTheRouteAndNeverClaimsPassthrough"

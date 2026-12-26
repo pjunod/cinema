@@ -1,0 +1,458 @@
+package tv.plurx.app.ui
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.wrapContentWidth
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.MenuBook
+import androidx.compose.material.icons.filled.Movie
+import androidx.compose.material.icons.filled.MusicNote
+import androidx.compose.material.icons.filled.Tv
+import androidx.compose.material.icons.filled.VideoLibrary
+import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.launch
+import tv.plurx.app.data.Item
+import tv.plurx.app.data.Library
+import tv.plurx.app.remote.RemoteOrder
+import tv.plurx.app.remote.RemoteOutcome
+import tv.plurx.app.remote.remoteAction
+import tv.plurx.app.ui.components.MediaRow
+import tv.plurx.app.ui.components.NetworkImage
+import tv.plurx.app.ui.components.RequestInitialFocus
+import tv.plurx.app.ui.components.imageUrl
+import tv.plurx.app.ui.components.safeDisplayInsets
+import tv.plurx.app.ui.components.tvFocusRing
+import tv.plurx.app.ui.theme.Accent
+import tv.plurx.app.ui.theme.Muted
+import tv.plurx.app.ui.theme.Outline
+import tv.plurx.app.ui.theme.SurfaceHi
+import java.text.NumberFormat
+import java.util.Locale
+
+/** How many of the latest items the home load asks for per library. */
+internal const val LIBRARY_PREVIEW_LIMIT = 24
+
+private const val WEEK_SECONDS = 7L * 24 * 60 * 60
+
+private fun counted(count: Int, noun: String, plural: String, locale: Locale): String =
+    NumberFormat.getIntegerInstance(locale).format(count) + " " + if (count == 1) noun else plural
+
+internal fun libraryCountLine(kind: String, total: Int, locale: Locale = Locale.getDefault()): String = when (kind) {
+    "movie", "movies" -> counted(total, "movie", "movies", locale)
+    "show", "shows" -> counted(total, "show", "shows", locale)
+    else -> counted(total, "title", "titles", locale)
+}
+
+/** Sums only the totals that have arrived, and says nothing about titles until one has. */
+internal fun librariesHeaderLine(libraries: List<Library>, totals: Map<Long, Int>, locale: Locale = Locale.getDefault()): String {
+    val count = counted(libraries.size, "library", "libraries", locale)
+    val known = libraries.mapNotNull { totals[it.id] }
+    return if (known.isEmpty()) count else count + " · " + counted(known.sum(), "title", "titles", locale)
+}
+
+/**
+ * Counted from the loaded preview. When the whole preview is from this week and
+ * the library holds more than that, the real number is unknown, so none is said.
+ */
+internal fun newThisWeekLine(items: List<Item>, total: Int?, nowSeconds: Long): String? {
+    val fresh = items.count { item -> item.added_at?.let { it >= nowSeconds - WEEK_SECONDS } == true }
+    return when {
+        fresh == 0 -> null
+        fresh >= LIBRARY_PREVIEW_LIMIT && (total == null || total > fresh) -> "New this week"
+        else -> "$fresh new this week"
+    }
+}
+
+/** The ids in a last-opened source such as "3" or "3,7". */
+internal fun lastOpenedIds(source: String?): Set<Long> =
+    source?.split(',')?.mapNotNull { it.toLongOrNull() }?.toSet().orEmpty()
+
+/** The first last-opened library still listed, else the first library. */
+internal fun defaultLibraryIndex(libraries: List<Library>, lastOpened: Set<Long>): Int =
+    libraries.indexOfFirst { it.id in lastOpened }.coerceAtLeast(0)
+
+private fun libraryIcon(kind: String): ImageVector = when (kind) {
+    "movie", "movies" -> Icons.Filled.Movie
+    "show", "shows" -> Icons.Filled.Tv
+    "music" -> Icons.Filled.MusicNote
+    "book", "books", "audiobooks" -> Icons.Filled.MenuBook
+    "home" -> Icons.Filled.Videocam
+    else -> Icons.Filled.VideoLibrary
+}
+
+private data class LibraryCardModel(
+    val library: Library,
+    val items: List<Item>,
+    val count: String?,
+    val fresh: String?,
+    val lastOpened: Boolean,
+) {
+    val phrase: String = listOfNotNull(library.name, count, fresh?.replaceFirstChar { it.lowercase() }, "last opened".takeIf { lastOpened }).joinToString(", ")
+}
+
+@Composable
+internal fun MeridianLibraries(
+    libraries: List<Library>,
+    notice: String?,
+    onLibrary: (Library) -> Unit,
+    items: Map<Long, List<Item>> = emptyMap(),
+    totals: Map<Long, Int> = emptyMap(),
+    loading: Boolean = false,
+    lastOpened: Set<Long> = emptySet(),
+    onOpenItem: (Long) -> Unit = {},
+    error: String? = null,
+) {
+    val now = System.currentTimeMillis() / 1000
+    val cards = libraries.map { library ->
+        val latest = items[library.id].orEmpty()
+        val total = totals[library.id]
+        LibraryCardModel(
+            library, latest,
+            count = total?.let { libraryCountLine(library.kind, it) },
+            fresh = newThisWeekLine(latest, total, now),
+            lastOpened = library.id in lastOpened,
+        )
+    }
+    val header: @Composable (Modifier) -> Unit = { modifier ->
+        Column(modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text("Libraries", style = MaterialTheme.typography.headlineMedium)
+            if (libraries.isNotEmpty()) Text(librariesHeaderLine(libraries, totals), color = Muted, style = MaterialTheme.typography.bodyMedium)
+            notice?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
+        }
+    }
+    val formFactor = currentFormFactor()
+    val television = formFactor == FormFactor.Television
+    // The shell pads for its own chrome; the status bar and cutouts are the screen's.
+    val screen = Modifier.fillMaxSize().then(
+        if (television) Modifier
+        else Modifier.windowInsetsPadding(safeDisplayInsets().only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)).navigationBarsPadding(),
+    )
+    val side = if (television) mediaRowSide(formFactor, LocalShellStartInset.current) else formFactor.horizontalPadding()
+    when {
+        cards.isEmpty() -> Column(screen.padding(horizontal = side, vertical = 16.dp)) {
+            header(Modifier)
+            if (loading) LibrarySkeletons(formFactor) else LibrariesEmpty(error)
+        }
+        television -> TvLibraries(cards, header, onLibrary, onOpenItem, lastOpened)
+        else -> {
+            RemoteOrder(cards.map { "libraries:${it.library.id}" })
+            LazyVerticalGrid(
+                columns = if (formFactor == FormFactor.Compact) GridCells.Fixed(1) else GridCells.Adaptive(360.dp),
+                state = rememberLazyGridState(),
+                modifier = screen,
+                contentPadding = PaddingValues(start = side, end = side, top = 16.dp, bottom = 24.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                item(span = { GridItemSpan(maxLineSpan) }) { header(Modifier) }
+                items(cards, key = { it.library.id }) { card -> LibraryCard(card, onLibrary) }
+            }
+        }
+    }
+}
+
+/** The one focusable, clickable surface of a library; [content] is read as [LibraryCardModel.phrase]. */
+@Composable
+private fun LibraryCardSurface(card: LibraryCardModel, onLibrary: (Library) -> Unit, modifier: Modifier, content: @Composable () -> Unit) {
+    val shape = MaterialTheme.shapes.large
+    Box(
+        modifier
+            .remoteAction("libraries:${card.library.id}", card.library.name) { onLibrary(card.library); RemoteOutcome.Applied }
+            .tvFocusRing(shape)
+            .clip(shape)
+            .background(MaterialTheme.colorScheme.surface)
+            .border(1.dp, Outline, shape)
+            .clickable { onLibrary(card.library) }
+            .semantics { contentDescription = card.phrase },
+    ) {
+        Box(Modifier.clearAndSetSemantics {}) { content() }
+    }
+}
+
+@Composable
+private fun KindTile(kind: String, size: androidx.compose.ui.unit.Dp) {
+    Box(Modifier.size(size).background(SurfaceHi, MaterialTheme.shapes.small), contentAlignment = Alignment.Center) {
+        Icon(libraryIcon(kind), contentDescription = null, tint = Muted)
+    }
+}
+
+@Composable
+private fun LastOpenedMark(modifier: Modifier = Modifier) {
+    Text("Last opened", color = Accent, style = MaterialTheme.typography.labelMedium, modifier = modifier)
+}
+
+/** Artwork, or a neutral block where there is none yet. */
+@Composable
+private fun Artwork(item: Item?, landscape: Boolean, modifier: Modifier) {
+    NetworkImage(imageUrl(if (landscape) item?.backdrop ?: item?.poster else item?.poster), modifier.background(SurfaceHi))
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun LibraryCard(card: LibraryCardModel, onLibrary: (Library) -> Unit) {
+    val landscape = card.library.kind == "home"
+    LibraryCardSurface(card, onLibrary, Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+        Column(Modifier.fillMaxWidth().padding(vertical = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(
+                Modifier.padding(horizontal = 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                KindTile(card.library.kind, 40.dp)
+                Column(Modifier.weight(1f)) {
+                    // Wraps the mark under the name rather than squeezing the name.
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(card.library.name, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.alignByBaseline())
+                        if (card.lastOpened) LastOpenedMark(Modifier.alignByBaseline())
+                    }
+                    val line = listOfNotNull(card.count, card.fresh).joinToString(" · ")
+                    if (line.isNotEmpty()) Text(line, color = Muted, style = MaterialTheme.typography.bodyMedium)
+                }
+                Icon(Icons.Filled.ChevronRight, contentDescription = null, tint = Muted)
+            }
+            // Decoration that runs off the trailing edge to say there is more.
+            Box(Modifier.padding(start = 16.dp).fillMaxWidth().clipToBounds()) {
+                Row(
+                    Modifier.wrapContentWidth(Alignment.Start, unbounded = true),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    repeat(if (card.items.isEmpty()) 6 else minOf(card.items.size, 6)) { index ->
+                        Artwork(card.items.getOrNull(index), landscape, Modifier.size(if (landscape) 160.dp else 60.dp, 90.dp).clip(RoundedCornerShape(8.dp)))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/*
+ * Android TV Libraries — focus map (design reference §3, rules 1–8):
+ *
+ *   Libraries · N libraries · M titles
+ *   [ library ] [ library ] [ library ] …
+ *   Latest in <focused library>
+ *   [poster] [poster] [poster] …
+ *
+ * - Default focus: the last-opened library's card, else the first card. After
+ *   a return to this screen, the card that was focused last.
+ * - Left/Right walk the cards; the row scrolls the focused one into view.
+ * - Down from a card enters the Latest row (first poster, or the one focus
+ *   left from).
+ * - Up from a poster returns to the card the row belongs to, never a diagonal
+ *   neighbour. The row has no View all: its card opens the library.
+ * - Up from a card reaches the shell's tab pill.
+ * - Select opens; focus alone only changes which library the Latest row shows.
+ * - Back is never consumed here: it goes to the NavHost.
+ */
+@Composable
+private fun TvLibraries(
+    cards: List<LibraryCardModel>,
+    header: @Composable (Modifier) -> Unit,
+    onLibrary: (Library) -> Unit,
+    onOpenItem: (Long) -> Unit,
+    lastOpened: Set<Long>,
+) {
+    val side = mediaRowSide(FormFactor.Television, LocalShellStartInset.current)
+    val libraries = cards.map { it.library }
+    val start = defaultLibraryIndex(libraries, lastOpened)
+    var focusedId by rememberSaveable { mutableStateOf<Long?>(null) }
+    val shownIndex = libraries.indexOfFirst { it.id == focusedId }.takeIf { it >= 0 } ?: start
+    val shown = cards[shownIndex]
+    val ids = libraries.map { it.id }
+    val cardFocus = remember(ids) { ids.associateWith { FocusRequester() } }
+    val latestFocus = remember { FocusRequester() }
+    val rowState = rememberLazyListState(initialFirstVisibleItemIndex = shownIndex)
+    val vertical = rememberScrollState()
+    val scope = rememberCoroutineScope()
+    // Whether focus was last in the shelf, so a return from a title goes back there.
+    var inShelf by rememberSaveable { mutableStateOf(false) }
+    // The library whose shelf is attached: Down must not aim at one still being composed.
+    var shelfOf by remember { mutableStateOf<Long?>(null) }
+    var arrived by remember { mutableStateOf(false) }
+    val returning = focusedId != null
+    RequestInitialFocus(
+        if (inShelf && shelfOf == shown.library.id) latestFocus else cardFocus.getValue(shown.library.id),
+        enabled = !arrived && (!inShelf || shown.items.isEmpty() || shelfOf == shown.library.id),
+        // The second request is for the first arrival; on a return it would undo a press.
+        reinforce = !returning,
+        onFocusRequested = { arrived = true },
+    )
+    RemoteOrder(
+        cards.map { "libraries:${it.library.id}" } +
+            shown.items.map { "row:libraries-latest:item:${it.id}" },
+    ) { key ->
+        val index = ids.indexOfFirst { "libraries:$it" == key }
+        if (index >= 0) scope.launch { rowState.scrollToItem(index) }
+    }
+
+    Column(Modifier.fillMaxSize().verticalScroll(vertical).padding(bottom = 24.dp)) {
+        header(Modifier.padding(horizontal = side))
+        LazyRow(
+            state = rowState,
+            // Room for the focused card's growth and ring, and no more: the shelf below has to fit too.
+            contentPadding = PaddingValues(horizontal = side, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            itemsIndexed(cards, key = { _, card -> card.library.id }) { _, card ->
+                val id = card.library.id
+                LibraryCardSurface(
+                    card, onLibrary,
+                    Modifier
+                        .width(240.dp)
+                        .focusRequester(cardFocus.getValue(id))
+                        .focusProperties { if (shelfOf == id) down = latestFocus }
+                        .onFocusChanged {
+                            if (it.hasFocus) {
+                                focusedId = id
+                                inShelf = false
+                                // Coming back up from the posters brings the header back too.
+                                scope.launch { vertical.animateScrollTo(0) }
+                            }
+                        },
+                ) { TvCardContent(card) }
+            }
+        }
+        val title = "Latest in ${shown.library.name}"
+        if (shown.items.isEmpty()) {
+            Column(Modifier.padding(horizontal = side, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(title, style = MaterialTheme.typography.titleMedium)
+                Text("Nothing loaded for ${shown.library.name} yet.", color = Muted, style = MaterialTheme.typography.bodyMedium)
+            }
+        } else {
+            val landscape = shown.library.kind == "home"
+            // A new library starts its shelf at the beginning.
+            androidx.compose.runtime.key(shown.library.id) {
+                androidx.compose.runtime.DisposableEffect(Unit) {
+                    shelfOf = shown.library.id
+                    onDispose { shelfOf = null }
+                }
+                Box(Modifier.onFocusChanged { if (it.hasFocus) inShelf = true }) { MediaRow(
+                    title = title,
+                    items = shown.items,
+                    // Eight and a cut-off ninth, with the captions clear of the bottom safe area.
+                    posterWidth = if (landscape) 140.dp else 88.dp,
+                    landscape = landscape,
+                    rowFocusRequester = latestFocus,
+                    previousRowFocusRequester = cardFocus.getValue(shown.library.id),
+                    remoteKey = "libraries-latest",
+                    onOpen = { onOpenItem(it.id) },
+                ) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TvCardContent(card: LibraryCardModel) {
+    val landscape = card.library.kind == "home"
+    Row(Modifier.fillMaxWidth().heightIn(min = 135.dp).padding(12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            KindTile(card.library.kind, 32.dp)
+            Text(card.library.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            card.count?.let { Text(it, color = Muted, style = MaterialTheme.typography.labelMedium) }
+            card.fresh?.let { Text(it, color = Muted, style = MaterialTheme.typography.labelMedium) }
+            if (card.lastOpened) LastOpenedMark()
+        }
+        // Three overlapping posters, the newest in front.
+        Box(Modifier.align(Alignment.CenterVertically).size(88.dp, 84.dp)) {
+            (2 downTo 0).forEach { index ->
+                Artwork(
+                    card.items.getOrNull(index), landscape,
+                    Modifier
+                        .offset(x = (index * 18).dp, y = (index * 6).dp)
+                        .size(48.dp, 72.dp)
+                        .clip(MaterialTheme.shapes.small)
+                        .border(1.dp, Outline, MaterialTheme.shapes.small),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun LibrarySkeletons(formFactor: FormFactor) {
+    val block = @Composable { modifier: Modifier -> Box(modifier.background(SurfaceHi, MaterialTheme.shapes.large)) }
+    if (formFactor == FormFactor.Television) {
+        Row(Modifier.padding(vertical = 12.dp), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+            repeat(3) { block(Modifier.size(240.dp, 135.dp)) }
+        }
+    } else {
+        Column(Modifier.padding(vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            repeat(3) { block(Modifier.fillMaxWidth().height(170.dp)) }
+        }
+    }
+}
+
+@Composable
+private fun LibrariesEmpty(error: String?) {
+    Column(
+        Modifier.fillMaxSize(),
+        verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        // A load that failed says so: it is not an account without libraries.
+        Text(if (error == null) "No libraries available for this account." else "Libraries could not be loaded.", style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
+        Text(
+            error ?: "Ask the server's owner to share a library with you, or add one in the web app.",
+            color = Muted, style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center,
+        )
+    }
+}
