@@ -3123,11 +3123,14 @@ pub trait FragmentCompatibility: Sync {
     ) -> Result<bool, StoreError>;
 }
 
+/// Whether this node can make the build. One it cannot answer for is not one
+/// it can make now: the error is about that file's facts, and must not end the
+/// pass for every build behind it.
 async fn fragment_candidate_compatible(
     store: &dyn Store,
     payload: &plurx_core::store::background_jobs::JobPayload,
     worker: &impl FragmentCompatibility,
-) -> Result<bool, StoreError> {
+) -> bool {
     use plurx_core::store::background_jobs::JobPayload;
     let JobPayload::FragmentIndexBuild {
         file_id,
@@ -3137,17 +3140,24 @@ async fn fragment_candidate_compatible(
         ..
     } = payload
     else {
-        return Ok(true); // Hydration consumes verified bytes, not this encoder.
+        return true; // Hydration consumes verified bytes, not this encoder.
     };
-    let Some(file) = store.get_file(*file_id).await? else {
-        return Ok(true);
+    let supported = match store.get_file(*file_id).await {
+        // Let the claimed handler settle missing or globally stale input.
+        Ok(None) => Ok(true),
+        Ok(Some(file)) if file.size != *source_size || file.mtime != *source_mtime => Ok(true),
+        Ok(Some(file)) => {
+            worker
+                .supports_pipeline(store, &file, pipeline_digest)
+                .await
+        }
+        Err(error) => Err(error),
     };
-    if file.size != *source_size || file.mtime != *source_mtime {
-        return Ok(true); // Let the claimed handler settle globally stale input.
-    }
-    worker
-        .supports_pipeline(store, &file, pipeline_digest)
-        .await
+    supported.unwrap_or_else(|error| {
+        tracing::debug!(target: "plurxd::background_jobs", file_id, %error,
+            "could not tell whether this node can make a build");
+        false
+    })
 }
 
 /// Reserve this node's actual indexing capacity before acquiring a durable lease.
@@ -3202,7 +3212,7 @@ pub async fn claim_fragment(
             let Ok(payload) = candidate.supported_payload() else {
                 continue;
             };
-            if !fragment_candidate_compatible(store.as_ref(), &payload, worker).await? {
+            if !fragment_candidate_compatible(store.as_ref(), &payload, worker).await {
                 continue;
             }
             let (key, kind, artifact) = match &payload {
@@ -3318,7 +3328,7 @@ async fn want_fragment_reader(
             continue;
         };
         if matches!(&payload, JobPayload::FragmentIndexBuild { cache_key, .. } if !excluded.contains(cache_key))
-            && fragment_candidate_compatible(store, &payload, worker).await?
+            && fragment_candidate_compatible(store, &payload, worker).await
         {
             asked.insert(wait.key.clone(), wait.job.id.clone());
         }
@@ -3406,7 +3416,7 @@ pub async fn fragment_siblings(
                     .iter()
                     .any(|(job, _)| job.pipeline_sha256 == *pipeline_digest)
                 || excluded.contains(cache_key)
-                || !fragment_candidate_compatible(store.as_ref(), &payload, worker).await?
+                || !fragment_candidate_compatible(store.as_ref(), &payload, worker).await
             {
                 continue;
             }
@@ -4122,7 +4132,8 @@ pub(crate) mod tests {
     use plurx_core::store::background_jobs::{CancelJob, JobKind, JobPayload, JobState};
     use plurx_core::store::SqliteStore;
 
-    /// Builds only recipes that are not `dead`, and counts what it is asked.
+    /// Builds only recipes that are not `dead`, cannot tell for one that is
+    /// `eeee`, and counts what it is asked.
     struct LiveRecipes(std::sync::atomic::AtomicUsize);
 
     impl FragmentCompatibility for LiveRecipes {
@@ -4133,6 +4144,9 @@ pub(crate) mod tests {
             pipeline_digest: &str,
         ) -> Result<bool, StoreError> {
             self.0.fetch_add(1, Ordering::Relaxed);
+            if pipeline_digest.starts_with("eeee") {
+                return Err(StoreError::Task("unreadable recipe facts".into()));
+            }
             Ok(!pipeline_digest.starts_with("dead"))
         }
     }
@@ -4228,8 +4242,10 @@ pub(crate) mod tests {
                 .expect("claim"),
             ClaimOutcome::Claimed { .. }
         ));
+        // One of them fails the check itself, on every pass.
         for n in 1..=DEAD {
-            build(n, now - 5_000, "dead").await.expect("dead build");
+            let digest = if n == 1 { "eeee" } else { "dead" };
+            build(n, now - 5_000, digest).await.expect("dead build");
         }
 
         let (worker, search) = (LiveRecipes(Default::default()), ReaderSearch::default());
