@@ -650,6 +650,8 @@ fn every_production_descriptor_install_uses_the_single_builder() {
         held_producer_hook.clone(),
         crates.join("plurxd-media-core/src/subtitle_ride_along.rs"),
         crates.join("plurxd-media-core/src/subtitle_translation/runtime.rs"),
+        // The GPU speech child's core limit.
+        crates.join("plurxd-media-core/src/subtitle_models/recognizer_child.rs"),
     ];
     let mut violations = Vec::new();
     let mut builder_seen = false;

@@ -188,6 +188,7 @@ async fn execute(
                         fence: 0,
                         verified_at_ms: 0,
                     },
+                    Vec::new(),
                 )
                 .await
         }
@@ -694,6 +695,120 @@ pub(crate) fn safe_reason(message: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A speech attempt on a GPU engine counts against the node's hardware
+    /// sessions; with none free it is refused at once, not queued.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn a_gpu_speech_attempt_takes_a_hardware_session_and_never_waits_for_one() {
+        use crate::fragment_admission::SubtitleCapacity;
+        use plurx_core::transcode::{EncoderCaps, Pipeline};
+        let store: Arc<dyn plurx_core::store::Store> =
+            Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
+        store
+            .put_setting(plurx_core::store::keys::MAX_HW_SESSIONS, "1")
+            .await
+            .expect("one hardware session");
+        let work = crate::test_tempdir().expect("work");
+        let manager = crate::transcode::TranscodeManager::new(
+            Arc::clone(&store),
+            work.path().to_path_buf(),
+            EncoderCaps::default(),
+            Pipeline::Cpu,
+        );
+        let admission = SubtitleCapacity::admit_speech(&manager)
+            .await
+            .expect("speech admission");
+        let other_user = manager
+            .admissions()
+            .try_admit_bundle(
+                1,
+                8,
+                &crate::admission::TranscodeResourceEstimate {
+                    hardware_slot: true,
+                    cpu_threads: 0,
+                    decoder_threads: None,
+                },
+                crate::admission::Priority::Speculative,
+            )
+            .expect("the session in use");
+        assert_eq!(
+            SubtitleCapacity::claim_speech_gpu(&manager, &admission).await,
+            Err("hardware_session_unavailable")
+        );
+        drop(other_user);
+        for _ in 0..2 {
+            assert_eq!(
+                SubtitleCapacity::claim_speech_gpu(&manager, &admission).await,
+                Ok(()),
+                "one session serves the whole job"
+            );
+        }
+        assert_eq!(manager.admissions().yielding_in_use(), 1);
+        store
+            .put_setting(plurx_core::store::keys::MAX_HW_SESSIONS, "0")
+            .await
+            .expect("no hardware sessions");
+        let second = SubtitleCapacity::admit_speech(&manager).await;
+        if let Some(second) = second {
+            assert_eq!(
+                SubtitleCapacity::claim_speech_gpu(&manager, &second).await,
+                Err("hardware_sessions_disabled")
+            );
+        }
+        drop(admission);
+        assert_eq!(manager.admissions().yielding_in_use(), 0);
+    }
+
+    /// Speech never costs a viewer the node's only hardware session: the node
+    /// advertises it as free, the playback request gets it, and speech stops.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn a_playback_request_takes_the_hardware_session_speech_holds() {
+        use crate::fragment_admission::SubtitleCapacity;
+        use plurx_core::transcode::{EncoderCaps, Pipeline};
+        let store: Arc<dyn plurx_core::store::Store> =
+            Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
+        store
+            .put_setting(plurx_core::store::keys::MAX_HW_SESSIONS, "1")
+            .await
+            .expect("one hardware session");
+        let work = crate::test_tempdir().expect("work");
+        let manager = crate::transcode::TranscodeManager::new(
+            Arc::clone(&store),
+            work.path().to_path_buf(),
+            EncoderCaps::default(),
+            Pipeline::Cpu,
+        );
+        let admission = SubtitleCapacity::admit_speech(&manager)
+            .await
+            .expect("speech admission");
+        SubtitleCapacity::claim_speech_gpu(&manager, &admission)
+            .await
+            .expect("an idle node");
+        assert!(manager.speech_capacity_available(&admission));
+        assert_eq!(manager.hardware_slots().await, (0, 1));
+        let playback = manager
+            .admissions()
+            .try_admit_bundle(
+                1,
+                64,
+                &crate::admission::TranscodeResourceEstimate {
+                    hardware_slot: true,
+                    cpu_threads: 1,
+                    decoder_threads: None,
+                },
+                crate::admission::Priority::Live,
+            )
+            .expect("playback gets the hardware session");
+        assert!(!manager.speech_capacity_available(&admission));
+        assert!(!manager.fragment_worker_idle(&admission));
+        assert_eq!(
+            SubtitleCapacity::claim_speech_gpu(&manager, &admission).await,
+            Err("hardware_session_unavailable")
+        );
+        drop(playback);
+    }
 
     /// A background producer holds the node's one heavy turn. The single
     /// try a background text translation makes loses to it; a translation a

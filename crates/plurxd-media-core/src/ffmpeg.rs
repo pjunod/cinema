@@ -1046,6 +1046,53 @@ pub(crate) async fn held_source_audio_packets(
     .await
 }
 
+/// [`held_source_audio_packets`] for a caller that can deliver another form:
+/// the read ends with [`HeldPacketProbeError::Timeout`] as soon as its pace
+/// shows that `expected` packets cannot arrive inside `timeout`. The child is
+/// reaped and the source input joined before this returns, as on any other
+/// exit.
+pub(crate) async fn held_source_audio_packets_in_time(
+    source: &std::fs::File,
+    stream_index: u32,
+    timeout: Duration,
+    max_stdout_bytes: usize,
+    expected: u64,
+) -> Result<Vec<u8>, HeldPacketProbeError> {
+    use plurx_core::process::bounded;
+
+    let scan = std::sync::Arc::new(crate::copy_analysis::packet_scan::PacketScan::new(
+        max_stdout_bytes,
+    ));
+    let deadline = tokio::time::Instant::now() + timeout;
+    let stop = bounded::cancellation().unwrap_or_default().child_token();
+    let printed = std::sync::Arc::clone(&scan);
+    let mut read = Box::pin(bounded::cancellable(
+        stop.clone(),
+        held_source_packet_probe(
+            source,
+            HeldPacketProbeRequest {
+                stream_index,
+                start_seconds: None,
+                packet_limit: None,
+            },
+            timeout,
+            PacketProbeStdout::Folded(Box::new(move |chunk| printed.push(chunk))),
+            true,
+        ),
+    ));
+    let reason = tokio::select! {
+        biased;
+        read = &mut read => return read.and_then(|_| scan.finish()),
+        reason = scan.stopped(expected, deadline) => reason,
+    };
+    stop.cancel();
+    // It may have finished before it noticed.
+    match read.await {
+        Ok(_) => scan.finish(),
+        Err(_) => Err(reason),
+    }
+}
+
 /// A payload census authorizes copying the whole track, and the packets
 /// before a break are still contiguous. Without a source input to record a
 /// failed read, FFprobe's own report is the only sign of one.
@@ -1211,7 +1258,20 @@ async fn held_source_packet_probe(
             }
         )
     };
-    let collected = tokio::time::timeout(timeout, collect).await;
+    // Only a payload census is stopped early by its caller.
+    let stopped = plurx_core::process::bounded::cancellation().filter(|_| payload_hash);
+    let collected = tokio::select! {
+        biased;
+        collected = tokio::time::timeout(timeout, collect) => collected,
+        () = async {
+            match &stopped {
+                Some(stopped) => stopped.cancelled().await,
+                None => std::future::pending().await,
+            }
+        } => Ok(Err(HeldPacketProbeError::Interrupted(
+            "the packet probe was stopped".to_owned(),
+        ))),
+    };
     let result = match collected {
         Ok(Ok((stdout, stderr, status))) if status.success() => {
             if payload_hash {
@@ -4303,25 +4363,39 @@ pub async fn has_hevc_main10_vaapi_decode() -> bool {
         .await
 }
 
+/// The shipped clip as a held file the decoder inherits. On Linux, the only
+/// platform with VA-API, it lives in memory: the shipped unit's system
+/// temporary directory is read-only, and a 16 KiB clip needs no directory.
+async fn hevc_main10_probe_clip() -> std::io::Result<std::fs::File> {
+    use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+    let mut clip = plurx_core::fs_secure::anonymous_memory_file()?;
+    clip.write_all(HEVC_MAIN10_PROBE_CLIP).await?;
+    // `write_all` returns before the write lands; `flush` reports its failure.
+    clip.flush().await?;
+    clip.rewind().await?;
+    Ok(clip.into_std().await)
+}
+
 async fn probe_hevc_main10_vaapi_decode() -> bool {
     let device = plurx_core::transcode::vaapi_device();
     if !std::path::Path::new(&device).exists() {
         return false;
     }
-    let Ok(scratch) = tempfile::tempdir() else {
-        return false;
+    let clip = match hevc_main10_probe_clip().await {
+        Ok(clip) => clip,
+        Err(error) => {
+            tracing::warn!(%error, "the HEVC Main10 VA-API decode probe has no clip");
+            return false;
+        }
     };
-    let clip = scratch.path().join("main10.mkv");
-    if tokio::fs::write(&clip, HEVC_MAIN10_PROBE_CLIP)
-        .await
-        .is_err()
-    {
-        return false;
-    }
     let mut decode = tokio::process::Command::new(ffmpeg_bin());
     decode
-        .args(hevc_main10_decode_probe_args(&device, &clip))
+        .args(hevc_main10_decode_probe_args(
+            &device,
+            std::path::Path::new("/dev/fd/3"),
+        ))
         .kill_on_drop(true);
+    inherit_file_descriptors(&mut decode, &[(&clip, 3)]);
     tokio::time::timeout(
         HEVC_MAIN10_PROBE_DEADLINE,
         crate::process_control::status_job_owned(

@@ -1886,6 +1886,18 @@ mod tests {
             // v175 adds the history sweep's version 3 rules; the source-tail
             // rewind restores the version-2 trigger and marker.
             "INSERT INTO analysis_history_sweep_schema (singleton, version) VALUES (1, 3)",
+            // v176 adds the device sign-in requests. The shared history sweep
+            // v3 rewind drops them first.
+            "CREATE TABLE IF NOT EXISTS device_sign_ins_schema",
+            // v177 adds the nearby-prompt opt-ins. The shared device sign-in
+            // rewind drops them first.
+            "CREATE TABLE IF NOT EXISTS device_sign_in_nearby",
+            // v178 adds the empty speech engine receipt tables; the
+            // source-tail rewind drops them first.
+            "CREATE TABLE subtitle_engine_receipts",
+            // v179 adds the reader turn tables and their charge triggers. The
+            // shared history sweep v3 rewind drops them before those three.
+            "CREATE TABLE reader_turn_wants",
         ];
 
         assert!(

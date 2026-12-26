@@ -17,6 +17,11 @@
       "state_line": null, "waiting_line": null, "pause": null,
       "up_next": {"next": {"season": 1, "episode": 1, "playable": true}, "state": "ready", "line": "Up next", "reason": null, "can_skip": false}
     },
+    "show-declined": {
+      "role": "no_plan", "join_kind": "ask", "member_state": null, "can_end": false, "can_skip": false,
+      "state_line": "This binge was declined", "waiting_line": "Reason: No room until January", "pause": null,
+      "up_next": {"next": {"season": 1, "episode": 1, "playable": true}, "state": "ready", "line": "Up next", "reason": null, "can_skip": false}
+    },
     "show-member-active": {
       "role": "member", "join_kind": "ask", "member_state": "active", "can_end": false, "can_skip": true,
       "state_line": "Binging · keeping 3 episodes ready", "waiting_line": null,

@@ -15,6 +15,7 @@ mod cache;
 mod classification;
 mod coordination;
 mod curation;
+mod device_sign_ins;
 mod dv_conversion;
 mod dvr;
 mod file_grants;
@@ -258,10 +259,20 @@ const _: () = assert!(migration_is(
     WAITER_CONSUMER_INDEX_VERSION,
     super::background_job_waiter_indexes::CONSUMER_INDEX
 ));
+/// Steps that delete stored rows and rely on `ON DELETE CASCADE` for the rows
+/// that reference them. They run with foreign keys on, as the replicated store
+/// always does; with them off the delete would orphan those rows and the
+/// step's integrity check would refuse it. None of them rebuilds a table that
+/// another table references.
+const CASCADING_VERSIONS: [i64; 2] = [HISTORY_SWEEP_V2_VERSION, HISTORY_SWEEP_V3_VERSION];
 const MAINTENANCE_INDEXES_VERSION: i64 = 168;
 const _: () = assert!(migration_is(
     MAINTENANCE_INDEXES_VERSION,
     super::background_job_maintenance_indexes::SCHEMA
+));
+const _: () = assert!(migration_is(
+    super::reader_turns::SQLITE_INTRODUCED_SCHEMA,
+    super::reader_turns::SCHEMA
 ));
 const _: () = assert!(migration_is(
     JOB_RESOURCES_VERSION,
@@ -1624,6 +1635,15 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     // history for a removed node is no longer protected. After v160, which
     // recreates the version 2 sweep trigger.
     super::analysis_history_sweep::MIGRATION_V3,
+    // v176: requests to sign in a new device from a signed-in one.
+    super::device_sign_ins::SCHEMA,
+    // v177: which of those requests nearby signed-in devices are offered.
+    super::device_sign_ins::NEARBY_SCHEMA,
+    // v178: additive per-engine speech model receipts (GPU proof and the
+    // measured cold window time). The model receipt table is unchanged.
+    super::subtitle_engine_receipts_schema::SCHEMA,
+    // v179: kinds of background work take turns at a full disk's readers.
+    super::reader_turns::SCHEMA,
 ];
 
 /// Highest SQLite schema version this binary can read and migrate.
@@ -2451,8 +2471,8 @@ impl SqliteStore {
                 "Activity later-run indexes are missing".into(),
             ));
         }
-        // Foreign keys are OFF for the step (see the caller), so integrity is
-        // checked here, before the step can commit.
+        // Foreign keys are OFF for most steps (see `run_migration_step`), so
+        // integrity is checked here, before the step can commit.
         let dangling: i64 =
             tx.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
                 row.get(0)
@@ -2468,14 +2488,33 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Run one step under the foreign-key setting it needs, and leave
+    /// enforcement on whether or not the step succeeds.
+    ///
+    /// A table rebuild (v6) has to DROP a table its children reference, so a
+    /// step runs with foreign keys off unless it is one of
+    /// [`CASCADING_VERSIONS`]. `PRAGMA foreign_keys` is a no-op *inside* a
+    /// transaction — which is where the step itself runs — so the toggle has
+    /// to happen out here. Either way `apply_migration_step` checks the whole
+    /// database before the step can commit.
+    fn run_migration_step(
+        conn: &Connection,
+        version: i64,
+        sql: &str,
+        already_applied: bool,
+    ) -> Result<(), StoreError> {
+        let enforced = CASCADING_VERSIONS.contains(&version);
+        conn.pragma_update(None, "foreign_keys", if enforced { "ON" } else { "OFF" })?;
+        let applied = Self::apply_migration_step(conn, version, sql, already_applied);
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        applied
+    }
+
     /// A fresh in-memory database migrated through `version`.
     pub(crate) fn open_migrated_through(version: usize) -> Result<Connection, StoreError> {
         let conn = Connection::open_in_memory()?;
         for (index, sql) in MIGRATIONS.iter().enumerate().take(version) {
-            conn.pragma_update(None, "foreign_keys", "OFF")?;
-            let applied = Self::apply_migration_step(&conn, index as i64 + 1, sql, false);
-            conn.pragma_update(None, "foreign_keys", "ON")?;
-            applied?;
+            Self::run_migration_step(&conn, index as i64 + 1, sql, false)?;
         }
         Ok(conn)
     }
@@ -2579,13 +2618,6 @@ impl SqliteStore {
         };
         for (index, sql) in MIGRATIONS.iter().enumerate().skip(current as usize) {
             let version = index as i64 + 1;
-            // Foreign keys are off for the duration of a migration. A table
-            // rebuild (v6) has to DROP a table its children reference, and
-            // `PRAGMA foreign_keys` is a no-op *inside* a transaction — which
-            // is where the migration itself runs — so the toggle has to happen
-            // out here. Integrity is re-checked below instead of enforced
-            // statement by statement.
-            conn.pragma_update(None, "foreign_keys", "OFF")?;
             // The DDL, the integrity check and the `user_version` bump commit
             // as one transaction. `PRAGMA user_version` writes the database
             // header through the pager, so it rolls back with the DDL when it
@@ -2610,9 +2642,7 @@ impl SqliteStore {
                     && super::subtitle_translation_schema::retarget_already_applied(conn)?)
                 || (version == 119
                     && super::subtitle_translation_schema::continuity_already_applied(conn)?);
-            let applied = Self::apply_migration_step(conn, version, sql, already_applied);
-            conn.pragma_update(None, "foreign_keys", "ON")?;
-            applied?;
+            Self::run_migration_step(conn, version, sql, already_applied)?;
             tracing::info!(version, "applied schema migration");
         }
 
@@ -2642,7 +2672,9 @@ impl SqliteStore {
         super::dv_title_jobs_schema::verify_sqlite(conn)?;
         super::subtitle_text_translation_schema::verify_sqlite(conn)?;
         super::shared_caption_schema::verify_sqlite(conn)?;
+        super::subtitle_engine_receipts_schema::verify_sqlite(conn)?;
         super::playback_handoffs::verify_sqlite(conn)?;
+        super::device_sign_ins::verify_sqlite(conn)?;
         super::access_tokens::verify_sqlite(conn)?;
         super::apply_indexes::verify_sqlite(conn)?;
         super::analysis_history_sweep::verify_sqlite(conn)?;
@@ -2654,6 +2686,7 @@ impl SqliteStore {
         super::dv_m7_attempts::verify_sqlite(conn)?;
         super::dv_m7_outcomes::verify_sqlite(conn)?;
         super::dv_active_area::verify_sqlite(conn)?;
+        super::reader_turns::verify_sqlite(conn)?;
         if !Self::native_authority_schema_exists(conn)? {
             return Err(StoreError::Migration(
                 "missing native storage identity schema".into(),
