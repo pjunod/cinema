@@ -3398,6 +3398,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-http/src/sharing.rs" = 6
 "crates/plurxd-http/src/sharing_host.rs" = 1
 "crates/plurxd-http/src/sharing_network.rs" = 1
+"crates/plurxd-http/src/sharing_network/record_tests.rs" = 1
 "crates/plurxd-http/src/startup_tests.rs" = 24
 "crates/plurxd-http/src/subtitle_downloads.rs" = 1
 "crates/plurxd-http/src/subtitles/cluster_consumer_tests.rs" = 2
@@ -5562,7 +5563,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/sharing_connection_custody/daemon_tests.rs" = 1
 "crates/plurxd-http/src/sharing_diagnosis.rs" = 1
 "crates/plurxd-http/src/sharing_host.rs" = 4
-"crates/plurxd-http/src/sharing_network.rs" = 2
+"crates/plurxd-http/src/sharing_network.rs" = 5
+"crates/plurxd-http/src/sharing_network/record_tests.rs" = 2
 "crates/plurxd-http/src/sharing_node.rs" = 1
 "crates/plurxd-http/src/startup_tests.rs" = 32
 "crates/plurxd-http/src/state.rs" = 1
@@ -7528,6 +7530,7 @@ pattern = "(?<![:.\\w])(?:sleep|sleep_until|interval|interval_at|timeout|timeout
 # D2 start contract: the shared-start observer and its two local `timeout()`
 # factory calls are gone; the claim join loop answers `create_still_starting`.
 [module_structures.occurrences]
+"crates/plurxd-http/src/sharing_handoff.rs" = 1
 "crates/plurxd-media-core/src/vod/ready_file.rs" = 10
 "crates/plurxd-playback/src/playback_control.rs" = 1
 
@@ -8521,8 +8524,10 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-http/src/sharing.rs" = 15
 "crates/plurxd-http/src/sharing_client.rs" = 1
 "crates/plurxd-http/src/sharing_diagnosis.rs" = 1
+"crates/plurxd-http/src/sharing_handoff.rs" = 1
 "crates/plurxd-http/src/sharing_host.rs" = 9
-"crates/plurxd-http/src/sharing_network.rs" = 2
+"crates/plurxd-http/src/sharing_network.rs" = 3
+"crates/plurxd-http/src/sharing_network/record_tests.rs" = 1
 "crates/plurxd-http/src/startup_tests.rs" = 8
 "crates/plurxd-http/src/subtitle_translation/installer.rs" = 2
 "crates/plurxd-http/src/telemetry/tests.rs" = 2

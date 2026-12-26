@@ -3306,6 +3306,32 @@ impl SettingsStore for SqliteStore {
         }).await
     }
 
+    async fn settings_with_prefix(
+        &self,
+        prefix: &str,
+    ) -> Result<std::collections::BTreeMap<String, String>, StoreError> {
+        let prefix = prefix.to_owned();
+        self.with_read(move |conn| {
+            conn.prepare("SELECT key, value FROM settings WHERE key >= ?1 AND key < ?1 || char(1114111) ORDER BY key")?
+                .query_map(params![prefix], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+                .collect::<Result<_, _>>().map_err(StoreError::from)
+        })
+        .await
+    }
+
+    async fn delete_settings(&self, keys: &[&str]) -> Result<(), StoreError> {
+        crate::resource_settings::validate_legacy_keys(keys.iter().copied())?;
+        let keys = super::selected_settings_json(keys)?;
+        self.with_conn(move |conn| {
+            conn.execute(
+                "DELETE FROM settings WHERE key IN (SELECT value FROM json_each(?1))",
+                params![keys],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
     async fn local_setting_hint(&self, key: &str) -> Result<Option<String>, StoreError> {
         // One database, so this node's copy is the copy.
         self.get_setting(key).await
