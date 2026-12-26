@@ -1133,6 +1133,7 @@ paths = [
   "crates/plurxd-base/src/lib.rs",
   "tests/support/plurxd_test_tempdir.rs",
   "crates/plurxd-media-core/src/test_files.rs",
+  "crates/plurxd-media-core/src/test_isolation.rs",
   "crates/plurxd-cluster/src/lib.rs",
   "crates/plurxd-playback/src/lib.rs",
   "crates/plurxd-telemetry/src/lib.rs",
