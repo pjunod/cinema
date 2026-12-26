@@ -65,6 +65,11 @@ fn invalid_before_reservation() -> DirectSourceError {
         super::operations::PreReservationRefusal::Admission(AdmissionRefusal::InvalidBundle),
     ))
 }
+fn read_domain_closing() -> DirectSourceError {
+    DirectSourceError(OperationError::BeforeReservation(
+        super::operations::PreReservationRefusal::DirectReadDomainClosing,
+    ))
+}
 fn before_reservation_error(error: OperationError) -> DirectSourceError {
     match error {
         OperationError::BeforeReservation(_) => DirectSourceError(error),
@@ -83,6 +88,18 @@ impl DirectSourceError {
     /// reservation; their absence of a returned owner proves no nonentry.
     pub fn definitely_before_reservation(&self) -> bool {
         matches!(self.0, OperationError::BeforeReservation(_))
+    }
+
+    /// The last source of the shared read domain is retiring. Nothing was
+    /// reserved; the same request can be made again once
+    /// [`NodeResourceRuntime::direct_read_domain_open`] returns.
+    pub fn read_domain_closing(&self) -> bool {
+        matches!(
+            self.0,
+            OperationError::BeforeReservation(
+                super::operations::PreReservationRefusal::DirectReadDomainClosing
+            )
+        )
     }
 }
 impl fmt::Display for DirectSourceError {
@@ -124,6 +141,7 @@ pub struct DirectSourceRequest {
     clippy::large_enum_variant,
     reason = "This in-place pre-admission provenance value is consumed into the source plan before reservation; boxing Sharing adds a heap owner outside the current request projections."
 )]
+#[derive(Clone)]
 pub enum DirectSourceBinding {
     Sharing(SourceDispatchAssignment),
     Local {
@@ -416,6 +434,47 @@ impl Drop for DirectSourceBody {
 }
 
 impl NodeResourceRuntime {
+    /// Wait while the shared read domain is closing. The last source of a
+    /// domain closes it and then settles it in the journal, which takes a few
+    /// milliseconds; a source arriving in that window joins neither the old
+    /// domain nor a new one. A player asking for one range after another
+    /// lands there routinely.
+    ///
+    /// Another source can close the next domain before the caller prepares, so
+    /// a caller still checks [`DirectSourceError::read_domain_closing`].
+    pub async fn direct_read_domain_open(
+        &self,
+        deadline: Instant,
+    ) -> Result<(), DirectSourceError> {
+        loop {
+            let vacated = self.direct_read_domain_vacated.notified();
+            tokio::pin!(vacated);
+            // Listen before looking, or a domain that leaves in between is missed.
+            vacated.as_mut().enable();
+            let current = self
+                .direct_read_domain
+                .lock()
+                .map_err(|_| invalid_before_reservation())?
+                .clone();
+            let closing = match current {
+                Some(domain) => {
+                    domain
+                        .state
+                        .lock()
+                        .map_err(|_| invalid_before_reservation())?
+                        .closing
+                }
+                None => false,
+            };
+            if !closing {
+                return Ok(());
+            }
+            tokio::time::timeout_at(deadline.into(), vacated)
+                .await
+                .map_err(|_| read_domain_closing())?;
+        }
+    }
+
     /// Synchronous charge and durable-prepare registration precede every
     /// selected file open. The plan contains scanner facts, not invented S1.
     pub fn prepare_direct_source(
@@ -587,10 +646,15 @@ impl NodeResourceRuntime {
             .lock()
             .map_err(|_| invalid_before_reservation())?;
         let existing = domains.as_ref().cloned();
+        if existing
+            .as_ref()
+            .is_some_and(|domain| domain.state.lock().is_ok_and(|state| state.closing))
+        {
+            return Err(read_domain_closing());
+        }
         if existing.as_ref().is_some_and(|domain| {
             domain.state.lock().map_or(true, |state| {
-                state.closing
-                    || state.members.iter().all(Option::is_some)
+                state.members.iter().all(Option::is_some)
                     || state
                         .members
                         .iter()
@@ -1368,6 +1432,8 @@ impl DirectSourceRetirementTicket {
                 .is_some_and(|current| Arc::ptr_eq(current, &self.domain))
             {
                 *registry = None;
+                drop(registry);
+                self.runtime.direct_read_domain_vacated.notify_waiters();
             }
         }
         self.inner.state.lock().map_err(|_| invalid())?.settled = true;

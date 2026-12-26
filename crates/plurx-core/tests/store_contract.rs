@@ -121,6 +121,8 @@ mod channel_subject_prune;
 mod claim_selection;
 #[path = "store_contract/delegation.rs"]
 mod delegation;
+#[path = "store_contract/device_sign_ins.rs"]
+mod device_sign_ins;
 #[path = "store_contract/dv_refit_jobs.rs"]
 mod dv_refit_jobs;
 #[path = "store_contract/dv_title_jobs.rs"]
@@ -14821,7 +14823,7 @@ async fn replicated_maintenance_indexes_install_and_reopen() {
     }
 }
 
-/// A voter adds the reader turns (standalone v176) to a catalog that predates
+/// A voter adds the reader turns (standalone v178) to a catalog that predates
 /// them, reopening keeps them, and an incomplete set refuses.
 #[cfg(feature = "hiqlite-contract-tests")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -21897,6 +21899,8 @@ async fn populated_v14_sqlite_import_has_exact_three_voter_parity() {
             "delegation_clients",
             "delegation_codes",
             "delegation_grants",
+            "device_sign_in_nearby",
+            "device_sign_ins",
             "dv_active_area",
             "dv_conversions",
             "dv_recovery_guards",
