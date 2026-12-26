@@ -406,8 +406,10 @@ mod tests {
         store: &SqliteStore,
     ) -> Option<CaptureTrialProof> {
         let epoch = admissions.capture_trial_epoch()?;
+        // No test here is about this deadline running out, and a loaded CI guest
+        // has stalled the blocking read for several seconds.
         let exclusion = store
-            .local_dvr_trial_exclusion(tokio::time::Instant::now() + Duration::from_secs(1))
+            .local_dvr_trial_exclusion(tokio::time::Instant::now() + Duration::from_secs(30))
             .await
             .expect("durable capture snapshot")?;
         Some(epoch.with_exclusion(exclusion, None))

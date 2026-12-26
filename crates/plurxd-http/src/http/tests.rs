@@ -19075,7 +19075,7 @@ impl RemuxBesideTrial {
         let epoch = admissions.capture_trial_epoch().expect("idle epoch");
         let exclusion = state
             .store
-            .local_dvr_trial_exclusion(tokio::time::Instant::now() + Duration::from_secs(1))
+            .local_dvr_trial_exclusion(tokio::time::Instant::now() + Duration::from_secs(30))
             .await
             .expect("capture census")
             .expect("no capture obligations");
