@@ -144,6 +144,9 @@ struct BingeStripContent: Equatable {
 struct BingeStrip: View {
     @EnvironmentObject private var navigation: RemoteNavigationCoordinator
     @Environment(\.remoteNavigationScope) private var scope
+    #if os(tvOS)
+    @Environment(\.marqueeTV) private var marqueeTV
+    #endif
     @ObservedObject var binge: BingeShowModel
     let showTitle: String
     /// A dialog's write (or its re-read) is in flight: the strip's controls
@@ -212,7 +215,7 @@ struct BingeStrip: View {
 
     private var stripHeadline: Font {
         #if os(tvOS)
-        .system(size: 30, weight: .semibold)
+        .system(size: marqueeTV ? MarqueeTVMetrics.section : 30, weight: .semibold)
         #else
         .headline
         #endif
@@ -333,7 +336,7 @@ extension View {
         self.shelfActionButtonStyle()
         #else
         if primary {
-            self.buttonStyle(.borderedProminent).tint(Palette.accent)
+            self.buttonStyle(.borderedProminent).tint(Palette.tint)
         } else {
             self.buttonStyle(.bordered).tint(Palette.onBg)
         }

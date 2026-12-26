@@ -4746,8 +4746,9 @@ async fn reminder_tick_at(
 ///
 /// Every node runs it, so a recording still reaches the shelf when the node
 /// that captured it is gone. Nothing is indexed here: `queue_scan` offers the
-/// path to the replicated library queue, which holds one request per path and
-/// runs it once, under the library's scan fence.
+/// path to the replicated library queue, which admits one request per path in
+/// each [`RECORDINGS_SWEEP`] across the cluster and runs it under the library's
+/// scan fence.
 pub async fn dvr_library_loop<ScanFuture>(
     store: Arc<dyn Store>,
     applied: AppliedView,

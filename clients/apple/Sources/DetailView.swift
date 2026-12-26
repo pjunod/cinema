@@ -800,6 +800,8 @@ struct DetailView: View {
     @Environment(\.scenePhase) private var tvScenePhase
     /// Set once, the first time this item's detail lands. See the `.task`.
     @State private var hasClaimedTVFocus = false
+    /// Marquee: the show and season links join the focus order once focus has landed.
+    @State private var marqueeLinksTakeFocus = false
     #endif
     /// The show's binge plan, read for its show, season and episode pages.
     @StateObject private var binge = BingeShowModel()
@@ -3635,6 +3637,8 @@ extension DetailView {
             : nil
 
         MarqueeTVDetailLayout(
+            ancestors: detail.ancestors ?? [],
+            ancestorsTakeFocus: marqueeLinksTakeFocus,
             eyebrow: series ? tvSeriesEyebrow(detail) : (item.kind == "episode" ? tvPlayableEyebrow(detail) : nil),
             title: item.title,
             logo: item.logo,
@@ -3731,9 +3735,26 @@ extension DetailView {
                         tagsSection(item)
                     }
                     .frame(maxWidth: 1500, alignment: .leading)
+                } else if annotations?.ratings?.isEmpty == false {
+                    // A show, or a title with no file yet, has no media facts,
+                    // but its scores and tags are still its own.
+                    MarqueeTVInfoSection { ratingsRow } controls: { tagsSection(item) }
+                        .frame(maxWidth: 1500, alignment: .leading)
+                } else {
+                    tagsSection(item).focusSection()
                 }
             }
         )
+        .task(id: hasClaimedTVFocus) {
+            // tvOS places focus when the push finishes, after the page's own
+            // claim, and takes the topmost control: that must be Play, not the
+            // show's link. A page without Play never reports it, hence the limit.
+            guard hasClaimedTVFocus, !marqueeLinksTakeFocus else { return }
+            for _ in 0..<20 where tvFocusedAction == nil {
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            if !Task.isCancelled { marqueeLinksTakeFocus = true }
+        }
         .padding(.bottom, 60)
         .background {
             if !series, model.displayAwareAuto, tvScenePhase == .active {

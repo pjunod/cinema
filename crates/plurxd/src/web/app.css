@@ -3585,6 +3585,11 @@
 .pi-tt>.pi-line.pi-warn{color:var(--warn)}
 .pi-tt>.pi-was{color:var(--info)}
 .pi-trow.pi-plain .pi-tt b{font-weight:400}
+.pi-finding{display:flex;align-items:flex-start;gap:8px}
+.pi-finding .pi-glyph{flex:none;margin-top:.15em}
+.pi-finding p{margin:0;min-width:0}
+.pi-finding strong{font-weight:600}
+.pi-finding p>span{display:block;margin-top:4px;color:var(--muted)}
 .pi-trow .pi-chev{width:16px;height:16px;color:var(--muted)}
 .pi-grp{display:flex;flex-direction:column;min-width:0}
 .pi-grp>.pi-eyebrow{padding-bottom:8px}
@@ -4230,7 +4235,6 @@ button.sx-danger{background:var(--bad);color:var(--bg)}
 .sharing-log{border-top:1px solid var(--line);margin-top:24px;padding-top:8px}.sharing-log-entries{list-style:none;padding:0;margin:12px 0;max-height:420px;overflow:auto;font-size:13px}.sharing-log-entries li{padding:4px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}.sharing-log-entries time{color:var(--muted)}.sharing-log-warn strong,.sharing-log-error strong{color:var(--bad)}
   .sharing-invitation{margin-top:20px;padding:20px;border:1px solid var(--line);border-radius:var(--radius);background:var(--panel2)}
 .sharing-qr-image{display:block;width:min(100%,360px);height:auto;background:white;image-rendering:pixelated;margin:16px 0}
-.sharing-qr-image.dense{width:min(100%,740px)}
 .sharing-invitation summary,.sharing-qr-upload{cursor:pointer;padding:12px 0;min-height:44px}
 .sharing-qr-upload{display:block}
 .sharing-qr-upload input{display:block;margin:8px 0;max-width:100%}
