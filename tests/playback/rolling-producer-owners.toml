@@ -761,6 +761,8 @@ replacement = "every new sleep requires classification; actor-managed producer v
 # settlement is then awaited). The 5100 ms wait holds mode 25 paused before the
 # native spawn past five seconds, so the window must use fresh current authority.
 # None is shipped; none certifies settlement or retries anything.
+# Its planning_inventory helper adds one 10 ms test-only sleep: it repeats the
+# nonblocking diagnostics read while the live owner task holds the book.
 # The native FEL publisher rechecks retirement and producer failure while no
 # new segment can wake it. The sleep only bounds permit cleanup discovery.
 # PR #1802 relay review adds one 25 ms poll inside the 30s retained-copy test deadline.
@@ -799,7 +801,7 @@ replacement = "every new sleep requires classification; actor-managed producer v
 "crates/plurxd-media-core/src/transcode/tests/chunk_07.rs" = 2
 "crates/plurxd-media-core/src/transcode/tests/chunk_09.rs" = 2
 "crates/plurxd-media-core/src/transcode/tests/rolling_grid_campaign.rs" = 1
-"crates/plurxd-media-core/src/transcode/tests/source_actor.rs" = 18
+"crates/plurxd-media-core/src/transcode/tests/source_actor.rs" = 19
 "crates/plurxd-media-core/src/transcode/tests/source_fixed_native.rs" = 1
 
 [[symbols]]
@@ -3525,7 +3527,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-media-core/src/transcode/response.rs" = 1
 "crates/plurxd-media-core/src/transcode/rolling/retention.rs" = 1
 "crates/plurxd-media-core/src/transcode/rolling/retirement.rs" = 8
-"crates/plurxd-media-core/src/transcode/rolling/session.rs" = 1
+"crates/plurxd-media-core/src/transcode/rolling/session.rs" = 2
 "crates/plurxd-media-core/src/transcode/rolling/terminal_admission.rs" = 1
 # a8a08ecc8: the watchdog test for a selected copy with an absent owner
 # builds its raw session itself to set selected_core_copy (+1 test handle).
@@ -5322,6 +5324,9 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # lane inside the run's select and the 1 s bound on opening the file.
 # construct.rs +1, the caller's bound on waiting for the heavy lane. sweep_tests.rs
 # +3, two test deadlines and a 20 ms poll. No timer task.
+# Such pictures beside the job that has the heavy lane: +2. construct.rs +1, the
+# 2 s bound of `pictures_aside` on waiting for them to leave; sweep_tests.rs +1,
+# a test deadline. No timer task.
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 8
 "crates/plurx-core/src/process/bounded/pause.rs" = 18
@@ -5426,7 +5431,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/developer.rs" = 5
 # direct_start_failure_tests.rs 7 -> 10: the owner-slot regression test bounds each release wait by
 # a 5 s timeout and polls at 5 ms, and lets the spawned reaper start (test-only, no production timer).
-"crates/plurxd-http/src/http/direct_start_failure_tests.rs" = 11
+"crates/plurxd-http/src/http/direct_start_failure_tests.rs" = 12
 # Bound the accepted-platform scheduling hint by the preparation store budget.
 "crates/plurxd-http/src/http/extract.rs" = 2
 "crates/plurxd-http/src/http/file_grants.rs" = 1
@@ -5638,7 +5643,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/producer_spawn.rs" = 3
 "crates/plurxd-media-core/src/scratch_put.rs" = 12
 "crates/plurxd-media-core/src/scrub_previews/sweep.rs" = 7
-"crates/plurxd-media-core/src/scrub_previews/sweep_tests.rs" = 7
+"crates/plurxd-media-core/src/scrub_previews/sweep_tests.rs" = 8
 "crates/plurxd-media-core/src/shared_cache.rs" = 12
 "crates/plurxd-media-core/src/sharing_connection_custody.rs" = 1
 "crates/plurxd-media-core/src/source_custody.rs" = 6
@@ -5680,7 +5685,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/transcode/local_direct.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/cache.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/candidates.rs" = 5
-"crates/plurxd-media-core/src/transcode/manager/construct.rs" = 4
+"crates/plurxd-media-core/src/transcode/manager/construct.rs" = 5
 "crates/plurxd-media-core/src/transcode/manager/control.rs" = 2
 "crates/plurxd-media-core/src/transcode/manager/create.rs" = 11
 "crates/plurxd-media-core/src/transcode/manager/describe.rs" = 2
@@ -5727,7 +5732,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/transcode/tests/chunk_07.rs" = 11
 "crates/plurxd-media-core/src/transcode/tests/chunk_09.rs" = 15
 "crates/plurxd-media-core/src/transcode/tests/rolling_grid_campaign.rs" = 1
-"crates/plurxd-media-core/src/transcode/tests/source_actor.rs" = 41
+"crates/plurxd-media-core/src/transcode/tests/source_actor.rs" = 42
 "crates/plurxd-media-core/src/transcode/tests/source_fixed_native.rs" = 7
 "crates/plurxd-media-core/src/transcoder_optimization.rs" = 2
 "crates/plurxd-media-core/src/transcoder_optimization/comparison.rs" = 2
@@ -8129,8 +8134,8 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 "crates/plurxd-http/src/http/offline.rs" = 1
 "crates/plurxd-http/src/http/shared_source_playback.rs" = 8
 "crates/plurxd-http/src/http/source_voter_fixture.rs" = 1
-"crates/plurxd-http/src/http/stream/tests.rs" = 7
-"crates/plurxd-http/src/http/tests.rs" = 10
+"crates/plurxd-http/src/http/stream/tests.rs" = 10
+"crates/plurxd-http/src/http/tests.rs" = 11
 "crates/plurxd-http/src/sharing_host.rs" = 1
 "crates/plurxd-http/src/sharing_node.rs" = 1
 "crates/plurxd-http/src/subtitle_translation/installer.rs" = 1
@@ -8158,7 +8163,7 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 # The brokered packet probe test constructs an isolated test-process command
 # and the FFprobe command that the existing bounded runner owns.
 "crates/plurxd-media-core/src/ffmpeg/output_pipe.rs" = 1
-"crates/plurxd-media-core/src/ffmpeg/tests.rs" = 16
+"crates/plurxd-media-core/src/ffmpeg/tests.rs" = 17
 "crates/plurxd-media-core/src/ffmpeg_support.rs" = 3
 "crates/plurxd-media-core/src/fontenv.rs" = 1
 "crates/plurxd-media-core/src/fontenv_tests.rs" = 2
@@ -8218,6 +8223,7 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 "crates/plurxd-media-core/src/subtitles/stored_source_tests.rs" = 7
 "crates/plurxd-media-core/src/subtitles/tests.rs" = 2
 "crates/plurxd-media-core/src/test_files.rs" = 1
+"crates/plurxd-media-core/src/test_isolation.rs" = 1
 # One bounded FFmpeg preview uses the held source and picture-clock descriptor.
 "crates/plurxd-media-core/src/transcode/content_encoding.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/native_cra_resume.rs" = 1
@@ -8483,7 +8489,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 # `ac-3`-labelled E-AC-3 MP4 requires FFmpeg and has the scanner probe its
 # synthetic fixture; the probe and the progressive remux it then requests are
 # the production launch paths, awaited and reaped inside the test.
-"crates/plurxd-http/src/http/tests.rs" = 105
+"crates/plurxd-http/src/http/tests.rs" = 106
 "crates/plurxd-http/src/http/tests/activity_routes.rs" = 3
 "crates/plurxd-http/src/http/tests/public_copy_wire.rs" = 2
 "crates/plurxd-http/src/http/trakt.rs" = 1
@@ -8560,6 +8566,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-media-core/src/subtitles/stored_source_tests.rs" = 1
 "crates/plurxd-media-core/src/subtitles/tests.rs" = 1
 "crates/plurxd-media-core/src/test_files.rs" = 1
+"crates/plurxd-media-core/src/test_isolation.rs" = 1
 "crates/plurxd-media-core/src/transcode/adaptive_attempts.rs" = 2
 # The same scoped test thread, not a process.
 "crates/plurxd-media-core/src/transcode/adaptive_attempts/ownerless.rs" = 1

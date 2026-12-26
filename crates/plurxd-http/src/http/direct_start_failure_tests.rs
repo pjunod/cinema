@@ -826,6 +826,19 @@ async fn finished_direct_ranges_free_their_owner_slots_without_waiting_for_the_t
         }
         play.released(format!("range {range}")).await;
     }
+
+    // A real player does not wait for that. Its next range lands a few
+    // milliseconds after the last one ended, while the shared read domain is
+    // still settling, and has to open all the same.
+    for range in 0..200_u64 {
+        match play.open().await {
+            Ok(opened) => drop(opened),
+            Err(error) => panic!("range {range}, soon after the last, refused: {error:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(range % 20)).await;
+    }
+    play.released("the last of the player's ranges".into())
+        .await;
     play.finish().await;
 }
 

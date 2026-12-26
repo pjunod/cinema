@@ -55,6 +55,41 @@ pub fn is_handoff_code(code: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }
 
+/// Characters of a device sign-in code. No `0`, `1`, `I` or `O`, which people
+/// misread off a television.
+pub const SIGN_IN_CODE_ALPHABET: &[u8; 32] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+/// Length of a device sign-in code, without the dash it is shown with.
+pub const SIGN_IN_CODE_LEN: usize = 8;
+// What makes a random byte modulo the alphabet's length uniform.
+const _: () = assert!(256 % SIGN_IN_CODE_ALPHABET.len() == 0);
+
+/// Generate a device sign-in code: eight uniformly random characters, 40
+/// bits. Store only [`hash_token`] of it.
+pub fn generate_sign_in_code() -> Result<String, AuthError> {
+    let mut bytes = [0u8; SIGN_IN_CODE_LEN];
+    getrandom::getrandom(&mut bytes).map_err(|e| AuthError::Rng(e.to_string()))?;
+    Ok(bytes
+        .into_iter()
+        .map(|byte| {
+            char::from(SIGN_IN_CODE_ALPHABET[usize::from(byte) % SIGN_IN_CODE_ALPHABET.len()])
+        })
+        .collect())
+}
+
+/// The code a person typed or scanned, as [`generate_sign_in_code`] made it:
+/// case, dashes and spaces do not matter, anything else is `None`.
+pub fn normalize_sign_in_code(input: &str) -> Option<String> {
+    let mut code = String::with_capacity(SIGN_IN_CODE_LEN);
+    for character in input.chars().filter(|c| !matches!(c, '-' | ' ')) {
+        let byte = u8::try_from(character).ok()?.to_ascii_uppercase();
+        if code.len() == SIGN_IN_CODE_LEN || !SIGN_IN_CODE_ALPHABET.contains(&byte) {
+            return None;
+        }
+        code.push(char::from(byte));
+    }
+    (code.len() == SIGN_IN_CODE_LEN).then_some(code)
+}
+
 /// Generate a fresh opaque login token (hex-encoded 256-bit random value).
 /// Hand this to the client; store only [`hash_token`] of it.
 pub fn generate_token() -> Result<String, AuthError> {
@@ -214,6 +249,52 @@ mod tests {
         assert!(!is_handoff_code(&code[1..]));
         assert!(!is_handoff_code(&format!("{}=", &code[1..])));
         assert!(!is_handoff_code(&generate_token().expect("login token")));
+    }
+
+    #[test]
+    fn sign_in_codes_use_the_whole_alphabet_evenly() {
+        let mut seen = std::collections::BTreeMap::new();
+        for _ in 0..4_000 {
+            let code = generate_sign_in_code().expect("code");
+            assert_eq!(code.len(), SIGN_IN_CODE_LEN);
+            assert_eq!(
+                normalize_sign_in_code(&code).as_deref(),
+                Some(code.as_str())
+            );
+            for byte in code.bytes() {
+                *seen.entry(byte).or_insert(0_u32) += 1;
+            }
+        }
+        // 32,000 draws: 1,000 expected of each character, and 300 away is
+        // more than nine standard deviations.
+        assert_eq!(seen.len(), SIGN_IN_CODE_ALPHABET.len());
+        assert!(
+            seen.values().all(|count| (700..1_300).contains(count)),
+            "{seen:?}"
+        );
+    }
+
+    #[test]
+    fn sign_in_codes_normalize_what_people_type() {
+        for typed in ["K7QM-2XRD", "k7qm2xrd", " k7qm 2xrd ", "K-7-Q-M-2-X-R-D"] {
+            assert_eq!(
+                normalize_sign_in_code(typed).as_deref(),
+                Some("K7QM2XRD"),
+                "{typed}"
+            );
+        }
+        for wrong in [
+            "",
+            "K7QM-2XR",
+            "K7QM-2XRDD",
+            "K7QM-2XR0",
+            "K7QM-2XRI",
+            "K7QM_2XRD",
+            "K7QM-2XR\u{e9}",
+            "K7QM-2XR\u{212a}",
+        ] {
+            assert_eq!(normalize_sign_in_code(wrong), None, "{wrong}");
+        }
     }
 
     #[test]

@@ -358,74 +358,98 @@ impl TranscodeManager {
         }
         let runtime = resource_runtime
             .ok_or_else(|| direct_refused("capacity", "no resource runtime", Unavailable))?;
-        let epoch = runtime
-            .refresh_admission_capacity(deadline)
-            .await
-            .map_err(|refusal| {
-                admission_refused(runtime, "capacity", Some(refusal), &format!("{refusal:?}"))
-            })?;
-        let request = Self::local_direct_request(binding, file, epoch)
-            .ok_or_else(|| direct_refused("request", "unrepresentable request", Unavailable))?;
-        let mut protection = self
-            .admissions()
-            .acquire_protected_playback_lane(deadline)
-            .await
-            .map_err(|reason| direct_refused("protected lane", reason, Unavailable))?;
-        // Claim an inline slot and keep its mutex through synchronous core
-        // prepare and original task registration. No await separates them.
-        let observe_service = matches!(&request.binding, DirectSourceBinding::Local { .. });
-        let (owner, entry) = {
-            let mut entries =
-                self.local_direct_owners.entries.lock().map_err(|_| {
+        let (owner, entry) = loop {
+            // A range that ends as the only one closes the shared read domain, and
+            // the next range often arrives while it is still settling. That is a
+            // few milliseconds' wait, not a refusal: AVPlayer can keep the sound
+            // going and leave the picture frozen after one 503.
+            runtime
+                .direct_read_domain_open(deadline)
+                .await
+                .map_err(|error| {
+                    admission_refused(runtime, "read domain", None, &error.to_string())
+                })?;
+            let epoch = runtime
+                .refresh_admission_capacity(deadline)
+                .await
+                .map_err(|refusal| {
+                    admission_refused(runtime, "capacity", Some(refusal), &format!("{refusal:?}"))
+                })?;
+            let request = Self::local_direct_request(binding.clone(), file, epoch)
+                .ok_or_else(|| direct_refused("request", "unrepresentable request", Unavailable))?;
+            let mut protection = self
+                .admissions()
+                .acquire_protected_playback_lane(deadline)
+                .await
+                .map_err(|reason| direct_refused("protected lane", reason, Unavailable))?;
+            // Claim an inline slot and keep its mutex through synchronous core
+            // prepare and original task registration. No await separates them.
+            let observe_service = matches!(&request.binding, DirectSourceBinding::Local { .. });
+            break {
+                let mut entries = self.local_direct_owners.entries.lock().map_err(|_| {
                     direct_refused("owner slot", "owner table poisoned", Unavailable)
                 })?;
-            let slot = entries
-                .iter_mut()
-                .find(|slot| slot.is_none())
-                .ok_or_else(|| {
-                    direct_refused("owner slot", "every owner slot is held", Unavailable)
-                })?;
-            let (owner, lease) = runtime
-                .prepare_direct_source(request, deadline)
-                .map_err(|error| admission_refused(runtime, "reserve", None, &error.to_string()))?;
-            let owner = Arc::new(owner);
-            let service_generation = if observe_service {
-                self.local_direct_owners
-                    .last_service_generation
-                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
-                        last.checked_add(1)
-                    })
-                    .ok()
-                    .map(|last| last + 1)
-            } else {
-                None
+                let slot = entries
+                    .iter_mut()
+                    .find(|slot| slot.is_none())
+                    .ok_or_else(|| {
+                        direct_refused("owner slot", "every owner slot is held", Unavailable)
+                    })?;
+                let (owner, lease) = match runtime.prepare_direct_source(request, deadline) {
+                    Ok(prepared) => prepared,
+                    // Another range ended and closed the shared read domain since
+                    // the wait above. Nothing was reserved: wait for the next one.
+                    Err(error) if error.read_domain_closing() => continue,
+                    Err(error) => {
+                        return Err(admission_refused(
+                            runtime,
+                            "reserve",
+                            None,
+                            &error.to_string(),
+                        ))
+                    }
+                };
+                let owner = Arc::new(owner);
+                let service_generation = if observe_service {
+                    self.local_direct_owners
+                        .last_service_generation
+                        .try_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
+                            last.checked_add(1)
+                        })
+                        .ok()
+                        .map(|last| last + 1)
+                } else {
+                    None
+                };
+                let entry = Arc::new(
+                    lease
+                        .wrap(LocalDirectPayload {
+                            owner: Arc::clone(&owner),
+                            body_done: AtomicBool::new(false),
+                            changed: Notify::new(),
+                            service_generation,
+                            service: Mutex::new(DirectDeliveryService::default()),
+                            #[cfg(any(test, feature = "test-support"))]
+                            fixture_returning: Arc::clone(
+                                &self.local_direct_owners.fixture_returning,
+                            ),
+                        })
+                        .expect("one original local direct payload"),
+                );
+                drop(lease);
+                let worker = Self::spawn_original(Arc::clone(&entry));
+                *slot = Some(LocalDirectRecord::Active {
+                    entry: Arc::clone(&entry),
+                    worker,
+                    protection: {
+                        protection.arm_physical();
+                        protection
+                    },
+                });
+                // Watch the new worker, so its end wakes the reap loop.
+                self.reconcile_local_direct_slot(slot, false);
+                (owner, entry)
             };
-            let entry = Arc::new(
-                lease
-                    .wrap(LocalDirectPayload {
-                        owner: Arc::clone(&owner),
-                        body_done: AtomicBool::new(false),
-                        changed: Notify::new(),
-                        service_generation,
-                        service: Mutex::new(DirectDeliveryService::default()),
-                        #[cfg(any(test, feature = "test-support"))]
-                        fixture_returning: Arc::clone(&self.local_direct_owners.fixture_returning),
-                    })
-                    .expect("one original local direct payload"),
-            );
-            drop(lease);
-            let worker = Self::spawn_original(Arc::clone(&entry));
-            *slot = Some(LocalDirectRecord::Active {
-                entry: Arc::clone(&entry),
-                worker,
-                protection: {
-                    protection.arm_physical();
-                    protection
-                },
-            });
-            // Watch the new worker, so its end wakes the reap loop.
-            self.reconcile_local_direct_slot(slot, false);
-            (owner, entry)
         };
         let guard = LocalDirectGuard(entry);
         if let Err(error) = owner.open(deadline).await {

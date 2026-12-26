@@ -12,11 +12,14 @@ path that was actually taken:
     scripts/start-matrix --base http://media1:32400
     scripts/start-matrix --base http://media1:32400 --days 7 --save before.json
     scripts/start-matrix --base http://media1:32400 --days 7 --compare before.json
+    scripts/start-matrix --base http://media1:32400 --days 14 --compare before.json --check
 
 The admin token is read from $PLURX_ADMIN_TOKEN (never an argument). `--save`
 keeps the reading; `--compare` prints each path against a saved one, so a pull
 request that touches the start path can cite its before and after
-(AGENTS.md, "A start-path change").
+(AGENTS.md, "A start-path change"). `--check` turns that comparison into a
+verdict on speed and on which path each kind of start still gets, and exits 1
+when something got worse. Compare readings whose windows do not overlap.
 
 It measures nothing itself and starts no session. Time to first frame is the
 client's own report, from the click. A start no client reported is counted as
@@ -224,6 +227,118 @@ def fetch(base, token, days, all_clients, opener=urllib.request.urlopen):
     return list(rows.values()), now_ms, coverage
 
 
+# A cell is judged only on enough starts for its median to mean something: 20
+# on both sides, or 10 for a change too large to be a few unlucky starts.
+JUDGED = 20
+JUDGED_LARGE = 10
+
+
+# How long before two readings may be taken and still count as whole windows
+# apart, so a scheduled run that starts a little early still gets a verdict.
+SLACK_MS = 3_600_000
+LEVELS = ("direct play", "a copy from the index or better", "the index at all")
+
+
+def level(path):
+    """How far a path is from the best one, as a place in LEVELS or past it."""
+    if path == "direct":
+        return 0
+    if path.startswith("rolling"):
+        return 3
+    return 2 if path.endswith("encode") else 1
+
+
+def by_media_client(reading):
+    """{media | client: {path: starts}}, from the reading's finest table."""
+    out = {}
+    for key, cell in reading["by_path_media_client"].items():
+        path, kind = key.split(" | ", 1)
+        out.setdefault(kind, {})[path] = cell["starts"]
+    return out
+
+
+def slower(key, old, new):
+    """Why this path is slower than it was, or None."""
+    before, after = old["p50_ms"], new["p50_ms"]
+    many = min(old["presented"], new["presented"]) >= JUDGED
+    share, least = (0.25, 500) if many else (0.5, 1500)
+    if after - before >= max(share * before, least):
+        return f"slower: {key}: median {seconds(before)} -> {seconds(after)}"
+    if many:
+        # The 90th percentile of so few starts is one or two of them; the
+        # share over budget uses them all.
+        was, now = (cell["over_budget"] / cell["presented"] for cell in (old, new))
+        if now - was >= 0.2:
+            return f"slower: {key}: over budget {was:.0%} -> {now:.0%}"
+    return None
+
+
+def fell_back(kind, old, new):
+    """Whether starts of this kind moved to a worse path, or None.
+
+    A slower path can still be under budget, so the path is judged apart from
+    the time. A move to a better one is what most of the work is for.
+    """
+    before, after = sum(old.values()), sum(new.values())
+    least = 0.2 if min(before, after) >= JUDGED else 0.5
+    for place, name in enumerate(LEVELS):
+        was, now = (
+            sum(starts for path, starts in paths.items() if level(path) <= place) / total
+            for paths, total in ((old, before), (new, after))
+        )
+        if was - now >= least:
+            return f"fell back: {kind}: {name} {was:.0%} -> {now:.0%} of starts"
+    return None
+
+
+def check(reading, previous):
+    """What got worse, one line each, and how many groups could be judged."""
+    found = []
+    # Few single clients start often enough to judge, so cold starts and
+    # resumes on each path are judged across all of them too.
+    for table in ("by_path_media_client", "by_path_start_kind"):
+        for key, cell in reading[table].items():
+            old = previous[table].get(key)
+            if old and min(old["presented"], cell["presented"]) >= JUDGED_LARGE:
+                found.append(slower(key, old, cell))
+    old_kinds = by_media_client(previous)
+    for kind, new in by_media_client(reading).items():
+        old = old_kinds.get(kind, {})
+        if min(sum(old.values()), sum(new.values())) >= JUDGED_LARGE:
+            found.append(fell_back(kind, old, new))
+    judged = len(found)
+    if min(previous["starts"], reading["starts"]) >= JUDGED:
+        for name, least in (("not started", 0.1), ("unobserved", 0.2)):
+            was, now = (share_of(measured, name) for measured in (previous, reading))
+            if now - was >= least:
+                found.append(f"{name}: {was:.0%} -> {now:.0%} of starts")
+    for reason, count in reading["rolling_reasons"].items():
+        if count >= 5 and reason not in previous["rolling_reasons"]:
+            found.append(f"new rolling reason: {reason}: {count} starts")
+    return [line for line in found if line], judged
+
+
+def share_of(reading, name):
+    """The share of all starts that failed or were refused, or went unobserved."""
+    cells = reading["by_path"].values()
+    if name == "unobserved":
+        count = sum(cell["unobserved"] for cell in cells)
+    else:
+        count = sum(cell["failed"] for cell in cells) + sum(reading["refusals"].values())
+    return count / reading["starts"]
+
+
+def unjudgeable(reading, previous):
+    """Why these two readings cannot give a verdict, or None."""
+    for label, measured in (("this", reading), ("the baseline", previous)):
+        coverage = measured.get("coverage")
+        if coverage is None or coverage["directory_unavailable"] or coverage["unavailable"]:
+            return f"{label} reading does not cover the whole fleet"
+    if reading["taken_at_ms"] - previous["taken_at_ms"] < reading["days"] * 86_400_000 - SLACK_MS:
+        return "the two readings share some of the same starts"
+    return None
+
+
 def seconds(ms):
     return "-" if ms is None else f"{ms / 1000:.1f} s"
 
@@ -312,7 +427,14 @@ def main(argv=None):
     parser.add_argument("--all-clients", action="store_true", help="include tools and harnesses")
     parser.add_argument("--save", metavar="FILE", help="write this reading as JSON")
     parser.add_argument("--compare", metavar="FILE", help="show each path against a saved reading")
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="with --compare: exit 1 if a path got slower or was lost, 2 if that cannot be told",
+    )
     args = parser.parse_args(argv)
+    if args.check and not args.compare:
+        parser.error("--check needs --compare")
     token = os.environ.get("PLURX_ADMIN_TOKEN")
     if not token:
         print("set PLURX_ADMIN_TOKEN to an admin token", file=sys.stderr)
@@ -326,8 +448,17 @@ def main(argv=None):
     reading["coverage"] = coverage
     previous = None
     if args.compare:
-        with open(args.compare, encoding="utf-8") as handle:
-            previous = json.load(handle)
+        try:
+            with open(args.compare, encoding="utf-8") as handle:
+                previous = json.load(handle)
+        except (OSError, ValueError) as error:
+            print(f"could not read {args.compare}: {error}", file=sys.stderr)
+            return 2
+        missing = reading.keys() - previous.keys() if isinstance(previous, dict) else {"by_path"}
+        # An older reading has no coverage and still compares.
+        if missing - {"coverage"}:
+            print(f"{args.compare} is not a reading saved by this script", file=sys.stderr)
+            return 2
         for key in ("days", "all_clients"):
             if previous.get(key) != reading[key]:
                 print(
@@ -341,6 +472,20 @@ def main(argv=None):
         with open(args.save, "w", encoding="utf-8") as handle:
             json.dump(reading, handle, indent=1, sort_keys=True)
             handle.write("\n")
+    if args.check:
+        reason = unjudgeable(reading, previous)
+        if reason:
+            print(f"no verdict: {reason}", file=sys.stderr)
+            return 2
+        worse, judged = check(reading, previous)
+        if not worse and not judged:
+            print("no verdict: no group has enough starts in both readings", file=sys.stderr)
+            return 2
+        print("\nWorse than the baseline" if worse else "\nNothing got worse")
+        for line in worse:
+            print(f"  {line}")
+        print(f"  ({judged} groups had enough starts to judge)")
+        return 1 if worse else 0
     return 0
 
 
