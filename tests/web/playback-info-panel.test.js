@@ -295,7 +295,8 @@ test("direct play and copies draw one column; the badge's words name the method"
   deepEqual([pi.playbackInfoMethod("D").word, pi.playbackInfoMethod("R").word, pi.playbackInfoMethod("T").word,
     pi.playbackInfoMethod("C").word], ["Direct Play", "Direct Stream", "Transcode", "Transcode"]);
   deepEqual([pi.playbackInfoMethod("D").glyph, pi.playbackInfoMethod("R").glyph, pi.playbackInfoMethod("T").glyph],
-    ["check", "swap", "warn"]);
+    ["check", "swap", "info"]);
+  deepEqual([pi.playbackInfoMethod("T").role, pi.playbackInfoMethod("C").role], ["info", "info"]);
 });
 
 test("the strip draws only the fields whose summary includes it", () => {

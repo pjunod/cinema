@@ -210,6 +210,9 @@ function applyTheme(){
     "--focus-ring":palette["--accent"],"--focus-gap":palette["--bg"],
     "--action-bg":action.background,"--action-ink":action.ink,"--layout-muted":themeLayoutMuted(palette),
     "--playback-accent":playbackTextRole(palette,"--accent"),"--playback-muted":playbackTextRole(palette,"--muted"),
+    // Direct Stream, Transcode and changed values. Never the accent: a red or
+    // amber one would read as a fault.
+    "--info":playbackTextRole(Object.assign({"--info":mode==="dark"?"#6ca8f0":"#1d5fbf"},palette),"--info"),
     "--hero-scrim":palette["--bg"],"--hero-ink":palette["--text"]
   });
   const root=document.documentElement;

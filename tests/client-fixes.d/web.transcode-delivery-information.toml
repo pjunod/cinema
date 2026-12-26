@@ -1,0 +1,8 @@
+# The playback badge and Playback info drew an ordinary transcode as a warning, and themes without an information colour used an accent that can be red.
+[[fixes]]
+id = "web.transcode-delivery-information"
+commits = ["1109ea7d3d2a9ab52ab39a0ff33ec3ea1eccb269"]
+source = "crates/plurxd/src/web/player/stats.js"
+source_anchor = '{word:"Transcode",glyph:"info",role:"info"}'
+test = "tests/web/playback-info-panel.test.js"
+test_anchor = 'test("direct play and copies draw one column; the badge'
