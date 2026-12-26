@@ -229,8 +229,8 @@ class Controller internal constructor(
         val size = player.videoSize
         val evidence = FrameDropEvidence(
             // The attached decoder's own proof of a picture. `establishedPlayback`
-            // cannot answer this: a refused reopen leaves it cleared over a
-            // stream that never stopped.
+            // cannot answer this: a pending reopen clears it over a stream that
+            // is still playing.
             rendered = (counters?.renderedOutputBufferCount ?: 0) > 0,
             advancing = presentationForeground && player.isPlaying,
             changing = playbackIntent.pendingSeek != null || directedChangeOutstanding(directedChange) ||
