@@ -1,1 +1,0 @@
-- **2026-12-25 · Crashed test programs:** Claude. A test program that a signal kills now leaves a native backtrace in its job's log and artifacts. The cause of the two SIGSEGVs that started this is still open. Next: read the first real backtrace ([guide](../ci/TEST-CRASH-EVIDENCE.md)).
