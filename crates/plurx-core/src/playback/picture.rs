@@ -271,7 +271,7 @@ fn stages_for(
         });
     }
     if matches!(fel_verdict, Some(FelOutcome::Refused(_))) {
-        // Nothing follows a refusal: this node's plays of the title never switch.
+        // Nothing follows a refusal: a play of the refused recipe never switches.
         return stages;
     }
     stages.push(stage(
@@ -331,8 +331,9 @@ pub fn picture_outlook(facts: &PictureFacts<'_>) -> PictureOutlook {
                 .fel_verdict
                 .filter(|_| *destination == DvDestination::Profile81);
             let stages = stages_for(*destination, &facts.title_scan, fel_verdict);
-            // Whatever the scan's state, this node's plays decline a stored
-            // refusal, so neither Play nor Prepare brings Full FEL from it.
+            // The verdict is this node's for the title's native output. Whatever
+            // the scan's state, a play of that recipe declines a stored refusal,
+            // so neither Play nor Prepare brings Full FEL from it.
             if let Some(FelOutcome::Refused(refusal)) = fel_verdict {
                 return PictureOutlook {
                     next: Some(format!(
