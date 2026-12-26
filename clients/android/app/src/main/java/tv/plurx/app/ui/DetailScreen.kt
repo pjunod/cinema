@@ -211,7 +211,7 @@ internal fun DetailContent(
     onBack: () -> Unit,
 ) {
     val meridian = layout == tv.plurx.app.data.ViewerLayout.Meridian
-    val marquee = layout == tv.plurx.app.data.ViewerLayout.Marquee
+    val marquee = layout.marqueeFamily
     val formFactor = currentFormFactor()
     val side = formFactor.horizontalPadding()
     val item = detail.item

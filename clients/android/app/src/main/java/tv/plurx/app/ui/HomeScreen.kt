@@ -152,7 +152,7 @@ fun HomeScreen(
     //   Down     → next shelf; the Group by picker is one stop in the chain
     //   Left/Right → within a shelf; each shelf restores its last card
     //   Back     → the NavHost (Home is a root, so Back leaves the app)
-    val marquee = preferences.layout == tv.plurx.app.data.ViewerLayout.Marquee
+    val marquee = preferences.layout.marqueeFamily
     val formFactor = currentFormFactor()
     val side = formFactor.horizontalPadding()
     val posterWidth = (preferences.posterSize.widthDp * formFactor.posterScale()).dp

@@ -2060,7 +2060,7 @@ private fun PlayerContent(
                 ),
                 enhancementStatus = controller.enhancementStatus,
                 onViewJob = { enhancementJob = EnhancementJobRef(it) },
-                marquee = preferences.layout == tv.plurx.app.data.ViewerLayout.Marquee,
+                marquee = preferences.layout.marqueeFamily,
                 playbackMethod = tv.plurx.app.ui.playbackMethod(controller.deliveryMode),
                 playbackReasons = plan.reasons,
                 // The arrow is the `close` control, not the BACK key: `Back`

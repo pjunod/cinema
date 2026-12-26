@@ -218,8 +218,8 @@ internal fun MainNav(
     val features by vm.features.collectAsStateWithLifecycle()
     val formFactor = currentFormFactor()
     val meridian = preferences.layout == tv.plurx.app.data.ViewerLayout.Meridian
-    val marquee = preferences.layout == tv.plurx.app.data.ViewerLayout.Marquee
-    // Both alternative layouts own primary destinations through selectPrimary;
+    val marquee = preferences.layout.marqueeFamily
+    // Every layout but Standard owns primary destinations through selectPrimary;
     // Standard keeps its original Home navigation.
     val primaryShell = meridian || marquee
     // A screen showing full-bleed video claims this; the chrome below hides
