@@ -922,17 +922,19 @@ class WorkspaceReceiptTests(unittest.TestCase):
         return ru.workspace_receipt(plan, self.RUN, outcome)
 
     def run_forge(self, receipt, history=None, shard_log=None, publisher=ru.JOB_VERDICT, upload=True,
-                  commit=None, workflow="rust-units.yml"):
+                  commit=None, workflow="rust-units.yml", stated=None, attempts=(1, 1)):
         """The forge's record of run 60, which published `receipt`; other paths go to `history`."""
         ran = {test: "PASS" for entry in receipt["crates"].values() for test in entry["passed"]}
         job_id = "verdict" if publisher == ru.JOB_VERDICT else "gate"
         uploaded = (f"Artifact {ru.ARTIFACT_WORKSPACE.format(run=self.RUN)} has been successfully uploaded!\n"
                     if upload else "")
+        uploaded = f"2026-11-12T10:00:00.1Z {ru.workspace_statement(stated or receipt)}\n" + uploaded
         responses = {
             f"/actions/runs/{self.RUN}": {"id": self.RUN, "commit_sha": commit or self.commit, "workflow_id": workflow},
             f"/actions/runs/{self.RUN}/jobs": [
-                {"id": 601, "name": publisher, "status": "success"},
-                {"id": 602, "name": ru.JOB_SHARD.format(index=1) + " (1)", "status": "success"},
+                {"id": 601, "name": publisher, "status": "success", "attempt": attempts[0]},
+                {"id": 602, "name": ru.JOB_SHARD.format(index=1) + " (1)", "status": "success",
+                 "attempt": attempts[1]},
                 {"id": 603, "name": ru.JOB_SHARD.format(index=2) + " (2)", "status": "cancelled"}],
             "/actions/jobs/601/logs": (self.task(job_id) + uploaded).encode(),
             "/actions/jobs/602/logs": (self.task("shard") + (shard_log if shard_log is not None
@@ -979,9 +981,59 @@ class WorkspaceReceiptTests(unittest.TestCase):
         self.refused(receipt, "not of the stage's workflows", forge=self.run_forge(receipt, workflow="other.yml"))
         # A gate-published receipt is of a run that executed nothing: it proves no pass.
         gate = dict(receipt, publisher=ru.JOB_GATE)
-        self.refused(gate, "shard logs do not prove", forge=self.run_forge(gate, publisher=ru.JOB_GATE))
+        self.refused(gate, "adopted nothing has no verdict", forge=self.run_forge(gate, publisher=ru.JOB_GATE))
+        gate["adopt"] = True
+        self.refused(gate, "shard logs do not prove",
+                     forge=self.run_forge(gate, publisher=ru.JOB_GATE, shard_log=evidence_log({}, 4)))
         # A ci.yml run's own ci.yml is the head's only if the head has one.
         self.refused(receipt, "ci.yml is absent", forge=self.run_forge(receipt, workflow="ci.yml"))
+
+    def test_a_receipt_changed_after_its_job_wrote_it_is_refused(self):
+        written, receipt = self.receipt(), self.receipt()
+        # Drop one test and shorten the listing to match: consistent, but not what the run stated.
+        entry = receipt["crates"]["app"]
+        entry["passed"].remove("app aa::first")
+        entry["listing"] = {"count": 1, "sha256": ru.digest_lines(entry["passed"])}
+        self.refused(receipt, "does not state this receipt's digest",
+                     forge=self.run_forge(receipt, stated=written))
+
+    def test_a_test_the_shard_logs_report_cannot_be_left_out(self):
+        receipt = self.receipt()
+        logged = {t: "PASS" for e in receipt["crates"].values() for t in e["passed"]}
+        entry = receipt["crates"]["app"]
+        entry["passed"].remove("app aa::first")
+        entry["listing"] = {"count": 1, "sha256": ru.digest_lines(entry["passed"])}
+        self.refused(receipt, "omits 1 tests", forge=self.run_forge(receipt, shard_log=evidence_log(logged, 0)))
+        logged["app aa::first"] = "FAIL"
+        self.refused(receipt, "report 1 tests that did not pass",
+                     forge=self.run_forge(receipt, shard_log=evidence_log(logged, 100)))
+        # Nor can a gate-published receipt say nothing ran when a shard did.
+        for crate in receipt["crates"].values():
+            crate.update(passed=[], listing={"count": 0, "sha256": ru.digest_lines([])})
+        receipt.update(publisher=ru.JOB_GATE, adopt=True)
+        self.refused(receipt, "report 1 tests that did not pass",
+                     forge=self.run_forge(receipt, publisher=ru.JOB_GATE, shard_log=evidence_log(logged, 100)))
+
+    def test_a_rerun_job_is_refused_only_without_adoption(self):
+        receipt = self.receipt()
+        for attempts in ((1, 2), (2, 1), (1, None)):
+            with self.subTest(attempts=attempts):
+                forge = self.run_forge(receipt, attempts=attempts)
+                self.refused(receipt, "ran more than once", forge=forge, require_no_adoption=True)
+                self.refused(receipt, "ran more than once", forge=forge)  # adopt is false
+                adopting = dict(receipt, adopt=True)
+                self.verify(adopting, forge=self.run_forge(adopting, attempts=attempts))
+
+    def test_workspace_scope_never_plans_the_aws_fan_out(self):
+        many = [(f"aa::case_{index:04}", False) for index in range(2 * ru.TESTS_PER_SHARD)]
+        pending = {"crates": {"app": {"key": self.key, "passed": [], "only": None}}, "adopted": {}}
+        head = {"head": self.commit, "base": self.commit}
+        plan = ru.make_plan(head, pending, listing(app=many), self.config, self.RUN, fanout=True)
+        self.assertEqual(plan["executor"], "fanout")
+        pending.update(scope="workspace", adopt=False, units=["app"])
+        plan = ru.make_plan(head, pending, listing(app=many), self.config, self.RUN, fanout=True)
+        self.assertEqual(plan["executor"], "shards")
+        self.assertGreater(plan["shards"], 1)
 
     def test_a_missing_crate_is_refused(self):
         receipt = self.receipt()
@@ -1040,6 +1092,20 @@ class WorkspaceReceiptTests(unittest.TestCase):
                      forge=self.run_forge(receipt, self.forge(shard_log=forged)))
         receipt["crates"]["app"]["adopted"][0]["run"] = 42
         self.refused(receipt, "no receipt of run", forge=self.run_forge(receipt, self.forge()))
+
+    def test_an_unusable_copy_of_an_adopted_receipt_does_not_hide_the_good_one(self):
+        receipt = self.adopted_app(self.receipt())
+        forge = self.run_forge(receipt, self.forge())
+        get = forge.get
+
+        def with_expired_copy(path, query=None):
+            found = get(path, query)
+            if path == "/actions/artifacts":
+                listed = found["artifacts"] if isinstance(found, dict) else found
+                return [dict(listed[0], id=9999, expired=True), *listed]
+            return found
+        forge.get = with_expired_copy
+        self.assertEqual(self.verify(receipt, forge=forge)["app"], 0)
 
     def test_an_adopted_listing_must_be_the_source_receipts(self):
         receipt = self.adopted_app(self.receipt())

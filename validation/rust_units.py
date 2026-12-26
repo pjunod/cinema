@@ -91,6 +91,8 @@ MAX_ANCESTORS = 8
 # run grows with the shard count: this covers a listing and MAX_CANDIDATES
 # receipts for each of ten crates, from twenty distinct runs of MAX_SHARDS.
 FORGE_BUDGET = 600
+# Workspace scope looks up every unit crate, not the ten or so a change makes due.
+WORKSPACE_FORGE_BUDGET = 3 * FORGE_BUDGET
 JOB_SELECT = "Rust units: select"
 JOB_ARCHIVE = "Rust units: build archive"
 JOB_SHARD = "Rust units shard {index}"
@@ -879,9 +881,9 @@ class _NoCredentialRedirect(urllib.request.HTTPRedirectHandler):
         return urllib.request.Request(newurl)
 
 
-def forge_from_environment():
+def forge_from_environment(budget=FORGE_BUDGET):
     return Forge(os.environ["GITHUB_API_URL"], os.environ["GITHUB_REPOSITORY"],
-                 os.environ.get("GITHUB_TOKEN", ""))
+                 os.environ.get("GITHUB_TOKEN", ""), budget)
 
 
 def ensure_commit(commit, repository="."):
@@ -1346,7 +1348,9 @@ def make_plan(selection_doc, pending, listing, config, run, fanout=False):
     count = shard_count(len(partitioned))
     # A plan that would need two or more shards runs as one shard job that fans its tests out to
     # spot VMs (validation/fanout/ci.py); a smaller one stays on this path unchanged.
-    executor = "fanout" if fanout and count > 1 else "shards"
+    # Never in workspace scope: there "a pass anywhere is a pass" would hide a failure from the
+    # workspace receipt, and a controller's log does not authenticate its executors.
+    executor = "fanout" if fanout and count > 1 and pending.get("scope") != "workspace" else "shards"
     if executor == "fanout":
         count = 1
     plan = {"schema": SCHEMA, "run": run, "head": selection_doc["head"], "base": selection_doc["base"],
@@ -1722,7 +1726,8 @@ def command_adopt(args):
         pending.update(scope="workspace", adopt=adopt, units=sorted(doc["crates"]))
     if not adopt:
         print("Adoption is off: every due test runs in this run.")
-    forge = forge_from_environment() if adopt and os.environ.get("GITHUB_TOKEN") else None
+    forge = (forge_from_environment(WORKSPACE_FORGE_BUDGET if workspace_scope else FORGE_BUDGET)
+             if adopt and os.environ.get("GITHUB_TOKEN") else None)
     workspace_key = doc.get("workspace") or current.workspace_key()
     authenticator = (Authenticator(forge, int(os.environ.get("GITHUB_RUN_ID", "0")), config,
                                    workspace_key=workspace_key, head=doc["head"]) if forge else None)
@@ -1831,8 +1836,7 @@ def command_verdict(args):
     if plan.get("scope") == "workspace":
         # Only what the shards themselves reported: a killed shard's
         # checkpoints are for later runs, never this run's proof.
-        write_json(STATE / "workspace" / "receipt.json", workspace_receipt(plan, run, outcome))
-        emit("workspace_receipt", ARTIFACT_WORKSPACE.format(run=run))
+        publish_workspace_receipt(STATE / "workspace" / "receipt.json", workspace_receipt(plan, run, outcome))
     failures = {crate: r["failed"] for crate, r in zip(sorted(plan["crates"]), out) if r["failed"]}
     passed = sum(len(r["passed"]) for r in out)
     lines = [f"Rust units verdict: {passed} passed, {sum(map(len, failures.values()))} failed, "
@@ -1900,6 +1904,22 @@ def workspace_receipt(doc, run, outcome=None, publisher=JOB_VERDICT):
             "publisher": publisher, "crates": crates}
 
 
+def workspace_statement(receipt):
+    """The log line that binds a workspace receipt's content to the job that wrote it.
+
+    An artifact can be replaced after its upload; the job's log cannot. No
+    test runs in either publishing job, so only the stage prints this there.
+    """
+    content = json.dumps(receipt, sort_keys=True, separators=(",", ":"))
+    return f"Workspace receipt of run {receipt['run']}: sha256 {hashlib.sha256(content.encode()).hexdigest()}"
+
+
+def publish_workspace_receipt(path, receipt):
+    write_json(path, receipt)
+    print(workspace_statement(receipt))
+    emit("workspace_receipt", ARTIFACT_WORKSPACE.format(run=receipt["run"]))
+
+
 def _test_ids(values, what):
     require(isinstance(values, list) and all(isinstance(v, str) and " " in v for v in values)
             and len(values) == len(set(values)), f"{what} is malformed")
@@ -1913,23 +1933,29 @@ def adopted_sources(forge, authenticator, crate, key, runs):
     if isinstance(artifacts, dict):
         artifacts = artifacts.get("artifacts")
     require(isinstance(artifacts, list), "artifact listing is not a list")
-    found = {}
+    found, refused = {}, {}
     for artifact in artifacts:
         if isinstance(artifact, dict) and artifact.get("name") == name and type(artifact.get("run_id")) is int \
                 and artifact["run_id"] in runs and artifact["run_id"] not in found:
-            found[artifact["run_id"]] = authenticator.authenticate(artifact, crate, key)
-    missing = sorted(set(runs) - set(found))
+            try:
+                found[artifact["run_id"]] = authenticator.authenticate(artifact, crate, key)
+            except NotAdopted as error:
+                # As in `history`: a run may hold an expired or replaced copy beside the good one.
+                refused[artifact["run_id"]] = str(error)
+    missing = {source: refused.get(source, "absent") for source in sorted(set(runs) - set(found))}
     require(not missing, f"{crate}: no receipt of run(s) {missing} under key {key[:16]}")
     return found
 
 
-def run_passes(authenticator, run, head, receipt):
+def run_passes(authenticator, run, head, receipt, first_attempt=False):
     """The passes run `run`'s own shard logs prove, once the forge confirms the run published this receipt.
 
-    The same checks `Authenticator.authenticate` makes of a crate receipt: the
-    run is this repository's, of a receipt workflow, for `head`; its publishing
-    job is the stage's and its log shows this exact upload; and a pass counts
-    only where a shard job's log frames it.
+    The run is this repository's, of a receipt workflow, for `head`. Its
+    publishing job is the stage's, and its log shows the upload and states
+    this receipt's digest, so the listings are the ones the run made. Every
+    shard that ran is read, whichever job published: one test reported as
+    anything but a pass refuses the run, even if the receipt leaves it out.
+    With `first_attempt` no job read here may be a rerun.
     """
     meta = authenticator.forge.get(f"/actions/runs/{run}")
     require(isinstance(meta, dict) and meta.get("id") == run and meta.get("commit_sha") == head,
@@ -1940,19 +1966,28 @@ def run_passes(authenticator, run, head, receipt):
     authenticator.same_ci_workflow(meta, run)
     publisher = receipt.get("publisher")
     require(publisher in (JOB_VERDICT, JOB_GATE), "the receipt names no publishing job", NotAdopted)
+    # The gate publishes only when nothing was left to execute, which needs adoption.
+    require(publisher == JOB_VERDICT or receipt["adopt"], "a run that adopted nothing has no verdict", NotAdopted)
     job = authenticator.job(run, publisher, {"success", "failure"}, "verdict" if publisher == JOB_VERDICT else "gate")
-    require(authenticator.log(job["id"]).count(
-        f"Artifact {ARTIFACT_WORKSPACE.format(run=run)} has been successfully uploaded!") >= 1,
-        "the publishing job's log does not show this upload", NotAdopted)
-    logged = {}
-    if publisher == JOB_VERDICT:
-        for listed in authenticator.jobs(run):
-            name = re.sub(r" \([^()]*\)$", "", str(listed.get("name") if isinstance(listed, dict) else ""))
-            # A shard that never ran left no log, and no pass.
-            if SHARD_JOB.fullmatch(name) and listed.get("status") in ("success", "failure"):
-                shard = authenticator.job(run, name, {"success", "failure"}, "shard")
-                merge_outcomes(logged, logged_outcomes(authenticator.log(shard["id"])))
-    return {test for test, status in logged.items() if status == "PASS"}
+    log = authenticator.log(job["id"])
+    require(log.count(f"Artifact {ARTIFACT_WORKSPACE.format(run=run)} has been successfully uploaded!") >= 1,
+            "the publishing job's log does not show this upload", NotAdopted)
+    require(re.search(rf"(?m)(?:^|Z ){re.escape(workspace_statement(receipt))}$", log) is not None,
+            "the publishing job's log does not state this receipt's digest", NotAdopted)
+    read, logged = [job], {}
+    for listed in authenticator.jobs(run):
+        name = re.sub(r" \([^()]*\)$", "", str(listed.get("name") if isinstance(listed, dict) else ""))
+        # A shard that never ran left no log, and no pass.
+        if SHARD_JOB.fullmatch(name) and listed.get("status") in ("success", "failure"):
+            shard = authenticator.job(run, name, {"success", "failure"}, "shard")
+            read.append(shard)
+            merge_outcomes(logged, logged_outcomes(authenticator.log(shard["id"])))
+    unpassed = sorted(test for test, status in logged.items() if status != "PASS")
+    require(not unpassed, f"the shard logs report {len(unpassed)} tests that did not pass, e.g. {unpassed[:3]}",
+            NotAdopted)
+    reruns = sorted(entry["name"] for entry in read if entry.get("attempt") != 1)
+    require(not first_attempt or not reruns, f"jobs ran more than once: {reruns[:3]}", NotAdopted)
+    return set(logged)
 
 
 def verify_workspace(receipt, head, run, repository=".", require_no_adoption=False, forge=None):
@@ -2021,12 +2056,15 @@ def verify_workspace(receipt, head, run, repository=".", require_no_adoption=Fal
     authenticator = Authenticator(forge, run, config, repository, workspace_key=keys.workspace_key(),
                                   head=tree.commit)
     try:
-        proven = run_passes(authenticator, run, tree.commit, receipt)
+        proven = run_passes(authenticator, run, tree.commit, receipt, first_attempt=require_no_adoption)
     except (NotAdopted, KeyError, TypeError, ValueError, AttributeError) as error:
         raise UnitsError(f"run {run} does not authenticate — {type(error).__name__}: {error}") from None
     unproven = ran_here - proven
     require(not unproven, f"run {run}'s shard logs do not prove {len(unproven)} of its passes, "
                           f"e.g. {sorted(unproven)[:3]}")
+    omitted = proven - ran_here
+    require(not omitted, f"the receipt omits {len(omitted)} tests run {run}'s shard logs report, "
+                         f"e.g. {sorted(omitted)[:3]}")
     if to_authenticate:
         for crate, (key, runs, listing, listing_run) in sorted(to_authenticate.items()):
             try:
@@ -2086,14 +2124,13 @@ def command_workspace_receipt(args):
     receipt = workspace_receipt(doc, run, publisher=JOB_GATE)
     require(not any(entry["passed"] or entry["failed"] for entry in receipt["crates"].values()),
             "a run that executed tests writes its workspace receipt in the verdict")
-    write_json(args.output, receipt)
-    emit("workspace_receipt", ARTIFACT_WORKSPACE.format(run=run))
+    publish_workspace_receipt(args.output, receipt)
     return 0
 
 
 def command_verify_workspace(args):
     receipt = read_json(args.receipt, limit=MAX_STATE_BYTES)
-    forge = forge_from_environment() if os.environ.get("GITHUB_TOKEN") else None
+    forge = forge_from_environment(WORKSPACE_FORGE_BUDGET) if os.environ.get("GITHUB_TOKEN") else None
     counts = verify_workspace(receipt, args.head, args.run, require_no_adoption=args.require_no_adoption,
                               forge=forge)
     adopted = sum(len(s["passed"]) for e in receipt["crates"].values() for s in e["adopted"])
@@ -2474,7 +2511,7 @@ def main(argv=None):
     p.add_argument("--head", required=True)
     p.add_argument("--run", type=int, required=True)
     p.add_argument("--require-no-adoption", action="store_true",
-                   help="refuse any pass adopted from another run")
+                   help="refuse any pass adopted from another run, or from a rerun job of this one")
     p.set_defaults(func=command_verify_workspace)
     p = sub.add_parser("baseline-filter", help="filtersets for the failures, for the merge-base run")
     p.add_argument("--failures", default=str(STATE / "failures.json"))

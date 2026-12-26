@@ -37,15 +37,37 @@ hold:
 The run itself is authenticated through the CI API, so the check needs
 `GITHUB_TOKEN`. The forge must record the run at `SHA` in a receipt workflow,
 and its publishing job (the verdict, or the gate when nothing ran) must log
-this exact upload. Each pass the run claims must appear in a shard job's
-evidence frame.
+the upload and the receipt's SHA-256, so an artifact replaced later is
+refused. The check then reads every shard that ran. The tests their evidence
+frames report must be exactly the passes the receipt claims for this run, and
+none may have failed or been skipped.
 
 Adopted passes and adopted listings are authenticated again with the same
 `Authenticator` that `adopt` uses. They are refused under
 `--require-no-adoption`, and also when the receipt says its run did not
-adopt.
+adopt. In both cases the publishing job and every shard must also be on their
+first attempt, so a failure cannot be rerun away unseen.
+
+Workspace scope never uses the AWS fan-out, whatever `RUST_UNITS_FANOUT` says:
+its controller accepts a pass from any attempt of a batch, and its log does
+not authenticate the machines that ran the tests.
 
 `ci.yml` is not a key input, and any branch can dispatch it. A `ci.yml` run's
 evidence therefore counts only when the `ci.yml` it ran is byte-identical to
 the head's, the same rule as a development check's `compile.yml`. Its stage
 jobs log `workflow_dispatch`, the only way `ci.yml` starts.
+
+## What it does not prove
+
+The receipt covers the unit and integration tests nextest runs, and the
+declared serial ignored ones. The five partitions of `ci.yml` also run these,
+which need their own job when the partitions go:
+
+- the workspace doctests;
+- `make fmt-check`, `spike-lock-check`, `lint` and
+  `test-socket-permission-check`.
+
+A caller's job must have the id `rust_units`: the stage's jobs are recognised
+in the forge's logs by that prefix. That jobs called from a dispatched
+`ci.yml` log `workflow_dispatch` is assumed, not yet observed. If they do not,
+every such receipt is refused.
