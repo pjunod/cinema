@@ -1947,8 +1947,14 @@ class VerdictTests(unittest.TestCase):
         self.assertEqual(written[0]["crates"]["app"]["passed"], ["app t::a"])
         self.assertEqual(written[0]["run"], self.plan["run"])
         self.assertIn("workspace_receipt=rust-units-workspace-%d" % self.plan["run"], log)
-        # A selected-scope plan writes none.
+        # A run with a failed test writes none: its failures take the upload step.
         written.clear()
+        with mock.patch.object(ru, "workspace_receipt", side_effect=record):
+            _receipt, log = self.verdict([self.receipt(1, ["app t::a"]), self.receipt(2, [], ["app t::b"])])
+        self.assertEqual(written, [])
+        self.assertIn("failures=true", log)
+        self.assertNotIn("workspace_receipt=", log)
+        # A selected-scope plan writes none.
         self.plan = {k: v for k, v in self.plan.items() if k not in ("scope", "adopt", "units", "adopted_crates")}
         with mock.patch.object(ru, "workspace_receipt", side_effect=record):
             _receipt, log = self.verdict([self.receipt(1, ["app t::a"])])
@@ -2651,7 +2657,11 @@ class RepositoryContractTests(unittest.TestCase):
     def test_a_workspace_scope_run_publishes_its_workspace_receipt_once(self):
         verdict = self.workflow.split("\n  verdict:\n", 1)[1].split("\n  rust_units_baseline:\n", 1)[0]
         gate = self.workflow.split("\n  gate:\n", 1)[1]
-        self.assertIn("name: ${{ steps.verdict.outputs.workspace_receipt }}", verdict)
+        # One step carries the receipt or the failures: the runner has no room for a 24th upload step.
+        self.assertIn("name: ${{ steps.verdict.outputs.workspace_receipt || "
+                      "format('rust-units-failures-{0}', github.run_id) }}", verdict)
+        self.assertIn("outputs.workspace_receipt != '' && 'workspace/receipt.json' || 'failures.json' }}", verdict)
+        self.assertIn("name: rust-units-failures-${{ github.run_id }}", self.workflow.split("\n  rust_units_baseline:\n", 1)[1])
         self.assertIn("name: ${{ steps.workspace.outputs.workspace_receipt }}", gate)
         self.assertIn("python3 -m validation.rust_units workspace-receipt", gate)
         # The gate writes it only when no verdict ran, so a run publishes one.

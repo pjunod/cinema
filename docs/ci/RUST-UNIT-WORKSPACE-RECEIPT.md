@@ -13,10 +13,12 @@ Part of [RUST-UNIT-FANOUT.md](RUST-UNIT-FANOUT.md) (its §4b). It describes how 
 - `adopt: false` adopts nothing: no receipt is looked up, and every due test
   must pass in this run.
 
-A workspace-scope run publishes `rust-units-workspace-<run>`, whose
+A workspace-scope run in which no test failed publishes
+`rust-units-workspace-<run>`, whose
 `receipt.json` records the commit, run, scope and adopt flag. For every unit
 crate at the head it also records the key, the test listing (count and
-SHA-256), the tests that passed in this run, any failures, and the adopted
+SHA-256), the tests that passed in this run, any failures (none, or the check refuses
+it), and the adopted
 passes grouped by the run whose receipt proved them. When a crate was skipped
 outright, the receipt also names the run whose receipt supplied its listing
 (`listing_run`). The verdict writes the receipt. When the run executed

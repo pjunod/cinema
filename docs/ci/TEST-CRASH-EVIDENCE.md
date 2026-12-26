@@ -61,7 +61,8 @@ cluster, uncapped and nightly checks.
 
 A development check (`compile.yml`) prints the backtrace in its log but uploads
 nothing: the runner keeps one copy of an action for every step that uses it, and
-that workflow already fills the space.
+that workflow already fills the space. The `Rust units: verdict` job is as full. A
+test holds every job of every workflow at 23 `upload-artifact` steps.
 
 Reading cores gets five minutes per test runner.
 
