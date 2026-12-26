@@ -1,1 +1,1 @@
-- **2026-12-24 · Sign in a new device from a signed-in one:** Claude (effort E-9ACACE1524), pull request 3000 with the nearby prompt, in review. A signed-out app shows a QR code that a signed-in Cinema app scans and approves. Next: lane, merge. [Design](../features/DEVICE-SIGN-IN.md).
+- **2026-12-24 · Sign in a new device from a signed-in one:** Landed 2026-12-25 (#3000), not yet run on phones or TVs. [Design](../features/DEVICE-SIGN-IN.md).
