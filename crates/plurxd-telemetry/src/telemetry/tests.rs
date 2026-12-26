@@ -1331,13 +1331,14 @@ async fn emit_stays_synchronous_under_a_wedged_writer_and_the_queue_stays_bounde
 
 #[test]
 fn a_store_outliving_its_writer_runtime_cannot_reuse_a_stale_sink() {
-    let runtime = || {
+    let runtime = |start_paused| {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
+            .start_paused(start_paused)
             .build()
             .expect("runtime")
     };
-    let old_runtime = runtime();
+    let old_runtime = runtime(false);
     let (old_store, old_sink) = old_runtime.block_on(async {
         let store: Arc<dyn Store> =
             Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("old store"));
@@ -1352,7 +1353,10 @@ fn a_store_outliving_its_writer_runtime_cannot_reuse_a_stale_sink() {
         identity.upgrade().is_none(),
         "registry must not retain the Store"
     );
-    runtime().block_on(async {
+    // The paused clock advances only while this runtime is idle with no Store
+    // call in flight. The two seconds below then measure a writer that is not
+    // working, never one that is waiting for a loaded machine.
+    runtime(true).block_on(async {
         let store: Arc<dyn Store> =
             Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("new store"));
         let new_sink = ensure_sink(Arc::clone(&store));
