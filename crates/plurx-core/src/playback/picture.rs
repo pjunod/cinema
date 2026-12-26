@@ -9,6 +9,7 @@
 use serde::Serialize;
 
 use crate::scan::dv_title::TitleElKind;
+use crate::transcode::dv_fel_qualification::{FelOutcome, FelRefusal};
 use crate::transcode::dv_processing::DvDestination;
 
 /// The source picture, from the probe and the complete-title scan.
@@ -80,9 +81,9 @@ pub struct PictureFacts<'a> {
     pub upgrade: UpgradeOutlook,
     pub title_scan: TitleScan,
     /// This node's stored FEL verdict covering the title's native recipe:
-    /// `Some(admitted)` once measured, `None` while unmeasured. Only a Full
-    /// FEL upgrade reads it.
-    pub fel_verdict: Option<bool>,
+    /// `None` while unmeasured. Only a Full FEL upgrade reads it, and Play
+    /// declines a refused one every time.
+    pub fel_verdict: Option<FelOutcome>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -98,7 +99,8 @@ pub enum PictureState {
     Preparing,
     /// The enhancement's Playback setting is off.
     OffInSettings,
-    /// Nothing would be added: the row shows only the format.
+    /// Nothing will be added: the row shows only the format, and why when a
+    /// stored verdict refused Full FEL.
     None,
 }
 
@@ -185,6 +187,19 @@ fn upgrade_label(destination: DvDestination, display_target_nits: Option<u32>) -
     }
 }
 
+/// Why a stored verdict keeps the plain conversion, in the row's words.
+fn refusal_label(refusal: FelRefusal) -> &'static str {
+    match refusal {
+        FelRefusal::AddsLessThanItLoses => "the enhancement layer adds less than re-encoding loses",
+        FelRefusal::TooLittlePicture => {
+            "too little of the title is lit to measure its enhancement layer"
+        }
+        FelRefusal::RendererRefused => {
+            "the enhancement layer cannot be rebuilt from this title's Dolby Vision metadata"
+        }
+    }
+}
+
 fn stage(
     id: &'static str,
     label: &'static str,
@@ -204,7 +219,7 @@ fn stage(
 fn stages_for(
     destination: DvDestination,
     scan: &TitleScan,
-    fel_verdict: Option<bool>,
+    fel_verdict: Option<FelOutcome>,
 ) -> Vec<PictureStage> {
     let (scan_state, scan_detail, job_id) = match scan {
         TitleScan::Recorded | TitleScan::NotApplicable => (StageState::Done, None, None),
@@ -229,18 +244,16 @@ fn stages_for(
         // one it runs on the first play after the scan, as the frozen play
         // plan decides the recipe. Prepare cannot do it ahead.
         stages.push(match fel_verdict {
-            Some(admitted) => stage(
+            Some(outcome) => stage(
                 "qualify_fel",
                 "Qualify the FEL",
                 StageState::Done,
-                Some(
-                    if admitted {
-                        "Measured"
-                    } else {
-                        "Measured: adds less than re-encoding loses"
+                Some(match outcome {
+                    FelOutcome::Admitted => "Measured".to_owned(),
+                    FelOutcome::Refused(refusal) => {
+                        format!("Declined: {}", refusal_label(refusal))
                     }
-                    .to_owned(),
-                ),
+                }),
                 None,
             ),
             None => stage(
@@ -255,6 +268,10 @@ fn stages_for(
                 None,
             ),
         });
+    }
+    if matches!(fel_verdict, Some(FelOutcome::Refused(_))) {
+        // Nothing follows a refusal: no play of this title switches.
+        return stages;
     }
     stages.push(stage(
         "ready",
@@ -309,7 +326,22 @@ pub fn picture_outlook(facts: &PictureFacts<'_>) -> PictureOutlook {
             // Every destination is better once the title scan has run: Profile
             // 8.1 must know the layer is full and qualify its recipe, and
             // HDR10-E and SDR map shot by shot only from the title's statistics.
-            let stages = stages_for(*destination, &facts.title_scan, facts.fel_verdict);
+            let fel_verdict = facts
+                .fel_verdict
+                .filter(|_| *destination == DvDestination::Profile81);
+            let stages = stages_for(*destination, &facts.title_scan, fel_verdict);
+            // Whatever the scan's state, Play declines a stored refusal, so
+            // neither Play nor Prepare can bring Full FEL to this title.
+            if let Some(FelOutcome::Refused(refusal)) = fel_verdict {
+                return PictureOutlook {
+                    next: Some(format!(
+                        "Stays on the Dolby Vision 8.1 conversion: {}",
+                        refusal_label(refusal)
+                    )),
+                    stages,
+                    ..plain(now)
+                };
+            }
             match &facts.title_scan {
                 TitleScan::NotQueued => PictureOutlook {
                     next: Some(format!("{what} after a title scan")),
@@ -408,30 +440,79 @@ mod tests {
         assert_eq!(row.stages[0].state, StageState::Todo);
     }
 
-    #[test]
-    fn a_stored_fel_verdict_reads_as_qualified_not_as_measured_on_the_next_play() {
-        let facts = |fel_verdict| PictureFacts {
+    fn full_fel(title_scan: TitleScan, fel_verdict: Option<FelOutcome>) -> PictureFacts<'static> {
+        PictureFacts {
             source: p7_fel(Some(TitleElKind::Fel)),
             delivered: dv(8),
             upgrade: UpgradeOutlook::Admitted {
                 destination: DvDestination::Profile81,
                 display_target_nits: None,
             },
-            title_scan: TitleScan::Recorded,
+            title_scan,
             fel_verdict,
-        };
-        let unmeasured = picture_outlook(&facts(None));
-        assert_eq!(unmeasured.stages[1].id, "qualify_fel");
-        assert_eq!(unmeasured.stages[1].state, StageState::Current);
-        let measured = picture_outlook(&facts(Some(true)));
-        assert_eq!(measured.stages[1].state, StageState::Done);
-        assert_eq!(measured.stages[1].detail.as_deref(), Some("Measured"));
-        let refused = picture_outlook(&facts(Some(false)));
-        assert_eq!(refused.stages[1].state, StageState::Done);
-        assert_eq!(
-            refused.stages[1].detail.as_deref(),
-            Some("Measured: adds less than re-encoding loses")
-        );
+        }
+    }
+
+    #[test]
+    fn full_fel_is_promised_only_while_the_stored_verdict_does_not_refuse_it() {
+        let ids = |row: &PictureOutlook| row.stages.iter().map(|s| s.id).collect::<Vec<_>>();
+        for (verdict, qualify, detail) in [
+            (None, StageState::Current, "Measured during the first play"),
+            (Some(FelOutcome::Admitted), StageState::Done, "Measured"),
+        ] {
+            let row = picture_outlook(&full_fel(TitleScan::Recorded, verdict));
+            assert_eq!(row.state, PictureState::UpgradesInPlay, "{verdict:?}");
+            assert_eq!(
+                row.next.as_deref(),
+                Some("Full FEL seconds after Play starts")
+            );
+            assert_eq!(ids(&row), ["title_scan", "qualify_fel", "ready"]);
+            assert_eq!(row.stages[1].state, qualify);
+            assert_eq!(row.stages[1].detail.as_deref(), Some(detail));
+        }
+        for (refusal, why) in [
+            (
+                FelRefusal::AddsLessThanItLoses,
+                "the enhancement layer adds less than re-encoding loses",
+            ),
+            (
+                FelRefusal::TooLittlePicture,
+                "too little of the title is lit to measure its enhancement layer",
+            ),
+            (
+                FelRefusal::RendererRefused,
+                "the enhancement layer cannot be rebuilt from this title's Dolby Vision metadata",
+            ),
+        ] {
+            let verdict = Some(FelOutcome::Refused(refusal));
+            let row = picture_outlook(&full_fel(TitleScan::Recorded, verdict));
+            assert_eq!(row.now, "Dolby Vision 8.1");
+            assert_eq!(row.state, PictureState::None);
+            assert_eq!(
+                row.next,
+                Some(format!("Stays on the Dolby Vision 8.1 conversion: {why}"))
+            );
+            assert_eq!(ids(&row), ["title_scan", "qualify_fel"]);
+            assert_eq!(row.stages[1].state, StageState::Done);
+            assert_eq!(row.stages[1].detail, Some(format!("Declined: {why}")));
+        }
+    }
+
+    #[test]
+    fn a_refused_title_offers_no_prepare_while_its_scan_is_outstanding() {
+        for scan in [
+            TitleScan::NotQueued,
+            TitleScan::Requested,
+            TitleScan::Pending {
+                job_id: "job-1".into(),
+                running: true,
+            },
+        ] {
+            let verdict = Some(FelOutcome::Refused(FelRefusal::AddsLessThanItLoses));
+            let row = picture_outlook(&full_fel(scan, verdict));
+            assert_eq!(row.state, PictureState::None);
+            assert_eq!(row.action, None);
+        }
     }
 
     #[test]

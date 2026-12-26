@@ -1044,9 +1044,10 @@ impl TranscodeManager {
             .fel_identity(&tools.fel_reconstruction_identity())
             .await?;
         let request = native_fel_request_from_probe(file, probe, identity)?;
+        use plurx_core::transcode::dv_fel_qualification::FelOutcome;
         match native_fel_verdict(probe, &request) {
-            Some(false) => return Ok(false),
-            Some(true) if !render_admitted => return Ok(false),
+            Some(FelOutcome::Refused(_)) => return Ok(false),
+            Some(FelOutcome::Admitted) if !render_admitted => return Ok(false),
             _ => {}
         }
         use plurx_core::store::dv_title_jobs::{FelHeadPurpose, FelHeadRequest};
@@ -1075,9 +1076,13 @@ impl TranscodeManager {
 
 impl TranscodeManager {
     /// This node's stored verdict covering `file`'s native FEL recipe:
-    /// `Some(admitted)`, or `None` when unmeasured or this node cannot name
+    /// what it decided, or `None` when unmeasured or this node cannot name
     /// its FEL identity. A read only; it never asks for a measurement.
-    pub async fn native_fel_stored_verdict(&self, file: &MediaFile, probe: &str) -> Option<bool> {
+    pub async fn native_fel_stored_verdict(
+        &self,
+        file: &MediaFile,
+        probe: &str,
+    ) -> Option<plurx_core::transcode::dv_fel_qualification::FelOutcome> {
         let identity = self
             .fel_identity(&crate::dv_tools::fel_reconstruction_identity())
             .await
@@ -1101,11 +1106,11 @@ fn native_fel_request_from_probe(
 fn native_fel_verdict(
     probe: &str,
     request: &plurx_core::transcode::dv_fel_qualification::FelRecipeRequest,
-) -> Option<bool> {
+) -> Option<plurx_core::transcode::dv_fel_qualification::FelOutcome> {
     use plurx_core::transcode::dv_fel_qualification::{verdict_for, VerdictState};
     match verdict_for(Some(probe), request) {
         VerdictState::Missing => None,
-        VerdictState::Current(verdict) => Some(verdict.admitted),
+        VerdictState::Current(verdict) => Some(verdict.outcome()),
     }
 }
 

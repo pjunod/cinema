@@ -51,7 +51,8 @@ States: `enhanced` (what plays now is already the enhanced picture),
 `upgrades_in_play` (available; switches seconds after Play starts),
 `can_prepare` (needs a title scan that is not queued), `preparing` (the scan
 is queued or running), `off_in_settings`, and `none` (the row shows only the
-format).
+format, or, when this node's stored FEL verdict refused the title, that it
+stays on the Dolby Vision 8.1 conversion and why).
 
 ### Prepare is a one-time analysis request
 
