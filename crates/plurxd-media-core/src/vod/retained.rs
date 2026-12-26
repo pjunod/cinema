@@ -896,7 +896,10 @@ impl RetainedVodArtifact {
             return Err(io::ErrorKind::InvalidData.into());
         }
         let mut hash = Sha256::new();
-        let mut buffer = [0_u8; 65_536];
+        // On the heap: an array here would sit inside this future and inside
+        // every future that awaits it, and each of those is copied onto the
+        // stack of the frame that polls it.
+        let mut buffer = vec![0_u8; 65_536];
         let mut read_bytes = 0_u64;
         loop {
             let read = file.read(&mut buffer).await?;
@@ -992,6 +995,9 @@ struct RetainedState {
     rolling_retired: VecDeque<Arc<RollingArtifact>>,
     bytes: u64,
     preparations: HashMap<uuid::Uuid, u64>,
+    /// The preparations still being built. Leftovers awaiting cleanup stay in
+    /// `preparations` only.
+    constructing: HashSet<uuid::Uuid>,
     cold_capacity: u64,
     cold_ready: bool,
     assembling: bool,
@@ -1007,6 +1013,18 @@ struct RetainedState {
 }
 
 impl RetainedState {
+    fn remaining(&self, budget: u64) -> u64 {
+        let reserved = self
+            .preparations
+            .values()
+            .fold(0_u64, |sum, bytes| sum.saturating_add(*bytes));
+        budget.saturating_sub(
+            self.bytes
+                .saturating_add(self.cold_capacity)
+                .saturating_add(reserved),
+        )
+    }
+
     fn artifact_count(&self) -> usize {
         self.entries.len()
             + self.retired.len()
@@ -1203,6 +1221,7 @@ impl RetainedArtifactRegistry {
         }
         let nonce = uuid::Uuid::new_v4();
         state.preparations.insert(nonce, cap);
+        state.constructing.insert(nonce);
         Some(Arc::new(
             super::copy_preparation::PreparationAllowance::new(shared, nonce, cap),
         ))
@@ -1211,17 +1230,36 @@ impl RetainedArtifactRegistry {
     /// What `budget` still admits beside retained bytes and open
     /// reservations.
     pub(super) fn remaining(&self, budget: u64) -> u64 {
+        self.state
+            .lock()
+            .expect("retained registry lock")
+            .remaining(budget)
+    }
+
+    /// [`Self::remaining`] as the next preparation claim will find it. `None`
+    /// until the startup inventories are done, and while a preparation is
+    /// being built: it holds its whole cap and gives back what it does not
+    /// use before the next claim, so what is left now is not what others
+    /// wait for.
+    pub(super) fn settled_remaining(&self, budget: u64) -> Option<u64> {
         let state = self.state.lock().expect("retained registry lock");
-        let reserved = state
-            .preparations
-            .values()
-            .fold(0_u64, |sum, bytes| sum.saturating_add(*bytes));
-        budget.saturating_sub(
-            state
-                .bytes
-                .saturating_add(state.cold_capacity)
-                .saturating_add(reserved),
-        )
+        (state.startup_done && state.cold_ready && state.constructing.is_empty())
+            .then(|| state.remaining(budget))
+    }
+
+    pub(super) fn end_construction(&self, nonce: uuid::Uuid) {
+        self.state
+            .lock()
+            .expect("retained registry lock")
+            .constructing
+            .remove(&nonce);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn test_finish_startup(&self) {
+        let mut state = self.state.lock().expect("retained registry lock");
+        state.startup_done = true;
+        state.cold_ready = true;
     }
 
     pub(super) fn set_cold_capacity(&self, bytes: u64, ready: bool) {
@@ -1254,11 +1292,9 @@ impl RetainedArtifactRegistry {
     }
 
     pub(super) fn release_preparation(&self, nonce: uuid::Uuid) {
-        self.state
-            .lock()
-            .expect("retained registry lock")
-            .preparations
-            .remove(&nonce);
+        let mut state = self.state.lock().expect("retained registry lock");
+        state.preparations.remove(&nonce);
+        state.constructing.remove(&nonce);
     }
     pub(super) fn retire_prepared(&self, artifact: Arc<RetainedVodArtifact>) {
         self.state
@@ -2886,6 +2922,7 @@ mod attachment_fixture {
         if encoded_candidate {
             file.audio_streams = vec![plurx_core::domain::AudioStream {
                 stream_id: None,
+                sample_entry: None,
                 commentary: false,
                 descriptions: false,
                 profile: None,
@@ -3275,6 +3312,19 @@ mod tests {
         post_attachment_output_facts_fixture,
     };
     use super::*;
+
+    /// `repair_exact` is awaited beneath every segment and playlist answer.
+    /// With its 64 KiB read buffer inline, each of those futures was over
+    /// 70 KB, and the HLS playlist path alone put 1.3 MB of poll frames on an
+    /// unoptimized build's stack.
+    #[test]
+    fn repair_exact_keeps_its_read_buffer_out_of_its_future() {
+        fn future_size<A, B, C, D, E, F, Fut>(_: impl FnOnce(A, B, C, D, E, F) -> Fut) -> usize {
+            std::mem::size_of::<Fut>()
+        }
+        let size = future_size(RetainedVodArtifact::repair_exact);
+        assert!(size < 16 * 1024, "repair_exact future is {size} bytes");
+    }
 
     #[tokio::test]
     async fn encoded_candidate_reuses_completed_output_with_resolved_claim_audio() {

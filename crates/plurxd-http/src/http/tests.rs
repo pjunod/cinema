@@ -15,6 +15,7 @@ use super::*;
 
 mod activity_routes;
 mod delegation;
+mod device_sign_ins;
 mod playback_devices;
 mod playback_handoffs;
 mod public_copy_wire;
@@ -1181,6 +1182,10 @@ async fn metrics_route_attribution_renders_fixed_labels_and_scoped_store_counts(
     );
     for (path, expected) in [
         ("/api/v1/auth/login", 0),
+        ("/api/v1/auth/device-sign-ins", 0),
+        ("/api/v1/auth/device-sign-ins/{id}/poll", 0),
+        ("/api/v1/auth/device-sign-ins/{id}/claim", 0),
+        ("/api/v1/auth/device-sign-ins/nearby", 0),
         ("/api/v1/home/previews", 1),
         ("/api/v1/libraries", 2),
         ("/api/v1/items/{id}", 3),
@@ -1189,6 +1194,7 @@ async fn metrics_route_attribution_renders_fixed_labels_and_scoped_store_counts(
         ("/api/v1/files/{id}/direct", 5),
         ("/api/v1/files/{id}/download", 5),
         ("/api/v1/files/{id}/content", 5),
+        ("/api/v1/files/{id}/audio-window", 5),
         ("/api/v1/files/{id}/subs/{subtitle}", 5),
         ("/library/parts/{file_id}/{mtime}/{name}", 5),
         ("/api/v1/system/search-index/rebuild", 6),
@@ -1664,6 +1670,7 @@ fn learner_route_matrix_admits_only_bounded_reads_and_node_local_media() {
         (Method::GET, "/internal/media/subtitle-source/7/2/webvtt"),
         // Scrub previews: the peer reads, and the two viewer reads.
         (Method::GET, "/internal/media/scrub-previews/7"),
+        (Method::POST, "/internal/media/scrub-previews/7/make"),
         (
             Method::GET,
             "/internal/media/scrub-previews/7/00112233aabbccdd/0",
@@ -1682,6 +1689,10 @@ fn learner_route_matrix_admits_only_bounded_reads_and_node_local_media() {
     }
     for (method, path) in [
         (Method::POST, "/api/v1/files/8/dv/active-area.json"),
+        (Method::POST, "/internal/media/scrub-previews/7"),
+        (Method::GET, "/internal/media/scrub-previews/7/make"),
+        (Method::POST, "/internal/media/scrub-previews/0/make"),
+        (Method::POST, "/internal/media/scrub-previews/7/8/make"),
         (Method::GET, "/api/v1/files/8/dv"),
         (Method::GET, "/api/v1/files/8/dv/active-area"),
         (Method::GET, "/api/v1/files/8/dv/active-area.json/extra"),
@@ -1771,6 +1782,11 @@ fn maintenance_route_matrix_keeps_admin_and_existing_sessions_but_blocks_new_wor
         (Method::POST, crate::sharing_handoff::PATH),
         (Method::POST, "/api/v1/auth/login"),
         (Method::POST, "/api/v1/auth/logout"),
+        (Method::POST, "/api/v1/auth/device-sign-ins"),
+        (Method::POST, "/api/v1/auth/device-sign-ins/claim"),
+        (Method::POST, "/api/v1/auth/device-sign-ins/request/poll"),
+        (Method::GET, "/api/v1/auth/device-sign-ins/nearby"),
+        (Method::POST, "/api/v1/auth/device-sign-ins/request/claim"),
         // Read beside /me so a client signed in to a node under
         // maintenance still lists only the sections that are on.
         (Method::GET, "/api/v1/features"),
@@ -6868,6 +6884,305 @@ async fn present_nodes_saves_is_public_and_leaves_a_standalone_identity_alone() 
     }
 }
 
+/// A browser's page load at `host`: its status and where it was sent.
+async fn page_load(app: &Router, uri: &str, host: &str) -> (StatusCode, Option<String>) {
+    let request = Request::builder()
+        .uri(uri)
+        .header("host", host)
+        .header("accept", "text/html,application/xhtml+xml,*/*;q=0.8")
+        .body(Body::empty())
+        .expect("request");
+    let response = app.clone().oneshot(request).await.expect("response");
+    let location = response
+        .headers()
+        .get("location")
+        .map(|value| value.to_str().expect("location").to_owned());
+    if location.is_some() {
+        assert_eq!(response.headers()["cache-control"], "no-store", "{uri}");
+    }
+    (response.status(), location)
+}
+
+/// `cluster.public_url` is stored canonically, refused only when it is not an
+/// address, cleared by an empty value, and public only while it is set.
+#[tokio::test]
+async fn public_url_is_validated_canonical_public_and_clearable() {
+    let (app, state) = test_app_with_state();
+    let admin = setup_admin(&app).await;
+    let save = |value: &str| {
+        put(
+            "/api/v1/settings",
+            Some(&admin),
+            json!({"cluster_public_url": value, "server_name": format!("at {value}")}),
+        )
+    };
+    let (_, info) = call(&app, get("/api/v1/server", None)).await;
+    assert!(info.get("public_url").is_none(), "{info}");
+
+    let (status, saved) = call(&app, save(" HTTPS://Cinema.Example:443/ ")).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["cluster_public_url"], "https://cinema.example");
+    let (_, info) = call(&app, get("/api/v1/server", None)).await;
+    assert_eq!(info["public_url"], "https://cinema.example", "{info}");
+
+    for refused in ["cinema.example", "https://cinema.example/web"] {
+        let (status, body) = call(&app, save(refused)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}: {body}");
+        // Refused before the first write, so no other field was saved.
+        let (_, info) = call(&app, get("/api/v1/server", None)).await;
+        assert_eq!(info["public_url"], "https://cinema.example");
+        assert_eq!(info["name"], "at  HTTPS://Cinema.Example:443/");
+    }
+
+    let (status, saved) = call(&app, save("")).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["cluster_public_url"], "");
+    let (_, info) = call(&app, get("/api/v1/server", None)).await;
+    assert!(info.get("public_url").is_none(), "{info}");
+    // What a save would refuse is not shown as an address either.
+    state
+        .store
+        .put_setting(
+            plurx_core::store::keys::CLUSTER_PUBLIC_URL,
+            "cinema.example",
+        )
+        .await
+        .expect("invalid value");
+    let (_, settings) = call(&app, get("/api/v1/settings", Some(&admin))).await;
+    assert_eq!(settings["cluster_public_url"], "");
+    let (status, _) = call(&app, save("")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        state
+            .store
+            .get_setting(plurx_core::store::keys::CLUSTER_PUBLIC_URL)
+            .await
+            .expect("setting")
+            .as_deref(),
+        Some("")
+    );
+}
+
+#[tokio::test]
+async fn page_loads_follow_the_public_url_until_nodes_are_shown() {
+    use plurx_core::store::keys;
+    let (app, state) = test_app_with_state();
+    let node = "10.42.0.3:32400";
+    let served = (StatusCode::OK, None);
+    let sent = |path: &str| {
+        (
+            StatusCode::FOUND,
+            Some(format!("https://cinema.example{path}")),
+        )
+    };
+    assert_eq!(page_load(&app, "/", node).await, served);
+
+    state
+        .store
+        .put_setting(keys::CLUSTER_PUBLIC_URL, "https://cinema.example")
+        .await
+        .expect("public address");
+    assert_eq!(page_load(&app, "/", node).await, sent("/"));
+    assert_eq!(
+        page_load(&app, "/library/7/list?sort=added&x=a%20b", node).await,
+        sent("/library/7/list?sort=added&x=a%20b")
+    );
+    // On this port `/web/index.html` is the web app too, not a Jellyfin answer.
+    assert_eq!(
+        page_load(&app, "/web/index.html", node).await,
+        sent("/web/index.html")
+    );
+    for path in ["/", "/web/index.html"] {
+        let head = Request::builder()
+            .method("HEAD")
+            .uri(path)
+            .header("host", node)
+            .header("accept", "text/html")
+            .body(Body::empty())
+            .expect("request");
+        let response = app.clone().oneshot(head).await.expect("response");
+        assert!(response.headers().get("location").is_none(), "HEAD {path}");
+    }
+    assert_eq!(page_load(&app, "/", "cinema.example").await, served);
+    assert_eq!(
+        page_load(&app, "/some/page", "cinema.example:32400").await,
+        served
+    );
+
+    // Even a request that looks like a page load gets its own answer anywhere
+    // but the web app's document.
+    for path in [
+        "/api/v1/server",
+        "/api/v1/settings",
+        "/api/v1/hls/session/index.m3u8",
+        "/api/nothing",
+        "/local/nothing",
+        "/assets/app.css",
+        "/assets/nothing.js",
+        "/manifest.webmanifest",
+        "/icons/icon-192.png",
+        "/healthz",
+        "/metrics",
+        "/identity",
+        "/library/sections",
+        "/library/parts/1/2/file.mkv",
+        "/photo/:/transcode",
+        "/jellyfin/System/Info/Public",
+        "/jellyfin/nothing",
+        "/download/plurx-android.apk",
+    ] {
+        let (status, location) = page_load(&app, path, node).await;
+        assert_eq!(location, None, "{path}");
+        assert_ne!(status, StatusCode::FOUND, "{path}");
+    }
+    let mut post = post("/some/page", None, json!({}));
+    post.headers_mut()
+        .insert("accept", "text/html".parse().expect("accept"));
+    post.headers_mut()
+        .insert("host", node.parse().expect("host"));
+    let response = app.clone().oneshot(post).await.expect("response");
+    assert!(response.headers().get("location").is_none());
+
+    for (switch, expected) in [("1", served.clone()), ("0", sent("/"))] {
+        state
+            .store
+            .put_setting(keys::CLUSTER_PRESENT_NODES, switch)
+            .await
+            .expect("switch");
+        assert_eq!(page_load(&app, "/", node).await, expected, "{switch}");
+    }
+    state
+        .store
+        .put_setting(keys::CLUSTER_PUBLIC_URL, "")
+        .await
+        .expect("clear");
+    assert_eq!(page_load(&app, "/", node).await, served);
+}
+
+/// The page is what an admin needs when the store is in trouble.
+#[tokio::test]
+async fn an_unreadable_public_url_serves_the_page_here() {
+    let dir = crate::test_tempdir().expect("database directory");
+    let db = dir.path().join("plurx.db");
+    let store = Arc::new(SqliteStore::open(&db).expect("store"));
+    let state = test_state_with_store(store, "test-node".into());
+    let app = router(state.clone());
+    state
+        .store
+        .put_setting(
+            plurx_core::store::keys::CLUSTER_PUBLIC_URL,
+            "https://cinema.example",
+        )
+        .await
+        .expect("public address");
+    assert_eq!(page_load(&app, "/", "10.42.0.3").await.0, StatusCode::FOUND);
+    rusqlite::Connection::open(&db)
+        .expect("fixture connection")
+        .execute_batch("ALTER TABLE settings RENAME TO settings_gone")
+        .expect("break the settings table");
+    assert!(
+        state
+            .applied
+            .setting(plurx_core::store::keys::CLUSTER_PUBLIC_URL)
+            .await
+            .is_err(),
+        "the read this test is about fails"
+    );
+    for path in ["/", "/some/page"] {
+        assert_eq!(
+            page_load(&app, path, "10.42.0.3").await,
+            (StatusCode::OK, None),
+            "{path}"
+        );
+    }
+}
+
+/// The check names what answered at the saved address, for an admin only, and
+/// a save never waits for it or depends on it.
+#[tokio::test]
+async fn the_public_url_check_reports_who_answers() {
+    use std::future::IntoFuture;
+    let (app, _state) = test_app_with_state();
+    let admin = setup_admin(&app).await;
+    let path = "/api/v1/settings/public-url";
+    assert_eq!(
+        call(&app, get(path, None)).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (status, check) = call(&app, get(path, Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(check, json!({"url": null, "answer": null}));
+
+    let listen = || async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let url = format!("http://{}", listener.local_addr().expect("address"));
+        (listener, url)
+    };
+    let (this, this_url) = listen().await;
+    let (other, other_url) = listen().await;
+    let (closed, closed_url) = listen().await;
+    drop(closed);
+    // A proxy that sends its node's own address as `Host`: the API answers,
+    // and every page load is sent back to the proxy.
+    let (rewriting, rewriting_url) = listen().await;
+    let node = app.clone();
+    let rewriting_app = Router::new().fallback(move |mut request: Request<Body>| {
+        let node = node.clone();
+        async move {
+            request
+                .headers_mut()
+                .insert("host", "10.42.0.3:32400".parse().expect("host"));
+            node.oneshot(request).await
+        }
+    });
+    // An address that moves its visitors to this server under the same host
+    // name, and one that moves them to it under another.
+    let moved = |to: String| {
+        Router::new().fallback(move |uri: axum::http::Uri| async move {
+            axum::response::Redirect::temporary(&format!("{to}{uri}"))
+        })
+    };
+    let (same_host, same_host_url) = listen().await;
+    let same_host_app = moved(this_url.clone());
+    let (elsewhere, elsewhere_url) = listen().await;
+    let elsewhere_app = moved(this_url.replace("127.0.0.1", "localhost"));
+    let other_app = Router::new().fallback(|| async { "a router's own page" });
+    let checks = async {
+        for (url, answer) in [
+            (&this_url, "this_server"),
+            (&other_url, "another_server"),
+            (&closed_url, "no_answer"),
+            (&rewriting_url, "redirect_loop"),
+            (&same_host_url, "this_server"),
+            (&elsewhere_url, "another_server"),
+        ] {
+            let (status, saved) = call(
+                &app,
+                put(
+                    "/api/v1/settings",
+                    Some(&admin),
+                    json!({"cluster_public_url": url}),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{saved}");
+            let (status, check) = call(&app, get(path, Some(&admin))).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(check, json!({"url": url, "answer": answer}));
+        }
+    };
+    tokio::select! {
+        _ = axum::serve(this, app.clone()).into_future() => panic!("the server stopped"),
+        _ = axum::serve(other, other_app).into_future() => panic!("the other server stopped"),
+        _ = axum::serve(rewriting, rewriting_app).into_future() => panic!("the proxy stopped"),
+        _ = axum::serve(same_host, same_host_app).into_future() => panic!("the redirect stopped"),
+        _ = axum::serve(elsewhere, elsewhere_app).into_future() => panic!("the redirect stopped"),
+        () = checks => {}
+    }
+}
+
 /// Readiness is advisory. Malformed or public addresses still refuse,
 /// and stale generations return 409. But "the tuner did not answer just now" is a thing the operator is
 /// *told*, not a thing they are held to — a feature nobody can switch on
@@ -7723,9 +8038,12 @@ async fn a_signed_in_reader_is_told_the_node_hostname_and_a_label_from_it() {
     let mut state = test_state_without_router();
     state.server_name = "plurx".into();
     state.node_hostname = Some("lab6".into());
+    // An advertised address alone does not make a server a cluster member.
+    state.cluster_advertisement = true;
     let app = router(state);
 
     let (_, public) = call(&app, get("/api/v1/server", None)).await;
+    assert_eq!(public["cluster_enabled"], true, "{public}");
     assert!(public.get("hostname").is_none(), "{public}");
     assert_eq!(
         call(&app, get("/api/v1/server/node", None)).await.0,
@@ -7735,7 +8053,10 @@ async fn a_signed_in_reader_is_told_the_node_hostname_and_a_label_from_it() {
     let token = setup_admin(&app).await;
     let (status, node) = call(&app, get("/api/v1/server/node", Some(&token))).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(node, json!({"hostname": "lab6", "display_name": "lab6"}));
+    assert_eq!(
+        node,
+        json!({"hostname": "lab6", "display_name": "lab6", "cluster_member": false})
+    );
 
     // A chosen name is kept; the hostname still says which machine.
     let (status, _) = call(
@@ -7751,7 +8072,7 @@ async fn a_signed_in_reader_is_told_the_node_hostname_and_a_label_from_it() {
     let (_, node) = call(&app, get("/api/v1/server/node", Some(&token))).await;
     assert_eq!(
         node,
-        json!({"hostname": "lab6", "display_name": "Living Room"})
+        json!({"hostname": "lab6", "display_name": "Living Room", "cluster_member": false})
     );
 
     let (_, system) = call(&app, get("/api/v1/system", Some(&token))).await;
@@ -8829,6 +9150,83 @@ async fn durable_library_activity_distinguishes_queued_from_remote_execution() {
     assert!(!activities.to_string().contains("waiting for a worker"));
 }
 
+/// Regression: a claim pass skipped an output preparation its node had no
+/// room for and Activity said only "Queued". The row now names the wait, by
+/// the claim's own rule, in the list and the job's detail; a row that fits,
+/// and any row while the node cannot measure its room, stays as it was.
+#[tokio::test]
+async fn a_queued_output_its_node_has_no_room_for_says_so_in_activity() {
+    use crate::vodserve::copy_preparation_fixture::{d2_queue_copy_row_sized, d2_store_with_file};
+    const ROOM: i64 = 10 << 30;
+    let (store, file, _source) = d2_store_with_file().await;
+    let state = test_state_with_store(Arc::clone(&store), "test-node".into());
+    let app = router(state.clone());
+    let admin = setup_admin(&app).await;
+    let waits = d2_queue_copy_row_sized(&store, &file, "test-node", "waits", ROOM, ROOM + 1).await;
+    let fits = d2_queue_copy_row_sized(&store, &file, "test-node", "fits", ROOM, ROOM).await;
+    let away = d2_queue_copy_row_sized(&store, &file, "elsewhere", "away", ROOM, ROOM + 1).await;
+    let listed = || async {
+        let (status, page) = call(
+            &app,
+            get(
+                "/api/v1/cluster/jobs?state=queued&kind=copy_output_prepare",
+                Some(&admin),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        page["jobs"]
+            .as_array()
+            .expect("jobs")
+            .iter()
+            .map(|row| {
+                (
+                    row["id"].as_str().expect("id").to_owned(),
+                    row["waiting_on"].clone(),
+                )
+            })
+            .collect::<std::collections::HashMap<_, _>>()
+    };
+    let before = listed().await;
+    assert_eq!(before.len(), 3);
+    assert!(
+        before.values().all(Value::is_null),
+        "a node with no scratch sample claims nothing: {before:?}"
+    );
+
+    let (root, _) = state.transcode.cache_location().expect("cache");
+    let cache = crate::playback_cache::lookup(root).expect("shared cache");
+    cache.configure_for_test(u64::MAX);
+    state.transcode.test_settle_output_room(ROOM);
+    assert_eq!(
+        state.transcode.observed_output_room(Some(50 << 30)),
+        None,
+        "an outdated cache inventory is not a lack of room"
+    );
+    cache.available_bytes(root).await.expect("inventory");
+    assert_eq!(
+        state.transcode.observed_output_room(Some(50 << 30)),
+        Some(ROOM)
+    );
+    let row = || async {
+        let job = store.background_job(&waits).await.expect("read");
+        serde_json::to_value(job.expect("row")).expect("job")
+    };
+    let stored = row().await;
+    let after = listed().await;
+    assert_eq!(after[&waits], "output_capacity:test-node");
+    assert!(after[&fits].is_null(), "an exact fit is claimable");
+    assert!(after[&away].is_null(), "an unread node is not guessed at");
+    let (status, detail) = call(
+        &app,
+        get(&format!("/api/v1/cluster/jobs/{waits}"), Some(&admin)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(detail["job"]["waiting_on"], "output_capacity:test-node");
+    assert_eq!(row().await, stored, "explaining the wait writes nothing");
+}
+
 #[tokio::test]
 async fn durable_job_api_is_admin_only_redacts_ownership_and_cancels_idempotently() {
     use plurx_core::store::background_jobs::{
@@ -9677,6 +10075,219 @@ async fn retry_cause_reopens_request_only_analysis_failures() {
     let (status, body) = call(&app, retry_cause()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["retried"], 0, "a second call acts on none: {body}");
+}
+
+/// One fragment-index request that `target` claimed and failed with `code`.
+async fn fail_index_request(
+    state: &AppState,
+    file: &plurx_core::domain::MediaFile,
+    id: &str,
+    target: &str,
+    pipeline: &str,
+    code: &str,
+    now_ms: i64,
+) {
+    state
+        .store
+        .enqueue_analysis_request(&plurx_core::store::NewAnalysisRequest {
+            request_id: id.into(),
+            file_id: file.id,
+            source_size: file.size,
+            source_mtime: file.mtime,
+            component: "fragment_index".into(),
+            pipeline_version: pipeline.into(),
+            video_identity: format!("video-{id}"),
+            requested_generation: format!("generation-{id}"),
+            priority: "normal".into(),
+            trigger: "background".into(),
+            force_rebuild: false,
+            target_node_id: target.into(),
+            not_before_ms: now_ms,
+            created_at_ms: now_ms,
+        })
+        .await
+        .expect("request");
+    let claimed = state
+        .store
+        .claim_analysis_request(target, now_ms + 1, now_ms + 30_000)
+        .await
+        .expect("claim")
+        .expect("claimed");
+    assert_eq!(claimed.request_id, id);
+    assert!(state
+        .store
+        .fail_analysis_request(id, target, claimed.fence, code, now_ms + 2)
+        .await
+        .expect("fail"));
+}
+
+/// A node that is offline reports no engine, which says nothing about its
+/// failures: "Retry all" and the single retry still act on them. A failure
+/// whose own target reports another engine is refused by both.
+#[tokio::test]
+async fn retry_acts_on_the_failures_of_a_node_that_does_not_report() {
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    let seeded = seed_content(&state).await;
+    let file = state
+        .store
+        .get_file(seeded.file)
+        .await
+        .expect("read file")
+        .expect("file");
+    let own = "e".repeat(64);
+    let start_ms = crate::state::clock_ms() - 800_000;
+    for (step, (id, target, code)) in [
+        ("retired-one", state.node_id.as_str(), "index_source_io"),
+        ("silent-one", "node-silent", "index_source_io"),
+        ("retired-all", state.node_id.as_str(), "source_unavailable"),
+        ("silent-all", "node-silent", "source_unavailable"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let now_ms = start_ms + 200_000 * i64::try_from(step).expect("step");
+        fail_index_request(&state, &file, id, target, &own, code, now_ms).await;
+    }
+    state
+        .store
+        .put_setting(
+            &plurx_core::store::background_jobs::job_pause_key(Some("analysis")),
+            "true",
+        )
+        .await
+        .expect("hold the lane");
+    let engines = crate::background_jobs::analysis_reconcile::engines_in(state.reconcile_context())
+        .await
+        .expect("inventory");
+    assert!(engines.contains_key(&state.node_id));
+    assert!(!engines.contains_key("node-silent"));
+
+    for (id, expected) in [
+        ("retired-one", StatusCode::CONFLICT),
+        ("silent-one", StatusCode::OK),
+    ] {
+        let (status, body) = call(
+            &app,
+            post(
+                &format!("/api/v1/analysis/jobs/{id}/retry"),
+                Some(&admin),
+                json!({}),
+            ),
+        )
+        .await;
+        assert_eq!(status, expected, "{id}: {body}");
+    }
+    let (status, body) = call(
+        &app,
+        post(
+            "/api/v1/cluster/jobs/retry-cause",
+            Some(&admin),
+            json!({"group": "analysis", "code": "source_unavailable"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        (&body["retried"], &body["skipped"]),
+        (&json!(1), &json!(0)),
+        "{body}"
+    );
+    // By the work they repeat, not their target: the queue pass a retry kicks
+    // re-homes a request whose target is not a member, as here.
+    let mut retried = state
+        .store
+        .analysis_requests(20)
+        .await
+        .expect("requests")
+        .into_iter()
+        .filter(|request| request.state == "queued")
+        .map(|request| request.video_identity)
+        .collect::<Vec<_>>();
+    retried.sort();
+    assert_eq!(retried, ["video-silent-all", "video-silent-one"]);
+}
+
+/// Failures a retry could only repeat are not in the causes, and pressing
+/// "Retry all" on their codes, twice, neither creates a request nor moves the
+/// count. The third row is a real failure, so the overview is not just empty.
+#[tokio::test]
+async fn retry_cause_never_recreates_a_dead_analysis_failure() {
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    let seeded = seed_content(&state).await;
+    let file = state
+        .store
+        .get_file(seeded.file)
+        .await
+        .expect("read file")
+        .expect("file");
+    let engine = crate::ffmpeg::fragment_index_engine_digest().await;
+    let retired = "f".repeat(64);
+    let start_ms = crate::state::clock_ms() - 600_000;
+    for (step, (id, pipeline, code)) in [
+        ("superseded", engine.as_str(), "pipeline_superseded"),
+        ("retired", retired.as_str(), "index_source_io"),
+        ("genuine", engine.as_str(), "source_unavailable"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // Each past the reader slot the row before it held, all before now.
+        let now_ms = start_ms + 200_000 * i64::try_from(step).expect("step");
+        fail_index_request(&state, &file, id, &state.node_id, pipeline, code, now_ms).await;
+    }
+    state
+        .store
+        .put_setting(
+            &plurx_core::store::background_jobs::job_pause_key(Some("analysis")),
+            "true",
+        )
+        .await
+        .expect("hold the lane");
+    // The upkeep pass reads the inventory; the overview only uses its result.
+    let engines = crate::background_jobs::analysis_reconcile::engines_in(state.reconcile_context())
+        .await
+        .expect("inventory");
+    assert_eq!(engines.get(&state.node_id), Some(&engine));
+
+    for press in 1..=2 {
+        for code in ["pipeline_superseded", "index_source_io"] {
+            let (status, body) = call(
+                &app,
+                post(
+                    "/api/v1/cluster/jobs/retry-cause",
+                    Some(&admin),
+                    json!({"group": "analysis", "code": code}),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(
+                (&body["retried"], &body["skipped"]),
+                (&json!(0), &json!(0)),
+                "press {press} on {code}: {body}"
+            );
+        }
+        let (_, overview) = call(&app, get("/api/v1/cluster/jobs/overview", Some(&admin))).await;
+        let causes = overview["causes"].as_array().expect("causes");
+        assert_eq!(causes.len(), 1, "press {press}: {overview}");
+        assert_eq!(
+            (&causes[0]["code"], &causes[0]["count"]),
+            (&json!("source_unavailable"), &json!(1)),
+            "press {press}"
+        );
+        assert_eq!(
+            state
+                .store
+                .analysis_requests(10)
+                .await
+                .expect("requests")
+                .len(),
+            3,
+            "press {press} created nothing"
+        );
+    }
 }
 
 /// A cause retry stopped by its cap hands back a cursor, and the next call
@@ -10626,6 +11237,7 @@ async fn developer_readiness_reports_what_it_reads_and_admits_what_it_cannot() {
             "subtitle_stored_sources",
             "subtitle_cluster_sources",
             "subtitle_backfill",
+            "subtitle_speech_engine",
             "chapter_thumbnails",
             "scrub_previews",
             "dolby_vision_convert",
@@ -11822,7 +12434,11 @@ async fn the_ingress_list_is_for_signed_in_viewers_and_nobody_else() {
         StatusCode::OK,
         "an ordinary viewer's player needs this list: {body}"
     );
-    assert!(body["node_urls"].is_array(), "{body}");
+    assert_eq!(
+        body,
+        json!({ "node_urls": [], "nodes": [] }),
+        "a standalone node has no other way in to offer"
+    );
 
     let (status, _) = call(&app, get("/api/v1/cluster/ingress", Some(&admin))).await;
     assert_eq!(status, StatusCode::OK);
@@ -17590,6 +18206,237 @@ async fn progressive_remux_delivers_first_playable_video_and_selected_audio() {
     }
 }
 
+/// A file whose audio sample entry misnames its essence, end to end: the
+/// scanner records the label beside the probed codec, `/decision` answers a
+/// copy remux instead of direct play, and the progressive remux that plan
+/// names really does deliver the track under an `ec-3` entry whose `dec3`
+/// places the dependent substream. Nothing is encoded on the way.
+#[tokio::test]
+async fn an_ac3_labelled_eac3_file_is_scanned_decided_and_remuxed_under_its_own_entry() {
+    use plurx_core::fmp4::{
+        dolby_audio_sample_entry_facts, DolbyAudioSampleEntryFacts, FragmentReader, Unit,
+    };
+
+    plurx_core::testfixtures::require_ffmpeg();
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    let seed = seed_content(&state).await;
+    let dir = crate::test_tempdir().expect("mislabelled audio fixture");
+    let source = dir.path().join("ac3-labelled-eac3.mp4");
+    std::fs::write(&source, plurx_core::testfixtures::ac3_labelled_eac3_mp4(64)).expect("fixture");
+
+    let scan = plurx_core::scan::probe::probe(&source)
+        .await
+        .expect("scan source");
+    let [audio] = scan.audio_streams.as_slice() else {
+        panic!("one audio stream: {:?}", scan.audio_streams);
+    };
+    assert_eq!(audio.codec, "eac3");
+    assert_eq!(audio.channels, Some(8));
+    assert_eq!(audio.sample_entry.as_deref(), Some("ac-3"));
+    let metadata = std::fs::metadata(&source).expect("metadata");
+    let mtime = metadata
+        .modified()
+        .expect("modified")
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("duration since");
+    let file = state
+        .store
+        .upsert_file(
+            seed.movie,
+            source.to_str().expect("UTF-8 fixture path"),
+            metadata.len() as i64,
+            mtime.as_secs() as i64,
+            &scan,
+        )
+        .await
+        .expect("catalogue fixture");
+
+    let caps = "acodec=aac,ac3,eac3&container=mp4&hdr=0";
+    let (status, decision) = call(
+        &app,
+        get(
+            &format!("/api/v1/files/{file}/decision?{caps}"),
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{decision}");
+    assert_eq!(decision["method"], "remux", "{decision}");
+    assert_eq!(decision["delivery"]["mode"], "remux", "{decision}");
+    assert_eq!(decision["delivery"]["aac"], false, "{decision}");
+    assert_eq!(
+        decision["reasons"],
+        json!([
+            "audio track is labelled AC-3 in this MP4 but carries E-AC-3; relabelled through \
+             copy delivery"
+        ]),
+        "{decision}"
+    );
+    let url = decision["delivery"]["url"].as_str().expect("remux URL");
+    assert_eq!(url, format!("/api/v1/files/{file}/stream.mp4"));
+
+    let response = app
+        .clone()
+        .oneshot(get(&format!("{url}?{caps}"), Some(&admin)))
+        .await
+        .expect("progressive response");
+    let status = response.status();
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .expect("response body")
+        .to_bytes();
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let mut reader = FragmentReader::new();
+    reader.push(&body);
+    let mut init = None;
+    let mut media_bytes = 0;
+    while let Some(unit) = reader.next_unit().expect("progressive fMP4") {
+        match unit {
+            Unit::Init(found) => init = Some(found),
+            Unit::Fragment(fragment) => media_bytes += fragment.bytes.len(),
+            Unit::Trailer => {}
+        }
+    }
+    assert_eq!(
+        dolby_audio_sample_entry_facts(&init.expect("init segment")).expect("Dolby entry"),
+        DolbyAudioSampleEntryFacts {
+            codec: "ec-3",
+            channels: 8,
+            joc_complexity: None,
+        }
+    );
+    assert!(
+        media_bytes > 64 * (2560 + 512),
+        "every access unit is copied: {media_bytes}"
+    );
+}
+
+/// The same fault on a track that is not the container's default. A direct
+/// play would hand that track over too, so the file is copy-remuxed whichever
+/// track is asked for; the reason names the other track when the judged one
+/// is sound, and the relabel when the mislabelled track is the one chosen.
+#[tokio::test]
+async fn a_file_with_an_ac3_labelled_eac3_track_is_remuxed_whichever_track_is_selected() {
+    use plurx_core::domain::{AudioStream, ProbeResult};
+
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    let seeded = seed_content(&state).await;
+    let dir = crate::test_tempdir().expect("media dir");
+    let path = dir.path().join("Second Track Mislabelled.mp4");
+    std::fs::write(&path, b"\x00\x00\x00\x18ftypmp42 placeholder").expect("media file");
+    let file = state
+        .store
+        .upsert_file(
+            seeded.movie,
+            &path.to_string_lossy(),
+            24,
+            1,
+            &ProbeResult {
+                duration_ms: Some(60_000),
+                container: Some("mp4".into()),
+                video_codec: Some("h264".into()),
+                width: Some(1920),
+                height: Some(1080),
+                audio_streams: vec![
+                    AudioStream {
+                        index: 0,
+                        codec: "aac".into(),
+                        channels: Some(2),
+                        language: Some("eng".into()),
+                        default: true,
+                        sample_entry: Some("mp4a".into()),
+                        ..Default::default()
+                    },
+                    AudioStream {
+                        index: 1,
+                        codec: "eac3".into(),
+                        channels: Some(8),
+                        sample_rate: Some(48_000),
+                        language: Some("fre".into()),
+                        sample_entry: Some("ac-3".into()),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("file");
+    let caps = "vcodec=h264&acodec=aac,ac3,eac3&container=mp4&hdr=0";
+
+    for query in ["", "&audio=0"] {
+        let (status, body) = call(
+            &app,
+            get(
+                &format!("/api/v1/files/{file}/decision?{caps}{query}"),
+                Some(&admin),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["method"], "remux", "{query}: {body}");
+        assert_eq!(body["delivery"]["aac"], false, "{query}: {body}");
+        assert_eq!(
+            body["reasons"],
+            json!([
+                "another audio track is labelled AC-3 in this MP4 but carries E-AC-3, so the \
+                 file is not sent as it is"
+            ]),
+            "{query}: {body}"
+        );
+    }
+
+    let (status, selected) = call(
+        &app,
+        get(
+            &format!("/api/v1/files/{file}/decision?{caps}&audio=1"),
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{selected}");
+    assert_eq!(selected["method"], "remux", "{selected}");
+    assert_eq!(selected["delivery"]["aac"], false, "{selected}");
+    assert_eq!(
+        selected["delivery"]["url"],
+        format!("/api/v1/files/{file}/stream.mp4?audio=1"),
+        "{selected}"
+    );
+    assert!(
+        selected["reasons"]
+            .as_array()
+            .is_some_and(|reasons| reasons.iter().any(|reason| {
+                reason
+                    == "audio track is labelled AC-3 in this MP4 but carries E-AC-3; \
+                        relabelled through copy delivery"
+            })),
+        "{selected}"
+    );
+
+    // The item detail carries the fact a client would show.
+    let (status, detail) = call(
+        &app,
+        get(&format!("/api/v1/items/{}", seeded.movie), Some(&admin)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    let streams = detail["files"]
+        .as_array()
+        .and_then(|files| {
+            files
+                .iter()
+                .find(|entry| entry["id"] == file)
+                .map(|entry| entry["audio_streams"].clone())
+        })
+        .expect("the file's audio streams");
+    assert_eq!(streams[1]["codec"], "eac3", "{streams}");
+    assert_eq!(streams[1]["sample_entry"], "ac-3", "{streams}");
+}
+
 /// A node whose finite trial lane is held by a real registration, and a
 /// request for the progressive remux of a file it can deliver.
 #[cfg(target_os = "linux")]
@@ -18375,6 +19222,80 @@ async fn processed_hdr10_setting_routes_a_non_dv_client_over_hls() {
             progressive["delivery"].get("requires_hls").is_none(),
             "{progressive}"
         );
+    }
+}
+
+/// The route's own output, from the start and after a seek that lands on the
+/// first picture: the header names film zero and the first picture is there.
+#[tokio::test]
+async fn progressive_remux_serves_the_film_zero_it_names() {
+    use plurx_core::domain::{AudioStream, ProbeResult};
+
+    crate::transcode::require_ffmpeg();
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    let seeded = seed_content(&state).await;
+    let dir = crate::test_tempdir().expect("progressive route");
+    let source = dir.path().join("Film.mkv");
+    plurx_core::testfixtures::run(
+        std::process::Command::new(crate::ffmpeg::ffmpeg_bin())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=192x108:rate=25:duration=4")
+            .args(["-f", "lavfi", "-i", "sine=sample_rate=48000:duration=4"])
+            .args(["-c:v", "libx264", "-preset", "ultrafast"])
+            .args(["-pix_fmt", "yuv420p", "-g", "50", "-bf", "3"])
+            .args(["-c:a", "aac"])
+            .arg(&source),
+    );
+    let metadata = std::fs::metadata(&source).expect("film");
+    let modified = metadata.modified().expect("mtime");
+    let file = state
+        .store
+        .upsert_file(
+            seeded.movie,
+            &source.to_string_lossy(),
+            metadata.len() as i64,
+            modified
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("unix mtime")
+                .as_secs() as i64,
+            &ProbeResult {
+                duration_ms: Some(4_000),
+                container: Some("mkv".into()),
+                video_codec: Some("h264".into()),
+                width: Some(192),
+                height: Some(108),
+                bit_depth: Some(8),
+                audio_streams: vec![AudioStream {
+                    index: 0,
+                    codec: "aac".into(),
+                    channels: Some(1),
+                    default: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("seed film");
+    for start in ["0", "1"] {
+        let path = format!(
+            "/api/v1/files/{file}/stream.mp4?start={start}&audio=0&vcodec=h264&acodec=aac&container=mp4"
+        );
+        let response = app
+            .clone()
+            .oneshot(get(&path, Some(&admin)))
+            .await
+            .expect("progressive response");
+        assert_eq!(response.status(), StatusCode::OK, "start {start}");
+        assert_eq!(response.headers()["x-plurx-media-origin-ms"], "0");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("whole film");
+        let out = dir.path().join(format!("out-{start}.mp4"));
+        std::fs::write(&out, body).expect("served film");
+        let pictures = super::stream::tests::packet_times(&out, "v:0");
+        assert!(pictures[0].abs() < 0.001, "start {start}: {}", pictures[0]);
     }
 }
 
@@ -24581,6 +25502,7 @@ async fn seed_two_version_movie(state: &AppState) -> (i64, i64) {
                 bitrate: Some(56_000_000),
                 audio_streams: vec![AudioStream {
                     stream_id: None,
+                    sample_entry: None,
                     commentary: false,
                     descriptions: false,
                     profile: None,
@@ -24614,6 +25536,7 @@ async fn seed_two_version_movie(state: &AppState) -> (i64, i64) {
                 bitrate: Some(5_000_000),
                 audio_streams: vec![AudioStream {
                     stream_id: None,
+                    sample_entry: None,
                     commentary: false,
                     descriptions: false,
                     profile: None,
@@ -24826,6 +25749,7 @@ async fn facts_skip_photos_and_folders() {
                 bitrate: Some(8_000_000),
                 audio_streams: vec![plurx_core::domain::AudioStream {
                     stream_id: None,
+                    sample_entry: None,
                     commentary: false,
                     descriptions: false,
                     profile: None,
@@ -27569,7 +28493,8 @@ async fn tags_filter_the_grid_drive_search_and_fill_home_rows() {
         post(
             &format!("/api/v1/tags/{tag}/items"),
             Some(&admin),
-            json!({"add": [seed.movie]}),
+            // The web UI sends exact text; other clients send numbers.
+            json!({"add": [seed.movie.to_string()]}),
         ),
     )
     .await;
@@ -27789,6 +28714,22 @@ async fn tagged_video_inside_a_folder_appears_in_its_reordered_home_row() {
     let (status, tags) = call(&app, put(&path, Some(&admin), json!({"tag_ids": [tag]}))).await;
     assert_eq!(status, StatusCode::OK, "{tags}");
     assert_eq!(tags["tags"][0]["id"], tag, "{tags}");
+    // Its photo sibling is refused, not silently skipped; the folder is taggable.
+    let path = format!("/api/v1/items/{}/tags", seed.photo);
+    let (status, body) = call(&app, put(&path, Some(&admin), json!({"tag_ids": [tag]}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    // An edit answers with the tag's current count.
+    let (status, edited) = call(
+        &app,
+        patch(
+            &format!("/api/v1/tags/{tag}"),
+            Some(&admin),
+            json!({"color": "blue"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{edited}");
+    assert_eq!(edited["item_count"], 1, "{edited}");
 
     let (status, grid) = call(
         &app,
@@ -29147,8 +30088,10 @@ async fn binge_routes_start_join_skip_leave_and_end_without_wire_ids() {
             ("binge_end".to_owned(), Some(json!(true))),
             ("binge_join".to_owned(), None),
             ("skipped".to_owned(), None),
+            ("unwatched".to_owned(), None),
         ],
-        "bo left before any drain claimed the join: it went, and no leave"
+        "bo left before any drain claimed the join: it went, and no leave; \
+         the skip taken back is an unwatched"
     );
     for body in &bodies {
         assert!(!body.contains(&paul_wire), "{body}");

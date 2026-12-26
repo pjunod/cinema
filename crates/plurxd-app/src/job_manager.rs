@@ -6032,6 +6032,10 @@ impl JobManager {
         }
         {
             let state = Arc::clone(self);
+            tokio::spawn(async move { state.backfill_audio_sample_entries().await });
+        }
+        {
+            let state = Arc::clone(self);
             tokio::spawn(async move { state.backfill_luminance_facts().await });
         }
         {
@@ -6873,6 +6877,90 @@ impl JobManager {
             fenced = page.fenced,
             cursor = page.cursor,
             "field-order backfill: considered stored probe rows"
+        );
+    }
+
+    /// Give each probed row's audio streams the ISO-BMFF sample-entry label
+    /// its stored probe document carries.
+    ///
+    /// The scanner writes the label for new and changed files. The playback
+    /// decision reads it to keep a file whose audio entry misnames its
+    /// essence off direct play, and an unchanged file is never rescanned, so
+    /// without this walk such a title would keep its broken direct play. It
+    /// never opens media or launches ffprobe; the page and its fenced write
+    /// are `plurx_core::store::audio_sample_entry_backfill_page`.
+    async fn backfill_audio_sample_entries(self: Arc<Self>) {
+        const BACKFILL_PER_TICK: i64 = 256;
+
+        match self
+            .store
+            .get_setting(keys::JOB_AUDIO_SAMPLE_ENTRY_BACKFILL_DONE)
+            .await
+        {
+            Ok(Some(_)) => return,
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%error, "reading the audio sample-entry backfill stamp");
+                return;
+            }
+        }
+        let lease = match self
+            .acquire_job("catalogue:audio-sample-entry".to_owned())
+            .await
+        {
+            Ok(Some(lease)) => lease,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(%error, "audio sample-entry backfill lease failed");
+                return;
+            }
+        };
+        let _lease = lease;
+        let cursor_key = self.local_job_key(keys::JOB_AUDIO_SAMPLE_ENTRY_BACKFILL_CURSOR);
+        let cursor = self
+            .store
+            .get_setting(&cursor_key)
+            .await
+            .ok()
+            .flatten()
+            .map(|value| plurx_core::store::AudioSampleEntryBackfillCursor::parse(&value))
+            .unwrap_or_default();
+        let page = match plurx_core::store::audio_sample_entry_backfill_page(
+            self.store.as_ref(),
+            cursor,
+            BACKFILL_PER_TICK,
+        )
+        .await
+        {
+            Ok(page) => page,
+            Err(error) => {
+                tracing::warn!(%error, "audio sample-entry backfill page failed");
+                return;
+            }
+        };
+        if page.complete {
+            tracing::info!("audio sample-entry backfill: complete");
+            return;
+        }
+        if let Some((file_id, error)) = &page.write_error {
+            tracing::warn!(file_id, %error, "writing backfilled audio sample entries");
+        }
+        // The cursor also moves back: a pass that met work starts over.
+        if page.cursor != cursor {
+            if let Err(error) = self
+                .store
+                .put_setting(&cursor_key, &page.cursor.to_string())
+                .await
+            {
+                tracing::warn!(%error, "moving the audio sample-entry backfill cursor");
+            }
+        }
+        tracing::info!(
+            updated = page.updated,
+            unchanged = page.unchanged,
+            fenced = page.fenced,
+            cursor = %page.cursor,
+            "audio sample-entry backfill: considered stored probe rows"
         );
     }
 
@@ -9115,6 +9203,7 @@ impl JobManager {
             let cross_node = transcode.pretranscode_worker_idle();
             let now = clock_ms();
             let excluded = self.analysis_executor_exclusions(now);
+            let viewers_only = transcode.admissions().live_is_waiting();
             let request = match self
                 .store
                 .claim_analysis_request_for_capacity_in_mode(
@@ -9122,7 +9211,7 @@ impl JobManager {
                     engine.as_deref(),
                     now,
                     now.saturating_add(retry_policy.lease_ms),
-                    transcode.admissions().live_is_waiting(),
+                    viewers_only,
                     targeted_only,
                     cross_node,
                     &excluded,
@@ -9131,7 +9220,23 @@ impl JobManager {
                 .await
             {
                 Ok(Some(request)) => request,
-                Ok(None) => break,
+                // The claim took no background work, so ask for none.
+                Ok(None) if viewers_only => break,
+                Ok(None) => {
+                    let claimant = plurx_core::store::reader_turns::AnalysisClaimant {
+                        node_id: node_id.clone(),
+                        pipeline_version: engine.clone(),
+                        targeted_only,
+                        cross_node,
+                        excluded_video_identities: excluded,
+                        mode,
+                        now_ms: now,
+                    };
+                    if let Err(error) = self.store.want_reader_for_analysis(claimant).await {
+                        tracing::debug!(%error, "analysis reader want not recorded");
+                    }
+                    break;
+                }
                 Err(error) => {
                     tracing::warn!(%error, "claiming an analysis request");
                     break;
@@ -9611,6 +9716,7 @@ impl JobManager {
             crate::subtitles::SparseTimeline::Raw,
             Some(attested.observation.object_version.as_str()),
             crate::process_control::ChildWork::background("subtitle source extraction"),
+            &stage,
         )
         .await
         .map_err(|error| match error {
@@ -10310,9 +10416,20 @@ impl JobManager {
         tokio::pin!(hashing);
         let attested = tokio::select! {
             result = &mut hashing => {
-                result.map_err(|_| AnalysisResolutionError::Retry {
-                    code: "source_attestation_failed",
-                    charge_attempt: true,
+                result.map_err(|reason| {
+                    // The queue row keeps only the code; this is the one
+                    // place that says which read, check or checkpoint failed.
+                    tracing::warn!(
+                        request_id = %request.request_id,
+                        file_id = file.id,
+                        claim_lost = lost.is_cancelled(),
+                        %reason,
+                        "analysis source attestation failed"
+                    );
+                    AnalysisResolutionError::Retry {
+                        code: "source_attestation_failed",
+                        charge_attempt: true,
+                    }
                 })?
             }
             () = self.wait_for_cluster_fragment_index_stop(transcode, Some(request), lost, &attestation_budget) => {

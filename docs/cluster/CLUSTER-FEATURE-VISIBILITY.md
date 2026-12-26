@@ -141,6 +141,9 @@ stops offering work to a node that will refuse it. The media-pool snapshot
 carries the node's `admission` for this; a node that reports none (an older
 build, a node off Linux, or no ledger) is not judged on it. Request paths read
 the ledger's cached sample; a background loop refreshes it every 15 s.
+The same loop samples the feature toggles, which are Store reads, for the
+cluster status route: it answers without the Store, so `refusing_features`
+there uses the last toggles read successfully.
 
 *Endpoint.* `GET /api/v1/cluster/features` (admin). The serving node answers
 for itself and fans out to peers the way `internal_activity.rs` does, through

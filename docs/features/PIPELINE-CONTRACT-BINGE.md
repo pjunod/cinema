@@ -50,7 +50,7 @@ outbox row in the statement that writes the progress or the mark, on SQLite
 and Hiqlite, so Plex marks and coalesced Jellyfin finals are sent too. A Plex
 `/:/scrobble` or `/:/unscrobble` is a manual mark, so it is sent with
 `source: mark`. A Trakt or sharing import only raises the markers and sends
-nothing. `unwatched` comes only from a manual unmark.
+nothing. `unwatched` comes only from a manual unmark, or from taking a skip back.
 
 - **Order.** The claim skips a row while an earlier row for the same
   `(user_id, show)` is pending. So a bulk mark of a show drains one row per
@@ -90,7 +90,11 @@ nothing. `unwatched` comes only from a manual unmark.
   playback first passes 2 minutes or 5% of the runtime, whichever is earlier.
   It is decided where progress is saved, so every client counts the same. A
   watch-through ends at `watched`, and a rewatch sends `started` again.
-- **`unwatched`** (built) is sent when a user marks an episode unwatched.
+- **`unwatched`** (built) is sent when a user marks an episode unwatched, and
+  when a member takes back *Skip this episode* on one they have not watched.
+  That one carries `"skip_undone": true`, and Curator 0.67.4 and later drop
+  the skip with it; an older one keeps the episode skipped. An ordinary
+  mark-unwatched leaves a skip in place on both sides.
 - **`skipped`** is sent when a member chooses *Skip this episode* (the show
   page and Up next offer it). Without it, an episode a member passed over
   stops waiting for them 7 days later.
@@ -246,7 +250,19 @@ clauses are unchanged, so a mid-watch beat still runs no trigger body.
 
 - **Who is named.** A read sends `user_id` only for an admin, or a user
   with an `active` member row for that show's plan (any plan, for the read
-  without ids). The poller also reads a `requested` member under their own
+  without ids), or, while the mirror has no open plan for the show, a user
+  whose own `binge_start` for it Curator received in the last 30 days and who
+  has not left it since. The mirror can be a poll old, so this can name them
+  on a read of a plan someone else opened minutes ago; Curator answers as to
+  any outsider. That last read
+  is how the person who asked learns the owner declined, and why: Curator
+  answers `state: "declined"` with `declined_reason` to them alone, for 7
+  days (curator 0.67.5). A request the owner leaves longer than 30 days is
+  declined unseen, since the delivered start is gone by then. The apps offer
+  that person no Start while they are told so; the owner can still open a
+  binge on the show. A plan closed before any poll saw it leaves an accepted
+  start behind: the poller asks about it (anonymously) and, told there is no
+  plan, removes the start and expires its invitations. The poller also reads a `requested` member under their own
   id, for that plan only, once Curator has their `binge_join` (delivered,
   or delivered and purged): Curator already knows them there. Every other
   read is anonymous; no read names one person for another.
@@ -313,7 +329,11 @@ clauses are unchanged, so a mid-watch beat still runs no trigger body.
   `active` member. **Leave** sends `binge_leave` only for a plan Curator
   may have seen the person in and drops a join no drain claimed. **Skip**
   sends `skipped` once per membership, for an active member's regular
-  episode; taking it back sends nothing. **End** is for the requester, or an admin, sent with
+  episode; taking it back sends one `unwatched` with `skip_undone`, unless they have watched the
+  episode since (the watch is then what counts). A leave part-way through an
+  episode queues that person's `holder` for it ahead of the `binge_leave`, in
+  the same transaction and lane, so the episode is never free to go in
+  between. **End** is for the requester, or an admin, sent with
   `"admin": true`; an admin's `binge_status` read says so too.
 - **Ignored plan events.** A plan event Curator answers `200 {"matched":
   false}` fails for good (a leave: see below), so nothing it ignored is
@@ -443,7 +463,15 @@ These are the frames of the UI proposal:
    the reason), ready, downloading, searching or not aired yet. *Get them
    back* stays admin-only, as today.
 3. **Up next.** Ready (countdown), almost ready (countdown held), not
-   available yet, or waiting on the group.
+   available yet, or waiting on the group. The library learns of an episode
+   only when its file is scanned, so the plan's `episodes` say when one after
+   the library's last is not here yet, or, for an active member, one in a gap
+   before its next is downloading, searched for or waiting for space. The card
+   names that one, with no Skip until it has an item, and becomes the library's
+   episode when it lands. Once its file is on disk in Curator the card waits 4
+   polls (2 minutes) for the scan, then gives way to the library's next, or
+   closes: the file may be filed under another episode. The library's own next episode
+   never waits for that read; the end of the library waits 3 s at most.
 4. **Home rail, "Binging".** The signed-in user's plans, their invitations,
    and the plans the owner opened that they may join.
 5. **Join, invite, paused and end dialogs.** A non-member can *Ask to join*

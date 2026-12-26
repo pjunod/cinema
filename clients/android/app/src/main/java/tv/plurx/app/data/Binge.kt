@@ -104,6 +104,8 @@ data class BingeStatus(
     val waiting_for: List<Long?> = emptyList(),
     val plan_id: Long? = null,
     val approver: String? = null,
+    /** Why the owner declined, sent only to the person who asked. */
+    val declined_reason: String? = null,
     val lookahead: Int? = null,
     val keep_after: Int? = null,
     val pause_days: Int? = null,
@@ -178,6 +180,8 @@ internal object BingeCopy {
         "state.complete" to "Finished · everyone has watched the last episode",
         "state.ended" to "This binge has ended",
         "state.declined" to "{approver} declined this binge",
+        "state.declined_unnamed" to "This binge was declined",
+        "state.declined_reason" to "Reason: {reason}",
         "waiting.space" to "Waiting for space",
         "waiting.floor" to "Waiting for space on the server",
         "waiting.approval" to "Waiting for approval",
@@ -385,6 +389,9 @@ internal fun bingeRole(status: BingeStatus?, viewer: BingeViewer): BingeRole {
     // A start the person withdrew, or a plan they are leaving, is pending:
     // nothing else may be offered until Curator has taken it back.
     if (local.leaving.isNotEmpty() || local.starting.any { it.leaving }) return BingeRole.Leaving
+    // Declined: the poller may not have cleared the membership or the accepted
+    // start yet. A start still on its way is a newer request.
+    if (status.state == "declined" && local.starting.none { !it.accepted }) return BingeRole.NoPlan
     if (local.joined.isNotEmpty()) return BingeRole.Member
     if (local.asked.isNotEmpty()) return BingeRole.Asked
     // A start that is not yet a membership: unanswered, or accepted by Curator
@@ -447,7 +454,10 @@ internal fun bingePersonName(id: Long?, people: List<BingePerson>): String =
 
 internal data class BingeStatusLine(val state: String?, val waiting: String?)
 
-/** The plan's state line and waiting line for the strip and the Home rail. */
+/**
+ * The plan's state line and waiting line for the strip and the Home rail. A
+ * declined plan waits for nothing; its second line is the owner's reason.
+ */
 internal fun bingeStatusLine(status: BingeStatus?, people: List<BingePerson> = emptyList()): BingeStatusLine {
     if (status == null || !status.supported) return BingeStatusLine(null, null)
     val approver = status.approver?.takeIf { it.isNotEmpty() } ?: "the approver"
@@ -456,10 +466,12 @@ internal fun bingeStatusLine(status: BingeStatus?, people: List<BingePerson> = e
         "active" -> BingeCopy.text("state.active", "lookahead" to bingeCount(status.lookahead ?: 0, "episode", "episodes"))
         "dormant" -> BingeCopy.text(if (status.open) "state.open" else "state.dormant")
         "caught_up", "complete", "ended" -> BingeCopy.text("state.${status.state}")
-        "declined" -> BingeCopy.text("state.declined", "approver" to approver)
+        "declined" ->
+            if (status.approver.isNullOrEmpty()) BingeCopy.text("state.declined_unnamed") else BingeCopy.text("state.declined", "approver" to approver)
         else -> null
     }
     val waiting = when {
+        status.state == "declined" -> status.declined_reason?.takeIf { it.isNotEmpty() }?.let { BingeCopy.text("state.declined_reason", "reason" to it) }
         status.waiting == "group" -> {
             val who = bingeNameText(bingeNames(status, status.waiting_for, people))
             if (who != null) BingeCopy.text("waiting.group", "names" to who) else BingeCopy.text("waiting.group_unknown")
@@ -560,7 +572,55 @@ data class UpNextFacts(
     val itemId: Long? = null,
     val playable: Boolean,
     val offloaded: Boolean = false,
+    /** Only the plan knows it: there is no item to skip yet. */
+    val missing: Boolean = false,
 )
+
+/** What the plan is getting now. */
+private val BINGE_FETCHING = setOf("downloading", "searching", "waiting_space")
+
+/** Whether Curator has the episode's file. */
+internal fun bingeOnDisk(entry: BingeEpisode?): Boolean = entry?.state == "ready" || entry?.state == "kept"
+
+/**
+ * The episode that comes after [after] in the plan and is not in the library
+ * yet, so the Up next card can name it: the library learns of an episode only
+ * once its file is scanned. Null when the library's own next is the answer.
+ *
+ * [library] is the library's next episode, or null at its end. When there is
+ * one, only an active member is told of an episode before it, and only of one
+ * the plan is getting now: anything else would hold up an episode that can
+ * play. One Curator already has on disk is never named, since a file holding
+ * two episodes is one item here, except [landing]: the missing episode the
+ * card already shows, whose file is on disk and about to be scanned. Episodes
+ * a member has watched or skipped (before their own next) are passed over.
+ */
+internal fun bingeUpNextMissing(
+    status: BingeStatus?,
+    viewer: BingeViewer,
+    after: BingeFrom?,
+    library: BingeFrom?,
+    landing: BingeFrom? = null,
+): BingeFrom? {
+    if (status == null || !status.supported || after == null || after.season <= 0) return null
+    if (library != null && library.season <= 0) return null
+    val active = bingeCanSkip(status, viewer)
+    if (library != null && !active) return null
+    val mine = if (bingeRole(status, viewer) == BingeRole.Member) bingeOwnMember(status, viewer) else null
+    if (active && mine != null && mine.next == null) return null // nothing left for them
+    val own = mine?.next
+    val order = compareBy<BingeFrom>({ it.season }, { it.episode })
+    return status.episodes.asSequence()
+        .filter {
+            if (bingeOnDisk(it)) BingeFrom(it.season, it.episode) == landing
+            else library == null || it.state in BINGE_FETCHING
+        }
+        .map { BingeFrom(it.season, it.episode) }
+        .filter { it.season > 0 && order.compare(it, after) > 0 }
+        .filter { own == null || order.compare(it, own) >= 0 }
+        .filter { library == null || order.compare(it, library) < 0 }
+        .minWithOrNull(order)
+}
 
 enum class UpNextState(val wire: String) { Ready("ready"), Almost("almost"), Unavailable("unavailable"), Group("group") }
 
@@ -585,7 +645,7 @@ internal fun bingeUpNextState(
     people: List<BingePerson> = emptyList(),
 ): UpNextView {
     val usable = status?.takeIf { it.supported }
-    val canSkip = usable != null && next.season > 0 && bingeCanSkip(usable, viewer)
+    val canSkip = usable != null && next.season > 0 && !next.missing && bingeCanSkip(usable, viewer)
     if (next.playable) return UpNextView(UpNextState.Ready, BingeCopy.text("upnext.kicker"), null, null, canSkip = false, countdown = true)
     val entry = if (usable != null && next.season > 0) bingeEpisodeState(usable, next.season, next.episode) else null
     val here = entry != null && (entry.state == "ready" || entry.state == "kept")

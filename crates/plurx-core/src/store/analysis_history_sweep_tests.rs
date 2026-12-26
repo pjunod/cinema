@@ -3,6 +3,7 @@
 use super::super::apply_indexes::tests::{
     assert_no, current, plan, seed_catalogue, trigger_statements, with_stats,
 };
+use super::super::sqlite::{SqliteStore, MIGRATIONS};
 use super::*;
 use rusqlite::{params, Connection, StatementStatus};
 use std::collections::BTreeSet;
@@ -240,7 +241,8 @@ fn a_full_cursor_cycle_deletes_exactly_the_prune_candidates() {
             size: 30,
             mtime: 3,
             component: "fragment_index",
-            pipeline: "p1",
+            // A pipeline of its own: its transition repeats no other request.
+            pipeline: "p-fired",
             generation: "g0".into(),
             target: "node-a",
             force: 1,
@@ -694,6 +696,320 @@ fn a_group_beyond_twenty_keeps_what_the_prune_kept() {
     );
 }
 
+/// One run of a copy-video recipe of file 1 at `updated`, forced or ordinary.
+fn insert_run(conn: &Connection, id: &str, recipe: &str, force: bool, state: &str, updated: i64) {
+    insert(
+        conn,
+        &Request {
+            id: id.into(),
+            file_id: 1,
+            size: 10,
+            mtime: 1,
+            component: "fragment_index",
+            pipeline: "p1",
+            // An ordinary generation is derived from the work, a forced one
+            // is unique.
+            generation: if force { id } else { recipe }.into(),
+            target: "node-a",
+            force: i64::from(force),
+            state,
+            updated,
+        },
+    );
+    conn.execute(
+        "UPDATE analysis_requests SET video_identity = ?2 WHERE request_id = ?1",
+        [id, recipe],
+    )
+    .expect("recipe");
+}
+
+fn finish(conn: &Connection, id: &str, state: &str, at: i64) {
+    let changed = conn
+        .execute(
+            "UPDATE analysis_requests SET state = ?2, updated_at_ms = ?3 WHERE request_id = ?1",
+            params![id, state, at],
+        )
+        .expect("finish");
+    assert_eq!(changed, 1, "{id}");
+}
+
+fn all_ids(conn: &Connection) -> BTreeSet<String> {
+    ids(conn, "SELECT request_id FROM analysis_requests")
+}
+
+fn set(ids: &[&str]) -> BTreeSet<String> {
+    ids.iter().map(|id| (*id).to_owned()).collect()
+}
+
+/// A failed admin retry goes when the same work next finishes or fails, and
+/// only then: not on a cancelled run, not while it has a fragment-index job,
+/// and never a row that differs in revision, component, pipeline, recipe or
+/// target, nor the request that fired.
+#[test]
+fn a_failed_forced_repeat_goes_at_the_next_run_of_the_same_work() {
+    let seed = || {
+        let conn = current();
+        seed_files(&conn);
+        insert_run(&conn, "marker", "x", false, "failed", 1);
+        insert_run(&conn, "forced-1", "x", true, "failed", 2);
+        insert_run(&conn, "forced-ready", "x", true, "ready", 3);
+        insert_run(&conn, "forced-job", "x", true, "failed", 4);
+        conn.execute_batch(
+            "UPDATE analysis_requests SET result_cache_key='job' WHERE request_id='forced-job';
+             INSERT INTO cluster_fragment_index_jobs(cache_key,target_node_id,file_id,source_size,
+               source_mtime,source_sha256,pipeline_sha256,state,not_before_ms,created_at_ms,updated_at_ms)
+             VALUES('job','node-a',1,10,1,'s','p','failed',1,1,4);",
+        )
+        .expect("a forced request with a job");
+        for (id, change) in [
+            ("other-revision", "source_mtime = 7"),
+            ("other-component", "component = 'skip_markers'"),
+            ("other-pipeline", "pipeline_version = 'p2'"),
+            ("other-recipe", "video_identity = 'y'"),
+            ("other-target", "target_node_id = 'node-b'"),
+        ] {
+            insert_run(&conn, id, "x", true, "failed", 5);
+            conn.execute_batch(&format!(
+                "UPDATE analysis_requests SET {change} WHERE request_id = '{id}'"
+            ))
+            .expect("other work");
+        }
+        conn
+    };
+    for (state, force) in [("failed", true), ("ready", true), ("failed", false)] {
+        let conn = seed();
+        if !force {
+            conn.execute_batch("DELETE FROM analysis_requests WHERE request_id = 'marker'")
+                .expect("the ordinary generation is free");
+        }
+        insert_run(&conn, "fired", "x", force, "queued", 6);
+        let before = all_ids(&conn);
+        finish(&conn, "fired", state, 10);
+        assert_eq!(
+            &before - &all_ids(&conn),
+            set(&["forced-1"]),
+            "{state}, forced {force}"
+        );
+    }
+    let conn = seed();
+    insert_run(&conn, "fired", "x", true, "queued", 6);
+    let before = all_ids(&conn);
+    finish(&conn, "fired", "cancelled", 10);
+    assert_eq!(
+        all_ids(&conn),
+        before,
+        "a cancelled run replaces no failure"
+    );
+}
+
+/// Two copy-video recipes of one file share a (file, component, target)
+/// group, and each one's ordinary failed request is what stops discovery
+/// asking for it again. However often either is retried, both markers stay.
+#[test]
+fn recipes_of_one_file_never_delete_each_others_failed_markers() {
+    let conn = current();
+    seed_files(&conn);
+    insert_run(&conn, "marker-x", "x", false, "queued", 1);
+    insert_run(&conn, "marker-y", "y", false, "queued", 1);
+    finish(&conn, "marker-x", "failed", 2);
+    finish(&conn, "marker-y", "failed", 3);
+    assert_eq!(all_ids(&conn), set(&["marker-x", "marker-y"]));
+    for round in 0..15_i64 {
+        for (offset, recipe) in [(0, "x"), (1, "y")] {
+            let id = format!("forced-{recipe}-{round:02}");
+            let at = 10 + round * 10 + offset;
+            insert_run(&conn, &id, recipe, true, "queued", at);
+            finish(&conn, &id, "failed", at);
+        }
+    }
+    assert_eq!(
+        all_ids(&conn),
+        set(&["marker-x", "marker-y", "forced-x-14", "forced-y-14"]),
+        "thirty retries leave one failure each beside the markers"
+    );
+}
+
+/// The protected row of a group whose target is fenced as removed goes past
+/// 30 days; the same row of an unfenced target, and a younger one, stay.
+#[test]
+fn history_for_a_removed_node_is_not_protected_past_the_age_gate() {
+    let conn = current();
+    seed_files(&conn);
+    conn.execute(
+        "INSERT INTO settings(key,value) VALUES(?1,'1')",
+        [format!(
+            "{}gone",
+            super::super::fragment_index_cluster::REMOVED_TARGET_FENCE_PREFIX
+        )],
+    )
+    .expect("removed-node fence");
+    for (id, file_id, target, updated) in [
+        ("a-gone-old", 1, "gone", 1),
+        ("b-member-old", 1, "node-a", 1),
+        ("c-gone-young", 2, "gone", 2),
+        ("d-untargeted-old", 3, "", 1),
+        ("e-fired", 4, "node-a", AGE_MS + 2),
+    ] {
+        insert(
+            &conn,
+            &Request {
+                id: id.into(),
+                file_id,
+                size: 10 * file_id,
+                mtime: file_id,
+                component: "fragment_index",
+                pipeline: "p1",
+                generation: "g".into(),
+                target,
+                force: 0,
+                state: "failed",
+                updated,
+            },
+        );
+    }
+    fire(&conn, "e-fired");
+    assert_eq!(
+        all_ids(&conn),
+        set(&[
+            "b-member-old",
+            "c-gone-young",
+            "d-untargeted-old",
+            "e-fired"
+        ])
+    );
+}
+
+/// A version 2 database with stored repeats keeps the newest run of each
+/// work and every ordinary row, and ends with a fresh database's triggers.
+#[test]
+fn upgrading_version_2_trims_stored_repeats_and_matches_a_fresh_database() {
+    const V3_STEP: usize = 175;
+    assert_eq!(MIGRATIONS[V3_STEP - 1], MIGRATION_V3);
+    let conn = SqliteStore::open_migrated_through(V3_STEP - 1).expect("version 2");
+    assert_eq!(
+        sqlite_version(&conn).expect("dispatch kept version 2"),
+        Some(2)
+    );
+    seed_files(&conn);
+    for recipe in ["x", "y"] {
+        insert_run(
+            &conn,
+            &format!("marker-{recipe}"),
+            recipe,
+            false,
+            "failed",
+            1,
+        );
+        for run in 0..4_i64 {
+            let id = format!("forced-{recipe}-{run}");
+            insert_run(&conn, &id, recipe, true, "failed", 10 + run);
+        }
+    }
+    // Recipe y was then finished by an ordinary run, and x cancelled.
+    insert_run(&conn, "ready-y", "y", false, "ready", 20);
+    insert_run(&conn, "cancelled-x", "x", true, "cancelled", 20);
+    conn.execute_batch("UPDATE analysis_history_sweep SET after_request_id = 'kept'")
+        .expect("cursor");
+    SqliteStore::migrate(&conn).expect("upgrade");
+    assert_eq!(
+        all_ids(&conn),
+        set(&[
+            "marker-x",
+            "marker-y",
+            "forced-x-3",
+            "ready-y",
+            "cancelled-x"
+        ])
+    );
+    assert_eq!(cursor(&conn).0, "kept");
+    verify_sqlite(&conn).expect("version 3");
+    assert_eq!(
+        rows(&conn).expect("upgraded shape"),
+        rows(&current()).expect("fresh shape")
+    );
+}
+
+/// Every table whose rows go with their request by `ON DELETE CASCADE`,
+/// directly or through another of these, and the column naming the request.
+const REQUEST_CHILDREN: [(&str, &str); 4] = [
+    ("analysis_attempts", "request_id"),
+    ("analysis_coordination_roles", "request_id"),
+    (
+        "analysis_coordination_source_interests",
+        "analysis_request_id",
+    ),
+    ("analysis_source_checkpoints", "request_id"),
+];
+
+/// The same list, read from the schema's foreign keys.
+fn request_children(conn: &Connection) -> BTreeSet<String> {
+    ids(
+        conn,
+        "WITH RECURSIVE reference(child, parent) AS MATERIALIZED (
+           SELECT schema.name, key.\"table\"
+             FROM sqlite_schema schema JOIN pragma_foreign_key_list(schema.name) key
+            WHERE schema.type = 'table'),
+         child(name) AS (
+           SELECT 'analysis_requests'
+           UNION SELECT reference.child FROM reference JOIN child ON reference.parent = child.name)
+         SELECT name FROM child WHERE name <> 'analysis_requests'",
+    )
+}
+
+/// Give each stored request a row in every table that references it.
+fn seed_request_children(conn: &Connection) {
+    conn.execute_batch(
+        "INSERT INTO analysis_attempts(request_id,attempt,claim_node_id,claim_epoch,
+           claim_expires_at_ms,phase,started_at_ms,phase_updated_at_ms)
+         SELECT request_id,1,'node-a',1,1,'failed',1,1 FROM analysis_requests;
+         INSERT INTO analysis_coordination_roles(request_id,file_id,source_size,source_mtime,
+           origin_node_id,object_version,video_identity,contract_version,requested_generation)
+         SELECT request_id,file_id,source_size,source_mtime,'node-a','v','x',1,request_id
+           FROM analysis_requests;
+         INSERT INTO analysis_coordination_source_interests(analysis_request_id,
+           source_incarnation_id,association_json,authority_phase,expires_at_ms,updated_at_ms)
+         SELECT request_id,'source','{}','preparing',1,1 FROM analysis_requests;
+         INSERT INTO analysis_source_checkpoints(request_id,fence,owner_node_id,artifact_json)
+         SELECT request_id,1,'node-a','{}' FROM analysis_requests;",
+    )
+    .expect("request children");
+}
+
+/// A stored request that ran has an attempt. The one-time trims of version 2
+/// (v158) and version 3 (v175) must take every child of the requests they
+/// delete, or the step's integrity check refuses to start the server.
+#[test]
+fn one_time_trims_take_the_children_of_the_requests_they_delete() {
+    for step in [158_usize, 175] {
+        let conn = SqliteStore::open_migrated_through(step - 1).expect("predecessor");
+        seed_files(&conn);
+        // More than a group's 20 newest, all failed forced repeats.
+        for run in 0..25_i64 {
+            let id = format!("forced-{run:02}");
+            insert_run(&conn, &id, "x", true, "failed", 10 + run);
+        }
+        seed_request_children(&conn);
+        SqliteStore::migrate(&conn).unwrap_or_else(|error| panic!("upgrade at v{step}: {error}"));
+        assert_eq!(all_ids(&conn), set(&["forced-24"]), "v{step}");
+        assert_eq!(
+            request_children(&conn),
+            set(&REQUEST_CHILDREN.map(|(table, _)| table)),
+            "seed every table that references a request"
+        );
+        for (table, column) in REQUEST_CHILDREN {
+            assert_eq!(
+                ids(&conn, &format!("SELECT {column} FROM {table}")),
+                set(&["forced-24"]),
+                "{table} at v{step}"
+            );
+        }
+        let enforced: bool = conn
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .expect("foreign keys");
+        assert!(enforced, "v{step} leaves foreign keys on");
+    }
+}
+
 /// Terminal requests that are all current, each the only request of its
 /// target: none is a candidate.
 fn seed_current_history(conn: &Connection, count: usize) {
@@ -774,6 +1090,7 @@ const PRODUCTION_STATS: &str = "
  ('analysis_requests','analysis_requests_terminal_identity','30000 3 2 2 2 2 2 2 1 1'),
  ('analysis_requests','analysis_requests_terminal_generation','30000 3 2 2 1 1'),
  ('analysis_requests','analysis_requests_source_identity','32000 4 3 3 2 2 1'),
+ ('settings',NULL,'400'),
  ('files',NULL,'50000')";
 
 /// Statistics that tempt the planner off the primary key: a state and an
@@ -786,6 +1103,8 @@ const ADVERSARIAL_STATS: &str = "
  ('analysis_requests','analysis_requests_terminal_identity','30000 1 1 1 1 1 1 1 1 1'),
  ('analysis_requests','analysis_requests_terminal_generation','30000 30000 30000 30000 30000 1'),
  ('analysis_requests','analysis_requests_source_identity','32000 1 1 1 1 1 1'),
+ ('settings',NULL,'2'),
+ ('cluster_fragment_index_jobs',NULL,'2'),
  ('files',NULL,'3')";
 
 /// The trim walks NEW's group in the generation index, newest first, and
@@ -805,22 +1124,22 @@ fn assert_trim_plan(conn: &Connection, trim: &str, stats: &str) {
 
 fn assert_sweep_plans(conn: &Connection, stats: &str) {
     let statements = trigger_statements(conn, "analysis_requests_bound_terminal_history");
-    assert_eq!(statements.len(), 3, "{statements:#?}");
+    assert_eq!(statements.len(), 4, "{statements:#?}");
     assert_trim_plan(conn, &statements[0], stats);
-    let code = |sql: &str| {
-        sql.lines()
-            .filter(|line| !line.trim_start().starts_with("--"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
+    const FENCE: &str = "SEARCH settings USING COVERING INDEX sqlite_autoindex_settings_1 (key=?)";
+    assert!(plan(conn, &statements[0]).contains(FENCE), "{stats}");
     let inserted = trigger_statements(conn, "analysis_requests_bound_terminal_generations");
     assert_eq!(inserted.len(), 1, "{inserted:#?}");
-    assert_eq!(
-        code(&inserted[0]),
-        code(&statements[0]),
-        "the insert trim is the transition's trim"
+    assert_trim_plan(conn, &inserted[0], stats);
+    let repeats = plan(conn, &statements[1]);
+    assert!(
+        repeats.contains(
+            "SEARCH repeat USING INDEX analysis_requests_terminal_generation (file_id=? AND component=? AND target_node_id=? AND updated_at_ms<?)"
+        ) && repeats.contains("SEARCH job USING COVERING INDEX sqlite_autoindex_cluster_fragment_index_jobs"),
+        "{stats}: repeats are not sought in NEW's group:\n{repeats}"
     );
-    let window = plan(conn, &statements[1]);
+    assert_no(&repeats, stats, &["SCAN", "AUTOMATIC", "TEMP B-TREE"]);
+    let window = plan(conn, &statements[2]);
     assert_eq!(
         window
             .matches("SEARCH analysis_requests USING COVERING INDEX sqlite_autoindex_analysis_requests_1 (request_id>?)")
@@ -829,7 +1148,8 @@ fn assert_sweep_plans(conn: &Connection, stats: &str) {
         "{stats}: the window does not seek the primary key:\n{window}"
     );
     assert_no(&window, stats, &["SCAN", "TEMP B-TREE"]);
-    let delete = plan(conn, &statements[2]);
+    let delete = plan(conn, &statements[3]);
+    assert!(delete.contains(FENCE), "{stats}: {delete}");
     assert!(
         delete.contains(
             "SEARCH analysis_requests USING INDEX sqlite_autoindex_analysis_requests_1 (request_id>? AND request_id<?)"
@@ -847,11 +1167,11 @@ fn assert_sweep_plans(conn: &Connection, stats: &str) {
 #[test]
 fn the_sweep_seeks_under_any_statistics() {
     let conn = current();
-    assert!(MIGRATION_V2.contains(&format!("LIMIT 1 OFFSET {}", WINDOW - 1)));
-    assert!(MIGRATION_V2.contains(&format!(
+    assert!(MIGRATION_V3.contains(&format!("LIMIT 1 OFFSET {}", WINDOW - 1)));
+    assert!(MIGRATION_V3.contains(&format!(
         "AND +updated_at_ms < NEW.updated_at_ms - {AGE_MS}"
     )));
-    assert!(MIGRATION_V2.contains("LIMIT -1 OFFSET 20)"));
+    assert!(MIGRATION_V3.contains("LIMIT -1 OFFSET 20)"));
     assert_sweep_plans(&conn, "no statistics");
     with_stats(&conn, PRODUCTION_STATS);
     assert_sweep_plans(&conn, "production statistics");
@@ -868,7 +1188,8 @@ fn history_sweep_extension_is_exact() {
     verify_sqlite(&conn).expect("current schema carries the extension");
     let shape = rows(&conn).expect("shape");
     assert_eq!(shape.len(), 5, "{shape:?}");
-    assert_eq!(version(&shape).expect("exact"), Some(2));
+    assert_eq!(version(&shape).expect("exact"), Some(3));
+    assert_eq!(version(&V2_SHAPE).expect("version 2"), Some(2));
     assert_eq!(version(&V1_SHAPE).expect("version 1"), Some(1));
     assert_eq!(version(&LEGACY_SHAPE).expect("published trigger"), None);
     assert!(version(&[]).is_err(), "no trigger at all is refused");
@@ -880,7 +1201,14 @@ fn history_sweep_extension_is_exact() {
         replica
             .execute_batch(legacy_trigger())
             .expect("published trigger");
-        for sql in migration_statements(None) {
+        for sql in migration_statements(None, BEFORE_DISPATCH) {
+            replica.execute_batch(&sql).expect("replica statement");
+        }
+        assert_eq!(
+            version(&rows(&replica).expect("v2 shape")).expect("v2"),
+            Some(BEFORE_DISPATCH)
+        );
+        for sql in migration_statements(Some(BEFORE_DISPATCH), VERSION) {
             replica.execute_batch(&sql).expect("replica statement");
         }
         assert_eq!(rows(&replica).expect("replica shape"), shape);
@@ -895,7 +1223,7 @@ fn history_sweep_extension_is_exact() {
             version(&rows(&upgraded).expect("v1 shape")).expect("v1"),
             Some(1)
         );
-        for sql in migration_statements(Some(1)) {
+        for sql in migration_statements(Some(1), VERSION) {
             upgraded.execute_batch(&sql).expect("upgrade statement");
         }
         assert_eq!(rows(&upgraded).expect("upgraded shape"), shape);
@@ -903,4 +1231,70 @@ fn history_sweep_extension_is_exact() {
     conn.execute_batch("DELETE FROM analysis_history_sweep")
         .expect("damage");
     assert!(verify_sqlite(&conn).is_err(), "a missing cursor is refused");
+}
+
+/// Two nodes start at once and both upgrade. Read apart, one node's shape and
+/// marker can straddle the other's commit and look corrupt; the one-statement
+/// snapshot, even while it is being stepped, is one version or the other. A
+/// marker or cursor that is really gone is still refused.
+#[cfg(feature = "hiqlite-store")]
+#[test]
+fn a_peers_upgrade_between_two_reads_is_not_a_missing_marker() {
+    fn snapshot(
+        conn: &Connection,
+        mut after_first: impl FnMut(),
+    ) -> Result<Option<i64>, StoreError> {
+        let mut statement = conn.prepare(&snapshot_sql()).expect("snapshot");
+        let mut found = statement.query([]).expect("read");
+        let (mut shape, mut marker) = (Vec::new(), 0);
+        while let Some(row) = found.next().expect("row") {
+            shape.push((row.get(0).expect("name"), row.get(1).expect("sql")));
+            marker = row.get(2).expect("marker");
+            if shape.len() == 1 {
+                after_first();
+            }
+        }
+        marked_version(&shape, marker)
+    }
+    for (before, upgrade) in [(1, MIGRATION_V2), (2, MIGRATION_V3)] {
+        let directory = tempfile::tempdir().expect("directory");
+        let path = directory.path().join("sweep.db");
+        let peer = Connection::open(&path).expect("peer");
+        peer.execute_batch("PRAGMA journal_mode = WAL")
+            .expect("wal");
+        peer.execute_batch(DEPENDENCIES).expect("dependencies");
+        peer.execute_batch(legacy_trigger()).expect("published");
+        for migration in &[SCHEMA, MIGRATION_V2][..before] {
+            peer.execute_batch(migration).expect("installed");
+        }
+        let before = i64::try_from(before).expect("version");
+        let reader = Connection::open(&path).expect("reader");
+
+        let shape = rows(&reader).expect("the shape alone");
+        let seen = snapshot(&reader, || {
+            peer.execute_batch(&format!("BEGIN IMMEDIATE; {upgrade}; COMMIT"))
+                .expect("the peer upgrades");
+        });
+        assert_eq!(seen.expect("one snapshot"), Some(before));
+        let marker = reader
+            .query_row(MARKER_SQL, [], |row| row.get(0))
+            .expect("the marker alone");
+        assert_eq!(
+            (version(&shape).expect("shape"), marker),
+            (Some(before), before + 1),
+            "separate reads straddle the upgrade"
+        );
+        assert!(marked_version(&shape, marker).is_err());
+        assert_eq!(snapshot(&reader, || {}).expect("settled"), Some(before + 1));
+
+        for lost in ["analysis_history_sweep", "analysis_history_sweep_schema"] {
+            peer.execute_batch(&format!("BEGIN; DELETE FROM {lost}"))
+                .expect("lose a row");
+            assert!(snapshot(&peer, || {}).is_err(), "{lost}");
+            peer.execute_batch("ROLLBACK").expect("restore");
+        }
+        peer.execute_batch("DROP TRIGGER analysis_requests_bound_terminal_generations")
+            .expect("partial");
+        assert!(snapshot(&peer, || {}).is_err(), "a partial shape");
+    }
 }

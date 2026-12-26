@@ -305,7 +305,7 @@ jobs:
           esac
           echo "archive build scope: $UNITS_SCOPE (${packages[*]}), CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-unset}"
           echo "archive filterset: $filter"
-          RUST_MIN_STACK=16777216 cargo nextest archive --locked "${packages[@]}" \
+          RUST_MIN_STACK=33554432 cargo nextest archive --locked "${packages[@]}" \
             -E "$filter" --zstd-level 3 --archive-file target/rust-units/archive.tar.zst
           list() {
             cargo-nextest nextest list --archive-file target/rust-units/archive.tar.zst \
@@ -329,6 +329,17 @@ jobs:
         run: |
           env -u CARGO_TARGET_DIR -u GITHUB_TOKEN -u GITEA_TOKEN -u FORGEJO_TOKEN -u ACTIONS_RUNTIME_TOKEN \
             python3 -m validation.rust_units shard --archive target/rust-units/archive.tar.zst --index 1 --threads 2
+      # One text file per core of a test program a signal killed (docs/ci/TEST-CRASH-EVIDENCE.md).
+      - name: Keep the native backtraces of crashed test programs
+        if: always()
+        continue-on-error: true  # evidence: a failed upload must not cost the receipt
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: crash-evidence-compile-${{ github.run_id }}
+          path: target/crash-evidence/
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 30
       - name: Write the development check's crate receipts
         id: units
         if: ${{ inputs.units != '' && steps.units-run.outcome == 'success' }}

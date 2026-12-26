@@ -144,6 +144,19 @@ impl Descriptors {
         self
     }
 
+    /// The object render's PCM pipe, read by the producer as
+    /// `pipe:OBJECT_RENDER_INPUT_FD`. The caller drops its read end once the
+    /// producer is spawned.
+    #[cfg(unix)]
+    pub fn with_object_render_input(mut self, pcm: &std::io::PipeReader) -> Self {
+        use std::os::fd::AsRawFd as _;
+        self.inherited.push((
+            pcm.as_raw_fd(),
+            plurx_core::transcode::OBJECT_RENDER_INPUT_FD,
+        ));
+        self
+    }
+
     /// The HEVC source tap of a copy's range child, on descriptor 8.
     #[cfg(unix)]
     pub fn with_copy_source_tap(mut self, tap: &std::fs::File) -> Self {
@@ -586,6 +599,34 @@ mod tests {
             "--nocapture".to_owned(),
             format!("--ignored={mode}"),
         ]
+    }
+
+    /// The object render's PCM, the copy measurement outputs and a range
+    /// child's HEVC source tap each own a descriptor, so one producer can carry
+    /// all of them: the descriptor plan refuses duplicate targets.
+    #[cfg(unix)]
+    #[test]
+    fn the_object_render_input_has_its_own_descriptor() {
+        let file = || tempfile::tempfile().expect("temporary file");
+        let (canonical, clock, tap) = (file(), file(), file());
+        let (pcm, _pcm_write) = std::io::pipe().expect("render pipe");
+        let descriptors = Descriptors::from_files(None, None, None, false)
+            .with_copy_measurements(&canonical, &clock)
+            .with_copy_source_tap(&tap)
+            .with_object_render_input(&pcm);
+        let mut targets: Vec<i32> = descriptors.inherited.iter().map(|&(_, t)| t).collect();
+        targets.sort_unstable();
+        assert_eq!(
+            targets,
+            [6, 7, 8, plurx_core::transcode::OBJECT_RENDER_INPUT_FD]
+        );
+        descriptors
+            .prepare_inline(StdioFacts {
+                stdin: StdioMode::Inherited,
+                stdout: StdioMode::Inherited,
+                stderr: StdioMode::Inherited,
+            })
+            .expect("one producer carries every copy and render descriptor");
     }
 
     #[test]

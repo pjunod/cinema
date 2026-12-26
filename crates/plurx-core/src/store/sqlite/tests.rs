@@ -908,9 +908,14 @@ async fn v6_rebuild_preserves_everything() {
     // version 3).
     // v174 sends holders only for regular episodes (watch-signal object set
     // version 3).
-    // v175 tells the queue maintenance write which rows are due.
+    // v175 drops repeats of a failed forced analysis at its next run.
+    // v176 keeps requests to sign in a new device from a signed-in one.
+    // v177 records which of them nearby signed-in devices are offered.
+    // v178 adds the speech engine receipts beside the model receipts.
+    // v179 records turns at a full disk's readers.
+    // v180 tells the queue maintenance write which rows are due.
     assert_eq!(
-        version, 175,
+        version, 180,
         "a new migration must be a deliberate bump, not a surprise — \
              the list is append-only and every entry is one somebody shipped"
     );

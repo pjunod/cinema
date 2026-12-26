@@ -49,6 +49,7 @@ REQUIRED = [
     "TVLiveNavigationTests/testGuide77ChannelsKeepsNativeFocusVisibleAndResponsive",
     "TVLiveNavigationTests/testGuideToolsAndTimeReturnKeepNativeFocus",
     "TVLiveNavigationTests/testLiveFullscreenRevealMoreReportAndBackRetainSession",
+    "TVLiveNavigationTests/testPictureSizesResizeInPlaceAndFullOpensFullScreen",
     "TVDvrNavigationTests/testRecordingDetailsRuleConfirmationAndManualChannelReturn",
     "TVRemoteManagementNavigationTests/testPairingRevocationAndRegistrationResetStartSafeAndRestoreOpeners",
     "TVSecondaryNavigationTests/testMovieAboutReadsFinalRegionAndRestoresMovie",

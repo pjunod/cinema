@@ -21,7 +21,7 @@
 //! these objects like any others, and may go on proposing the first command.
 //!
 //! Both backends install the same statements: standalone SQLite as migration
-//! v175, Hiqlite through an idempotent install step after the maintenance
+//! v180, Hiqlite through an idempotent install step after the maintenance
 //! indexes, which two of the searches name.
 //!
 //! The statements are frozen. Nodes of two builds that disagreed about them

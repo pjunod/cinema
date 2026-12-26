@@ -33,6 +33,23 @@ follower-loss, and leader-loss drills. CI retains the closed-schema result as
 an absolute recovery claim. Replace every example address, certificate,
 interface, and secret below for your network before enabling one.
 
+## The web app's public address
+
+One of these patterns makes a name such as `https://cinema.example` lead to the
+nodes. To make it the web app's one address, save it in Settings → Cluster →
+Public address; a browser that opens a node's own address is then sent there.
+
+- The proxy must pass the original `Host` header. HAProxy does by default;
+  nginx needs `proxy_set_header Host $host;`. Without it every visitor is
+  redirected in a loop.
+- The proxy holds the certificate for the name. The nodes' generated
+  certificates do not include it.
+- The Apple and Android apps do not need the address. They use each node's own
+  origin, so keep those reachable.
+
+[CLUSTER-IDENTITY-OPERATIONS.md](../../docs/cluster/CLUSTER-IDENTITY-OPERATIONS.md#the-public-address)
+has the details and how to undo a wrong address.
+
 ## HAProxy
 
 Copy `haproxy.cfg.example` into an existing HAProxy deployment. It illustrates

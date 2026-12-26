@@ -236,7 +236,10 @@ internal fun MainNav(
         selectedPrimary = destination.id
     }
     fun selectSource(ids: String, name: String) {
-        if (selectedPrimary == "libraries" && selectedSource == ids && nav.currentDestination?.route != "libraries") return
+        // Already on this library's page, or on something opened from it. A
+        // title opened from the overview's Latest shelf is neither.
+        val libraryOpen = runCatching { nav.getBackStackEntry("library/{ids}/{name}") }.isSuccess
+        if (selectedPrimary == "libraries" && selectedSource == ids && libraryOpen && nav.currentDestination?.route != "libraries") return
         val openFromOverview = nav.currentDestination?.route == "libraries"
         if (selectedSource != ids) nav.clearBackStack("libraries")
         nav.navigate("libraries") {
@@ -244,7 +247,7 @@ internal fun MainNav(
             launchSingleTop = true
             restoreState = selectedSource == ids
         }
-        if (selectedSource != ids || openFromOverview) nav.navigate("library/$ids/${Uri.encode(name)}")
+        if (selectedSource != ids || openFromOverview || runCatching { nav.getBackStackEntry("library/{ids}/{name}") }.isFailure) nav.navigate("library/$ids/${Uri.encode(name)}")
         selectedPrimary = "libraries"
         selectedSource = ids
         sourceNotice = null
@@ -348,7 +351,14 @@ internal fun MainNav(
         // A retained graph parent gives every primary root its own saved-state key.
         // Retaining Home itself would alias a popped foreign branch to Home.
         navigation(startDestination = "home", route = "viewer") {
-        composable("libraries") { MeridianLibraries(home.libraries, sourceNotice) { selectSource(it.id.toString(), it.name) } }
+        composable("libraries") {
+            MeridianLibraries(
+                home.libraries, sourceNotice, { selectSource(it.id.toString(), it.name) },
+                items = home.libraryItems, totals = home.libraryTotals, loading = home.loading, error = home.error,
+                lastOpened = tv.plurx.app.ui.lastOpenedIds(selectedSource),
+                onOpenItem = { id -> nav.navigate("detail/$id") },
+            )
+        }
         composable("home") { entry ->
             CompositionLocalProvider(LocalRemoteScope provides entry.id) {
             HomeScreen(
@@ -698,6 +708,7 @@ internal fun MainNav(
             dismissButton = { TextButton(onClick = onInvitationUsed) { Text("Dismiss") } })
     }
     RemoteRootOverlay(remote, television = tv.plurx.app.player.isTelevision(context))
+    if (!tv.plurx.app.player.isTelevision(context)) NearbySignInOverlay(vm, preferences.nearbySignIn)
     }
     }
 }

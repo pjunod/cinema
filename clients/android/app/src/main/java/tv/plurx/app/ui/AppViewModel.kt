@@ -1,6 +1,7 @@
 package tv.plurx.app.ui
 
 import android.app.Application
+import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
@@ -55,6 +56,13 @@ import tv.plurx.app.data.Item
 import tv.plurx.app.data.ItemDetail
 import tv.plurx.app.data.Library
 import tv.plurx.app.data.LoginReq
+import tv.plurx.app.data.LoginResp
+import tv.plurx.app.data.DeviceSignInClaim
+import tv.plurx.app.data.DeviceSignInClaimReq
+import tv.plurx.app.data.DeviceSignInNumberReq
+import tv.plurx.app.data.DeviceSignInPollReq
+import tv.plurx.app.data.DeviceSignInStartReq
+import tv.plurx.app.player.isTelevision
 import tv.plurx.app.data.Net
 import tv.plurx.app.data.PlaybackFileContext
 import tv.plurx.app.data.SharedPlaybackReference
@@ -76,6 +84,8 @@ import tv.plurx.app.data.BingeViewer
 import tv.plurx.app.data.bingeQuietRefusal
 import tv.plurx.app.data.bingeRailCards
 import tv.plurx.app.data.bingeRefusal
+import tv.plurx.app.data.bingeOnDisk
+import tv.plurx.app.data.bingeUpNextMissing
 import tv.plurx.app.player.PlaybackClientLog
 import tv.plurx.app.player.postPlaybackClientLog
 import tv.plurx.app.player.normalizedPlaybackMethod
@@ -117,6 +127,8 @@ data class HomeState(
     val favorites: List<Item> = emptyList(),
     val libraries: List<Library> = emptyList(),
     val libraryItems: Map<Long, List<Item>> = emptyMap(),
+    /** Each library's whole size, from the same response as its preview. */
+    val libraryTotals: Map<Long, Int> = emptyMap(),
     /** The reader's custom-tags Home layout; null until it lands or when the server has none. */
     val homeRows: HomeRows? = null,
     /** The Binging rail; null when the person has no plan or invitation, or binge is off or failed. */
@@ -146,7 +158,68 @@ data class PlaybackTarget(val itemId: Long, val fileId: Long, val startMs: Long 
  * Up next card names it either way. `playback` is null when there is nothing
  * to play (offloaded, missing, not yet downloaded).
  */
-data class UpNextTarget(val episode: Item, val showId: Long?, val playback: PlaybackTarget?)
+data class UpNextTarget(
+    val episode: Item,
+    val showId: Long?,
+    val playback: PlaybackTarget?,
+    /** The episode just watched, which the plan's list is read from. */
+    val after: UpNextAfter? = null,
+    /** Only the plan knows this episode: [episode] stands in for one the library does not have yet. */
+    val missing: Boolean = false,
+    /** How many polls it has been on disk in Curator and not in the library. */
+    val landed: Int = 0,
+)
+
+/** Where the episode just watched sits. */
+data class UpNextAfter(val itemId: Long, val showId: Long?, val season: Int, val episode: Int)
+
+/** The library's answer to what follows an episode; [next] is null at its end. */
+data class UpNextLibrary(val after: UpNextAfter, val next: UpNextTarget?)
+
+/**
+ * The episode the card should offer: the one the plan is still fetching
+ * ([bingeUpNextMissing]), or the library's. Null when there is neither.
+ */
+internal fun upNextPlace(
+    status: BingeStatus?,
+    viewer: BingeViewer,
+    after: UpNextAfter?,
+    library: UpNextTarget?,
+    landing: BingeFrom? = null,
+): UpNextTarget? {
+    if (after == null) return library
+    val next = library?.let { BingeFrom(it.episode.season_number ?: 0, it.episode.episode_number ?: 0) }
+    val gap = bingeUpNextMissing(status, viewer, BingeFrom(after.season, after.episode), next, landing) ?: return library
+    // Never a server id, and stable for the episode.
+    val item = Item(
+        id = -(gap.season * 100_000L + gap.episode), kind = "episode", title = "",
+        season_number = gap.season, episode_number = gap.episode,
+    )
+    return UpNextTarget(item, after.showId, playback = null, after = after, missing = true)
+}
+
+/**
+ * How many polls the card keeps naming an episode Curator has on disk and the
+ * library still does not list. It is usually scanned within one; it never is
+ * when its file is filed under another episode.
+ */
+internal const val UP_NEXT_LANDING_POLLS = 4
+
+/**
+ * What the card shows after a poll of [shown]: [library] is the library's
+ * answer now. Null when nothing is coming after all.
+ */
+internal fun upNextRefreshed(status: BingeStatus?, viewer: BingeViewer, shown: UpNextTarget, library: UpNextTarget?): UpNextTarget? {
+    if (status == null) return library ?: shown
+    val at = BingeFrom(shown.episode.season_number ?: 0, shown.episode.episode_number ?: 0)
+    val onDisk = shown.missing && bingeOnDisk(status.episodes.firstOrNull { it.season == at.season && it.episode == at.episode })
+    val landed = shown.landed + if (onDisk) 1 else 0
+    val next = upNextPlace(status, viewer, shown.after, library, at.takeIf { shown.missing && landed <= UP_NEXT_LANDING_POLLS })
+    return if (next?.missing == true && next.episode.id == shown.episode.id) next.copy(landed = landed) else next
+}
+
+/** How long the end of the library's episodes waits for the plan's read. */
+private const val UP_NEXT_PLAN_WAIT_MS = 3_000L
 
 /** What the Home rail draws: the overview, the show items its cards open, and the names invitations carry. */
 data class BingeHome(
@@ -489,36 +562,181 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 // A login is never retried at another node, so first find one
                 // that answers. The password goes only to the chosen address or
                 // a node on this cluster's own list, never to a discovered one.
-                if (!reachChosenCluster()) throw IOException("No node answered")
-                val resp = api().login(LoginReq(username = user.trim(), password = pass))
-                invalidateLibraryPager()
-                bingeRetire()
-                Session.token = resp.token
-                currentUser = resp.user
-                currentUserId = resp.user.id
-                username = resp.user.username
-                settings.saveSession(origin, resp.token, resp.user.username, resp.user.id)
-                hold(serverInstanceId, listOf(origin) + heldFor(serverInstanceId))
-                _phase.value = Phase.Ready
-                // An expired saved login did not pass through connect, so its
-                // capability bootstrap is empty. Refresh after first paint;
-                // an unavailable server must not hold Home on the login screen.
-                viewModelScope.launch { backfillServerIdentity() }
-                // Now, not at connect: the ingress list is signed-in only.
-                refreshClusterIngress()
-                loadHome()
-                resumeOfflineProfile()
-                syncOfflineProgress()
+                // Either answer is dropped if another sign-in or another
+                // server has overtaken it.
+                val reached = signIns.fence { reachChosenCluster() } ?: return@launch
+                if (!reached) throw IOException("No node answered")
+                val resp = signIns.fence { api().login(LoginReq(username = user.trim(), password = pass)) }
+                    ?: return@launch
+                completeSignIn(resp)
             } catch (_: IOException) {
-                val pin = Session.pinnedNode()
-                _authError.value = if (pin == null) "Couldn't reach ${serverName ?: origin}. Check this network and the server."
-                else "Couldn't reach ${pin.label}, the node this server is pinned to. Try again, or choose the server itself to use any node."
+                _authError.value = unreachableMessage()
             } catch (_: Exception) {
                 _authError.value = "Wrong username or password"
             } finally {
                 _busy.value = false
             }
         }
+    }
+
+    private val signIns = AuthGeneration()
+    private val nearby = NearbySignIn(signIns, System::currentTimeMillis)
+    internal val nearbySignIn: StateFlow<NearbySignInState> = nearby.state.asStateFlow()
+
+    /** Ask for nearby sign-ins for as long as the caller stays active. */
+    suspend fun runNearbySignIn() {
+        if (_phase.value != Phase.Ready || isTelevision(getApplication())) return
+        nearby.muteUntil(settings.nearbySignInMutedUntil.first())
+        pollNearbySignIns(
+            list = {
+                signIns.fence { api().nearbyDeviceSignIns() }
+                    ?: throw CancellationException("Sign-in superseded")
+            },
+            mutedForMs = nearby::mutedForMs,
+            show = nearby::offer,
+            wait = { delay(it) },
+        )
+    }
+
+    internal fun pickNearbyNumber(number: Int) {
+        viewModelScope.launch {
+            nearby.pick(
+                number,
+                claim = { id, picked -> api().claimNearbyDeviceSignIn(id, DeviceSignInNumberReq(picked)) },
+                wait = { delay(it) },
+            )
+        }
+    }
+
+    /** "Not me": never that request again here, and quiet for a while once no
+     *  other is listed. The server is not told. */
+    internal fun muteNearbySignIn() {
+        val until = nearby.notMe() ?: return
+        viewModelScope.launch { settings.saveNearbySignInMutedUntil(until) }
+    }
+
+    internal fun hideNearbyOffer() = nearby.hideOffer()
+
+    internal fun closeNearbySignIn() = nearby.reset()
+
+    private fun unreachableMessage(): String {
+        val pin = Session.pinnedNode()
+        return if (pin == null) "Couldn't reach ${serverName ?: origin}. Check this network and the server."
+        else "Couldn't reach ${pin.label}, the node this server is pinned to. Try again, or choose the server itself to use any node."
+    }
+
+    /** Everything that follows the server handing over a token and its user,
+     *  however the sign-in was proved. */
+    private suspend fun completeSignIn(resp: LoginResp) {
+        signIns.advance()
+        forgetDeviceSignIn()
+        _authError.value = null
+        invalidateLibraryPager()
+        bingeRetire()
+        Session.token = resp.token
+        currentUser = resp.user
+        currentUserId = resp.user.id
+        username = resp.user.username
+        settings.saveSession(origin, resp.token, resp.user.username, resp.user.id)
+        hold(serverInstanceId, listOf(origin) + heldFor(serverInstanceId))
+        _phase.value = Phase.Ready
+        // An expired saved login did not pass through connect, so its
+        // capability bootstrap is empty. Refresh after first paint;
+        // an unavailable server must not hold Home on the login screen.
+        viewModelScope.launch { backfillServerIdentity() }
+        // Now, not at connect: the ingress list is signed-in only.
+        refreshClusterIngress()
+        loadHome()
+        resumeOfflineProfile()
+        syncOfflineProgress()
+    }
+
+    private val _deviceSignIn = MutableStateFlow<DeviceSignInState>(DeviceSignInState.Hidden)
+    internal val deviceSignIn: StateFlow<DeviceSignInState> = _deviceSignIn.asStateFlow()
+
+    /** Outlives the login screen's effect, so a rotation or a spell in the
+     *  background resumes the same code instead of starting another. */
+    private var pendingDeviceSignIn: PendingDeviceSignIn? = null
+
+    private fun forgetDeviceSignIn() {
+        pendingDeviceSignIn = null
+        _deviceSignIn.value = DeviceSignInState.Hidden
+        nearby.reset()
+    }
+
+    /** Offer QR sign-in for as long as the caller stays active. The login
+     *  screen cancels this when it leaves or the app goes to the background. */
+    suspend fun runDeviceSignIn() {
+        // A declined request waits for the person to ask for a new code.
+        if (_phase.value != Phase.NeedLogin || _deviceSignIn.value == DeviceSignInState.Denied) return
+        val resume = pendingDeviceSignIn?.takeIf { it.origin == origin }
+        if (resume == null) forgetDeviceSignIn()
+        val approved = awaitDeviceSignIn(
+            resume = resume,
+            start = ::startDeviceSignInRequest,
+            // An approval that a password sign-in or a change of server has
+            // overtaken ends this wait.
+            poll = {
+                signIns.fence { api().pollDeviceSignIn(it.id, DeviceSignInPollReq(it.secret)) }
+                    ?: throw CancellationException("Sign-in superseded")
+            },
+            keep = { pendingDeviceSignIn = it },
+            show = { _deviceSignIn.value = it },
+            now = SystemClock::elapsedRealtime,
+            wait = { delay(it) },
+        ) ?: return
+        // The token exists now. Saving it belongs to the view model, so that a
+        // screen going away cannot leave the sign-in half done.
+        viewModelScope.launch {
+            if (_phase.value != Phase.NeedLogin) return@launch
+            try {
+                completeSignIn(approved)
+            } catch (_: IOException) {
+                // The session could not be saved. Whatever is asked next is
+                // asked signed out.
+                Session.token = null
+                _authError.value = unreachableMessage()
+            }
+        }.join()
+    }
+
+    fun retryDeviceSignIn() = forgetDeviceSignIn()
+
+    private suspend fun startDeviceSignInRequest(): PendingDeviceSignIn {
+        // As for a password: only the chosen address or a node on this
+        // cluster's own list may hold the secret.
+        if (!reachChosenCluster()) throw IOException("No node answered")
+        val device = if (isTelevision(getApplication())) "Android TV" else "Android"
+        val started = api().startDeviceSignIn(DeviceSignInStartReq(device, nearby = true))
+        val instance = serverInstanceId
+            ?: catchingUnlessCancelled { api().server().instance_id }.getOrNull()
+        return PendingDeviceSignIn(
+            origin = origin,
+            id = started.id,
+            code = started.code,
+            secret = started.secret,
+            expiresAtMs = SystemClock.elapsedRealtime() + started.expires_in * 1_000,
+            intervalMs = started.interval.coerceIn(1, 30) * 1_000,
+            qr = instance?.takeIf { it.isNotBlank() }
+                ?.let { DeviceSignInLink.payload(origin, started.code, it) },
+            match = started.match,
+        )
+    }
+
+    internal suspend fun claimDeviceSignIn(code: String): DeviceSignInClaim = claimOrDeny(
+        viewModelScope,
+        claim = { api().claimDeviceSignIn(DeviceSignInClaimReq(code)) },
+        deny = { decideDeviceSignIn(it, false) },
+    )
+
+    /** The approver walked away from a claimed request; best effort. */
+    internal fun abandonDeviceSignIn(id: String) {
+        viewModelScope.launch { catchingUnlessCancelled { decideDeviceSignIn(id, false) } }
+    }
+
+    internal suspend fun decideDeviceSignIn(id: String, approve: Boolean) {
+        val response = if (approve) api().approveDeviceSignIn(id) else api().denyDeviceSignIn(id)
+        if (!response.isSuccessful) throw HttpException(response)
     }
 
     /**
@@ -559,14 +777,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     val previews = libs.map { lib ->
                         lib.id to async {
                             catchingUnlessCancelled {
-                                api().libraryItems(lib.id, limit = 24, sort = "added").items
-                            }.getOrDefault(emptyList())
+                                api().libraryItems(lib.id, limit = LIBRARY_PREVIEW_LIMIT, sort = "added")
+                            }.getOrNull()
                         }
                     }
                     _home.value = _home.value.copy(hubs = hubs.await(), watchlist = watchlist.await(), favorites = favorites.await(), loading = false)
-                    previews.forEach { (id, items) ->
+                    previews.forEach { (id, preview) ->
+                        val page = preview.await()
                         _home.value = _home.value.copy(
-                            libraryItems = _home.value.libraryItems + (id to items.await()),
+                            // A failed refresh keeps what the card already shows.
+                            libraryItems = _home.value.libraryItems + (id to (page?.items ?: _home.value.libraryItems[id].orEmpty())),
+                            // A response without a total decodes as 0: not a size to show over its own items.
+                            libraryTotals = if (page == null || page.total < page.items.size) _home.value.libraryTotals else _home.value.libraryTotals + (id to page.total),
                             loading = false,
                         )
                     }
@@ -606,6 +828,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private suspend fun endExpiredSession(message: String) {
         tv.plurx.app.diagnostics.DiagnosticRuntime.signOut()
         if (Session.token == null) return
+        signIns.advance()
+        nearby.reset()
         settings.clearToken()
         invalidateLibraryPager()
         Session.token = null
@@ -664,6 +888,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 // server. The captured client above likewise never borrows it.
                 if (Session.origin == capturedOrigin && Session.token == capturedToken) {
                     tv.plurx.app.diagnostics.DiagnosticRuntime.signOut()
+                    signIns.advance()
+                    nearby.reset()
                     settings.clearToken()
                     Session.token = null
                     currentUser = null
@@ -698,6 +924,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * relaunch before the next login must not offer it to a different one.
      */
     fun changeServer() {
+        signIns.advance()
         tv.plurx.app.diagnostics.DiagnosticRuntime.signOut()
         invalidateLibraryPager()
         OfflineBooks.interruptProfile(serverInstanceId, currentUserId)
@@ -713,6 +940,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         currentUserId = null
         serverInstanceId = null
         identityOrigin = ""
+        forgetDeviceSignIn()
         _home.value = HomeState()
         bingeRetire()
         _features.value = Features()
@@ -751,6 +979,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun setAutoplayNext(enabled: Boolean) = updatePreferences { copy(autoplayNext = enabled) }
 
     fun setPlaybackInfoMode(mode: String) = updatePreferences { copy(playbackInfoMode = mode) }
+    fun setNearbySignIn(offered: Boolean) = updatePreferences { copy(nearbySignIn = offered) }
     fun setPlayerCompanion(shown: Boolean) = updatePreferences { copy(playerCompanion = shown) }
     fun setPlayerTouchpad(on: Boolean) = updatePreferences { copy(playerTouchpad = on) }
     fun setCloseBehaviour(behaviour: tv.plurx.app.data.CloseBehaviour) = updatePreferences { copy(closeBehaviour = behaviour) }
@@ -1140,10 +1369,27 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         api().markUnwatched(itemId).updated
     }
 
-    suspend fun nextEpisode(itemId: Long): PlaybackTarget? = upNext(itemId)?.playback
+    suspend fun nextEpisode(itemId: Long): PlaybackTarget? = libraryNext(itemId)?.next?.playback
 
-    /** The episode after [itemId] in its show, with its file when it has one; null at the end or for a non-episode. */
+    /**
+     * What the Up next card offers after [itemId]: the library's next episode,
+     * or one before it (or after its last) that the show's plan is still
+     * fetching. Null at the end or for a non-episode.
+     */
     suspend fun upNext(itemId: Long): UpNextTarget? {
+        val found = libraryNext(itemId) ?: return null
+        val status = found.after.showId?.let { show ->
+            // With an episode to show, the card reads the plan itself: it
+            // never waits. With none there is nothing else to draw, so this
+            // one read is worth a short wait.
+            if (found.next != null) bingeCached(show)
+            else withTimeoutOrNull(UP_NEXT_PLAN_WAIT_MS) { bingeShow(show) }
+        }
+        return upNextPlace(status, bingeViewer, found.after, found.next)
+    }
+
+    /** The episode after [itemId] in its show, with its file when it has one; null for a non-episode. */
+    suspend fun libraryNext(itemId: Long): UpNextLibrary? {
         val current = itemDetail(itemId)
         if (current.item.kind != "episode") return null
         val season = current.ancestors.lastOrNull() ?: return null
@@ -1164,14 +1410,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
 
-        val item = next ?: return null
+        val after = UpNextAfter(itemId, show?.id, current.item.season_number ?: 0, current.item.episode_number ?: 0)
+        val item = next ?: return UpNextLibrary(after, null)
         val detail = itemDetail(item.id)
         val file = detail.files.firstOrNull { it.available }
-        return UpNextTarget(detail.item, show?.id, file?.let { PlaybackTarget(detail.item.id, it.id) })
+        return UpNextLibrary(after, UpNextTarget(detail.item, show?.id, file?.let { PlaybackTarget(detail.item.id, it.id) }, after))
     }
 
-    /** Re-read the card's episode: its file may have landed since. */
-    suspend fun upNextRefresh(target: UpNextTarget): UpNextTarget {
+    /**
+     * The library's answer for the card's episode, read again: its file may
+     * have landed since. One only the plan knows is looked for from the
+     * episode just watched, since its item is new when it lands; null while
+     * the library still ends there.
+     */
+    suspend fun upNextLibrary(target: UpNextTarget): UpNextTarget? {
+        if (target.missing) return target.after?.let { libraryNext(it.itemId) }?.next
         val detail = itemDetail(target.episode.id)
         val file = detail.files.firstOrNull { it.available }
         return target.copy(episode = detail.item, playback = file?.let { PlaybackTarget(detail.item.id, it.id) })
@@ -1495,6 +1748,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private suspend fun connectToOrigin(normalized: String, expecting: String? = null, pinLabel: String? = null) {
+        signIns.advance()
         invalidateLibraryPager()
         // In memory and on disk, the token travels with the origin: this
         // server has not authenticated us yet, so nothing may be sent as if
@@ -1812,6 +2066,8 @@ internal fun normalizeOrigin(raw: String): String {
 internal fun connectionOriginFromQr(payload: String): String? {
     var candidate = payload.trim()
     if (candidate.isEmpty()) return null
+    // A sign-in code scanned on the connect screen still says where the server is.
+    DeviceSignInLink.parse(candidate)?.let { return it.origin }
 
     val code = runCatching { URI(candidate) }.getOrNull()
     if (code?.scheme.equals("plurx", ignoreCase = true)) {

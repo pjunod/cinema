@@ -1214,6 +1214,74 @@ async fn applied_view_follower_save_never_reads_its_stale_replica() {
     assert_eq!(read.values.get(KEY).map(String::as_str), Some("new"));
 }
 
+/// Creating a tag through a replica that has not applied the insert yet. The
+/// old read-back found nothing there and the route answered "already exists"
+/// for a tag it had just saved. The create must wait for this replica, answer
+/// with the tag, and leave the next local read showing it.
+#[cfg(feature = "cluster-read-cost-validation")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_created_tag_is_answered_and_readable_on_a_lagging_replica() {
+    use plurx_core::curation::NewTag;
+    use plurx_core::store::CurationStore;
+    // The learner's writer holds an entry committed just before the insert, so
+    // the insert behind it cannot apply either.
+    const HELD: &str = "UPDATE settings SET value = 'held' WHERE key = 'curation.lagging'";
+    let _case = HIQLITE_CASE.lock().await;
+    let node = LaggingLearner::start().await;
+    node.store
+        .put_setting("curation.lagging", "old")
+        .await
+        .expect("seed");
+    node.await_replica("curation.lagging", "old").await;
+    let (entered, release) = node
+        .client
+        .validation_hold_transaction_before_commit(
+            HELD.to_owned(),
+            std::time::Instant::now() + Duration::from_secs(45),
+        )
+        .await
+        .expect("hold the learner's writer");
+    node.client
+        .txn([(HELD, hiqlite::params!())])
+        .await
+        .expect("the voters commit the held entry");
+    tokio::time::timeout(Duration::from_secs(30), entered)
+        .await
+        .expect("the learner's writer reaches the held entry")
+        .expect("hold entered");
+
+    let store = Arc::clone(&node.store);
+    let create = tokio::spawn(async move {
+        store
+            .create_tag(
+                &NewTag {
+                    name: "Rewatch".into(),
+                    owner_user_id: None,
+                    color: "violet".into(),
+                    created_by: 1,
+                },
+                10,
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !create.is_finished(),
+        "the create is not answered while this replica cannot show it"
+    );
+    release.send(()).expect("release the learner's writer");
+    let tag = create
+        .await
+        .expect("join")
+        .expect("create")
+        .expect("a new tag is never reported as a duplicate");
+    assert_eq!((tag.name.as_str(), tag.item_count), ("Rewatch", 0));
+    assert_eq!(
+        node.store.visible_tags(1).await.expect("local read"),
+        vec![tag]
+    );
+}
+
 // Playback-start E1c: the route view (§4.4).
 
 #[cfg(feature = "cluster-read-cost-validation")]

@@ -2,7 +2,9 @@
 /// A client built per call, or per transport, is a pool per call: the defect
 /// the pooled client replaced. So the production source may build one in two
 /// places only: the replicated manager's field, and the fallback for a
-/// manager with no cluster and so no peers.
+/// manager with no cluster and so no peers. That one value also holds the
+/// connections of each playback assignment, one client per assignment, never
+/// per call.
 #[test]
 fn the_peer_http_pool_is_built_once_per_cluster_membership() {
     let source = include_str!("../membership.rs");
@@ -21,6 +23,96 @@ fn the_peer_http_pool_is_built_once_per_cluster_membership() {
     );
     assert!(production.contains(".pool_idle_timeout(PEER_POOL_IDLE_TIMEOUT)"));
     assert!(production.contains(".connect_timeout(PEER_CONNECT_TIMEOUT)"));
+}
+
+/// A peer closes an assignment's connections when the assignment retires, and
+/// a request already written to one of them is lost. The peer here loses the
+/// next request on every retired connection, the outcome of that race every
+/// time: only the retired assignment's own lane may be holding one.
+#[tokio::test]
+async fn retiring_one_assignments_connections_loses_no_other_request() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("peer listener");
+    let url = format!("http://{}/", listener.local_addr().expect("peer address"));
+    let retired = std::sync::Arc::new(std::sync::Mutex::new(
+        std::collections::BTreeSet::<String>::new(),
+    ));
+    let losing = std::sync::Arc::clone(&retired);
+    let peer = tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
+        for number in 0_u32.. {
+            let (mut stream, _) = listener.accept().await.expect("peer accept");
+            let losing = std::sync::Arc::clone(&losing);
+            connections.spawn(async move {
+                let name = number.to_string();
+                let mut head = Vec::new();
+                let mut buffer = [0_u8; 1024];
+                while let Ok(read @ 1..) = stream.read(&mut buffer).await {
+                    head.extend_from_slice(&buffer[..read]);
+                    if !head.ends_with(b"\r\n\r\n") {
+                        continue;
+                    }
+                    head.clear();
+                    if losing.lock().expect("retired connections").contains(&name) {
+                        return;
+                    }
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{name}",
+                        name.len()
+                    );
+                    if stream.write_all(reply.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    // The connection that carried the request, or the transport's error.
+    let call = |client: Result<reqwest::Client, String>| {
+        let request = client.expect("peer client").get(url.as_str());
+        async move { request.send().await?.text().await }
+    };
+    let peers = super::PeerHttpClient::new();
+    let (ending, playing) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+
+    let first = call(peers.custody_lane(ending)).await.expect("first call");
+    assert_eq!(
+        call(peers.clone().custody_lane(ending))
+            .await
+            .expect("same assignment"),
+        first,
+        "an assignment reuses its own connection, through any clone"
+    );
+    retired.lock().expect("retired connections").insert(first);
+
+    call(peers.shared()).await.expect("an ordinary peer call");
+    call(peers.custody_lane(playing))
+        .await
+        .expect("another assignment's call");
+    call(peers.custody_lane(ending))
+        .await
+        .expect_err("the retired connection stayed with its own assignment");
+    peer.abort();
+}
+
+#[test]
+fn an_unused_custody_lane_is_dropped_on_the_next_lookup() {
+    let peers = super::PeerHttpClient::new();
+    let (idle, used) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    peers.custody_lane(idle).expect("idle lane");
+    peers
+        .custody
+        .lock()
+        .expect("lanes")
+        .get_mut(&idle)
+        .expect("retained lane")
+        .used -= super::PEER_POOL_IDLE_TIMEOUT;
+    peers.custody_lane(used).expect("used lane");
+    let lanes = peers.custody.lock().expect("lanes");
+    assert_eq!(lanes.keys().copied().collect::<Vec<_>>(), [used]);
 }
 
 #[test]
@@ -2565,6 +2657,19 @@ async fn aged_committed_learner_clock_response_fixture() {
     let mut identity = selected.identity.clone();
     identity.node_id.clone_from(&learner_id);
     identity.raft_id = token.raft_id;
+    // The state a voter's upgrade starts from when its release adds a
+    // membership table: no node has committed it, and observation, which may
+    // not install it, runs first. On 2026-12-25 that stopped two of three
+    // production voters.
+    leader
+        .client
+        .execute(
+            "membership_test_fixture",
+            "DROP TABLE cluster_node_client_origin",
+            params!(),
+        )
+        .await
+        .expect("cluster schema of the previous release");
     let learner = Box::pin(MembershipManager::clock_observation(
         learner_client.clone(),
         selected.replication_monitor(),
@@ -2573,7 +2678,10 @@ async fn aged_committed_learner_clock_response_fixture() {
         identity,
         local,
         config.cluster.join_url.clone(),
-        format!("http://{}", learner_ports[0]),
+        NodeHttpOrigins {
+            artwork: format!("http://{}", learner_ports[0]),
+            client: None,
+        },
         JoinSecrets {
             raft: leader.secrets.raft.clone(),
             api: leader.secrets.api.clone(),
@@ -2586,6 +2694,18 @@ async fn aged_committed_learner_clock_response_fixture() {
     ))
     .await
     .expect("actual committed learner observation manager");
+    assert_eq!(
+        learner
+            .cluster_missing_membership_schema()
+            .await
+            .expect("committed schema"),
+        1,
+        "observation installs nothing"
+    );
+    learner
+        .clock_peers()
+        .await
+        .expect("the clock roster reads no table of the new release");
     let applied = learner_client
         .local_db_raft_metrics()
         .expect("actual local watch")
@@ -4044,6 +4164,24 @@ fn a_replica_missing_part_of_the_membership_schema_is_not_ready_for_a_heartbeat(
     connection
         .query_row(super::NODE_MAINTENANCE_COUNT_SQL, ["node-a"], |_| Ok(()))
         .expect_err("the first heartbeat's own read fails on this replica");
+}
+
+/// 2026-12-25: a binary with a new membership table was deployed to voters of
+/// a running cluster. Before it installs anything, each waited for its replica
+/// to hold that table, which no voter had created, and never started.
+#[test]
+fn a_replica_is_not_asked_for_schema_the_cluster_has_not_installed() {
+    let holds = super::replica_holds_the_cluster_schema;
+    // After this node installed the schema: only a complete replica is ready.
+    assert!(holds(Some(0), 0));
+    assert!(!holds(Some(1), 0));
+    // Before it installs: the cluster lacks the binary's one new table, and a
+    // replica lacking exactly that has caught up.
+    assert!(holds(Some(1), 1));
+    // Still replaying an older table as well: not yet.
+    assert!(!holds(Some(2), 1));
+    // No answer from the replica is never readiness.
+    assert!(!holds(None, 1));
 }
 
 #[test]
@@ -7697,6 +7835,47 @@ fn the_capability_proof_can_only_be_skipped_by_a_validation_build() {
     );
 }
 
+/// Every role publishes its client origin at startup, so a promoted learner is
+/// listed without a restart, but only after its schema step; never during
+/// pending clock observation, before an upgrading voter has the table.
+#[test]
+fn every_role_publishes_its_client_origin_after_its_schema_step() {
+    let source = production_source();
+    let method = |start: &str, end: &str| {
+        source
+            .split_once(start)
+            .expect("method start")
+            .1
+            .split_once(end)
+            .expect("method end")
+            .0
+            .to_owned()
+    };
+    for body in [
+        method(
+            "    async fn initialize(&self)",
+            "    async fn require_learner_schema(",
+        ),
+        method(
+            "    async fn initialize_startup(",
+            "    async fn construct_replicated(",
+        ),
+    ] {
+        assert_eq!(body.matches("self.publish_client_origin()").count(), 1);
+        let (branch, common) = body
+            .split_once("\n        }\n")
+            .expect("the end of the role branch");
+        assert!(branch.contains("self.require_learner_schema()"));
+        assert!(branch.contains("self.install_membership_schema"));
+        assert!(common.contains("self.publish_client_origin()"));
+    }
+    assert!(!method(
+        "    pub async fn clock_observation(",
+        "    pub async fn require_clock_observation_identity("
+    )
+    .contains("publish_client_origin"));
+}
+
 /// This module's own source, so a text-shape assertion cannot be satisfied
 /// by the string literal that states it.
 fn production_source() -> String {
@@ -11257,6 +11436,7 @@ fn media_route_directory_excludes_learners_when_the_route_requires_a_voter() {
             raft_id,
             last_seen_at: now,
             http_base: Some(format!("http://node-{raft_id}:32400")),
+            client_origin: None,
             bounded_read_ready: true,
             observed_at: Some(now),
         })

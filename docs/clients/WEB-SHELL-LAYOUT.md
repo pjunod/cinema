@@ -205,7 +205,7 @@ had to be edited.
 | 73 | [`pages/settings-developer.js`](../../crates/plurxd/src/web/pages/settings-developer.js) | Experimental Developer cards, adaptive Auto enablement, `developerPanel`, the `devGraduation` line each card prints, and shared advisory readiness helpers. | 19343–19799 |
 | 74 | [`pages/settings-live-tv.js`](../../crates/plurxd/src/web/pages/settings-live-tv.js) | `LIVE_TV_GUIDE_DRAFT`, guide, tuner, recording and library-channel cards, `liveTvPanel`. | 19800–20020 |
 | 75 | [`pages/settings-system.js`](../../crates/plurxd/src/web/pages/settings-system.js) | The users panel, build/storage/replication facts, `systemPanel`. | 20021–20238 |
-| 76 | [`pages/cluster.js`](../../crates/plurxd/src/web/pages/cluster.js) | Cluster page state and repaint helpers, the nodes table and per-node drawers, the recovery and maintenance alerts, the expandable row the lower cards share, the settings list and the Backup card. | 20239–20557 |
+| 76 | [`pages/cluster.js`](../../crates/plurxd/src/web/pages/cluster.js) | Cluster page state and repaint helpers, the nodes table and per-node drawers, the recovery and maintenance alerts, the expandable row the lower cards share, the settings list, and the Public address and Backup cards. | 20239–20557 |
 | 77 | [`pages/cluster-operations.js`](../../crates/plurxd/src/web/pages/cluster-operations.js) | The Maintenance card, the expansion toggle, restart preparation, the status refresh and the support bundle. | 20558–20762 |
 | 78 | [`pages/cluster-database.js`](../../crates/plurxd/src/web/pages/cluster-database.js) | The replicated database card: the facts strip and its storage details row. | 20763–20859 |
 | 79 | [`pages/cluster-troubleshooting.js`](../../crates/plurxd/src/web/pages/cluster-troubleshooting.js) | The page assembler (header, status strip, alert slot, cluster log), the membership actions (join, leave, remove, promote, maintenance, election) and the settings tick. | 20860–21468 |
@@ -240,7 +240,8 @@ had to be edited.
 | 108 | [`pages/binge-model.js`](../../crates/plurxd/src/web/pages/binge-model.js) | Binge plans' pure model: `BINGE_COPY` (equal to `tests/contracts/binge/copy.json`), the viewer's role, status and waiting lines, episode badges, the Up next state and how each refusal renders. No DOM, no fetch. | **New.** Binge screens. |
 | 109 | [`pages/binge.js`](../../crates/plurxd/src/web/pages/binge.js) | Binge reads and writes, the 30 s poll, the show strip, episode badges and Skip, the start, join, leave and end dialogs, and the Home "Binging" rail. Repaints in place without moving scroll or focus. | **New.** Binge screens. |
 | 110 | [`player/up-next.js`](../../crates/plurxd/src/web/player/up-next.js) | The Up next card at an episode's natural end, for every show: Ready with a cancelable countdown, Almost ready, Not available yet, Waiting on the group, and Skip. | **New.** Binge screens. |
-| 111 | [`router.js`](../../crates/plurxd/src/web/router.js) | `PAGE_TIMER`, `setPageTimer`, `render`, and the `hashchange` and boot statements that start the app. | 23784–23898 |
+| 111 | [`pages/device-sign-in.js`](../../crates/plurxd/src/web/pages/device-sign-in.js) | Signing a new device in from a signed-in one: the sign-in screen's QR panel and its poll loop, the `#/link-device` approval page, and the nearby prompt card with its poll and device setting. | **New.** [Device sign-in](../features/DEVICE-SIGN-IN.md). |
+| 112 | [`router.js`](../../crates/plurxd/src/web/router.js) | `PAGE_TIMER`, `setPageTimer`, `render`, and the `hashchange` and boot statements that start the app. | 23784–23898 |
 
 ## 3. Adding a file
 

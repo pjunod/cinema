@@ -25,6 +25,7 @@ enum DiagnosticFact: Codable, Equatable {
             if key == "correlation" { return DiagnosticWire.matches(s, "^s-[a-f0-9]{64}$") }
             if ["app_version", "build"].contains(key) { return DiagnosticWire.matches(s, "^[A-Za-z0-9._+-]{1,64}$") }
             if key == "node" { return DiagnosticWire.matches(s, "^node-[1-8]$") }
+            if key == "code" { return DiagnosticCodes.codes.contains(s) || DiagnosticCodes.reserved.contains(s) }
 
             return Self.enums[key]?.contains(s) == true
         }
@@ -40,7 +41,7 @@ enum DiagnosticFact: Codable, Equatable {
                 "reason": DiagnosticWire.reasons + ["network","tls","dns","connect","authentication","http","decode","delivery","process_exit","browser_network"],
                 "action": ["play","pause","stop","seek","audio","subtitle","quality","navigate","report","reproduce","cancel","check"],
                 "state": ["unknown","starting","playing","paused","waiting","stalled","recovered","failed","stopped","foreground","background","interrupted","clean_shutdown"],
-                "route": ["auth","browse","playback","settings","diagnostics","support","other"], "method": ["GET","POST","PUT","DELETE","HEAD"],
+                "route": ["auth","browse","playback","live_tv","settings","diagnostics","support","other"], "method": ["GET","POST","PUT","DELETE","HEAD"],
                 "phase": ["dns","connect","tls","auth","readiness","delivery","unavailable"]
             ]
 }
@@ -59,6 +60,13 @@ struct DiagnosticEvent: Codable, Equatable {
             && ["ui","network","playback","producer","lifecycle","coverage"].contains(domain)
             && ["action","state","sample","error","terminal","request","availability"].contains(kind)
             && facts.count <= 16 && facts.allSatisfy { $0.value.allowed($0.key) }
+            && (facts["code"] == nil || Self.mayCarryCode(domain, kind, facts))
+    }
+    /// A code is what a server answered a refused request with; on any other
+    /// event it would name nothing.
+    static func mayCarryCode(_ domain: String, _ kind: String, _ facts: [String: DiagnosticFact]) -> Bool {
+        guard domain == "network", kind == "request", case .number(let status)? = facts["status"] else { return false }
+        return status >= 400
     }
 }
 
@@ -168,9 +176,11 @@ final class DiagnosticRecorder: @unchecked Sendable {
         defer { lock.unlock() }
         guard (historyEnabled || reproduction != nil), expected == nil || expected == generation else { return }
         sequence = sequence.addingSaturated(1)
+        var kept = facts.filter { $0.value.allowed($0.key) }
+        if !DiagnosticEvent.mayCarryCode(domain, kind, kept) { kept["code"] = nil }
         let event = DiagnosticEvent(run_id: run, sequence: String(sequence), utc: timestampFormat.string(from: Date()),
                                     elapsed_ms: min(604_800_000, UInt64(max(0, (ProcessInfo.processInfo.systemUptime - started) * 1_000))),
-                                    domain: domain, kind: kind, facts: facts.filter { $0.value.allowed($0.key) })
+                                    domain: domain, kind: kind, facts: kept)
         append(event)
         if reproduction != nil, let encoded = try? JSONEncoder().encode(event) {
             let size = encoded.count + 1

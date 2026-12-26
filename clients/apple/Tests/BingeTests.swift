@@ -46,7 +46,16 @@ final class BingeTests: XCTestCase {
         struct Viewer: Decodable { let isAdmin: Bool }
         let now: Int
         let viewer: Viewer
+        struct Missing: Decodable {
+            let name: String
+            let show: String
+            let after: BingeEpisodeRef
+            let library: BingeEpisodeRef?
+            let landing: BingeEpisodeRef?
+            let missing: BingeEpisodeRef?
+        }
         let shows: [String: Show]
+        let upNextMissing: [Missing]
         let errors: [Refusal]
     }
 
@@ -79,7 +88,8 @@ final class BingeTests: XCTestCase {
     func testEverySharedFixtureDecodes() throws {
         for name in ["show-none", "show-member-active", "show-member-paused", "show-outsider", "show-invited",
                      "show-starting", "show-waiting-group", "show-pending-approval", "show-unsupported",
-                     "show-start-accepted", "show-waiting-group-outsider", "show-open", "show-open-joining"] {
+                     "show-start-accepted", "show-waiting-group-outsider", "show-open", "show-open-joining",
+                     "show-declined"] {
             XCTAssertNoThrow(try Self.status(name), name)
         }
         let overview = try Self.decode(BingeOverview.self, "overview")
@@ -151,6 +161,49 @@ final class BingeTests: XCTestCase {
             XCTAssertEqual(card.canSkip, show.upNext.canSkip, "\(name): can skip")
             XCTAssertEqual(card.countdown, card.state == .ready, "\(name): only Ready counts down")
         }
+    }
+
+    func testTheSharedCasesSayWhenThePlanKnowsAnEpisodeTheLibraryDoesNot() throws {
+        let want = try expected()
+        XCTAssertFalse(want.upNextMissing.isEmpty)
+        for row in want.upNextMissing {
+            XCTAssertEqual(bingeUpNextMissing(try Self.status(row.show), BingeViewer(isAdmin: want.viewer.isAdmin),
+                                              after: row.after, library: row.library, landing: row.landing), row.missing, row.name)
+        }
+    }
+
+    func testTheCardNamesAnEpisodeOnlyThePlanKnowsAndCannotSkipIt() throws {
+        let status = try Self.status("show-member-active")
+        let after = UpNextTarget.After(itemId: 7, showId: 1, episode: BingeEpisodeRef(season: 1, episode: 7))
+        let card = try XCTUnwrap(UpNextTarget.place(status, BingeViewer(), after: after, library: nil))
+        XCTAssertTrue(card.missing)
+        XCTAssertLessThan(card.item.id, 0, "never mistaken for a server item")
+        let view = bingeUpNextState(status, card.facts, BingeViewer())
+        XCTAssertEqual(view.state, .almost)
+        XCTAssertEqual(view.pct, 62)
+        XCTAssertFalse(view.canSkip, "there is no item to skip yet")
+        // The end of a show with no plan is still the end.
+        XCTAssertNil(UpNextTarget.place(try Self.status("show-none"), BingeViewer(), after: after, library: nil))
+    }
+
+    func testAnEpisodeOnDiskAndNotScannedStaysOnTheCardForAFewPolls() throws {
+        let after = UpNextTarget.After(itemId: 6, showId: 1, episode: BingeEpisodeRef(season: 1, episode: 6))
+        var item = Item(id: 8, kind: "episode", title: "Eight")
+        item.seasonNumber = 1
+        item.episodeNumber = 8
+        let library = UpNextTarget(item: item, showId: 1, context: nil, playable: true, after: after)
+        var waiting = Item(id: -100_007, kind: "episode", title: "")
+        waiting.seasonNumber = 1
+        waiting.episodeNumber = 7
+        // Episode 7 is `ready` in the fixture: imported, not in the library.
+        let status = try Self.status("show-member-active")
+        var card = UpNextTarget(item: waiting, showId: 1, context: nil, playable: false, after: after, missing: true)
+        for _ in 0..<UpNextTarget.landingPolls {
+            card = try XCTUnwrap(card.refreshed(status, BingeViewer(), library: library))
+            XCTAssertTrue(card.missing, "episode 8 must not start while 7 lands")
+        }
+        let given = try XCTUnwrap(card.refreshed(status, BingeViewer(), library: library))
+        XCTAssertEqual(given.item.id, 8, "it never landed")
     }
 
     func testTheNewSharedRowsAreAmongTheExpectations() throws {
@@ -253,6 +306,16 @@ final class BingeTests: XCTestCase {
         }
         XCTAssertEqual(try keys("show-none"), ["binge:start"])
         XCTAssertEqual(try keys("show-starting"), ["binge:withdraw"])
+        XCTAssertEqual(try keys("show-declined"), [], "a declined request is not asked again at once")
+        // The poller may not have cleared the membership or the start yet.
+        var declined = try Self.status("show-declined")
+        declined.local?.joined = [41]
+        XCTAssertEqual(bingeRole(declined, BingeViewer()), .noPlan)
+        declined.local?.joined = []
+        declined.local?.starting = try Self.status("show-start-accepted").localState.starting
+        XCTAssertEqual(bingeRole(declined, BingeViewer()), .noPlan)
+        declined.local?.starting = try Self.status("show-starting").localState.starting
+        XCTAssertEqual(bingeRole(declined, BingeViewer()), .starting, "a request still on its way is a newer one")
         XCTAssertEqual(try keys("show-start-accepted"), ["binge:withdraw"], "an accepted start not yet absorbed offers only Withdraw")
         XCTAssertEqual(try keys("show-invited"), ["binge:accept", "binge:decline"])
         XCTAssertEqual(try keys("show-outsider"), ["binge:ask"])

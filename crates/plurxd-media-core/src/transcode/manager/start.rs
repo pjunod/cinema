@@ -286,6 +286,7 @@ fn selected_copy_request(
         .and_then(|n| {
             n.checked_add(plurx_core::fmp4::playlist_header(parser_limits.target_seconds).len())
         })
+        .and_then(|n| n.checked_add(plurx_core::fmp4::MAX_PICTURE_LEAD_LINE_BYTES))
         .and_then(|n| n.checked_add("#EXT-X-ENDLIST\n".len()))
         .ok_or("selected copy playlist bound overflows")?;
     let app_entries = usize::try_from(max_segments)
@@ -648,14 +649,15 @@ impl TranscodeManager {
         // Match production after the original P retirement and cache wait:
         // obtain a real current observation without rebinding the finalized
         // request's demand or allocation epoch.
-        runtime
-            .refresh_admission_capacity(deadline)
+        let (_, sample) = runtime
+            .refresh_admission_capacity_held(deadline)
             .await
             .expect("actual current capacity before original copy R");
         let mut original = runtime
             .prepare_copy_vod(request, deadline)
             .await
             .expect("actual original copy R");
+        drop(sample);
         assert!(crate::playback_cache::is_pinned(&path));
         let application = original
             .take_application_lease(application_bytes)
@@ -797,8 +799,8 @@ impl TranscodeManager {
         let deadline = std::time::Instant::now() + Duration::from_secs(90);
         // P and quota waits consume the earlier observation. Reobserve the
         // actual node before testing the post-R constructor boundary.
-        runtime
-            .refresh_admission_capacity(deadline)
+        let (_, sample) = runtime
+            .refresh_admission_capacity_held(deadline)
             .await
             .expect("actual current capacity before the constructor refusal");
         let error = runtime
@@ -806,6 +808,7 @@ impl TranscodeManager {
             .await
             .err()
             .expect("actual generic post-R constructor error");
+        drop(sample);
         assert!(
             !error.definitely_before_reservation(),
             "the real constructor refusal must occur after R: {error:?}"
@@ -963,14 +966,15 @@ impl TranscodeManager {
         // The actual P/journal close can outlive its earlier observation.
         // Production reobserves here while keeping this exact finalized
         // demand and allocation epoch; exercise that same boundary.
-        runtime
-            .refresh_admission_capacity(deadline)
+        let (_, sample) = runtime
+            .refresh_admission_capacity_held(deadline)
             .await
             .expect("actual current capacity after original copy planning close");
         let mut original = runtime
             .prepare_copy_vod(request, deadline)
             .await
             .expect("selected request crosses the actual core pre-R cap validation");
+        drop(sample);
         assert_eq!(
             runtime
                 .accounting()
@@ -2099,6 +2103,7 @@ impl TranscodeManager {
                                 file_id,
                                 start_seconds,
                                 media_origin_seconds: start_seconds,
+                                film_zero_seconds: 0,
                                 codecs: audio_delivery_hls_codecs(
                                     transcoded_hls_codecs_for_plan(&retained_plan),
                                     retained_opts.audio.as_ref(),
@@ -2416,6 +2421,7 @@ impl TranscodeManager {
                 file_id,
                 start_seconds,
                 media_origin_seconds: start_seconds,
+                film_zero_seconds: 0,
                 codecs: hls_codecs.clone(),
                 supplemental_codecs: None,
                 frame_rate: frozen_video_frame_rate(probe_json.as_deref()),
@@ -2794,6 +2800,7 @@ impl TranscodeManager {
             // An accurate transcode starts exactly at the requested start.
             media_origin_exact: true,
             picture_lead_ms: 0,
+            muxer_picture_lead_ms: std::sync::OnceLock::new(),
             method: crate::delivery::Method::Transcode,
             start_seconds,
             // A transcode seeks accurately, so its media begins exactly where
@@ -3179,6 +3186,7 @@ impl TranscodeManager {
             false,
             None,
             None,
+            None,
             false,
             false,
             false,
@@ -3237,6 +3245,7 @@ impl TranscodeManager {
         playback_id: &str,
         automatic: bool,
         audio_delivery: Option<&plurx_core::playback::audio::AudioDelivery>,
+        audio_claim: Option<&plurx_core::playback::audio::AudioClaim>,
         retain_output: Option<bool>,
         source_telemetry: bool,
         allow_native_split: bool,
@@ -3286,6 +3295,32 @@ impl TranscodeManager {
                 generation: planning_generation,
             ..
         } = self.rolling_start_inputs(file_id, None, plan).await?;
+        // The rolling copy has no object render stage (it runs when the VOD
+        // path refuses, e.g. while the index is pending). A delivery planned
+        // as the render becomes the same claim's answer without that rung,
+        // the lossless bed, which transcodes exactly as the render did.
+        let rolling_audio = audio_delivery
+            .filter(|delivery| delivery.is_object_render())
+            .map(|_| {
+                let claim = audio_claim.ok_or("object render planned without an audio claim")?;
+                let selected = audio_override
+                    .and_then(|index| file.audio_streams.iter().find(|track| track.index == index))
+                    .or_else(|| file.audio_streams.first());
+                let bed = plurx_core::playback::audio::resolve_program_audio(
+                    &file.audio_streams,
+                    &file.audio_equivalence,
+                    selected,
+                    &claim.profile_without_object_render(),
+                    claim.muxed_copy_route(),
+                    audio_offset_ms,
+                );
+                if !bed.transcodes() {
+                    return Err("the rolling copy has no answer for an object render");
+                }
+                Ok(bed)
+            })
+            .transpose()?;
+        let audio_delivery = rolling_audio.as_ref().or(audio_delivery);
         #[cfg(target_os = "linux")]
         let resume_video_index = if start_seconds > 0.0 && self.source_identity.is_some() {
             stored_probe.as_deref().and_then(native_copy_video_index)
@@ -3648,7 +3683,7 @@ impl TranscodeManager {
             // Completed retained output is always produced at zero. Reconstruct
             // that recipe for lookup even when the new viewer will seek into it.
             let canonical_args = if segmenting {
-                transcode::copy_pipe_args_with_audio_delivery(
+                transcode::rolling_copy_pipe_args(
                     &file,
                     0.0,
                     audio_index,
@@ -3788,11 +3823,18 @@ impl TranscodeManager {
             file_id,
             start_seconds,
             media_origin_seconds: 0.0,
+            film_zero_seconds: 0,
             codecs: hls_codecs.clone(),
             supplemental_codecs: hls_supplemental_codecs.clone(),
             frame_rate: frozen_video_frame_rate(probe_json.as_deref()),
         };
         if let Some(production) = retained_provenance.as_ref().filter(|_| may_attach_retained) {
+            // Retained output was made from the start of the film, wherever
+            // this viewer joins it.
+            context.film_zero_seconds = segmenting
+                .then(|| transcode::rolling_copy_film_zero_seconds(&file, 0.0))
+                .flatten()
+                .unwrap_or(0);
             if let Some(attached) = self
                 .attach_rolling_retained(
                     production,
@@ -3880,10 +3922,13 @@ impl TranscodeManager {
         let picture_clocked = hdr10plus_video_index.is_some();
         #[cfg(not(target_os = "linux"))]
         let picture_clocked = false;
-        let keeps_track_starts = segmenting
-            && !native_split
-            && !picture_clocked
+        let rolling_mux = segmenting && !native_split && !picture_clocked;
+        let keeps_track_starts = rolling_mux
             && transcode::rolling_copy_keeps_track_starts(&file, start_seconds, audio_delivery);
+        // A takeover continues media that another owner's clock already started.
+        let film_zero_seconds = (rolling_mux && takeover.is_none())
+            .then(|| transcode::rolling_copy_film_zero_seconds(&file, start_seconds))
+            .flatten();
         // Freeze the achieved media origin before actor admission. The actor,
         // retry recipe, and response contract must describe one immutable
         // presentation even if the start future is later cancelled.
@@ -3907,6 +3952,7 @@ impl TranscodeManager {
         let media_origin_seconds = origin.seconds;
         // Cues are cut against the media's clock, not the player's.
         context.media_origin_seconds = origin.media_zero;
+        context.film_zero_seconds = film_zero_seconds.unwrap_or(0);
         let frozen_presentation = FrozenHlsPresentation::new(file.clone(), context, &copy_kind);
         let presentation_contract_fingerprint = frozen_presentation.contract_fingerprint.clone();
         // Release the planning settings before selected copy charges R.
@@ -4134,7 +4180,7 @@ impl TranscodeManager {
         };
         #[cfg(target_os = "linux")]
         let mut picture_clock = None;
-        let pipe_args = if keeps_track_starts {
+        let pipe_args = if keeps_track_starts || film_zero_seconds.is_some() {
             transcode::rolling_copy_pipe_args
         } else {
             transcode::copy_pipe_args_with_audio_delivery
@@ -4196,15 +4242,20 @@ impl TranscodeManager {
         let retry = if selected_core_copy || proved_cra_origin.is_some() {
             None
         } else {
+            let mut args = legacy_args(
+                &upload
+                    .as_ref()
+                    .ok_or("legacy copy upload is absent")?
+                    .base_url(1),
+            );
+            // The retry answers for the same captions.
+            if let Some(seconds) = film_zero_seconds {
+                transcode::place_hls_film_zero(&mut args, seconds);
+            }
             build_prepublication_copy_retry(
                 segmenting,
                 video_options,
-                legacy_args(
-                    &upload
-                        .as_ref()
-                        .ok_or("legacy copy upload is absent")?
-                        .base_url(1),
-                ),
+                args,
                 &presentation_contract_fingerprint,
                 self.runtime_cache.clone(),
             )
@@ -4364,6 +4415,7 @@ impl TranscodeManager {
             speaker_atmos_source: std::sync::OnceLock::new(),
             media_origin_exact: origin.exact,
             picture_lead_ms: (origin.lead_seconds * 1_000.0).round() as i64,
+            muxer_picture_lead_ms: std::sync::OnceLock::new(),
             method: crate::delivery::Method::HlsCopy,
             start_seconds,
             media_origin_seconds,

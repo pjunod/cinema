@@ -23,16 +23,16 @@ class CiLaneReceiptCase(unittest.TestCase):
             ),
             "GITHUB_RUN_ID": "123",
             "GITHUB_RUN_ATTEMPT": "1",
-            "GITHUB_JOB": "cluster_store",
+            "GITHUB_JOB": "cluster_topology",
         }
 
     def receipt(self, **overrides: object) -> dict[str, object]:
         arguments: dict[str, object] = {
             "environment": self.environment(),
-            "lane": "cluster-store",
+            "lane": "cluster-topology",
             "result": "success",
-            "commands": ["make cluster-store-check"],
-            "log_name": "cluster-store.log",
+            "commands": ["make cluster-harness-check"],
+            "log_name": "cluster-topology.log",
             "log_digest": "b" * 64,
             "log_bytes": 1234,
             "tested_sha": "a" * 40,
@@ -49,12 +49,12 @@ class CiLaneReceiptCase(unittest.TestCase):
         receipt = self.receipt()
 
         self.assertEqual(receipt["kind"], "ci-lane")
-        self.assertEqual(receipt["lane"], "cluster-store")
+        self.assertEqual(receipt["lane"], "cluster-topology")
         self.assertEqual(receipt["result"], "success")
-        self.assertEqual(receipt["commands"], ["make cluster-store-check"])
+        self.assertEqual(receipt["commands"], ["make cluster-harness-check"])
         self.assertEqual(
             receipt["log"],
-            {"name": "cluster-store.log", "sha256": "b" * 64, "bytes": 1234},
+            {"name": "cluster-topology.log", "sha256": "b" * 64, "bytes": 1234},
         )
         self.assertEqual(receipt["tested_sha"], "a" * 40)
         self.assertEqual(receipt["tested_tree"], "c" * 40)
@@ -72,15 +72,6 @@ class CiLaneReceiptCase(unittest.TestCase):
 
         self.assertEqual(receipt["result"], "success")
         self.assertEqual(receipt["run_attempt"], "2")
-
-    def test_receipt_accepts_every_store_rollout_lane(self):
-        for lane in (
-            "cluster-store",
-            "cluster-store-legacy",
-            "cluster-store-backstop",
-        ):
-            with self.subTest(lane=lane):
-                self.assertEqual(self.receipt(lane=lane)["lane"], lane)
 
     def test_receipt_accepts_the_transport_recovery_lane(self):
         environment = self.environment()
