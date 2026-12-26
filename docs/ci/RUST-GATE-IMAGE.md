@@ -57,7 +57,7 @@ unit stage's keys and receipt checks
   `Makefile`, `scripts/check-standalone-graph`, `scripts/check-macos-cross`,
   `docker/Dockerfile.rust-gate`,
   `tests/workspaces/**`, `tests/support/**`, `vendor/**` and the module itself.
-- **Lookup.** `fast Rust gate: reuse` runs on a `general` runner before a compile
+- **Lookup.** `fast Rust gate: reuse` runs in a light one-job VM before a compile
   VM is asked for. On a proved pass it checks formatting, names the earlier run in
   its summary, and `fast Rust gate` is skipped. If that format check fails, the
   pass is not reused and `fast Rust gate` gives the verdict.

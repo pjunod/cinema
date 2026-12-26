@@ -5,7 +5,7 @@ forks, the toolchain image and the recipe. This module gives that whole set
 one content key and keeps one receipt per key
 (docs/ci/RUST-GATE-IMAGE.md, "Reusing a pass").
 
-* ``lookup`` runs on a `general` runner before a compile VM is asked for. It
+* ``lookup`` runs in a light one-job VM before a compile VM is asked for. It
   computes the head's key and says ``reused=true`` only when an earlier gate
   job that passed under exactly that key authenticates against the forge.
 * ``record`` runs in the gate job after the gate passed and writes the receipt

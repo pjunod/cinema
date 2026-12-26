@@ -21,10 +21,10 @@ jobs:
   evidence:
     if: github.server_url != 'https://github.com'
     name: tagged commit passed its promotion gate
-    runs-on: [ci-fleet-plurx-light-v1]
+    runs-on: [self-hosted, Linux, X64, lab, general]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:0bceeb18293884dc3dd0fb4a8b1516d8083f69bdde97f7ad779c81d2945b34bc
-      options: --memory 7g --cpus 3 --pids-limit 4096
+      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
