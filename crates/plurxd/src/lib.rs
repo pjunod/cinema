@@ -1697,9 +1697,13 @@ async fn run(mut config: Config) -> anyhow::Result<()> {
             });
         }
     };
-    selected
-        .retain_installation_lock_until_exit()
-        .context("holding the installation lock until exit")?;
+    if let Err(error) = selected.retain_installation_lock_until_exit() {
+        observation.stop_and_drain().await;
+        if let Err(close) = selected.shutdown().await {
+            tracing::warn!(error = %format!("{close:#}"), "store close failed after the installation lock could not be held");
+        }
+        return Err(error).context("holding the installation lock until exit");
+    }
     selected.log_backend();
     trigger_shutdown_registration_failpoint("after-store-activation");
 

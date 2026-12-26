@@ -521,8 +521,7 @@ pub(super) fn create_dirs_for_config_with_runtime(
     runtime: Option<&plurx_core::adaptive_resources::runtime::NodeResourceRuntime>,
 ) -> anyhow::Result<crate::dirs::Dirs> {
     // An obligation declares every path it may write before it acquires
-    // anything, and the clear also matches held objects by inode, so an alias
-    // of one inside scratch stays too.
+    // anything, so the clear can leave exactly those in place.
     let cleanup = match runtime.map(|runtime| runtime.held_recovered_paths()) {
         None => StartupScratchCleanup::Clear,
         Some(Some(held)) if held.is_empty() => StartupScratchCleanup::Clear,

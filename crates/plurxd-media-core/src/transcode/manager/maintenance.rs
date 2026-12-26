@@ -24,11 +24,20 @@ impl Drop for SelectedCopyTicketAttempt {
 impl TranscodeManager {
     #[cfg(all(test, target_os = "linux", feature = "cluster-integration-tests"))]
     pub(super) async fn reconcile_selected_copy_tickets_for_test(&self) {
-        self.reconcile_selected_copy_tickets().await;
+        self.reconcile_selected_copy_tickets(Self::selected_copy_ticket_deadline())
+            .await;
     }
 
+    /// One pass's bound on one ticket.
     #[cfg(target_os = "linux")]
-    async fn reconcile_selected_copy_tickets(&self) {
+    fn selected_copy_ticket_deadline() -> std::time::Instant {
+        std::time::Instant::now() + Duration::from_secs(1)
+    }
+
+    /// Work on the next parked ticket. A caller that is cancelled puts the
+    /// same ticket back.
+    #[cfg(target_os = "linux")]
+    async fn reconcile_selected_copy_tickets(&self, deadline: std::time::Instant) {
         let next = {
             let mut cursor = self
                 .retired_copy_cursor
@@ -57,7 +66,6 @@ impl TranscodeManager {
         let Some(mut attempt) = next else {
             return;
         };
-        let deadline = std::time::Instant::now() + Duration::from_secs(1);
         let ticket = attempt
             .ticket
             .as_mut()
@@ -112,26 +120,37 @@ impl TranscodeManager {
         let Some(runtime) = self.resource_runtime.as_ref() else {
             return Ok(());
         };
-        while runtime.has_unsettled_copy() {
-            if std::time::Instant::now() >= deadline {
-                return Err(
-                    "rolling copy closes did not settle before the shutdown deadline; \
-                     the next start recovers them"
-                        .into(),
-                );
+        let settled = tokio::time::timeout_at(deadline.into(), async {
+            while runtime.has_unsettled_copy() {
+                self.retire_selected_copies_for_shutdown().await;
+                let parked = self
+                    .retired_copy_tickets
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .len();
+                // Together, so one ticket that waits out its bound does not
+                // spend the budget of the others.
+                let ticket_deadline = deadline.min(Self::selected_copy_ticket_deadline());
+                futures_util::future::join_all(
+                    (0..parked).map(|_| self.reconcile_selected_copy_tickets(ticket_deadline)),
+                )
+                .await;
+                if let Err(error) = runtime
+                    .maintain_failed_copy_admissions(deadline.min(std::time::Instant::now() + PASS))
+                    .await
+                {
+                    tracing::warn!(target: "plurxd::transcode", %error,
+                        "rolling copy repair did not run during shutdown");
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            self.retire_selected_copies_for_shutdown().await;
-            self.reconcile_selected_copy_tickets().await;
-            if let Err(error) = runtime
-                .maintain_failed_copy_admissions(deadline.min(std::time::Instant::now() + PASS))
-                .await
-            {
-                tracing::warn!(target: "plurxd::transcode", %error,
-                    "rolling copy repair did not run during shutdown");
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        Ok(())
+        })
+        .await;
+        settled.map_err(|_| {
+            "rolling copy closes did not settle before the shutdown deadline; \
+             the next start recovers them"
+                .into()
+        })
     }
 
     /// Start the ordinary retirement of every live rolling copy and end the
@@ -987,7 +1006,8 @@ impl TranscodeManager {
             #[cfg(target_os = "linux")]
             self.reconcile_adaptive_attempt_tasks().await;
             #[cfg(target_os = "linux")]
-            self.reconcile_selected_copy_tickets().await;
+            self.reconcile_selected_copy_tickets(Self::selected_copy_ticket_deadline())
+                .await;
             #[cfg(target_os = "linux")]
             self.reconcile_static_artifact_run().await;
             #[cfg(target_os = "linux")]

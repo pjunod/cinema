@@ -2019,7 +2019,9 @@ Inside a root plurx owns, the entries are its own leftovers. Their permission
 bits and owning uid are not refusal conditions; they are removed. A symbolic
 link, device, socket, or FIFO inside scratch still aborts startup without
 touching anything, and a mount point inside scratch is reported explicitly as
-one. Traversal is also bounded by entry count and depth, as a safety device for
+one. The exception is a start at which a recovered job still holds its output:
+that entry is then logged, and the rest of scratch waits for a later start.
+Traversal is also bounded by entry count and depth, as a safety device for
 a directory plurx does not already own: exceeding a bound in an owned root
 leaves that scratch untouched for the boot, logs a warning, and lets startup
 continue, and the next boot retries. In an unowned root a bound is a refusal.
@@ -2088,15 +2090,12 @@ privileged Linux proofs as root:
 ```bash
 make bind-mount-check
 make storage-pressure-check
-make pid-namespace-check
 ```
 
 The second target exhausts a bounded tmpfs until the kernel returns `ENOSPC`,
 then proves both cache and scratch startup failures preserve the authority bytes
-and create no database on either failed device. The third stops a daemon before
-its rolling copy settles, then proves a daemon in a new PID namespace settles
-it. These targets fail when their requested mount or namespace capability is
-unavailable; they do not silently count a skip as
+and create no database on either failed device. These targets fail when their
+requested mount capability is unavailable; they do not silently count a skip as
 evidence. The P5 implementation run is retained in
 [`benchmarks/evidence/p5-storage-pressure-838f20cc.json`](../benchmarks/evidence/p5-storage-pressure-838f20cc.json).
 

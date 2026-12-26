@@ -195,10 +195,9 @@ fn copy_stopped_before_settlement_is_settled_by_a_later_daemon() {
 }
 
 /// The same stop and restart as two real init processes of two real PID
-/// namespaces. Needs permission to create namespaces, which an ordinary
-/// container denies: there it returns early unless
-/// `PLURX_REQUIRE_PID_NAMESPACE_TEST` is set.
+/// namespaces.
 #[test]
+#[ignore = "needs a PID and mount namespace; run by make container-restart-check"]
 fn copy_stopped_before_settlement_is_settled_in_a_new_pid_namespace() {
     let isolated = || {
         let mut command = Command::new("unshare");
@@ -209,18 +208,6 @@ fn copy_stopped_before_settlement_is_settled_in_a_new_pid_namespace() {
         command.args(["--pid", "--fork", "--mount-proc"]);
         command
     };
-    let permitted = isolated()
-        .arg("true")
-        .output()
-        .is_ok_and(|output| output.status.success());
-    if !permitted {
-        assert!(
-            std::env::var_os("PLURX_REQUIRE_PID_NAMESPACE_TEST").is_none(),
-            "this host cannot create a PID namespace"
-        );
-        eprintln!("skipped: this host cannot create a PID namespace");
-        return;
-    }
     let root = crate::test_tempdir().expect("journal root");
     let root = std::fs::canonicalize(root.path()).expect("canonical root");
     run_child(isolated(), &root, "stop-as-init");

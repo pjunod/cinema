@@ -848,6 +848,8 @@ fn spawn_background_loops(
         state.cluster.clone(),
         state.settings_changes.clone(),
         media_session_takeover_placement(state),
+        // Not the background token: that one ends after the drain.
+        state.shutdown.clone(),
     ));
     tokio::spawn(crate::media_sessions::maintenance_loop(
         Arc::clone(&state.store),
@@ -2506,11 +2508,20 @@ pub async fn boot_observing(
     // settle here too, beside the attempts and under the same budget.
     #[cfg(target_os = "linux")]
     let (attempt_root_result, copy_drain_result) = {
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let now = std::time::Instant::now();
+        let deadline = now + Duration::from_secs(30);
+        // Retiring a live copy first writes to the replicated store, which a
+        // dead Raft core refuses for good. A copy that already retired needs
+        // only the local journal, so give the drain long enough for those.
+        let copy_deadline = if raft_core_fatal.get().is_some() {
+            now + Duration::from_secs(5)
+        } else {
+            deadline
+        };
         tokio::join!(
             ordinary_finalizer_root
                 .shutdown_adaptive_attempt_root(&mut adaptive_attempt_root, deadline),
-            ordinary_finalizer_root.drain_selected_copies_for_shutdown(deadline),
+            ordinary_finalizer_root.drain_selected_copies_for_shutdown(copy_deadline),
         )
     };
     #[cfg(target_os = "linux")]

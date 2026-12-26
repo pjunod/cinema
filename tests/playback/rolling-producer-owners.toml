@@ -3450,7 +3450,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-media-core/src/media_pool.rs" = 6
 "crates/plurxd-media-core/src/media_sessions.rs" = 10
 "crates/plurxd-media-core/src/media_sessions/route_view_tests.rs" = 4
-"crates/plurxd-media-core/src/media_sessions/takeover_gate_tests.rs" = 1
+"crates/plurxd-media-core/src/media_sessions/takeover_gate_tests.rs" = 2
 "crates/plurxd-media-core/src/media_sessions/tests.rs" = 11
 "crates/plurxd-media-core/src/object_render_stage.rs" = 1
 "crates/plurxd-media-core/src/offline.rs" = 8
@@ -5645,7 +5645,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/media_sessions/lease_inventory_tests.rs" = 3
 # Source socket cap: +8 test-only timeouts bound the accept, queued-Range and
 # shutdown waits of the two socket-slot tests; no production timer is added.
-"crates/plurxd-media-core/src/media_sessions/takeover_gate_tests.rs" = 6
+"crates/plurxd-media-core/src/media_sessions/takeover_gate_tests.rs" = 7
 "crates/plurxd-media-core/src/media_sessions/tests.rs" = 8
 "crates/plurxd-media-core/src/object_render_stage.rs" = 1
 "crates/plurxd-media-core/src/offline.rs" = 16
@@ -5705,7 +5705,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/transcode/manager/control.rs" = 2
 "crates/plurxd-media-core/src/transcode/manager/create.rs" = 11
 "crates/plurxd-media-core/src/transcode/manager/describe.rs" = 2
-"crates/plurxd-media-core/src/transcode/manager/maintenance.rs" = 2
+"crates/plurxd-media-core/src/transcode/manager/maintenance.rs" = 3
 "crates/plurxd-media-core/src/transcode/manager/native_cra_resume.rs" = 4
 "crates/plurxd-media-core/src/transcode/manager/native_fel.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/plan.rs" = 1
@@ -5713,7 +5713,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/transcode/manager/produce.rs" = 7
 "crates/plurxd-media-core/src/transcode/manager/publication.rs" = 40
 # The probe-graft regression bounds its wait for the refused planning owner to be refunded. Test only.
-"crates/plurxd-media-core/src/transcode/manager/start.rs" = 13
+"crates/plurxd-media-core/src/transcode/manager/start.rs" = 14
 "crates/plurxd-media-core/src/transcode/media_origin.rs" = 1
 "crates/plurxd-media-core/src/transcode/producer/attempt_child/settlement_tests.rs" = 1
 "crates/plurxd-media-core/src/transcode/producer/prepublication_executor.rs" = 5
@@ -8612,7 +8612,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-media-core/src/transcode/manager/processed_reuse_tests.rs" = 5
 "crates/plurxd-media-core/src/transcode/manager/publication.rs" = 2
 "crates/plurxd-media-core/src/transcode/manager/retained_recovery_tests.rs" = 1
-"crates/plurxd-media-core/src/transcode/manager/start.rs" = 2
+"crates/plurxd-media-core/src/transcode/manager/start.rs" = 3
 # Source-clock fixtures synchronously reap three FFmpeg or FFprobe children.
 "crates/plurxd-media-core/src/transcode/media_origin.rs" = 4
 "crates/plurxd-media-core/src/transcode/producer/attempt_child.rs" = 1

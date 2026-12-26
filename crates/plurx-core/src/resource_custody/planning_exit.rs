@@ -85,7 +85,7 @@ pub(crate) fn previous_init_exited(old: &OwnerIdentity, witness: &OwnerIdentity)
 }
 
 /// Every daemon instance holds the installation lock (`DAEMON_LOCK_FILENAME`,
-/// an exclusive OFD lock on a CLOEXEC descriptor) from before its owner row is
+/// an exclusive `flock` on a CLOEXEC descriptor) from before its owner row is
 /// inserted until its process exits: `plurxd` leaks one duplicate of the lock
 /// as soon as it owns the store, so a graceful shutdown that drops the store
 /// does not release it early. Owner rows are only inserted under that held

@@ -814,6 +814,112 @@ impl TranscodeManager {
         );
     }
 
+    /// A shutdown retires a copy that still plays, and settles it and one that
+    /// was already retired long before either's grace ends.
+    pub(crate) async fn selected_copy_shutdown_sessions_regression(&self, file_id: i64) {
+        const GRACE_MS: i64 = 3_600_000;
+        let runtime = self.resource_runtime.as_ref().expect("actual runtime");
+        for already_retired in [false, true] {
+            let session = self.playing_selected_copy_fixture(file_id, GRACE_MS).await;
+            let id = "shutdown-copy".to_owned();
+            self.register_session_for_test(&id, Arc::clone(&session))
+                .await;
+            if already_retired {
+                let (_, ticket) = spawn_rolling_retirement_owner(
+                    Arc::clone(&self.sessions),
+                    Arc::clone(&self.retired_presentations),
+                    Arc::clone(&self.active_session_count),
+                    Arc::clone(&self.store),
+                    Arc::clone(&self.recent_marker_ambiguities),
+                    id.clone(),
+                    Arc::clone(&session),
+                    None,
+                    "test_end",
+                );
+                tokio::time::timeout(Duration::from_secs(60), ticket.settlement.wait())
+                    .await
+                    .expect("the ordinary retirement finishes")
+                    .expect("the ordinary retirement succeeds");
+                assert!(self.sessions.lock().await.is_empty());
+                assert!(self.retired_presentations.lock().await.contains_key(&id));
+                assert!(
+                    session.retired_release.deadline().is_some_and(|until| until
+                        > Instant::now() + Duration::from_secs(GRACE_MS as u64 / 2_000)),
+                    "the retired copy is still inside its grace"
+                );
+            }
+            drop(session);
+            assert!(runtime.has_unsettled_copy());
+            self.drain_selected_copies_for_shutdown(
+                std::time::Instant::now() + Duration::from_secs(60),
+            )
+            .await
+            .expect("the shutdown drain does not wait for the grace");
+            assert!(!runtime.has_unsettled_copy());
+            assert!(self.sessions.lock().await.is_empty());
+            assert!(self.retired_presentations.lock().await.is_empty());
+        }
+    }
+
+    /// A session whose real copy has started and that advertises one segment
+    /// of `grace_ms`, so its retirement promises that long a grace.
+    async fn playing_selected_copy_fixture(&self, file_id: i64, grace_ms: i64) -> Arc<Session> {
+        let runtime = self.resource_runtime.as_ref().expect("actual runtime");
+        let request = self.selected_copy_quota_request_fixture(file_id).await;
+        let application_bytes =
+            usize::try_from(request.application_owner_bytes).expect("actual application bytes");
+        let client_bytes =
+            usize::try_from(request.output.client_state_bytes).expect("actual client partition");
+        let path = runtime
+            .copy_vod_output_path(&request.rendition_id)
+            .expect("configured same copy root");
+        let deadline = std::time::Instant::now() + Duration::from_secs(90);
+        let (_, sample) = runtime
+            .refresh_admission_capacity_held(deadline)
+            .await
+            .expect("actual current capacity before original copy R");
+        let mut original = runtime
+            .prepare_copy_vod(request, deadline)
+            .await
+            .expect("actual original copy R");
+        drop(sample);
+        let application = original
+            .take_application_lease(application_bytes)
+            .expect("actual original app lease");
+        let actor_bytes = crate::playback_control::RollingActorAccounting::owner_bytes()
+            .expect("actual actor layout");
+        let (metadata, client) = original
+            .output()
+            .reserve_metadata_partitions(
+                actor_bytes,
+                client_bytes
+                    .checked_sub(actor_bytes)
+                    .expect("actor fits actual partition"),
+            )
+            .await
+            .expect("same original budget slices");
+        let accounting = crate::playback_control::RollingActorAccounting::new(metadata, client)
+            .expect("actual actor accounting");
+        let (control, registration) = crate::playback_control::RollingControlHandle::spawn_prepublication_producer_with_application(
+            "shutdown-copy-actor", application, accounting);
+        drop(registration);
+        original.start(deadline).await.expect("actual copy starts");
+        let mut session =
+            crate::transcode::test_support::test_session_with_optional_child(path, control, false);
+        session.selected_core_copy = true;
+        session.core_copy = Mutex::new(Some(original));
+        session.retirement_context = Some(self.rolling_retirement_context());
+        session.segments.lock().await.segs.push(SegmentMeta {
+            index: 0,
+            name: "seg00000.m4s".to_owned(),
+            start_ms: 0,
+            end_ms: grace_ms,
+            bytes: 4,
+            visibility: SegmentVisibility::Advertised,
+        });
+        Arc::new(session)
+    }
+
     pub(crate) async fn selected_copy_quota_refusal_regression(&self, file_id: i64) {
         let runtime = self.resource_runtime.as_ref().expect("actual runtime");
         let mut request = self.selected_copy_quota_request_fixture(file_id).await;

@@ -8410,6 +8410,20 @@ impl TakeoverGate {
         }
         false
     }
+
+    /// [`Self::wait_for_tick`], or `None` as soon as the process shuts down.
+    pub(crate) async fn wait_for_tick_unless<S: TakeoverSwitches + ?Sized>(
+        &mut self,
+        shutdown: &tokio_util::sync::CancellationToken,
+        interval: &mut tokio::time::Interval,
+        store: &S,
+    ) -> Option<bool> {
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => None,
+            enabled = self.wait_for_tick(interval, store) => Some(enabled),
+        }
+    }
 }
 
 /// One clock-admitted inventory page. `cursor` follows the WHOLE page, so a
@@ -8490,6 +8504,7 @@ pub async fn takeover_loop(
     cluster: crate::cluster::Cluster,
     settings_changes: SettingsChangeSource,
     select_node: Box<TakeoverPlacement>,
+    shutdown: tokio_util::sync::CancellationToken,
 ) {
     let mut interval = tokio::time::interval(TAKEOVER_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -8498,11 +8513,13 @@ pub async fn takeover_loop(
     // cannot pin this bounded scanner to the oldest page in the meantime.
     let mut scan_cursor: Option<MediaSessionTakeoverCursor> = None;
     let mut gate = TakeoverGate::new(settings_changes);
-    loop {
-        if !gate
-            .wait_for_tick(&mut interval, state.store.as_ref())
-            .await
-        {
+    // A stopping node takes nothing over: a session adopted now would only be
+    // ended again by the drain. An attempt already past its checks finishes.
+    while let Some(enabled) = gate
+        .wait_for_tick_unless(&shutdown, &mut interval, state.store.as_ref())
+        .await
+    {
+        if !enabled {
             scan_cursor = None;
             continue;
         }
@@ -8552,7 +8569,11 @@ pub async fn takeover_loop(
                     let state = &state;
                     let select_node = select_node.as_ref();
                     let clock = &clock;
+                    let shutdown = &shutdown;
                     async move {
+                        if shutdown.is_cancelled() {
+                            return;
+                        }
                         if let Err(error) = attempt_takeover(state, clock, select_node, route).await
                         {
                             tracing::debug!(%error, "media-session takeover candidate refused");

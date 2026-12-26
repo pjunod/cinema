@@ -191,9 +191,12 @@ Unreconciled custody is contained per obligation; it never stops the daemon.
 A recovered job that startup cannot close keeps its original owner and its full
 ledger charge, its protected paths stay excluded from every sweeper
 (`protects_output_path`), and startup scratch cleanup skips exactly those paths,
-matched by path or by inode, and the directories leading to them. It preserves a
-whole managed scratch root only when a held path covers that root or the held
-paths cannot be read. Everything else serves.
+matched by path or, inside the scratch root, by inode, and the directories
+leading to them. It preserves a whole managed scratch root only when a held path
+covers that root, the held paths cannot be read, or the tree exceeds the cleanup
+ceiling on entries or depth. An entry that cleanup refuses, such as a symbolic
+link, normally fails startup; while a job is held it is logged and the rest of
+the scratch waits for a later start. Everything else serves.
 Only a journal or storage failure, which makes every charge untrustworthy,
 fails startup. A successful root wait or file close alone does not establish
 descendant extinction.
@@ -215,8 +218,8 @@ A rolling-copy close commits its scratch retirement and its graph settlement
 separately. The retired grace and the last application alias lie between them,
 so the two cannot share a transaction without hiding the retired scratch from
 startup recovery. A graceful shutdown closes that window instead: after HTTP has
-drained it retires every rolling copy, ends the grace and waits, for at most 30
-seconds, until no copy that can still settle is unsettled. A hard kill, or a
+drained it retires every rolling copy, ends the grace and waits, for about 30
+seconds at most (5 when the database's Raft core has died), until no copy that can still settle is unsettled. A hard kill, or a
 copy that misses that deadline, is left to startup. If the old daemon was init of
 a PID namespace, as in a container, startup settles a copy whose scratch was
 already retired, and removes the output of any other copy as described below.
