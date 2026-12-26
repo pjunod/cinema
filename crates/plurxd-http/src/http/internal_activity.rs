@@ -110,6 +110,10 @@ pub struct NodeWork {
     /// (`crate::http::system::disk_work`). Absent from an older peer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_work: Option<serde_json::Value>,
+    /// Bytes this node can still give one output preparation, as its claim
+    /// measures it. Absent from an older peer and while the node cannot say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_room_bytes: Option<i64>,
 }
 
 impl NodeWork {
@@ -177,6 +181,7 @@ impl NodeWork {
         self.processes.clear();
         self.retained_output.clear();
         self.disk_work = None;
+        self.output_room_bytes = None;
         self
     }
 }

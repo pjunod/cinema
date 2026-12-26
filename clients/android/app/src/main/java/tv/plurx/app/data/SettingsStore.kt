@@ -77,6 +77,8 @@ class SettingsStore(private val context: Context) {
         val PREPARED_REPLACEMENT = booleanPreferencesKey("prepared_replacement")
         val CLOSE_BEHAVIOUR = stringPreferencesKey("close_behaviour")
         val BEDSIDE_ON_TENT = booleanPreferencesKey("bedside_on_tent")
+        val NEARBY_SIGN_IN = booleanPreferencesKey("nearby_sign_in")
+        val NEARBY_SIGN_IN_MUTED_UNTIL = longPreferencesKey("nearby_sign_in_muted_until")
     }
 
     val flow: Flow<Saved> = context.dataStore.data.map { p ->
@@ -110,6 +112,7 @@ class SettingsStore(private val context: Context) {
                 preparedReplacement = p[Keys.PREPARED_REPLACEMENT] ?: true,
                 closeBehaviour = CloseBehaviour.fromStorage(p[Keys.CLOSE_BEHAVIOUR]),
                 bedsideOnTent = p[Keys.BEDSIDE_ON_TENT] ?: false,
+                nearbySignIn = p[Keys.NEARBY_SIGN_IN] ?: true,
             ),
         )
     }
@@ -239,6 +242,13 @@ class SettingsStore(private val context: Context) {
         context.dataStore.edit { it[Keys.LIVE_TV_MOBILE_GUIDE] = storage }
     }
 
+    /** When "Not me" on the nearby sign-in card stops hiding it. */
+    val nearbySignInMutedUntil: Flow<Long> = context.dataStore.data.map { it[Keys.NEARBY_SIGN_IN_MUTED_UNTIL] ?: 0L }
+
+    suspend fun saveNearbySignInMutedUntil(epochMs: Long) {
+        context.dataStore.edit { it[Keys.NEARBY_SIGN_IN_MUTED_UNTIL] = epochMs }
+    }
+
     suspend fun saveViewerPreferences(value: ViewerPreferences) {
         context.dataStore.edit { p ->
             p[Keys.THEME] = value.theme.storageValue
@@ -261,6 +271,7 @@ class SettingsStore(private val context: Context) {
             p[Keys.PREPARED_REPLACEMENT] = value.preparedReplacement
             p[Keys.CLOSE_BEHAVIOUR] = value.closeBehaviour.storageValue
             p[Keys.BEDSIDE_ON_TENT] = value.bedsideOnTent
+            p[Keys.NEARBY_SIGN_IN] = value.nearbySignIn
         }
     }
 }

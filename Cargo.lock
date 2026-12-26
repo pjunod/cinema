@@ -4215,6 +4215,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "if-addrs",
  "ipnet",
  "libc",
  "mdns-sd",

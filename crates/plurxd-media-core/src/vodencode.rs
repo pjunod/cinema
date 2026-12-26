@@ -823,6 +823,9 @@ impl ActiveProductionWindow {
     }
 }
 
+/// The longest one admission waits for the node's pool policy.
+pub(crate) const POLICY_READ_DEADLINE: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// The points of an encoding's admission that a test can pause at
 /// (TRANSCODE-DECOMPOSITION-PLAN §3.9, M8).
 ///
@@ -838,6 +841,12 @@ impl ActiveProductionWindow {
 /// `Any` is a supertrait only so a test can reach the pause it installed on an
 /// encoding it handed to a rendition.
 pub(crate) trait EncodingHooks: std::any::Any + Send + Sync {
+    /// How long one admission waits for the node's pool policy before it
+    /// closes and leaves the retry to its driver.
+    fn policy_read_deadline(&self) -> std::time::Duration {
+        POLICY_READ_DEADLINE
+    }
+
     /// A producer start asked for an encoder permit, before admission reads
     /// the node's pool policy.
     fn before_admission(&self) -> HookFuture<'_>;
@@ -855,6 +864,12 @@ impl EncodingHooks for NoopEncodingHooks {
 /// What the test fixtures install: nothing pauses until a test arms the next
 /// admission with [`Encoding::pause_next_admission`]; the armed pause is taken
 /// by that one admission.
+///
+/// Its policy read is bounded by a hang guard instead of the production
+/// deadline. A stalled test host can hold the store's read thread past one
+/// second, and that refusal is indistinguishable from the pool's to a test
+/// asking what the pool decides. The test of the deadline itself installs
+/// [`NoopEncodingHooks`].
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct EncodingAdmissionPause {
@@ -863,6 +878,10 @@ pub(crate) struct EncodingAdmissionPause {
 
 #[cfg(test)]
 impl EncodingHooks for EncodingAdmissionPause {
+    fn policy_read_deadline(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(60)
+    }
+
     fn before_admission(&self) -> HookFuture<'_> {
         let pause = self.armed.lock().expect("admission test pause").take();
         Box::pin(async move {
@@ -1787,7 +1806,7 @@ impl Encoding {
         }
         self.hooks.before_admission().await;
         let (hardware, software) = tokio::time::timeout(
-            Duration::from_secs(1),
+            self.hooks.policy_read_deadline(),
             plurx_core::resource_settings::admission_pair(self.store.as_ref()),
         )
         .await
@@ -1907,7 +1926,7 @@ impl Encoding {
         // A failed policy read closes admission; an existing child's permit
         // remains owned until reap and is never confiscated underneath it.
         let Ok(Ok((hardware, software))) =
-            tokio::time::timeout(std::time::Duration::from_secs(1), policy).await
+            tokio::time::timeout(self.hooks.policy_read_deadline(), policy).await
         else {
             self.cancel_wait();
             self.last_refusal
@@ -2163,9 +2182,9 @@ impl Encoding {
         manager: &crate::transcode::TranscodeManager,
         file: &plurx_core::domain::MediaFile,
         reporter: &str,
-        window: Duration,
+        layout: Option<&crate::transcode::VodCopyLayout>,
     ) -> bool {
-        self.probe_split_source_audio(source, held_probe, stream, manager, file, reporter, window)
+        self.probe_split_source_audio(source, held_probe, stream, manager, file, reporter, layout)
             .await
             .is_some()
     }
@@ -2179,7 +2198,7 @@ impl Encoding {
         manager: &crate::transcode::TranscodeManager,
         file: &plurx_core::domain::MediaFile,
         reporter: &str,
-        window: Duration,
+        layout: Option<&crate::transcode::VodCopyLayout>,
     ) -> Option<()> {
         let track = self.shared_audio.as_mut()?;
         let probe: serde_json::Value = serde_json::from_str(held_probe).ok()?;
@@ -2220,8 +2239,38 @@ impl Encoding {
         }
         let index = u32::try_from(observed.get("index")?.as_u64()?).ok()?;
         let time_base = observed.get("time_base")?.as_str()?;
-        let probe = |remaining| {
-            crate::ffmpeg::held_source_audio_packets(source, index, remaining, 64 * 1024 * 1024)
+        let window = source_audio_probe_window(layout);
+        // An issued layout has no other form, so its read runs to the end of
+        // its window. A fresh start stops one that cannot finish in time.
+        let expected = layout
+            .is_none_or(crate::transcode::VodCopyLayout::pending)
+            .then(|| {
+                crate::copy_analysis::packet_scan::expected_packets(
+                    file.duration_ms,
+                    rate,
+                    packet_ticks,
+                )
+            })
+            .flatten();
+        let probe = |remaining| async move {
+            const MAX_BYTES: usize = 64 * 1024 * 1024;
+            match expected {
+                Some(expected) => {
+                    crate::ffmpeg::held_source_audio_packets_in_time(
+                        source, index, remaining, MAX_BYTES, expected,
+                    )
+                    .await
+                }
+                None => {
+                    crate::ffmpeg::held_source_audio_packets(
+                        source,
+                        index,
+                        remaining,
+                        MAX_BYTES as u64,
+                    )
+                    .await
+                }
+            }
         };
         #[cfg(unix)]
         let evidence = crate::copy_analysis::packet_work::foreground(

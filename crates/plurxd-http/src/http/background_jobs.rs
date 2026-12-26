@@ -15,6 +15,7 @@ use plurx_core::store::background_jobs::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::{BTreeSet, HashMap};
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -250,6 +251,12 @@ pub async fn list(
         &mut jobs,
         roster.as_ref().map(|roster| roster.nodes.as_slice()),
     );
+    explain_output_waits(
+        &state,
+        &mut jobs,
+        page.rows.iter().map(|row| &row.job).collect(),
+    )
+    .await;
     let active_jobs = running
         .rows
         .iter()
@@ -488,6 +495,7 @@ pub async fn detail(
     )?;
     let mut observed = summary(&job, crate::state::clock_ms());
     observed["retry"] = json!(retry);
+    explain_output_waits(&state, std::slice::from_mut(&mut observed), vec![&job]).await;
     // The bounded index diagnostic an analysis build recorded: selected
     // stream, timing provenance, coverage, output, budget, exit and stderr
     // tail. Never a path; `decode_bounded` refuses anything out of shape.
@@ -778,6 +786,51 @@ fn mark_stranded_pins(rows: &mut [Value], roster: Option<&[ClusterNodeRecord]>) 
             row["refused_by"] = json!(target);
             row["suggested_node"] = json!(suggested);
         }
+    }
+}
+
+/// Say which queued output preparations their node has no room for. Read from
+/// the nodes at request time; nothing is stored, and a node that cannot say
+/// leaves its rows as they are.
+async fn explain_output_waits(state: &AppState, rows: &mut [Value], jobs: Vec<&BackgroundJob>) {
+    let nodes = jobs
+        .iter()
+        .filter(|job| job.state == JobState::Queued)
+        .filter_map(|job| {
+            let payload = job.supported_payload().ok()?;
+            let (node, _) = crate::background_jobs::output_reservation(&payload)?;
+            Some(node.to_owned())
+        })
+        .collect::<BTreeSet<_>>();
+    if nodes.is_empty() {
+        return;
+    }
+    let rooms = super::system::output_rooms(state, &nodes).await;
+    for (row, job) in rows.iter_mut().zip(jobs) {
+        mark_output_wait(row, job, &rooms);
+    }
+}
+
+/// `waiting_on: output_capacity:<node>` on a queued output preparation the
+/// claim's own rule skips for room. It is a wait, not a block: it ends by
+/// itself when the node's kept output shrinks. A row the list shows as blocked
+/// keeps that reason; a job's detail does not work out blocking, so it names
+/// the lack of room alone.
+fn mark_output_wait(row: &mut Value, job: &BackgroundJob, rooms: &HashMap<String, i64>) {
+    if job.state != JobState::Queued || row["blocked"] == true {
+        return;
+    }
+    let Ok(payload) = job.supported_payload() else {
+        return;
+    };
+    let Some((node, bytes)) = crate::background_jobs::output_reservation(&payload) else {
+        return;
+    };
+    if rooms
+        .get(node)
+        .is_some_and(|room| !crate::background_jobs::output_preparation_fits(bytes, *room))
+    {
+        row["waiting_on"] = json!(format!("output_capacity:{node}"));
     }
 }
 

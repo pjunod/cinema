@@ -966,13 +966,22 @@ impl VodServe {
                 publication.owner,
             ),
             Ok((rendition, _, _)) => (
-                Ok(playlist_with_acquisition_start(
-                    &rendition.playlist,
-                    publication.owner.preferred_start_ms,
-                    acquisition_start_ms.filter(|_| {
-                        publication.owner.scalar_playlist && publication.owner.media_child.is_none()
-                    }),
-                    plan_duration_ms(&rendition.plan),
+                Ok(playlist_with_picture_lead(
+                    playlist_with_acquisition_start(
+                        &rendition.playlist,
+                        publication.owner.preferred_start_ms,
+                        acquisition_start_ms.filter(|_| {
+                            publication.owner.scalar_playlist
+                                && publication.owner.media_child.is_none()
+                        }),
+                        plan_duration_ms(&rendition.plan),
+                    ),
+                    // Only a copy keeps the source's packet times.
+                    rendition
+                        .index
+                        .as_ref()
+                        .filter(|_| rendition.recipe.encoding.is_none())
+                        .map_or(0, |index| index.picture_lead_ms()),
                 )),
                 publication.owner,
             ),
@@ -2178,6 +2187,17 @@ pub(super) fn playlist_with_acquisition_start(
     } else {
         playlist_with_preferred_start(playlist, attachment_start_ms)
     }
+}
+
+/// Name the film's picture lead (`fmp4::picture_lead_line`) in one response.
+/// The stored playlist keeps its bytes, which retained output is matched by.
+pub(super) fn playlist_with_picture_lead(mut playlist: Vec<u8>, lead_ms: u32) -> Vec<u8> {
+    const HEADER: &[u8] = b"#EXTM3U\n";
+    if playlist.starts_with(HEADER) {
+        let line = plurx_core::fmp4::picture_lead_line(lead_ms);
+        playlist.splice(HEADER.len()..HEADER.len(), line.into_bytes());
+    }
+    playlist
 }
 
 fn playlist_with_start_tag(playlist: &[u8], start_ms: i64) -> Vec<u8> {

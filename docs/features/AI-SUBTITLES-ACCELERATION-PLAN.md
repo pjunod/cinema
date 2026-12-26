@@ -372,7 +372,7 @@ to remove there.
 - **Receipts per engine.** `subtitle_model_receipts` is unchanged: one row
   per node and model, always the CPU engine's, so a daemon from before this
   change keeps reading and publishing it. An additive table,
-  `subtitle_engine_receipts` (SQLite migration 176, its own shape check),
+  `subtitle_engine_receipts` (SQLite migration 178, its own shape check),
   holds one row per engine that passed, keyed
   `(node_id, model_id, engine_sha256)`, with the measured window and compute
   times. A node keeps the newest four per model.
