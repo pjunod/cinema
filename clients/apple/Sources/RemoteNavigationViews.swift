@@ -272,8 +272,38 @@ enum RemoteChoicePanelMetrics {
     static let coveredDim: Double = 0.6
     #else
     static let rowSpacing: CGFloat = 12
+    static let minimumWidth: CGFloat = 460
+    static let maximumWidth: CGFloat = 640
+    /// Clear space either side of the card on a screen narrower than its
+    /// preferred width.
+    static let screenMargin: CGFloat = 16
+
+    /// The card's width in `available`: as wide as its longest row between the
+    /// two bounds, and never wider than the space it is drawn in.
+    static func width(ideal: CGFloat, available: CGFloat?) -> CGFloat {
+        let preferred = min(maximumWidth, max(minimumWidth, ideal))
+        guard let available, available.isFinite else { return preferred }
+        return min(preferred, max(0, available - 2 * screenMargin))
+    }
     #endif
 }
+
+#if os(iOS)
+/// Sizes the choice card to its content inside the container that holds it. A
+/// frame with a minimum width ignores its container, so a 460 pt card ran off
+/// both edges of a 393 pt phone.
+private struct RemoteChoicePanelBounds: Layout {
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let card = subviews.first else { return .zero }
+        let width = RemoteChoicePanelMetrics.width(
+            ideal: card.sizeThatFits(.unspecified).width, available: proposal.width)
+        return CGSize(width: width, height: card.sizeThatFits(.init(width: width, height: proposal.height)).height)
+    }
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: bounds.origin, proposal: .init(bounds.size))
+    }
+}
+#endif
 
 /// Content for the shared native presentation rather than a system Menu/Picker. Both input sources invoke
 /// the same choice closures, and selected values remain accessible.
@@ -339,15 +369,17 @@ struct RemoteChoicePanel: View {
         }
         .environment(\.colorScheme, .dark)
         #else
-        Group {
+        RemoteChoicePanelBounds {
             if choices.count + 1 > visibleRows {
-                ScrollView { list }.frame(height: CGFloat(visibleRows) * 60 + 110)
+                ScrollView { list }.frame(maxHeight: CGFloat(visibleRows) * 60 + 110)
             } else {
-                list
+                // A short menu still outgrows a phone held sideways.
+                ViewThatFits(in: .vertical) {
+                    list
+                    ScrollView { list }
+                }
             }
         }
-        .frame(minWidth: 460, maxWidth: 640, alignment: .topLeading)
-        .fixedSize(horizontal: true, vertical: false)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 24, style: .continuous).stroke(Palette.outline, lineWidth: 1)
