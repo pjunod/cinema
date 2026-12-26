@@ -121,9 +121,8 @@ missing = "fail"
 timeout_seconds = 1800
 
 # The CI profile splits the local gate so nothing runs twice per PR: this check
-# owns formatting, Clippy, unit, and SQLite contracts. The stable Store verdict
-# selects either its legacy lane or the accelerated shard graph, while topology,
-# WAL, and real-daemon contracts remain independently scheduled. Local profiles
+# owns formatting, Clippy, unit, and SQLite contracts. The Store shard graph,
+# topology, WAL, and real-daemon contracts are scheduled independently. Local profiles
 # keep `make rust-check`.
 [[checks]]
 id = "rust-gate-ci"

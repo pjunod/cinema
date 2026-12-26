@@ -830,7 +830,8 @@ jobs:
   # The one replicated Store graph, for every dispatch: the full Store inventory
   # in shards, and the schema-lineage test. The serial job it replaced last
   # finished on 2026-11-25, with 499 tests in 118 minutes; every later run that
-  # nobody cancelled hit its deadline.
+  # nobody cancelled hit its deadline. A predecessor continuation adopts its
+  # earlier run's Store result instead (`store_retained`).
   cluster_store_shards:
     name: required replicated Store shard graph
     needs: [scope, structure]

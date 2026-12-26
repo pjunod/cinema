@@ -401,7 +401,8 @@ it, then raise `SHARD_COUNT` — in that order.**
 Every `ci.yml` dispatch whose diff reaches replicated storage calls
 [`store-shards.yml`](../.forgejo/workflows/store-shards.yml): one build of the
 test binary, twelve shards, the schema-lineage test, and the union check. There
-is no other path and no switch between paths. `replicated Store contracts`
+is no switch between paths. The one exception is a `predecessor_run`
+continuation, which adopts the authenticated Store result of its earlier run. `replicated Store contracts`
 passes only when the shard graph succeeded, reported its complete evidence, and
 tested the dispatched commit. Forgejo reports a reusable workflow whose jobs
 were all skipped as a success, so the result alone is not enough.

@@ -4097,8 +4097,8 @@ assert.equal(context.ACT_TIMER, null);
         header = jobs["cluster_store_shards"]
         condition = " ".join(header.split("    if: >-\n", 1)[1].split("    uses:", 1)[0].split())
         self.assertEqual(condition, "needs.scope.outputs.cluster_auth == 'true' && inputs.predecessor_run == ''")
-        for path in sorted(Path(".forgejo/workflows").glob("*.yml")):
-            with self.subTest(path=str(path)):
+        for path in sorted((ROOT / ".forgejo/workflows").glob("*.yml")):
+            with self.subTest(path=path.name):
                 # Nothing runs the whole inventory serially, or switches graphs.
                 self.assertNotIn("make cluster-store-check", path.read_text())
                 self.assertNotIn("CI_EXECUTION_MODE", path.read_text())
