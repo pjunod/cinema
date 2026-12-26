@@ -5489,7 +5489,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/hls/tests/cached_owner_delivery.rs" = 3
 "crates/plurxd-http/src/http/hls/tests/chunk_01.rs" = 18
 "crates/plurxd-http/src/http/hls/tests/chunk_02.rs" = 21
-"crates/plurxd-http/src/http/hls/tests/chunk_03.rs" = 23
+"crates/plurxd-http/src/http/hls/tests/chunk_03.rs" = 22
 "crates/plurxd-http/src/http/hls/tests/chunk_04.rs" = 18
 "crates/plurxd-http/src/http/hls/tests/chunk_05.rs" = 6
 # Overlapping creates hold the retry sleep inside the test timeout.
