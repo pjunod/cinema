@@ -302,6 +302,13 @@ class Registry:
     def __init__(self, name: str) -> None:
         self.ref = f"{name}:{TURN_TAG}"
 
+    def _forget(self) -> None:
+        """Drop the local copy. Slow here says nothing about the registry."""
+        try:
+            run("docker", "image", "rm", self.ref, timeout=TURN_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            pass
+
     def read(self) -> str:
         """The current turn, or "" when no host has ever taken one."""
         result = run("docker", "pull", "--quiet", "--platform", TURN_PLATFORM, self.ref,
@@ -312,7 +319,7 @@ class Registry:
                 return ""
             raise Skip(f"cannot read {self.ref} ({detail})")
         value = inspect(self.ref, "{{ index .Config.Labels \"%s\" }}" % TURN_LABEL, TURN_TIMEOUT)
-        run("docker", "image", "rm", self.ref, timeout=TURN_TIMEOUT)
+        self._forget()
         return value
 
     def write(self, value: str) -> None:
@@ -322,7 +329,7 @@ class Registry:
         if made.returncode != 0:
             raise Skip(f"cannot make {self.ref} ({made.stderr.decode(errors='replace').strip()})")
         pushed = run("docker", "push", "--quiet", self.ref, timeout=TURN_TIMEOUT)
-        run("docker", "image", "rm", self.ref, timeout=TURN_TIMEOUT)
+        self._forget()
         if pushed.returncode != 0:
             raise Skip(f"cannot write {self.ref} ({' '.join(pushed.stderr.split())})")
 
@@ -337,7 +344,7 @@ def take_turn(registry, me: str, host: str, delay: float, sleep=time.sleep,
     errors = 0
     last, changed = None, clock()   # the turn as last seen, and when it last moved
     holder, since = "", clock()
-    waited, looks, claimed = False, 0, clock()
+    waited, looks, claimed, settled = False, 0, clock(), False
     while True:
         try:
             looked = clock()
@@ -346,7 +353,13 @@ def take_turn(registry, me: str, host: str, delay: float, sleep=time.sleep,
                 last, changed = value, clock()
             owner = value.split()[0] if held(value) else ""
             if owner == me:
-                return clock() - claimed  # an earlier write landed although reading it back failed
+                if settled:
+                    return clock() - claimed  # only reading it back had failed
+                # The write failed here but landed there, perhaps on a new
+                # holder: give that host time to take its turn back.
+                sleep(TURN_SLOW_SETTLE)
+                settled = True
+                continue
             if owner != holder:
                 holder, since, looks = owner, clock(), 0
                 if owner:
@@ -362,11 +375,12 @@ def take_turn(registry, me: str, host: str, delay: float, sleep=time.sleep,
                 waited = True
                 sleep(delay + random.uniform(0, TURN_JITTER))
                 continue
-            claimed = looked
+            claimed, settled = looked, False
             registry.write(f"{me} 0 {host}")
             # A slow write can land after another host has already read back its
             # own claim and started; that host then rewrites it (hold_turn).
             sleep(TURN_SETTLE if clock() - looked <= TURN_SLOW else TURN_SLOW_SETTLE)
+            settled = True
             # The last write wins; every competing host reads the same winner.
             if registry.read().split()[:1] == [me]:
                 return clock() - claimed

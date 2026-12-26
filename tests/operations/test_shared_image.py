@@ -301,6 +301,7 @@ class FakeRegistry:
         self.hosts, self.value, self.down, self.writes = hosts, value, None, 0
         self.slow: dict[str, float] = {}  # a host's first write takes this long
         self.slow_reads: dict[str, list[float]] = {}  # and its first reads these
+        self.unreported: dict[str, float] = {}  # a first write that lands, then reports a timeout
 
     def _check(self) -> None:
         if self.down is not None:
@@ -314,10 +315,15 @@ class FakeRegistry:
         return value
 
     def write(self, value: str) -> None:
-        self.hosts.sleep(self.slow.pop(value.split()[0], 2))
+        host = value.split()[0]
+        lands = self.unreported.pop(host, None)
+        self.hosts.sleep(self.slow.pop(host, 2) if lands is None else lands)
         self._check()
         self.value = value
         self.writes += 1
+        if lands is not None:
+            self.hosts.sleep(30 - lands)
+            raise subprocess.TimeoutExpired("docker push", 30)
 
 
 class DeployTurnCase(unittest.TestCase):
@@ -374,6 +380,41 @@ class DeployTurnCase(unittest.TestCase):
                 self.hosts.run(a=self.deploy("a"), b=self.deploy("b"))
                 self.assertEqual(len(self.kinds("build")), 1)
                 self.assertSerial("ab")
+
+    def test_a_claim_that_landed_but_reported_a_timeout_does_not_make_a_second_holder(self):
+        for lands in (0.5, 10, 24, 26, 27.5, 28.5, 29.5, 29.9):
+            with self.subTest(lands=lands):
+                self.setUp()
+                self.registry.unreported = {"b": lands}
+                self.hosts.run(a=self.deploy("a"), b=self.deploy("b"))
+                self.assertEqual(len(self.kinds("build")), 1)
+                self.assertSerial("ab")
+
+    def test_one_failed_read_back_does_not_cost_a_settled_claim_another_wait(self):
+        registry, read, reads = self.registry, self.registry.read, []
+        def flaky() -> str:
+            reads.append(self.hosts.now)
+            value = read()
+            if len(reads) == 3:  # two looks, then the read back
+                raise self.script.Skip("refused")
+            return value
+        registry.read = flaky
+        self.hosts.run(a=self.deploy("a"))
+        self.assertLess(self.events[0][2], 60)
+
+    def test_a_slow_local_cleanup_does_not_hide_what_the_registry_said(self):
+        script = self.script
+        def docker(*args, **_kwargs):
+            if args[:3] == ("docker", "image", "rm"):
+                raise subprocess.TimeoutExpired("docker image rm", 30)
+            return subprocess.CompletedProcess(args, 0, "", "")
+        made = subprocess.CompletedProcess([], 0, b"", b"")
+        with mock.patch.object(script, "run", docker), \
+             mock.patch.object(script, "inspect", return_value="a 0 a"), \
+             mock.patch.object(script.subprocess, "run", return_value=made):
+            registry = script.Registry("registry.invalid/plurxd")
+            self.assertEqual(registry.read(), "a 0 a")
+            registry.write("a 1 a")
 
     def test_an_ordinary_slow_registry_costs_a_lone_host_under_a_minute(self):
         self.registry.slow = {"a": 12}
