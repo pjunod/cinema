@@ -1536,6 +1536,15 @@ fn head_window(audio_start_ms: i64, duration_ms: i64, playhead_ms: i64) -> Optio
     (end - begin >= 5_000).then_some((begin, end))
 }
 
+/// Whether a failed provisional head condemns the GPU engine that ran it.
+/// Unusable output does not: detection still judges that on its own evidence.
+#[cfg(unix)]
+fn head_failure_is_the_accelerators(device: RecognizerDevice, error: &StoreError) -> bool {
+    device != RecognizerDevice::Cpu
+        && matches!(error, StoreError::Task(reason)
+            if matches!(reason.as_str(), "inference_failed" | "inference_timeout"))
+}
+
 /// Detect the language of the speech at the playhead and caption it in the
 /// same recognizer run. `None` when the run did not settle both, which leaves
 /// the answer to the detection windows.
@@ -1790,15 +1799,12 @@ pub(crate) async fn detect_spoken_language(
             Ok(None) => {}
             // A GPU engine that hung or crashed here would do so again in
             // detection. Mark it now, so the retry starts on the CPU.
-            Err(StoreError::Task(reason))
-                if engine.device != RecognizerDevice::Cpu
-                    && matches!(reason.as_str(), "inference_failed" | "inference_timeout") =>
-            {
+            Err(error) if head_failure_is_the_accelerators(engine.device, &error) => {
                 return Err(execution.translation.attempt_error(
                     engine,
                     &spec.id,
                     &job_id,
-                    super::recognizer_stage_error(engine.device, failure(&reason)),
+                    super::recognizer_stage_error(engine.device, error),
                 ));
             }
             // The head is a shortcut. Detection below decides on its own
@@ -2536,6 +2542,23 @@ pub(crate) async fn self_test_translation(
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn a_gpu_that_hangs_on_the_provisional_head_is_not_tried_again() {
+        for reason in ["inference_failed", "inference_timeout"] {
+            let failed = |device| head_failure_is_the_accelerators(device, &failure(reason));
+            assert!(failed(RecognizerDevice::Vulkan));
+            assert!(failed(RecognizerDevice::Metal));
+            // The CPU engine has nothing to fall back to.
+            assert!(!failed(RecognizerDevice::Cpu));
+        }
+        for reason in ["output_invalid", "output_too_large", "source_changed"] {
+            assert!(!head_failure_is_the_accelerators(
+                RecognizerDevice::Vulkan,
+                &failure(reason)
+            ));
+        }
+    }
 
     #[cfg(unix)]
     #[test]
