@@ -33,12 +33,12 @@ struct SharedSharingManagementClient {
     private func id(_ value: String) throws -> String {
         guard PlaybackFileContext.canonicalUUID(value) else { throw APIError.badURL }; return value
     }
-    private func request(_ path: String, method: String = "GET", body: [String: SharedPlaybackJSON]? = nil, after: String? = nil) async throws -> Data {
+    private func request(_ path: String, method: String = "GET", body: [String: SharedPlaybackJSON]? = nil, after: String? = nil, timeout: TimeInterval = 30) async throws -> Data {
         try requireCurrent()
         var components = URLComponents(string: auth.origin + "/api/v1/" + path)!
         if let after { components.queryItems = [URLQueryItem(name: "after", value: try id(after))] }
         guard let url = components.url else { throw APIError.badURL }
-        var request = URLRequest(url: url); request.httpMethod = method; request.timeoutInterval = 30
+        var request = URLRequest(url: url); request.httpMethod = method; request.timeoutInterval = timeout
         request.setValue("Bearer \(auth.token!)", forHTTPHeaderField: "Authorization")
         ReadAfterHTTP.bindCaptured(origin: auth.origin, token: auth.token, generation: auth.generation, to: &request)
         if let body {
@@ -106,9 +106,61 @@ struct SharedSharingManagementClient {
         guard Self.validInvitation(value) else { throw SharedSharingManagementError.invalid("Paste a valid Cinema invitation.") }; return .string(value)
     }
     struct NetworkShare: Decodable { let tsFqdn: String; let inviteUrl: String }
-    struct Connection: Decodable { let network: [NetworkShare]; let connected: Bool }
+    /// What Cinema did with one Tailscale share and its saved API key.
+    struct ShareOutcome: Decodable, Equatable {
+        let tsFqdn: String; let outcome: String
+        var accepted: Bool { ["accepted", "already_shared"].contains(outcome) }
+        var reason: String {
+            switch outcome {
+            case "accepted": return "Cinema authorized this Tailscale connection, but the other Cinema still does not answer. Check that it is running with sharing turned on."
+            case "already_shared": return "This Tailscale share was already accepted, but the other Cinema still does not answer. Check that it is running. If another person in your tailnet accepted the share, ask for a fresh invitation."
+            case "no_key": return "No Tailscale API key is saved, so Cinema can’t authorize this connection for you."
+            case "key_refused": return "Tailscale refused the saved API key. It may have expired. Replace it, or use the link."
+            case "different_account": return "The saved API key belongs to a different Tailscale account than the one this Cinema connects with, so Cinema did not use it."
+            case "account_unconfirmed": return "Cinema couldn’t confirm that the saved API key and this Cinema’s Tailscale device belong to the same user, so it did not use the key."
+            case "not_connected": return "This Cinema isn’t connected to Tailscale yet, so it can’t authorize the connection."
+            case "refused": return "Tailscale refused this share. It may have expired, been used already, or be meant for someone else. If the link doesn’t work either, ask for a fresh invitation."
+            case "unexpected_device": return "The invitation’s link added a different device to your Tailscale network than the one it names. Check with the other owner, and remove that device in Tailscale if you don’t recognize it."
+            case "holder_unreachable": return "The server that keeps your Tailscale API key did not answer, so Cinema couldn’t authorize this connection."
+            case "holder_outdated": return "The server that keeps your Tailscale API key runs an older Cinema version. Update it so Cinema can authorize connections for you."
+            case "rate_limited": return "Tailscale or the server that keeps the key is limiting requests. Wait a minute and try again, or use the link."
+            case "unavailable": return "Cinema couldn’t reach Tailscale to authorize this connection."
+            case "outcome_unknown": return "Tailscale did not confirm whether it authorized this connection."
+            default: return "Cinema couldn’t authorize this connection for you."
+            }
+        }
+    }
+    struct Connection: Decodable {
+        let network: [NetworkShare]; let connected: Bool; let acceptance: [ShareOutcome]?
+        /// The shares whose link may still work. A link Tailscale accepted,
+        /// even for another device, works only once.
+        var links: [NetworkShare] {
+            network.filter { share in !(acceptance ?? []).contains { $0.tsFqdn == share.tsFqdn && ($0.accepted || $0.outcome == "unexpected_device") } }
+        }
+        /// Why shares are not connected, each reason once. An accepted share
+        /// has one only when the other Cinema is `late` to answer.
+        func reasons(late: Bool) -> [String] {
+            var seen = Set<String>()
+            return (acceptance ?? []).filter { late || !$0.accepted }.map(\.reason).filter { seen.insert($0).inserted }
+        }
+    }
+    /// Check an invitation the administrator just accepted, letting Cinema
+    /// authorize its Tailscale shares. A server from before that refuses the
+    /// request; it is then asked as before and the links are used.
+    func acceptConnection(_ value: String) async throws -> Connection {
+        do {
+            return try checked(await request("sharing/connection", method: "POST", body: ["invitation": try invitation(value), "probe": .bool(true), "accept": .bool(true)], timeout: 60))
+        } catch APIError.refused(status: 400, _, _, _) {
+            return try await connection(value)
+        } catch APIError.http(400) {
+            return try await connection(value)
+        }
+    }
     func connection(_ value: String, probe: Bool = false) async throws -> Connection {
-        let row = try decode(Connection.self, await request("sharing/connection", method: "POST", body: ["invitation": try invitation(value), "probe": .bool(probe)]))
+        try checked(await request("sharing/connection", method: "POST", body: ["invitation": try invitation(value), "probe": .bool(probe)]))
+    }
+    private func checked(_ data: Data) throws -> Connection {
+        let row = try decode(Connection.self, data)
         guard row.network.count <= 4, Set(row.network.map(\.tsFqdn)).count == row.network.count,
               row.network.allSatisfy({ PlaybackFileContext.matches($0.inviteUrl, "^https://login\\.tailscale\\.com/admin/invite/[A-Za-z0-9_-]{1,256}$") }) else { throw APIError.badURL }
         return row

@@ -358,6 +358,13 @@ impl TranscodeManager {
         }
         let runtime = resource_runtime
             .ok_or_else(|| direct_refused("capacity", "no resource runtime", Unavailable))?;
+        // Taken before the capacity sample: a playback trial can need seconds
+        // to clean up and give the lane back, and a sample is good for one.
+        let mut protection = self
+            .admissions()
+            .acquire_protected_playback_lane(deadline)
+            .await
+            .map_err(|reason| direct_refused("protected lane", reason, Unavailable))?;
         let (owner, entry) = loop {
             // A range that ends as the only one closes the shared read domain, and
             // the next range often arrives while it is still settling. That is a
@@ -377,11 +384,6 @@ impl TranscodeManager {
                 })?;
             let request = Self::local_direct_request(binding.clone(), file, epoch)
                 .ok_or_else(|| direct_refused("request", "unrepresentable request", Unavailable))?;
-            let mut protection = self
-                .admissions()
-                .acquire_protected_playback_lane(deadline)
-                .await
-                .map_err(|reason| direct_refused("protected lane", reason, Unavailable))?;
             // Claim an inline slot and keep its mutex through synchronous core
             // prepare and original task registration. No await separates them.
             let observe_service = matches!(&request.binding, DirectSourceBinding::Local { .. });
@@ -400,6 +402,18 @@ impl TranscodeManager {
                     // Another range ended and closed the shared read domain since
                     // the wait above. Nothing was reserved: wait for the next one.
                     Err(error) if error.read_domain_closing() => continue,
+                    // A stalled host let the sample expire on its way here.
+                    // Nothing was reserved: take another, until the deadline.
+                    Err(error)
+                        if error.capacity_evidence_expired() && Instant::now() < deadline =>
+                    {
+                        tracing::debug!(
+                            target: "plurxd::transcode",
+                            "local direct capacity sample expired before the reservation; \
+                             sampling again"
+                        );
+                        continue;
+                    }
                     Err(error) => {
                         return Err(admission_refused(
                             runtime,

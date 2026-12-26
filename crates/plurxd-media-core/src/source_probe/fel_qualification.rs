@@ -1165,9 +1165,13 @@ async fn lattices(
 /// What the title job did about the FEL qualification.
 #[derive(Debug)]
 pub(crate) enum Qualification {
-    /// Not a Profile 7 FEL title, the route is off, this node cannot measure
-    /// it, or its verdict is current.
+    /// Not a Profile 7 FEL title this node measures, the request was answered
+    /// or is no longer wanted, or its verdict is current.
     NotDue,
+    /// FEL re-encoding is off, or the title's scan found no full layer: no
+    /// measurement is made, and a request already on the title stays pending
+    /// (the setting may return; the stale-FEL pass retires a minimal layer's).
+    NotMeasurable,
     /// The node's reconstruction slot or the GPU is busy; the verdict stays
     /// missing and the next play asks again.
     Busy,
@@ -1448,7 +1452,7 @@ async fn qualify_with_mode(
     // FEL re-encode targets a Dolby Vision display. HDR10 processing is an
     // independent preference and must not leave its qualification pending.
     if !on(plurx_core::store::keys::DV_FEL_REENCODE) {
-        return Ok(Qualification::NotDue);
+        return Ok(Qualification::NotMeasurable);
     }
     let encoder = match deps.transcode.fel_qualification_encoder().await {
         Ok(encoder) => encoder,
@@ -1483,7 +1487,7 @@ async fn qualify_with_mode(
     // A minimal (or undeclared) layer has nothing to reconstruct: the
     // renderer refuses its RPUs, so measuring it can only fail, every time.
     if plurx_core::scan::dv_title::title_scan_rules_out_fel(&current_document) {
-        return Ok(Qualification::NotDue);
+        return Ok(Qualification::NotMeasurable);
     }
     let pending = q::pending_recipes(&current_document, file.size, file.mtime);
     let document: serde_json::Value = serde_json::from_str(document).map_err(|e| e.to_string())?;

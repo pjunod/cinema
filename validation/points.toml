@@ -121,9 +121,8 @@ missing = "fail"
 timeout_seconds = 1800
 
 # The CI profile splits the local gate so nothing runs twice per PR: this check
-# owns formatting, Clippy, unit, and SQLite contracts. The stable Store verdict
-# selects either its legacy lane or the accelerated shard graph, while topology,
-# WAL, and real-daemon contracts remain independently scheduled. Local profiles
+# owns formatting, Clippy, unit, and SQLite contracts. The Store shard graph,
+# topology, WAL, and real-daemon contracts are scheduled independently. Local profiles
 # keep `make rust-check`.
 [[checks]]
 id = "rust-gate-ci"
@@ -662,6 +661,7 @@ paths = [
   "crates/plurx-core/tests/store_contract.rs",
   "crates/plurx-core/tests/store_contract/dv_title_jobs.rs",
   "crates/plurx-core/tests/store_contract/dv_refit_jobs.rs",
+  "crates/plurx-core/tests/store_contract/reader_turns.rs",
   "crates/plurx-core/tests/store_contract/dv_title_probe_provenance.rs",
   "crates/plurx-core/tests/store_contract/background_jobs.rs",
   "crates/plurx-core/tests/store_contract/formal_publication.rs",
@@ -736,6 +736,7 @@ paths = [
   "crates/plurx-core/src/store/background_job_dispatch_expand.sql",
   "crates/plurx-core/src/store/background_job_maintenance_indexes.rs",
   "crates/plurx-core/src/store/job_file_lookup_tests.rs",
+  "crates/plurx-core/src/store/reader_turns.rs",
   "crates/plurx-core/src/store/background_job_waiter_indexes.rs",
   "crates/plurxd/tests/cluster_activation.rs",
 ]
@@ -920,6 +921,8 @@ paths = [
   "crates/plurx-core/tests/support/subtitle_jobs.rs",
   "crates/plurx-core/tests/fixtures/hiqlite-schema-v42.sql",
   "tests/validation/test_store_shard.py",
+  "validation/core_unwind.py",
+  "validation/crash_evidence.py",
   "validation/store_shard.py",
   "crates/plurxd/src/lib.rs",
   "crates/plurxd-http/src/lib.rs",
@@ -2145,7 +2148,6 @@ paths = [
   "crates/plurxd-version/src/version.rs",
   "crates/plurxd-version/src/lib.rs",
   "crates/plurxd-version/Cargo.toml",
-  "scripts/ci-execution-mode",
   "scripts/ci-cargo-cache-prepare",
   "scripts/ci-source-times",
   "scripts/ci-cargo-jobs",
@@ -2205,6 +2207,7 @@ paths = [
   "scripts/subtitle-engine-self-test",
   "scripts/qualify-subtitle-recognition",
   "tests/fixtures/subtitle-recognition/**",
+  "tests/fixtures/subtitle-engine/**",
   "docs/features/SUBTITLE-RECOGNITION-QUALIFICATION.md",
   "crates/plurxd-http/src/subtitle_models/self-test.provenance.json",
   "crates/plurxd-media-core/src/subtitle_models/{catalog.json,self-test.wav}",
@@ -2389,8 +2392,12 @@ paths = [
   "crates/plurxd-http/src/sharing.rs",
   "crates/plurxd-http/src/sharing_diagnosis.rs",
   "crates/plurxd-http/src/sharing_handoff.rs",
+  "crates/plurxd-http/src/sharing_handoff/device_tests.rs",
   "crates/plurxd-http/src/sharing_host.rs",
   "crates/plurxd-http/src/sharing_network.rs",
+  "crates/plurxd-http/src/sharing_network/accept.rs",
+  "crates/plurxd-http/src/sharing_network/accept/tests.rs",
+  "crates/plurxd-http/src/sharing_network/record_tests.rs",
   "crates/plurxd-http/src/sharing_node.rs",
   "scripts/uninstall-sharing-host",
   "tests/operations/test_uninstall_sharing_host.py",
@@ -2547,6 +2554,8 @@ paths = [
   "crates/plurx-core/src/store/shared_caption_read.rs",
   "crates/plurx-core/src/store/shared_caption_schema.rs",
   "crates/plurx-core/src/store/shared_caption_read.sql",
+  "crates/plurx-core/src/store/subtitle_engine_receipts_schema.rs",
+  "crates/plurx-core/src/store/subtitle_engine_receipts.sql",
   "crates/plurx-core/src/store/subtitle_text_translation.rs",
   "crates/plurx-core/src/store/subtitle_text_translation_schema.rs",
   "crates/plurx-core/src/store/subtitle_text_translation.sql",
