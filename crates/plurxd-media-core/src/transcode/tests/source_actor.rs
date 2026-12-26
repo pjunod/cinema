@@ -35,7 +35,7 @@ async fn source_actor_survives_waiter_cancellation_and_holds_capacity_through_bo
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn source_actor_failed_physical_admission_releases_only_owned_no_spawn_assignment() {
-    Box::pin(source_copy_preadmission_fixture(3)).await;
+    Box::pin(source_copy_preadmission_fixture(SOURCE_FIXTURE_COPY_DENIED)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -233,9 +233,11 @@ enum SourceFixtureVideo {
     DolbyVisionProfile5,
 }
 
-/// The one mode that copies its video, as a bounded presentation. Every other
-/// mode's recipe is an encode: a Source copy never becomes a VOD rendition.
+/// The modes that copy their video, as a bounded presentation: one plays, one
+/// has too little CPU budget for a copy. Every other mode's recipe is an
+/// encode: a Source copy never becomes a VOD rendition.
 const SOURCE_FIXTURE_COPY: u8 = 5;
+const SOURCE_FIXTURE_COPY_DENIED: u8 = 3;
 /// The actor mode that pauses a Source's own Profile 5 pixel-proof child.
 const SOURCE_FIXTURE_PROFILE5_PROOF: u8 = 66;
 const SOURCE_FIXTURE_PROCESSED_SETTLEMENT: u8 = 67;
@@ -315,7 +317,7 @@ fn empty_hevc_configuration(path: &std::path::Path) {
 fn source_fixture_encoded(mode: u8) -> bool {
     !matches!(
         mode,
-        SOURCE_FIXTURE_COPY | SOURCE_FIXTURE_PROCESSED_ADMIN_STOP
+        SOURCE_FIXTURE_COPY | SOURCE_FIXTURE_COPY_DENIED | SOURCE_FIXTURE_PROCESSED_ADMIN_STOP
     )
 }
 
@@ -323,7 +325,7 @@ fn source_fixture_encoded(mode: u8) -> bool {
 fn source_fixture_presentation(
     mode: u8,
 ) -> crate::transcode::source_playback::SourceCopyPresentation {
-    if mode == SOURCE_FIXTURE_COPY {
+    if matches!(mode, SOURCE_FIXTURE_COPY | SOURCE_FIXTURE_COPY_DENIED) {
         crate::transcode::source_playback::SourceCopyPresentation::BoundedRange
     } else {
         crate::transcode::source_playback::SourceCopyPresentation::FullVod
@@ -472,7 +474,11 @@ async fn source_copy_preadmission_fixture_with_video(
     let fixed_runtime = if fixed_case.is_some()
         || (12..=20).contains(&mode)
         || (80..=83).contains(&mode)
-    {
+        // Plain software encodes, which a Linux node plans in this runtime.
+        || matches!(
+            mode,
+            2 | 4 | SOURCE_FIXTURE_PROCESSED_SETTLEMENT | SOURCE_FIXTURE_PROCESSED_DEADLINE
+        ) {
         Some(
             crate::resource_runtime::open_cluster_fixture_before_cleanup(&mut selected, &config)
                 .await
@@ -1443,7 +1449,7 @@ async fn source_actual_actor(
         manager.source_probe_hooks_for_test().arm_fixed_cpu_denial();
     }
     // Mode 28 drops its budget only after publication (main's ab1c67f63).
-    if mode == 3 || (mode == 19 && !cfg!(target_os = "linux")) {
+    if mode == SOURCE_FIXTURE_COPY_DENIED || (mode == 19 && !cfg!(target_os = "linux")) {
         state
             .store
             .put_setting(keys::SW_POOL_THREADS, "3")
@@ -2235,12 +2241,19 @@ async fn source_actual_actor(
         .await;
         return;
     }
-    if matches!(mode, 3 | 19) {
+    if matches!(mode, SOURCE_FIXTURE_COPY_DENIED | 19) {
         Box::pin(async {
             assert!(actor
                 .wait_ready(Instant::now() + Duration::from_secs(10))
                 .await
                 .is_err());
+            if mode == SOURCE_FIXTURE_COPY_DENIED {
+                assert_eq!(
+                    actor.startup_failure_stage(),
+                    Some("growing.copy_admission"),
+                    "the copy's own CPU admission refused it"
+                );
+            }
             tokio::time::timeout(Duration::from_secs(10), actor.retire_for_test())
                 .await
                 .expect("owned no-spawn cleanup budget")

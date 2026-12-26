@@ -1428,6 +1428,13 @@ async fn sharing_source_http_offers_a_processed_upgrade_only_to_an_affirming_rec
         .put_setting(plurx_core::store::keys::DV_HDR_PROCESSING, "true")
         .await
         .expect("enable Source HDR processing");
+    // Both Starts copy, and a playing copy keeps its CPU admission.
+    fixture
+        .state
+        .store
+        .put_setting(plurx_core::store::keys::SW_POOL_THREADS, "8")
+        .await
+        .expect("CPU budget for two copies");
 
     let mut recipe: Value = serde_json::from_slice(&fixture.request).expect("DV8 recipe");
     recipe["session"]["preserve_dolby_vision"] = json!(false);
