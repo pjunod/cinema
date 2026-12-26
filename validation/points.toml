@@ -2327,6 +2327,7 @@ paths = [
   "crates/plurxd-http/src/http/shared_library/tests.rs",
   "crates/plurxd-http/src/http/shared_source_playback/tests.rs",
   "crates/plurx-core/src/sharing.rs",
+  "crates/plurx-core/src/sharing_invitation_pack.rs",
   "crates/plurx-core/src/sharing_catalogue.rs",
   "crates/plurx-core/src/sharing_catalogue_details.rs",
   "crates/plurx-core/src/sharing_resources.rs",
