@@ -273,13 +273,13 @@ acceptance and installation are recorded separately in the release ledger.
 
 Settings → **Picture on the TV · Dolby Vision** sends the picture to a television on HDMI that takes low-latency Dolby Vision, directly or through an AVR. **Picture on this desktop** is the default. The choice is saved in `playback.json` and applies the next time you press Play; the menu says so. It is never chosen automatically, because lending the television takes it out of the desktop.
 
-How it works ([tv_route.py](plurx_player/tv_route.py)): the display-stack project's tools do the display work. `dv-hdmi-lease` takes the connector out of the GNOME desktop, leases it to mpv, and puts the desktop back on every exit path. mpv from the same patch series renders on the lease with `--gpu-context=drm`, maps Dolby Vision itself to the television's own target (`dv-sink-json` reads it from the EDID), and sends the low-latency Dolby vendor InfoFrame instead of HDR10 metadata. After playback, `dv-hdmi-reset` clears that InfoFrame, which the NVIDIA driver would otherwise keep sending under the desktop. At every start, whatever the choice, the launcher runs `dv-hdmi-lease restore`, so a killed run never leaves the television out of the desktop.
+How it works ([tv_route.py](plurx_player/tv_route.py)): the display-stack project's tools do the display work. `dv-hdmi-lease` takes the connector out of the GNOME desktop, leases it to mpv, and puts the desktop back on every exit path. mpv from the same patch series renders on the lease with `--gpu-context=drm`, maps Dolby Vision itself to the television's own target (`dv-sink-json` reads it from the EDID), and sends the low-latency Dolby vendor InfoFrame instead of HDR10 metadata. For a television that takes low latency only as YCbCr 4:2:2, `dv-hdmi-output` sets that format on the lease before mpv starts. After playback, `dv-hdmi-reset` clears the InfoFrame and the format, which the NVIDIA driver would otherwise keep under the desktop. At every start, whatever the choice, the launcher runs `dv-hdmi-lease restore`, so a killed run never leaves the television out of the desktop.
 
 The entry is selectable only when every check passes, and otherwise shows why:
 - the display tools are installed;
 - this mpv maps Dolby Vision itself and has the lease options;
 - the desktop supports DRM leases (GNOME 48 or later), and an external display is connected beside the desktop's own screen;
-- the television advertises low-latency Dolby Vision over RGB. A television that takes it only as YCbCr 4:2:2 12-bit needs NVIDIA driver 621.
+- the television advertises low-latency Dolby Vision. One that takes it only as YCbCr 4:2:2 also needs `dv-hdmi-output` (dv-hdmi-tools 0.2.0) and an NVIDIA driver with the output-format properties (620.73.04 has them, 615.71.09 does not).
 - GTK 4 for Python is installed (`python3-gi`, `gir1.2-gtk-4.0`, which the package recommends).
 
 When a chosen television cannot be used, or its lease fails at start, playback opens on the desktop before capabilities go to the server. The menu then shows **TV not used** with the reason.
