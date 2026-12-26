@@ -1788,6 +1788,19 @@ pub(crate) async fn detect_spoken_language(
         match head {
             Ok(Some((language, head))) => return Ok(SpokenLanguage { language, head }),
             Ok(None) => {}
+            // A GPU engine that hung or crashed here would do so again in
+            // detection. Mark it now, so the retry starts on the CPU.
+            Err(StoreError::Task(reason))
+                if engine.device != RecognizerDevice::Cpu
+                    && matches!(reason.as_str(), "inference_failed" | "inference_timeout") =>
+            {
+                return Err(execution.translation.attempt_error(
+                    engine,
+                    &spec.id,
+                    &job_id,
+                    super::recognizer_stage_error(engine.device, failure(&reason)),
+                ));
+            }
             // The head is a shortcut. Detection below decides on its own
             // evidence whether this source can be captioned at all.
             Err(error) => tracing::info!(%error, "no provisional captions at the playhead"),

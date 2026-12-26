@@ -8244,8 +8244,9 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 "crates/plurxd-media-core/src/subtitle_ride_along/testing.rs" = 1
 "crates/plurxd-media-core/src/subtitle_ride_along/tests.rs" = 6
 "crates/plurxd-media-core/src/subtitle_transcription.rs" = 5
-# The ninth is a test fixture: it runs FFmpeg once to write a primed Matroska file and awaits it.
-"crates/plurxd-media-core/src/subtitle_translation/runtime.rs" = 9
+# One is a test fixture: it runs FFmpeg once to write a primed Matroska file and awaits it.
+# One is the provisional caption pass at the playhead: 30 s limit, awaited and reaped by the bounded runner.
+"crates/plurxd-media-core/src/subtitle_translation/runtime.rs" = 10
 "crates/plurxd-media-core/src/subtitle_translation/runtime_tests.rs" = 2
 "crates/plurxd-media-core/src/subtitles.rs" = 4
 "crates/plurxd-media-core/src/subtitles/stored_source_tests.rs" = 7
