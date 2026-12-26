@@ -2203,6 +2203,7 @@ paths = [
   "scripts/package-macos",
   "scripts/sign-macos-release",
   "scripts/build-subtitle-engine",
+  "scripts/subtitle-engine-inputs.sh",
   "scripts/subtitle-engine-manifest.json",
   "scripts/subtitle-engine-self-test",
   "scripts/qualify-subtitle-recognition",

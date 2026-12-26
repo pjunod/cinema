@@ -18,9 +18,11 @@ loader.exec_module(media_runtime)
 
 OLD = "sha256:" + "1" * 64
 NEW = "sha256:" + "2" * 64
+ENGINE_RECIPE = "5" * 64
 SOURCE = (
     "# syntax=docker/dockerfile:1\n"
     "ARG PLURX_MEDIA_RUNTIME_REPOSITORY=ghcr.io/pjunod/cinema-media-runtime\n"
+    f"# subtitle-engine-recipe-sha256: {ENGINE_RECIPE}\n"
     f"FROM ${{PLURX_MEDIA_RUNTIME_REPOSITORY}}@{OLD} AS runtime-assets\n"
     "FROM runtime-assets AS runtime\n"
     f'ARG PLURX_MEDIA_RUNTIME_DIGEST="{OLD}"\n'
@@ -64,6 +66,23 @@ def index(*architectures):
 
 
 class MediaRuntimeTests(unittest.TestCase):
+    def setUp(self):
+        # Fixture Dockerfiles sit alone in a scratch directory, with no recipe.
+        recipe = patch.object(media_runtime, "subtitle_engine_recipe", return_value=ENGINE_RECIPE)
+        self.engine_recipe = recipe.start()
+        self.addCleanup(recipe.stop)
+
+    def test_runtime_pin_records_the_speech_engine_recipe_of_its_tree(self):
+        with tempfile.TemporaryDirectory() as directory:
+            dockerfile = Path(directory) / "Dockerfile"
+            dockerfile.write_text(SOURCE)
+            self.engine_recipe.return_value = "6" * 64
+            image = "registry.example/noirr/plurx-media-runtime@" + NEW
+            with patch.object(media_runtime, "run", return_value=index("amd64", "arm64")), patch.object(media_runtime, "verify_public_image"):
+                media_runtime.pin_image(image, dockerfile)
+            self.engine_recipe.assert_called_once_with(dockerfile.resolve().parent)
+            self.assertEqual(dockerfile.read_text(), SOURCE.replace(OLD, NEW).replace(ENGINE_RECIPE, "6" * 64))
+
     def test_pin_verifies_index_and_updates_only_digest_and_identity(self):
         with tempfile.TemporaryDirectory() as directory:
             dockerfile = Path(directory) / "Dockerfile"

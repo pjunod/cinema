@@ -107,11 +107,12 @@ RUN git init -q /tmp/vulkan-headers \
     && cmake -S /tmp/vulkan-headers -B /tmp/vulkan-headers/build \
     && cmake --install /tmp/vulkan-headers/build --prefix /usr \
     && rm -rf /tmp/vulkan-headers
-COPY scripts/build-subtitle-engine scripts/subtitle-engine-manifest.json /src/scripts/
+COPY scripts/build-subtitle-engine scripts/subtitle-engine-manifest.json scripts/subtitle-engine-inputs.sh /src/scripts/
 COPY licenses/whisper.cpp.LICENSE.txt licenses/whisper-models.LICENSE.txt /src/licenses/
 COPY crates/plurxd-media-core/src/subtitle_models/self-test.wav /src/crates/plurxd-media-core/src/subtitle_models/
 RUN python3 /src/scripts/build-subtitle-engine --output /opt/subtitle-engine --jobs 2 \
-    && python3 /src/scripts/build-subtitle-engine --verify /opt/subtitle-engine
+    && python3 /src/scripts/build-subtitle-engine --verify /opt/subtitle-engine \
+    && sh /src/scripts/subtitle-engine-inputs.sh /src > /opt/subtitle-engine-inputs.sha256
 
 # Pinned by digest for the same reason, and with more at stake: this layer
 # is the shipped image's entire userland, and `bookworm-slim` moves under
@@ -258,6 +259,9 @@ RUN if [ "$TARGETARCH" = amd64 ]; then \
       sh /tmp/register-vulkan-driver.sh /usr/lib/jellyfin-ffmpeg /usr/share/vulkan/icd.d; \
     fi && rm /tmp/register-vulkan-driver.sh
 COPY --from=subtitle-engine-build /opt/subtitle-engine/ /usr/local/bin/subtitle-engine/
+# What the engines were built from. The application image compares it with its
+# own tree, so a runtime without a newer engine cannot ship under it.
+COPY --from=subtitle-engine-build /opt/subtitle-engine-inputs.sha256 /usr/share/doc/subtitle-engine/build-inputs.sha256
 # The recognizer must load as the same non-root service account, with no
 # user-supplied PATH or dynamic-library environment. Model install performs
 # the real fixture transcription before claiming worker readiness.

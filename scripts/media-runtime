@@ -30,6 +30,16 @@ DV_INPUTS_ARG = re.compile(r'(?m)^ARG PLURX_DV_DEPENDENCY_INPUTS="(sha256:[0-9a-
 UNPUBLISHED = "sha256:" + "0" * 64
 DV_RECIPE = re.compile(r"(?m)^# dv-dependency-recipe-sha256: [0-9a-f]{64}$")
 DV_DEPENDENCY_RECIPE_FILES = ("rust-toolchain.toml", "scripts/configure-debian-snapshot")
+# The speech engines are part of the runtime image. Their recipe is recorded
+# beside the runtime pin: these files and the stage that builds them.
+ENGINE_RECIPE = re.compile(r"(?m)^# subtitle-engine-recipe-sha256: [0-9a-f]{64}$")
+SUBTITLE_ENGINE_INPUTS = (
+    "scripts/build-subtitle-engine", "scripts/subtitle-engine-manifest.json",
+    "crates/plurxd-media-core/src/subtitle_models/self-test.wav",
+    "licenses/whisper.cpp.LICENSE.txt", "licenses/whisper-models.LICENSE.txt",
+)
+SUBTITLE_ENGINE_RECIPE_FILES = (*SUBTITLE_ENGINE_INPUTS, "scripts/subtitle-engine-inputs.sh",
+                                "scripts/configure-debian-snapshot")
 # `DIR/**` is every file under DIR but Markdown (documentation, whose edits
 # must not call for a new publication), in byte order of its path.
 DV_DEPENDENCY_INPUTS = (
@@ -104,17 +114,16 @@ def verify_public_image(digest: str) -> None:
                          + PUBLIC_REPOSITORY + "@" + digest) from error
 
 
-def dv_dependency_recipe(root: Path = ROOT) -> str:
-    """Identity of the recipe the dependency image is built by.
+def stage_recipe(root: Path, name: str, files: tuple[str, ...]) -> str:
+    """Identity of one docker/Dockerfile.media-runtime stage as written, and of `files`.
 
-    The dependency stage of docker/Dockerfile.media-runtime as written (its base
-    digest, Debian snapshot and package list are in that text) and the two
-    files the stage takes from the tree besides the recorded inputs.
+    The stage's base digest, Debian snapshot and package list are in its text.
     """
     source = (root / "docker/Dockerfile.media-runtime").read_text(encoding="utf-8")
-    start = re.search(r"(?m)^FROM \S+ AS dv-processing-dependencies$", source)
-    if start is None or len(re.findall(r"(?m)^FROM \S+ AS dv-processing-dependencies$", source)) != 1:
-        raise ValueError("docker/Dockerfile.media-runtime must define one dv-processing-dependencies stage")
+    header = rf"(?m)^FROM \S+ AS {re.escape(name)}$"
+    start = re.search(header, source)
+    if start is None or len(re.findall(header, source)) != 1:
+        raise ValueError(f"docker/Dockerfile.media-runtime must define one {name} stage")
     following = re.search(r"(?m)^FROM ", source[start.end():])
     stage = source[start.start():start.end() + following.start()] if following else source[start.start():]
     # The comment block above the next stage belongs to that stage.
@@ -122,11 +131,24 @@ def dv_dependency_recipe(root: Path = ROOT) -> str:
     while lines and (not lines[-1].strip() or lines[-1].lstrip().startswith("#")):
         lines.pop()
     identity = hashlib.sha256()
-    for name, content in (("Dockerfile.media-runtime#dv-processing-dependencies", "\n".join(lines).encode()),
-                          *((name, (root / name).read_bytes())
-                            for name in DV_DEPENDENCY_RECIPE_FILES)):
-        identity.update(name.encode() + b"\0" + hashlib.sha256(content).digest())
+    for item, content in ((f"Dockerfile.media-runtime#{name}", "\n".join(lines).encode()),
+                          *((item, (root / item).read_bytes()) for item in files)):
+        identity.update(item.encode() + b"\0" + hashlib.sha256(content).digest())
     return identity.hexdigest()
+
+
+def dv_dependency_recipe(root: Path = ROOT) -> str:
+    """Identity of the recipe the dependency image is built by.
+
+    The stage, and the two files it takes from the tree besides the recorded
+    inputs.
+    """
+    return stage_recipe(root, "dv-processing-dependencies", DV_DEPENDENCY_RECIPE_FILES)
+
+
+def subtitle_engine_recipe(root: Path = ROOT) -> str:
+    """Identity of the recipe the runtime's speech engines are built by."""
+    return stage_recipe(root, "subtitle-engine-build", SUBTITLE_ENGINE_RECIPE_FILES)
 
 
 def dv_dependency_inputs(root: Path = ROOT) -> str:
@@ -198,8 +220,9 @@ def pin_image(image: str, dockerfile: Path, *, insecure: bool = False,
             raise ValueError("Dockerfile must contain exactly one DV build dependency pin, "
                              "input identity and recipe identity")
     else:
-        if len(PIN.findall(source)) != 1:
-            raise ValueError("Dockerfile must contain exactly one immutable media runtime pin")
+        if len(PIN.findall(source)) != 1 or len(ENGINE_RECIPE.findall(source)) != 1:
+            raise ValueError("Dockerfile must contain exactly one immutable media runtime pin "
+                             "and speech engine recipe identity")
         defaults = DIGEST_ARG.findall(source)
         if len(defaults) != 1 or defaults[0] != PIN.findall(source)[0][1]:
             raise ValueError("runtime digest identity default must match the committed media base")
@@ -245,6 +268,12 @@ def pin_image(image: str, dockerfile: Path, *, insecure: bool = False,
     else:
         updated = PIN.sub(lambda match: match[1] + digest + match[3], source)
         updated = DIGEST_ARG.sub(f'ARG PLURX_MEDIA_RUNTIME_DIGEST="{digest}"', updated)
+        # The image records the engine inputs it was built from, and the
+        # application build compares them with its tree. This line lets a
+        # contract fail on a changed recipe before any image is built.
+        updated = ENGINE_RECIPE.sub(
+            "# subtitle-engine-recipe-sha256: "
+            + subtitle_engine_recipe(dockerfile.resolve().parent), updated)
     # Keep the mirror repository configurable while making the selected bytes immutable.
     temporary: str | None = None
     try:

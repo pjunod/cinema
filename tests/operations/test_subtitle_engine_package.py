@@ -5,6 +5,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import shlex
@@ -28,6 +29,7 @@ def load(name, filename):
 
 TOOL = load("subtitle_engine_package_test", "scripts/build-subtitle-engine")
 SMOKE = load("subtitle_engine_smoke_test", "scripts/subtitle-engine-self-test")
+MEDIA_RUNTIME = load("subtitle_engine_media_runtime", "scripts/media-runtime")
 
 
 def capture(name):
@@ -360,6 +362,56 @@ class SubtitleEnginePackageCase(unittest.TestCase):
         self.assertRegex(stage, r"ARG VULKAN_HEADERS_COMMIT=[0-9a-f]{40}\n")
         self.assertIn('rev-parse HEAD)" = "$VULKAN_HEADERS_COMMIT"', stage)
         self.assertNotIn("refs/tags", stage)
+
+    def test_pinned_runtime_was_published_from_this_engine_recipe(self):
+        """A changed engine reaches a node only through a new runtime image."""
+        source = (ROOT / "Dockerfile").read_text()
+        recorded = re.findall(r"(?m)^# subtitle-engine-recipe-sha256: ([0-9a-f]{64})\n"
+                              r"FROM \S+ AS runtime-assets$", source)
+        self.assertEqual(len(recorded), 1)
+        self.assertEqual(
+            recorded[0], MEDIA_RUNTIME.subtitle_engine_recipe(),
+            "the subtitle-engine-build stage of docker/Dockerfile.media-runtime or a file it builds from "
+            "changed: publish a new media runtime and run scripts/media-runtime pin (docs/ci/MEDIA-RUNTIME.md)")
+
+    def test_engine_recipe_identity_moves_with_every_input(self):
+        names = ("docker/Dockerfile.media-runtime", *MEDIA_RUNTIME.SUBTITLE_ENGINE_RECIPE_FILES)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in names:
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_bytes((ROOT / name).read_bytes())
+            current = MEDIA_RUNTIME.subtitle_engine_recipe(root)
+            self.assertEqual(current, MEDIA_RUNTIME.subtitle_engine_recipe())
+            for name in names[1:]:
+                original = (root / name).read_bytes()
+                (root / name).write_bytes(original + b"\n")
+                self.assertNotEqual(MEDIA_RUNTIME.subtitle_engine_recipe(root), current, name)
+                (root / name).write_bytes(original)
+            media = root / names[0]
+            text = media.read_text()
+            media.write_text(text.replace("libvulkan-dev glslc spirv-headers", "libvulkan-dev glslc"))
+            self.assertNotEqual(MEDIA_RUNTIME.subtitle_engine_recipe(root), current)
+            # Another stage is not this recipe.
+            media.write_text(text.replace("AS dovi-tool-build\n", "AS dovi-tool-build\nARG EXTRA=1\n"))
+            self.assertNotEqual(media.read_text(), text)
+            self.assertEqual(MEDIA_RUNTIME.subtitle_engine_recipe(root), current)
+
+    def test_images_record_and_compare_the_engine_inputs(self):
+        printed = subprocess.run(["sh", str(ROOT / "scripts/subtitle-engine-inputs.sh"), str(ROOT)],
+                                 check=True, capture_output=True, text=True).stdout.splitlines()
+        self.assertEqual(printed, [f"{TOOL.digest(ROOT / name)}  {name}"
+                                   for name in MEDIA_RUNTIME.SUBTITLE_ENGINE_INPUTS])
+        media = (ROOT / "docker/Dockerfile.media-runtime").read_text()
+        stage = media.split("AS subtitle-engine-build", 1)[1].split("\nFROM ", 1)[0]
+        # Every tree file the stage copies is in the identity.
+        copied = [name for line in re.findall(r"(?m)^COPY (.+)$", stage) for name in line.split()[:-1]]
+        self.assertEqual(set(copied), set(MEDIA_RUNTIME.SUBTITLE_ENGINE_RECIPE_FILES) - {"scripts/configure-debian-snapshot"})
+        record = "/usr/share/doc/subtitle-engine/build-inputs.sha256"
+        self.assertIn("subtitle-engine-inputs.sh /src > /opt/subtitle-engine-inputs.sha256", stage)
+        self.assertIn(f"COPY --from=subtitle-engine-build /opt/subtitle-engine-inputs.sha256 {record}\n", media)
+        runtime = (ROOT / "Dockerfile").read_text().split("\nFROM runtime-assets AS runtime\n", 1)[1].split("\nFROM ", 1)[0]
+        self.assertIn(f"cmp /tmp/subtitle-engine-inputs.sha256 {record}", runtime)
 
     def test_cpu_variant_metadata_rejects_unknown_features_options_fields_and_architecture(self):
         baseline = fixture_variant(self.package, self.facts)
