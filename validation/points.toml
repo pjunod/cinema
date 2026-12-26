@@ -2395,6 +2395,8 @@ paths = [
   "crates/plurxd-http/src/sharing_handoff/device_tests.rs",
   "crates/plurxd-http/src/sharing_host.rs",
   "crates/plurxd-http/src/sharing_network.rs",
+  "crates/plurxd-http/src/sharing_network/accept.rs",
+  "crates/plurxd-http/src/sharing_network/accept/tests.rs",
   "crates/plurxd-http/src/sharing_network/record_tests.rs",
   "crates/plurxd-http/src/sharing_node.rs",
   "scripts/uninstall-sharing-host",

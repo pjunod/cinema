@@ -20,6 +20,10 @@
 //!   carries a stand-in for its secret, which never crosses the link.
 //! - `status`: the account status (`sharing_network::AccountStatus`).
 //! - `discard`: forget one stranded share record.
+//! - `accept`: accept another Cinema's device shares for the member's own
+//!   Tailscale user (`sharing_network::accept`). The member seals the links to
+//!   a one-time key it asks for first (`accept_key`): whoever reads a link
+//!   could accept it instead.
 //!
 //! `node` is asked of every member, holder or not: its own Tailscale setup.
 //!
@@ -37,7 +41,9 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use futures_util::{stream, StreamExt};
 use plurx_core::cluster::membership_types::ActivityPeer;
 use plurx_core::secrets::Secret;
-use plurx_core::sharing::{ConnectionInvitation, Invitation};
+use plurx_core::sharing::{
+    validate_network_invite_url, ConnectionInvitation, Invitation, NetworkShare,
+};
 use ring::{aead, agreement, hkdf, rand::SystemRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -50,6 +56,7 @@ use crate::cluster::calls::{
 };
 use crate::cluster::Purpose;
 use crate::sharing_host::TailscaleIdentity;
+use crate::sharing_network::accept::{Outcome, Recipient, ShareOutcome};
 use crate::sharing_network::{AccountStatus, DeviceMatch, Result, HOLDER_UNREACHABLE};
 use crate::state::AppState;
 
@@ -77,6 +84,10 @@ const READ_TIMEOUT: Duration = Duration::from_secs(4);
 /// failure to answer. Every open page on a member shares one request.
 const STATUS_AGE: Duration = Duration::from_secs(10);
 const NODE_CONCURRENCY: usize = 8;
+/// How long a member has to use a one-time key it asked for.
+const SHARE_KEY_AGE: Duration = Duration::from_secs(60);
+/// Unused one-time keys kept per member: enough for several open pages.
+const SHARE_KEYS: usize = 4;
 /// Which Tailscale device is each node's own, by node ID: cluster state that
 /// only the current holder changes, so the next holder can act on it too.
 const DEVICE_PREFIX: &str = "sharing.network.device.";
@@ -95,6 +106,8 @@ enum Op {
     Issue,
     Status,
     Discard,
+    AcceptKey,
+    Accept,
     Node,
 }
 
@@ -105,14 +118,16 @@ impl Op {
     fn interval(self) -> Option<Duration> {
         match self {
             Op::Join | Op::Keep | Op::Remove => Some(REQUEST_INTERVAL),
-            Op::Issue | Op::Discard => Some(OWNER_INTERVAL),
+            Op::Issue | Op::Discard | Op::Accept => Some(OWNER_INTERVAL),
+            // No Tailscale call, and only a member's own last keys are kept.
+            Op::AcceptKey => None,
             Op::Status | Op::Node => None,
         }
     }
 
     fn max_response_bytes(self) -> usize {
         match self {
-            Op::Join | Op::Keep | Op::Remove | Op::Discard => 4 * 1024,
+            Op::Join | Op::Keep | Op::Remove | Op::Discard | Op::Accept | Op::AcceptKey => 4 * 1024,
             Op::Node => 16 * 1024,
             Op::Issue => 32 * 1024,
             Op::Status => 512 * 1024,
@@ -133,6 +148,12 @@ struct Request {
     invitation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     invitation_id: Option<uuid::Uuid>,
+    /// The device-share links to accept, sealed to the holder's one-time key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shares: Option<Sealed>,
+    /// The asking member's own Tailscale device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recipient: Option<Recipient>,
 }
 
 impl Request {
@@ -143,6 +164,8 @@ impl Request {
             device: None,
             invitation: None,
             invitation_id: None,
+            shares: None,
+            recipient: None,
         }
     }
 }
@@ -152,6 +175,13 @@ impl Request {
 struct Sealed {
     public_key: String,
     sealed: String,
+}
+
+/// The holder's one-time key for one `accept`.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShareKey {
+    public_key: String,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,6 +238,10 @@ const JOIN_KEY: Envelope = Envelope {
 const INVITATION: Envelope = Envelope {
     info: b"plurx sharing member invitation v1",
     max: 24 * 1024,
+};
+const SHARES: Envelope = Envelope {
+    info: b"plurx sharing member device shares v1",
+    max: 8 * 1024,
 };
 
 fn derive(
@@ -391,6 +425,19 @@ async fn call(
             .cloned();
         if let Some(member) = member {
             let (status, reply) = act(&member, &state.node_id, &body).await;
+            let answer = state
+                .sharing
+                .network_fixture
+                .lock()
+                .expect("fixture")
+                .member_reply;
+            let (status, reply) = match answer {
+                Some(answer) => {
+                    let name = json!(op);
+                    answer(name.as_str().unwrap_or_default(), (status, reply))?
+                }
+                None => (status, reply),
+            };
             return Some((status, serde_json::to_vec(&reply).expect("reply")));
         }
     }
@@ -589,6 +636,119 @@ pub(crate) async fn discard(state: &AppState, holder: &str, invitation: uuid::Uu
         .map(|_| ());
     forget_status(state).await;
     result
+}
+
+/// The one-time keys this node, as holder, gave members to seal links to, by
+/// member and public key, oldest first. Each is used once.
+fn share_openers() -> &'static Mutex<Vec<(String, Opener, Instant)>> {
+    static OPENERS: OnceLock<Mutex<Vec<(String, Opener, Instant)>>> = OnceLock::new();
+    OPENERS.get_or_init(Default::default)
+}
+
+fn offer_share_key(member: &str) -> Result<ShareKey> {
+    let opener = Opener::new()?;
+    let public_key = STANDARD.encode(&opener.public);
+    let mut openers = share_openers()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    openers.retain(|(_, _, at)| at.elapsed() < SHARE_KEY_AGE);
+    if openers.iter().filter(|(of, ..)| of == member).count() >= SHARE_KEYS {
+        if let Some(oldest) = openers.iter().position(|(of, ..)| of == member) {
+            openers.remove(oldest);
+        }
+    }
+    openers.push((member.to_owned(), opener, Instant::now()));
+    Ok(ShareKey { public_key })
+}
+
+/// The links a member sealed to `public`, each checked as strictly as in an
+/// invitation.
+fn open_shares(
+    member: &str,
+    holder: &str,
+    public: &[u8],
+    sealed: &Sealed,
+) -> Result<Vec<NetworkShare>> {
+    const INVALID: &str = "sharing_invalid_request";
+    let opener = {
+        let mut openers = share_openers()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        openers.retain(|(_, _, at)| at.elapsed() < SHARE_KEY_AGE);
+        let offered = openers
+            .iter()
+            .position(|(of, opener, _)| of == member && opener.public == public);
+        openers.remove(offered.ok_or(INVALID)?).1
+    };
+    let text = opener
+        .open(&SHARES, sealed, member, holder)
+        .map_err(|_| INVALID)?;
+    let shares: Vec<NetworkShare> = serde_json::from_str(text.expose()).map_err(|_| INVALID)?;
+    let names: BTreeSet<_> = shares.iter().map(|share| &share.ts_fqdn).collect();
+    let bounded = (1..=4).contains(&shares.len()) && names.len() == shares.len();
+    let strict = |s: &NetworkShare| validate_network_invite_url(&s.invite_url).is_ok();
+    if !bounded || !shares.iter().all(strict) {
+        return Err(INVALID);
+    }
+    Ok(shares)
+}
+
+/// The holder's failure to accept shares, as every share's outcome.
+fn accept_failure(code: &'static str) -> Outcome {
+    match code {
+        HOLDER_UNREACHABLE => Outcome::HolderUnreachable,
+        UNAUTHORIZED => Outcome::NoKey,
+        // These requests are well formed, so their holder predates them.
+        "sharing_handoff_invalid_request" => Outcome::HolderOutdated,
+        "sharing_handoff_rate_limited" => Outcome::RateLimited,
+        _ => Outcome::Unavailable,
+    }
+}
+
+/// Have `holder` accept an invitation's device shares for this member.
+pub(crate) async fn accept(
+    state: &AppState,
+    holder: &str,
+    invitation: uuid::Uuid,
+    recipient: Recipient,
+    shares: &[NetworkShare],
+) -> std::result::Result<Vec<ShareOutcome>, Outcome> {
+    let unusable = |_| Outcome::Unavailable;
+    let offer = Request::new(Op::AcceptKey);
+    let (_, body) = ask(
+        state,
+        Some(holder),
+        &offer,
+        READ_TIMEOUT,
+        HOLDER_UNREACHABLE,
+    )
+    .await
+    .map_err(accept_failure)?;
+    let key: ShareKey = serde_json::from_slice(&body).map_err(|_| Outcome::Unavailable)?;
+    let public = member_public_key(&key.public_key).ok_or(Outcome::Unavailable)?;
+    let text = serde_json::to_string(shares).map_err(|_| Outcome::Unavailable)?;
+    let text = Secret::from_cleartext(text);
+    let request = Request {
+        invitation_id: Some(invitation),
+        public_key: Some(key.public_key),
+        shares: Some(seal(&SHARES, &text, &public, &state.node_id, holder).map_err(unusable)?),
+        recipient: Some(recipient),
+        ..Request::new(Op::Accept)
+    };
+    let (_, body) = ask(state, Some(holder), &request, TIMEOUT, HOLDER_UNREACHABLE)
+        .await
+        .map_err(|code| match code {
+            // It answered a moment ago, so it may have accepted them.
+            HOLDER_UNREACHABLE => Outcome::Unknown,
+            other => accept_failure(other),
+        })?;
+    let outcomes: Vec<ShareOutcome> =
+        serde_json::from_slice(&body).map_err(|_| Outcome::Unknown)?;
+    let asked = shares.iter().map(|share| &share.ts_fqdn);
+    if !asked.eq(outcomes.iter().map(|share| &share.ts_fqdn)) {
+        return Err(Outcome::Unknown);
+    }
+    Ok(outcomes)
 }
 
 /// What the holder last answered, or that it did not.
@@ -895,6 +1055,26 @@ async fn act(state: &AppState, member: &str, body: &[u8]) -> (StatusCode, Value)
                 Err(code) => refusal(failure_status(code), code),
             }
         }
+        Op::AcceptKey => match offer_share_key(member) {
+            Ok(key) => (StatusCode::OK, json!(key)),
+            Err(code) => refusal(StatusCode::INTERNAL_SERVER_ERROR, code),
+        },
+        Op::Accept => {
+            let invitation = request.invitation_id.unwrap_or_default();
+            let (Some(recipient), Some(sealed)) = (request.recipient, request.shares) else {
+                return refusal(StatusCode::BAD_REQUEST, "sharing_handoff_invalid_request");
+            };
+            let public = request.public_key.as_deref().and_then(member_public_key);
+            let public = public.unwrap_or_default();
+            let shares = match open_shares(member, &state.node_id, &public, &sealed) {
+                Ok(shares) => shares,
+                Err(code) => return refusal(failure_status(code), code),
+            };
+            let outcomes =
+                crate::sharing_network::accept::accept_here(state, invitation, &recipient, &shares)
+                    .await;
+            (StatusCode::OK, json!(outcomes))
+        }
         // Answered above by any node, or by the designated one.
         Op::Status | Op::Node => refusal(StatusCode::NOT_FOUND, "sharing_handoff_not_holder"),
         Op::Keep | Op::Remove => {
@@ -968,12 +1148,17 @@ impl Request {
         let device = self.device.as_deref().map(crate::sharing_network::good_id);
         let invitation = self.invitation.as_deref().map(|text| !text.is_empty());
         let named = (key, device, invitation, self.invitation_id.is_some());
+        let accepts = (self.shares.is_some(), self.recipient.is_some());
+        if accepts != (self.op == Op::Accept, self.op == Op::Accept) {
+            return false;
+        }
         match self.op {
             Op::Join => named == (Some(true), None, None, false),
             Op::Keep | Op::Remove => named == (None, Some(true), None, false),
             Op::Issue => named == (Some(true), None, Some(true), false),
             Op::Discard => named == (None, None, None, true),
-            Op::Status | Op::Node => named == (None, None, None, false),
+            Op::Accept => named == (Some(true), None, None, true),
+            Op::Status | Op::Node | Op::AcceptKey => named == (None, None, None, false),
         }
     }
 }
@@ -1294,6 +1479,42 @@ mod tests {
     }
 
     #[test]
+    fn sealed_links_open_once_for_the_member_that_asked_and_stay_strict() {
+        let links = |url: &str| {
+            Secret::from_cleartext(format!(
+                r#"[{{"ts_fqdn":"s.tail-x.ts.net","invite_url":"{url}"}}]"#
+            ))
+        };
+        let sealed = |member: &str, url: &str| {
+            let key = offer_share_key(member).expect("key").public_key;
+            let public = member_public_key(&key).expect("public key");
+            let reply = seal(&SHARES, &links(url), &public, member, "holder").expect("seal");
+            (public, reply)
+        };
+        let open = |member: &str, (public, reply): &(Vec<u8>, Sealed)| {
+            open_shares(member, "holder", public, reply).map(|shares| shares[0].invite_url.clone())
+        };
+        let good = "https://login.tailscale.com/admin/invite/code";
+        let first = sealed("seal-b", good);
+        // Another page of the same member asks before the first one is used.
+        let second = sealed("seal-b", good);
+        assert!(open("seal-c", &first).is_err());
+        assert_eq!(open("seal-b", &first).as_deref(), Ok(good));
+        assert_eq!(open("seal-b", &second).as_deref(), Ok(good));
+        assert!(open("seal-b", &first).is_err(), "used");
+        let elsewhere = sealed("seal-b", "https://example.com/admin/invite/code");
+        assert!(open("seal-b", &elsewhere).is_err());
+        let oldest = sealed("seal-b", good);
+        for _ in 0..SHARE_KEYS {
+            sealed("seal-b", good);
+        }
+        assert!(
+            open("seal-b", &oldest).is_err(),
+            "only the last keys are kept"
+        );
+    }
+
+    #[test]
     fn requests_name_exactly_what_their_operation_needs() {
         let key = STANDARD.encode([7u8; 32]);
         let parse = |raw: String| {
@@ -1331,6 +1552,17 @@ mod tests {
         assert!(parse(r#"{"op":"keep","device":"../n"}"#.into()).is_none());
         assert!(parse(r#"{"op":"remove","device":""}"#.into()).is_none());
         let id = "8ab154b2-8186-4e80-9a04-7eacb3425a18";
+        let accept = |extra: &str| {
+            parse(format!(
+                r#"{{"op":"accept","invitation_id":"{id}","public_key":"{key}","shares":{{"public_key":"{key}","sealed":"x"}}{extra}}}"#
+            ))
+        };
+        let recipient = r#","recipient":{"ts_fqdn":"b.tail-a.ts.net","ipv4":"100.64.1.9"}"#;
+        assert!(accept(recipient).is_some());
+        assert!(accept("").is_none());
+        assert!(accept(&format!(r#"{recipient},"device":"nABC""#)).is_none());
+        assert!(parse(format!(r#"{{"op":"status"{recipient}}}"#)).is_none());
+        assert!(parse(r#"{"op":"accept_key"}"#.into()).is_some());
         assert!(parse(r#"{"op":"status"}"#.into()).is_some());
         assert!(parse(r#"{"op":"node"}"#.into()).is_some());
         assert!(parse(format!(r#"{{"op":"discard","invitation_id":"{id}"}}"#)).is_some());

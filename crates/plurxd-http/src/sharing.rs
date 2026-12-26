@@ -72,6 +72,8 @@ pub(crate) struct StrandedReceiver {
     pub reason: &'static str,
     pub observed_at_ms: i64,
 }
+#[cfg(test)]
+pub(crate) type MemberReply = (axum::http::StatusCode, serde_json::Value);
 /// What a unit test answers in place of the Tailscale control API and the
 /// applied membership.
 #[cfg(test)]
@@ -81,6 +83,9 @@ pub(crate) struct NetworkFixture {
     pub clustered: Option<bool>,
     /// When an issue stops asking for further shares.
     pub issue_timeout: Option<std::time::Duration>,
+    /// What becomes of a member's answer to the operation named first; `None`
+    /// loses it.
+    pub member_reply: Option<fn(&str, MemberReply) -> Option<MemberReply>>,
     /// The other cluster members, answering in this process.
     pub members: Vec<crate::state::AppState>,
 }

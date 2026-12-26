@@ -14702,6 +14702,23 @@ async fn sharing_connection_probe_reports_failure_preserves_consent_and_does_not
     }
     .encode()
     .expect("synthetic combined invitation");
+    let (status, accepted) = call(
+        &app,
+        post(
+            "/api/v1/sharing/connection",
+            Some(&admin),
+            json!({"invitation":combined.expose(),"probe":true,"accept":true}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(accepted["connected"], false);
+    assert_eq!(
+        accepted["acceptance"],
+        json!([{"ts_fqdn":"source.fixture.ts.net","outcome":"not_connected"}]),
+        "a server that cannot accept says why and keeps the link"
+    );
+    assert_eq!(accepted["network"][0]["invite_url"], consent);
     for probe in [false, true] {
         let (status, response) = call(
             &app,
@@ -14716,6 +14733,11 @@ async fn sharing_connection_probe_reports_failure_preserves_consent_and_does_not
         assert_eq!(response["name"], "Synthetic source");
         assert_eq!(response["connected"], false);
         assert_eq!(response["network"][0]["invite_url"], consent);
+        assert_eq!(
+            response["acceptance"],
+            Value::Null,
+            "looking at an invitation never accepts anything"
+        );
         assert_eq!(
             response["connection_error"],
             if probe {

@@ -5341,7 +5341,7 @@ including errors, carries `Cache-Control: no-store`.
 | GET / PUT | `/api/v1/sharing/network-authorization` | Inspect the Tailscale account link and its cleanup facts, or seal a verified user-owned Tailscale API key; never returns the key. In a cluster every member gives the same answer (`scope: "cluster"`), asked of the server that keeps the key (`holder_node_id`, `holder_reachable`, `holder_in_cluster`); `stranded` lists records Cinema cannot finish, each with a `reason`. GET also returns the key's `tailnet` and, every 30 s, whether each recent device share was `accepted` and `accepted_by` which login (`shares`, `observed_at_ms`, `observation_error`). |
 | DELETE | `/api/v1/sharing/network-authorization/stranded/{invitation}` | Admin. Discard Cinema's record of a share it cannot finish (`reason` `other_account`, `unknown_outcome` or `unreadable`); nothing is changed at Tailscale. `404 sharing_not_found`; `409 sharing_network_not_stranded` when Cinema can act on the record again; `503 sharing_network_holder_unreachable` when the server that keeps the key does not answer. |
 | GET | `/api/v1/sharing/nodes` | Admin. One row per cluster member, this server first: `node_id`, `name`, `is_self`, `reachable`, `holds_key`, `setup_state`, `tailscale_online` and its own Tailscale device (`tailscale`), each asked over the signed internal route. A standalone server returns its own row. |
-| POST | `/api/v1/sharing/connection` | Inspect a combined invitation, return bounded Tailscale consent links, or probe pinned reachability with `probe: true`; never accepts provider permissions on behalf of the recipient. |
+| POST | `/api/v1/sharing/connection` | Inspect a combined invitation, return bounded Tailscale consent links, or probe pinned reachability with `probe: true`. With `accept: true`, sent only when an administrator chooses to import the invitation, also accept its Tailscale device shares with the saved API key. |
 | POST | `/api/v1/sharing/invitations` | Issue one expiring Cinema invitation including single-use Tailscale device shares for selected local movie/show libraries. `include_network: false` explicitly issues the legacy format for an existing private connection. |
 | GET | `/api/v1/sharing/invitations` | List this Source's open, unexpired invitations that nobody has used yet: `id`, `library_ids`, `created_at_ms`, `expires_at_ms`. Never returns the secret. |
 | DELETE | `/api/v1/sharing/invitations/{id}` | Cancel the invitation. |
@@ -5388,6 +5388,22 @@ probe returns a null error; unchecked `connected: false` is not evidence
 of a failed connection. This route never persists an import. Probe and
 import failures log their phase, fixed code and local correlation UUIDs,
 without invitation secrets, consent URLs or peer credentials.
+
+With `accept: true` the route probes first. If the source does not answer,
+the node that keeps the saved API key accepts the invitation's Tailscale
+device shares, and `acceptance` lists one `ts_fqdn` and `outcome` per share;
+otherwise `acceptance` is null. The key is used only when Tailscale reports
+that its user also owns the device this server connects with. `accepted` and
+`already_shared` need no further consent: probe again until the source
+answers. `unexpected_device` means Tailscale accepted the link for another
+device than the invitation named; its link is used too. After
+`outcome_unknown` the link may be used. For any other outcome the share's
+`network` link is the way to accept it by hand: `no_key`, `key_refused`, `different_account`,
+`account_unconfirmed`, `not_connected`, `refused` (expired, used or meant for
+another user), `holder_unreachable`, `holder_outdated`, `rate_limited` or
+`unavailable`. Without `accept`, nothing
+is ever accepted. A release that predates the field answers
+`400 sharing_invalid_request`.
 
 A probe also returns `diagnosis`, and `GET /api/v1/sharing/imports/{id}/connection`
 returns the same object for a saved import: `connected`, a fixed `outcome`
