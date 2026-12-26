@@ -19,7 +19,10 @@ use super::{
     malformed, take_encoded_audio_before_budgeted, Fmp4Error, Fragment, Init, Run, Segmenter,
     TrackFragment, TrackKind,
 };
-use std::sync::{Arc, Mutex};
+use std::{
+    ops::Range,
+    sync::{Arc, Mutex},
+};
 
 mod evidence;
 pub use evidence::{
@@ -454,26 +457,51 @@ impl Segmenter {
     }
 
     /// A fragment the landing discards ahead of the first planned boundary.
-    /// Its video is dropped; its audio is kept and placed, because units the
-    /// muxer interleaved before that boundary's picture can belong after it.
-    /// `film_dts` is the index's decode time for the fragment's video.
+    /// Its video is dropped; its audio is kept, because units the muxer
+    /// interleaved before that boundary's picture can belong after it.
+    /// `film` is the span the index gives the fragment's video.
+    ///
+    /// After a seek the muxer's first pictures are not reliably timed. It
+    /// can stretch the first one back to zero, or give several reordered
+    /// pictures one decode time, and when the landing GOP is only a few
+    /// pictures long the next fragment is off as well. What follows a
+    /// fragment is on the muxer's steady clock sooner than what is in it, so
+    /// every lead-in fragment anchors the generation anew by its end. The
+    /// audio shares that steady clock: it is placed once a fragment lasts as
+    /// long as the index says, or when the first planned one arrives.
     pub fn lead_in(
         &mut self,
         mut fragment: Fragment,
-        film_dts: Option<u64>,
+        film: Option<Range<u64>>,
     ) -> Result<(), Fmp4Error> {
         if self.copied_audio.is_none() {
             return Err(Fmp4Error::Unsupported(
                 "only a copied-audio generation keeps lead-in audio".into(),
             ));
         }
-        let anchor = match self.film_time_of(&fragment) {
-            Some(_) => Some(film_dts.ok_or_else(|| {
+        let video = self.init.video().map(|video| video.id);
+        let mut steady = false;
+        if let Some(track) = video.and_then(|id| fragment.track(id)) {
+            let film = film.ok_or_else(|| {
                 Fmp4Error::Unsupported("a lead-in picture has no indexed decode time".into())
-            })?),
-            None => None,
-        };
-        self.on_film_time_at(&mut fragment, anchor)?;
+            })?;
+            let observed: u64 = track
+                .samples()
+                .map(|sample| u64::from(sample.duration))
+                .sum();
+            let end = i128::from(track.base_decode_time) + i128::from(observed);
+            let delta = i64::try_from(i128::from(film.end) - end).map_err(|_| {
+                Fmp4Error::Unsupported(format!(
+                    "a lead-in fragment ends at {end}, too far from its indexed {} to place",
+                    film.end
+                ))
+            })?;
+            steady = film.end.checked_sub(film.start) == Some(observed);
+            if let Some(media) = self.media_time.as_mut() {
+                media.delta = Some(delta);
+                media.check_start = true;
+            }
+        }
         let Some(mut audio) = take_encoded_audio_before_budgeted(
             &mut fragment,
             &self.init,
@@ -485,7 +513,7 @@ impl Segmenter {
             return Ok(());
         };
         drop(fragment);
-        self.place_copied_audio(&mut audio)?;
+        self.place_copied_audio(&mut audio, steady)?;
         if !audio.tracks.is_empty() {
             self.pending_bytes += audio.len();
             self.pending.push(audio);
@@ -495,7 +523,12 @@ impl Segmenter {
 
     /// Locate, verify and restamp copied audio once the film anchor is
     /// known, and drop units the first boundary assigns to an earlier entry.
-    pub(super) fn place_copied_audio(&mut self, fragment: &mut Fragment) -> Result<(), Fmp4Error> {
+    /// `steady` says the anchor can be trusted to locate the first unit.
+    pub(super) fn place_copied_audio(
+        &mut self,
+        fragment: &mut Fragment,
+        steady: bool,
+    ) -> Result<(), Fmp4Error> {
         let Some(state) = self.copied_audio.as_ref() else {
             return Ok(());
         };
@@ -512,6 +545,7 @@ impl Segmenter {
             .expect("copied audio follows a plan");
         let mut next = match state.next {
             Some(next) => next,
+            None if !steady => return Ok(()),
             None => {
                 let mut second = None;
                 let mut units = Vec::new();

@@ -1612,7 +1612,7 @@ impl<S: Sink> GenerationRun<'_, S> {
     /// discard to the target entry is unfinished, and otherwise cut it.
     async fn feed_landed(&mut self, mut fragment: Fragment) -> Result<(), Outcome> {
         let video_bytes = self.video_bytes_of(&fragment);
-        let mut film_dts = None;
+        let mut film = None;
         if let (Some(bytes), Some(row)) = (video_bytes, self.verify_row) {
             let expected = self
                 .generation
@@ -1632,10 +1632,10 @@ impl<S: Sink> GenerationRun<'_, S> {
                 .index
                 .as_ref()
                 .and_then(|index| index.rows.get(row));
-            film_dts = indexed.map(|row| row.dts);
+            film = indexed.map(|row| row.dts..row.dts.saturating_add(row.duration));
             self.verify_row = Some(row + 1);
             if let (Some(segmenter), Some(indexed)) = (self.segmenter.as_ref(), indexed) {
-                if segmenter.copies_audio() {
+                if segmenter.copies_audio() && self.discard_remaining == 0 {
                     segmenter
                         .restore_first_picture(&mut fragment, indexed.duration)
                         .map_err(|error| landing_failed(format!("copied audio: {error}")))?;
@@ -1652,7 +1652,7 @@ impl<S: Sink> GenerationRun<'_, S> {
                 .expect("only called once the landing built the segmenter");
             if segmenter.copies_audio() {
                 segmenter
-                    .lead_in(fragment, film_dts)
+                    .lead_in(fragment, film)
                     .map_err(|error| landing_failed(format!("copied audio lead-in: {error}")))?;
                 let held = segmenter.pending_bytes();
                 self.check_memory_bound(MemoryPartition::Segment, held, 0)?;

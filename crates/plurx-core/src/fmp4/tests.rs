@@ -5462,6 +5462,63 @@ fn restarted_generations_publish_the_continuous_variable_duration_audio() {
     restarts_publish_the_continuous_copied_audio(&source, evidence);
 }
 
+/// What FFmpeg writes after a seek into some reordered video: the first two
+/// pictures share one decode time, so the first fragment is short by their
+/// durations and every later sample of both tracks is that much early. After
+/// a landing GOP of a few pictures the second fragment is short too, here by
+/// `spill` ticks.
+fn collapse_first_pictures(init: &Init, fragments: &mut [Fragment], spill: u32) {
+    let video = init.video().expect("video");
+    let (video, timescale) = (video.id, video.timescale);
+    let audio = init
+        .tracks
+        .iter()
+        .find(|track| track.kind == TrackKind::Audio)
+        .expect("audio");
+    let (audio, rate) = (audio.id, audio.timescale);
+    let mut lost = 0;
+    for (row, track) in fragments
+        .iter_mut()
+        .flat_map(|fragment| &mut fragment.tracks)
+        .filter(|track| track.track_id == video)
+        .enumerate()
+    {
+        if row == 0 {
+            assert_eq!(track.base_decode_time, 0, "the muxer starts at zero");
+            for sample in track.runs[0].samples.iter_mut().take(2) {
+                lost += u64::from(std::mem::take(&mut sample.duration));
+            }
+        } else {
+            track.base_decode_time -= lost;
+            if row == 1 {
+                track.runs[0].samples[0].duration -= spill;
+                lost += u64::from(spill);
+            }
+        }
+    }
+    // Audio keeps its distance from the later pictures. Its first unit
+    // starts at zero whatever its own time was, so units that now end before
+    // zero go and the one spanning it is shortened.
+    let mut early = lost * u64::from(rate) / u64::from(timescale);
+    for track in fragments
+        .iter_mut()
+        .flat_map(|fragment| &mut fragment.tracks)
+        .filter(|track| track.track_id == audio)
+    {
+        if track.base_decode_time > 0 {
+            track.base_decode_time -= lost * u64::from(rate) / u64::from(timescale);
+            continue;
+        }
+        let run = &mut track.runs[0];
+        while u64::from(run.samples[0].duration) <= early {
+            let sample = run.samples.remove(0);
+            run.data_offset += sample.size as usize;
+            early -= u64::from(sample.duration);
+        }
+        run.samples[0].duration -= early as u32;
+    }
+}
+
 fn restarts_publish_the_continuous_copied_audio(
     source: &std::path::Path,
     evidence: std::sync::Arc<CopiedAudioEvidence>,
@@ -5547,9 +5604,22 @@ fn restarts_publish_the_continuous_copied_audio(
             starts[target - 1] as f64 / f64::from(timescale),
             "one entry earlier",
         );
-        for (seconds, seek) in [inside, earlier] {
-            let (second_init, second, _) =
+        // The spill moves audio further than its clock error, so the first
+        // fragment's anchor cannot place it.
+        let mut cases = vec![(inside, None), (earlier, None), (earlier, Some(0))];
+        if target > 1 {
+            let two_earlier = (
+                starts[target - 2] as f64 / f64::from(timescale),
+                "two entries earlier",
+            );
+            cases.extend([(two_earlier, Some(0)), (two_earlier, Some(timescale / 100))]);
+        }
+        for ((seconds, seek), collapsed) in cases {
+            let (second_init, mut second, _) =
                 read_all(&crate::testfixtures::copied_audio_pipe(source, seconds));
+            if let Some(spill) = collapsed {
+                collapse_first_pictures(&second_init, &mut second, spill);
+            }
             let second_video = second_init.video().expect("video").id;
             let observed = video_bytes(&second, second_video);
             let landing = (0..=target)
@@ -5570,9 +5640,11 @@ fn restarts_publish_the_continuous_copied_audio(
             let mut row = landing;
             let mut restarted = Vec::new();
             let result = (|| -> Result<(), Fmp4Error> {
-                for fragment in &second {
+                for fragment in &mut second {
                     if discard > 0 {
-                        let film = fragment.track(second_video).map(|_| starts[row]);
+                        let film = fragment
+                            .track(second_video)
+                            .map(|_| starts[row]..starts[row + 1]);
                         if film.is_some() {
                             discard -= 1;
                             row += 1;
@@ -5580,12 +5652,15 @@ fn restarts_publish_the_continuous_copied_audio(
                         segmenter.lead_in(fragment.clone(), film)?;
                         continue;
                     }
+                    if let Some(end) = starts.get(row + 1) {
+                        segmenter.restore_first_picture(fragment, end - starts[row])?;
+                    }
                     restarted.extend(segmenter.push(fragment.clone())?);
                 }
                 restarted.extend(segmenter.finish()?);
                 Ok(())
             })();
-            let what = format!("restart at entry {target} seeking {seek}");
+            let what = format!("restart at entry {target} seeking {seek}, collapsed {collapsed:?}");
             if let Err(error) = result {
                 assert!(
                     landing == target && error.to_string().contains("first planned entry owns"),
