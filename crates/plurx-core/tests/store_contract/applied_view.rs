@@ -1019,15 +1019,15 @@ fn reloads_of(view: &AppliedView) -> u64 {
 /// A learner in this process — local client, real applied mark, production
 /// registered tables — beside two child voters that hold the quorum.
 #[cfg(feature = "cluster-read-cost-validation")]
-struct LaggingLearner {
-    client: Client,
-    store: Arc<HiqliteAuthStore>,
-    _cluster: ContractCluster,
+pub(super) struct LaggingLearner {
+    pub(super) client: Client,
+    pub(super) store: Arc<HiqliteAuthStore>,
+    pub(super) cluster: ContractCluster,
 }
 
 #[cfg(feature = "cluster-read-cost-validation")]
 impl LaggingLearner {
-    async fn start() -> Self {
+    pub(super) async fn start() -> Self {
         install_contract_crypto_provider();
         let (cluster, specs, mut spare_sockets) = match ContractCluster::try_start_sized(2, 1).await
         {
@@ -1082,7 +1082,7 @@ impl LaggingLearner {
         Self {
             client,
             store: Arc::new(store),
-            _cluster: cluster,
+            cluster,
         }
     }
 

@@ -699,3 +699,137 @@ async fn device_sign_in_nearby_claim_needs_an_open_prompt_and_no_holder() {
     })
     .await;
 }
+
+/// The new device and the approver may reach different cluster nodes. One is
+/// a learner in this process with a replica of its own; the other is the
+/// voters' leader. Each takes each side once, and the learner answers for a
+/// request its own replica does not hold yet.
+#[cfg(feature = "cluster-read-cost-validation")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn device_sign_in_spans_two_nodes_while_one_replica_lags() {
+    const KEY: &str = "sign-in.lagging";
+    // put_settings' statement, which the learner's writer holds.
+    const SAVE: &str = "INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, $3) \
+                        ON CONFLICT(key) DO UPDATE SET \
+                        value = excluded.value, updated_at = excluded.updated_at";
+    async fn replica_rows(node: &super::applied_view::LaggingLearner, id: &str) -> i64 {
+        let rows: Vec<I64Value> = node
+            .client
+            .query_map(
+                "SELECT COUNT(*) AS value FROM device_sign_ins WHERE id = $1",
+                hiqlite::params!(id.to_owned()),
+            )
+            .await
+            .expect("local read of the learner's replica");
+        rows[0].value
+    }
+
+    let _case = HIQLITE_CASE.lock().await;
+    let node = super::applied_view::LaggingLearner::start().await;
+    let learner: Arc<dyn Store> = node.store.clone();
+    let leader: Arc<dyn Store> = Arc::new(open_contract_hiqlite_store(&node.cluster).await);
+    let now = unix_seconds();
+    let (user_id, token) = signed_in(&leader, "approver").await;
+    let approve = |store: &Arc<dyn Store>, id: &'static str| {
+        let (store, token) = (Arc::clone(store), token.clone());
+        async move {
+            store
+                .claim_device_sign_in(&code(id), user_id, &token, now)
+                .await
+                .expect("claim")
+                .expect("a request started on the other node");
+            assert_eq!(status(&store, id, now).await, DeviceSignInStatus::Scanned);
+            assert_eq!(
+                store
+                    .decide_device_sign_in(id, user_id, &token, DeviceSignInDecision::Approve, now)
+                    .await
+                    .expect("approve"),
+                DeviceSignInDecisionOutcome::Recorded
+            );
+        }
+    };
+
+    // The learner's replica stops here, before the request exists.
+    let (entered, release) = node
+        .client
+        .validation_hold_transaction_before_commit(
+            SAVE.to_owned(),
+            std::time::Instant::now() + Duration::from_secs(45),
+        )
+        .await
+        .expect("hold the learner's writer");
+    leader
+        .put_settings(&[(KEY, "held")])
+        .await
+        .expect("the voters commit the held save");
+    tokio::time::timeout(Duration::from_secs(30), entered)
+        .await
+        .expect("the learner's writer reaches the held save")
+        .expect("hold entered");
+    assert!(leader
+        .create_device_sign_in(request("to-learner", "192.168.1.40", now))
+        .await
+        .expect("start on the leader"));
+    approve(&learner, "to-learner").await;
+    assert_eq!(
+        status(&learner, "to-learner", now).await,
+        DeviceSignInStatus::Approved
+    );
+    assert_eq!(
+        replica_rows(&node, "to-learner").await,
+        0,
+        "the learner answered for a request its replica does not hold"
+    );
+    release.send(()).expect("release the learner's writer");
+
+    // The other way round: started on the learner, approved on the leader.
+    assert!(learner
+        .create_device_sign_in(request("to-leader", "192.168.1.41", now))
+        .await
+        .expect("start on the learner"));
+    approve(&leader, "to-leader").await;
+
+    for (id, device, approver) in [
+        ("to-learner", &leader, &learner),
+        ("to-leader", &learner, &leader),
+    ] {
+        assert_eq!(
+            status(device, id, now).await,
+            DeviceSignInStatus::Approved,
+            "{id}"
+        );
+        // One poll on each node at once still makes one sign-in.
+        let (new, spare) = (format!("{id}-new"), format!("{id}-spare"));
+        let (first, second) = (redemption(id, &new, now), redemption(id, &spare, now));
+        let (first, second) = tokio::join!(
+            device.redeem_device_sign_in(&first),
+            approver.redeem_device_sign_in(&second)
+        );
+        let (first, second) = (first.expect("redeem"), second.expect("redeem"));
+        assert!(first.is_some() ^ second.is_some(), "{id}");
+        let (live, dead) = if first.is_some() {
+            (new, spare)
+        } else {
+            (spare, new)
+        };
+        for store in [device, approver] {
+            assert!(authenticates(store, &live).await, "{id}");
+            assert!(!authenticates(store, &dead).await, "{id}");
+            assert_eq!(
+                status(store, id, now).await,
+                DeviceSignInStatus::Expired,
+                "{id}: spent on both nodes"
+            );
+        }
+
+        // Revoked on the approver's node, it ends on both, and alone.
+        approver
+            .delete_token(&digest(&live))
+            .await
+            .expect("revoke the new device");
+        for store in [device, approver] {
+            assert!(!authenticates(store, &live).await, "{id}");
+            assert!(authenticates(store, "token-approver").await, "{id}");
+        }
+    }
+}
