@@ -1,0 +1,8 @@
+# Every start raises a preparing surface, so Diagnostics drew "Surface: None" and source codes through every healthy play.
+[[fixes]]
+id = "android.playback-info-surface-only-when-present"
+commits = ["c9a9749a1bdcb4a2a8f6f647162e38ca7e3eb4d4"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlayerScreen.kt"
+source_anchor = "internal fun surfaceKindLabel(surface: PlaybackSurface): String? = when (surface) {"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackInfoModelTest.kt"
+test_anchor = "fun theSurfaceGroupExistsOnlyAfterASurfaceEvent()"

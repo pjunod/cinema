@@ -171,7 +171,7 @@ def si(path, tone=""):
 # The playback-method vocabulary of the design reference §4 and the Marquee badge:
 # the same word, glyph and colour role as the badge beside the title.
 METHOD = {"Direct play": ("Direct Play", I_CHECK, "ok"), "Remux": ("Direct Stream", I_SWAP, "info"),
-          "Transcode": ("Transcode", I_WARN, "warn"), "Downloaded": ("Offline", I_DOWN, "ok")}
+          "Transcode": ("Transcode", I_INFO, "info"), "Downloaded": ("Offline", I_DOWN, "ok")}
 
 
 def state_icon(sc):
@@ -234,8 +234,6 @@ def scenario(kind, p):
         sc["state"] = "Playing"
     sc["k2"] = kind
     sc["verdict"], sc["vicon"], sc["vtone"] = METHOD[sc["verdict"]]
-    if sc["verdict"] == "Transcode" and p["id"] in ("android", "gtv"):
-        sc["vicon"], sc["vtone"] = I_INFO, "info"  # Android's badge: Marquee contract §5
     if sc["kind"] == "live":
         sc["cont"], sc["cont_sent"] = "MPEG-TS", "HLS · fMP4"
     elif sc["kind"] == "transcode":
