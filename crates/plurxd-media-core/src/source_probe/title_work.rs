@@ -78,7 +78,7 @@ fn ordinary_turn_may_take(demand: &TitleDemand, node_id: &str) -> bool {
 /// own reopen, or a queued job for no node in particular (an M7 reopen) over a
 /// current aggregate. That job holds the title's only job slot, so nothing
 /// else can be requested beside it: the turn measures this node's verdict
-/// under it and hands it back for its own work ([`verdict_only_yield`]).
+/// under it and hands it back for its own work ([`hand_back`]).
 #[cfg(target_os = "linux")]
 fn requalify_turn_may_take(demand: &TitleDemand, node_id: &str) -> bool {
     match demand.fel_head_target.as_deref() {
@@ -95,9 +95,12 @@ fn requalify_turn_may_take(demand: &TitleDemand, node_id: &str) -> bool {
 enum QualifyEnd {
     /// This turn measured the title and stored its verdict.
     Stored,
-    /// Nothing was due here: not a FEL title this node measures, or its
-    /// verdict is current.
+    /// Nothing was due: the verdict is current, the request was answered or
+    /// its viewer left, or this is no FEL title this node measures.
     NotDue,
+    /// A measurement is asked for that this node will not make as things
+    /// are: FEL re-encoding is off, or the title's scan found no full layer.
+    NotMeasurable,
     /// The reconstruction slot or the GPU was taken; the request stays.
     Busy,
     /// Foreground work, a preempting play or shutdown stopped the step.
@@ -106,21 +109,41 @@ enum QualifyEnd {
     Failed,
 }
 
+/// How the admitted qualification step ended, from its result and whether
+/// its own token was cancelled (the admitted run cancels it for foreground
+/// work, a preempting play, shutdown or a lost claim).
+#[cfg(target_os = "linux")]
+fn qualify_end(
+    result: &Result<super::fel_qualification::Qualification, String>,
+    cancelled: bool,
+) -> QualifyEnd {
+    use super::fel_qualification::Qualification;
+    match result {
+        Ok(Qualification::Stored(_)) => QualifyEnd::Stored,
+        Ok(Qualification::NotDue) => QualifyEnd::NotDue,
+        Ok(Qualification::NotMeasurable) => QualifyEnd::NotMeasurable,
+        Ok(Qualification::Busy) => QualifyEnd::Busy,
+        Err(_) if cancelled => QualifyEnd::Interrupted,
+        Err(_) => QualifyEnd::Failed,
+    }
+}
+
 /// The hand-back of a turn that stored its verdict or found nothing due, and
 /// of no other: Activity reads this code as a job that is simply waiting for
 /// its own work, however often one node repeats it.
 const CONTINUATION: &str = "title_qualification_continuation";
 
 /// The code a turn that ran only the qualification step hands its job back
-/// under. `measurement_owed`: a request for this node's identity is still
-/// pending on the title (a borrowed job knows; a viewer's turn passes false).
-/// `interruption`: the scheduler's reason, when the step was stopped.
+/// under. `measurement_owed`: a request this turn could have answered is
+/// still pending on the title for this node's identity. `interruption`: the
+/// scheduler's reason, when the step was stopped.
 fn hand_back_code(
     end: QualifyEnd,
     measurement_owed: bool,
     interruption: &'static str,
 ) -> &'static str {
     match end {
+        QualifyEnd::NotMeasurable => "fel_qualification_unavailable",
         _ if measurement_owed => "fel_recipe_pending",
         QualifyEnd::Stored | QualifyEnd::NotDue => CONTINUATION,
         QualifyEnd::Busy => "fel_recipe_pending",
@@ -129,18 +152,84 @@ fn hand_back_code(
     }
 }
 
-/// How a `Requalify` turn that borrowed an untargeted job ends: the job goes
-/// back to the queue with its aggregate under the code that says how the
-/// measurement ended ([`hand_back_code`]), for another node's verdict or the
-/// maintenance walk. Its own work (M7 hashes the whole source and may
-/// encode) must not run ahead of titles still waiting for a verdict.
-#[cfg(target_os = "linux")]
-fn verdict_only_yield(output: &TitleOutput, code: &'static str, now: i64) -> JobSettlement {
+/// How a turn that ran only the qualification step ends: a `Requalify` turn
+/// that borrowed an untargeted job, or a viewer's playback turn. The job goes
+/// back to the queue uncharged, with the aggregate it holds, under the code
+/// that says how the measurement ended ([`hand_back_code`]), for another
+/// node's verdict or the maintenance walk. Its own work (M7 hashes the whole
+/// source and may encode) must not run ahead of titles still waiting for a
+/// verdict. A settled or interrupted turn is offered again after a second; a
+/// measurement that is owed, failed or cannot be made here waits five, so a
+/// turn that cannot finish does not render in a loop.
+fn hand_back(
+    end: QualifyEnd,
+    measurement_owed: bool,
+    interruption: &'static str,
+    aggregate: Option<&TitleOutput>,
+    now: i64,
+) -> JobSettlement {
+    let code = hand_back_code(end, measurement_owed, interruption);
+    let delay = match code {
+        "fel_recipe_pending" | "fel_qualification_failed" | "fel_qualification_unavailable" => 5000,
+        _ => 1000,
+    };
     JobSettlement::Yield {
         error_code: Some(code.into()),
-        not_before_ms: now.saturating_add(if code == CONTINUATION { 1000 } else { 5000 }),
-        checkpoint: Some(serde_json::json!({"fel_title_aggregate": output})),
+        not_before_ms: now.saturating_add(delay),
+        checkpoint: aggregate.map(|output| serde_json::json!({"fel_title_aggregate": output})),
     }
+}
+
+/// Whether a request for this node's FEL identity is still pending on the
+/// title: any of them, or one of a viewer's `recipes`. Unknown counts as
+/// owed, so a store that cannot be read never reads as a settled title.
+#[cfg(target_os = "linux")]
+async fn measurement_owed(
+    state: &ProbeDeps,
+    file: &plurx_core::domain::MediaFile,
+    tools: &ToolSet,
+    recipes: Option<&[String]>,
+) -> bool {
+    match (
+        state.store.get_file_probe_json(file.id).await,
+        state
+            .transcode
+            .fel_identity(&tools.fel_reconstruction_identity())
+            .await,
+    ) {
+        (Ok(Some(document)), Ok(backend)) => {
+            plurx_core::transcode::dv_fel_qualification::pending_recipes(
+                &document, file.size, file.mtime,
+            )
+            .iter()
+            .any(|request| {
+                request.backend_identity == backend
+                    && recipes.is_none_or(|recipes| recipes.contains(&request.identity))
+            })
+        }
+        _ => true,
+    }
+}
+
+/// Whether this node would measure a viewer's pending request now. The two
+/// conditions are the ones the measurement itself declines on with the
+/// request left pending (`Qualification::NotMeasurable`): a viewer's turn
+/// claimed regardless would end at once and be claimed again until the
+/// viewer's demand lapsed. The request is not this turn's to withdraw: with
+/// FEL re-encoding off it stays for the day the setting returns, and the
+/// stale-FEL pass retires the requests of a title scanned without a full
+/// layer (`retire_obsolete_dv_fel`).
+#[cfg(target_os = "linux")]
+async fn viewer_request_measurable(
+    state: &ProbeDeps,
+    demand: &TitleDemand,
+) -> Result<bool, StoreError> {
+    use plurx_core::store::{keys, stored_switch};
+    if plurx_core::scan::dv_title::title_scan_rules_out_fel(&demand.probe_json) {
+        return Ok(false);
+    }
+    let reencode = state.store.get_setting(keys::DV_FEL_REENCODE).await?;
+    Ok(stored_switch(reencode.as_deref(), false))
 }
 
 /// The recipe a maintenance title job measures. A head's or the sweep's
@@ -983,7 +1072,7 @@ async fn eligible_file(
                 Some(request.backend_identity.as_str()) == fel_backend
                     && demand.playback_recipes.contains(&request.identity)
             });
-            if !exact {
+            if !exact || !viewer_request_measurable(state, demand).await? {
                 return Ok(None);
             }
         } else if fel_backend.is_none() && !pending.is_empty() {
@@ -1448,24 +1537,38 @@ async fn execute(
                     error_code: "title_source_changed".into(),
                 }
             } else {
-                let end = if shutdown.is_cancelled() || cancel.is_cancelled() {
-                    QualifyEnd::Interrupted
-                } else {
-                    end
-                };
-                JobSettlement::Yield {
-                    error_code: Some(
-                        hand_back_code(end, false, interruption_code(&yield_reason)).into(),
-                    ),
-                    not_before_ms: now_ms().saturating_add(1000),
-                    checkpoint: reused.map(|stats| {
-                        serde_json::json!({"fel_title_aggregate":TitleOutput {
-                            file_id: file.id, probe_revision: demand.probe_revision,
-                            source_size: demand.source_size, source_mtime: demand.source_mtime,
-                            scanner_digest: tools.title_scanner_digest(), stats,
-                        }})
-                    }),
-                }
+                // A turn the scheduler stopped keeps its reason.
+                let interrupted = shutdown.is_cancelled() || cancel.is_cancelled();
+                #[cfg(target_os = "linux")]
+                let owed = !interrupted
+                    && measurement_owed(
+                        &state,
+                        &file,
+                        &tools,
+                        Some(demand.playback_recipes.as_slice()),
+                    )
+                    .await;
+                #[cfg(not(target_os = "linux"))]
+                let owed = false;
+                let aggregate = reused.map(|stats| TitleOutput {
+                    file_id: file.id,
+                    probe_revision: demand.probe_revision,
+                    source_size: demand.source_size,
+                    source_mtime: demand.source_mtime,
+                    scanner_digest: tools.title_scanner_digest(),
+                    stats,
+                });
+                hand_back(
+                    if interrupted {
+                        QualifyEnd::Interrupted
+                    } else {
+                        end
+                    },
+                    owed,
+                    interruption_code(&yield_reason),
+                    aggregate.as_ref(),
+                    now_ms(),
+                )
             };
         if let Err(error) = fence.settle(settlement).await {
             tracing::warn!(%error,"title qualification continuation unavailable");
@@ -1508,29 +1611,19 @@ async fn execute(
                     stats,
                 };
                 #[cfg(target_os = "linux")]
-                let pending_here = full_layer
-                    && match (
-                        state.store.get_file_probe_json(file.id).await,
-                        state
-                            .transcode
-                            .fel_identity(&tools.fel_reconstruction_identity())
-                            .await,
-                    ) {
-                        (Ok(Some(document)), Ok(backend)) => {
-                            plurx_core::transcode::dv_fel_qualification::pending_recipes(
-                                &document, file.size, file.mtime,
-                            )
-                            .iter()
-                            .any(|request| request.backend_identity == backend)
-                        }
-                        _ => true,
-                    };
+                let pending_here =
+                    full_layer && measurement_owed(&state, &file, &tools, None).await;
                 #[cfg(not(target_os = "linux"))]
                 let pending_here = false;
                 #[cfg(target_os = "linux")]
                 let handed_back = verdict_only.then(|| {
-                    let code = hand_back_code(end, pending_here, interruption_code(&yield_reason));
-                    verdict_only_yield(&output, code, now_ms())
+                    hand_back(
+                        end,
+                        pending_here,
+                        interruption_code(&yield_reason),
+                        Some(&output),
+                        now_ms(),
+                    )
                 });
                 #[cfg(not(target_os = "linux"))]
                 let handed_back: Option<JobSettlement> = None;
@@ -1625,7 +1718,7 @@ async fn qualify_owned(
         runtime_cache: &state.runtime_cache_dir,
     };
     let qualification = cancel.child_token();
-    match super::run_source_admitted_probe(
+    let result = super::run_source_admitted_probe(
         state.transcode.as_ref(),
         admission,
         &qualification,
@@ -1700,33 +1793,21 @@ async fn qualify_owned(
             }
         },
     )
-    .await
-    {
+    .await;
+    match &result {
         Ok(super::fel_qualification::Qualification::Stored(verdict)) => {
             tracing::debug!(target: "plurxd::dv", file_id = file.id,
                             admitted = verdict.admitted, "FEL qualification stored");
-            QualifyEnd::Stored
         }
         Ok(outcome) => {
             tracing::debug!(target: "plurxd::dv", file_id = file.id, ?outcome, "FEL qualification");
-            use super::fel_qualification::Qualification;
-            match outcome {
-                Qualification::Busy => QualifyEnd::Busy,
-                Qualification::NotDue | Qualification::Stored(_) => QualifyEnd::NotDue,
-            }
         }
         Err(error) => {
             tracing::warn!(target: "plurxd::dv", file_id = file.id, %error,
                             "FEL qualification did not complete; the title keeps the plain conversion");
-            // The admitted run cancels this step's own token for foreground
-            // work, a preempting play, shutdown or a lost claim.
-            if qualification.is_cancelled() {
-                QualifyEnd::Interrupted
-            } else {
-                QualifyEnd::Failed
-            }
         }
     }
+    qualify_end(&result, qualification.is_cancelled())
 }
 
 /// A viewer's bounded quality receipt and the maintenance aggregate are

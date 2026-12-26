@@ -2723,6 +2723,10 @@ async fn a_settled_title_hand_back_is_not_shown_as_turned_down() {
             ("title_qualification_continuation", None),
             ("m7_retry_pending", Some("m7_retry_pending")),
             ("fel_qualification_failed", Some("fel_qualification_failed")),
+            (
+                "fel_qualification_unavailable",
+                Some("fel_qualification_unavailable"),
+            ),
         ] {
             for _ in 0..2 {
                 now_ms += 10_000;

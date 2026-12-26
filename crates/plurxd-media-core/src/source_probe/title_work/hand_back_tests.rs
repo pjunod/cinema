@@ -1,8 +1,9 @@
-use super::{hand_back_code, QualifyEnd, CONTINUATION};
+use super::{hand_back, hand_back_code, JobSettlement, QualifyEnd, CONTINUATION};
 
-const ENDS: [QualifyEnd; 5] = [
+const ENDS: [QualifyEnd; 6] = [
     QualifyEnd::Stored,
     QualifyEnd::NotDue,
+    QualifyEnd::NotMeasurable,
     QualifyEnd::Busy,
     QualifyEnd::Interrupted,
     QualifyEnd::Failed,
@@ -44,12 +45,51 @@ fn every_other_end_says_what_happened() {
         hand_back_code(QualifyEnd::Interrupted, false, "title_interrupted"),
         "title_interrupted"
     );
-    // An error before anything was registered leaves nothing pending.
+    // An error with nothing registered leaves nothing pending.
     assert_eq!(code(QualifyEnd::Failed, false), "fel_qualification_failed");
-    // A measurement still owed here is what the job waits for, whatever
-    // ended this turn (an error or preemption after the request was stored,
-    // or another recipe pending beside a stored verdict).
+    // A request this node will not measure as things are is not pending
+    // work for it, whether or not the request is still on the title.
+    for owed in [false, true] {
+        assert_eq!(
+            code(QualifyEnd::NotMeasurable, owed),
+            "fel_qualification_unavailable"
+        );
+    }
+    // Otherwise a measurement still owed here is what the job waits for,
+    // whatever ended this turn: an error or a preemption after the request
+    // was stored, or another recipe pending beside a stored verdict. Both a
+    // borrowed job and a viewer's turn read what is pending before they
+    // hand back.
     for end in ENDS {
-        assert_eq!(code(end, true), "fel_recipe_pending", "{end:?}");
+        if end != QualifyEnd::NotMeasurable {
+            assert_eq!(code(end, true), "fel_recipe_pending", "{end:?}");
+        }
+    }
+}
+
+/// A settled or interrupted turn is offered again after a second. A turn
+/// whose measurement is owed, failed or cannot be made waits five, so one
+/// that cannot finish does not come back every second.
+#[test]
+fn a_hand_back_that_cannot_finish_waits_longer() {
+    for end in ENDS {
+        for owed in [false, true] {
+            let JobSettlement::Yield {
+                error_code,
+                not_before_ms,
+                checkpoint: None,
+            } = hand_back(end, owed, "title_interrupted", None, 100)
+            else {
+                panic!("a hand-back is an uncharged yield");
+            };
+            let code = error_code.expect("code");
+            assert_eq!(code, hand_back_code(end, owed, "title_interrupted"));
+            let soon = code == CONTINUATION || code == "title_interrupted";
+            assert_eq!(
+                not_before_ms,
+                if soon { 1_100 } else { 5_100 },
+                "{end:?}, owed {owed}"
+            );
+        }
     }
 }

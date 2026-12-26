@@ -346,6 +346,10 @@ pub async fn title_priority_walk_reaches_runnable_probe_beyond_unreadable_first_
         .request_dv_fel_variant(file, &recipe)
         .await
         .expect("pending exact recipe"));
+    store
+        .put_setting(plurx_core::store::keys::DV_FEL_REENCODE, "1")
+        .await
+        .expect("FEL re-encoding on");
     task.playback_recipe = Some(recipe.identity.clone());
     assert!(store
         .attach_dv_title_viewer(plurx_core::store::dv_title_jobs::TitleViewerRequest {
@@ -363,6 +367,24 @@ pub async fn title_priority_walk_reaches_runnable_probe_beyond_unreadable_first_
         .should_yield(&state)
         .await
         .expect("own renewed exact interest retains live lane"));
+    // With FEL re-encoding off the measurement would decline at once and
+    // leave the request pending: the viewer's interest holds no live lane.
+    store
+        .put_setting(plurx_core::store::keys::DV_FEL_REENCODE, "0")
+        .await
+        .expect("FEL re-encoding off");
+    assert!(task
+        .should_yield(&state)
+        .await
+        .expect("a request this node will not measure retains no live lane"));
+    store
+        .put_setting(plurx_core::store::keys::DV_FEL_REENCODE, "1")
+        .await
+        .expect("FEL re-encoding on again");
+    assert!(!task
+        .should_yield(&state)
+        .await
+        .expect("the measurable request retains its live lane again"));
     task.playback_requested = false;
     assert!(task
         .should_yield(&state)
@@ -993,16 +1015,16 @@ fn a_borrowed_job_is_handed_back_after_its_verdict() {
         scanner_digest: "a".repeat(64),
         stats,
     };
-    for (code, delay) in [
-        (CONTINUATION, 1_000),
-        ("fel_recipe_pending", 5_000),
-        ("fel_qualification_failed", 5_000),
+    for (end, owed, code, delay) in [
+        (QualifyEnd::Stored, false, CONTINUATION, 1_000),
+        (QualifyEnd::Stored, true, "fel_recipe_pending", 5_000),
+        (QualifyEnd::Failed, false, "fel_qualification_failed", 5_000),
     ] {
         let JobSettlement::Yield {
             error_code,
             not_before_ms,
             checkpoint: Some(checkpoint),
-        } = verdict_only_yield(&output, code, 5)
+        } = hand_back(end, owed, "title_interrupted", Some(&output), 5)
         else {
             panic!("a borrowed job is not settled");
         };
@@ -1018,6 +1040,113 @@ fn a_borrowed_job_is_handed_back_after_its_verdict() {
         .find("if handed_back.is_some() {")
         .expect("hands back");
     assert!(back < source.find("super::m7_title::evaluate(").expect("M7"));
+}
+
+/// `qualify_owned` reports how the admitted measurement ended: its result,
+/// and for an error whether the step's own token was cancelled.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_qualification_step_reports_how_it_ended() {
+    use crate::source_probe::fel_qualification::Qualification;
+    let verdict = plurx_core::transcode::dv_fel_qualification::FelVerdict {
+        schema: 1,
+        identity: "recipe".into(),
+        source_size: 1,
+        source_mtime: 1,
+        admitted: true,
+        served_mean: 0.0,
+        dropped_mean: 0.0,
+        served_p99: 0.0,
+        dropped_p99: 0.0,
+        p99_tolerance: 0.0,
+        measured_at_ms: 1,
+        windows: Vec::new(),
+        derived_from: None,
+        refused: None,
+    };
+    for cancelled in [false, true] {
+        // A result that arrived stands, whatever stopped the turn afterwards.
+        for (outcome, end) in [
+            (Qualification::Stored(verdict.clone()), QualifyEnd::Stored),
+            (Qualification::NotDue, QualifyEnd::NotDue),
+            (Qualification::NotMeasurable, QualifyEnd::NotMeasurable),
+            (Qualification::Busy, QualifyEnd::Busy),
+        ] {
+            assert_eq!(qualify_end(&Ok(outcome), cancelled), end);
+        }
+    }
+    let failed = Err("the renderer exited".to_owned());
+    assert_eq!(qualify_end(&failed, false), QualifyEnd::Failed);
+    assert_eq!(qualify_end(&failed, true), QualifyEnd::Interrupted);
+    // The step's own token decides, and the result is what the turn carries.
+    let source = include_str!("title_work.rs");
+    let owned = source
+        .split("async fn qualify_owned(")
+        .nth(1)
+        .and_then(|body| {
+            body.split("\n/// A viewer's bounded quality receipt")
+                .next()
+        })
+        .expect("qualify_owned");
+    assert!(owned.contains("let qualification = cancel.child_token();"));
+    assert!(owned
+        .trim_end()
+        .ends_with("qualify_end(&result, qualification.is_cancelled())\n}"));
+}
+
+/// A viewer's turn hands back like a borrowed one, on what its measurement
+/// did and on what is still pending for the viewer's own recipes; a turn the
+/// scheduler stopped keeps the scheduler's reason and reads nothing more.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_viewer_turn_hands_back_on_how_its_measurement_ended() {
+    let source = include_str!("title_work.rs");
+    let viewer = source
+        .split("if let Ok((TitleAcquisition::QualificationOnly(reused), end)) = result {")
+        .nth(1)
+        .and_then(|body| body.split("let mut published = false;").next())
+        .expect("viewer path");
+    assert!(viewer.contains("let owed = !interrupted"));
+    assert!(viewer.contains("Some(demand.playback_recipes.as_slice())"));
+    assert!(viewer.contains("hand_back("));
+    assert!(!viewer.contains("not_before_ms"));
+    for (end, owed, code, delay) in [
+        (QualifyEnd::Stored, false, CONTINUATION, 1_000),
+        (QualifyEnd::NotDue, false, CONTINUATION, 1_000),
+        (QualifyEnd::Failed, true, "fel_recipe_pending", 5_000),
+        (QualifyEnd::Busy, true, "fel_recipe_pending", 5_000),
+        (QualifyEnd::Failed, false, "fel_qualification_failed", 5_000),
+        (
+            QualifyEnd::NotMeasurable,
+            true,
+            "fel_qualification_unavailable",
+            5_000,
+        ),
+        (
+            QualifyEnd::Interrupted,
+            false,
+            "title_playback_released",
+            1_000,
+        ),
+    ] {
+        let JobSettlement::Yield {
+            error_code,
+            not_before_ms,
+            checkpoint: None,
+        } = hand_back(end, owed, "title_playback_released", None, 7)
+        else {
+            panic!("a viewer's turn without an aggregate carries none");
+        };
+        assert_eq!(error_code.as_deref(), Some(code), "{end:?}, owed {owed}");
+        assert_eq!(not_before_ms, 7 + delay, "{end:?}, owed {owed}");
+    }
+    // A viewer's request this node would decline at once is not claimed.
+    let eligible = source
+        .split("async fn eligible_file(")
+        .nth(1)
+        .and_then(|body| body.split("async fn reopen_stale_m7_titles(").next())
+        .expect("eligible_file");
+    assert!(eligible.contains("if !exact || !viewer_request_measurable(state, demand).await? {"));
 }
 
 /// A stale-FEL title is requested and claimed in the same turn: the arm asks
