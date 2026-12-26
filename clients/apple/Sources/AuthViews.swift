@@ -425,6 +425,15 @@ final class QRCodeScannerController: UIViewController {
             notice.leadingAnchor.constraint(equalTo: view.layoutMarginsGuide.leadingAnchor),
             notice.trailingAnchor.constraint(equalTo: view.layoutMarginsGuide.trailingAnchor)
         ])
+        NotificationCenter.default.addObserver(self, selector: #selector(resume),
+                                               name: UIApplication.didBecomeActiveNotification, object: nil)
+    }
+
+    /// Back from another app or a call: the camera may have stopped, and the view does not appear again.
+    @objc private func resume() {
+        guard !restarts.stopped, viewIfLoaded?.window != nil else { return }
+        restarts = QRCodeScannerStart.Restarts()
+        start()
     }
 
     override func viewDidAppear(_ animated: Bool) {
