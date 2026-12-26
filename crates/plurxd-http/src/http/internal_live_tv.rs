@@ -209,14 +209,20 @@ pub(crate) async fn resource(
     let request = serde_json::from_slice::<LiveTvResourceRequest>(&body)
         .map_err(|_| StatusCode::BAD_REQUEST)?;
     hold_resource(&state, &request).await?;
-    if !authentication
-        .confirm_read_peer(peer)
-        .await
-        .unwrap_or(false)
-    {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
+    require_member(authentication.confirm_read_peer(peer).await)?;
     resource_authorized(&state, &headers, request).await
+}
+
+/// A sender that is not a member is refused for good. A membership read that
+/// failed says nothing about the sender: held requests make theirs the moment
+/// quorum is back, when it can still fail, and a player retries a 503 but not
+/// a 401.
+fn require_member<E>(confirmed: Result<bool, E>) -> Result<(), StatusCode> {
+    match confirmed {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(StatusCode::UNAUTHORIZED),
+        Err(_) => Err(StatusCode::SERVICE_UNAVAILABLE),
+    }
 }
 
 /// The owner's own loss of authority is waited out here: the ingress that
@@ -534,6 +540,21 @@ mod tests {
         assert!(at("hold_resource(") < at(".confirm_read_peer("));
         assert!(at(".confirm_read_peer(") < at("resource_authorized("));
         assert!(!handler.contains("authorize("));
+    }
+
+    /// Quorum can falter again right after the hold. The sender did nothing
+    /// wrong, so it gets the answer a player retries.
+    #[test]
+    fn a_membership_read_that_fails_is_retryable_and_a_non_member_is_not() {
+        assert_eq!(require_member(Ok::<_, ()>(true)), Ok(()));
+        assert_eq!(
+            require_member(Ok::<_, ()>(false)),
+            Err(StatusCode::UNAUTHORIZED)
+        );
+        assert_eq!(
+            require_member(Err(())),
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        );
     }
 
     /// An ingress that holds quorum relays to an owner that has lost it: the

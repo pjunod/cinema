@@ -3999,12 +3999,13 @@ impl LiveTvAuthority {
                         generation,
                     } => {
                         // Under the generation authority came back with: a
-                        // loss published since is a new outage.
+                        // loss published since is a new outage, which the next
+                        // turn of this loop resolves and publishes.
                         self.publish_outage(
                             generation,
                             crate::serving_fence::OutageState::Recovered,
                         );
-                        resolved = serving.borrow_and_update().loss_generation;
+                        resolved = generation;
                         tracing::info!(
                             outage_ms = u64::try_from(outage.as_millis()).unwrap_or(u64::MAX),
                             outage_budget_spent_ms =

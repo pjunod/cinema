@@ -3,7 +3,7 @@
 **Status:** built · **Written:** 2026-12-22 · **Code:**
 `LiveTvAuthority` in `crates/plurxd-media-core/src/live_tv.rs`,
 `owner_resource` in `crates/plurxd-http/src/http/live_tv.rs`,
-`resource_authorized` in `crates/plurxd-http/src/http/internal_live_tv.rs`
+`resource` and `hold_resource` in `crates/plurxd-http/src/http/internal_live_tv.rs`
 
 Companion to [PLAYBACK-QUORUM-GAPS-RCA.md](PLAYBACK-QUORUM-GAPS-RCA.md) §4.2,
 which designed this hold for rolling and VOD HLS and left Live TV as a
@@ -12,7 +12,9 @@ follow-up.
 **What was wrong.** Live TV kept a session through a loss inside the grace,
 but answered every request on it 503 at once. On 2026-12-22 a voter lost
 authority for 3.2 s: the owner kept its running work, and the web player had
-already stopped about 1 s after the first 503. A grace the client cannot
+already stopped about 1 s after the first 503. The player retries a refused
+playlist or segment, but every 10 s it also sends a keepalive and reads the
+status, and one refusal of either ends playback. A grace the client cannot
 outlast protects nothing.
 
 **The hold.** `LiveTvAuthority::serving_fence_loop` publishes an
@@ -37,10 +39,16 @@ A peer request is authorized in two halves around the wait. Its signature, age
 and single-use nonce are checked on arrival and need no quorum, so only a peer
 can wait. That the peer is still a committed member is a quorum read, so it is
 made after authority returns and before anything is answered. Asking for it
-first would refuse the request the wait is for.
+first would refuse the request the wait is for. A sender that is not a member
+gets 401. A membership read that fails gets 503, which a player retries.
 
-A public request whose capability is malformed, or names no session running on
-this node, is refused at once.
+A request whose capability is malformed, or names this node as owner but no
+session running on it, is refused at once. One that names another node is held,
+because only that node knows whether the session exists.
+
+When the ingress and the owner lose quorum one after the other, each may hold
+for one grace, 10 s in all. That is the web player's limit for the first byte
+of a playlist or segment, and it retries a timeout.
 
 **What it covers.** Every request on an *existing* session: playlists, media
 objects, `status` and `keepalive`. `keepalive` differs from VOD's
