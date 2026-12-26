@@ -959,7 +959,7 @@ pub(super) async fn execute(
                     &held,
                     runtime::LanguageProbe {
                         audio_index,
-                        threads: admission.cpu_threads(),
+                        admission,
                         use_vad: profile::uses_vad(selected),
                         playhead_ms,
                     },
@@ -1056,7 +1056,7 @@ pub(super) async fn execute(
             {
                 return Err(StoreError::Task("source_unverified".into()));
             }
-            let engine = artifacts::inspect_engine()
+            let engines = artifacts::inspect_engines()
                 .await
                 .map_err(StoreError::Task)?;
             let spec = profile::model_spec_for(selected)?;
@@ -1087,18 +1087,53 @@ pub(super) async fn execute(
             {
                 return Err(StoreError::Task("artifact_changed".into()));
             }
+            let proofs = crate::subtitle_models::selection::Proofs::load(
+                worker.store.as_ref(),
+                worker.node_id,
+            )
+            .await?;
+            let chosen = proofs.choose(
+                &worker.models.translation,
+                worker.boot(),
+                &spec,
+                &engines,
+                model.identity,
+                crate::subtitle_models::selection::Work::Window,
+            );
+            let engine = crate::subtitle_models::selection::admitted(
+                worker.transcode,
+                admission,
+                &engines,
+                chosen,
+            )
+            .await;
+            let job_id = fence
+                .snapshot()
+                .await
+                .map(|token| token.job_id)
+                .unwrap_or_default();
             let segment = runtime::translate_range(
                 worker.execution(),
                 &file,
                 &held,
                 recipe,
-                &engine,
+                engine,
                 &model,
                 fence,
                 admission,
                 cancel,
             )
-            .await?;
+            .await
+            .map_err(|error| {
+                if cancel.is_cancelled() {
+                    error
+                } else {
+                    worker
+                        .models
+                        .translation
+                        .attempt_error(engine, &spec.id, &job_id, error)
+                }
+            })?;
             if cancel.is_cancelled() {
                 return Err(StoreError::Task("demand_expired".into()));
             }
@@ -1276,6 +1311,14 @@ pub async fn worker_pass(
                         )
                         .await?
                         .and_then(|v| v.block);
+                    if block.is_some() {
+                        crate::background_jobs::want_reader(
+                            state.worker.store.as_ref(),
+                            state.worker.node_id,
+                            std::slice::from_ref(&candidate.id),
+                        )
+                        .await;
+                    }
                     consider_finish(&mut finish, candidate, block);
                 }
             }
@@ -1793,6 +1836,14 @@ async fn run_admitted(
                             .into(),
                         ),
                         checkpoint: None,
+                        not_before_ms: crate::clock::clock_ms() + 1000,
+                    })
+                    .await;
+            } else if message.contains("accelerator_") {
+                // The next claim of this job runs on the CPU engine.
+                let _ = fence
+                    .settle(JobSettlement::Retry {
+                        error_code: safe_reason(&message).into(),
                         not_before_ms: crate::clock::clock_ms() + 1000,
                     })
                     .await;

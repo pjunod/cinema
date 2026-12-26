@@ -1375,8 +1375,35 @@ async fn sharing_source_http_native_encoded_h1_h2_vtt_and_held_body_end() {
     ))
     .await;
 }
+/// Whether this machine's FFmpeg can burn text at all. Linux never asks, so CI
+/// cannot skip the test. A Mac burn names Fontconfig through `font_provider`,
+/// which only the packaged FFmpeg's `subtitles` filter has: Homebrew's builds
+/// lack the option or the whole filter, and the server rightly refuses them.
+async fn ffmpeg_can_burn_text() -> bool {
+    if !cfg!(target_os = "macos") {
+        return true;
+    }
+    let help = tokio::process::Command::new(crate::ffmpeg::ffmpeg_bin())
+        .args(["-hide_banner", "-h", "filter=subtitles"])
+        .output()
+        .await
+        .expect("query the FFmpeg subtitles filter");
+    // A build without the filter still exits 0; anything else is a broken one.
+    assert!(help.status.success(), "FFmpeg could not describe a filter");
+    String::from_utf8_lossy(&help.stdout).contains("font_provider")
+}
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sharing_source_http_burned_text_h1_h2_and_confirmed_end() {
+    if !ffmpeg_can_burn_text().await {
+        eprintln!(
+            "skipping sharing_source_http_burned_text_h1_h2_and_confirmed_end: `{}` cannot \
+             burn text on macOS; use the packaged build (PLURX_FFMPEG, PLURX_FFPROBE) with its \
+             own fc-list and fc-conflist first in PATH, FONTCONFIG_FILE naming its \
+             fontconfig/fonts.conf and FONTCONFIG_PATH naming its fontconfig directory",
+            crate::ffmpeg::ffmpeg_bin()
+        );
+        return;
+    }
     Box::pin(actual_source_resource_delivery(SourceFixtureMode::BurnText)).await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2582,6 +2609,17 @@ async fn sharing_source_direct_status_retries_what_passes_and_retires_over_what_
         .assert_live(&fixture, "Status once the ledger reads")
         .await;
 
+    // Two others watch the file, and either may see it replaced before the
+    // next Status does. The owner's renewal tick ends the session, and Status
+    // is then a retry until it settles. An answered Status, until its
+    // connection has closed, cuts every connection of the session.
+    let _ticks = owned.actor.hold_direct_ticks_for_test().await;
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        owned.actor.responses_closed_for_test(),
+    )
+    .await
+    .expect("every answered Status lets go of the session");
     // A file replaced under the session: its identity no longer matches.
     let path = owned.actor.source_path_for_test();
     let modified = std::fs::metadata(&path)

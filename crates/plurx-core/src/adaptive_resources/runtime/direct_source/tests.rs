@@ -444,7 +444,10 @@ fn restart_closes_only_positive_old_direct_domains_and_validates_close_history()
         }
         assert!(recovered.obligations.is_empty());
         assert_eq!(recovered.total, ResourceVector::default());
-        drop(journal);
+        // Join the journal worker: a plain drop leaves SQLite's last close
+        // racing the reopen below, which could then fail for that reason
+        // instead of the rewritten history.
+        journal.drain().expect("journal worker joined");
         let db =
             rusqlite::Connection::open(root.path().join("resource-custody/obligations.sqlite3"))
                 .unwrap();
@@ -472,14 +475,17 @@ fn restart_closes_only_positive_old_direct_domains_and_validates_close_history()
         drop(db);
         let mut next = super::super::daemon_owner("fixture-node".into(), "fixture-cluster".into());
         next.owner_id = Uuid::new_v4();
-        assert!(
-            crate::resource_custody::CustodyJournal::open(super::super::tests::options(
-                root.path(),
-                next,
-                InstallationContext::Existing,
-            ))
-            .is_err(),
-            "rewritten close history cannot become a valid empty reconstruction"
+        let error = crate::resource_custody::CustodyJournal::open(super::super::tests::options(
+            root.path(),
+            next,
+            InstallationContext::Existing,
+        ))
+        .err()
+        .expect("rewritten close history cannot become a valid empty reconstruction");
+        assert_eq!(
+            error.kind,
+            crate::resource_custody::ErrorKind::UnreadableAuthority,
+            "the rewritten history itself is refused: {error:?}"
         );
     }
 }
@@ -823,6 +829,59 @@ async fn last_shared_domain_restores_original_selector_after_busy_finalization()
         .finish_retirement(deadline())
         .await
         .expect("known retirement remains idempotent");
+}
+
+/// A source that arrives while the last one is still settling the shared
+/// domain is told so, reserves nothing, and opens once the domain has gone.
+#[tokio::test]
+async fn a_source_arriving_while_the_domain_closes_waits_and_then_opens() {
+    let root = crate::test_tempdir().expect("actual isolated journal");
+    let path = root.path().join("closing-domain.bin");
+    std::fs::write(&path, b"original").unwrap();
+    let runtime = actual_runtime(root.path());
+    let (owner, app) = runtime
+        .prepare_direct_source(local_request(path.clone(), 31, 1), deadline())
+        .unwrap();
+    owner.open(deadline()).await.unwrap();
+    // This alias holds the domain in its closing state for as long as we like.
+    let busy = owner.preparation.clone();
+    let mut ticket = owner.prepare_retirement(deadline()).await.unwrap();
+    drop(owner);
+    drop(app);
+    assert!(ticket.finish_retirement(deadline()).await.is_err());
+
+    let refused = runtime
+        .prepare_direct_source(local_request(path.clone(), 32, 1), deadline())
+        .err()
+        .expect("a closing domain takes no new source");
+    assert!(refused.read_domain_closing());
+    assert!(refused.definitely_before_reservation());
+    assert_eq!(
+        runtime.accounting().unwrap().used,
+        ResourceVector::default()
+    );
+    assert!(runtime
+        .direct_read_domain_open(Instant::now() + Duration::from_millis(50))
+        .await
+        .expect_err("the wait ends at its deadline")
+        .read_domain_closing());
+
+    let waiting = tokio::spawn({
+        let runtime = Arc::clone(&runtime);
+        async move { runtime.direct_read_domain_open(deadline()).await }
+    });
+    tokio::task::yield_now().await;
+    assert!(!waiting.is_finished());
+    drop(busy);
+    ticket.finish_retirement(deadline()).await.unwrap();
+    waiting
+        .await
+        .unwrap()
+        .expect("woken when the domain leaves");
+    let (next, _next_app) = runtime
+        .prepare_direct_source(local_request(path, 32, 1), deadline())
+        .expect("the next source opens a new domain");
+    next.open(deadline()).await.unwrap();
 }
 
 #[tokio::test]

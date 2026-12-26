@@ -109,7 +109,7 @@ pub(crate) fn analysis_source_capacity_terms(
     now: &str,
     node: &str,
     exclude_self: bool,
-) -> [(&'static str, String); 3] {
+) -> [(&'static str, String); 4] {
     let own = if exclude_self {
         " AND NOT (held.owner_kind='analysis' AND held.work_id=analysis_requests.request_id)"
     } else {
@@ -139,6 +139,27 @@ pub(crate) fn analysis_source_capacity_terms(
                 super::source_leases::maintenance_reader_except(key, node, now, own)
             ),
         ),
+        // Another group of background work is due the reader. Decided once,
+        // at the claim: a read that has started is not taken back.
+        (
+            "background_reader_turn",
+            if exclude_self {
+                "0".to_owned()
+            } else {
+                format!(
+                    r#"(NOT EXISTS (SELECT 1 FROM background_job_waiters viewer
+              WHERE viewer.request_scope = 'playback-analysis'
+                AND viewer.job_id = analysis_requests.request_id
+                AND viewer.state = 'pending' AND viewer.deadline_ms > {now})
+          AND {})"#,
+                    super::reader_turns::other_groups_turn(
+                        key,
+                        super::reader_turns::ANALYSIS_GROUP,
+                        now
+                    )
+                )
+            },
+        ),
     ]
 }
 
@@ -146,14 +167,15 @@ pub(crate) fn analysis_source_capacity_terms(
 /// on `node`. Both Store backends place it in candidate selection and the
 /// fenced claim mutation.
 pub(crate) fn analysis_source_capacity_clause(now: &str, node: &str) -> String {
-    let [foreground, readers, background] =
+    let [foreground, readers, background, turn] =
         analysis_source_capacity_terms(now, node, false).map(|(_, term)| term);
     format!(
         "NOT EXISTS (SELECT 1 FROM analysis_required_resources required
       WHERE required.request_id = analysis_requests.request_id AND (
         {foreground}
         OR {readers}
-        OR {background}))"
+        OR {background}
+        OR {turn}))"
     )
 }
 
@@ -2068,6 +2090,10 @@ pub enum AnalysisHistoryFilter {
     Attention,
     Ready,
     Expected,
+    /// The failed requests the job overview counts under its request-only
+    /// causes: failures that never had a job, that running again could
+    /// help, and that no later request for the same work superseded.
+    Counted,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2315,11 +2341,37 @@ fn fragment_request_unclaimable_sql(row: &str, engine_gone: &str) -> String {
 const SUPERSEDED_ANALYSIS_CODES_SQL: &str =
     "'pipeline_superseded', 'source_superseded', 'source_changed', 'source_deleted'";
 
+/// Terminal codes that are a verdict about the file itself: the work ran and
+/// this revision of the source cannot be done (the indexer's
+/// `IndexRefusal::Unsupported`). Running the request again gives the same
+/// answer; a changed file is another source revision and is requested anew.
+/// The history shows these as their own `unsupported` disposition.
+///
+/// Only an index build's request carries that verdict. A copy coordinator
+/// (its pipeline version is not an engine digest) reads no file and no step
+/// of it ends this way, so the code on one is not a verdict and does not
+/// retire it: [`analysis_file_verdict_sql`].
+const FILE_VERDICT_ANALYSIS_CODES_SQL: &str = "'unsupported'";
+
+/// A terminal request, over the `analysis_requests` row aliased `row`, whose
+/// last error is a verdict about the file: the code on anything but a copy
+/// coordinator.
+fn analysis_file_verdict_sql(row: &str) -> String {
+    let coordinator = super::analysis_coordination::PIPELINE_PREFIX;
+    format!(
+        "(COALESCE({row}.last_error_code, '') IN ({FILE_VERDICT_ANALYSIS_CODES_SQL}) \
+          AND NOT ({row}.component = 'fragment_index' \
+            AND {row}.pipeline_version GLOB '{coordinator}*'))"
+    )
+}
+
 /// Whether running a failed (or cancelled) analysis request again could
 /// succeed, over the `analysis_requests` row aliased `row`. It cannot when
-/// its last error is a supersession, when its engine is retired, when its
-/// target is fenced as removed, or when the catalog no longer holds the source
-/// revision it names. The one rule for what Needs attention counts, what a
+/// its last error is a supersession or a verdict about the file
+/// ([`analysis_file_verdict_sql`]), when its engine is retired, when its
+/// target is fenced as removed, when it is a copy coordinator with nothing
+/// left to run ([`copy_coordinator_settled_sql`]), or when the catalog no
+/// longer holds the source revision it names. The one rule for what Needs attention counts, what a
 /// retry or reopen offers and creates, and what the history calls `expected`.
 ///
 /// Absence of evidence retires nothing: an engine is retired only when the
@@ -2342,12 +2394,161 @@ pub(crate) fn analysis_failure_actionable_sql(row: &str, live: &str) -> String {
                 WHERE runner.value = {row}.pipeline_version)"
         ),
     );
+    let settled = copy_coordinator_settled_sql(row);
+    let verdict = analysis_file_verdict_sql(row);
     format!(
         "(COALESCE({row}.last_error_code, '') NOT IN ({SUPERSEDED_ANALYSIS_CODES_SQL}) \
+          AND NOT {verdict} \
           AND NOT {unclaimable} \
+          AND NOT {settled} \
           AND EXISTS (SELECT 1 FROM files source WHERE source.id = {row}.file_id \
             AND source.size = {row}.source_size AND source.mtime = {row}.source_mtime))"
     )
+}
+
+/// A copy coordinator's request, over the `analysis_requests` row aliased
+/// `row`, that leaves nothing to run again. Either its generation is already
+/// free or held elsewhere (it was retired as stranded, which enqueue replaces
+/// when the source is next asked for, or it joined another coordinator for
+/// the same source), or the copy index it was to build is the one readers
+/// are served.
+///
+/// Served means the head of the request's own source (matched through its
+/// role row on file revision, origin node, object version, contract and
+/// video identity) is readable as `CopyIndexV3Variant::readable` defines it
+/// (healthy, published at its desired generation, its artifact row present)
+/// and was published at the generation this request coordinates. Only the
+/// guarded publication sets `published_generation`, and only to the
+/// generation of the coordinator it ran under, so the equality says that
+/// this very work was published. A request for any other generation is not
+/// served by the head: in particular the repair generation adopted against a
+/// contradicted healthy head, whose coordinator failed before it could
+/// quarantine that head, stays a failure a retry can help. A generation is
+/// derived from the head's source key, which covers the catalogue namespace
+/// the role row does not record. A request without a role row is not known
+/// to be served.
+fn copy_coordinator_settled_sql(row: &str) -> String {
+    let coordinator = super::analysis_coordination::PIPELINE_PREFIX;
+    let stranded = super::analysis_coordination::STRANDED_CODE;
+    format!(
+        "({row}.component = 'fragment_index' \
+          AND {row}.pipeline_version GLOB '{coordinator}*' \
+          AND (COALESCE({row}.last_error_code, '') IN ('{stranded}', 'coordination_joined') \
+            OR EXISTS (SELECT 1 FROM analysis_coordination_roles role \
+              JOIN copy_index_v3_heads head ON head.file_id = role.file_id \
+                AND head.origin_node_id = role.origin_node_id \
+                AND head.object_version = role.object_version \
+                AND head.source_size = role.source_size \
+                AND head.source_mtime = role.source_mtime \
+                AND head.raw_video_identity = role.video_identity \
+                AND head.contract_version = role.contract_version \
+              JOIN copy_index_v3_artifacts artifact \
+                ON artifact.contract_key = head.contract_key \
+                AND artifact.blob_sha256 = head.blob_sha256 \
+              WHERE role.request_id = {row}.request_id \
+                AND head.state = 'healthy' \
+                AND head.published_generation = head.desired_generation \
+                AND head.published_generation = role.requested_generation)))"
+    )
+}
+
+/// Part of the bulk reopen's rule for what already stands for a terminal
+/// request (`successor` for `terminal`, both `analysis_requests` rows of one
+/// source): a ready copy coordinator of another generation, made before
+/// `terminal` ended, does not. It published the index that a later
+/// generation was then asked to repair, so it says nothing about that
+/// repair's failure, which [`copy_coordinator_settled_sql`] keeps
+/// actionable.
+pub(crate) fn reopen_successor_stands_sql() -> String {
+    let coordinator = super::analysis_coordination::PIPELINE_PREFIX;
+    format!(
+        "NOT (terminal.pipeline_version GLOB '{coordinator}*' \
+          AND successor.state = 'ready' \
+          AND successor.requested_generation <> terminal.requested_generation \
+          AND successor.created_at_ms < terminal.updated_at_ms)"
+    )
+}
+
+/// What an administrator's retry does to a terminal copy coordinator, as the
+/// three statements of one transaction, in order. Each binds the clock, the
+/// request id and the live engine targets as `$1`, `$2`, `$3`; the last one
+/// changes one row exactly when the request was released.
+///
+/// A coordinator is worked only by the copy-analysis worker of its origin
+/// node, through the coordination claim, for a source that worker has been
+/// asked for; a copy of its row under a new generation has no role and no
+/// claim accepts it. So the retry releases the generation instead: the row
+/// ends as `cancelled` with [`STRANDED_CODE`], which enqueue does not count
+/// against the generation, and the worker makes a new coordinator the next
+/// time the source is asked for.
+///
+/// Enqueue hands the largest attempt count of a generation's stranded
+/// requests on to that coordinator, so the first statement clears those of
+/// the source's earlier ones and the release itself leaves none: the new
+/// coordinator starts with a full attempt budget. The second statement
+/// releases the source's other failed coordinators that a retry could help
+/// with it. They are the same work under other generations, and a failure
+/// that this one had replaced in Needs attention would otherwise take its
+/// place there.
+///
+/// Nothing is touched unless the request is a terminal coordinator that
+/// running again could help ([`analysis_failure_actionable_sql`]: not already
+/// stranded or joined to another coordinator, not already served, its source
+/// still in the catalog), and no request whose role still names a physical
+/// custody is released. A release advances the fence, as every other
+/// retirement of a coordinator does, so no earlier claim on the row holds.
+///
+/// [`STRANDED_CODE`]: super::analysis_coordination::STRANDED_CODE
+pub(crate) fn release_terminal_coordinator_sql() -> [String; 3] {
+    let coordinator = super::analysis_coordination::PIPELINE_PREFIX;
+    let stranded = super::analysis_coordination::STRANDED_CODE;
+    let releasable = |row: &str| {
+        let actionable = analysis_failure_actionable_sql(row, "$3");
+        format!(
+            "{row}.request_id = $2 AND {row}.state IN ('failed', 'cancelled') \
+              AND {row}.component = 'fragment_index' \
+              AND {row}.pipeline_version GLOB '{coordinator}*' \
+              AND NOT EXISTS (SELECT 1 FROM analysis_coordination_roles role \
+                WHERE role.request_id = {row}.request_id \
+                  AND role.active_custody_id IS NOT NULL) \
+              AND {actionable}"
+        )
+    };
+    // The named request, still as it was: the statements that use this run
+    // before the one that releases it, and change no row it reads.
+    let same_source = format!(
+        "EXISTS (SELECT 1 FROM analysis_requests original WHERE {} \
+          AND original.request_id <> analysis_requests.request_id \
+          AND original.file_id = analysis_requests.file_id \
+          AND original.source_size = analysis_requests.source_size \
+          AND original.source_mtime = analysis_requests.source_mtime \
+          AND original.component = analysis_requests.component \
+          AND original.pipeline_version = analysis_requests.pipeline_version \
+          AND original.video_identity = analysis_requests.video_identity \
+          AND original.target_node_id = analysis_requests.target_node_id)",
+        releasable("original")
+    );
+    let release = format!(
+        "UPDATE analysis_requests SET state = 'cancelled', fence = fence + 1, \
+            cancel_requested = 1, last_error_code = '{stranded}', attempts = 0, \
+            updated_at_ms = $1"
+    );
+    [
+        format!(
+            "UPDATE analysis_requests SET attempts = 0 \
+              WHERE $1 >= 0 AND state = 'cancelled' AND last_error_code = '{stranded}' \
+                AND attempts <> 0 AND {same_source}"
+        ),
+        format!(
+            "{release} WHERE state = 'failed' \
+                AND NOT EXISTS (SELECT 1 FROM analysis_coordination_roles role \
+                  WHERE role.request_id = analysis_requests.request_id \
+                    AND role.active_custody_id IS NOT NULL) \
+                AND {same_source} AND {}",
+            analysis_failure_actionable_sql("analysis_requests", "$3")
+        ),
+        format!("{release} WHERE {}", releasable("analysis_requests")),
+    ]
 }
 
 /// [`LiveAnalysisEngines`]'s stranded rule over an unqualified
@@ -3003,6 +3204,13 @@ pub trait ClusterFragmentIndexStore: Send + Sync + 'static {
     /// the deterministic terminal identity remains as a discovery tombstone.
     /// `None`, creating nothing, for a request that could only fail the same
     /// way again ([`analysis_failure_actionable_sql`]).
+    ///
+    /// A copy coordinator is not copied: no claim accepts a coordinator
+    /// without its role. Its generation is released instead
+    /// ([`release_terminal_coordinator_sql`]) and the request itself is
+    /// returned, now `cancelled` as `coordination_stranded` with no attempts,
+    /// so the origin node's worker coordinates the source afresh the next
+    /// time it is asked for.
     async fn retry_analysis_request_admin(
         &self,
         request_id: &str,

@@ -21,6 +21,45 @@ mod tests {
         used_credited: Duration,
         used_charged: Duration,
     }
+    /// The child's active allowance, and a hold no allowance could outlive.
+    #[cfg(target_os = "linux")]
+    const ACTIVE_BUDGET: Duration = Duration::from_millis(1200);
+    #[cfg(target_os = "linux")]
+    const HOLD: Duration = Duration::from_secs(2);
+
+    /// Wait for a fact about the real child. While this blocking task runs,
+    /// Tokio does not auto-advance the paused clock, so however long the
+    /// machine takes costs the child no active budget.
+    #[cfg(target_os = "linux")]
+    async fn observe_child<T: Send + 'static>(
+        what: &'static str,
+        mut observed: impl FnMut() -> Option<T> + Send + 'static,
+    ) -> T {
+        tokio::task::spawn_blocking(move || {
+            // Bounds a hang only: the job's own lease is 30 s of wall time.
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                if let Some(value) = observed() {
+                    return value;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "never observed {what}"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        })
+        .await
+        .expect("child observation")
+    }
+
+    /// Drive the real pause owner and a real child on a paused Tokio clock.
+    ///
+    /// The clock advances only when the runtime is idle with no blocking work,
+    /// so Store calls and `/proc` scans are free however loaded the machine
+    /// is. The kernel starting, stopping and killing the child is invisible to
+    /// Tokio, so `observe_child` holds the clock across each. The hold ends when
+    /// enough credit has been observed, not when a wall-clock receipt expires.
     #[cfg(target_os = "linux")]
     async fn quota_held_scanner(retain_read_activity: bool) -> (Duration, QuotaChildTiming) {
         use plurx_core::{
@@ -45,6 +84,8 @@ mod tests {
         );
         let cancel = CancellationToken::new();
         let shutdown = CancellationToken::new();
+        let pid_file = directory.path().join("child.pid");
+        tokio::time::pause();
         let started = tokio::time::Instant::now();
         let child_finished = Arc::new(Mutex::new(None));
         let finished = Arc::clone(&child_finished);
@@ -79,8 +120,13 @@ mod tests {
                         let credited_before = control.paused_duration();
                         let result = bounded::output(
                             "/bin/sh",
-                            &["-c", "exec sleep 60"],
-                            Duration::from_millis(1200),
+                            &[
+                                "-c",
+                                "echo $$ > \"$1\"; exec sleep 60",
+                                "quota-held-child",
+                                pid_file.to_str().expect("UTF-8 child pid path"),
+                            ],
+                            ACTIVE_BUDGET,
                             1024,
                             plurx_core::process::ChildWork::background(
                                 "quota-held scanner regression",
@@ -99,11 +145,7 @@ mod tests {
                             "exact scoped child: {timeout:?}"
                         );
                         assert!(timeout.process_id > 0, "{timeout:?}");
-                        assert_eq!(
-                            timeout.active_budget,
-                            Duration::from_millis(1200),
-                            "{timeout:?}"
-                        );
+                        assert_eq!(timeout.active_budget, ACTIVE_BUDGET, "{timeout:?}");
                         *finished.lock().expect("lock child completion timestamp") =
                             Some(QuotaChildTiming {
                                 completed: started.elapsed(),
@@ -121,14 +163,15 @@ mod tests {
                     let allowance = async {
                         // Start the finite hold with the read, after fragment
                         // admission and the initial source-authority check.
-                        // Their latency must not consume this test receipt.
+                        // `release` ends the hold; this receipt's wall-clock
+                        // expiry is out of reach.
                         budget
                             .install_test_service_grant_with(|| {
                                 let now = crate::clock::clock_ms();
                                 BackgroundSourceServiceGrant {
                                     receipt_id: uuid::Uuid::new_v4().to_string(),
                                     epoch_id: now / 5000,
-                                    expires_at_ms: now + 3000,
+                                    expires_at_ms: now + 3_600_000,
                                     byte_allowance: Some(0),
                                     resource_keys: vec!["source_io".into()],
                                 }
@@ -136,7 +179,44 @@ mod tests {
                             .await;
                         budget.allowance(1).await
                     };
-                    let (child, allowance) = tokio::join!(child, allowance);
+                    let release = async {
+                        let expired = || !control.test_child_active_timeouts().is_empty();
+                        let pid_path = pid_file.clone();
+                        let pid = observe_child("the child's pid", move || {
+                            let text = std::fs::read_to_string(&pid_path).ok()?;
+                            text.strip_suffix('\n')?.parse::<u32>().ok()
+                        })
+                        .await;
+                        while control.observation().phase == bounded::SourcePausePhase::Running
+                            && !expired()
+                        {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        assert_ne!(
+                            control.observation().phase,
+                            bounded::SourcePausePhase::Running,
+                            "the owner never asked the paced child to stop"
+                        );
+                        observe_child("the child stopped", move || {
+                            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+                            let (_, state) = stat.rsplit_once(") ")?;
+                            state.starts_with('T').then_some(())
+                        })
+                        .await;
+                        while control.paused_duration() < HOLD && !expired() {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        budget.invalidate_grant();
+                        while !expired() {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        observe_child("the child reaped", move || {
+                            let gone = !std::path::Path::new(&format!("/proc/{pid}")).exists();
+                            gone.then_some(())
+                        })
+                        .await;
+                    };
+                    let (child, allowance, ()) = tokio::join!(child, allowance, release);
                     drop(activity);
                     allowance.expect("source allowance resolves after the quota hold");
                     child
@@ -171,8 +251,8 @@ mod tests {
                 first.quota_waiters
             );
             assert!(
-                !child_finished.active_credited.is_zero(),
-                "no confirmed finite hold: {child_finished:?}; ACKs={acks:?}"
+                child_finished.active_credited >= HOLD,
+                "no confirmed finite hold past the active budget: {child_finished:?}; ACKs={acks:?}"
             );
         } else {
             assert_eq!(
@@ -190,7 +270,7 @@ mod tests {
     async fn finite_quota_held_scanner_preserves_active_budget_after_verified_stop() {
         let (elapsed, child_finished) = quota_held_scanner(false).await;
         assert!(
-            child_finished.active_charged >= Duration::from_millis(1200),
+            child_finished.active_charged >= ACTIVE_BUDGET,
             "actual run_group timeout must retain 1200ms charged active allowance before kill/reap: total={elapsed:?}, child={child_finished:?}"
         );
         assert_eq!(
@@ -229,6 +309,40 @@ mod tests {
             child_finished.completed < Duration::from_millis(2400),
             "a live daemon read is not aggregate source quiescence: {child_finished:?}"
         );
+    }
+
+    /// The held-scanner tests end their hold themselves; a real receipt ends by
+    /// expiring, and its waiter must then claim the next one.
+    #[tokio::test]
+    async fn an_exhausted_receipt_releases_its_waiter_when_it_expires() {
+        let (_store, _job, active) = crate::background_jobs::tests::active().await;
+        let budget = active.fence().source_budget();
+        let expires_at_ms = std::sync::atomic::AtomicI64::new(0);
+        budget
+            .install_test_service_grant_with(|| {
+                let now = crate::clock::clock_ms();
+                expires_at_ms.store(now + 300, std::sync::atomic::Ordering::Relaxed);
+                BackgroundSourceServiceGrant {
+                    receipt_id: uuid::Uuid::new_v4().to_string(),
+                    epoch_id: now / 5000,
+                    expires_at_ms: now + 300,
+                    byte_allowance: Some(0),
+                    resource_keys: vec!["source_io".into()],
+                }
+            })
+            .await;
+        // Bounds a hang only: the job's own lease is 30 s of wall time.
+        let granted = tokio::time::timeout(Duration::from_secs(30), budget.allowance(1))
+            .await
+            .expect("an expired receipt must release its waiter")
+            .expect("the next receipt grants the byte");
+        assert_eq!(granted, 1);
+        assert!(
+            crate::clock::clock_ms() >= expires_at_ms.load(std::sync::atomic::Ordering::Relaxed),
+            "an exhausted receipt served a byte before it expired"
+        );
+        assert_eq!(budget.pacing_waiters(), 0);
+        active.finish().await;
     }
 
     #[tokio::test]

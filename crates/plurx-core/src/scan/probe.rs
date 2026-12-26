@@ -397,12 +397,14 @@ async fn probe_with_input(
             },
         })?;
 
+        // The stream read and the frame read classify an exit the same way:
+        // only ffprobe's own refusal is a verdict on the file.
         if !output.status.success() {
-            return Err(ProbeError::Failed {
-                path: path_display,
-                code: output.status.code(),
-                reason: probe_failure_reason(&output.stderr),
-            });
+            return Err(probe_exit_failure(
+                path,
+                output.status.code(),
+                &output.stderr,
+            ));
         }
         output.stdout
     };
@@ -851,7 +853,7 @@ async fn probe_first_frame(
     .await
     .map_err(|error| frame_read_io_failure(path, &error))?;
     if !output.status.success() {
-        return Err(frame_read_exit_failure(
+        return Err(probe_exit_failure(
             path,
             output.status.code(),
             &output.stderr,
@@ -875,13 +877,14 @@ fn frame_read_io_failure(path: &Path, error: &std::io::Error) -> ProbeError {
     }
 }
 
-/// A non-zero exit. 126 and 127 are the exec convention for "found but not
+/// A non-zero exit of ffprobe, for the stream read and the frame read alike.
+/// 126 and 127 are the exec convention for "found but not
 /// executable" and "not found" — what a wrapper or launcher in front of
 /// ffprobe reports when ffprobe itself never ran — so they are `Spawn`, the
 /// missing-binary root cause. No exit code means a signal ended the child
 /// (the OOM killer, an operator), which is `Transient`. Any other code is
 /// ffprobe's refusal of this input: `Failed`.
-fn frame_read_exit_failure(path: &Path, code: Option<i32>, stderr: &[u8]) -> ProbeError {
+fn probe_exit_failure(path: &Path, code: Option<i32>, stderr: &[u8]) -> ProbeError {
     let reason = probe_failure_reason(stderr);
     match code {
         Some(code @ (126 | 127)) => ProbeError::Spawn(format!(
@@ -2408,18 +2411,52 @@ pub(crate) mod tests {
         assert_eq!(observed.hdr_format.as_deref(), Some("HDR10+"));
     }
 
+    /// The stream read goes through the same classification, so a probe job
+    /// ends `probe_refused` only on ffprobe's own answer about the file.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stream_probe_that_never_ran_or_was_killed_is_no_file_verdict() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().expect("tempdir");
+        let media = directory.path().join("title.mkv");
+        std::fs::write(&media, b"bytes").expect("media");
+        for (script, verdict) in [
+            ("exit 127", false),
+            ("exit 126", false),
+            ("kill -KILL $$", false),
+            ("echo 'Invalid data found' >&2; exit 1", true),
+        ] {
+            let program = directory.path().join("ffprobe");
+            std::fs::write(&program, format!("#!/bin/sh\n{script}\n")).expect("script");
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+                .expect("mode");
+            let mut command = tokio::process::Command::new(&program);
+            let output = crate::process::bounded::output_command_captured(
+                &mut command,
+                std::time::Duration::from_secs(20),
+                SCAN_PROBE_MAX_BYTES,
+                crate::process::ChildWork::background("probe exit test"),
+            )
+            .await
+            .expect("ran");
+            assert!(!output.status.success(), "{script}");
+            let error = probe_exit_failure(&media, output.status.code(), &output.stderr);
+            assert_eq!(error.is_file_verdict(), verdict, "{script}: {error}");
+        }
+    }
+
     #[test]
     fn a_frame_read_failure_is_a_file_verdict_only_when_ffprobe_ran() {
         let path = Path::new("/media/title.mkv");
-        let refused = frame_read_exit_failure(path, Some(1), b"Invalid data found");
+        let refused = probe_exit_failure(path, Some(1), b"Invalid data found");
         assert!(matches!(refused, ProbeError::Failed { code: Some(1), .. }));
         assert!(refused.is_file_verdict());
         for code in [126, 127] {
-            let unrunnable = frame_read_exit_failure(path, Some(code), b"");
+            let unrunnable = probe_exit_failure(path, Some(code), b"");
             assert!(matches!(unrunnable, ProbeError::Spawn(_)), "exit {code}");
             assert!(!unrunnable.is_file_verdict());
         }
-        let killed = frame_read_exit_failure(path, None, b"");
+        let killed = probe_exit_failure(path, None, b"");
         assert!(matches!(killed, ProbeError::Transient { .. }));
         assert!(!killed.is_file_verdict());
 

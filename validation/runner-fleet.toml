@@ -15,8 +15,8 @@
 # 2026-09-02 that lane took 45 attempts, started 15, and had 27 cancelled while
 # still queued, with waits reaching 234 minutes. Separately,
 # `.forgejo/workflows/store-shards.yml` pinned a shard to `ci-store-shard-1`, a
-# label no runner has ever carried; flipping `CI_EXECUTION_MODE` to
-# `accelerated` would have parked every pull request behind a job that can
+# label no runner has ever carried; making the shards required then
+# would have parked every pull request behind a job that can
 # never be scheduled. Neither is a syntax error, neither fails fast, and
 # neither was visible to any check.
 #
@@ -307,8 +307,8 @@ labels = ["ci-nonvoter-heavy-amd64", "ci-nonvoter-compile-amd64", "ci-nonvoter-s
 # - `ci-nonvoter-release-amd64` admits the named independent nonvoters with
 #   verified runner and BuildKit resource containment. Each host may carry
 #   one release worker. Publishers on the general pools
-#   (`publish-qualified-main.yml`, `ci-image.yml`, `rust-gate-image.yml`,
-#   `cinema-main-publish.yml`) are not pinned yet; that is a follow-up.
+#   (`publish-qualified-main.yml`, `ci-image.yml`, `rust-gate-image.yml`)
+#   are not pinned yet; that is a follow-up.
 # - `ci-nonvoter-heavy-amd64` is the multi-host heavy *test* pool: host-mode
 #   jobs, the browser job `vod_web` and the other heavy test lanes. Any
 #   qualified carrier gives them the same reproducible box, so a held

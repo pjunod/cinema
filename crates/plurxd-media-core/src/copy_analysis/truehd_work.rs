@@ -28,6 +28,9 @@ use sha2::{Digest, Sha256};
 use std::{io, path::Path, sync::Arc, time::Duration};
 
 const KIND: JobKind = JobKind::SplitTrueHdPrepare;
+/// How often a check that queues for its node's slot renews its want.
+const ASK_AGAIN: Duration =
+    Duration::from_millis(plurx_core::store::reader_turns::WANT_REFRESH_MS as u64);
 const PROOF_ALLOWANCE: u64 = 8 * 1024 * 1024;
 
 /// A viewer may adopt a ready exact proof. A cold newly issued layout can
@@ -177,6 +180,42 @@ fn usable_receipt(receipt: Option<String>, key: &str, issued: Option<&str>) -> O
     })
 }
 
+/// The listing leaves out checks no reader is free for, so without this the
+/// other work on a full disk would never know that one waits. Ask on each
+/// such disk for one check this node may run, and say whether any waits.
+///
+/// A check belongs to one node, so it asks also while that node is busy: the
+/// work in its way may be what holds the reader. It asks only while the
+/// reader is taken, so a node that then cannot use it holds it for at most
+/// one want.
+pub(crate) async fn want_soundtrack_reader(
+    store: &dyn Store,
+    authority: &dyn ClusterJobAuthority,
+    node: &str,
+) -> Result<bool, StoreError> {
+    let mut asked = std::collections::BTreeMap::new();
+    for kind in [KIND, JobKind::AudioPacketPrepare] {
+        if !authority.may_execute_job(kind).await {
+            continue;
+        }
+        for wait in store
+            .jobs_waiting_for_reader(kind, node, crate::clock::clock_ms())
+            .await?
+        {
+            if wait.job.supported_payload().is_ok() {
+                asked.entry(wait.key).or_insert(wait.job.id);
+            }
+        }
+    }
+    let jobs = asked
+        .into_values()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    crate::background_jobs::want_reader(store, node, &jobs).await;
+    Ok(!jobs.is_empty())
+}
+
 pub async fn work_one(
     store: Arc<dyn Store>,
     authority: Arc<dyn ClusterJobAuthority>,
@@ -196,14 +235,36 @@ pub async fn work_one(
             admissible_only: true,
         })
     };
-    if candidates().await?.jobs.is_empty() {
+    let none_ready = candidates().await?.jobs.is_empty();
+    let waits = want_soundtrack_reader(store.as_ref(), authority.as_ref(), node).await?;
+    // With the slot free there is nothing to queue for until the reader is.
+    if none_ready && (!waits || transcode.soundtrack_may_start()) {
         return Ok(());
     }
-    let Some(admission) = transcode.admit_split_truehd().await else {
+    // This node's slot and the reader may be held by the same job. Queue for
+    // the slot and keep asking, so that its end hands both to the check.
+    let admission = {
+        let mut admission = std::pin::pin!(transcode.admit_split_truehd());
+        loop {
+            tokio::select! {
+                biased;
+                admission = &mut admission => break admission,
+                () = tokio::time::sleep(ASK_AGAIN) => {
+                    want_soundtrack_reader(store.as_ref(), authority.as_ref(), node).await?;
+                }
+            }
+        }
+    };
+    let Some(admission) = admission else {
         return Ok(());
     };
     // The turn can take hours to come; claim what is waiting now.
     let candidates = candidates().await?;
+    if candidates.jobs.is_empty() {
+        // The reader went to other work meanwhile.
+        want_soundtrack_reader(store.as_ref(), authority.as_ref(), node).await?;
+        return Ok(());
+    }
     static BOOT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let boot = BOOT.get_or_init(|| uuid::Uuid::new_v4().to_string());
     for candidate in candidates.jobs {

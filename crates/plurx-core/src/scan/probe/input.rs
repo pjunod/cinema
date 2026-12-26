@@ -41,9 +41,12 @@ impl ProbeInput {
             Some(cleanup) => cleanup.await,
             None => Ok(()),
         };
-        match result {
-            Ok(value) => settled.map(|()| value),
-            Err(error) => Err(error),
+        match (result, settled) {
+            (Ok(value), settled) => settled.map(|()| value),
+            // A refusal is a verdict on the file only when the reads behind it
+            // settled soundly. When they did not, that is what happened.
+            (Err(error), Err(unsettled)) if error.is_file_verdict() => Err(unsettled),
+            (Err(error), _) => Err(error),
         }
     }
 }

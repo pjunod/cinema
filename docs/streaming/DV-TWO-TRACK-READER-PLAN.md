@@ -7,7 +7,10 @@ enhancement track needs stream association before route selection and a
 two-track reader before composition. This plan covers backlog P57 and
 E-F50C4EBE88 AC-3.
 
-**Status:** open (2026-12-21). Built for playback, not yet seen in a player. A film
+**Status:** open (2026-12-26). In production; the one two-track film in the library
+starts as Dolby Vision 8.1 from zero and part-way
+([results](#the-film-in-production)). Starts from a copy index and playback on a
+physical device are not checked yet. A film
 whose layers are in two tracks scans as Dolby Vision and plays through the
 same converting copy and FEL renderer as a single-track Profile 7 film. The
 [offline reader](../../tools/dv_processing/diagnostics/two_track_reader/README.md)
@@ -88,7 +91,10 @@ Dolby Vision records are described in
   other Profile 7 copy.
 - **Seeks.** FFmpeg's MP4 demuxer moves the enhancement track to the keyframe
   before the one the picture starts at. The reader drops that lead-in and gives
-  every track the times it has without the enhancement track.
+  every track the times it has without the enhancement track. In other
+  containers a seek can land between two enhancement keyframes. The copy keeps
+  the packets before the next one (`-copyinkf`), because an RPU needs no
+  keyframe, and the reader drops any that come before the picture.
 - **FEL rendering** (`--enhancement-track`, `layer_join.h`). The helper reads
   both tracks through one demuxer and joins their access units by time before
   the split it has always used.
@@ -100,6 +106,8 @@ Limits:
   the first video track.
 - Starting part-way into a two-track film uses the ordinary converting copy.
   The immediate FEL start is only offered from the beginning.
+- A seek in a transport stream whose layers have keyframes at different times
+  can still lose the first picture's RPU, and the copy then ends.
 - Transport streams convert, but the helper's FFmpeg has no transport stream
   demuxer, so they get no FEL rendering.
 - Permanent disk conversion, generated HDR10+ and the FEL refit read both
@@ -115,6 +123,25 @@ Limits:
 | FEL renderer at four places, against the same pictures joined into one track by `dovi_tool` and `mkvmerge` | 192 of 192 pictures identical. All 192 differ from the base-only render. |
 | Converting copy from 25 seek points in a 24-second excerpt, with copied and with encoded audio | Fragments, times and audio equal the same copy without the enhancement track. |
 | Measured range copy from the same 25 points | Rows, clocks and durations equal it too, and the measured and served pictures agree in size. |
+
+### The film in production
+
+*13 Hours* on the deployed build `b42c66ad66`, 2026-12-26, played through the API
+with the Apple TV capability document. The pictures were checked in the
+returned bytes, not on a device. The film had no copy index, so both starts
+used the rolling copy.
+
+| Check | Result |
+|---|---|
+| Start from 0 s | Dolby Vision 8.1 with E-AC-3. All 177 pictures checked carry Dolby Vision metadata. First segment after 35 s. |
+| Start from 3600 s | The same. All 215 pictures checked carry it. First segment after 38 s. |
+| FEL upgrade during play | Measured, then declined after 183 s of play: mean ΔE ITP 5.53 reconstructed against 3.79 without the enhancement layer, p99 18.74 against 19.34. A second node also holds a refusal. |
+
+The decline is the ordinary quality rule
+([FEL-P81-RECONSTRUCTION.md](FEL-P81-RECONSTRUCTION.md)): on the measuring
+server's encoder, the reconstruction's mean error is higher than with the
+enhancement layer dropped, although its p99 is slightly lower. The film keeps
+playing as Profile 8.1.
 
 ## Qualification
 
@@ -147,8 +174,8 @@ and the first video stream on the iPhone sample.
 
 The MP4 and TS fixtures establish that inspecting only the first video
 stream misses the Dolby Vision configuration in those files. The probes
-establish container metadata and stream layout. Real-media seek, pairing and
-playback evidence remain open, as do separate-track Matroska and SDR-base
+establish container metadata and stream layout. Real-media evidence for the layouts
+probed here remains open, as do separate-track Matroska and SDR-base
 source probes.
 
 ### The reader on the public samples

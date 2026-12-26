@@ -221,6 +221,10 @@ it queues names no recipe; the node measures the one it runs when it claims
 the reopen, so a deploy in between cannot end it without a verdict. A title
 has one job at a time, so when an M7 reopen already holds it, the node
 measures its verdict under that job and hands the job back to the queue for
-M7. On the
+M7. The hand-back is `title_qualification_continuation` only when the turn
+stored its verdict or found nothing due; a measurement still owed, an
+interruption and an error each hand back under their own code
+([JOB-SERVICE.md](../features/JOB-SERVICE.md), "A title scan handed back as a
+continuation"). On the
 first deploy every demand rebinds once to the new key, so titles published
 under the old key are rescanned.

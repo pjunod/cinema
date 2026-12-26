@@ -2369,6 +2369,37 @@ fn only_muxed_rolling_playback_leaves_the_rebased_timeline() {
     assert!(!shared.iter().any(|arg| arg == "-output_ts_offset"));
 }
 
+/// Eight seconds of B-frame film whose first picture comes `late_seconds` after
+/// its first sound.
+fn film_with_late_picture(dir: &std::path::Path, late_seconds: i32) -> MediaFile {
+    let path = dir.join(format!("late-{late_seconds}.mkv"));
+    crate::testfixtures::run(
+        std::process::Command::new(ffmpeg())
+            .args(["-hide_banner", "-v", "error", "-y"])
+            .args(["-itsoffset", &late_seconds.to_string()])
+            .args(["-f", "lavfi", "-i"])
+            .arg("testsrc2=size=192x108:rate=24:duration=8")
+            .args(["-f", "lavfi", "-i", "sine=sample_rate=48000:duration=11"])
+            .args(["-c:v", "libx264", "-preset", "ultrafast"])
+            .args(["-pix_fmt", "yuv420p", "-g", "36", "-keyint_min", "36"])
+            .args(["-sc_threshold", "0", "-bf", "2"])
+            .args(["-c:a", "eac3", "-b:a", "192k"])
+            .arg(&path),
+    );
+    let mut media = file(None);
+    media.path = path;
+    media.video_codec = Some("h264".into());
+    media.hdr = None;
+    media.audio_streams = vec![crate::domain::AudioStream {
+        index: 0,
+        codec: "eac3".into(),
+        channels: Some(1),
+        default: true,
+        ..Default::default()
+    }];
+    media
+}
+
 /// A copy from the start of the film, cut by the segmenter that serves it.
 ///
 /// The first picture is at film zero for native players, whether the film opens
@@ -2380,50 +2411,7 @@ fn a_copy_from_the_start_puts_the_first_picture_at_film_zero() {
     use crate::fmp4::{CutPolicy, FragmentReader, Segmenter, Unit};
     let dir = tempfile::tempdir().expect("work dir");
     for late_seconds in [0, 3] {
-        let src = dir.path().join(format!("late-{late_seconds}.mkv"));
-        crate::testfixtures::run(
-            std::process::Command::new(ffmpeg())
-                .args(["-hide_banner", "-v", "error", "-y"])
-                .args(["-itsoffset", &late_seconds.to_string()])
-                .args([
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    "testsrc2=size=192x108:rate=24:duration=8",
-                ])
-                .args(["-f", "lavfi", "-i", "sine=sample_rate=48000:duration=11"])
-                .args([
-                    "-c:v",
-                    "libx264",
-                    "-preset",
-                    "ultrafast",
-                    "-pix_fmt",
-                    "yuv420p",
-                ])
-                .args([
-                    "-g",
-                    "36",
-                    "-keyint_min",
-                    "36",
-                    "-sc_threshold",
-                    "0",
-                    "-bf",
-                    "2",
-                ])
-                .args(["-c:a", "eac3", "-b:a", "192k"])
-                .arg(&src),
-        );
-        let mut media = file(None);
-        media.path = src;
-        media.video_codec = Some("h264".into());
-        media.hdr = None;
-        media.audio_streams = vec![crate::domain::AudioStream {
-            index: 0,
-            codec: "eac3".into(),
-            channels: Some(1),
-            default: true,
-            ..Default::default()
-        }];
+        let mut media = film_with_late_picture(dir.path(), late_seconds);
         for (offset_ms, transcode_audio) in [(0, false), (0, true), (-2_500, false)] {
             let case = format!("late {late_seconds}, offset {offset_ms}, aac {transcode_audio}");
             media.audio_offset_ms = offset_ms;
@@ -2477,9 +2465,13 @@ fn a_copy_from_the_start_puts_the_first_picture_at_film_zero() {
                 "{case}: a hole follows the first sound: {:?}",
                 &sounds[..3]
             );
-            // Two B-frames decode two frames ahead; earlier sound may lead more.
+            // Two B-frames decode two frames ahead. Sound corrected to start
+            // earlier than that is not sent, but for a packet: all of it still
+            // plays in its place.
             let lead = f64::from(segmenter.picture_lead_ms().expect("lead")) / 1_000.0;
             let expected = (2.0 / 24.0_f64).max(zero - sounds[0]);
+            assert!(expected < 2.0 / 24.0 + 0.033, "{case}: {:?}", &sounds[..3]);
+            assert!(sounds[0] - zero < 0.001, "{case}: {:?}", &sounds[..3]);
             assert!(
                 (lead - expected).abs() <= 0.002,
                 "{case}: lead {lead}, expected {expected}"
@@ -2549,6 +2541,95 @@ fn the_hls_retry_puts_film_zero_in_its_fragments() {
         let shown = track.base_decode_time as f64 + track.runs[0].samples[0].cto as f64;
         assert!((shown / f64::from(video.timescale) - f64::from(zero)).abs() < 0.001);
     }
+}
+
+/// The retry has no segmenter to hold a late first picture or measure the lead,
+/// so its command holds the picture and its first segment tells the lead.
+#[test]
+fn the_hls_retry_holds_a_late_first_picture_and_its_lead_is_readable() {
+    let dir = tempfile::tempdir().expect("work dir");
+    for (late_seconds, offset_ms) in [(0, 0), (3, 0), (0, -2_500)] {
+        let mut media = film_with_late_picture(dir.path(), late_seconds);
+        media.audio_offset_ms = offset_ms;
+        let zero = rolling_copy_film_zero_seconds(&media, 0.0).expect("film zero");
+        let out = tempfile::tempdir().expect("output");
+        let mut args = hls_copy_args(
+            &media,
+            0.0,
+            None,
+            false,
+            Pacing::unpaced(),
+            false,
+            &out.path().to_string_lossy(),
+        );
+        place_hls_film_zero(&mut args, zero);
+        crate::testfixtures::run(std::process::Command::new(ffmpeg()).args(&args));
+        let init = std::fs::read(out.path().join("init.mp4")).expect("init");
+        let mut served = init.clone();
+        let mut segments: Vec<_> = std::fs::read_dir(out.path())
+            .expect("output")
+            .map(|entry| entry.expect("entry").path())
+            .filter(|path| path.extension().is_some_and(|kind| kind == "m4s"))
+            .collect();
+        segments.sort();
+        for path in &segments {
+            served.extend(std::fs::read(path).expect("segment"));
+        }
+        let pictures = served_packet_times(&served, "v:0");
+        let zero = f64::from(zero);
+        assert!((pictures[0] - zero).abs() < 0.001, "{:?}", &pictures[..3]);
+        assert!(
+            (pictures[1] - zero - f64::from(late_seconds) - 1.0 / 24.0).abs() < 0.002,
+            "late {late_seconds}: the second picture moved: {:?}",
+            &pictures[..3]
+        );
+        let mut first = std::fs::File::open(&segments[0]).expect("first segment");
+        let earliest = crate::fmp4::earliest_decode_seconds(&init, &mut first)
+            .expect("readable")
+            .expect("a fragment");
+        // Two B-frames decode two frames ahead of the picture.
+        let lead = zero - earliest;
+        assert!(lead > 2.0 / 24.0 - 0.002 && lead <= 0.101, "{lead}");
+        assert!(crate::fmp4::earliest_decode_seconds(
+            &init,
+            &mut std::io::Cursor::new(&served[init.len()..init.len() + 40])
+        )
+        .is_err());
+    }
+}
+
+/// Holding a picture makes the first segment that much longer, and a session
+/// ends on a segment over sixteen seconds. A very late picture is not held.
+#[test]
+fn the_hls_retry_never_holds_a_picture_past_what_a_segment_may_last() {
+    let dir = tempfile::tempdir().expect("work dir");
+    let media = film_with_late_picture(dir.path(), 16);
+    let zero = rolling_copy_film_zero_seconds(&media, 0.0).expect("film zero");
+    let out = dir.path().join("out");
+    std::fs::create_dir(&out).expect("output");
+    let mut args = hls_copy_args(
+        &media,
+        0.0,
+        None,
+        false,
+        Pacing::unpaced(),
+        false,
+        &out.to_string_lossy(),
+    );
+    place_hls_film_zero(&mut args, zero);
+    crate::testfixtures::run(std::process::Command::new(ffmpeg()).args(&args));
+    let playlist = std::fs::read_to_string(out.join("index.m3u8")).expect("playlist");
+    let longest = playlist
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix("#EXTINF:")?
+                .split(',')
+                .next()?
+                .parse()
+                .ok()
+        })
+        .fold(0.0_f64, f64::max);
+    assert!(longest > 0.0 && longest <= 16.0, "{playlist}");
 }
 
 /// Pacing flags are *input* options: they must land before their own `-i`,

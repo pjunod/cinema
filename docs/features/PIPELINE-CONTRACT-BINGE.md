@@ -250,7 +250,19 @@ clauses are unchanged, so a mid-watch beat still runs no trigger body.
 
 - **Who is named.** A read sends `user_id` only for an admin, or a user
   with an `active` member row for that show's plan (any plan, for the read
-  without ids). The poller also reads a `requested` member under their own
+  without ids), or, while the mirror has no open plan for the show, a user
+  whose own `binge_start` for it Curator received in the last 30 days and who
+  has not left it since. The mirror can be a poll old, so this can name them
+  on a read of a plan someone else opened minutes ago; Curator answers as to
+  any outsider. That last read
+  is how the person who asked learns the owner declined, and why: Curator
+  answers `state: "declined"` with `declined_reason` to them alone, for 7
+  days (curator 0.67.5). A request the owner leaves longer than 30 days is
+  declined unseen, since the delivered start is gone by then. The apps offer
+  that person no Start while they are told so; the owner can still open a
+  binge on the show. A plan closed before any poll saw it leaves an accepted
+  start behind: the poller asks about it (anonymously) and, told there is no
+  plan, removes the start and expires its invitations. The poller also reads a `requested` member under their own
   id, for that plan only, once Curator has their `binge_join` (delivered,
   or delivered and purged): Curator already knows them there. Every other
   read is anonymous; no read names one person for another.

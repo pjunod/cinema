@@ -27,6 +27,29 @@ use plurx_core::transcode::{EncoderCaps, Pipeline};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// One complete planning inventory read beside a live Source owner task.
+///
+/// The production read never waits: it answers `None` while the owner task
+/// holds the book or a bundle, which says nothing about the counts. Only that
+/// is retried; the first complete inventory goes to the caller's assertions.
+#[cfg(target_os = "linux")]
+async fn planning_inventory(
+    runtime: &plurx_core::adaptive_resources::runtime::NodeResourceRuntime,
+    deadline: Instant,
+    what: &str,
+) -> plurx_core::adaptive_resources::runtime::PlanningOwnershipDiagnostics {
+    loop {
+        if let Some(counts) = runtime.planning_ownership_diagnostics() {
+            return counts;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "FAILURE watchdog: planning inventory stayed busy: {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 /// This fixture boots the production one-voter selector. Candidate installation
 /// and explicit capability seeding are test setup, not rolling-upgrade proof.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1069,10 +1092,13 @@ async fn source_copy_preadmission_fixture_with_video(
                 .await;
             assert!(original_encoding());
             assert_eq!(
-                runtime
-                    .planning_ownership_diagnostics()
-                    .expect("actual original M inventory before cache eviction")
-                    .metadata_owners,
+                planning_inventory(
+                    &runtime,
+                    Instant::now() + Duration::from_secs(30),
+                    "actual original M inventory before cache eviction",
+                )
+                .await
+                .metadata_owners,
                 1,
                 "logical media retirement must not refund the cached recipe's M"
             );
@@ -2231,9 +2257,7 @@ async fn source_actual_actor(
                 .is_none());
             let stop_manager = Arc::clone(&manager);
             let mut stop =
-                tokio::spawn(
-                    async move { stop_manager.stop_source_processed_session(&stop_id).await },
-                );
+                tokio::spawn(async move { stop_manager.stop_source_session(&stop_id).await });
             tokio::time::timeout(Duration::from_secs(5), reader_closed)
                 .await
                 .expect("processed reader EOF deadline")
@@ -2388,11 +2412,14 @@ async fn source_actual_actor(
             );
             #[cfg(target_os = "linux")]
             if fixed {
-                let counts = manager
-                    .source_runtime_for_test()
-                    .expect("real Source runtime")
-                    .planning_ownership_diagnostics()
-                    .expect("complete P/M stage inventory");
+                let counts = planning_inventory(
+                    manager
+                        .source_runtime_for_test()
+                        .expect("real Source runtime"),
+                    Instant::now() + Duration::from_secs(30),
+                    "complete P/M stage inventory",
+                )
+                .await;
                 assert_eq!(counts.metadata_owners, 1);
                 assert_eq!(counts.native_roles_held, usize::from(mode != 20));
                 assert_eq!(
@@ -2577,9 +2604,12 @@ async fn source_actual_actor(
                     accounting.used,
                     plurx_core::adaptive_resources::ResourceVector::default()
                 );
-                let counts = runtime
-                    .planning_ownership_diagnostics()
-                    .expect("complete postrefusal inventory");
+                let counts = planning_inventory(
+                    runtime,
+                    Instant::now() + Duration::from_secs(30),
+                    "complete postrefusal inventory",
+                )
+                .await;
                 assert_eq!(counts.native_roles_held, 0);
                 assert_eq!(counts.metadata_owners, 0);
                 assert_eq!(counts.original_tasks_pending, 0);
@@ -2697,9 +2727,12 @@ async fn source_actual_actor(
         12 => {
             #[cfg(target_os = "linux")]
             if let Some(runtime) = manager.source_runtime_for_test() {
-                let counts = runtime
-                    .planning_ownership_diagnostics()
-                    .expect("actual selected P/M inventory");
+                let counts = planning_inventory(
+                    runtime,
+                    Instant::now() + Duration::from_secs(30),
+                    "actual selected P/M inventory",
+                )
+                .await;
                 assert_eq!(
                     counts.native_roles_held, 0,
                     "the actor finished the original P native closer"
