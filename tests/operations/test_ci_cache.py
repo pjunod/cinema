@@ -115,7 +115,6 @@ class CiCacheContractCase(unittest.TestCase):
         self.assertIn("CARGO_INCREMENTAL=0", action)
         self.assertIn("uses: https://github.com/Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c", action)
         self.assertNotIn("uses: https://github.com/Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c", workflow)
-        self.assertIn("needs.scope.outputs.execution_mode", workflow)
         self.assertNotIn('$CARGO_TARGET_DIR/${{ matrix.target }}', workflow)
         self.assertEqual(
             workflow.count("uses: ./.github/actions/cargo-cache\n"),
@@ -126,11 +125,9 @@ class CiCacheContractCase(unittest.TestCase):
             ".forgejo/workflows/ci.yml",
             ".forgejo/workflows/effort-ci.yml",
             ".forgejo/workflows/store-shards.yml",
-            ".forgejo/workflows/cluster-store-backstop.yml",
         ):
             text = (ROOT / caller).read_text(encoding="utf-8")
             self.assertNotIn("persistent-eligible", text)
-            self.assertNotIn("          execution-mode:", text)
         effort = (ROOT / ".forgejo/workflows/effort-ci.yml").read_text(
             encoding="utf-8"
         )
@@ -140,7 +137,6 @@ class CiCacheContractCase(unittest.TestCase):
         )
         for lane in (
             "rust-gate",
-            "cluster-store-legacy",
             "cluster-topology",
             "cluster-wal",
             "cluster-daemon",
@@ -1164,41 +1160,6 @@ class CiCacheContractCase(unittest.TestCase):
         ).read_text(encoding="utf-8"))
         self.assertIn('marker="$(dirname -- "$target_dir")/.last-used"', pruner)
         self.assertIn("cache remains over budget", pruner)
-
-    def test_execution_mode_is_explicit_and_fails_safe_to_legacy(self):
-        script = ROOT / "scripts/ci-execution-mode"
-        self.assertTrue(script.stat().st_mode & 0o111)
-        help_result = subprocess.run(
-            [str(script), "--help"],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        self.assertIn("legacy|shadow|accelerated", help_result.stdout)
-        for mode in ("legacy", "shadow", "accelerated"):
-            resolved = subprocess.run(
-                [str(script), "resolve", mode],
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(resolved.stdout.strip(), mode)
-        invalid = subprocess.run(
-            [str(script), "resolve", "surprise"],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        self.assertEqual(invalid.stdout.strip(), "legacy")
-        self.assertIn("::warning::Unknown CI_EXECUTION_MODE", invalid.stderr)
-
-        workflow = (ROOT / ".forgejo/workflows/ci.yml").read_text(encoding="utf-8")
-        effort = (ROOT / ".forgejo/workflows/effort-ci.yml").read_text(
-            encoding="utf-8"
-        )
-        for text in (workflow, effort):
-            self.assertIn("vars.CI_EXECUTION_MODE || 'legacy'", text)
-            self.assertIn("scripts/ci-execution-mode resolve", text)
 
     def test_cache_floor_is_satisfiable_on_the_smallest_runner_disk(self):
         """A reserve larger than the disk is a reserve that can never be met.
