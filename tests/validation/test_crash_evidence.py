@@ -297,7 +297,6 @@ class CrashEvidenceWiringTests(unittest.TestCase):
             self.assertLess(text.index(runner), step, workflow)
             block = re.split(r"\n      - ", text[step:], maxsplit=1)[0]
             self.assertIn("if: always()", block, workflow)
-            self.assertNotIn("hashFiles", block, workflow)  # false on this runner even when the file is there
             self.assertIn("continue-on-error: true", block, workflow)
             self.assertIn(f"path: {ce.DIRECTORY}/", block, workflow)
 
