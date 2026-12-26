@@ -15,6 +15,7 @@ use super::*;
 
 mod activity_routes;
 mod delegation;
+mod device_sign_ins;
 mod playback_devices;
 mod playback_handoffs;
 mod public_copy_wire;
@@ -1181,6 +1182,10 @@ async fn metrics_route_attribution_renders_fixed_labels_and_scoped_store_counts(
     );
     for (path, expected) in [
         ("/api/v1/auth/login", 0),
+        ("/api/v1/auth/device-sign-ins", 0),
+        ("/api/v1/auth/device-sign-ins/{id}/poll", 0),
+        ("/api/v1/auth/device-sign-ins/{id}/claim", 0),
+        ("/api/v1/auth/device-sign-ins/nearby", 0),
         ("/api/v1/home/previews", 1),
         ("/api/v1/libraries", 2),
         ("/api/v1/items/{id}", 3),
@@ -1665,6 +1670,7 @@ fn learner_route_matrix_admits_only_bounded_reads_and_node_local_media() {
         (Method::GET, "/internal/media/subtitle-source/7/2/webvtt"),
         // Scrub previews: the peer reads, and the two viewer reads.
         (Method::GET, "/internal/media/scrub-previews/7"),
+        (Method::POST, "/internal/media/scrub-previews/7/make"),
         (
             Method::GET,
             "/internal/media/scrub-previews/7/00112233aabbccdd/0",
@@ -1683,6 +1689,10 @@ fn learner_route_matrix_admits_only_bounded_reads_and_node_local_media() {
     }
     for (method, path) in [
         (Method::POST, "/api/v1/files/8/dv/active-area.json"),
+        (Method::POST, "/internal/media/scrub-previews/7"),
+        (Method::GET, "/internal/media/scrub-previews/7/make"),
+        (Method::POST, "/internal/media/scrub-previews/0/make"),
+        (Method::POST, "/internal/media/scrub-previews/7/8/make"),
         (Method::GET, "/api/v1/files/8/dv"),
         (Method::GET, "/api/v1/files/8/dv/active-area"),
         (Method::GET, "/api/v1/files/8/dv/active-area.json/extra"),
@@ -1772,6 +1782,11 @@ fn maintenance_route_matrix_keeps_admin_and_existing_sessions_but_blocks_new_wor
         (Method::POST, crate::sharing_handoff::PATH),
         (Method::POST, "/api/v1/auth/login"),
         (Method::POST, "/api/v1/auth/logout"),
+        (Method::POST, "/api/v1/auth/device-sign-ins"),
+        (Method::POST, "/api/v1/auth/device-sign-ins/claim"),
+        (Method::POST, "/api/v1/auth/device-sign-ins/request/poll"),
+        (Method::GET, "/api/v1/auth/device-sign-ins/nearby"),
+        (Method::POST, "/api/v1/auth/device-sign-ins/request/claim"),
         // Read beside /me so a client signed in to a node under
         // maintenance still lists only the sections that are on.
         (Method::GET, "/api/v1/features"),
@@ -28326,7 +28341,8 @@ async fn tags_filter_the_grid_drive_search_and_fill_home_rows() {
         post(
             &format!("/api/v1/tags/{tag}/items"),
             Some(&admin),
-            json!({"add": [seed.movie]}),
+            // The web UI sends exact text; other clients send numbers.
+            json!({"add": [seed.movie.to_string()]}),
         ),
     )
     .await;
@@ -28546,6 +28562,22 @@ async fn tagged_video_inside_a_folder_appears_in_its_reordered_home_row() {
     let (status, tags) = call(&app, put(&path, Some(&admin), json!({"tag_ids": [tag]}))).await;
     assert_eq!(status, StatusCode::OK, "{tags}");
     assert_eq!(tags["tags"][0]["id"], tag, "{tags}");
+    // Its photo sibling is refused, not silently skipped; the folder is taggable.
+    let path = format!("/api/v1/items/{}/tags", seed.photo);
+    let (status, body) = call(&app, put(&path, Some(&admin), json!({"tag_ids": [tag]}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    // An edit answers with the tag's current count.
+    let (status, edited) = call(
+        &app,
+        patch(
+            &format!("/api/v1/tags/{tag}"),
+            Some(&admin),
+            json!({"color": "blue"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{edited}");
+    assert_eq!(edited["item_count"], 1, "{edited}");
 
     let (status, grid) = call(
         &app,

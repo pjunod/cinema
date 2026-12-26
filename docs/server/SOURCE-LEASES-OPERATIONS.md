@@ -54,6 +54,8 @@ waits for wants the source. Queued maintenance does not refuse it. Only one exis
 video a viewer opened, the sweep reads as viewer preparation instead (resource
 `scrub-read:<node>:0`): maintenance yields to it, it yields to every other
 viewer read, and other preparations are admitted as if it were not there.
+It alone may also read beside a stream in `refill` that was seen in the last
+15 s with more than its low mark buffered.
 
 The expanded lease catalog is forward-only. The origin/main binary at
 32fa rejects its rewritten pause/resume SQL during the exact
@@ -64,6 +66,13 @@ the new binary. Keep quorum during the binary roll and do not downgrade an
 expanded catalog to a pre-expand binary. M1's finding that ordinary startup
 does not reinstall the old claim trigger does not mean an old binary can
 restart against the expanded catalog.
+
+**Turns.** When a root or domain has no background reader free, analysis,
+Dolby Vision and subtitle work take turns at it by the time each has held it
+([rule and bounds](READER-TURNS-BUILD.md)). A claim refused for this counts in
+`plurx_background_claim_skipped_total{reason="turn"}`. A steady count means the
+storage is the limit: raise its reader setting only if the disk can serve
+another full-speed read.
 
 **How to read Activity.** Activity shows per-root occupancy and caps alongside
 the leases that consume them. Node occupancy is informational, not the rooted

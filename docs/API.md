@@ -29,7 +29,7 @@ This file is the specification in the meantime, written by reading the routers
 and the handlers on 2026-09-07. Where a plan document and the code disagreed,
 the code won and the disagreement is recorded in §23.
 
-As of 2026-12-25, Cinema has 517 routes declared by the ordinary listener's
+As of 2026-12-25, Cinema has 525 routes declared by the ordinary listener's
 assembled router. The ordinary HTTP listener (`:32400` by default) and optional
 HTTPS listener (`:32443`, off by default) serve the identical five surfaces
 below. HTTPS requires restart and explicit client trust.
@@ -38,7 +38,7 @@ Sharing uses a separate private TLS listener with its own peer credentials
 API is the only one under a version prefix, and §7-§18 state that prefix once
 per section rather than repeating it in every row.
 
-plurx has 517 routes across the registered routers.
+plurx has 525 routes across the registered routers.
 
 A test keeps that number and this inventory honest:
 `tests/operations/test_api_doc_routes.py` parses the router and fails the
@@ -411,6 +411,13 @@ families. No `/api/v1/cluster/*` path matches either.
 | POST | `/api/v1/setup` | public, only while zero users exist | Creates the first admin and returns a token |
 | POST | `/api/v1/auth/login` | public | Verifies credentials, mints a token |
 | POST | `/api/v1/auth/logout` | bearer | Deletes this token's digest, cluster-wide |
+| POST | `/api/v1/auth/device-sign-ins` | public | A device that is not signed in starts a request and gets the code to show (§4.8) |
+| POST | `/api/v1/auth/device-sign-ins/{id}/poll` | **none** — the request's `secret` is the credential | Where the request stands; once approved, the token, **once** |
+| POST | `/api/v1/auth/device-sign-ins/claim` | bearer, not a personal access token | Looks a code up and binds the request to this sign-in |
+| GET | `/api/v1/auth/device-sign-ins/nearby` | bearer, not a personal access token | Requests this client may offer to approve without a scan |
+| POST | `/api/v1/auth/device-sign-ins/{id}/claim` | bearer, not a personal access token | Claims a nearby request by the number on its screen |
+| POST | `/api/v1/auth/device-sign-ins/{id}/approve` | the bearer that claimed it | Signs the device in as the caller; 204 |
+| POST | `/api/v1/auth/device-sign-ins/{id}/deny` | the bearer that claimed it | Declines; 204 |
 | GET | `/api/v1/me` | bearer | The caller's own user record |
 | GET | `/api/v1/features` | bearer | Which optional sections to list in navigation: `live_tv`, `recordings` (the DVR switch), `shared_libraries`, `library_channels`. Presentation only — the routes stay reachable |
 | GET | `/api/v1/me/devices` | bearer | This account's bounded token inventory; eight-hex digest prefixes only, plus `expires_at` (null while sign-ins do not expire) and `expired` |
@@ -615,6 +622,75 @@ tokens:
 
 No secret and no digest beyond an eight-character fingerprint is ever in it.
 
+### 4.8 Device sign-in — signing in a new device from a signed-in one
+
+A device that is not signed in shows a QR code and a short code; a person
+signed in on another device looks the code up, sees which device is asking and
+approves. Design, QR payload and safety rules:
+[features/DEVICE-SIGN-IN.md](features/DEVICE-SIGN-IN.md). Every body is capped
+at **8 KiB**, and the routes answer on the same nodes as `/auth/login`
+(maintenance yes, a non-voting learner no).
+
+`POST /api/v1/auth/device-sign-ins` takes `{"device"?}` (the label rules of
+§4.3) and returns 201 `{"id", "code", "secret", "expires_in": 300,
+"interval": 2}`. `code` is two groups of four from
+`23456789ABCDEFGHJKLMNPQRSTUVWXYZ`; `secret` is 43 base64url characters and
+stays on the device. 429 `sign_in_requests_busy` while the caller's address (its
+/64 on IPv6) holds 5 live requests, a proxy's address holds 64, or the server
+512. With `"nearby": true` it also returns `"match"`, a number from 10 to 99 to
+show on the device, when the caller connected directly from an RFC 1918 or IPv6
+unique-local address outside Tailscale's range; otherwise the field is absent.
+
+`POST …/{id}/poll` takes `{"secret"}` and returns 200 with `status`:
+`pending` or `scanned` (both with `expires_in`), `approved` (with `token` and
+`user`, as login returns them), `denied`, or `expired`. The token is created by
+the poll that reports `approved`, in the transaction that spends the request,
+so a second poll says `expired` even if the first response was lost; the unused
+session then stays in `/me/devices` until revoked or idle-expired. `expired`
+also covers an approver whose sign-in ended first. An unknown id and a wrong
+secret are the same 404, and an ended request becomes a 404 once it is pruned,
+10 minutes or more after its deadline.
+
+`POST …/claim` takes `{"code"}` (case, `-` and spaces ignored) and returns
+`{"id", "device", "address", "same_network", "expires_in"}`; `device` is null
+when the device sent no label. `same_network` is true when both callers have
+the same address or both are on private ones (loopback only with loopback), and
+false when the address seen for either is a proxy's: a proxy in
+`trusted_proxies` that named no client, or any `X-Forwarded-For`, `Forwarded`,
+`X-Real-IP` or `Via` from one that is not listed. A proxy that is neither listed
+nor adds a header cannot be detected, and can make it true for a device
+anywhere. The first claim binds the request to that sign-in, which may claim it
+again. 404 `sign_in_code_unknown` when no live, undecided request has
+the code or another sign-in holds it; 429 `sign_in_code_backoff` with
+`Retry-After` after 5 unknown codes from one account in 10 minutes (counted per
+node); 403 `interactive_sign_in_required` for a personal access token.
+
+`GET …/nearby` returns `{"requests": [{"id", "device", "expires_in",
+"choices"}], "poll_after"}`: at most three unclaimed requests that asked for the
+nearby prompt from the caller's home network and another address, oldest first.
+The home network is a subnet the server itself is on that holds both (private
+addresses only, no wider than /16 or IPv6 /48, no point-to-point link), or else
+one /24 (IPv6 /64). `choices` is three numbers, ascending, one of them the
+request's `match`; no address is returned. `poll_after` is 10 seconds, or null
+when the caller came through a proxy or its address can never qualify.
+
+`POST …/{id}/claim` takes `{"number"}` and answers as `…/claim` does. 409
+`sign_in_match_wrong` for a wrong number, which ends the nearby prompt for that
+request (its code still works) and counts with the wrong codes above; 404
+`sign_in_request_gone` when the request is not one the caller may be offered,
+expired, was answered or closed, or is claimed by another sign-in. The sign-in
+that claimed it may send the number again.
+
+`POST …/{id}/approve` and `…/deny` take no body and return 204; 404 for any
+bearer but the one that claimed it, 410 `sign_in_request_gone` once the request
+expired or was answered.
+
+The new token is an ordinary sign-in (§2): listed by `/me/devices` under the
+device's label, revoked by itself, and not ended by the approver signing out.
+Requests live in the `device_sign_ins*` extension (SQLite v176; the same table
+on a cluster) with the code and secret stored as SHA-256; the nearby opt-in and
+its closing time are in `device_sign_in_nearby` (v177).
+
 ---
 
 ## 5. Settings, diagnostics and activity
@@ -653,7 +729,7 @@ No secret and no digest beyond an eight-character fingerprint is ever in it.
 | POST | `/api/v1/client-log` | bearer | Files one client-side playback error into the server log |
 | GET | `/api/v1/scan/status` | bearer | Per-library scan status |
 | GET | `/api/v1/activity` | bearer | Flat list of what the server is doing. Every signed-in household member reads it, so a `record` entry says only what is recording: `label` `Recording <title>`, `detail` `<channel number> <channel name> · <N> min left`, `percent` of the capture window. The capture's file path and the tuner's node are not in it; the recorder's owner is in a recording's diagnostics (`can_view_diagnostics`). Rows that stand for several viewers or jobs (`stream`, `live_tv`, `background_jobs`) also carry `count`; `stream` counts HLS sessions, remuxes and direct plays |
-| GET | `/api/v1/activity/detail` | bearer; admin sees more | The activity page. Admin responses include `source_processed[]`: Source-owned Dolby Vision preparation and rendition work with one-way `stop_id`, optional one-way published `session_id`, title, grant, viewer, reason, and `node_id`. They also include `receiver_processed[]` for actual retained B processed successors, with one-way `stop_id`, Receiver node, Source server ID and current import display name where available, viewer ID and an honest shared-item fallback title. The page joins published Source rows to their delivery by `session_id` and shows separate preparation and B successor rows. No trial bytes, progress percentage or invented start time is implied |
+| GET | `/api/v1/activity/detail` | bearer; admin sees more | The activity page. Admin responses include `source_processed[]`: Source-owned Dolby Vision preparation and rendition work with one-way `stop_id`, optional one-way published `session_id`, title, `grant` (the receiving server's name), `viewer` (its one-way code), reason, and `node_id`. They also include `receiver_processed[]` for actual retained B processed successors, with one-way `stop_id`, Receiver node, Source server ID and current import display name where available, viewer ID and an honest shared-item fallback title. The page joins published Source rows to their delivery by `session_id` and shows separate preparation and B successor rows. No trial bytes, progress percentage or invented start time is implied |
 | GET | `/api/v1/activity/starts` | admin | Query `limit`, `before`. One row per playback start across the cluster, newest first: each media-session create (route `vod` or `rolling`, a retry that replayed its owner's session included) and each direct or progressive request that opened a start (route `direct` or `progressive`, so a `vod_index_pending` fallback to the remux is its own row): time, title, client build, route, refusal, phases, owner node, time to first frame, outcome, the engine (`engine` `copy` or `transcode` and `encoder`, from the session's own start row; null for a refusal, a direct or progressive start, or a session another node owns), `rolling_reason` and `rolling_detail` (the VOD refusal that put a `rolling` start on the rolling engine, `requested_live`, `preferred_native_fel`, or `preferred_browser_hdr10_split`), `start_kind` (the client's `cold-start`, `resume`, …), on a rolling start the server's share of the start (`first_publication_ms` from the create's arrival to the first playlist the session could serve, `startup_policy` `native`, `hlsjs` or `mpv` for the window that playlist had to fill, `first_publication_media_ms` and `first_publication_bytes` for what it held, `producer_speed_milli`; null for already published output or when the answering node did not record both the create and the first publication, including cross-node starts), `source` (the file's container, video codec, height, `hdr` and `hdr_format`), index state and the `index now` action (from each title's own newest fragment-index request). `outcome` `unobserved` means no client report reached the node that handled the start (the report may have gone to another node). `before` is the `next_before` cursor of the previous page; a node's page never ends inside a millisecond, so rows sharing one are not skipped. Every committed member is asked, learners included; members that did not answer are listed under `unavailable`; their starts are missing, not absent |
 | DELETE | `/api/v1/activity/sessions/{id}` | admin | Stops one local transcode or VOD session, or a Source processed operation by its Activity `stop_id`. A remote Source stop resolves its committed owner from the signed Activity snapshot and sends a signed, node-bound peer request; 503 means the owner did not confirm physical settlement |
 | DELETE | `/api/v1/activity/offline/{id}` | admin | Cancels and deletes one visible offline package |
@@ -1236,7 +1312,20 @@ kills its ffmpeg and ends the response. `live_tv[]` rows carry `stop_id`
 (`live-<sha256>` of the session capability, never the capability), stopped
 with `kind: "live"` on the row's `owner_node_id`. `kind: "shared"` takes a
 `source-s-…` or `receiver-s-…` stop id from `source_processed[]` /
-`receiver_processed[]`.
+`receiver_processed[]`, or the `source-s-…` id of a `shared` row below.
+
+A stream this server serves over a share is one `deliveries[]` row, whether it
+is an HLS session, a growing copy or a direct play. Its `user` and `title` are
+the fixed words `Shared viewer` and `Shared playback`. For an admin the row
+adds `shared`: `title`, `recipient_name` (the receiving server, as the share
+names it), `viewer` (a short one-way code that is the same for every stream one
+person opens through that share; the receiving server sends no name),
+`library` when known, `open` (`false` once a direct play or growing copy has
+been quiet for a minute; `idle_seconds` says how long), `upgrade` (the reason,
+when it is a processed upgrade) and `stop_id`, with `stop_kind: "shared"`. A
+household member's shared rows carry no `shared` and no stop handle, and their
+`file_id` and `item_id` are `0`, in `sessions[]` too. Growing copies and direct
+plays carry no byte count, position or device.
 
 For an admin the detail response also carries `local_node_id`,
 `leader_node_id` (the roster's current leader, for display; null when
@@ -3625,11 +3714,11 @@ valid URL, the only way forward is to release and start over.
 | GET / POST | `/api/v1/tags` | bearer | Custom tags ([CUSTOM-TAGS-PLAN.md](features/CUSTOM-TAGS-PLAN.md)). GET: `{tags, can_manage_household, colors}`, household tags plus the reader's own. POST `{name, color?, scope:"household"\|"private"}` → 201 tag; household needs the `manage_tags` grant (admins hold it); 409 when the name exists in that scope |
 | PATCH / DELETE | `/api/v1/tags/{id}` | bearer, editable | PATCH `{name?, color?, archived?, suggest_terms?}`. DELETE → 204; 409 `tag_in_use` naming the rows that use it unless `?force=1`, which drops it from those rules |
 | POST | `/api/v1/tags/{id}/merge` | bearer, editable | `{into}`: memberships, rejections and rows move; same scope only |
-| GET / POST | `/api/v1/tags/{id}/items` | bearer | GET a page of the tagged titles (`offset`, `limit`, `sort`); POST (editable) `{add, remove}` item ids, ≤ 5000 |
-| GET | `/api/v1/tags/{id}/item-ids` | bearer | `{item_ids}`: every title carrying the tag |
+| GET / POST | `/api/v1/tags/{id}/items` | bearer | GET a page of the tagged titles (`offset`, `limit`, `sort`); POST (editable) `{add, remove}` item ids (numbers or exact decimal text), ≤ 5000 |
+| GET | `/api/v1/tags/{id}/item-ids` | bearer | `{item_ids}`: every title carrying the tag; `item_ids_text` repeats them as exact decimal text when one is too large for a JavaScript number |
 | GET / POST | `/api/v1/tags/{id}/suggestions` | bearer, editable | The review queue: titles whose classifier terms match the tag's `suggest_terms`, not tagged, not rejected: `{suggestions:[{item, matched}], total}`. POST `{accept?, reject?, restore?, accept_all?}`. Nothing is tagged until accepted |
 | GET | `/api/v1/tags/{id}/rejected` | bearer, editable | `{items}`: rejected suggestions, newest first |
-| GET / PUT | `/api/v1/items/{id}/tags` | bearer | `{tags}` visible on the title. PUT `{tag_ids}` sets the caller-editable subset exactly; tags the caller cannot edit are untouched; 400 for seasons and episodes |
+| GET / PUT | `/api/v1/items/{id}/tags` | bearer | `{tags}` visible on the title. PUT `{tag_ids}` sets the caller-editable subset exactly; tags the caller cannot edit are untouched; 400 for seasons, episodes, and folders or photos inside a folder |
 | GET / POST | `/api/v1/rows` | bearer | Saved rows: `{rows, can_manage_household}`; POST `{title, spec, scope}` → 201. `spec` is `{all_of, any_of, none_of: [{tag}\|{genre}], libraries, kinds, sort, unwatched, limit}` |
 | POST | `/api/v1/rows/preview` | bearer | `{spec, limit?}` → a page and `total` before saving |
 | PATCH / DELETE | `/api/v1/rows/{id}` | bearer, editable | Edit `{title?, spec?}` or delete |
@@ -5066,6 +5155,7 @@ streaming, and refuses a response signed for the wrong node or nonce.
 | POST | `/api/v1/internal/media/shared-cache-canary` | 1 KiB | Proves shared-cache identity and generation |
 | GET | `/internal/media/cache-copy/{recipe}/{digest}/{object}` | — | A signed committed member may fetch the authenticated manifest (`object=manifest`) or one zero-based manifest object from a published local transcode. Full digest checks, bounded response permits and cache reader pins apply; this never starts an encoder. |
 | GET | `/internal/media/scrub-previews/{file_id}` | — | This node's scrub preview manifest for a file, plus `idle_ms` since its last sheet was written; 404 when it holds none. Signed cluster read request; it never asks a third node |
+| POST | `/internal/media/scrub-previews/{file_id}/make` | empty | Asks this node to make a file's scrub previews because another node's viewer opened it. 202 when it is free, can open the file and puts it first; 409 when not. Signed cluster request |
 | GET | `/internal/media/scrub-previews/{file_id}/{generation}/{sheet}` | — | One of this node's sheets as JPEG. Signed cluster read request; at most four at a time per peer and eight in all, else 429 |
 | GET | `/internal/media/fragment-index/{cache_key}` | — | Streams the verified local fragment index |
 | GET | `/internal/media/copy-index-v3/{source_key}/{blob_sha256}` | — | Streams the variant a readable v3 copy-index head points at, when this node holds it, verified against its variant row by size and SHA-256. Signed cluster read request, the fragment-index read permits (four per node, two per peer) and the 32 MiB blob bound apply. A quarantined, superseded or unknown variant is a plain 404; only a 404 whose body is `copy-index-v3-variant-absent` says this node lacks the bytes, and only that lets the caller retire this node as a holder. The source video is never opened. |

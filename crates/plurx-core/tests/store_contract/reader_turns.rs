@@ -1,0 +1,359 @@
+//! Reader turns (`docs/server/READER-TURNS-BUILD.md`), on both backends:
+//! kinds of background work share the readers of a full disk.
+use super::{for_each_backend, seed_file, set_storage_domains};
+use plurx_core::store::background_jobs::*;
+use plurx_core::store::background_jobs_resources::StorageDomainMapping;
+use plurx_core::store::reader_turns::{AnalysisClaimant, SLICE_MS, WANT_MS, WANT_REFRESH_MS};
+use plurx_core::store::{AnalysisClaimMode, AnalysisViewerInterest, NewAnalysisRequest, Store};
+use std::sync::Arc;
+
+const NODE: &str = "node-a";
+const START: i64 = 1_000_000;
+
+/// A Dolby Vision film on a disk of its own that allows one background reader.
+async fn film(store: &Arc<dyn Store>, disk: &str) -> i64 {
+    let (_, file_id) = seed_file(store, disk).await;
+    let file = store.get_file(file_id).await.expect("file").expect("file");
+    super::dv_title_jobs::reprobe(store, &file).await;
+    let item = store
+        .get_item(file.item_id)
+        .await
+        .expect("item")
+        .expect("item");
+    let mut mappings = store.storage_domains().await.expect("mappings");
+    mappings.push(StorageDomainMapping {
+        library_id: item.library_id,
+        root_path: format!("/{disk}"),
+        domain_id: disk.into(),
+    });
+    assert!(set_storage_domains(store.as_ref(), mappings, 1_000)
+        .await
+        .expect("mapping"));
+    store
+        .put_setting(&format!("jobs.domain_source_readers.{disk}"), "1")
+        .await
+        .expect("one reader");
+    file_id
+}
+
+/// One queued job of each group that takes turns.
+async fn queue(store: &dyn Store, kind: JobKind, file_id: i64, not_before_ms: i64) -> String {
+    let id = uuid::Uuid::new_v4().to_string();
+    let payload = match kind {
+        JobKind::FragmentIndexBuild => JobPayload::FragmentIndexBuild {
+            file_id,
+            source_generation: format!("source:{id}"),
+            source_size: 10_000,
+            source_mtime: 1,
+            source_sha256: "d".repeat(64),
+            cache_key: "c".repeat(64),
+            pipeline_digest: "a".repeat(64),
+        },
+        JobKind::DvLevelsScan => JobPayload::DvLevelsScan {
+            file_id,
+            source_size: 10_000,
+            source_mtime: 1,
+        },
+        other => panic!("{other:?} is not in this test"),
+    };
+    let outcome = store
+        .enqueue_job(EnqueueJob {
+            id: id.clone(),
+            payload,
+            dedupe_key: id.clone(),
+            priority: 1,
+            not_before_ms,
+            now_ms: START,
+            request: JobRequest {
+                scope: "reader-turns".into(),
+                request_id: id.clone(),
+                request_digest: "b".repeat(64),
+                consumer_kind: "analysis".into(),
+                consumer_ref: id.clone(),
+                target_node_id: None,
+                deadline_ms: None,
+                retain_identity: false,
+            },
+        })
+        .await
+        .expect("enqueue");
+    assert!(
+        matches!(outcome, EnqueueOutcome::Accepted { .. }),
+        "{kind:?}: {outcome:?}"
+    );
+    id
+}
+
+/// The claimed job's token, or `None` for a refused claim.
+async fn claim(store: &dyn Store, id: &str, now_ms: i64) -> Option<JobToken> {
+    let job = store
+        .background_job(id)
+        .await
+        .expect("lookup")
+        .expect("job");
+    match store
+        .claim_job(ClaimJob {
+            job_id: id.into(),
+            expected_revision: job.revision,
+            node_id: NODE.into(),
+            boot_id: uuid::Uuid::new_v4().to_string(),
+            claim_id: uuid::Uuid::new_v4().to_string(),
+            kind: job.supported_payload().expect("payload").kind(),
+            payload_version: 1,
+            now_ms,
+            dispatched_at_ms: now_ms,
+        })
+        .await
+        .expect("claim")
+    {
+        ClaimOutcome::Claimed { job } => Some(job.token.expect("token")),
+        ClaimOutcome::Contended => None,
+        other => panic!("unexpected claim {other:?}"),
+    }
+}
+
+async fn renew(store: &dyn Store, token: JobToken, now_ms: i64) -> JobToken {
+    match store
+        .renew_jobs(RenewJobs {
+            tokens: vec![token],
+            now_ms,
+        })
+        .await
+        .expect("renew")
+        .pop()
+    {
+        Some(RenewOutcome::Renewed { token }) => token,
+        other => panic!("renewal {other:?}"),
+    }
+}
+
+async fn release(store: &dyn Store, token: JobToken, now_ms: i64) {
+    store
+        .settle_job(SettleJob {
+            token,
+            settlement: JobSettlement::Yield {
+                error_code: None,
+                checkpoint: None,
+                not_before_ms: now_ms + 100_000_000,
+            },
+            now_ms,
+        })
+        .await
+        .expect("settle");
+}
+
+async fn want(store: &dyn Store, id: &str, now_ms: i64) -> bool {
+    store
+        .want_reader_for_jobs(&[id.to_owned()], NODE, now_ms)
+        .await
+        .expect("want")
+}
+
+#[tokio::test]
+async fn kinds_of_background_work_take_turns_at_a_full_disk_on_every_backend() {
+    for_each_backend(|store, backend| async move {
+        let disk = film(&store, "turns-disk").await;
+        let elsewhere = film(&store, "turns-elsewhere").await;
+        let store = store.as_ref();
+        let running = queue(store, JobKind::DvLevelsScan, disk, START).await;
+        let next = queue(store, JobKind::DvLevelsScan, disk, START).await;
+        let far = queue(store, JobKind::DvLevelsScan, elsewhere, START).await;
+        let index = queue(store, JobKind::FragmentIndexBuild, disk, START).await;
+        let later = queue(store, JobKind::FragmentIndexBuild, disk, START).await;
+        let not_due = queue(store, JobKind::FragmentIndexBuild, disk, i64::MAX / 2).await;
+
+        assert!(
+            !want(store, &index, START).await,
+            "{backend}: a free reader needs no want"
+        );
+        let mut token = claim(store, &running, START).await.expect("first reader");
+        assert!(
+            !want(store, &not_due, START).await,
+            "{backend}: work that is not due reserves nothing"
+        );
+        let waiting = |now_ms: i64| async move {
+            store
+                .jobs_waiting_for_reader(JobKind::FragmentIndexBuild, NODE, now_ms)
+                .await
+                .expect("waiting jobs")
+                .into_iter()
+                .map(|wait| wait.job.id)
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        assert_eq!(
+            waiting(START).await,
+            std::collections::BTreeSet::from([index.clone(), later.clone()]),
+            "{backend}: due builds on the full disk"
+        );
+        assert!(want(store, &index, START).await, "{backend}");
+        assert!(
+            waiting(START).await.is_empty(),
+            "{backend}: a fresh want ends the search"
+        );
+        assert!(
+            !want(store, &later, START + WANT_REFRESH_MS - 1).await,
+            "{backend}: a group writes a fresh want once"
+        );
+
+        // The reader is held for a whole slice while an index build waits.
+        let mut now = START;
+        while now < START + SLICE_MS {
+            assert!(
+                !store
+                    .reader_turn_is_over(&running, now)
+                    .await
+                    .expect("slice"),
+                "{backend}: {now}"
+            );
+            now += WANT_REFRESH_MS;
+            assert!(want(store, &index, now).await, "{backend}: {now}");
+            token = renew(store, token, now).await;
+        }
+        assert!(
+            store
+                .reader_turn_is_over(&running, now)
+                .await
+                .expect("slice"),
+            "{backend}: the slice is used up"
+        );
+        release(store, token, now).await;
+
+        assert!(
+            claim(store, &next, now + 1).await.is_none(),
+            "{backend}: the group that just read waits its turn"
+        );
+        assert!(
+            claim(store, &far, now + 1).await.is_some(),
+            "{backend}: another disk has turns of its own"
+        );
+        let token = claim(store, &index, now + 1)
+            .await
+            .unwrap_or_else(|| panic!("{backend}: the waiting group's turn"));
+        assert!(want(store, &next, now + 1).await, "{backend}");
+        let token = renew(store, token, now + 20_001).await;
+        assert!(
+            want(store, &later, now + 20_001).await,
+            "{backend}: more index work waits"
+        );
+        release(store, token, now + 20_001).await;
+        assert!(
+            claim(store, &next, now + 20_002).await.is_none(),
+            "{backend}: twenty seconds do not repay twenty minutes"
+        );
+        // The index worker went away: the reader is not kept for it.
+        assert!(
+            claim(store, &next, now + 20_000 + WANT_MS).await.is_none(),
+            "{backend}: the want still counts"
+        );
+        assert!(
+            claim(store, &next, now + 20_001 + WANT_MS).await.is_some(),
+            "{backend}: a want lapses"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn analysis_requests_take_turns_and_a_viewer_does_not_wait_on_every_backend() {
+    for_each_backend(|store, backend| async move {
+        let disk = film(&store, "request-turns").await;
+        let elsewhere = film(&store, "request-elsewhere").await;
+        let store = store.as_ref();
+        let index = queue(store, JobKind::FragmentIndexBuild, disk, START).await;
+        let levels = queue(store, JobKind::DvLevelsScan, disk, START).await;
+        let second = queue(store, JobKind::DvLevelsScan, elsewhere, START).await;
+        let request = |name: &str, file_id: i64| NewAnalysisRequest {
+            request_id: name.into(),
+            file_id,
+            source_size: 10_000,
+            source_mtime: 1,
+            component: "fragment_index".into(),
+            pipeline_version: "b".repeat(64),
+            video_identity: String::new(),
+            requested_generation: name.into(),
+            priority: "normal".into(),
+            trigger: "background".into(),
+            force_rebuild: false,
+            target_node_id: NODE.into(),
+            not_before_ms: START,
+            created_at_ms: START,
+        };
+        store
+            .enqueue_analysis_request(&request("turn-elsewhere", elsewhere))
+            .await
+            .expect("request on the second disk");
+        let request = store
+            .enqueue_analysis_request(&request("turn-request", disk))
+            .await
+            .expect("request");
+        let _second = claim(store, &second, START).await.expect("second disk");
+        let claimant = |now_ms: i64, pipeline: &str| AnalysisClaimant {
+            node_id: NODE.into(),
+            pipeline_version: Some(pipeline.repeat(64)),
+            targeted_only: false,
+            cross_node: false,
+            excluded_video_identities: Vec::new(),
+            mode: AnalysisClaimMode::All,
+            now_ms,
+        };
+        let token = claim(store, &index, START).await.expect("reader");
+        assert!(
+            !store
+                .want_reader_for_analysis(claimant(START, "c"))
+                .await
+                .expect("want"),
+            "{backend}: a node that cannot run the request does not ask"
+        );
+        assert!(
+            store
+                .want_reader_for_analysis(claimant(START, "b"))
+                .await
+                .expect("want"),
+            "{backend}"
+        );
+        assert!(
+            !store
+                .want_reader_for_analysis(claimant(START, "b"))
+                .await
+                .expect("want"),
+            "{backend}: one pass asks on every full disk"
+        );
+        assert!(want(store, &levels, START).await, "{backend}");
+        let token = renew(store, token, START + 20_000).await;
+        release(store, token, START + 20_000).await;
+
+        let now = START + 20_001;
+        assert!(
+            store
+                .claim_analysis_request(NODE, now, now + 30_000)
+                .await
+                .expect("claim")
+                .is_none(),
+            "{backend}: requests share the turn of the index builds"
+        );
+        assert!(store
+            .join_analysis_viewer(AnalysisViewerInterest {
+                analysis_request_id: request.request_id.clone(),
+                requested_generation: request.requested_generation.clone(),
+                pipeline_version: request.pipeline_version.clone(),
+                video_identity: request.video_identity.clone(),
+                target_node_id: request.target_node_id.clone(),
+                principal: plurx_core::playback_principal::PlaybackPrincipal::LocalUser {
+                    user_id: 1,
+                },
+                playback_id: "turn-viewer".into(),
+                now_ms: now,
+            })
+            .await
+            .expect("viewer"));
+        assert!(
+            store
+                .claim_analysis_request(NODE, now + 1, now + 30_001)
+                .await
+                .expect("claim")
+                .is_some(),
+            "{backend}: a viewer does not wait for background turns"
+        );
+    })
+    .await;
+}

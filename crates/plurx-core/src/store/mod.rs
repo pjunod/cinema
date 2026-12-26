@@ -121,10 +121,19 @@ mod background_job_dispatch;
 mod background_job_maintenance_indexes;
 mod background_job_waiter_indexes;
 pub mod delegation;
+pub mod device_sign_ins;
+#[cfg(feature = "hiqlite-store")]
+mod hiqlite_device_sign_ins;
 #[cfg(feature = "hiqlite-store")]
 mod hiqlite_playback_handoffs;
 pub mod playback_handoffs;
 pub use delegation::DelegationStore;
+pub use device_sign_ins::{
+    ClaimedDeviceSignIn, DeviceSignInDecision, DeviceSignInDecisionOutcome, DeviceSignInProgress,
+    DeviceSignInRedemption, DeviceSignInStatus, DeviceSignInStore, NearbyDeviceSignIn,
+    NewDeviceSignIn, DEVICE_SIGN_IN_MAX_LIVE, DEVICE_SIGN_IN_MAX_PER_ADDRESS,
+    DEVICE_SIGN_IN_MAX_PER_PROXY, DEVICE_SIGN_IN_TTL_SECS,
+};
 pub use playback_handoffs::{
     NewPlaybackHandoff, PlaybackHandoff, PlaybackHandoffRedeemOutcome, PlaybackHandoffRedemption,
     PlaybackHandoffStore, PlaybackHandoffTokenScope, PLAYBACK_HANDOFF_CODE_TTL_SECS,
@@ -345,6 +354,7 @@ mod planning_capacity;
 pub mod replicated;
 mod resource_settings_schema;
 pub use planning_capacity::{CapacityInstallation, PlanningCapacity};
+pub mod reader_turns;
 pub mod scan_request_v2;
 mod source_leases;
 #[cfg(all(test, feature = "hiqlite-store"))]
@@ -4979,10 +4989,16 @@ pub trait CurationStore: Send + Sync + 'static {
     ) -> Result<Option<crate::curation::Tag>, StoreError>;
     /// Deletes the tag with its memberships and rejections.
     async fn delete_tag(&self, id: i64) -> Result<bool, StoreError>;
-    /// Moves `from`'s memberships and rejections onto `into`, then deletes
-    /// `from`, in one transaction. Rows that named `from` are rewritten by
-    /// the caller.
-    async fn merge_tags(&self, from: i64, into: i64) -> Result<bool, StoreError>;
+    /// Applies `rows` (the rows that named `from`, rewritten by the caller),
+    /// moves `from`'s memberships and rejections onto `into`, then deletes
+    /// `from`, in one transaction.
+    async fn merge_tags(
+        &self,
+        from: i64,
+        into: i64,
+        rows: &[crate::curation::RowRewrite],
+        at_ms: i64,
+    ) -> Result<bool, StoreError>;
     /// The viewer-visible tags on one item, ascending.
     async fn item_tag_ids(&self, viewer: i64, item_id: i64) -> Result<Vec<i64>, StoreError>;
     /// Remove then add memberships of one tag, in one transaction. Items that
@@ -4990,6 +5006,16 @@ pub trait CurationStore: Send + Sync + 'static {
     async fn set_tag_members(
         &self,
         tag_id: i64,
+        add: &[i64],
+        remove: &[i64],
+        by: i64,
+        source: crate::curation::TagSource,
+        at_ms: i64,
+    ) -> Result<(), StoreError>;
+    /// Take tags off one item and put others on it, in one transaction.
+    async fn set_item_tags(
+        &self,
+        item_id: i64,
         add: &[i64],
         remove: &[i64],
         by: i64,
@@ -7269,6 +7295,7 @@ pub trait Store:
     + OfflinePackageStore
     + FileGrantStore
     + PlaybackHandoffStore
+    + DeviceSignInStore
     + DelegationStore
     + AccessTokenStore
     + BingeStore
@@ -7335,6 +7362,7 @@ impl<T> Store for T where
         + OfflinePackageStore
         + FileGrantStore
         + PlaybackHandoffStore
+        + DeviceSignInStore
         + DelegationStore
         + AccessTokenStore
         + BingeStore

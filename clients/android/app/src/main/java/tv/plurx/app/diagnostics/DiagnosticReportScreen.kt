@@ -4,8 +4,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.Image
 import androidx.compose.ui.graphics.asImageBitmap
 import android.graphics.Bitmap
-import com.google.zxing.BarcodeFormat
-import com.google.zxing.qrcode.QRCodeWriter
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -130,8 +128,4 @@ private fun DiagnosticIncidentFields(state: DiagnosticUI,draft: DiagnosticDraft)
     if (preview) draft.capture.events.takeLast(30).forEach { event -> Text("${event.utc} ${event.domain}/${event.kind} ${event.facts}",style=MaterialTheme.typography.bodySmall) }
 }
 
-internal fun diagnosticExportQR(url: String): Bitmap {
-    val matrix=QRCodeWriter().encode(url,BarcodeFormat.QR_CODE,256,256)
-    val pixels=IntArray(matrix.width*matrix.height) { index -> if (matrix[index%matrix.width,index/matrix.width]) android.graphics.Color.BLACK else android.graphics.Color.WHITE }
-    return Bitmap.createBitmap(pixels,matrix.width,matrix.height,Bitmap.Config.ARGB_8888)
-}
+internal fun diagnosticExportQR(url: String): Bitmap = tv.plurx.app.ui.qrBitmap(url)

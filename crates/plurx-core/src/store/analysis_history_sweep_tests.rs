@@ -929,6 +929,87 @@ fn upgrading_version_2_trims_stored_repeats_and_matches_a_fresh_database() {
     );
 }
 
+/// Every table whose rows go with their request by `ON DELETE CASCADE`,
+/// directly or through another of these, and the column naming the request.
+const REQUEST_CHILDREN: [(&str, &str); 4] = [
+    ("analysis_attempts", "request_id"),
+    ("analysis_coordination_roles", "request_id"),
+    (
+        "analysis_coordination_source_interests",
+        "analysis_request_id",
+    ),
+    ("analysis_source_checkpoints", "request_id"),
+];
+
+/// The same list, read from the schema's foreign keys.
+fn request_children(conn: &Connection) -> BTreeSet<String> {
+    ids(
+        conn,
+        "WITH RECURSIVE reference(child, parent) AS MATERIALIZED (
+           SELECT schema.name, key.\"table\"
+             FROM sqlite_schema schema JOIN pragma_foreign_key_list(schema.name) key
+            WHERE schema.type = 'table'),
+         child(name) AS (
+           SELECT 'analysis_requests'
+           UNION SELECT reference.child FROM reference JOIN child ON reference.parent = child.name)
+         SELECT name FROM child WHERE name <> 'analysis_requests'",
+    )
+}
+
+/// Give each stored request a row in every table that references it.
+fn seed_request_children(conn: &Connection) {
+    conn.execute_batch(
+        "INSERT INTO analysis_attempts(request_id,attempt,claim_node_id,claim_epoch,
+           claim_expires_at_ms,phase,started_at_ms,phase_updated_at_ms)
+         SELECT request_id,1,'node-a',1,1,'failed',1,1 FROM analysis_requests;
+         INSERT INTO analysis_coordination_roles(request_id,file_id,source_size,source_mtime,
+           origin_node_id,object_version,video_identity,contract_version,requested_generation)
+         SELECT request_id,file_id,source_size,source_mtime,'node-a','v','x',1,request_id
+           FROM analysis_requests;
+         INSERT INTO analysis_coordination_source_interests(analysis_request_id,
+           source_incarnation_id,association_json,authority_phase,expires_at_ms,updated_at_ms)
+         SELECT request_id,'source','{}','preparing',1,1 FROM analysis_requests;
+         INSERT INTO analysis_source_checkpoints(request_id,fence,owner_node_id,artifact_json)
+         SELECT request_id,1,'node-a','{}' FROM analysis_requests;",
+    )
+    .expect("request children");
+}
+
+/// A stored request that ran has an attempt. The one-time trims of version 2
+/// (v158) and version 3 (v175) must take every child of the requests they
+/// delete, or the step's integrity check refuses to start the server.
+#[test]
+fn one_time_trims_take_the_children_of_the_requests_they_delete() {
+    for step in [158_usize, 175] {
+        let conn = SqliteStore::open_migrated_through(step - 1).expect("predecessor");
+        seed_files(&conn);
+        // More than a group's 20 newest, all failed forced repeats.
+        for run in 0..25_i64 {
+            let id = format!("forced-{run:02}");
+            insert_run(&conn, &id, "x", true, "failed", 10 + run);
+        }
+        seed_request_children(&conn);
+        SqliteStore::migrate(&conn).unwrap_or_else(|error| panic!("upgrade at v{step}: {error}"));
+        assert_eq!(all_ids(&conn), set(&["forced-24"]), "v{step}");
+        assert_eq!(
+            request_children(&conn),
+            set(&REQUEST_CHILDREN.map(|(table, _)| table)),
+            "seed every table that references a request"
+        );
+        for (table, column) in REQUEST_CHILDREN {
+            assert_eq!(
+                ids(&conn, &format!("SELECT {column} FROM {table}")),
+                set(&["forced-24"]),
+                "{table} at v{step}"
+            );
+        }
+        let enforced: bool = conn
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .expect("foreign keys");
+        assert!(enforced, "v{step} leaves foreign keys on");
+    }
+}
+
 /// Terminal requests that are all current, each the only request of its
 /// target: none is a candidate.
 fn seed_current_history(conn: &Connection, count: usize) {

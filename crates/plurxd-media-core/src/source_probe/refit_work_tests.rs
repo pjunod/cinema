@@ -1120,17 +1120,33 @@ async fn stalled_yields_are_bounded() {
         }),
         _ => None,
     };
-    assert_eq!(stalled(interrupted(&job, 0, 0)), Some(1));
+    assert_eq!(stalled(interrupted(&job, "node-a", 0, 0)), Some(1));
     job.checkpoint = Some(serde_json::json!({ "refit_stalled_yields": 3 }));
     assert_eq!(
-        stalled(interrupted(&job, 2, 5)),
+        stalled(interrupted(&job, "node-a", 2, 5)),
         Some(0),
         "progress resets it"
     );
-    assert_eq!(stalled(interrupted(&job, 2, 2)), Some(4));
+    let JobSettlement::Yield { checkpoint, .. } = interrupted(&job, "node-a", 2, 5) else {
+        panic!("progress yields");
+    };
+    let mut kept = job.clone();
+    kept.checkpoint = checkpoint;
+    let now = now_ms();
+    assert!(
+        kept_elsewhere(&kept, "node-b", now),
+        "another node would decode the kept scenes again"
+    );
+    assert!(!kept_elsewhere(&kept, "node-a", now));
+    assert!(
+        !kept_elsewhere(&kept, "node-b", now + 3 * 60 * 60 * 1000),
+        "a node that stays away does not keep the job"
+    );
+    assert!(!kept_elsewhere(&job, "node-b", now));
+    assert_eq!(stalled(interrupted(&job, "node-a", 2, 2)), Some(4));
     job.checkpoint = Some(serde_json::json!({ "refit_stalled_yields": MAX_STALLED_YIELDS }));
     assert!(matches!(
-        interrupted(&job, 2, 2),
+        interrupted(&job, "node-a", 2, 2),
         JobSettlement::Retry { error_code, .. } if error_code == "refit_preempted"
     ));
     active.finish().await;
@@ -1577,6 +1593,7 @@ pub async fn disabling_all_platforms_yields_active_catalogue_work_until_reenable
         file_id: 1,
         probe_pipeline: "probe".into(),
         probe_after: None,
+        progress: None,
     };
     assert!(task.should_yield(&state).await.expect("disabled"));
     fx.store
@@ -1587,6 +1604,129 @@ pub async fn disabling_all_platforms_yields_active_catalogue_work_until_reenable
         .should_yield(&state)
         .await
         .expect("enabled without preempting probes"));
+
+    // A full fit past its slice, with an index build waiting for the disk.
+    let film = title(&fx, "slice", 7, true).await;
+    fx.store
+        .put_setting("jobs.source_readers_per_root", "1")
+        .await
+        .expect("one background reader");
+    let end = now_ms();
+    let start = end - plurx_core::store::reader_turns::SLICE_MS - 60_000;
+    let queue = |payload: JobPayload, name: &'static str| {
+        let store = Arc::clone(&fx.store);
+        async move {
+            let id = uuid::Uuid::new_v4().to_string();
+            let accepted = store
+                .enqueue_job(EnqueueJob {
+                    id: id.clone(),
+                    payload,
+                    dedupe_key: name.into(),
+                    priority: 0,
+                    not_before_ms: start,
+                    now_ms: start,
+                    request: JobRequest {
+                        scope: name.into(),
+                        request_id: name.into(),
+                        request_digest: "e".repeat(64),
+                        consumer_kind: "analysis".into(),
+                        consumer_ref: name.into(),
+                        target_node_id: None,
+                        deadline_ms: None,
+                        retain_identity: false,
+                    },
+                })
+                .await
+                .expect("enqueue");
+            assert!(matches!(accepted, EnqueueOutcome::Accepted { .. }));
+            id
+        }
+    };
+    // Any Dolby Vision job stands in for the fit: only its lease matters.
+    let held = queue(
+        JobPayload::DvLevelsScan {
+            file_id: film.id,
+            source_size: film.size,
+            source_mtime: film.mtime,
+        },
+        "slice-holder",
+    )
+    .await;
+    let waiting = queue(
+        JobPayload::FragmentIndexBuild {
+            file_id: film.id,
+            source_generation: "slice".into(),
+            source_size: film.size,
+            source_mtime: film.mtime,
+            source_sha256: "d".repeat(64),
+            cache_key: "c".repeat(64),
+            pipeline_digest: "a".repeat(64),
+        },
+        "slice-waiter",
+    )
+    .await;
+    let plurx_core::store::background_jobs::ClaimOutcome::Claimed { job } = fx
+        .store
+        .claim_job(ClaimJob {
+            job_id: held.clone(),
+            expected_revision: 0,
+            node_id: "refit-node".into(),
+            boot_id: uuid::Uuid::new_v4().to_string(),
+            claim_id: uuid::Uuid::new_v4().to_string(),
+            kind: JobKind::DvLevelsScan,
+            payload_version: 1,
+            now_ms: start,
+            dispatched_at_ms: start,
+        })
+        .await
+        .expect("claim")
+    else {
+        panic!("the holder claims the reader");
+    };
+    let mut token = job.token.expect("token");
+    let mut now = start;
+    while now < end {
+        now = (now + 20_000).min(end);
+        fx.store
+            .want_reader_for_jobs(std::slice::from_ref(&waiting), "refit-node", now)
+            .await
+            .expect("want");
+        let renewed = fx
+            .store
+            .renew_jobs(plurx_core::store::background_jobs::RenewJobs {
+                tokens: vec![token],
+                now_ms: now,
+            })
+            .await
+            .expect("renew")
+            .pop();
+        let Some(plurx_core::store::background_jobs::RenewOutcome::Renewed { token: next }) =
+            renewed
+        else {
+            panic!("the holder keeps its reader");
+        };
+        token = next;
+    }
+    task.job_id = held;
+    assert!(
+        !task.should_yield(&state).await.expect("quick fit"),
+        "a fit that keeps no progress runs through"
+    );
+    let spool = spool_in(&fx.root, "slice");
+    let mut run = spool.open_run().await.expect("run file");
+    use std::io::Write;
+    let lines = scene_lines(&mixed_scenes(), 48);
+    writeln!(run, "{}", lines[0]).expect("first scene");
+    task.progress = Some(spool);
+    assert!(
+        !task.should_yield(&state).await.expect("no new scene"),
+        "stopping now would lose the slice's work"
+    );
+    writeln!(run, "{}", lines[1]).expect("second scene");
+    assert!(
+        task.should_yield(&state).await.expect("slice over"),
+        "the next kind of work gets the disk"
+    );
 }
 
 #[tokio::test]
@@ -1983,7 +2123,7 @@ async fn a_titles_full_fit_waits_for_its_delayed_quick_one_but_not_for_ever() {
     let quick = quick_source(&quick_demand(&fx.store, file.id).await.expect("demand"));
     let (job, active) = attempt(&fx.store, &quick).await;
     let before = now_ms();
-    let settlement = interrupted(&job, 0, 0);
+    let settlement = interrupted(&job, "node-a", 0, 0);
     let JobSettlement::Yield { not_before_ms, .. } = &settlement else {
         panic!("{settlement:?}");
     };
@@ -2021,7 +2161,7 @@ async fn a_titles_full_fit_waits_for_its_delayed_quick_one_but_not_for_ever() {
     for stalled in [MAX_STALLED_YIELDS, 500] {
         job.checkpoint = Some(serde_json::json!({ "refit_stalled_yields": stalled }));
         let before = now_ms();
-        let settlement = interrupted(&job, 0, 0);
+        let settlement = interrupted(&job, "node-a", 0, 0);
         let JobSettlement::Yield {
             not_before_ms,
             checkpoint,

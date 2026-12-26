@@ -198,6 +198,37 @@ class TwoTrackReader(unittest.TestCase):
         self.assertEqual((summary["bl_start"], summary["el_start"]), (2000, 3000))
         self.assertLess(summary["bl_pos"], summary["el_pos"])
 
+    def test_a_seeked_matroska_copy_keeps_the_metadata_before_the_enhancement_keyframe(self):
+        # What `copy_video_args` adds for a separate enhancement track.
+        source = self.staggered()
+
+        def cut(at, *options):
+            path = self.work / f"cut-{at}-{len(options)}.mkv"
+            subprocess.run([FFMPEG, "-nostdin", "-v", "quiet", "-y", "-noaccurate_seek", "-ss",
+                            str(at), "-copyts", "-i", str(source), "-map", "0:0", "-map", "0:1",
+                            "-c", "copy", "-bsf:v:1", "filter_units=pass_types=62", *options,
+                            str(path)], check=True, timeout=30)
+            found = subprocess.run(["ffprobe", "-v", "error", "-of", "json", "-show_data_hash",
+                                    "md5", "-show_entries", "packet=stream_index,pts,data_hash",
+                                    str(path)], capture_output=True, text=True, check=True)
+            tracks = ({}, {})
+            for packet in json.loads(found.stdout)["packets"]:
+                tracks[packet["stream_index"]][packet["pts"]] = packet["data_hash"]
+            return tracks
+
+        _, every = cut(0)
+        self.assertEqual(len(every), PICTURES)
+        targets = [.5, 1.1, 1.3, 1.9, 2.1, 2.9, 3.1, 3.9]
+        with ThreadPoolExecutor(4) as pool:
+            kept = list(pool.map(lambda at: cut(at, "-copyinkf:v:1"), targets))
+        for at, (pictures, metadata) in zip(targets, kept):
+            self.assertTrue(pictures, at)
+            self.assertEqual({time: metadata.get(time) for time in pictures},
+                             {time: every[time] for time in pictures}, at)
+        # Without the option FFmpeg drops the first pictures' metadata.
+        pictures, metadata = cut(2.1)
+        self.assertTrue(set(pictures) - set(metadata))
+
     def test_enhancement_track_without_cues(self):
         """Cues that list only the base leave no index to the enhancement's
         keyframes, so the reader has to step back until one shows."""

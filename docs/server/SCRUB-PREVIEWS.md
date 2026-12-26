@@ -3,9 +3,10 @@
 **Status:** built · **API:** [API.md §6](../API.md) · **Input rules:** [PLAYER-INPUT-CONTRACT.md](../clients/PLAYER-INPUT-CONTRACT.md)
 
 While a viewer moves the seek bar, the player shows a small picture of the
-target position above the bar, next to its time. An idle node makes the
-pictures ahead of time. A request never makes one, and the time is always
-shown at once, with or without a picture.
+target position above the bar, next to its time. Idle nodes make the pictures
+ahead of time, and a video somebody opens gets its own right away, while it
+plays. A request never waits for a picture, and the time is always shown at
+once, with or without one.
 
 ## What a set is
 
@@ -29,20 +30,21 @@ Replacing the file, learning later that it is Dolby Vision, or changing the
 recipe in a later version gives a new generation; the old set is never served
 for the new one and is removed.
 
-## Making sets: the idle sweep
+## Making sets: the sweep
 
 `plurxd-media-core/src/scrub_previews/sweep.rs`. One sweep per node, one CPU
-thread, one file at a time. It is the lowest class of work there is:
+thread, one file at a time, in a process of the lowest CPU and disk priority.
+For files nobody opened it runs only on an idle node:
 
 | Rule | Value |
 |---|---|
 | A run keeps the background lane for at most | 20 s |
 | The lane is then free for | 30 s; 8 s for a video a viewer opened |
-| Wait after finding the node or the source busy | 20 s |
+| Wait after finding the node or the source busy | 20 s; 10 s for a video a viewer opened |
 | Checks for local demand while a frame decodes | every 100 ms |
 | Checks that the media root still has room, cluster-wide | every 2 s |
 
-A run stops, and kills the frame it is decoding, when a viewer or an offline
+Such a run stops, and kills the frame it is decoding, when a viewer or an offline
 download wants capacity on the node, when playback needs the media root, or when
 other readers hold every reader slot the operator gave it. Finished sheets stay
 and the set resumes after the last one, also after a restart.
@@ -79,7 +81,43 @@ resume, an index or any other read of that root, and never refuses one. The rest
 backlog leaves the root free.
 
 Order: files a viewer opened that have no set, then the library newest first.
-Opening a video only moves it up this list; nothing starts while it plays.
+Several opened files take turns, one run each, so a film opened second does not
+wait for the first one's whole set.
+
+### A video a viewer opened
+
+It does not wait for an idle node, because its viewer may scrub any moment:
+
+- It is admitted as companion work, like a chapter thumbnail: one CPU thread
+  that no stream holds. A node whose threads are all taken makes nothing.
+- It stops within about 0.1 s when any stream is refused capacity, also one that
+  does not queue, such as a restart after a seek or a prepared change of quality,
+  and stays away for 10 s. It also stops when an offline download waits and for
+  an upgrade. A start that fits beside it does not stop it.
+- It reads the media root only while every stream of that root either says it
+  can leave the source alone, or was seen in the last 15 s with more than its low
+  mark buffered (48 s for a copied film). Other background work needs the first:
+  a stream that ffmpeg reads never says so, and would keep pictures away for the
+  whole film.
+- It takes the background lane if that is free within 2 s, and keeps its turn
+  for up to 5 s while the store and the storage answer. If a job has the lane it
+  runs beside that job, because an encode for the cache may take hours. It does
+  not stop the job for the lane, though a job that reads the same media root
+  makes way there (above). A library scan, a playback test, an index or a
+  soundtrack or subtitle job that gets the lane next asks such a run to leave and
+  waits up to 2 s for that. An encode for the cache starts only between runs. The
+  tone-map census an operator starts may run beside one. A run without the lane
+  starts beside no other companion work.
+- It goes on until the set is done, also after the viewer left.
+
+Which node makes it is settled when the player asks for the manifest, at most
+once in 10 s per file. A node already adding to the set keeps it; if that node
+says it is busy, the one that was asked looks again every 30 s and goes on once
+the set has not grown for 90 s. Else it is the
+node that was asked, if that has no viewer and no other opened video. Else the
+others are asked one after the other, and the first that is free and can open the
+file takes it. If none does, the node that was asked makes it beside its viewers.
+A node too old to know the question counts as busy.
 
 A file that cannot be decoded is noted and tried again after 30 days, or at
 once when the file or the node's ffmpeg abilities change. Three frames in a row
@@ -134,6 +172,15 @@ that long, which was generated for the test.
 With the gaps between runs, the two-hour 720p set took 75 seconds from start to
 finish on an idle server. A thousand films therefore need roughly 2 to 7 GB.
 
+While a film plays, measured on 24 December 2026 on the same kind of Mac with a
+40-minute 4K HEVC film in the web player. One picture cost 0.2 s of CPU and
+about 210 MB of memory while it was decoded.
+
+| Stream | Ready after the first minute or so | Playback |
+|---|---|---|
+| Copied | 200 of 241 pictures in 75 s | 0 of 1,809 frames dropped |
+| Re-encoded to 720p | 125 of 241 in 60 s; it stepped aside twice | a jump to an unbuffered place played after 1.4 s |
+
 Decoding exactly to each mark instead of taking the keyframe cost 0.9 to 1.9 s
 of CPU per tile on the same 4K files. Not measured: a full-length commercial
 film, a library on a NAS (one seek and one keyframe are read per tile), and a
@@ -143,7 +190,7 @@ small Intel or ARM server, where the CPU time will be several times higher.
 
 | Case | Behaviour |
 |---|---|
-| Cluster | Each node keeps its own sets; nothing is replicated. A node looks at its peers before every run on a set and leaves the file alone if one holds it. On a request, a node without a complete set asks the others (1.5 s for the manifest, 4 s for a sheet) and passes the first good answer through without storing it. If two nodes started the same set, the lower node id finishes it. A partial set untouched for an hour counts as abandoned |
+| Cluster | Each node keeps its own sets; nothing is replicated. A node looks at its peers before every run on a set and leaves the file alone if one holds it. On a request, a node without a complete set asks the others (1.5 s for the manifest, 4 s for a sheet) and passes the first good answer through without storing it. If two nodes started the same set, the one that got further finishes it, or the lower node id if they are level. A partial set untouched for an hour counts as abandoned, for a video a viewer opened after 90 s |
 | Shared libraries | The receiver asks the Source for the manifest and sheets over the sharing routes, under the Source's own switch. A Source too old to know them refuses, and the time is shown alone |
 | Offline downloads | The time alone. A downloaded title asks the server for nothing while it plays, and the download does not carry tiles |
 | Recordings | Like any other file, once finished |
@@ -165,7 +212,7 @@ All four follow the same rules, so that a picture can never slow a seek:
 3. Load one sheet at a time. When the viewer has moved on, the latest place is
    loaded next and the ones in between are skipped.
 4. Retry a sheet that failed after 10 s; ask again for an unfinished set's
-   manifest after 60 s. Drop every sheet when the generation changes.
+   manifest after 15 s, when the viewer scrubs. Drop every sheet when the generation changes.
 5. Show the time at once. Never wait for, seek for or reopen anything because
    of a picture.
 

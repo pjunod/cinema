@@ -284,6 +284,10 @@ const LUMINANCE_SCHEMA_MIGRATION_SOURCE: i64 = FIELD_ORDER_SCHEMA_VERSION;
 /// learner admission" and must not.
 pub const AUTH_LEARNER_PROTOCOL: i64 = 5;
 
+/// How often [`TimedClient::catch_up_local_replica`] looks at the applied index.
+const LOCAL_CATCH_UP_POLL: Duration = Duration::from_millis(5);
+/// Its limit: short enough to leave the request that wrote room to answer.
+const LOCAL_CATCH_UP_LIMIT: Duration = Duration::from_secs(2);
 const STORE_TIMEOUT: Duration = crate::cluster::timing::store::STORE_TIMEOUT;
 const AUTHORITY_READ_TIMEOUT_RETRY_DELAY: Duration =
     crate::cluster::timing::store::AUTHORITY_READ_TIMEOUT_RETRY_DELAY;
@@ -1617,6 +1621,44 @@ impl TimedClient {
         }
     }
 
+    /// Wait until this process's replica has applied everything the cluster had
+    /// committed when the call began, so a local read that follows sees every
+    /// write acknowledged before it. A client without a replica here has
+    /// nothing to wait for.
+    pub(super) async fn catch_up_local_replica(
+        &self,
+        method: &'static str,
+    ) -> Result<(), StoreError> {
+        if !self.has_local_replica() {
+            return Ok(());
+        }
+        let mark = self
+            .inner()
+            .local_db_applied_mark()
+            .map_err(database_error)?;
+        time_store_operation(
+            &STORE_OPERATION_METRICS,
+            StoreOperationClass::AuthorityRead,
+            method,
+            async {
+                tokio::time::timeout(
+                    LOCAL_CATCH_UP_LIMIT,
+                    timeout_store(async {
+                        let committed = self.inner().db_quorum_watermark().await?.committed_index;
+                        while mark.applied_index() < committed {
+                            tokio::time::sleep(LOCAL_CATCH_UP_POLL).await;
+                        }
+                        Ok::<_, hiqlite::Error>(())
+                    }),
+                )
+                .await
+                .unwrap_or_else(|_| Err(StoreError::Database(REPLICATED_STORE_TIMEOUT.to_owned())))
+            },
+            |()| true,
+        )
+        .await
+    }
+
     #[cfg(target_os = "linux")]
     pub(super) fn dvr_trial_membership(&self) -> Option<hiqlite::LocalDbRaftMetrics> {
         match &self.inner {
@@ -2611,6 +2653,12 @@ impl HiqliteAuthStore {
                 "authored HDR10+ extension has not been committed by a voter".into(),
             ));
         }
+        // Every background claim reads the reader turns.
+        if !store.has_reader_turn_schema().await? {
+            return Err(StoreError::Migration(
+                "reader turns have not been committed by a voter".into(),
+            ));
+        }
         Ok(store)
     }
 
@@ -2723,6 +2771,8 @@ impl HiqliteAuthStore {
         |store, admission, _| Box::pin(store.install_dv_title_jobs_schema(admission)),
         |store, admission, _| Box::pin(store.install_enhancement_admin_priority_schema(admission)),
         |store, admission, _| Box::pin(store.install_playback_handoffs_schema(admission)),
+        |store, admission, _| Box::pin(store.install_device_sign_ins_schema(admission)),
+        |store, admission, _| Box::pin(store.install_device_sign_in_nearby_schema(admission)),
         |store, admission, _| Box::pin(store.install_access_tokens_schema(admission)),
         |store, admission, _| Box::pin(store.install_delegation_schema(admission)),
         |store, admission, _| Box::pin(store.install_dispatch_turns(admission)),
@@ -2767,6 +2817,7 @@ impl HiqliteAuthStore {
         // Binge first: the version-2 watch-signal triggers read its tables.
         |store, admission, _| Box::pin(store.install_binge_schema(admission)),
         |store, admission, _| Box::pin(store.install_watch_signal_schema(admission)),
+        |store, admission, _| Box::pin(store.install_reader_turn_schema(admission)),
     ];
 
     /// `fresh` is true only while bootstrapping a new cluster.
@@ -5586,6 +5637,102 @@ impl HiqliteAuthStore {
         ))
     }
 
+    async fn device_sign_ins_schema_version(&self) -> Result<Option<i64>, StoreError> {
+        let rows = self
+            .client()
+            // authority: committed device sign-in shape fences extension migration and admission.
+            .query_consistent_map::<RemoteShapeRow, _>(
+                "device_sign_ins_schema_version",
+                super::device_sign_ins::SHAPE_SQL,
+                params!(),
+            )
+            .await?;
+        let shape = rows
+            .into_iter()
+            .map(|r| (r.name, r.sql))
+            .collect::<Vec<_>>();
+        let version = super::device_sign_ins::version(&shape)?;
+        if version == Some(1) {
+            let rows = self
+                .client()
+                // authority: admission must observe the committed marker paired with the shape.
+                .query_consistent_map::<CountRow, _>(
+                    "device_sign_ins_schema_version",
+                    super::device_sign_ins::MARKER_SQL,
+                    params!(),
+                )
+                .await?;
+            if !matches!(rows.as_slice(), [row] if row.count == 1) {
+                return Err(StoreError::Migration(
+                    "device sign-in schema marker missing".into(),
+                ));
+            }
+        }
+        Ok(version)
+    }
+
+    async fn install_device_sign_ins_schema(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        admit_schema_migration(admission)?;
+        if self.device_sign_ins_schema_version().await? == Some(1) {
+            return Ok(());
+        }
+        let statements = super::device_sign_ins::statements()
+            .into_iter()
+            .map(|sql| (sql, params!()))
+            .collect::<Vec<_>>();
+        admit_schema_migration(admission)?;
+        let result = self.schema_migration_transaction(statements).await;
+        if self.device_sign_ins_schema_version().await? == Some(1) {
+            return Ok(());
+        }
+        result?;
+        Err(StoreError::Migration(
+            "device sign-in schema install did not settle".into(),
+        ))
+    }
+
+    async fn has_device_sign_in_nearby_schema(&self) -> Result<bool, StoreError> {
+        let rows = self
+            .client()
+            // authority: the committed nearby table fences its own install and admission.
+            .query_consistent_map::<RemoteShapeRow, _>(
+                "device_sign_in_nearby_schema",
+                super::device_sign_ins::NEARBY_SHAPE_SQL,
+                params!(),
+            )
+            .await?;
+        let shape = rows
+            .into_iter()
+            .map(|r| (r.name, r.sql))
+            .collect::<Vec<_>>();
+        super::device_sign_ins::nearby_installed(&shape)
+    }
+
+    /// The nearby prompt's table beside `device_sign_ins`.
+    async fn install_device_sign_in_nearby_schema(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        admit_schema_migration(admission)?;
+        if self.has_device_sign_in_nearby_schema().await? {
+            return Ok(());
+        }
+        admit_schema_migration(admission)?;
+        let result = self
+            .schema_migration_transaction([(super::device_sign_ins::NEARBY_SCHEMA, params!())])
+            .await;
+        if self.has_device_sign_in_nearby_schema().await? {
+            return Ok(());
+        }
+        result?;
+        Err(StoreError::Migration(
+            "device sign-in nearby schema install did not settle".into(),
+        ))
+    }
+
     async fn access_tokens_schema_version(&self) -> Result<Option<i64>, StoreError> {
         let rows = self
             .client()
@@ -6267,6 +6414,48 @@ impl HiqliteAuthStore {
         installed?;
         Err(StoreError::Migration(
             "maintenance index install did not settle".into(),
+        ))
+    }
+
+    async fn has_reader_turn_schema(&self) -> Result<bool, StoreError> {
+        let rows = self
+            .client()
+            // authority: every claim reads these tables, so the committed catalog decides.
+            .query_consistent_map::<RemoteShapeRow, _>(
+                "reader_turn_schema",
+                super::reader_turns::SHAPE_SQL,
+                params!(),
+            )
+            .await?;
+        let shape = rows
+            .into_iter()
+            .map(|row| (row.name, row.sql))
+            .collect::<Vec<_>>();
+        super::reader_turns::has_schema(&shape)
+    }
+
+    /// Turns at a full disk's readers (standalone v178): two additive tables
+    /// and a trigger on `source_leases`. Installed after the lease objects.
+    async fn install_reader_turn_schema(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        admit_schema_migration(admission)?;
+        if self.has_reader_turn_schema().await? {
+            return Ok(());
+        }
+        let statements = super::reader_turns::statements()
+            .into_iter()
+            .map(|sql| (sql, params!()))
+            .collect::<Vec<_>>();
+        admit_schema_migration(admission)?;
+        let result = self.schema_migration_transaction(statements).await;
+        if self.has_reader_turn_schema().await? {
+            return Ok(());
+        }
+        result?;
+        Err(StoreError::Migration(
+            "reader turn schema install did not settle".into(),
         ))
     }
 
@@ -8546,6 +8735,8 @@ impl HiqliteAuthStore {
             ("DELETE FROM binge_skip".to_owned(), params!()),
             ("DELETE FROM binge_holder_ref".to_owned(), params!()),
             ("DELETE FROM binge_holder_sent".to_owned(), params!()),
+            ("DELETE FROM device_sign_in_nearby".to_owned(), params!()),
+            ("DELETE FROM device_sign_ins".to_owned(), params!()),
             ("DELETE FROM trakt_auth".to_owned(), params!()),
             ("DELETE FROM watch_state".to_owned(), params!()),
             ("DELETE FROM reading_state".to_owned(), params!()),

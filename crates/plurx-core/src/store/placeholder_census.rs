@@ -87,6 +87,10 @@ pub(super) const STORE_SOURCES: &[(&str, &str)] = &[
         include_str!("hiqlite_playback_handoffs.rs"),
     ),
     (
+        "hiqlite_device_sign_ins.rs",
+        include_str!("hiqlite_device_sign_ins.rs"),
+    ),
+    (
         "hiqlite_jellyfin_identity.rs",
         include_str!("hiqlite_jellyfin_identity.rs"),
     ),
@@ -183,6 +187,10 @@ const SQLITE_SOURCES: &[(&str, &str)] = &[
         "playback_handoffs.rs",
         include_str!("sqlite/playback_handoffs.rs"),
     ),
+    (
+        "device_sign_ins.rs",
+        include_str!("sqlite/device_sign_ins.rs"),
+    ),
     ("pretranscode.rs", include_str!("sqlite/pretranscode.rs")),
     ("publication.rs", include_str!("sqlite/publication.rs")),
     ("reading.rs", include_str!("sqlite/reading.rs")),
@@ -207,6 +215,7 @@ const SQLITE_SOURCES: &[(&str, &str)] = &[
 /// statement, and is never judged.
 const SHARED_CONSTANT_SOURCES: &[(&str, &str)] = &[
     ("playback_handoffs.rs", include_str!("playback_handoffs.rs")),
+    ("device_sign_ins.rs", include_str!("device_sign_ins.rs")),
     ("jellyfin_login.rs", include_str!("jellyfin_login.rs")),
     ("jellyfin_catalog.rs", include_str!("jellyfin_catalog.rs")),
     ("jellyfin_play.rs", include_str!("jellyfin_play.rs")),

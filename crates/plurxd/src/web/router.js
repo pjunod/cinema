@@ -61,6 +61,7 @@ async function render(){
     clearAutoplayNextPreparation();
   const generation=++PAGE_RENDER_GENERATION;
   CinemaRemote.clear();
+  if(typeof linkDeviceRelease==="function")linkDeviceRelease();
   cinemaRemoteRouteChanged();
   if(typeof sharedArtworkRetire==="function")sharedArtworkRetire(true);
   if(typeof sharedDecisionRetire==="function")sharedDecisionRetire();
@@ -69,6 +70,7 @@ async function render(){
   if(!TOKEN||!ME) return boot();
   clearInterval(PAGE_TIMER); PAGE_TIMER=null;
   if(!ACT_TIMER) ACT_TIMER=setInterval(pollActivity,4000);
+  if(typeof deviceSignInNearbyStart==="function")deviceSignInNearbyStart();
   // One global timer for due reminders, beside the activity one and for the
   // same reason: the overlay belongs to every page, so a per-page poller would
   // be started and stopped by routes that have nothing to do with it. Thirty
@@ -101,6 +103,7 @@ async function render(){
   dvrRouteChanged(h);
   try{
     if(h.startsWith("#/curator-consent?")) await viewCuratorConsent(generation);
+    else if(linkDeviceRoute(h)) await viewLinkDevice(generation);
     else if(h==="#/curator-connections") await viewCuratorConnections(generation);
     else if(h.startsWith("#/read/")) await viewReader(h.split("/")[2],h.split("/")[3]);
     else if(h==="#/shared"||h.startsWith("#/shared/")) await viewSharedCatalogue(generation);
