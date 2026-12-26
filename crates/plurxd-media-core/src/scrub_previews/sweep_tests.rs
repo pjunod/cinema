@@ -898,12 +898,10 @@ async fn an_opened_film_leaves_for_a_start_that_lacks_capacity_only() {
         return;
     };
     let transcode = &fixture.sweep.deps.transcode;
+    let turn = transcode.wanted_scrub_previews_turn(LANE_WAIT).await;
+    assert!(turn.is_some(), "a free lane");
     let admission = transcode
-        .wanted_scrub_previews_turn(LANE_WAIT)
-        .await
-        .expect("a free lane");
-    let admission = transcode
-        .admit_wanted_scrub_previews(admission)
+        .admit_wanted_scrub_previews(turn)
         .await
         .expect("a free thread");
     let mut start = transcode
@@ -959,6 +957,78 @@ async fn an_opened_film_stands_in_line_for_the_lane_and_stops_no_job() {
         "a job that only tries does not get ahead"
     );
     assert!(pictures.await.is_some());
+}
+
+#[tokio::test]
+async fn an_opened_film_gets_its_pictures_beside_a_job_that_keeps_the_lane() {
+    let Some(mut fixture) = fixture(70, CLOSED_GOPS).await else {
+        return;
+    };
+    let transcode = Arc::clone(&fixture.sweep.deps.transcode);
+    let previews = Arc::clone(&fixture.sweep.deps.previews);
+    // An encode for the cache has the lane and an encoder for hours.
+    let lane = transcode.background_heavy_gate();
+    let job = Arc::clone(&lane).acquire_owned().await.expect("lane");
+    let encoder = transcode
+        .admissions()
+        .try_acquire(1, Priority::Background)
+        .expect("encoder");
+    previews.want(fixture.file.id);
+    for _ in 0..3 {
+        fixture.sweep.turn(&CancellationToken::new()).await;
+    }
+    assert_eq!(previews.snapshot().sets_built, 1);
+    drop((job, encoder));
+    // Nobody opened this one, so it still waits for the lane.
+    assert!(transcode.admit_scrub_previews().await.is_some());
+    let _job = Arc::clone(&lane).acquire_owned().await.expect("lane");
+    assert!(transcode.admit_scrub_previews().await.is_none());
+}
+
+#[tokio::test]
+async fn pictures_without_the_lane_leave_the_other_jobs_their_turn() {
+    let Some(fixture) = fixture(70, CLOSED_GOPS).await else {
+        return;
+    };
+    let transcode = Arc::clone(&fixture.sweep.deps.transcode);
+    let budget = transcode.software_budget().await;
+    let lane = transcode.background_heavy_gate();
+    let job = Arc::clone(&lane).acquire_owned().await.expect("lane");
+    // Another companion may be a qualification that must not be disturbed.
+    let helper = transcode
+        .admissions()
+        .try_admit_software(budget, 1, Priority::Companion)
+        .expect("a thread");
+    assert!(transcode.admit_wanted_scrub_previews(None).await.is_none());
+    drop(helper);
+    let pictures = transcode
+        .admit_wanted_scrub_previews(None)
+        .await
+        .expect("beside the job");
+    assert!(!transcode.fragment_must_yield(&pictures));
+    assert!(!transcode.wanted_scrub_previews_must_wait());
+    // The job is over. A scan needs every thread; the pictures leave for it
+    // although it never had to wait for the lane.
+    drop(job);
+    let shutdown = CancellationToken::new();
+    let leave = async {
+        fixture
+            .sweep
+            .wait_to_yield(&pictures, true, std::future::pending(), &shutdown)
+            .await;
+        drop(pictures);
+    };
+    let (scan, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(transcode.admit_interactive_library(), leave)
+    })
+    .await
+    .expect("asked to leave");
+    let scan = scan.expect("the scan runs");
+    assert!(!transcode.fragment_must_yield(&scan));
+    assert!(transcode.admit_wanted_scrub_previews(None).await.is_none());
+    drop(scan);
+    assert!(!transcode.wanted_scrub_previews_must_wait());
+    assert!(transcode.admit_wanted_scrub_previews(None).await.is_some());
 }
 
 #[tokio::test]
@@ -1046,7 +1116,7 @@ async fn an_opened_film_leaves_for_a_stream_that_was_refused_once_and_went_away(
     let budget = transcode.software_budget().await;
     let turn = transcode.wanted_scrub_previews_turn(LANE_WAIT).await;
     let admission = transcode
-        .admit_wanted_scrub_previews(turn.expect("lane"))
+        .admit_wanted_scrub_previews(turn)
         .await
         .expect("thread");
     // A successor that fits is prepared beside the pictures.

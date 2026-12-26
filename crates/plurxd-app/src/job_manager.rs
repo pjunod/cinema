@@ -9918,6 +9918,7 @@ impl JobManager {
             crate::subtitles::SparseTimeline::Raw,
             Some(attested.observation.object_version.as_str()),
             crate::process_control::ChildWork::background("subtitle source extraction"),
+            &stage,
         )
         .await
         .map_err(|error| match error {

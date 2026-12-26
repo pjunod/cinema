@@ -2729,6 +2729,14 @@ pub fn copy_video_args(source: &MediaFile, options: CopyVideoOptions) -> Vec<Str
                 "-bsf:v:1".into(),
                 "filter_units=pass_types=62".into(),
             ]);
+            // A seek lands on the picture's keyframe, which the enhancement
+            // track need not share. FFmpeg would drop that track up to its own
+            // next keyframe, and with it the RPUs of the first pictures. An RPU
+            // needs no keyframe. The MP4 demuxer starts the track at an earlier
+            // keyframe itself, so those recipes keep their identity.
+            if !starts_each_track_at_a_keyframe(source) {
+                args.push("-copyinkf:v:1".into());
+            }
         }
         args.push(DV_CONVERT_MARKER.into());
     }
@@ -2742,6 +2750,16 @@ pub fn copy_video_args(source: &MediaFile, options: CopyVideoOptions) -> Vec<Str
         args.push(HEVC_RETAIN_PARAMETER_SETS_MARKER.into());
     }
     args
+}
+
+/// Whether FFmpeg's demuxer moves every track of this source back to a keyframe
+/// of its own on a seek. Only the MP4 one does.
+fn starts_each_track_at_a_keyframe(source: &MediaFile) -> bool {
+    source.container.as_deref().is_some_and(|container| {
+        ["mp4", "m4v", "mov"]
+            .iter()
+            .any(|name| container.eq_ignore_ascii_case(name))
+    })
 }
 
 /// The marker `copy_video_args` carries for a copy that keeps its in-band HEVC

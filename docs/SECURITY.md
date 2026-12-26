@@ -135,7 +135,8 @@ cap. Refused attempts do not extend it. There is deliberately no username-only
 bucket, so a botnet cannot lock out one named account. Forwarding headers affect
 this security key only when the socket peer is inside node-local
 `server.trusted_proxies`; the server then walks `X-Forwarded-For` from the right
-and selects the first untrusted hop. The default trusts no proxy.
+(every header line, last line first) and selects the first untrusted hop. The
+default trusts no proxy.
 
 The devices APIs disclose only an eight-hex digest prefix plus the client's
 device label and timestamps, never a bearer or full digest. A prefix must match

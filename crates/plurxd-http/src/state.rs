@@ -107,6 +107,8 @@ pub struct AppStateFields {
     /// so a hostile request cannot turn authentication pressure into Raft
     /// writes or a replicated account lockout.
     pub(crate) login_throttle: crate::http::LoginThrottle,
+    /// Wrong device sign-in codes per account, held like the login history.
+    pub(crate) sign_in_code_throttle: crate::http::SignInCodeThrottle,
     /// Argon2 admission (workers and queue). Per state, like the throttle:
     /// one per process in production, one per router in tests (see
     /// `http::PasswordCapacity`).
@@ -825,6 +827,7 @@ impl AppState {
             link_receipts: Default::default(),
             cache_only_admin_proofs,
             login_throttle: Default::default(),
+            sign_in_code_throttle: Default::default(),
             password_capacity: Default::default(),
             plex_census: Default::default(),
             jellyfin_standard_port: Default::default(),

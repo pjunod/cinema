@@ -712,6 +712,33 @@ fn only_a_converting_copy_carries_a_separate_enhancement_track() {
     assert!(!contains_run(&args[clock..], &run));
 }
 
+/// Only MP4 seeks start the enhancement track at a keyframe before the picture.
+/// Elsewhere the copy keeps what precedes that track's next keyframe.
+#[test]
+fn a_seeked_enhancement_track_keeps_what_precedes_its_keyframe() {
+    let mut file = hevc_dv();
+    file.dolby_vision.profile = Some(7);
+    let convert = CopyVideoOptions::new(true, false).with_dolby_vision_conversion(true);
+    let split = convert.with_enhancement_track(Some(1));
+    let keeps = |file: &MediaFile, options| {
+        copy_video_args(file, options)
+            .iter()
+            .any(|arg| arg.starts_with("-copyinkf"))
+    };
+    for (container, kept) in [
+        (Some("mkv"), true),
+        (Some("m2ts"), true),
+        (None, true),
+        (Some("mp4"), false),
+        (Some("MP4"), false),
+        (Some("mov"), false),
+    ] {
+        file.container = container.map(str::to_owned);
+        assert_eq!(keeps(&file, split), kept, "{container:?}");
+        assert!(!keeps(&file, convert), "{container:?}, one track");
+    }
+}
+
 /// The production converting copy of a real split source: every picture gets
 /// its own RPU, converts to Profile 8.1, and the served init is one picture
 /// track with the record Cinema writes.

@@ -154,6 +154,30 @@ interface PlurxApi {
     @POST("auth/logout")
     suspend fun logout()
 
+    /** The new device's half of QR sign-in; both are sent without a bearer. */
+    @POST("auth/device-sign-ins")
+    suspend fun startDeviceSignIn(@Body body: DeviceSignInStartReq): DeviceSignInStart
+
+    @POST("auth/device-sign-ins/{id}/poll")
+    suspend fun pollDeviceSignIn(@Path("id") id: String, @Body body: DeviceSignInPollReq): DeviceSignInPoll
+
+    /** The approver's half, sent with the signed-in bearer. */
+    @POST("auth/device-sign-ins/claim")
+    suspend fun claimDeviceSignIn(@Body body: DeviceSignInClaimReq): DeviceSignInClaim
+
+    @GET("auth/device-sign-ins/nearby")
+    suspend fun nearbyDeviceSignIns(): DeviceSignInNearbyList
+
+    /** A claim by the number picked on the nearby card. */
+    @POST("auth/device-sign-ins/{id}/claim")
+    suspend fun claimNearbyDeviceSignIn(@Path("id") id: String, @Body body: DeviceSignInNumberReq): DeviceSignInClaim
+
+    @POST("auth/device-sign-ins/{id}/approve")
+    suspend fun approveDeviceSignIn(@Path("id") id: String): Response<Unit>
+
+    @POST("auth/device-sign-ins/{id}/deny")
+    suspend fun denyDeviceSignIn(@Path("id") id: String): Response<Unit>
+
     @GET("me")
     suspend fun me(): User
 
