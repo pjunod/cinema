@@ -451,8 +451,9 @@ longer to claim one, in seconds, in its `deploy/.env`: `PLURX_DEPLOY_TURN_DELAY=
 
 Hosts that share a repository share the turn, whatever their architecture or
 cluster. Give separate clusters separate repositories if they should not wait
-for each other. A waiting host looks at the tag about once a minute; on a
-registry that limits pulls, such as Docker Hub, that counts towards the limit.
+for each other. The deploying host and each waiting one read the tag about
+once a minute; on a registry that limits pulls, such as Docker Hub, that
+counts towards the limit.
 
 Things to know:
 

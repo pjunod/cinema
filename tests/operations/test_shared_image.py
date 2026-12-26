@@ -300,15 +300,18 @@ class FakeRegistry:
     def __init__(self, hosts: Hosts, value: str = "") -> None:
         self.hosts, self.value, self.down, self.writes = hosts, value, None, 0
         self.slow: dict[str, float] = {}  # a host's first write takes this long
+        self.slow_reads: dict[str, list[float]] = {}  # and its first reads these
 
     def _check(self) -> None:
         if self.down is not None:
             raise self.down
 
     def read(self) -> str:
-        self.hosts.sleep(0.5)
+        value = self.value
+        times = self.slow_reads.get(threading.current_thread().name)
+        self.hosts.sleep(times.pop(0) if times else 0.5)
         self._check()
-        return self.value
+        return value
 
     def write(self, value: str) -> None:
         self.hosts.sleep(self.slow.pop(value.split()[0], 2))
@@ -332,7 +335,7 @@ class DeployTurnCase(unittest.TestCase):
     def deploy(self, name: str, *, build: float = 1200, delay: float = 0, dies: bool = False):
         """One host's docker-up: turn, then build and share or pull, then healthy."""
         def work() -> None:
-            self.script.take_turn(self.registry, name, name, delay,
+            age = self.script.take_turn(self.registry, name, name, delay,
                                   self.hosts.sleep, self.hosts.clock)
             self.events.append((name, "start", self.hosts.now))
             found = self.image
@@ -346,7 +349,7 @@ class DeployTurnCase(unittest.TestCase):
                     self.image = True
                 return self.hosts.now < end
             self.script.hold_turn(self.registry, name, name, 1,
-                                  self.hosts.sleep, self.hosts.clock, running)
+                                  self.hosts.sleep, self.hosts.clock, running, age)
             self.events.append((name, "end", self.hosts.now))
         return work
 
@@ -362,13 +365,35 @@ class DeployTurnCase(unittest.TestCase):
             self.assertGreaterEqual(started, ended - 5)
 
     def test_a_slow_claim_does_not_make_a_second_holder(self):
-        for seconds in (6, 14, 29, 80):
-            with self.subTest(seconds=seconds):
+        for write, reads in ((6, []), (14, []), (29, []), (80, []), (2, [0.5, 15]), (2, [0.5, 40]),
+                             (17, [0.5, 17])):
+            with self.subTest(write=write, reads=reads):
                 self.setUp()
-                self.registry.slow = {"b": seconds}
+                self.registry.slow = {"b": write}
+                self.registry.slow_reads = {"b": list(reads)}
                 self.hosts.run(a=self.deploy("a"), b=self.deploy("b"))
                 self.assertEqual(len(self.kinds("build")), 1)
                 self.assertSerial("ab")
+
+    def test_an_ordinary_slow_registry_costs_a_lone_host_under_a_minute(self):
+        self.registry.slow = {"a": 12}
+        self.hosts.run(a=self.deploy("a"))
+        self.assertLess(self.events[0][2], 60)
+        self.assertGreater(self.script.TURN_SETTLE, self.script.TURN_SLOW)
+
+    def test_a_claim_counts_as_old_as_it_is_when_the_holder_starts(self):
+        script, registry, hosts = self.script, self.registry, self.hosts
+        registry.value = "b 0 b"  # passed over a, whose claim is already stale
+        hosts.run(a=lambda: script.hold_turn(
+            registry, "a", "a", 1, hosts.sleep, hosts.clock, lambda _pid: hosts.now < 200,
+            script.TURN_STALE - 30))
+        self.assertEqual(registry.value, "b 0 b")
+        self.registry.slow = {"c": 100}
+        registry.value = "free"
+        ages: list[float] = []
+        hosts.run(c=lambda: ages.append(script.take_turn(
+            registry, "c", "c", 0, hosts.sleep, hosts.clock)))
+        self.assertGreater(ages[0], 100 + script.TURN_SLOW_SETTLE)
 
     def test_a_holder_that_was_passed_over_leaves_its_successor_alone(self):
         script, registry, hosts = self.script, self.registry, self.hosts
@@ -399,7 +424,7 @@ class DeployTurnCase(unittest.TestCase):
 
     def test_a_host_deploying_alone_starts_within_seconds(self):
         self.hosts.run(a=self.deploy("a"))
-        self.assertLess(self.events[0][2], 30)
+        self.assertLess(self.events[0][2], 40)
 
     def test_a_dead_holder_is_passed_over(self):
         self.hosts.run(a=self.deploy("a", dies=True), b=self.deploy("b", delay=30))
