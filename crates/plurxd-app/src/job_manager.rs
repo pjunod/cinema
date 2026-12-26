@@ -1569,7 +1569,7 @@ fn attestation_failure_code(
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum AnalysisResolutionError {
     /// Ownership already moved. A stale resolver deliberately writes nothing.
     ClaimLost,
@@ -1580,6 +1580,24 @@ enum AnalysisResolutionError {
         charge_attempt: bool,
     },
     Terminal(&'static str),
+    /// The build this request resolves to has already ended. The request
+    /// ends with that build's own code ([`ended_build_code`]).
+    BuildEnded(String),
+}
+
+/// The code a request ends with when the `(cache_key, target)` build it
+/// would hand off to is already failed or cancelled. It is the build's own
+/// last code: the request is the same piece of work reaching the same end,
+/// so a verdict about the file settles the request as it settled the build,
+/// and any other failure is counted under the cause it belongs to, once.
+/// `job_terminal` only stands in for a build that recorded no code.
+fn ended_build_code(build_code: &str) -> String {
+    let usable = !build_code.is_empty()
+        && build_code.len() <= 64
+        && build_code
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_');
+    if usable { build_code } else { "job_terminal" }.to_owned()
 }
 
 /// Remember contention throughout a source read, even if playback ends before
@@ -9416,7 +9434,13 @@ impl JobManager {
                         ),
                     }
                 }
-                AnalysisResolutionError::Terminal(code) => {
+                terminal @ (AnalysisResolutionError::Terminal(_)
+                | AnalysisResolutionError::BuildEnded(_)) => {
+                    let code = match &terminal {
+                        AnalysisResolutionError::BuildEnded(code) => code.as_str(),
+                        AnalysisResolutionError::Terminal(code) => code,
+                        _ => unreachable!("the arm matches only terminal ends"),
+                    };
                     match self
                         .store
                         .fail_analysis_request(
@@ -10557,15 +10581,19 @@ impl JobManager {
             // refusal is the permanent one. A `(cache_key, target)` job that
             // is already terminal will still be terminal on the next tick and
             // on every tick after it: the request cannot make progress and
-            // saying so is the only way it stops. The bulk reopen is how an
-            // operator revisits that decision.
+            // saying so is the only way it stops. It ends as that job ended
+            // (`ended_build_code`), not under a code of its own, which would
+            // count one failure under two causes and lose a verdict about
+            // the file. The bulk reopen is how an operator revisits it.
             if let Ok(Some(existing)) = self
                 .store
                 .cluster_fragment_index_job(&job.cache_key, &job.target_node_id)
                 .await
             {
                 if matches!(existing.state.as_str(), "failed" | "cancelled") {
-                    return Err(AnalysisResolutionError::Terminal("job_terminal"));
+                    return Err(AnalysisResolutionError::BuildEnded(ended_build_code(
+                        &existing.last_error_code,
+                    )));
                 }
             }
             return Err(AnalysisResolutionError::Retry {

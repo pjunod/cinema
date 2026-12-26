@@ -38,6 +38,9 @@ test("content analysis failures retain distinct truthful operator guidance", () 
   assert.match(unverified.detail, /could not prove/i);
   assert.doesNotMatch(unverified.detail, /damaged|corrupt/i);
   assert.match(shortfall.detail, /process exited successfully/i);
+  // A clean-exit shortfall is a verdict about the file: the guidance offers no retry.
+  assert.match(shortfall.next, /nothing to retry/i);
+  assert.doesNotMatch(shortfall.next, /new generation/i);
   assert.match(legacy.detail, /did not preserve enough detail/i);
   assert.equal(new Set([timeout.title, unverified.title, shortfall.title, legacy.title]).size, 4);
 });

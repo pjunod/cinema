@@ -2294,6 +2294,52 @@ fn a_timed_out_attestation_is_reported_as_a_timeout_not_a_refusal() {
     );
 }
 
+/// A request whose build has already ended ends as the build did. A code of
+/// its own (`job_terminal`) would count the one failure under a second cause
+/// and lose a verdict about the file, which is not a failure at all.
+#[test]
+fn a_request_for_an_ended_build_ends_with_the_builds_own_code() {
+    for code in ["unsupported", "index_video_shortfall", "index_source_io"] {
+        assert_eq!(ended_build_code(code), code);
+    }
+    // Only a build that recorded no usable code leaves the request its own.
+    assert_eq!(ended_build_code(""), "job_terminal");
+    assert_eq!(ended_build_code("Not A Code"), "job_terminal");
+    assert_eq!(ended_build_code(&"x".repeat(65)), "job_terminal");
+
+    // The resolver hands that code on, and the claim loop settles with it.
+    let source = include_str!("../job_manager.rs");
+    let refused = source
+        .split_once("if matches!(existing.state.as_str(), \"failed\" | \"cancelled\") {")
+        .expect("the refusal for an ended build")
+        .1
+        .split_once("code: \"queue_full_or_busy\"")
+        .expect("the end of the refusal")
+        .0;
+    let flat = refused.split_whitespace().collect::<String>();
+    assert!(
+        flat.contains(
+            "AnalysisResolutionError::BuildEnded(ended_build_code(&existing.last_error_code"
+        ),
+        "the request must end with its build's code: {refused}"
+    );
+    assert!(
+        !refused.contains("\"job_terminal\""),
+        "a literal code at the call site would make the helper decorative"
+    );
+    let settled = source
+        .split_once("terminal @ (AnalysisResolutionError::Terminal(_)")
+        .expect("the terminal arm of the claim loop")
+        .1
+        .split_once("fail_analysis_request(")
+        .expect("the settlement")
+        .0;
+    assert!(
+        settled.contains("AnalysisResolutionError::BuildEnded(code) => code.as_str()"),
+        "the claim loop must settle with the build's code: {settled}"
+    );
+}
+
 #[test]
 fn a_non_forced_generation_carries_the_attestation_regime() {
     // `enqueue_analysis_request` refuses a generation that already exists

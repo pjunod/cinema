@@ -149,6 +149,39 @@ test("Retry all counts what it would retry and is absent at zero", () => {
   assert.equal((attention.match(/Retry all/g) || []).length, 1);
 });
 
+test("failures being retried are said so, and a cause made only of them reads as in progress", () => {
+  const cause = (code, count, retry_count, retrying) => ({group: "analysis", kind: "fragment_index_build", code, count, retry_count, retrying, request_only: 0, nodes: [], retryable: retry_count > 0, last_ms: Date.now()});
+  const causes = [cause("source_unavailable", 5, 3, 2), cause("index_source_io", 2, 0, 2), cause("index_process_failed", 1, 0, 0)];
+  const h = load({}, {overview: overview({causes})});
+  const items = JSON.parse(h.run("JSON.stringify(activityAttentionItems(ACTIVITY_DATA.detail))"));
+  const [mixed, working, stuck] = ["source_unavailable", "index_source_io", "index_process_failed"].map((code) => items.find((i) => i.key === `attn:cause:analysis:${code}`));
+  // Some of a cause being retried: still a failure to attend to, and it says how many are under way.
+  assert.equal(mixed.tone, "bad");
+  assert.match(mixed.t, /^5 analysis jobs failed: /);
+  assert.match(mixed.s, /^2 being retried\. /);
+  assert.match(mixed.acts, /Retry all 3/);
+  // All of a cause being retried: work in progress, not a failure nothing can retry.
+  assert.equal(working.tone, "acc");
+  assert.match(working.t, /^2 analysis jobs being retried: /);
+  assert.match(working.s, /They failed and are being retried now/);
+  assert.doesNotMatch(working.acts, /Retry all/);
+  // No retry under way and none offered: unchanged.
+  assert.equal(stuck.tone, "bad");
+  assert.match(stuck.t, /^1 analysis job failed: /);
+  assert.doesNotMatch(stuck.s, /being retried/);
+  const lane = h.run("activityCausesHtml('analysis', ACTIVITY_DATA.overview)");
+  assert.match(lane, /data-key="cause:index_source_io"><span class="act-dot acc"><\/span><div class="b"><b>[^<]* · 2 jobs · being retried<\/b>/);
+  assert.match(lane, /data-key="cause:source_unavailable"><span class="act-dot (bad|warn|)"><\/span><div class="b"><b>[^<]* · 5 jobs<\/b><span>2 being retried\. /);
+  // An overview that does not send the count (an older server) changes nothing.
+  const old = JSON.parse(load({}, {overview: overview({causes: [{...causes[1], retrying: undefined}]})}).run("JSON.stringify(activityAttentionItems(ACTIVITY_DATA.detail)[0])"));
+  assert.equal(old.tone, "bad");
+  assert.match(old.t, /jobs failed: /);
+  // One in-progress request-only cause reads in the singular.
+  const one = JSON.parse(load({}, {overview: overview({causes: [cause("index_source_io", 1, 0, 1)]})}).run("JSON.stringify(activityAttentionItems(ACTIVITY_DATA.detail)[0])"));
+  assert.match(one.t, /^1 analysis job being retried: /);
+  assert.match(one.s, /It failed and is being retried now/);
+});
+
 test("Needs attention counts the causes past the third and opens their groups in Work", () => {
   const cause = (group, code, count) => ({group, kind: "x", code, count, retry_count: 0, request_only: 0, nodes: [], retryable: false, last_ms: Date.now()});
   const causes = [cause("analysis", "a", 9), cause("analysis", "b", 8), cause("analysis", "c", 7), cause("analysis", "d", 6), cause("subtitles", "e", 5), cause("analysis", "f", 4)];
@@ -202,6 +235,12 @@ test("Retry all says a released copy index request is rebuilt at the next play, 
   assert.ok(g.toasts.some((t) => /^Released 501 failed copy index requests, rebuilt/.test(t)), `toasts: ${g.toasts}`);
   assert.ok(!g.toasts.some((t) => /Retried/.test(t)), "nothing was retried");
 
+  // A request settled as superseded is not said to be retried either.
+  const settled = [{retried: 1, released: 0, superseded: 2, existing: 0, skipped: 0, more: true, cursor: "c1"}, {retried: 0, released: 0, superseded: 1, existing: 0, skipped: 0, more: false, cursor: null}];
+  const s = load({}, {api: async (url) => url === "/cluster/jobs/retry-cause" ? settled.shift() : {}});
+  await s.run("activityRetryCause('analysis', 'index_source_io')");
+  assert.ok(s.toasts.some((t) => /^Retried 1 failed job; settled 3 requests for a retired indexing engine as superseded\.$/.test(t)), `toasts: ${s.toasts}`);
+
   // One answer carries the server's own note.
   const one = load({}, {api: async (url) => url === "/cluster/jobs/retry-cause" ? {retried: 0, released: 1, existing: 0, skipped: 0, more: false, cursor: null, note: "Released 1 failed copy index request, rebuilt when the title is next played as a copy."} : {}});
   await one.run("activityRetryCause('analysis', 'copy_publication_retry')");
@@ -229,6 +268,12 @@ test("a file verdict is shown as settled, in plain tone, and offers no Retry", (
   assert.doesNotMatch(h.run(`activityJobState(${j(verdict)})`), /Failed|class="[^"]*bad/);
   assert.doesNotMatch(h.run(`activityJobProgressHtml(${j(verdict)})`), /class="d bad"/);
   assert.doesNotMatch(h.run(`activityJobActions(${j(verdict)}, true)`), />Retry</);
+  // So is a video that ends before its own declared duration on a clean exit.
+  const short = {...verdict, id: "v3", error_code: "index_video_shortfall"};
+  assert.match(h.run(`activityJobState(${j(short)})`), /Settled/);
+  assert.match(h.run(`activityJobProgressHtml(${j(short)})`), /Selected video ended early/);
+  assert.doesNotMatch(h.run(`activityJobProgressHtml(${j(short)})`), /class="d bad"/);
+  assert.doesNotMatch(h.run(`activityJobActions(${j(short)}, true)`), />Retry</);
   assert.match(h.run(`activityJobState(${j(failure)})`), /Failed/);
   assert.match(h.run(`activityJobProgressHtml(${j(failure)})`), /class="d bad"/);
   assert.match(h.run(`activityJobActions(${j(failure)}, false)`), />Retry</);

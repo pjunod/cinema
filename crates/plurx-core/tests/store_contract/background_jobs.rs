@@ -1159,6 +1159,259 @@ async fn background_retry_pins_to_one_node_in_its_enqueue() {
     }).await;
 }
 
+/// An administrator's retry is derived for its target, not copied. It names
+/// the engine the target reports now, and a request whose engine is retired
+/// gets no successor: it is settled `pipeline_superseded`. A target that
+/// reports nothing is no evidence, and its retry names what the request
+/// named. A later request still queued under a retired engine is no run: it
+/// holds no failure in flight. A failure with a queued or running later run
+/// is counted as being retried.
+#[tokio::test]
+async fn an_admin_retry_is_derived_for_its_target_and_never_strands() {
+    use plurx_core::store::{LiveAnalysisEngines, NewAnalysisRequest};
+    const CODE: &str = "index_source_io";
+    for_each_backend(|store, backend| async move {
+        let (_, file_id) = seed_file(&store, "derived-retry").await;
+        let file = store.get_file(file_id).await.expect("file").expect("file");
+        let request = |id: &str, identity: &str, target: &str, engine: &str| NewAnalysisRequest {
+            request_id: id.into(),
+            file_id,
+            source_size: file.size,
+            source_mtime: file.mtime,
+            component: "fragment_index".into(),
+            pipeline_version: engine.into(),
+            video_identity: identity.into(),
+            requested_generation: format!("generation-{id}"),
+            priority: "normal".into(),
+            trigger: "background".into(),
+            force_rebuild: false,
+            target_node_id: target.into(),
+            not_before_ms: 0,
+            created_at_ms: 0,
+        };
+        let mut now = 1_000;
+        for row in [
+            // Its target moved to another engine; node-b still runs this one.
+            request("moved", "video-moved", "node-a", "old-engine"),
+            // Its target reports nothing and no node runs its engine.
+            request("silent", "video-silent", "node-c", "silent-engine"),
+            // Its target moved on and no node runs its engine.
+            request("retired", "video-retired", "node-a", "gone-engine"),
+        ] {
+            now += 200_000;
+            let row = NewAnalysisRequest {
+                not_before_ms: now,
+                created_at_ms: now,
+                ..row
+            };
+            let (id, node) = (row.request_id.as_str(), row.target_node_id.as_str());
+            store
+                .enqueue_analysis_request(&row)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: enqueue {id}: {error}"));
+            let claimed = store
+                .claim_analysis_request(node, now + 1, now + 500)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: claim {id}: {error}"))
+                .unwrap_or_else(|| panic!("{backend}: {id} is claimable"));
+            assert_eq!(claimed.request_id, id, "{backend}");
+            assert!(
+                store
+                    .fail_analysis_request(id, node, claimed.fence, CODE, now + 2)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: fail {id}: {error}")),
+                "{backend}: {id}"
+            );
+        }
+        let live = LiveAnalysisEngines {
+            engines: [
+                ("node-a".to_owned(), "new-engine".to_owned()),
+                ("node-b".to_owned(), "old-engine".to_owned()),
+            ]
+            .into(),
+            members: None,
+        };
+        // (count, retry_pending, retrying) of the one cause.
+        let cause = |inventory: Option<LiveAnalysisEngines>, at: i64| {
+            let store = store.clone();
+            async move {
+                let overview = store
+                    .job_overview(at, inventory.as_ref())
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: overview: {error}"));
+                assert!(
+                    overview.causes.len() <= 1,
+                    "{backend}: {:?}",
+                    overview.causes
+                );
+                let counts = overview
+                    .causes
+                    .first()
+                    .map(|cause| (cause.count, cause.retry_pending, cause.retrying))
+                    .unwrap_or_default();
+                let summary = summarize_activity(&overview);
+                assert_eq!(
+                    summary.causes.first().map_or(0, |cause| cause.retrying),
+                    counts.2,
+                    "{backend}: the summary carries the count"
+                );
+                counts
+            }
+        };
+        let request_count = || {
+            let store = store.clone();
+            async move {
+                store
+                    .analysis_status_summary(None)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: summary: {error}"))
+                    .total
+            }
+        };
+        // The retired one is no cause; silence retires nothing.
+        assert_eq!(
+            cause(Some(live.clone()), now + 10).await,
+            (2, 2, 0),
+            "{backend}"
+        );
+        assert_eq!(cause(None, now + 10).await, (3, 3, 0), "{backend}");
+
+        // A request still queued under the retired engine, for the moved
+        // failure's work: with evidence that nothing claims it, it is no run.
+        now += 200_000;
+        store
+            .enqueue_analysis_request(&NewAnalysisRequest {
+                not_before_ms: now,
+                created_at_ms: now,
+                ..request("stranded", "video-moved", "node-a", "gone-engine")
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: enqueue stranded: {error}"));
+        assert_eq!(
+            store
+                .analysis_request("stranded")
+                .await
+                .expect("stranded")
+                .expect("stranded")
+                .state,
+            "queued",
+            "{backend}"
+        );
+        assert_eq!(
+            cause(Some(live.clone()), now + 10).await,
+            (2, 2, 0),
+            "{backend}"
+        );
+        // Without evidence it stands as the newest run of all three's cause.
+        assert_eq!(cause(None, now + 10).await, (3, 2, 1), "{backend}");
+        let before = request_count().await;
+
+        now += 200_000;
+        // Retired engine: nothing is queued, and the request says why.
+        let retired = store
+            .retry_analysis_request_admin("retired", "retired-retry", now, Some(&live))
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: retry retired: {error}"))
+            .unwrap_or_else(|| panic!("{backend}: the settled request is returned"));
+        assert_eq!(
+            (
+                retired.request_id.as_str(),
+                retired.state.as_str(),
+                retired.last_error_code.as_str()
+            ),
+            ("retired", "failed", "pipeline_superseded"),
+            "{backend}"
+        );
+        assert_eq!(
+            request_count().await,
+            before,
+            "{backend}: nothing was queued"
+        );
+        // Settled, it is no cause under any inventory.
+        assert_eq!(cause(None, now + 10).await, (2, 1, 1), "{backend}");
+        assert!(
+            store
+                .retry_analysis_request_admin("retired", "retired-again", now, None)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: retry settled: {error}"))
+                .is_none(),
+            "{backend}: a superseded request is not retried"
+        );
+
+        // The moved failure's retry names the engine its target runs now.
+        let successor = store
+            .retry_analysis_request_admin("moved", "moved-retry", now, Some(&live))
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: retry moved: {error}"))
+            .unwrap_or_else(|| panic!("{backend}: a successor"));
+        assert_eq!(
+            (
+                successor.request_id.as_str(),
+                successor.pipeline_version.as_str(),
+                successor.video_identity.as_str(),
+                successor.target_node_id.as_str(),
+                successor.state.as_str(),
+                successor.force_rebuild,
+            ),
+            (
+                "moved-retry",
+                "new-engine",
+                "video-moved",
+                "node-a",
+                "queued",
+                true
+            ),
+            "{backend}"
+        );
+        // It is the failure's run in flight: counted, and being retried.
+        assert_eq!(
+            cause(Some(live.clone()), now + 10).await,
+            (2, 1, 1),
+            "{backend}"
+        );
+        let left = store
+            .analysis_request_failures(CODE, None, None, 10, Some(&live))
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: page: {error}"))
+            .into_iter()
+            .map(|failure| failure.request_id)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            left,
+            ["silent"],
+            "{backend}: only the other is left to retry"
+        );
+        // Its target claims it under the engine it runs.
+        let claimed = store
+            .claim_analysis_request("node-a", now + 1, now + 500)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: claim successor: {error}"))
+            .unwrap_or_else(|| panic!("{backend}: the successor is claimable"));
+        assert_eq!(claimed.request_id, "moved-retry", "{backend}");
+        assert_eq!(
+            cause(Some(live.clone()), now + 10).await,
+            (2, 1, 1),
+            "{backend}"
+        );
+
+        // A target that reports nothing is no evidence: its retry names what
+        // the request named, and waits for it as the request did.
+        now += 200_000;
+        let copied = store
+            .retry_analysis_request_admin("silent", "silent-retry", now, Some(&live))
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: retry unknown: {error}"))
+            .unwrap_or_else(|| panic!("{backend}: a successor"));
+        assert_eq!(copied.pipeline_version, "silent-engine", "{backend}");
+        assert_eq!(
+            cause(Some(live.clone()), now + 10).await,
+            (2, 0, 2),
+            "{backend}"
+        );
+    })
+    .await;
+}
+
 /// Needs attention holds only failures a retry could help. A failed analysis
 /// request whose own target reports another engine and whose engine no node
 /// reports, whose target was removed, whose source revision is gone or whose
@@ -1351,14 +1604,20 @@ async fn dead_analysis_failures_leave_needs_attention_everywhere() {
             }
             paged.sort();
             assert_eq!(paged, actionable, "{backend}: paged, inventory {known:?}");
-            let counted: i64 = store
+            let overview = store
                 .job_overview(now + 10, inventory)
                 .await
-                .unwrap_or_else(|error| panic!("{backend}: overview: {error}"))
-                .causes
-                .iter()
-                .map(|cause| cause.count)
-                .sum();
+                .unwrap_or_else(|error| panic!("{backend}: overview: {error}"));
+            let counted: i64 = overview.causes.iter().map(|cause| cause.count).sum();
+            assert_eq!(
+                overview
+                    .causes
+                    .iter()
+                    .map(|cause| cause.retry_pending)
+                    .sum::<i64>(),
+                actionable.len() as i64,
+                "{backend}: a retry acts on what it pages, inventory {known:?}"
+            );
             assert_eq!(
                 counted,
                 actionable.len() as i64,
@@ -1423,15 +1682,31 @@ async fn dead_analysis_failures_leave_needs_attention_everywhere() {
             );
         }
 
-        // No caller can mint a successor for a dead row.
+        // No caller can mint a successor for a dead row. The one whose engine
+        // is retired is settled as superseded and handed back; the rest are
+        // answered with nothing.
         for id in dead {
+            let again = format!("{id}-again");
+            let answer = store
+                .retry_analysis_request_admin(id, &again, now + 20, Some(&live))
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: retry {id}: {error}"))
+                .map(|row| (row.request_id, row.state, row.last_error_code));
+            let settled = (id == "retired").then(|| {
+                (
+                    id.to_owned(),
+                    "failed".to_owned(),
+                    "pipeline_superseded".to_owned(),
+                )
+            });
+            assert_eq!(answer, settled, "{backend}: {id}");
             assert!(
                 store
-                    .retry_analysis_request_admin(id, &format!("{id}-again"), now + 20, Some(&live))
+                    .analysis_request(&again)
                     .await
-                    .unwrap_or_else(|error| panic!("{backend}: retry {id}: {error}"))
+                    .unwrap_or_else(|error| panic!("{backend}: read {again}: {error}"))
                     .is_none(),
-                "{backend}: {id}"
+                "{backend}: {id} has no successor"
             );
         }
         // Discovery still finds the superseded generation as its tombstone.
@@ -2266,6 +2541,57 @@ async fn file_verdicts_are_settled_outcomes_not_failure_causes() {
             "{backend}"
         );
 
+        // The indexer exited cleanly on vouched reads and the video of a
+        // third file ends before its own declared duration.
+        let (_, short_id) = seed_file(&store, "settled-verdicts-short").await;
+        let short_file = store.get_file(short_id).await.expect("file").expect("file");
+        let outcome = store
+            .enqueue_fragment_job(fragment(&short_file, 1_000))
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: admit the short build: {error}"));
+        let EnqueueOutcome::Accepted {
+            job_id: short_build_id,
+            ..
+        } = outcome
+        else {
+            panic!("{backend}: short build not accepted: {outcome:?}")
+        };
+        let ClaimOutcome::Claimed { job } = store
+            .claim_job(claim(
+                short_build_id.clone(),
+                JobKind::FragmentIndexBuild,
+                1_003,
+            ))
+            .await
+            .expect("claim the short build")
+        else {
+            panic!("{backend}: short build not claimed")
+        };
+        assert!(
+            store
+                .fail_fragment_job(FragmentJobFailure {
+                    token: job.token.expect("token"),
+                    code: plurx_core::content_analysis::IndexFailureCode::IndexVideoShortfall,
+                    transient_allowlisted: false,
+                    diagnostic: Default::default(),
+                    now_ms: 1_004,
+                })
+                .await
+                .expect("shortfall"),
+            "{backend}"
+        );
+        assert_eq!(
+            store
+                .background_job(&short_build_id)
+                .await
+                .expect("short build")
+                .expect("short build")
+                .last_error_code
+                .as_deref(),
+            Some("index_video_shortfall"),
+            "{backend}"
+        );
+
         // FFprobe refused one file; another probe failed for its own reasons.
         let mut probes = Vec::new();
         for (index, (probed, code)) in [(file_id, "probe_refused"), (other_id, "probe_unreadable")]
@@ -2323,7 +2649,7 @@ async fn file_verdicts_are_settled_outcomes_not_failure_causes() {
             probes.push(id);
         }
         let now = 100_000;
-        for id in [&build_id, &probes[0], &probes[1]] {
+        for id in [&build_id, &short_build_id, &probes[0], &probes[1]] {
             let job = store.background_job(id).await.expect("job").expect("job");
             assert_eq!(job.state, JobState::Failed, "{backend}: {id}");
         }
@@ -2368,7 +2694,7 @@ async fn file_verdicts_are_settled_outcomes_not_failure_causes() {
             summary.causes
         );
 
-        // History keeps all three; the retryable listing holds none of them.
+        // History keeps all four; the retryable listing holds none of them.
         let listed = |retryable_only: bool| {
             let store = store.clone();
             async move {
@@ -2390,7 +2716,12 @@ async fn file_verdicts_are_settled_outcomes_not_failure_causes() {
                 ids
             }
         };
-        let mut all = vec![build_id.clone(), probes[0].clone(), probes[1].clone()];
+        let mut all = vec![
+            build_id.clone(),
+            short_build_id.clone(),
+            probes[0].clone(),
+            probes[1].clone(),
+        ];
         all.sort();
         assert_eq!(listed(false).await, all, "{backend}: history");
         assert!(listed(true).await.is_empty(), "{backend}: nothing to retry");
@@ -2485,6 +2816,94 @@ async fn file_verdicts_are_settled_outcomes_not_failure_causes() {
             .find(|row| row.request_id == "verdict")
             .unwrap_or_else(|| panic!("{backend}: the verdict stays in the history"));
         assert_eq!(row.disposition, "unsupported", "{backend}");
+
+        // A request that ended with the shortfall verdict is settled the same
+        // way: no cause, no retry, and nothing left to do in the history.
+        let mut short_request = request.clone();
+        short_request.request_id = "shortfall".into();
+        short_request.file_id = short_id;
+        short_request.source_size = short_file.size;
+        short_request.source_mtime = short_file.mtime;
+        short_request.requested_generation = "shortfall-generation".into();
+        short_request.not_before_ms = now + 5;
+        short_request.created_at_ms = now + 5;
+        store
+            .enqueue_analysis_request(&short_request)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: short request: {error}"));
+        let claimed = store
+            .claim_analysis_request("node-a", now + 6, now + 500)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: claim: {error}"))
+            .unwrap_or_else(|| panic!("{backend}: the short request is claimable"));
+        assert_eq!(claimed.request_id, "shortfall", "{backend}");
+        assert!(
+            store
+                .fail_analysis_request(
+                    "shortfall",
+                    "node-a",
+                    claimed.fence,
+                    "index_video_shortfall",
+                    now + 7
+                )
+                .await
+                .expect("fail the short request"),
+            "{backend}"
+        );
+        assert!(
+            store
+                .analysis_request_failures("index_video_shortfall", None, None, 10, None)
+                .await
+                .expect("request failures")
+                .is_empty(),
+            "{backend}: a shortfall is not paged for a cause retry"
+        );
+        assert!(
+            store
+                .reopenable_analysis_requests(None, None, 10, None)
+                .await
+                .expect("reopenable")
+                .is_empty(),
+            "{backend}: a shortfall is not reopened"
+        );
+        assert!(
+            store
+                .retry_analysis_request_admin("shortfall", "shortfall-again", now + 8, None)
+                .await
+                .expect("retry")
+                .is_none(),
+            "{backend}: no successor for a shortfall"
+        );
+        let observation = store.job_overview(now + 9, None).await.expect("overview");
+        assert_eq!(
+            observation
+                .causes
+                .iter()
+                .map(|cause| cause.code.as_str())
+                .collect::<Vec<_>>(),
+            vec!["probe_unreadable"],
+            "{backend}: the short request is no cause either"
+        );
+        let history = store
+            .analysis_history(
+                &AnalysisHistoryQuery {
+                    limit: 10,
+                    cursor: None,
+                    filter: AnalysisHistoryFilter::All,
+                    search: String::new(),
+                    states: Vec::new(),
+                    now_ms: now + 9,
+                },
+                None,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: history: {error}"));
+        let row = history
+            .rows
+            .iter()
+            .find(|row| row.request_id == "shortfall")
+            .unwrap_or_else(|| panic!("{backend}: the shortfall stays in the history"));
+        assert_eq!(row.disposition, "expected", "{backend}");
 
         // The file changes: its new revision is new work under a new key.
         store

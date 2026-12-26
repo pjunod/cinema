@@ -1109,6 +1109,134 @@ async fn a_short_source_tap_is_a_transient_failure_never_a_stored_refusal() {
     assert!(failure.transient_allowlisted, "{failure:?}");
 }
 
+fn shortfall_for_guard() -> IndexOutcome {
+    IndexOutcome::Failed(Box::new(IndexFailure::new(
+        IndexFailureCode::IndexVideoShortfall,
+        "covered 1 ticks below the selected-video expectation 2/1 seconds",
+        7,
+    )))
+}
+
+/// A video shortfall is stored as a verdict about the file, so it stands only
+/// on a pass whose reads are vouched for. FFmpeg exits successfully after a
+/// damaged read (there is no `-xerror`), and that read can be why the video
+/// stopped early: the pass then failed, as a built index would, and is run
+/// again.
+#[tokio::test]
+async fn a_shortfall_with_a_read_fault_is_a_failed_run_not_a_verdict_on_the_file() {
+    let code = |outcome: &IndexOutcome| match outcome {
+        IndexOutcome::Failed(failure) => (failure.code, failure.transient_allowlisted),
+        other => panic!("{other:?}"),
+    };
+    // Clean reads to the end of stderr: the shortfall is the file's own.
+    let mut outcome = shortfall_for_guard();
+    finish_header_scan(
+        &mut outcome,
+        false,
+        Some(Default::default()),
+        None,
+        &proof_expectation(),
+    );
+    assert_eq!(
+        code(&outcome),
+        (IndexFailureCode::IndexVideoShortfall, false)
+    );
+
+    // A damaged read was reported: the classification a built index gets.
+    let faulted = || async {
+        let (_, _, faults) = read_stderr_tail(
+            &b"[in#0/matroska,webm @ 0x1] Error during demuxing: Input/output error\n"[..],
+            None,
+            Some(plurx_core::hevc_configuration::SourceFaults::default()),
+        )
+        .await;
+        assert!(
+            faults.as_ref().and_then(|faults| faults.fault()).is_some(),
+            "the fixture line is one the damaged-read scan matches"
+        );
+        faults
+    };
+    let mut built = built_for_proof();
+    finish_header_scan(
+        &mut built,
+        false,
+        faulted().await,
+        None,
+        &proof_expectation(),
+    );
+    let mut outcome = shortfall_for_guard();
+    finish_header_scan(
+        &mut outcome,
+        false,
+        faulted().await,
+        None,
+        &proof_expectation(),
+    );
+    assert_eq!(code(&outcome), code(&built));
+    assert_eq!(code(&outcome).0, IndexFailureCode::IndexProcessFailed);
+    let IndexOutcome::Failed(failure) = &outcome else {
+        unreachable!()
+    };
+    assert_eq!(failure.rows, 7);
+    assert!(
+        failure.reason.contains("damaged source packet"),
+        "{failure:?}"
+    );
+
+    // Stderr was not read to its end: nothing vouches for the reads, whatever
+    // the codec, so the pass is transient and stores no verdict.
+    for hevc in [false, true] {
+        let mut outcome = shortfall_for_guard();
+        finish_header_scan(&mut outcome, hevc, None, None, &proof_expectation());
+        assert_eq!(
+            code(&outcome),
+            (IndexFailureCode::IndexProcessFailed, true),
+            "hevc {hevc}"
+        );
+    }
+
+    // An HEVC pass whose source tap broke off is no evidence either.
+    let tap = include_bytes!(
+        "../../../plurx-core/tests/fixtures/hevc-configuration/x265-repeated-headers.tap.mp4"
+    );
+    let short = read_source_tap(Some(&tap[..tap.len() - 100]), false).await;
+    let mut outcome = shortfall_for_guard();
+    finish_header_scan(
+        &mut outcome,
+        true,
+        Some(Default::default()),
+        short,
+        &proof_expectation(),
+    );
+    assert_eq!(code(&outcome), (IndexFailureCode::IndexProcessFailed, true));
+    // With the tap read whole, the HEVC shortfall stands.
+    let whole = read_source_tap(Some(&tap[..]), false).await;
+    let mut outcome = shortfall_for_guard();
+    finish_header_scan(
+        &mut outcome,
+        true,
+        Some(Default::default()),
+        whole,
+        &proof_expectation(),
+    );
+    assert_eq!(
+        code(&outcome),
+        (IndexFailureCode::IndexVideoShortfall, false)
+    );
+
+    // Any other failure is left as it is.
+    let mut outcome = IndexOutcome::Failed(Box::new(IndexFailure::new(
+        IndexFailureCode::IndexOutputMalformed,
+        "3 bytes left mid-fragment",
+        7,
+    )));
+    finish_header_scan(&mut outcome, true, None, None, &proof_expectation());
+    assert_eq!(
+        code(&outcome),
+        (IndexFailureCode::IndexOutputMalformed, false)
+    );
+}
+
 #[test]
 fn an_independent_tap_read_failure_stays_transient_after_a_child_failure() {
     use std::io::{Error, ErrorKind};

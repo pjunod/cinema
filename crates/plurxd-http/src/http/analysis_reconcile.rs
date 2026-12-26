@@ -483,6 +483,93 @@ mod background_pass_tests {
         assert_eq!((again.retired, again.replaced), (0, 0));
     }
 
+    /// A retry made while the inventory was unknown names the engine its
+    /// failure named. Once its target reports another, that forced, still
+    /// queued retry is replaced like any other request nothing claims: it
+    /// ends, and the rebuild it asked for is queued under the live engine.
+    #[tokio::test]
+    async fn the_background_pass_replaces_a_stranded_admin_retry() {
+        let (_, state) = crate::http::tests::test_app_with_state();
+        let (live, old) = ("a".repeat(64), "b".repeat(64));
+        let local = state.node_id.clone();
+        let original = queued(&state, "stranded-retry", &old, &local).await;
+        let claimed = state
+            .store
+            .claim_analysis_request(&local, 10, 1_010)
+            .await
+            .expect("claim")
+            .expect("claimed");
+        assert_eq!(claimed.request_id, original.request_id);
+        assert!(state
+            .store
+            .fail_analysis_request(
+                &original.request_id,
+                &local,
+                claimed.fence,
+                "index_source_io",
+                11
+            )
+            .await
+            .expect("fail"));
+        let retry = state
+            .store
+            .retry_analysis_request_admin(&original.request_id, "stranded-retry-forced", 20, None)
+            .await
+            .expect("retry")
+            .expect("a successor");
+        assert_eq!(
+            (retry.pipeline_version.as_str(), retry.force_rebuild),
+            (old.as_str(), true),
+            "an unknown inventory judges nothing"
+        );
+
+        let engines = inventory(&[(local.as_str(), live.as_str())], Some(&[local.as_str()]));
+        let mut cursor = String::new();
+        let report =
+            reconcile_retired_against(state.reconcile_context(), &engines, &mut cursor, 400, false)
+                .await
+                .expect("pass");
+        assert_eq!((report.retired, report.replaced), (1, 1));
+        let stranded = state
+            .store
+            .analysis_request(&retry.request_id)
+            .await
+            .expect("read")
+            .expect("row");
+        assert_eq!(
+            (stranded.state.as_str(), stranded.last_error_code.as_str()),
+            ("cancelled", "request_reconciled")
+        );
+        let page = state
+            .store
+            .analysis_reconciliation_page("", 100)
+            .await
+            .expect("page");
+        let successor = page
+            .iter()
+            .find(|row| row.file_id == original.file_id && row.state == "queued")
+            .expect("the rebuild is queued under the live engine");
+        assert_eq!(
+            (
+                successor.pipeline_version.as_str(),
+                successor.target_node_id.as_str(),
+                successor.force_rebuild
+            ),
+            (live.as_str(), local.as_str(), true)
+        );
+        // The failure it retried names a retired engine: it is no cause.
+        let live_engines = plurx_core::store::LiveAnalysisEngines {
+            engines: [(local.clone(), live.clone())].into(),
+            members: None,
+        };
+        let overview = state
+            .store
+            .job_overview(1_000, Some(&live_engines))
+            .await
+            .expect("overview");
+        assert!(overview.causes.is_empty(), "{:?}", overview.causes);
+    }
+
     /// The subtitle half of the pass. Backfill rows are retired and left for
     /// discovery to find again, and a viewer's row keeps its demand under a
     /// live engine. Nothing is retired while a member is silent: it may be

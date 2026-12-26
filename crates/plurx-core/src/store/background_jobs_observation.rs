@@ -376,6 +376,11 @@ pub(crate) const RETRYABLE_KINDS_SQL: &str =
 ///   [`IndexRefusal::Unsupported`](crate::segplan::IndexRefusal), "the build
 ///   cannot succeed for this source". Every other index failure code names a
 ///   budget, a timeout, source I/O or the tool, which another run can change.
+/// - `fragment_index_build` / `index_video_shortfall`: the index process
+///   exited successfully on reads the pass vouches for, and the selected
+///   video's own packets end before the duration that stream declares. The
+///   indexer keeps the code only then: a damaged read, or a pass whose reads
+///   nothing vouches for, ends `index_process_failed` and is run again.
 /// - `media_probe` / `probe_refused`: FFprobe ran to completion and refused
 ///   the file ([`ProbeError::is_file_verdict`](crate::error::ProbeError)). A
 ///   probe that could not run retries as `probe_failed`.
@@ -383,7 +388,10 @@ pub(crate) const RETRYABLE_KINDS_SQL: &str =
 pub fn failure_is_file_verdict(kind: &str, code: &str) -> bool {
     matches!(
         (kind, code),
-        ("fragment_index_build", "unsupported") | ("media_probe", "probe_refused")
+        (
+            "fragment_index_build",
+            "unsupported" | "index_video_shortfall"
+        ) | ("media_probe", "probe_refused")
     )
 }
 
@@ -397,7 +405,7 @@ macro_rules! file_verdict_sql {
             $kind,
             " = 'fragment_index_build' AND COALESCE(",
             $code,
-            ", '') = 'unsupported')",
+            ", '') IN ('unsupported','index_video_shortfall'))",
             " OR (",
             $kind,
             " = 'media_probe' AND COALESCE(",
@@ -640,6 +648,10 @@ pub struct FailureCause {
     /// the kind takes one.
     #[serde(default)]
     pub retry_pending: i64,
+    /// Of `count`, those whose newest later run is queued or running: the
+    /// failure is being retried, whatever started the retry.
+    #[serde(default)]
+    pub retrying: i64,
     #[serde(default)]
     pub request_only: bool,
 }
@@ -708,8 +720,12 @@ pub struct JobChurn {
 /// with the most of them. `retry_count` is what `retry-cause` acts on now:
 /// failures of kinds that take the administrator retry (and request-only
 /// analysis failures) with no live later run; `retryable` is
-/// `retry_count > 0`. `request_only` is how many of `count` are analysis
-/// requests without a job row, which the job list cannot show.
+/// `retry_count > 0`. `retrying` is how many of `count` have a queued or
+/// running later run: they are being retried, so they are in neither
+/// `retry_count` nor the failures nothing can retry, and a cause whose
+/// `retrying` equals its `count` is work in progress. `request_only` is how
+/// many of `count` are analysis requests without a job row, which the job
+/// list cannot show.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CauseActivity {
     pub group: &'static str,
@@ -717,6 +733,7 @@ pub struct CauseActivity {
     pub code: String,
     pub count: i64,
     pub retry_count: i64,
+    pub retrying: i64,
     pub request_only: i64,
     pub nodes: Vec<String>,
     pub retryable: bool,
@@ -859,6 +876,7 @@ pub fn summarize_activity(observation: &JobOverviewObservation) -> ActivitySumma
                     code: row.code.clone(),
                     count: 0,
                     retry_count: 0,
+                    retrying: 0,
                     request_only: 0,
                     nodes: Vec::new(),
                     retryable: false,
@@ -870,6 +888,7 @@ pub fn summarize_activity(observation: &JobOverviewObservation) -> ActivitySumma
         let cause = &mut causes[index];
         cause.count += row.count;
         cause.retry_count += retry_count;
+        cause.retrying += row.retrying;
         if row.request_only {
             cause.request_only += row.count;
         }
@@ -1205,6 +1224,7 @@ pub(super) fn causes_sql() -> String {
 )
 SELECT json_object('kind', kind, 'code', code, 'count', COUNT(*), 'last_ms', MAX(updated_at_ms),
     'retry_pending', SUM(run_state IS NULL OR run_state NOT IN ('queued','running')),
+    'retrying', SUM(run_state IS NOT NULL AND run_state IN ('queued','running')),
     'nodes', json_group_array(DISTINCT COALESCE(node, ''))) AS result_json
 FROM counted GROUP BY kind, code ORDER BY COUNT(*) DESC, kind, code
 LIMIT json_extract($1, '$.cause_limit')"#,
@@ -1218,10 +1238,15 @@ LIMIT json_extract($1, '$.cause_limit')"#,
 /// `subtitle_extract` job (counted under Subtitles), and the analysis
 /// reopen refuses that component. Defines the CTE
 /// `request_failure(request_id, component, code, target_node_id,
-/// updated_at_ms, run_state)`, where `run_state` is that of the newest later
-/// request for the same source, component, video identity and target node
-/// created since the failure (`retry_analysis_request_admin` makes one, as
-/// does any later request), mapped as in [`later_run_ctes`]; failures a
+/// updated_at_ms, run_state)`, where `run_state` is that of the
+/// newest later request for the same source, component, video identity and
+/// target node created since the failure (`retry_analysis_request_admin`
+/// makes one, as does any later request), mapped as in [`later_run_ctes`].
+/// The engine is not compared, since a retry names the one its target runs
+/// now; but a later request still queued under a retired engine, or for a
+/// removed target, is no run of anything
+/// ([`analysis_request_unclaimable_sql`]) and holds no failure in flight.
+/// Failures a
 /// later request superseded ([`SUPERSEDING_RUN_STATES_SQL`]: it succeeded,
 /// or failed and is counted itself) are left out, and so is one that running
 /// again could not help ([`analysis_failure_actionable_sql`], against the live
@@ -1229,9 +1254,12 @@ LIMIT json_extract($1, '$.cause_limit')"#,
 /// expression for that JSON object).
 ///
 /// [`analysis_failure_actionable_sql`]: super::fragment_index_cluster::analysis_failure_actionable_sql
+/// [`analysis_request_unclaimable_sql`]: super::fragment_index_cluster::analysis_request_unclaimable_sql
 fn request_failures_cte(live: &str) -> String {
     let actionable =
         super::fragment_index_cluster::analysis_failure_actionable_sql("request", live);
+    let unclaimable =
+        super::fragment_index_cluster::analysis_request_unclaimable_sql("later", live);
     format!(
         r#"failed_request AS (
   SELECT request.request_id, request.file_id, request.source_size, request.source_mtime,
@@ -1252,6 +1280,7 @@ fn request_failures_cte(live: &str) -> String {
     AND later.created_at_ms >= failed.updated_at_ms
     AND later.video_identity = failed.video_identity AND later.target_node_id = failed.target_node_id
     AND later.request_id != failed.request_id
+    AND NOT (later.state = 'queued' AND {unclaimable})
 ), newest_request_run AS (
   SELECT original_id, run_state, MAX(at_ms) AS at_ms FROM request_run GROUP BY original_id
 ), request_failure AS (
@@ -1284,6 +1313,7 @@ pub(super) fn request_causes_sql() -> String {
         r#"WITH {failures}
 SELECT json_object('kind', component, 'code', code, 'count', COUNT(*), 'last_ms', MAX(updated_at_ms),
     'retry_pending', SUM(run_state IS NULL OR run_state NOT IN ('queued','running')),
+    'retrying', SUM(run_state IS NOT NULL AND run_state IN ('queued','running')),
     'nodes', json_group_array(DISTINCT target_node_id),
     'request_only', json('true')) AS result_json
 FROM request_failure GROUP BY component, code ORDER BY COUNT(*) DESC, component, code
@@ -1671,6 +1701,8 @@ mod activity_tests {
         for kind in JOB_METRIC_KINDS.iter().copied().chain(["future_kind"]) {
             for code in [
                 Some("unsupported"),
+                Some("index_video_shortfall"),
+                Some("index_process_failed"),
                 Some("probe_refused"),
                 Some("probe_failed"),
                 None,
@@ -1688,6 +1720,14 @@ mod activity_tests {
         assert!(super::failure_is_file_verdict(
             "fragment_index_build",
             "unsupported"
+        ));
+        assert!(super::failure_is_file_verdict(
+            "fragment_index_build",
+            "index_video_shortfall"
+        ));
+        assert!(!super::failure_is_file_verdict(
+            "fragment_index_build",
+            "index_process_failed"
         ));
         assert!(super::failure_is_file_verdict(
             "media_probe",
