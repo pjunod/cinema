@@ -256,7 +256,7 @@ class AppleTVNavigationGateTests(unittest.TestCase):
     def test_the_lookup_needs_no_mac_and_keeps_its_provenance(self):
         lane = ".forgejo/workflows/main-fast-lane.yml"
         lookup = job(lane, "apple_receipts")
-        self.assertIn("runs-on: [self-hosted, Linux, X64, lab, general]", lookup)
+        self.assertIn("runs-on: [ci-fleet-plurx-light-v1]", lookup)
         self.assertIn("run: python3 -m validation.native_receipts\n", lookup)
         self.assertIn("    needs: [scope, structure]\n", lookup)
         self.assertIn("fetch-depth: 0", lookup)
