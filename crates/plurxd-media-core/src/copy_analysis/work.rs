@@ -440,7 +440,11 @@ pub struct CopyAnalysisContext {
     pub checkpoint_root: Option<PathBuf>,
     pub lease_ms: i64,
     pub renew_every: Duration,
+    /// The base of the request retry backoff, and how long a source that is
+    /// only busy waits.
     pub retry_ms: i64,
+    /// The cap of the request retry backoff.
+    pub retry_max_ms: i64,
     pub metrics: Arc<dyn LeaseEventSink>,
     /// The node's copy memory pool, which gap fills charge.
     pub copy_memory: Arc<crate::admission::CopyMemoryPool>,
@@ -1015,6 +1019,14 @@ pub(super) fn publish_source<'a>(
                         Attempt::Busy => "copy_index_busy",
                         _ => step.retry_code(),
                     };
+                    let charged = !matches!(attempt, Attempt::Busy);
+                    let delay_ms = retry_delay_ms(
+                        &claimed.request_id,
+                        claimed.attempts,
+                        context.retry_ms,
+                        context.retry_max_ms,
+                        charged,
+                    );
                     // Best effort: a refused retry leaves the claim to the
                     // store's own lease expiry, which returns it to the queue.
                     crate::store_result::observe(
@@ -1026,8 +1038,8 @@ pub(super) fn publish_source<'a>(
                                 &claimed,
                                 code,
                                 now,
-                                now.saturating_add(context.retry_ms),
-                                !matches!(attempt, Attempt::Busy),
+                                now.saturating_add(delay_ms),
+                                charged,
                             )
                             .await,
                     );
@@ -1036,6 +1048,25 @@ pub(super) fn publish_source<'a>(
             }
         }
     })
+}
+
+/// How long a copy coordinator's request waits before it may be claimed
+/// again. A charged attempt (a failed or refused step) backs off as every
+/// other analysis retry does, growing with the attempts the request has
+/// spent, so a short outage cannot spend the whole attempt limit; a source
+/// that was only busy is not charged and waits the base interval.
+pub(super) fn retry_delay_ms(
+    request_id: &str,
+    attempts: i64,
+    base_ms: i64,
+    max_ms: i64,
+    charged: bool,
+) -> i64 {
+    if charged {
+        plurx_core::store::analysis_backoff_ms(request_id, attempts, base_ms, max_ms)
+    } else {
+        base_ms
+    }
 }
 
 /// The copy-index step an attempt failed in.

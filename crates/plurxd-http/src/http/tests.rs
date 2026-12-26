@@ -1595,6 +1595,11 @@ fn learner_route_matrix_admits_only_bounded_reads_and_node_local_media() {
     for (method, path) in [
         (Method::GET, "/api/v1/search"),
         (Method::GET, "/api/v1/settings"),
+        (Method::PUT, "/api/v1/sharing/network-authorization"),
+        (
+            Method::DELETE,
+            "/api/v1/sharing/network-authorization/stranded/0b6b3a52-8a3e-4b0f-9d0c-0f6f0c1e2d3a",
+        ),
         (Method::GET, "/api/v1/live-tv/readiness"),
         (Method::GET, "/api/v1/live-tv/channels"),
         (Method::GET, "/api/v1/live-tv/guide"),
@@ -1660,6 +1665,10 @@ fn learner_route_matrix_admits_only_bounded_reads_and_node_local_media() {
         (Method::POST, internal_activity::SOURCE_STOP_PATH),
         // A key holder answers its members whatever its own role.
         (Method::POST, crate::sharing_handoff::PATH),
+        // What the sharing page reads, from any node.
+        (Method::GET, "/api/v1/sharing/status"),
+        (Method::GET, "/api/v1/sharing/network-authorization"),
+        (Method::GET, "/api/v1/sharing/nodes"),
         // Peer hydration of a fragment index. `media_peers()` names
         // learners, so refusing this at the route matrix made the
         // directory point at a closed door.
@@ -1780,6 +1789,10 @@ fn maintenance_route_matrix_keeps_admin_and_existing_sessions_but_blocks_new_wor
         (Method::POST, internal_activity::SOURCE_STOP_PATH),
         // A key holder answers its members whatever its own role.
         (Method::POST, crate::sharing_handoff::PATH),
+        // What the sharing page reads, from any node.
+        (Method::GET, "/api/v1/sharing/status"),
+        (Method::GET, "/api/v1/sharing/network-authorization"),
+        (Method::GET, "/api/v1/sharing/nodes"),
         (Method::POST, "/api/v1/auth/login"),
         (Method::POST, "/api/v1/auth/logout"),
         (Method::POST, "/api/v1/auth/device-sign-ins"),
@@ -1847,6 +1860,11 @@ fn maintenance_route_matrix_keeps_admin_and_existing_sessions_but_blocks_new_wor
         (Method::POST, "/api/v1/files/8/hls/continuous-candidates"),
         (Method::POST, crate::media_sessions::START_PATH),
         (Method::POST, crate::media_sessions::ACTIVATE_PATH),
+        (Method::PUT, "/api/v1/sharing/network-authorization"),
+        (
+            Method::DELETE,
+            "/api/v1/sharing/network-authorization/stranded/0b6b3a52-8a3e-4b0f-9d0c-0f6f0c1e2d3a",
+        ),
         (Method::GET, "/api/v1/live-tv/readiness"),
         (Method::GET, "/api/v1/live-tv/channels"),
         (Method::GET, "/api/v1/live-tv/guide"),
@@ -9150,6 +9168,83 @@ async fn durable_library_activity_distinguishes_queued_from_remote_execution() {
     assert!(!activities.to_string().contains("waiting for a worker"));
 }
 
+/// Regression: a claim pass skipped an output preparation its node had no
+/// room for and Activity said only "Queued". The row now names the wait, by
+/// the claim's own rule, in the list and the job's detail; a row that fits,
+/// and any row while the node cannot measure its room, stays as it was.
+#[tokio::test]
+async fn a_queued_output_its_node_has_no_room_for_says_so_in_activity() {
+    use crate::vodserve::copy_preparation_fixture::{d2_queue_copy_row_sized, d2_store_with_file};
+    const ROOM: i64 = 10 << 30;
+    let (store, file, _source) = d2_store_with_file().await;
+    let state = test_state_with_store(Arc::clone(&store), "test-node".into());
+    let app = router(state.clone());
+    let admin = setup_admin(&app).await;
+    let waits = d2_queue_copy_row_sized(&store, &file, "test-node", "waits", ROOM, ROOM + 1).await;
+    let fits = d2_queue_copy_row_sized(&store, &file, "test-node", "fits", ROOM, ROOM).await;
+    let away = d2_queue_copy_row_sized(&store, &file, "elsewhere", "away", ROOM, ROOM + 1).await;
+    let listed = || async {
+        let (status, page) = call(
+            &app,
+            get(
+                "/api/v1/cluster/jobs?state=queued&kind=copy_output_prepare",
+                Some(&admin),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        page["jobs"]
+            .as_array()
+            .expect("jobs")
+            .iter()
+            .map(|row| {
+                (
+                    row["id"].as_str().expect("id").to_owned(),
+                    row["waiting_on"].clone(),
+                )
+            })
+            .collect::<std::collections::HashMap<_, _>>()
+    };
+    let before = listed().await;
+    assert_eq!(before.len(), 3);
+    assert!(
+        before.values().all(Value::is_null),
+        "a node with no scratch sample claims nothing: {before:?}"
+    );
+
+    let (root, _) = state.transcode.cache_location().expect("cache");
+    let cache = crate::playback_cache::lookup(root).expect("shared cache");
+    cache.configure_for_test(u64::MAX);
+    state.transcode.test_settle_output_room(ROOM);
+    assert_eq!(
+        state.transcode.observed_output_room(Some(50 << 30)),
+        None,
+        "an outdated cache inventory is not a lack of room"
+    );
+    cache.available_bytes(root).await.expect("inventory");
+    assert_eq!(
+        state.transcode.observed_output_room(Some(50 << 30)),
+        Some(ROOM)
+    );
+    let row = || async {
+        let job = store.background_job(&waits).await.expect("read");
+        serde_json::to_value(job.expect("row")).expect("job")
+    };
+    let stored = row().await;
+    let after = listed().await;
+    assert_eq!(after[&waits], "output_capacity:test-node");
+    assert!(after[&fits].is_null(), "an exact fit is claimable");
+    assert!(after[&away].is_null(), "an unread node is not guessed at");
+    let (status, detail) = call(
+        &app,
+        get(&format!("/api/v1/cluster/jobs/{waits}"), Some(&admin)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(detail["job"]["waiting_on"], "output_capacity:test-node");
+    assert_eq!(row().await, stored, "explaining the wait writes nothing");
+}
+
 #[tokio::test]
 async fn durable_job_api_is_admin_only_redacts_ownership_and_cancels_idempotently() {
     use plurx_core::store::background_jobs::{
@@ -9458,6 +9553,26 @@ async fn failed_fragment_build_admitted_by(
     scope: &str,
     request_id: Option<&str>,
 ) -> String {
+    failed_fragment_build_coded(
+        state,
+        file,
+        pipeline_digest,
+        scope,
+        request_id,
+        "worker_failed",
+    )
+    .await
+}
+
+/// [`failed_fragment_build_admitted_by`], failed with `code`.
+async fn failed_fragment_build_coded(
+    state: &AppState,
+    file: &plurx_core::domain::MediaFile,
+    pipeline_digest: String,
+    scope: &str,
+    request_id: Option<&str>,
+    code: &str,
+) -> String {
     use plurx_core::store::background_jobs::{
         ClaimJob, ClaimOutcome, EnqueueJob, JobKind, JobPayload, JobRequest, JobSettlement,
         SettleJob,
@@ -9526,7 +9641,7 @@ async fn failed_fragment_build_admitted_by(
             token: job.token.expect("running"),
             now_ms: now_ms + 1,
             settlement: JobSettlement::Fail {
-                error_code: "worker_failed".into(),
+                error_code: code.into(),
             },
         })
         .await
@@ -10044,6 +10159,345 @@ async fn fail_index_request(
         .expect("fail"));
 }
 
+/// One copy coordinator for the file's video `video_identity` that its origin
+/// node claimed through the coordination protocol and failed with `code`.
+async fn fail_copy_coordinator(
+    state: &AppState,
+    file: &plurx_core::domain::MediaFile,
+    id: &str,
+    video_identity: &str,
+    code: &str,
+    now_ms: i64,
+) -> plurx_core::store::analysis_coordination::AnalysisCoordinationSource {
+    let generation = format!("generation-{id}");
+    let source = plurx_core::store::analysis_coordination::AnalysisCoordinationSource {
+        file_id: file.id,
+        source_size: file.size,
+        source_mtime: file.mtime,
+        origin_node_id: state.node_id.clone(),
+        object_version: "object-version-1".into(),
+        video_identity: video_identity.into(),
+        contract_version: 1,
+        requested_generation: generation.clone(),
+    };
+    let request = state
+        .store
+        .enqueue_analysis_request(&plurx_core::store::NewAnalysisRequest {
+            request_id: id.into(),
+            file_id: file.id,
+            source_size: file.size,
+            source_mtime: file.mtime,
+            component: "fragment_index".into(),
+            pipeline_version: source.pipeline_marker(),
+            video_identity: source.video_marker(),
+            requested_generation: generation,
+            priority: "normal".into(),
+            trigger: "background".into(),
+            force_rebuild: false,
+            target_node_id: state.node_id.clone(),
+            not_before_ms: now_ms,
+            created_at_ms: now_ms,
+        })
+        .await
+        .expect("coordinator request");
+    assert_eq!(request.request_id, id);
+    state
+        .store
+        .establish_analysis_coordination(id, source.clone(), now_ms)
+        .await
+        .expect("establish")
+        .expect("role");
+    let claim = state
+        .store
+        .claim_analysis_coordination(
+            id,
+            source.clone(),
+            &state.node_id,
+            request.fence,
+            now_ms + 1,
+            now_ms + 30_000,
+        )
+        .await
+        .expect("claim")
+        .expect("claimed");
+    assert!(state
+        .store
+        .fail_analysis_request(id, &state.node_id, claim.fence, code, now_ms + 2)
+        .await
+        .expect("fail"));
+    source
+}
+
+/// The single retry, "Retry all" and the bulk reopen each release a failed
+/// copy coordinator instead of queueing a copy no claim accepts: the cause
+/// empties, no request is created, and the reopen reports no successor.
+#[tokio::test]
+async fn retries_release_a_failed_copy_coordinator_and_queue_no_copy() {
+    const CODE: &str = "copy_publication_retry";
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    let seeded = seed_content(&state).await;
+    let file = state
+        .store
+        .get_file(seeded.file)
+        .await
+        .expect("read file")
+        .expect("file");
+    let start_ms = crate::state::clock_ms() - 10_000;
+    // "Retry all" acts on a cause, so its coordinator has one of its own.
+    const OTHER: &str = "copy_gap_fill_retry";
+    for (step, (id, code)) in [("single", CODE), ("all", OTHER), ("reopened", CODE)]
+        .into_iter()
+        .enumerate()
+    {
+        let now_ms = start_ms + 1_000 * i64::try_from(step).expect("step");
+        // One video identity each: each is a source of its own.
+        fail_copy_coordinator(&state, &file, id, &format!("{step:016x}"), code, now_ms).await;
+    }
+    let count = |overview: &serde_json::Value| {
+        [CODE, OTHER].map(|code| {
+            overview_cause(overview, "analysis", code)
+                .map_or(json!(0), |cause| cause["count"].clone())
+        })
+    };
+    let (_, overview) = call(&app, get("/api/v1/cluster/jobs/overview", Some(&admin))).await;
+    assert_eq!(count(&overview), [json!(2), json!(1)], "{overview}");
+
+    let (status, body) = call(
+        &app,
+        post(
+            "/api/v1/analysis/jobs/single/retry",
+            Some(&admin),
+            json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["job_id"], "single", "the request itself: {body}");
+    let (status, body) = call(
+        &app,
+        post(
+            "/api/v1/analysis/reopen",
+            Some(&admin),
+            json!({"dry_run": false, "last_error_code": CODE}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        (&body["reopened"], &body["released"]),
+        (&json!(1), &json!(1)),
+        "{body}"
+    );
+    assert_eq!(
+        (
+            &body["rows"][0]["request_id"],
+            &body["rows"][0]["successor_id"],
+            &body["rows"][0]["released"]
+        ),
+        (&json!("reopened"), &json!(null), &json!(true)),
+        "{body}"
+    );
+    let (status, body) = call(
+        &app,
+        post(
+            "/api/v1/cluster/jobs/retry-cause",
+            Some(&admin),
+            json!({"group": "analysis", "code": OTHER}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        (&body["retried"], &body["released"], &body["skipped"]),
+        (&json!(0), &json!(1), &json!(0)),
+        "a release is not a retry: {body}"
+    );
+    assert_eq!(
+        body["note"],
+        "Released 1 failed copy index request, rebuilt when the title is next played as a copy.",
+        "{body}"
+    );
+
+    let (_, overview) = call(&app, get("/api/v1/cluster/jobs/overview", Some(&admin))).await;
+    assert_eq!(count(&overview), [json!(0), json!(0)], "{overview}");
+    let requests = state.store.analysis_requests(20).await.expect("requests");
+    assert_eq!(requests.len(), 3, "no copy was queued");
+    for request in &requests {
+        assert_eq!(
+            (
+                request.state.as_str(),
+                request.last_error_code.as_str(),
+                request.attempts
+            ),
+            (
+                "cancelled",
+                plurx_core::store::analysis_coordination::STRANDED_CODE,
+                0
+            ),
+            "{}",
+            request.request_id
+        );
+    }
+    // A released coordinator has nothing left to retry.
+    let (status, body) = call(
+        &app,
+        post(
+            "/api/v1/analysis/jobs/single/retry",
+            Some(&admin),
+            json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let said = body.to_string();
+    assert!(said.contains("nothing to release"), "{body}");
+    assert!(!said.contains("indexing engine"), "{body}");
+}
+
+/// A release queues nothing, so a full analysis queue does not hold it back:
+/// with no headroom left, "Retry all" and the bulk reopen still release a
+/// failed copy coordinator, while a failure that would be queued again waits
+/// for room. A coordinator released along with another of its source counts
+/// as released too, not as skipped.
+#[tokio::test]
+async fn a_full_analysis_queue_still_releases_a_failed_copy_coordinator() {
+    const CODE: &str = "copy_publication_retry";
+    const OTHER: &str = "copy_gap_fill_retry";
+    const QUEUED_AGAIN: &str = "index_source_io";
+    let dir = crate::test_tempdir().expect("database directory");
+    let db = dir.path().join("plurx.db");
+    let store = Arc::new(SqliteStore::open(&db).expect("store"));
+    let state = test_state_with_store(store, "test-node".into());
+    let app = router(state.clone());
+    let admin = setup_admin(&app).await;
+    let seeded = seed_content(&state).await;
+    let file = state
+        .store
+        .get_file(seeded.file)
+        .await
+        .expect("read file")
+        .expect("file");
+    let start_ms = crate::state::clock_ms() - 10_000;
+    // Two coordinators of one source under two generations, the second made
+    // before the first failed, so neither stands for the other in Needs
+    // attention: releasing the first releases the second with it.
+    fail_copy_coordinator(&state, &file, "sibling", &"1".repeat(16), OTHER, start_ms).await;
+    fail_copy_coordinator(&state, &file, "all", &"1".repeat(16), OTHER, start_ms + 1).await;
+    fail_copy_coordinator(
+        &state,
+        &file,
+        "reopened",
+        &"2".repeat(16),
+        CODE,
+        start_ms + 2_000,
+    )
+    .await;
+    // A node that reports nothing retires nothing: this one could be queued
+    // again, were there room.
+    fail_index_request(
+        &state,
+        &file,
+        "queued-again",
+        "node-silent",
+        &"e".repeat(64),
+        QUEUED_AGAIN,
+        start_ms + 3_000,
+    )
+    .await;
+    rusqlite::Connection::open(&db)
+        .expect("seed connection")
+        .execute_batch(&format!(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {ceiling})
+             INSERT INTO analysis_requests (request_id, file_id, source_size, source_mtime,
+                 component, pipeline_version, video_identity, requested_generation, priority,
+                 trigger, force_rebuild, target_node_id, state, not_before_ms, created_at_ms,
+                 updated_at_ms)
+             SELECT 'filler-' || i, {file}, 100, 1, 'skip_markers', 'filler', '',
+                    'filler-' || i, 'normal', 'background', 0, '', 'queued', 0, 0, 0
+               FROM n",
+            ceiling = plurx_core::store::MAX_ACTIVE_ANALYSIS_REQUESTS,
+            file = file.id,
+        ))
+        .expect("fill the active ceiling");
+
+    let retry_cause = |code: &'static str| {
+        let (app, admin) = (app.clone(), admin.clone());
+        async move {
+            let (status, body) = call(
+                &app,
+                post(
+                    "/api/v1/cluster/jobs/retry-cause",
+                    Some(&admin),
+                    json!({"group": "analysis", "code": code}),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{code}: {body}");
+            body
+        }
+    };
+    let body = retry_cause(QUEUED_AGAIN).await;
+    assert_eq!(
+        (&body["retried"], &body["released"], &body["more"]),
+        (&json!(0), &json!(0), &json!(true)),
+        "the queue has no room for a retry: {body}"
+    );
+    let body = retry_cause(OTHER).await;
+    assert_eq!(
+        (
+            &body["retried"],
+            &body["released"],
+            &body["skipped"],
+            &body["more"]
+        ),
+        (&json!(0), &json!(2), &json!(0), &json!(false)),
+        "a release needs no room, and takes its sibling with it: {body}"
+    );
+    let (status, body) = call(
+        &app,
+        post(
+            "/api/v1/analysis/reopen",
+            Some(&admin),
+            json!({"dry_run": false, "last_error_code": CODE}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        (
+            &body["reopened"],
+            &body["released"],
+            &body["stopped_at_headroom"]
+        ),
+        (&json!(1), &json!(1), &json!(false)),
+        "{body}"
+    );
+    for id in ["sibling", "all", "reopened"] {
+        let request = state
+            .store
+            .analysis_request(id)
+            .await
+            .expect("request")
+            .expect("row");
+        assert_eq!(
+            (request.state.as_str(), request.last_error_code.as_str()),
+            (
+                "cancelled",
+                plurx_core::store::analysis_coordination::STRANDED_CODE
+            ),
+            "{id}"
+        );
+    }
+    let waiting = state
+        .store
+        .analysis_request("queued-again")
+        .await
+        .expect("request")
+        .expect("row");
+    assert_eq!(waiting.state, "failed");
+}
+
 /// A node that is offline reports no engine, which says nothing about its
 /// failures: "Retry all" and the single retry still act on them. A failure
 /// whose own target reports another engine is refused by both.
@@ -10211,6 +10665,90 @@ async fn retry_cause_never_recreates_a_dead_analysis_failure() {
             "press {press} created nothing"
         );
     }
+}
+
+/// A fragment build that ended `unsupported` is a verdict about the file: it
+/// is no failure cause, the single Retry and the cause retry refuse it and
+/// queue nothing, and its row stays in the failed history marked settled.
+#[tokio::test]
+async fn a_file_verdict_is_settled_and_never_retried() {
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    let seeded = seed_content(&state).await;
+    let file = state
+        .store
+        .get_file(seeded.file)
+        .await
+        .expect("read file")
+        .expect("file");
+    let engine = crate::ffmpeg::fragment_index_engine_digest().await;
+    let identities = crate::state::fragment_index_video_identity_options(
+        state.store.as_ref(),
+        &file,
+        state.transcode.dv_strippable(),
+        state.transcode.dv_convert_enabled().await,
+    )
+    .await
+    .expect("identities");
+    let digest = crate::fragment_index_cluster::pipeline_digest(&file, &engine, identities[0].0);
+    let verdict = failed_fragment_build_coded(
+        &state,
+        &file,
+        digest,
+        "internal:activity-test",
+        None,
+        "unsupported",
+    )
+    .await;
+
+    let (status, overview) = call(&app, get("/api/v1/cluster/jobs/overview", Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK, "{overview}");
+    assert_eq!(overview["causes"], json!([]), "{overview}");
+
+    let (status, body) = call(
+        &app,
+        post(
+            "/api/v1/cluster/jobs/retry-cause",
+            Some(&admin),
+            json!({"group": "analysis", "code": "unsupported"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        (&body["retried"], &body["existing"], &body["skipped"]),
+        (&json!(0), &json!(0), &json!(0)),
+        "{body}"
+    );
+    let (status, body) = call(
+        &app,
+        post(
+            &format!("/api/v1/cluster/jobs/{verdict}/retry"),
+            Some(&admin),
+            json!({"request_id": uuid::Uuid::new_v4().to_string()}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        state
+            .store
+            .analysis_requests(10)
+            .await
+            .expect("requests")
+            .is_empty(),
+        "no retry queued anything"
+    );
+
+    let (status, list) = call(&app, get("/api/v1/cluster/jobs?state=failed", Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let row = &list["jobs"][0];
+    assert_eq!(row["id"], verdict.as_str(), "{list}");
+    assert_eq!(
+        (&row["settled"], &row["retry_supported"], &row["error_code"]),
+        (&json!(true), &json!(false), &json!("unsupported")),
+        "{row}"
+    );
 }
 
 /// A cause retry stopped by its cap hands back a cursor, and the next call
@@ -11160,6 +11698,7 @@ async fn developer_readiness_reports_what_it_reads_and_admits_what_it_cannot() {
             "subtitle_stored_sources",
             "subtitle_cluster_sources",
             "subtitle_backfill",
+            "subtitle_speech_engine",
             "chapter_thumbnails",
             "scrub_previews",
             "dolby_vision_convert",
@@ -14468,6 +15007,96 @@ async fn home_previews_are_authenticated_fixed_and_match_library_pages() {
 }
 
 #[tokio::test]
+async fn sharing_server_views_and_stranded_discard_are_admin_routes() {
+    let (app, state) = test_app_with_state();
+    let admin = setup_admin(&app).await;
+    for path in sharing::SERVER_VIEWS {
+        assert_eq!(
+            call(&app, get(path, None)).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    let (status, nodes) = call(&app, get("/api/v1/sharing/nodes", Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(nodes["nodes"].as_array().expect("nodes").len(), 1);
+    assert_eq!(nodes["nodes"][0]["node_id"], json!(state.node_id));
+    assert_eq!(nodes["nodes"][0]["is_self"], json!(true));
+    assert_eq!(nodes["nodes"][0]["reachable"], json!(true));
+    let (status, account) = call(
+        &app,
+        get("/api/v1/sharing/network-authorization", Some(&admin)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(account["scope"], json!("server"));
+    assert_eq!(account["stranded"], json!([]));
+    let stranded = "/api/v1/sharing/network-authorization/stranded";
+    let (status, _) = call(&app, delete(&format!("{stranded}/not-an-id"), Some(&admin))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, refused) = call(
+        &app,
+        delete(
+            &format!("{stranded}/{}", uuid::Uuid::new_v4()),
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(
+        refused["code"],
+        json!("sharing_network_authorization_required")
+    );
+    // In a cluster whose key holder does not answer, that is said instead.
+    state
+        .sharing
+        .network_fixture
+        .lock()
+        .expect("fixture")
+        .clustered = Some(true);
+    state
+        .store
+        .put_setting("sharing.network.holder", "elsewhere")
+        .await
+        .expect("designation");
+    let gone = format!("{stranded}/{}", uuid::Uuid::new_v4());
+    let (status, refused) = call(&app, delete(&gone, Some(&admin))).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(refused["code"], json!("sharing_network_holder_unreachable"));
+    let library = state
+        .store
+        .create_library(&plurx_core::domain::NewLibrary {
+            name: "Movies".into(),
+            kind: plurx_core::domain::LibraryKind::Movies,
+            paths: vec![],
+            anime: false,
+        })
+        .await
+        .expect("library");
+    state
+        .store
+        .set_sharing_endpoint_manifest(
+            0,
+            vec![plurx_core::sharing::Endpoint {
+                ipv4: "100.64.1.2".parse().expect("address"),
+                ipv6: None,
+                ts_fqdn: "cinema.fixture.ts.net".into(),
+                port: 32443,
+                spki_sha256: "a".repeat(64),
+            }],
+        )
+        .await
+        .expect("published endpoints");
+    let request = json!({"library_ids":[library.id.to_string()]});
+    let (status, refused) = call(
+        &app,
+        post("/api/v1/sharing/invitations", Some(&admin), request),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{refused}");
+    assert_eq!(refused["code"], json!("sharing_network_holder_unreachable"));
+}
+
+#[tokio::test]
 async fn sharing_connection_probe_reports_failure_preserves_consent_and_does_not_import() {
     use plurx_core::{
         config::SharingNetworkConfig,
@@ -14516,6 +15145,23 @@ async fn sharing_connection_probe_reports_failure_preserves_consent_and_does_not
     }
     .encode()
     .expect("synthetic combined invitation");
+    let (status, accepted) = call(
+        &app,
+        post(
+            "/api/v1/sharing/connection",
+            Some(&admin),
+            json!({"invitation":combined.expose(),"probe":true,"accept":true}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(accepted["connected"], false);
+    assert_eq!(
+        accepted["acceptance"],
+        json!([{"ts_fqdn":"source.fixture.ts.net","outcome":"not_connected"}]),
+        "a server that cannot accept says why and keeps the link"
+    );
+    assert_eq!(accepted["network"][0]["invite_url"], consent);
     for probe in [false, true] {
         let (status, response) = call(
             &app,
@@ -14530,6 +15176,11 @@ async fn sharing_connection_probe_reports_failure_preserves_consent_and_does_not
         assert_eq!(response["name"], "Synthetic source");
         assert_eq!(response["connected"], false);
         assert_eq!(response["network"][0]["invite_url"], consent);
+        assert_eq!(
+            response["acceptance"],
+            Value::Null,
+            "looking at an invitation never accepts anything"
+        );
         assert_eq!(
             response["connection_error"],
             if probe {

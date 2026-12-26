@@ -620,9 +620,8 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
 
     def test_store_routes_exclude_legacy_voter_labels_and_fan_shards_out_to_ci_fleet_vms(self):
         from validation.runner_fleet import eligible, self_hosted_label_sets
-        jobs = ((".forgejo/workflows/ci.yml", "cluster_store_legacy"),
-                (".forgejo/workflows/store-shards.yml", "build"),
-                (".forgejo/workflows/cluster-store-backstop.yml", "cluster-store-backstop"),
+        jobs = ((".forgejo/workflows/store-shards.yml", "build"),
+                (".forgejo/workflows/store-shards.yml", "lineage"),
                 (".forgejo/workflows/ci.yml", "cluster_topology"),
                 (".forgejo/workflows/ci.yml", "cluster_transport_recovery_contracts"),
                 (".forgejo/workflows/ci.yml", "cluster_transport_recovery_voter"),

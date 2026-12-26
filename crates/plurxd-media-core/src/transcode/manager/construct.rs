@@ -81,6 +81,20 @@ impl crate::fragment_admission::SubtitleCapacity for TranscodeManager {
     async fn speech_capacity_observation(&self) -> (usize, usize, bool) {
         TranscodeManager::speech_capacity_observation(self).await
     }
+
+    async fn claim_speech_gpu(&self, admission: &FragmentAdmission) -> Result<(), &'static str> {
+        TranscodeManager::claim_speech_gpu(self, admission).await
+    }
+
+    async fn speech_gpu_refusal(&self) -> Option<&'static str> {
+        match self.max_hw_sessions().await {
+            0 => Some("hardware_sessions_disabled"),
+            max if !self.admissions.yielding_hardware_fits(max) => {
+                Some("hardware_session_unavailable")
+            }
+            _ => None,
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -1864,6 +1878,31 @@ impl TranscodeManager {
             })
     }
 
+    /// A speech attempt on a GPU engine holds a yielding hardware session:
+    /// a speculative single try within the node's session count that never
+    /// queues and never goes past a waiting viewer, is not advertised as
+    /// used, and is taken back by any other request for it.
+    pub(crate) async fn claim_speech_gpu(
+        &self,
+        admission: &FragmentAdmission,
+    ) -> Result<(), &'static str> {
+        if let Some(standing) = admission.speech_gpu_standing() {
+            return standing.then_some(()).ok_or("hardware_session_unavailable");
+        }
+        admission.hold_speech_gpu(self.speech_gpu_slot().await?);
+        Ok(())
+    }
+
+    async fn speech_gpu_slot(&self) -> Result<crate::admission::YieldingHwSlot, &'static str> {
+        let hardware_max = self.max_hw_sessions().await;
+        if hardware_max == 0 {
+            return Err("hardware_sessions_disabled");
+        }
+        self.admissions
+            .try_admit_yielding_hardware(hardware_max)
+            .ok_or("hardware_session_unavailable")
+    }
+
     pub async fn speech_capacity_observation(&self) -> (usize, usize, bool) {
         let budget = self.software_budget().await;
         let used = self.admissions.software_in_use();
@@ -1878,6 +1917,7 @@ impl TranscodeManager {
 
     pub(crate) fn speech_capacity_available(&self, admission: &FragmentAdmission) -> bool {
         (2..=8).contains(&admission.cpu_threads())
+            && admission.speech_gpu_standing() != Some(false)
             && !self.admissions.live_is_waiting()
             && !self
                 .offline_waiting
@@ -1919,6 +1959,13 @@ impl TranscodeManager {
             return None;
         }
         self.admit_source_work_with_heavy(1, heavy).await
+    }
+
+    /// Whether [`Self::admit_split_truehd`] would answer right now, evaluated
+    /// without taking anything.
+    #[cfg(unix)]
+    pub(crate) fn soundtrack_may_start(&self) -> bool {
+        !self.viewer_text_recent() && self.fragment_worker_may_start()
     }
 
     /// A watched text translation asked for a slice within the last minute.
@@ -2503,7 +2550,7 @@ impl TranscodeManager {
     }
 
     pub fn fragment_worker_idle(&self, admission: &FragmentAdmission) -> bool {
-        if self.admissions.background_paused() {
+        if self.admissions.background_paused() || admission.speech_gpu_standing() == Some(false) {
             return false;
         }
         if admission.is_probe_only() {
@@ -2578,6 +2625,37 @@ impl TranscodeManager {
     /// registry: the capacity an output-preparation claim is checked against.
     pub fn retained_output_remaining(&self, budget: u64) -> u64 {
         self.vod.retained_remaining(budget)
+    }
+
+    /// The room an output preparation has on this node, from the inputs its
+    /// claim loop uses, for Activity. Never waits: the shared cache answers
+    /// from its last inventory. `None` when the loop would not reach a claim
+    /// (no cache, no budget, no fresh scratch sample), an inventory is not
+    /// settled, or a preparation is being built (the others wait their turn),
+    /// so an unknown is never reported as a lack of room.
+    pub fn observed_output_room(&self, budget: Option<u64>) -> Option<i64> {
+        let (root, _) = self.cache_location()?;
+        let scratch = self.pretranscode_capabilities().scratch_bytes;
+        if scratch <= 0 {
+            return None;
+        }
+        let shared = match crate::playback_cache::lookup(root) {
+            Some(cache) => cache.last_known_available(root)?,
+            None => u64::MAX,
+        };
+        let capacity = self.vod.settled_retained_remaining(budget?)?.min(shared);
+        Some(crate::background_jobs::output_preparation_room(
+            scratch,
+            i64::try_from(capacity).unwrap_or(i64::MAX),
+        ))
+    }
+
+    /// Give this node a fresh scratch sample and finished inventories.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_settle_output_room(&self, scratch_bytes: i64) {
+        self.scratch_bytes_free.store(scratch_bytes, Relaxed);
+        self.scratch_sampled_at_unix_ms.store(unix_ms(), Relaxed);
+        self.vod.test_finish_retained_startup();
     }
 
     pub fn copy_preparation_attachment_observation(&self) -> u64 {

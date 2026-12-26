@@ -128,7 +128,11 @@ pub enum IndexOutcome {
     Built(Box<FragmentIndex>),
     /// This file cannot be indexed by this path at all, and retrying will not
     /// change that. Recorded as terminal until the file's own identity
-    /// changes, so the background job stops asking.
+    /// changes, so the background job stops asking, and shown as a settled
+    /// verdict, not a failure. So it is only ever a statement about what this
+    /// engine made of this file's bytes under this recipe (or that the
+    /// recipe's own inputs are gone): a host or run condition is
+    /// [`run_failure`].
     Unsupported(String),
     /// A production failure with a stable operator code and bounded facts.
     /// Raw parser tests may still use the legacy variants above; production
@@ -165,6 +169,17 @@ impl IndexFailure {
         self.transient_allowlisted = transient;
         self
     }
+}
+
+/// A pass that could not run, or could not finish, for a reason of this
+/// host or this run: the store, the source's I/O, a permit, a descriptor.
+/// It says nothing about the file's bytes, so it is never
+/// [`IndexOutcome::Unsupported`], which is kept as a verdict until the file
+/// changes. `transient` when another attempt can end differently by itself.
+fn run_failure(code: IndexFailureCode, reason: impl Into<String>, transient: bool) -> IndexOutcome {
+    IndexOutcome::Failed(Box::new(
+        IndexFailure::new(code, reason, 0).transient(transient),
+    ))
 }
 
 fn index_process_exit_failure(status: std::process::ExitStatus, rows: usize) -> IndexFailure {
@@ -3121,15 +3136,21 @@ async fn build_attested_pass(
         return Vec::new();
     }
     if videos.len() > MAX_PASS_OUTPUTS {
-        return refuse_all(IndexOutcome::Unsupported(format!(
-            "one index pass writes at most {MAX_PASS_OUTPUTS} identities, not {}",
-            videos.len()
-        )));
+        return refuse_all(run_failure(
+            IndexFailureCode::IndexProcessFailed,
+            format!(
+                "one index pass writes at most {MAX_PASS_OUTPUTS} identities, not {}",
+                videos.len()
+            ),
+            false,
+        ));
     }
     #[cfg(windows)]
     let path = match crate::ffmpeg::windows_source_path(source) {
         Ok(path) => path,
-        Err(reason) => return refuse_all(IndexOutcome::Unsupported(reason)),
+        Err(reason) => {
+            return refuse_all(run_failure(IndexFailureCode::IndexSourceIo, reason, true))
+        }
     };
     let (probed, started) = match probe_completion_expectation(
         source,
@@ -3159,8 +3180,10 @@ async fn build_attested_pass(
             Ok(mut output) => {
                 if let Some(digest) = video.dolby_vision_refit() {
                     let Some(store) = store else {
-                        builds[slot] = Some(IndexBuild::plain(IndexOutcome::Unsupported(
-                            "a fitted index needs its curve store".into(),
+                        builds[slot] = Some(IndexBuild::plain(run_failure(
+                            IndexFailureCode::IndexProcessFailed,
+                            "a fitted index needs its curve store",
+                            false,
                         )));
                         continue;
                     };
@@ -3201,17 +3224,24 @@ async fn build_attested_pass(
                             )));
                             continue;
                         }
+                        // The store could not be read, or what it returned
+                        // could not be used: nothing about the file.
                         Err(error) => {
-                            builds[slot] =
-                                Some(IndexBuild::plain(IndexOutcome::Unsupported(error)));
+                            builds[slot] = Some(IndexBuild::plain(run_failure(
+                                IndexFailureCode::IndexProcessFailed,
+                                format!("reading the fitted index's curves: {error}"),
+                                true,
+                            )));
                             continue;
                         }
                     }
                 }
                 if let Some(digest) = video.hdr10plus_generated() {
                     let Some(store) = store else {
-                        builds[slot] = Some(IndexBuild::plain(IndexOutcome::Unsupported(
-                            "a generated-HDR10+ index needs its scan store".into(),
+                        builds[slot] = Some(IndexBuild::plain(run_failure(
+                            IndexFailureCode::IndexProcessFailed,
+                            "a generated-HDR10+ index needs its scan store",
+                            false,
                         )));
                         continue;
                     };
@@ -3231,8 +3261,11 @@ async fn build_attested_pass(
                             continue;
                         }
                         Err(error) => {
-                            builds[slot] =
-                                Some(IndexBuild::plain(IndexOutcome::Unsupported(error)));
+                            builds[slot] = Some(IndexBuild::plain(run_failure(
+                                IndexFailureCode::IndexProcessFailed,
+                                format!("reading the generated-HDR10+ scan: {error}"),
+                                true,
+                            )));
                             continue;
                         }
                     };
@@ -3309,12 +3342,16 @@ async fn build_attested_pass(
                 {
                     Ok(input) => Some(input),
                     Err(error) => {
-                        return refuse_all(IndexOutcome::Unsupported(format!(
-                            "source input unavailable: {error}"
-                        )))
+                        return refuse_all(run_failure(
+                            IndexFailureCode::IndexSourceIo,
+                            format!("source input unavailable: {error}"),
+                            true,
+                        ))
                     }
                 },
-                Err(error) => return refuse_all(IndexOutcome::Unsupported(error)),
+                Err(error) => {
+                    return refuse_all(run_failure(IndexFailureCode::IndexSourceIo, error, true))
+                }
             },
             None => None,
         };
@@ -3355,9 +3392,11 @@ async fn build_attested_pass(
                 Ok(()) => built,
                 Err(error) => (0..output_count)
                     .map(|_| {
-                        IndexBuild::plain(IndexOutcome::Unsupported(format!(
-                            "source input cleanup did not settle: {error}"
-                        )))
+                        IndexBuild::plain(run_failure(
+                            IndexFailureCode::IndexProcessFailed,
+                            format!("source input cleanup did not settle: {error}"),
+                            true,
+                        ))
                     })
                     .collect(),
             },
@@ -3480,10 +3519,14 @@ async fn build_with_args_shared(
         return Vec::new();
     }
     if outputs.len() > MAX_PASS_OUTPUTS {
-        return all(IndexOutcome::Unsupported(format!(
-            "this index pass cannot write {} identities at once",
-            outputs.len()
-        )));
+        return all(run_failure(
+            IndexFailureCode::IndexProcessFailed,
+            format!(
+                "this index pass cannot write {} identities at once",
+                outputs.len()
+            ),
+            false,
+        ));
     }
     if let Some(plan) = &ride_along {
         tracing::info!(
@@ -3501,7 +3544,11 @@ async fn build_with_args_shared(
     }
 
     if cancel.is_some_and(|token| token.is_cancelled()) {
-        return all(IndexOutcome::Unsupported("index cancelled".into()));
+        return all(run_failure(
+            IndexFailureCode::IndexProcessFailed,
+            "index cancelled",
+            true,
+        ));
     }
     // The siblings' pipes: output `i` writes to fd `3 + i` in the child.
     // Both ends are close-on-exec, so no other child inherits a writer and
@@ -3527,8 +3574,10 @@ async fn build_with_args_shared(
     }
     #[cfg(not(unix))]
     if outputs.len() > 1 {
-        return all(IndexOutcome::Unsupported(
-            "this platform builds one identity per index pass".into(),
+        return all(run_failure(
+            IndexFailureCode::IndexProcessFailed,
+            "this platform builds one identity per index pass",
+            false,
         ));
     }
     // The HEVC source tap's output: on Unix the fd after the siblings'.
@@ -3555,9 +3604,11 @@ async fn build_with_args_shared(
     let mut command = tokio::process::Command::new(ffmpeg_bin());
     if ride_along.is_some() {
         if let Err(error) = crate::subtitle_ride_along::configure_stage_limits(&mut command) {
-            return all(IndexOutcome::Unsupported(format!(
-                "bounded subtitle output unavailable: {error}"
-            )));
+            return all(run_failure(
+                IndexFailureCode::IndexProcessFailed,
+                format!("bounded subtitle output unavailable: {error}"),
+                true,
+            ));
         }
     }
     crate::producer_spawn::configure_ffmpeg_runtime(&mut command, runtime_cache);
@@ -3612,9 +3663,11 @@ async fn build_with_args_shared(
         Some(control) => match control.enlist(&source_cancel).await {
             Ok(guard) => Some(guard),
             Err(error) => {
-                return all(IndexOutcome::Unsupported(format!(
-                    "source scan did not enter active service: {error}"
-                )))
+                return all(run_failure(
+                    IndexFailureCode::IndexProcessFailed,
+                    format!("source scan did not enter active service: {error}"),
+                    true,
+                ))
             }
         },
         None => None,
@@ -3627,9 +3680,11 @@ async fn build_with_args_shared(
         match descriptors.prepare(&mut command, crate::producer_spawn::ChildStdios::CAPTURED) {
             Ok(manifest) => manifest,
             Err(error) => {
-                return all(IndexOutcome::Unsupported(format!(
-                    "preparing index descriptors: {error}"
-                )))
+                return all(run_failure(
+                    IndexFailureCode::IndexProcessFailed,
+                    format!("preparing index descriptors: {error}"),
+                    true,
+                ))
             }
         };
     let (mut child, _child_job) =

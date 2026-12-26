@@ -2736,7 +2736,7 @@ impl TranscodeManager {
             .expect("Source probe owner")
             .outcome()
             .await
-            .map_err(|_| { tracing::warn!(target: "plurxd::transcode", stage = "source_encoded.probe_outcome", "Source encoded preparation refused"); SourceWorkerError::Unavailable })?;
+            .map_err(|reason| { tracing::warn!(target: "plurxd::transcode", stage = "source_encoded.probe_outcome", %reason, "Source encoded preparation refused"); SourceWorkerError::Unavailable })?;
         self.source_workers.probe_hooks.after_evidence().await;
         if let Some(proof) = scripted.as_ref().or(evidence.dovi_proof()) {
             match proof.verdict() {

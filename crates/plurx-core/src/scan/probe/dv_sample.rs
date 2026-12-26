@@ -168,7 +168,7 @@ pub(super) async fn read_sample(
     .await
     .map_err(|error| super::frame_read_io_failure(path, &error))?;
     if !output.status.success() || !output.stderr.is_empty() {
-        return Err(super::frame_read_exit_failure(
+        return Err(super::probe_exit_failure(
             path,
             output.status.code(),
             &output.stderr,

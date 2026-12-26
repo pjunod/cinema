@@ -101,6 +101,18 @@ impl DirectSourceError {
             )
         )
     }
+
+    /// The capacity sample grew too old between its refresh and this
+    /// reservation. Nothing was reserved, and the node may have room: take a
+    /// new sample and make the same request again.
+    pub fn capacity_evidence_expired(&self) -> bool {
+        matches!(
+            self.0,
+            OperationError::BeforeReservation(
+                super::operations::PreReservationRefusal::CapacityEvidenceExpired
+            )
+        )
+    }
 }
 impl fmt::Display for DirectSourceError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -475,6 +487,35 @@ impl NodeResourceRuntime {
         }
     }
 
+    /// Name a refusal caused only by the age of the capacity sample, which the
+    /// ledger reports with the same value as capacity it cannot measure.
+    fn direct_reservation_error(
+        &self,
+        error: OperationError,
+        evidence: Option<Instant>,
+    ) -> DirectSourceError {
+        let expired = matches!(
+            error,
+            OperationError::BeforeReservation(super::operations::PreReservationRefusal::Admission(
+                AdmissionRefusal::InsufficientEvidence
+            ))
+        ) && evidence.is_some_and(|at| self.ledger.capacity_evidence_expired(at));
+        if expired {
+            DirectSourceError(OperationError::BeforeReservation(
+                super::operations::PreReservationRefusal::CapacityEvidenceExpired,
+            ))
+        } else {
+            error.into()
+        }
+    }
+
+    /// Judge capacity samples by a clock held `ahead` of now, so that a sample
+    /// is expired until real time catches up. No shipping build enables this.
+    #[cfg(any(test, feature = "fixtures"))]
+    pub fn fixture_hold_evidence_clock_ahead(&self, ahead: std::time::Duration) {
+        self.ledger.pin_evidence_clock(Instant::now() + ahead);
+    }
+
     /// Synchronous charge and durable-prepare registration precede every
     /// selected file open. The plan contains scanner facts, not invented S1.
     pub fn prepare_direct_source(
@@ -663,6 +704,9 @@ impl NodeResourceRuntime {
         }) {
             return Err(invalid_before_reservation());
         }
+        // Read before the reservation is judged. A sample only ages, so one it
+        // was refused on for age is still expired when the refusal is named.
+        let evidence = self.ledger.capacity_evidence();
         let snapshot = self
             .ledger
             .snapshot()
@@ -747,7 +791,7 @@ impl NodeResourceRuntime {
                 Ok(preparation) => preparation,
                 Err(error) => {
                     let _ = self.remove_unused_family(source_family);
-                    return Err(error.into());
+                    return Err(self.direct_reservation_error(error, evidence));
                 }
             };
             (preparation, 0, domain)
@@ -803,7 +847,7 @@ impl NodeResourceRuntime {
                 Err(error) => {
                     let _ = self.remove_unused_family(domain_family);
                     let _ = self.remove_unused_family(source_family);
-                    return Err(error.into());
+                    return Err(self.direct_reservation_error(error, evidence));
                 }
             };
             let obligation_id = self.prepared_typed_obligation_id(&preparation, 0)?;

@@ -4,6 +4,7 @@ Sections older than those above moved verbatim on 2026-09-24, 2026-09-25, 2026-0
 
 | First recorded | Effort | Now in |
 |---|---|---|
+| 2026-11-12 | Fast-lane throughput | [docs/ci/STATUS-HISTORY.md](../ci/STATUS-HISTORY.md) |
 | 2026-11-02 | Library worker driver; async Store refinement proof parked | [docs/cluster/STATUS-HISTORY.md](../cluster/STATUS-HISTORY.md) |
 | 2026-11-01 | CI fleet visibility (ci-fleet) | [docs/ci/STATUS-HISTORY.md](../ci/STATUS-HISTORY.md) |
 | 2026-11-03 | Enhanced playback preparation and web recovery | [docs/streaming/STATUS-HISTORY.md](../streaming/STATUS-HISTORY.md) |
@@ -19,6 +20,7 @@ Sections older than those above moved verbatim on 2026-09-24, 2026-09-25, 2026-0
 | 2026-10-20 | System settings | [docs/clients/STATUS-HISTORY.md](../clients/STATUS-HISTORY.md) |
 | 2026-10-20 | Safari resume | [docs/clients/STATUS-HISTORY.md](../clients/STATUS-HISTORY.md) |
 | 2026-10-19 | Desktop Compose host controls | [docs/features/STATUS-HISTORY.md](../features/STATUS-HISTORY.md#2026-10-19--desktop-compose-host-controls) |
+| 2026-11-03 | Processed VOD successor root reuse | [docs/streaming/STATUS-HISTORY.md](../streaming/STATUS-HISTORY.md#2026-11-03--processed-vod-successor-root-reuse) |
 | 2026-11-03 | Playback publication and Resume overlay | [docs/streaming/STATUS-HISTORY.md](../streaming/STATUS-HISTORY.md#2026-11-03--playback-publication-and-resume-overlay) |
 | Undated | Native server tray, startup policy and release upgrades | [docs/features/STATUS-HISTORY.md](../features/STATUS-HISTORY.md) |
 | Undated | macOS source installation and the missing tray | [docs/features/STATUS-HISTORY.md](../features/STATUS-HISTORY.md) |
@@ -103,4 +105,3 @@ Sections older than those above moved verbatim on 2026-09-24, 2026-09-25, 2026-0
 | 2026-10-19 | Desktop Compose host controls | [docs/features/STATUS-HISTORY.md](../features/STATUS-HISTORY.md) |
 | 2026-10-25 | Progressive subtitle setup repair | [docs/features/STATUS-HISTORY.md](../features/STATUS-HISTORY.md) |
 | 2026-10-26 | Subtitle completion | [docs/features/STATUS-HISTORY.md](../features/STATUS-HISTORY.md) |
-| 2026-11-03 | Processed VOD successor root reuse | [docs/streaming/STATUS-HISTORY.md](../streaming/STATUS-HISTORY.md) |

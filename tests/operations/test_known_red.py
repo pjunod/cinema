@@ -313,6 +313,19 @@ class KnownRedContractTest(unittest.TestCase):
             "singleton_trial::three_voter_dvr_intent_closes_original_native_trial_before_capture_opens":
                 "requires native trial prerequisites and isolated IPv4 tuner fixture ports",
         }
+        # The speech child's write confinement: kernel enforcement, which the
+        # lane's kernels are not known to offer.
+        for identity in (
+            "crates/plurx-core/src/process/contained_launch/sandbox.rs::"
+            "process::contained_launch::sandbox::write_tests::a_confined_child_writes_only_what_it_was_granted",
+            "crates/plurx-core/src/process/contained_launch/sandbox.rs::"
+            "process::contained_launch::sandbox::write_tests::a_grant_that_cannot_be_made_fails_the_spawn",
+            "crates/plurxd-media-core/src/subtitle_models/recognizer_child.rs::"
+            "subtitle_models::recognizer_child::tests::a_sealed_vulkan_child_writes_its_shader_cache_and_nothing_else",
+        ):
+            adaptive_environment_reasons[identity] = (
+                "requires Landlock ABI3; run explicitly with --ignored"
+            )
         # The restart tests that the lane's containers refuse. Exactly the ones
         # that the opt-in target runs name it.
         needs = "a PID and mount namespace"

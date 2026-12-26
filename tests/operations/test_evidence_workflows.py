@@ -212,7 +212,7 @@ class EvidenceWorkflowCase(unittest.TestCase):
             self.assertEqual(command[-5:], [selector, "--", "--exact", "--ignored", "--test-threads=1"])
 
     def test_runtime_sweeps_do_not_trigger_on_prs_or_main_pushes(self) -> None:
-        for name in ("ci", "effort-ci", "lint", "cluster-store-backstop",
+        for name in ("ci", "effort-ci", "lint",
                      "release-readiness", "validation-nightly"):
             workflow = self.read(f".forgejo/workflows/{name}.yml")
             triggers = workflow.split("on:\n", 1)[1].split("\njobs:", 1)[0]

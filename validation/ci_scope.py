@@ -305,7 +305,6 @@ RELEASE_BUILD_PATHS = (
     # Copied into the runtime-assets stage that package-smoke builds.
     "scripts/build-static-ffprobe",
     "scripts/ci-buildkit-prune",
-    "scripts/ci-execution-mode",
     "scripts/release-package-candidate",
     "tests/operations/test_release_publication.py",
     "validation/release_artifact.py",
