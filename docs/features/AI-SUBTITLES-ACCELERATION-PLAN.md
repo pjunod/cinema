@@ -2,7 +2,7 @@
 
 **Status:** Metal and Vulkan variants and their selection are on `main` (§9).
 On 2026-12-26 three nodes ran them and used the CPU only: the pinned media
-runtime was older than the Vulkan engine
+runtime was older than the Vulkan engine. A runtime with it is now pinned
 ([MEDIA-RUNTIME.md](../ci/MEDIA-RUNTIME.md)). A GPU run through the daemon is
 pending. The built engines have been measured on two Intel iGPUs and one Apple
 GPU (§7.3–§7.5), none of them through the daemon; on one of the Intel hosts

@@ -214,8 +214,8 @@ RUN placebo_pc=$(dirname "$(find /opt/dv-dependencies/placebo/lib -name libplace
 # stage of docker/Dockerfile.media-runtime and the files it builds from, as
 # `scripts/media-runtime pin` recorded them. A contract fails when they change
 # without a pin, and the runtime stage compares the image's own record.
-# subtitle-engine-recipe-sha256: 0000000000000000000000000000000000000000000000000000000000000000
-FROM ${PLURX_MEDIA_RUNTIME_REPOSITORY}@sha256:cd0f659c669b8c48508860573a4c05514d956ddb81b5c40edfb691b6c5d026d2 AS runtime-assets
+# subtitle-engine-recipe-sha256: 1c754809aa585bf01ced7aaaf6b30f7b8913672baf521f75c116e8ab6a5ae955
+FROM ${PLURX_MEDIA_RUNTIME_REPOSITORY}@sha256:73282be7da2c2f45c4001b04c87ba9ca17bac2f8622d1092e560fb9221f25f56 AS runtime-assets
 
 # M5's CI image uses the shipped runtime's media assets, not a second ffmpeg
 # install on a persistent runner. These two tool images are pinned by index
@@ -363,7 +363,7 @@ RUN npm ci --prefix /opt/plurx-ci/web-types --no-audit --no-fund \
 # runtime assertions could report a result.
 FROM runtime-assets AS runtime
 ARG PLURX_BUILD_SHA=""
-ARG PLURX_MEDIA_RUNTIME_DIGEST="sha256:cd0f659c669b8c48508860573a4c05514d956ddb81b5c40edfb691b6c5d026d2"
+ARG PLURX_MEDIA_RUNTIME_DIGEST="sha256:73282be7da2c2f45c4001b04c87ba9ca17bac2f8622d1092e560fb9221f25f56"
 ENV PLURX_MEDIA_RUNTIME_DIGEST=${PLURX_MEDIA_RUNTIME_DIGEST}
 # The fleet rollout inspects this label on the pulled image ID before it trusts
 # checkout-owned deployment policy. Redeclare the build arg in this final stage:

@@ -150,6 +150,24 @@ public repository before updating source. Publish publicly first, then commit
 the source update. A missing base fails at image resolution; application builds
 never fall back to rebuilding it.
 
+## Vulkan speech engine — 2026-12-26
+
+Forgejo run 20886 built both platforms from `cb48fd28d` with `audited_amd64`
+enabled, and both passed their smoke checks. The amd64 image carries
+`whisper-cli-vulkan`, and both record this tree's engine inputs. The
+dependency images of that run were not published: their inputs are unchanged.
+
+| Image | Index | linux/amd64 | linux/arm64 |
+|---|---|---|---|
+| Media runtime | `sha256:73282be7da2c2f45c4001b04c87ba9ca17bac2f8622d1092e560fb9221f25f56` | `sha256:537f80e1c80c53061f03937aa507f67c0671aa858ca90e72046f0258ff06880d` | `sha256:a2c442ef8a47aa166c1a1d95c2fb3a26275463bebee03dc01a9dd307cba88f49` |
+
+The run's index job failed, as in run 20840: it landed on a container runner
+without a Docker daemon. An operator assembled the index from the two platform
+digests and pushed it to the private registry under the tag the job uses. Both
+publication workflows now ask for a runner with Docker. The public copy
+followed the 2026-11-27 procedure from an operator machine, with the owner's
+approval.
+
 ## glslang 16.6.0 for the DV dependencies — 2026-12-20
 
 The dependency image now builds glslang 16.6.0 and SPIRV-Tools from pinned
