@@ -195,7 +195,32 @@ asked for is not made again by itself; it is run again from Settings.
 A node's stale-FEL pass gives each stale title a `Requalify` turn, which
 measures this node's verdict under the title's one `dv_title_scan` job: its
 own reopen, or a queued job for no node in particular, which it borrows and
-hands back (`title_qualification_continuation`). The same node handing a job
-back twice in a row under that code is still shown as turned down, because a
-viewer's playback turn uses the same code whatever its result. The job ends
-only when a maintenance turn runs its own work.
+hands back. A viewer's playback turn runs only the same measurement and hands
+the job back too. The job ends only when a maintenance turn runs its own work.
+
+The hand-back says how the measurement ended:
+
+| Code | The turn |
+|---|---|
+| `title_qualification_continuation` | stored its verdict, or found nothing due on this node, and no request for this node is left on the title |
+| `fel_recipe_pending` | left a measurement owed here: a request for this node (for a viewer's turn, one of that viewer's recipes) is still pending, because the render slot or the GPU was taken or the turn failed or was stopped after the request was stored |
+| `title_interrupted`, or the scheduler's reason (`title_playback_released` and the like) | was stopped by foreground work, a preempting play, shutdown or its viewer leaving, with nothing left pending |
+| `fel_qualification_failed` | ended in an error with nothing stored and nothing pending |
+| `fel_qualification_unavailable` | was asked for a measurement this node does not make as things are: FEL re-encoding is off, or the title's scan found no full layer |
+
+Both kinds of turn read the title's pending requests before they hand back.
+The job is offered again one second after a continuation or an interruption,
+and five seconds after the others. A viewer's request is claimed only while
+this node would measure it: with FEL re-encoding off, or on a title scanned
+without a full layer, the viewer's interest takes no turn. The request itself
+stays (the setting may return; the stale-FEL pass retires those of a title
+without a full layer), so `fel_qualification_unavailable` is seen only when
+the setting or the scan changes between the claim and the measurement.
+
+None of them is charged. Activity does not show a job as turned down for
+`title_qualification_continuation`, however often one node repeats it: the
+node did its part and the job is waiting for its own work. The same node
+handing a job back twice in a row under `fel_recipe_pending`,
+`fel_qualification_failed`, `fel_qualification_unavailable` or any other
+deferral (`m7_retry_pending`) is
+still shown as turned down.

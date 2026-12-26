@@ -2696,68 +2696,105 @@ async fn a_hand_back_waiting_for_a_holder_names_the_holder_it_waits_for() {
             0,
             "{backend}: yield_count counts only compacted attempts"
         );
+    })
+    .await;
+}
 
-        // A requalify turn's hand-back is no such wait: the same node handing
-        // the job back twice in a row under it is still shown as turned down.
-        for attempt in 2..4_i64 {
-            let now_ms = 2_000 + attempt * 10_000;
-            let job = store.background_job(&id).await.expect("job").expect("job");
-            let ClaimOutcome::Claimed { job } = store
-                .claim_job(ClaimJob {
-                    job_id: id.clone(),
-                    expected_revision: job.revision,
-                    node_id: "node-a".into(),
-                    boot_id: uuid::Uuid::new_v4().to_string(),
-                    claim_id: uuid::Uuid::new_v4().to_string(),
-                    kind: JobKind::TranscodePrepare,
-                    payload_version: 1,
-                    now_ms,
-                    dispatched_at_ms: now_ms,
-                })
-                .await
-                .expect("claim")
-            else {
-                panic!("{backend}: attempt {attempt} not claimed")
-            };
-            assert!(
-                store
-                    .settle_job(SettleJob {
-                        token: job.token.expect("token"),
-                        settlement: JobSettlement::Yield {
-                            error_code: Some("title_qualification_continuation".into()),
-                            checkpoint: None,
-                            not_before_ms: now_ms + 1,
-                        },
-                        now_ms: now_ms + 1,
+/// A title turn's settled hand-back is no refusal: the node stored its
+/// verdict (or had none due) and the job waits for its own work, however
+/// often one node repeats it. A deferral under another code twice in a row
+/// on one node is still shown as turned down.
+#[tokio::test]
+async fn a_settled_title_hand_back_is_not_shown_as_turned_down() {
+    for_each_backend(|store, backend| async move {
+        let (_, file_id) = seed_file(&store, "title-hand-back").await;
+        let file = store.get_file(file_id).await.expect("file").expect("file");
+        let id = uuid::Uuid::new_v4().to_string();
+        let outcome = store
+            .enqueue_job(preparation_request(&file, &id, 1_000))
+            .await
+            .expect("enqueue");
+        assert!(
+            matches!(outcome, EnqueueOutcome::Accepted { .. }),
+            "{backend}: {outcome:?}"
+        );
+        let mut now_ms = 2_000_i64;
+        for (code, blocked) in [
+            ("title_qualification_continuation", None),
+            ("m7_retry_pending", Some("m7_retry_pending")),
+            ("fel_qualification_failed", Some("fel_qualification_failed")),
+            (
+                "fel_qualification_unavailable",
+                Some("fel_qualification_unavailable"),
+            ),
+        ] {
+            for _ in 0..2 {
+                now_ms += 10_000;
+                let job = store.background_job(&id).await.expect("job").expect("job");
+                let ClaimOutcome::Claimed { job } = store
+                    .claim_job(ClaimJob {
+                        job_id: id.clone(),
+                        expected_revision: job.revision,
+                        node_id: "node-a".into(),
+                        boot_id: uuid::Uuid::new_v4().to_string(),
+                        claim_id: uuid::Uuid::new_v4().to_string(),
+                        kind: JobKind::TranscodePrepare,
+                        payload_version: 1,
+                        now_ms,
+                        dispatched_at_ms: now_ms,
                     })
                     .await
-                    .expect("yield"),
-                "{backend}"
+                    .expect("claim")
+                else {
+                    panic!("{backend}: {code} not claimed")
+                };
+                assert!(
+                    store
+                        .settle_job(SettleJob {
+                            token: job.token.expect("token"),
+                            settlement: JobSettlement::Yield {
+                                error_code: Some(code.into()),
+                                checkpoint: None,
+                                not_before_ms: now_ms + 1,
+                            },
+                            now_ms: now_ms + 1,
+                        })
+                        .await
+                        .expect("yield"),
+                    "{backend}: {code}"
+                );
+            }
+            let page = store
+                .list_job_rows(JobListQuery {
+                    state: Some(JobListState::Blocked),
+                    limit: 10,
+                    now_ms: now_ms + 2,
+                    ..Default::default()
+                })
+                .await
+                .expect("blocked rows");
+            let facts = page
+                .rows
+                .iter()
+                .find(|row| row.job.id == id)
+                .and_then(|row| row.blocked.as_ref())
+                .map(|facts| {
+                    (
+                        facts.code.clone(),
+                        facts.detail.clone(),
+                        facts.refused_by.clone(),
+                    )
+                });
+            assert_eq!(
+                facts,
+                blocked.map(|detail| (
+                    "refused".to_owned(),
+                    Some(detail.to_owned()),
+                    Some("node-a".to_owned())
+                )),
+                "{backend}: {code} twice on one node"
             );
         }
-        let page = store
-            .list_job_rows(JobListQuery {
-                state: Some(JobListState::Blocked),
-                limit: 10,
-                now_ms: 50_000,
-                ..Default::default()
-            })
-            .await
-            .expect("blocked rows");
-        let facts = page.rows[0].blocked.as_ref().expect("facts");
-        assert_eq!(
-            (
-                facts.code.as_str(),
-                facts.detail.as_deref(),
-                facts.refused_by.as_deref()
-            ),
-            (
-                "refused",
-                Some("title_qualification_continuation"),
-                Some("node-a")
-            ),
-            "{backend}"
-        );
     })
     .await;
 }
