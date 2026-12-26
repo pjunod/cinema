@@ -33127,7 +33127,7 @@ async fn failed_analysis_retries_leave_every_recipe_marker_through_dyn_store() {
                         &claim.request_id,
                         &claim.owner_node_id,
                         claim.fence,
-                        "unsupported",
+                        "index_process_failed",
                         now + 1,
                     )
                     .await
@@ -33328,7 +33328,7 @@ async fn analysis_admin_retry_queues_only_its_forced_generation_through_dyn_stor
                 &original_worker.target_node_id,
                 &original_worker.owner_node_id,
                 original_worker.fence,
-                "unsupported",
+                "index_process_failed",
                 false,
                 12,
                 12,

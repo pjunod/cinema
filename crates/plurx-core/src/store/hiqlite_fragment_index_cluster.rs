@@ -1405,6 +1405,7 @@ fn analysis_filter_code(filter: AnalysisHistoryFilter) -> i64 {
         AnalysisHistoryFilter::Attention => 2,
         AnalysisHistoryFilter::Ready => 3,
         AnalysisHistoryFilter::Expected => 4,
+        AnalysisHistoryFilter::Counted => 5,
     }
 }
 
@@ -3103,6 +3104,7 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
         let component = component.map(str::to_owned);
         let error_code = error_code.map(str::to_owned);
         let live = super::live_engine_targets_param(live_engines);
+        let stands = super::fragment_index_cluster::reopen_successor_stands_sql();
         let actionable =
             super::fragment_index_cluster::analysis_failure_actionable_sql("terminal", "$3");
         Ok(self
@@ -3132,7 +3134,8 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
                              AND successor.pipeline_version = terminal.pipeline_version
                              AND successor.video_identity = terminal.video_identity
                              AND successor.target_node_id = terminal.target_node_id
-                             AND successor.state IN ('queued','running','submitted','ready'))
+                             AND successor.state IN ('queued','running','submitted','ready')
+                         AND {stands})
                       ORDER BY terminal.updated_at_ms, terminal.request_id LIMIT $4"
                 ),
                 params!(component, error_code, live, limit),
@@ -3201,12 +3204,10 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
         let live = super::live_engine_targets_param(live_engines);
         let actionable =
             super::fragment_index_cluster::analysis_failure_actionable_sql("original", "$4");
-        self.client()
-            .txn(
-                "retry_analysis_request_admin",
-                vec![(
-                    format!(
-                        "INSERT INTO analysis_requests
+        let coordinator = super::analysis_coordination::PIPELINE_PREFIX;
+        let mut statements = vec![(
+            format!(
+                "INSERT INTO analysis_requests
                         (request_id, file_id, source_size, source_mtime, component,
                          pipeline_version, video_identity, requested_generation,
                          expected_predecessor_generation, priority, trigger,
@@ -3228,17 +3229,32 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
                        FROM analysis_requests original
                       WHERE original.request_id = $3
                         AND original.state IN ('failed', 'cancelled')
+                        -- A coordinator's generation is released below instead.
+                        AND original.pipeline_version NOT GLOB '{coordinator}*'
                         AND {actionable}
                      ON CONFLICT DO NOTHING"
-                    ),
-                    params!(requested_generation, now_ms, request_id, live),
-                )],
-            )
+            ),
+            params!(requested_generation, now_ms, request_id, live.clone()),
+        )];
+        statements.extend(
+            super::fragment_index_cluster::release_terminal_coordinator_sql()
+                .into_iter()
+                .map(|sql| (sql, params!(now_ms, request_id, live.clone()))),
+        );
+        let counts = self
+            .client()
+            .txn("retry_analysis_request_admin", statements)
             .await?
             .into_iter()
             .collect::<Result<Vec<_>, _>>()
             .map_err(database_error)?;
-        self.analysis_request(requested_generation).await
+        let released = counts.last().is_some_and(|released| *released == 1);
+        self.analysis_request(if released {
+            request_id
+        } else {
+            requested_generation
+        })
+        .await
     }
 
     async fn preview_analysis_index_repairs(
@@ -3738,6 +3754,7 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
             row_key: String::new(),
         });
         let canonical = super::fragment_index_cluster::analysis_canonical_cte("$1");
+        let counted = super::background_jobs_observation::counted_request_failures_sql("$1");
         let sql = format!(
             "{canonical}, matching AS (
                SELECT * FROM classified
@@ -3745,7 +3762,8 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
                   OR ($2 = 1 AND disposition IN ('working', 'automatic'))
                   OR ($2 = 2 AND disposition = 'attention')
                   OR ($2 = 3 AND disposition = 'ready')
-                  OR ($2 = 4 AND disposition IN ('expected', 'unsupported')))
+                  OR ($2 = 4 AND disposition IN ('expected', 'unsupported'))
+                      OR ($2 = 5 AND request_id IN ({counted})))
                   AND ($3 = '' OR LOWER(title) LIKE $3 ESCAPE '\\'
                     OR CAST(file_id AS TEXT) LIKE $3 ESCAPE '\\'
                     OR LOWER(row_key) LIKE $3 ESCAPE '\\'

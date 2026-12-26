@@ -26,11 +26,11 @@ pub use super::background_jobs_library::{
 use super::background_jobs_maintenance::{CANCEL_WAITER_SQL, MAINTENANCE_NEEDED, MAINTENANCE_SQL};
 pub use super::background_jobs_migration::JobMigrationStatus;
 pub use super::background_jobs_observation::{
-    analysis_lane_draining_sql, job_drain_key, job_group, job_pause_key, kind_supports_retry,
-    summarize_activity, ActivitySummary, BlockedFacts, CauseActivity, FailureCause,
-    FinishedActivity, FinishedAttempt, GroupActivity, GroupState, JobChurn, JobListCursor,
-    JobListPage, JobListQuery, JobListRow, JobListState, JobOverviewObservation, JobRetry,
-    KindAttemptWindow, KindQueueObservation, NodeJobCount, RequestFailure, ScanTotals,
+    analysis_lane_draining_sql, failure_is_file_verdict, job_drain_key, job_group, job_pause_key,
+    kind_supports_retry, summarize_activity, ActivitySummary, BlockedFacts, CauseActivity,
+    FailureCause, FinishedActivity, FinishedAttempt, GroupActivity, GroupState, JobChurn,
+    JobListCursor, JobListPage, JobListQuery, JobListRow, JobListState, JobOverviewObservation,
+    JobRetry, KindAttemptWindow, KindQueueObservation, NodeJobCount, RequestFailure, ScanTotals,
     JOB_CAUSE_WINDOW_MS, JOB_CHURN_WINDOW_MS, JOB_FINISHED_WINDOW_MS, JOB_GROUPS,
     JOB_PACE_WINDOW_MS,
 };

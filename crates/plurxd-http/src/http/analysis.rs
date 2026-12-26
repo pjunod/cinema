@@ -479,6 +479,7 @@ fn history_filter(
         "attention" => Ok(plurx_core::store::AnalysisHistoryFilter::Attention),
         "ready" => Ok(plurx_core::store::AnalysisHistoryFilter::Ready),
         "expected" => Ok(plurx_core::store::AnalysisHistoryFilter::Expected),
+        "counted" => Ok(plurx_core::store::AnalysisHistoryFilter::Counted),
         _ => Err(ApiError::BadRequest("invalid analysis filter".to_owned())),
     }
 }
@@ -838,18 +839,62 @@ pub async fn retry_job(
     let now_ms = crate::state::clock_ms();
     let successor_id = uuid::Uuid::new_v4().to_string();
     let live = crate::background_jobs::analysis_reconcile::live_engines_snapshot();
+    let coordinator = is_copy_coordinator(&current);
     let retried = state
         .store
         .retry_analysis_request_admin(&job_id, &successor_id, now_ms, live.as_deref())
         .await?
         .ok_or_else(|| {
             ApiError::Conflict(
-                "this analysis request can no longer run: its source, indexing engine or node was replaced; request a new generation from the file".to_owned(),
+                if coordinator {
+                    "this copy index request has nothing to release: it was already released, a copy index already serves its file, its file was replaced, or a worker still holds it"
+                } else {
+                    "this analysis request can no longer run: its source, indexing engine or node was replaced; request a new generation from the file"
+                }
+                .to_owned(),
             )
         })?;
-    kick_analysis_queue(&state);
-    tracing::info!(job_id, successor_id, "analysis job explicitly retried");
+    if retried.request_id == job_id {
+        // A copy coordinator is released, not copied: nothing was queued, and
+        // its worker makes a new one when the title is next played as a copy.
+        tracing::info!(job_id, "copy index coordinator explicitly released");
+    } else {
+        kick_analysis_queue(&state);
+        tracing::info!(job_id, successor_id, "analysis job explicitly retried");
+    }
     Ok(Json(request_value(&state, retried, now_ms).await?))
+}
+
+/// Whether `request` coordinates a copy index. An administrator's retry
+/// releases such a request (`retry_analysis_request_admin`) instead of
+/// queueing a successor, so it neither needs nor uses queue headroom.
+pub(crate) fn is_copy_coordinator(request: &plurx_core::store::AnalysisRequest) -> bool {
+    request.component == "fragment_index"
+        && request
+            .pipeline_version
+            .starts_with(plurx_core::store::analysis_coordination::PIPELINE_PREFIX)
+}
+
+/// Whether a coordinator that a bulk action read as failed, and that its own
+/// retry then found nothing to do for, was released by that action's retry
+/// of another coordinator of the same source at `now_ms`: one release takes
+/// the source's other failed coordinators with it.
+pub(crate) async fn released_with_a_sibling(
+    state: &AppState,
+    request_id: &str,
+    now_ms: i64,
+) -> Result<bool, ApiError> {
+    Ok(state
+        .store
+        .analysis_request(request_id)
+        .await?
+        .is_some_and(|request| {
+            is_copy_coordinator(&request)
+                && request.state == "cancelled"
+                && request.last_error_code
+                    == plurx_core::store::analysis_coordination::STRANDED_CODE
+                && request.updated_at_ms == now_ms
+        }))
 }
 
 /// What a caller may ask `reopen` to do, and what it defaults to when they
@@ -1166,6 +1211,9 @@ pub async fn reopen(
 
     let mut files: std::collections::BTreeSet<i64> = std::collections::BTreeSet::new();
     let mut reopened: Vec<serde_json::Value> = Vec::new();
+    // Rows among `reopened` that were released instead of queued again: copy
+    // coordinators, which put nothing on the queue.
+    let mut released = 0_i64;
     let mut skipped_unavailable = 0_u64;
     let mut stopped_at_headroom = false;
 
@@ -1178,17 +1226,22 @@ pub async fn reopen(
         {
             break;
         }
-        if i64::try_from(reopened.len()).unwrap_or(i64::MAX) >= headroom {
+        let coordinator = is_copy_coordinator(&request);
+        // Only what this call queues has to fit under the ceiling: with no
+        // room left, the coordinators behind this row are still released.
+        if !coordinator && i64::try_from(reopened.len()).unwrap_or(i64::MAX) - released >= headroom
+        {
             stopped_at_headroom = true;
-            break;
+            continue;
         }
         if dry_run {
             files.insert(request.file_id);
-            reopened.push(reopen_row_value(&request, None));
+            released += i64::from(coordinator);
+            reopened.push(reopen_row_value(&request, None, coordinator));
             continue;
         }
         let successor_id = uuid::Uuid::new_v4().to_string();
-        let Some(retried) = state
+        let retried = state
             .store
             .retry_analysis_request_admin(
                 &request.request_id,
@@ -1196,24 +1249,43 @@ pub async fn reopen(
                 now_ms,
                 live.as_deref(),
             )
-            .await?
-        else {
-            // Either the request stopped being runnable since the read (its
-            // source moved, so this is discovery's job) or somebody
-            // inserted a successor between the read above and this write.
-            // Both mean "not ours to reopen", and neither is worth failing
-            // the whole call over.
-            skipped_unavailable += 1;
-            continue;
+            .await?;
+        // A copy coordinator is released, not copied: it has no successor
+        // until its source is next asked for, and the store returns the row
+        // itself. One release takes the source's other failed coordinators
+        // with it, which then have nothing left to do themselves.
+        let successor = match &retried {
+            Some(retried) if retried.request_id != request.request_id => {
+                Some(retried.request_id.as_str())
+            }
+            Some(_) => None,
+            None if coordinator
+                && released_with_a_sibling(&state, &request.request_id, now_ms).await? =>
+            {
+                None
+            }
+            None => {
+                // Either the request stopped being runnable since the read
+                // (its source moved, so this is discovery's job) or somebody
+                // inserted a successor between the read above and this
+                // write. Both mean "not ours to reopen", and neither is
+                // worth failing the whole call over.
+                skipped_unavailable += 1;
+                continue;
+            }
         };
         files.insert(request.file_id);
-        reopened.push(reopen_row_value(&request, Some(&retried.request_id)));
+        released += i64::from(successor.is_none());
+        reopened.push(reopen_row_value(&request, successor, successor.is_none()));
     }
 
     if !dry_run && !reopened.is_empty() {
-        kick_analysis_queue(&state);
+        if i64::try_from(reopened.len()).unwrap_or(i64::MAX) > released {
+            kick_analysis_queue(&state);
+        }
         tracing::info!(
             reopened = reopened.len(),
+            released,
             files = files.len(),
             skipped_unavailable,
             stopped_at_headroom,
@@ -1235,6 +1307,10 @@ pub async fn reopen(
         "stopped_at_headroom": stopped_at_headroom,
         "files": files.len(),
         "reopened": reopened.len(),
+        // How many of `reopened` are copy index coordinators that were
+        // released: nothing was queued for them, and each is rebuilt when
+        // its title is next played as a copy.
+        "released": released,
         "skipped_unavailable": skipped_unavailable,
         "rows": reopened,
     })))
@@ -1243,10 +1319,12 @@ pub async fn reopen(
 fn reopen_row_value(
     request: &plurx_core::store::AnalysisRequest,
     successor_id: Option<&str>,
+    released: bool,
 ) -> serde_json::Value {
     serde_json::json!({
         "request_id": request.request_id,
         "successor_id": successor_id,
+        "released": released,
         "file_id": request.file_id.to_string(),
         "component": request.component,
         "state": if request.state == "cancelled" { "canceled" } else { &request.state },
