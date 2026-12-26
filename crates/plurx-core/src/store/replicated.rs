@@ -1785,7 +1785,7 @@ mod tests {
         // cancels the rows in one batch (`retire_stranded_subtitle_requests`).
         // Device sign-in redemption adds one fixed mint/spend batch, and the
         // start one for the request with its nearby-prompt opt-in.
-        assert_eq!(methods.len(), 129);
+        assert_eq!(methods.len(), 132);
     }
 
     mod source_inventory {
