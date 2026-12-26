@@ -4437,9 +4437,13 @@ mod tests {
             )
             .await;
             if contradicted {
+                let Outcome::InvalidHevcConfiguration(reason) = outcome else {
+                    panic!("a contradicted dvh1 copy was not terminal: {outcome:?}");
+                };
+                // The per-sample guard's own refusal, not the init check's.
                 assert!(
-                    matches!(outcome, Outcome::InvalidHevcConfiguration(_)),
-                    "{outcome:?}"
+                    reason.contains("contradicts its decoder configuration"),
+                    "{reason}"
                 );
                 assert!(!playlist(dir.path()).contains("#EXT-X-ENDLIST"));
                 continue;

@@ -693,7 +693,7 @@ async fn run_copy_pipe_with<R: AsyncRead + Unpin, S: CopyPublicationSink>(
                         match fmp4::promote_hevc_parameter_sets(&mut init, &fragment) {
                             Ok(true) => tracing::info!(
                                 session = %session_id,
-                                "promoted in-band HEVC parameter sets into the HLS init segment"
+                                "completed the HEVC parameter sets in the HLS init segment"
                             ),
                             Ok(false) => {}
                             Err(error) => {

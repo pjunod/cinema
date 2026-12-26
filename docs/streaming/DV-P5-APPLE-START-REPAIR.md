@@ -81,12 +81,25 @@ sets repeated in the video data. FFmpeg clears the flags for `dvh1` in both.
 When the opening picture defines no parameter sets, the ones in force are the
 header's, so `capture` now records those as the opening tuple. Everything after
 that is unchanged: the header must hold all three types, the rolling guard
-checks every sample before publication, and an index treats any other later
-tuple as a change. A partial or different tuple in the opening picture is still
-refused. The recipe token is now `--plurx-dvh1-completeness=2`, so cached
-refusals for these sources retry. Stored rows with an empty tuple keep their
-previous behavior, and the stored fields are the same, so an older node
-regenerates the same init from a new row.
+checks every sample before publication, and an index treats any other tuple in
+the first sample of a later clean fragment as a change. A partial or different
+tuple in the opening picture is still refused. Stored rows with an empty tuple
+keep their previous behavior, and the stored fields are the same, so an older
+node regenerates the same init from a new row.
+
+The recipe token is now `--plurx-dvh1-completeness=2`, so cached refusals for
+these sources retry. Limits, all shared with the first repair:
+
+- The token covers every preserved Profile 5 copy, so node-local indexes that
+  already worked are read again once. Rolling copy plays until then. Cluster
+  artifacts have their own key and stay reusable.
+- The cluster build key has no such token. During a rolling upgrade an older
+  node can claim the shared index job and record the old refusal. Rolling
+  playback is unaffected; finish the upgrade before judging the stored index.
+- A later keyframe that repeats only some of the same sets counts as a change
+  for a stored index and for a growing-file copy. The rolling guard accepts it.
+- The index compares opening samples only. The whole-source configuration proof
+  covers the rest, unless an administrator turns on `hevc_unverified_copy`.
 
 ## Review findings and their disposition
 
