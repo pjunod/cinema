@@ -1978,6 +1978,10 @@ async fn restored_join_admission_fixture() {
 #[tokio::test(start_paused = true)]
 async fn an_accepted_join_that_never_answers_is_reported_as_ambiguous() {
     use axum::routing::post;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
 
     const TIMEOUT: Duration = Duration::from_millis(50);
     // Only the accepted request moves the clock, so the client cannot time out
@@ -1988,10 +1992,13 @@ async fn an_accepted_join_that_never_answers_is_reported_as_ambiguous() {
         .await
         .expect("join mock listener");
     let address = listener.local_addr().expect("join mock address");
+    let received = Arc::new(AtomicUsize::new(0));
+    let requests = Arc::clone(&received);
     tokio::spawn(async move {
         let app = axum::Router::new().route(
             "/join",
-            post(|| async {
+            post(move || async move {
+                requests.fetch_add(1, Ordering::Relaxed);
                 tokio::time::advance(TIMEOUT).await;
                 std::future::pending::<axum::http::StatusCode>().await
             }),
@@ -2018,6 +2025,11 @@ async fn an_accepted_join_that_never_answers_is_reported_as_ambiguous() {
     assert!(error.to_string().contains("join_request_ambiguous"));
     assert!(error.to_string().contains("re-run the same staged join"));
     assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(
+        received.load(Ordering::Relaxed),
+        1,
+        "an accepted join is never sent twice"
+    );
 }
 
 #[cfg(feature = "hiqlite-store")]

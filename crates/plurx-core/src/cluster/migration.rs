@@ -9849,7 +9849,7 @@ pub mod status {
                 .expect("observer task");
         }
 
-        #[tokio::test]
+        #[tokio::test(start_paused = true)]
         async fn closed_watch_records_one_error_and_exits_without_spinning() {
             let (sender, receiver) =
                 tokio::sync::watch::channel(local_sample(7, Some(42), Some(1)));
@@ -9871,7 +9871,7 @@ pub mod status {
             assert_eq!(metrics.snapshot().errors, 1);
         }
 
-        #[tokio::test]
+        #[tokio::test(start_paused = true)]
         async fn watermark_sampler_cancellation_publishes_neither_value_nor_error() {
             let metrics = PassiveRaftMetrics::new(true);
             assert!(metrics.publish(&local_sample(7, Some(42), Some(1))));
@@ -9893,7 +9893,7 @@ pub mod status {
             ));
             tokio::time::timeout(Duration::from_millis(100), async {
                 while calls.load(Ordering::Relaxed) == 0 {
-                    tokio::task::yield_now().await;
+                    tokio::time::sleep(Duration::from_millis(1)).await;
                 }
             })
             .await
@@ -9975,7 +9975,7 @@ pub mod status {
             );
         }
 
-        #[tokio::test]
+        #[tokio::test(start_paused = true)]
         async fn watermark_sampler_timeout_keeps_the_source_absent() {
             let metrics = PassiveRaftMetrics::new(true);
             assert!(metrics.publish(&local_sample(7, Some(42), Some(1))));
@@ -9996,7 +9996,7 @@ pub mod status {
             ));
             tokio::time::timeout(Duration::from_millis(100), async {
                 while metrics.snapshot().watermark_errors == 0 {
-                    tokio::task::yield_now().await;
+                    tokio::time::sleep(Duration::from_millis(1)).await;
                 }
             })
             .await

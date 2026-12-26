@@ -173,6 +173,7 @@ pub struct HlsRouteTestHooks {
     dispatch_answer_pauses: Keyed<Arc<AsyncPause>>,
     dispatch_settle_waits: Keyed<fn(&str) -> bool>,
     preparation_settlement_delays: Keyed<Duration>,
+    preparation_settlement_pauses: Keyed<Arc<AsyncPause>>,
     preparation_settlement_faults: Keyed<usize>,
     completed_preparation_candidates: KeySet,
     preparation_planning_faults: Keyed<(Duration, bool)>,
@@ -252,7 +253,12 @@ impl HlsRouteHooks for HlsRouteTestHooks {
     }
 
     fn before_preparation_settlement(&self, incarnation_id: &str) -> HookFuture<'_> {
-        delayed(locked(&self.preparation_settlement_delays).remove(incarnation_id))
+        let delay = delayed(locked(&self.preparation_settlement_delays).remove(incarnation_id));
+        let pause = held(locked(&self.preparation_settlement_pauses).remove(incarnation_id));
+        Box::pin(async move {
+            delay.await;
+            pause.await;
+        })
     }
 
     fn preparation_settlement_fault(&self, incarnation_id: &str) -> bool {
@@ -415,6 +421,19 @@ pub fn delay_next_preparation_settlement(
 ) {
     locked(&hls_route_test_hooks(slot).preparation_settlement_delays)
         .insert(incarnation_id.to_owned(), delay);
+}
+
+/// Hold the next preparation settlement for `incarnation_id` before it
+/// settles anything. Its retry budget is already running.
+#[cfg(any(test, feature = "test-support"))]
+pub fn pause_before_preparation_settlement(
+    slot: &HlsRouteHookSlot,
+    incarnation_id: &str,
+) -> Arc<AsyncPause> {
+    let pause = AsyncPause::new("preparation settlement before it settles");
+    locked(&hls_route_test_hooks(slot).preparation_settlement_pauses)
+        .insert(incarnation_id.to_owned(), Arc::clone(&pause));
+    pause
 }
 
 #[cfg(any(test, feature = "test-support"))]

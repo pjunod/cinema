@@ -261,9 +261,7 @@ mod tests {
         let short = guard
             .capture_continuous()
             .expect("healthy local BOOTTIME")
-            .deadline_after(Duration::from_millis(20))
-            .expect("live local cutoff");
-        std::thread::sleep(Duration::from_millis(40));
+            .expired_for_test();
         assert!(short.entry_remaining().is_err());
         let metrics = guard.prometheus();
         assert!(metrics.contains(&line("grant", "unknown", 1)), "{metrics}");

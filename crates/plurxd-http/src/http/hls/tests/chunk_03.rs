@@ -3283,23 +3283,21 @@ async fn a_timed_out_settlement_finishes_detached_and_replays_durably() {
         committed_media_origin_ms: prepare_body["action"]["media_origin_ms"].as_i64(),
         first_frame_unix_ms: Some(unix_ms()),
     });
-    delay_next_preparation_settlement(
-        &fixture.state,
-        &route.incarnation_id,
-        Duration::from_millis(700),
-    );
+    let settlement = pause_before_preparation_settlement(&fixture.state, &route.incarnation_id);
     let request_body =
         Bytes::from(serde_json::to_vec(&request).expect("serialize timed-out acknowledgement"));
-    let (failed_status, _) = control_body(
+    // The settlement is held until the request has given up on it, so which
+    // comes first does not depend on how fast either runs.
+    let (failed, held) = tokio::join!(
         control_local_inner(
             &fixture.state,
             &route,
             request.clone(),
-            unix_ms().saturating_add(500),
-        )
-        .await,
-    )
-    .await;
+            unix_ms().saturating_add(2_000),
+        ),
+        settlement.reached(),
+    );
+    let (failed_status, _) = control_body(failed).await;
     assert_eq!(failed_status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(
         fixture
@@ -3314,6 +3312,7 @@ async fn a_timed_out_settlement_finishes_detached_and_replays_durably() {
     );
 
     // No request is outstanding, so only the detached task can move the pointer.
+    held.release();
     let committed_before_retry = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let current = fixture
