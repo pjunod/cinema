@@ -67,7 +67,10 @@ impl Fixture {
             .await
             .expect("response");
         let status = response.status();
-        let code = response.extensions().get::<ApiErrorCode>().map(|c| c.0);
+        let code = response
+            .extensions()
+            .get::<ApiErrorCode>()
+            .map(|c| c.code());
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .expect("body");

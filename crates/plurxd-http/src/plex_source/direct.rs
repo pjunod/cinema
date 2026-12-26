@@ -512,7 +512,7 @@ mod tests {
                 response
                     .extensions()
                     .get::<crate::http::error::ApiErrorCode>()
-                    .map(|c| c.0),
+                    .map(|c| c.code()),
                 Some(code)
             );
             assert!(response

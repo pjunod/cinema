@@ -1837,7 +1837,7 @@ mod plex_kind_tests {
             response
                 .extensions()
                 .get::<super::super::error::ApiErrorCode>()
-                .map(|code| code.0),
+                .map(|code| code.code()),
             Some("sharing_plex_import")
         );
     }
@@ -1868,7 +1868,7 @@ mod plex_kind_tests {
         let code = response
             .extensions()
             .get::<super::super::error::ApiErrorCode>()
-            .map(|code| code.0);
+            .map(|code| code.code());
         let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
             .await
             .expect("body");

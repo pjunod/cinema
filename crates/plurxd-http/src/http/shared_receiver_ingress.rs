@@ -886,7 +886,7 @@ mod tests {
                     response
                         .extensions()
                         .get::<super::super::error::ApiErrorCode>()
-                        .map(|code| code.0),
+                        .map(|code| code.code()),
                     Some("sharing_start_unavailable"),
                     "{enabled} {suffix}"
                 );

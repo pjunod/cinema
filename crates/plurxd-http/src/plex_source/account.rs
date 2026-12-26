@@ -692,7 +692,7 @@ mod tests {
                 response
                     .extensions()
                     .get::<crate::http::error::ApiErrorCode>()
-                    .map(|c| c.0),
+                    .map(|c| c.code()),
             )
         };
         // Never 401/403 on the shared wire (A-C7792419).

@@ -98,6 +98,8 @@ pub(crate) fn media_file(part: &PlayablePart) -> Option<MediaFile> {
             title: None,
             default: true,
             stream_id: None,
+            // Plex does not report the container's label; absent is unknown.
+            sample_entry: None,
             commentary: false,
             descriptions: false,
         }],
