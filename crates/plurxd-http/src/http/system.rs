@@ -8015,7 +8015,8 @@ pub(crate) async fn metrics(
         // every scan in this library was written by the build serving it.
         probe_reporter_metrics = crate::ffmpeg::reporter_drift_prometheus(),
         auth_revocation_metrics = super::extract::prometheus_auth_revocations(),
-        login_metrics = super::auth::prometheus_login_attempts(),
+        login_metrics =
+            super::auth::prometheus_login_attempts() + &super::device_sign_ins::prometheus(),
         interlace_metrics = crate::decode_facts::interlace_prometheus(),
         // Node-wide statics, so this reads no lock a live segment GET can
         // hold and no `VodServe` handle that a cluster boot may have replaced.

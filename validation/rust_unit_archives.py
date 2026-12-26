@@ -1,8 +1,9 @@
 """Keep the Rust unit test archives short-lived on the forge.
 
 Each lane run builds one cargo-nextest archive of the test binaries it needs
-(`rust-units-archive-<run>`, about 1 GB) and its shards download it. Nothing
-else reads it: the merge-base check of failures builds its own. Left to the
+(`rust-units-archive-<run>`, about 1 GB) and its shards download it. When a
+test failed, the merge-base check downloads it too, to run the failures again
+at the head; it builds only the merge-base's tests itself. Left to the
 artifact retention, every archive stayed on the forge for a day or more,
 which on a busy day was 60-120 GB of the forge's disk.
 

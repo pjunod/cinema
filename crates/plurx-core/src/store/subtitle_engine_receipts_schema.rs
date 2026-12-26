@@ -119,7 +119,7 @@ mod tests {
                 "DROP TABLE subtitle_engine_receipts;DROP TABLE subtitle_engine_receipts_schema;",
             )
             .expect("previous schema");
-            conn.pragma_update(None, "user_version", 175)
+            conn.pragma_update(None, "user_version", 177)
                 .expect("previous version");
             conn.execute(
                 "INSERT INTO subtitle_model_receipts VALUES('node','small',?1)",

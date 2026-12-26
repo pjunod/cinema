@@ -66,16 +66,13 @@ pub(super) async fn exercise(
         // panics the original task AFTER its actual collector returns; loss
         // of the real summary is a JoinError, not a kernel wait syscall error.
         // No native-close receipt is invented or substituted on that path.
-        // The diagnostic read never blocks and answers `None` while the
-        // inventory is being written, so assert on the reading that showed
-        // the uncertainty instead of taking a second one.
-        let counts = tokio::time::timeout_at(deadline.into(), async {
+        tokio::time::timeout_at(deadline.into(), async {
             loop {
-                if let Some(counts) = runtime
+                if runtime
                     .planning_ownership_diagnostics()
-                    .filter(|counts| counts.uncertain_native_owners == 1)
+                    .is_some_and(|counts| counts.uncertain_native_owners == 1)
                 {
-                    break counts;
+                    break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -86,6 +83,8 @@ pub(super) async fn exercise(
             .accounting()
             .expect("uncertain original charge")
             .used;
+        let counts =
+            planning_inventory(runtime, deadline, "complete held original inventory").await;
         assert_eq!(counts.metadata_owners, 1);
         assert_eq!(counts.native_roles_held, 1);
         assert_eq!(
