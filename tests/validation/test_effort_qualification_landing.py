@@ -71,6 +71,7 @@ class Promotion:
         self.gate = dict(job, name="Main promotion gate", id=77)
         self.jobs = [self.gate] + [dict(job, name=name, id=100 + index) for index, name in
                                    enumerate(source_gate_landing.JOB_NAMES.values())] + [
+            dict(job, name="Rust unit verdict", id=190)] + [
             dict(job, name=f"package and smoke ({arch})", id=200 + index)
             for index, arch in enumerate(("amd64", "arm64"))]
         self.task = "pr_gate"
@@ -228,14 +229,33 @@ class VerifyCase(unittest.TestCase):
     def partition_rust(self, partitions=("core", "store", "daemon-0", "daemon-1", "daemon-2")):
         whole = next(job for job in self.p.jobs if job["name"] == "Rust unit and SQLite contracts")
         self.p.jobs.remove(whole)
+        self.p.jobs[:] = [job for job in self.p.jobs if job["name"] != "Rust unit verdict"]
         legs = [dict(whole, name=f"Rust unit and SQLite contracts ({partition})", id=300 + index)
                 for index, partition in enumerate(partitions)]
         self.p.jobs.extend(legs)
         return whole, legs
 
-    def test_a_promotion_run_on_the_official_rust_partitions_qualifies(self):
-        # Full promotion qualification runs Rust as the five official
-        # partitions; the gate job verified their receipts before recording.
+    def test_a_fanned_out_promotion_needs_the_verdict_of_its_unit_stage(self):
+        verdict = next(job for job in self.p.jobs if job["name"] == "Rust unit verdict")
+        self.assertEqual(self.p.verify()["run"], 32)
+        verdict["status"] = "failure"
+        self.refused("Recorded source-gate surface status differs")
+        verdict.update(status="success", attempt=2)
+        self.refused("execution identity differs")
+        self.p.jobs.remove(verdict)
+        self.refused("Missing or ambiguous required source-gate surface: Rust unit verdict")
+        # These two kinds of run execute the unit tests inside the Rust job.
+        self.p.inputs["workspace_rust_evidence"] = "{}"
+        self.assertEqual(self.p.verify()["run"], 32)
+        del self.p.inputs["workspace_rust_evidence"]
+        self.p.jobs.append(dict(verdict, name="Rust workspace coverage evidence", attempt=1, id=191))
+        self.assertEqual(self.p.verify()["run"], 32)
+        self.p.jobs[-1]["status"] = "skipped"
+        self.refused("Missing or ambiguous required source-gate surface: Rust unit verdict")
+
+    def test_a_promotion_run_on_the_retired_rust_partitions_still_qualifies(self):
+        # A head from before 2026-12-26 ran Rust as five matrix legs; its gate
+        # job verified their receipts before recording.
         _, legs = self.partition_rust()
         self.assertEqual(self.p.verify()["run"], 32)
         legs[2]["status"] = "failure"

@@ -66,9 +66,10 @@ the caller was dispatched. The jobs of `ci.yml` itself log `workflow_dispatch`.
 ## What it does not prove
 
 The receipt covers the unit and integration tests nextest runs, and the
-declared serial ignored ones. The five partitions of `ci.yml` also run these,
-which need their own job when the partitions go:
+declared serial ignored ones, which are the two `make vodencode-restart-check`
+runs. It does not cover these, so `ci.yml`'s `Rust unit and SQLite contracts`
+job runs them beside the fan-out:
 
 - the workspace doctests;
-- `make fmt-check`, `spike-lock-check`, `lint`,
-  `test-socket-permission-check` and `vodencode-restart-check`.
+- `make fmt-check`, `spike-lock-check`, `lint` and
+  `test-socket-permission-check`.

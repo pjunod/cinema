@@ -19,7 +19,6 @@ from validation import promotion_unit_retention as retention
 from validation import python_unit_receipts as r
 from validation import qualification
 from validation import nextest_shard_continuation as nextest
-from validation import workspace_rust_partitions as partitions
 from validation import worker_control_scope
 
 WORKFLOW_SHA256 = '33f5e34f9805e81fa788178110f0c06dc5bfafcac8b6d506a6c6bf490591dfae'
@@ -33,6 +32,12 @@ JOB_NAMES = {
     'android_jvm': 'Android JVM tests and lint', 'apple': 'Apple iOS + tvOS tests',
     'android_device': 'Android instrumented UI tests',
 }
+# The rust-units.yml job that holds the fan-out's one result (ci.yml's `rust_units`).
+RUST_FANOUT_VERDICT = 'Rust unit verdict'
+# Until 2026-12-26 a full promotion ran Rust as these legs of one matrix job, and
+# a run of such a head still lands here. Runs and receipts are kept for 14 days,
+# so this and its branch in `surface_jobs` can go after 2027-01-31.
+RETIRED_RUST_PARTITIONS = ('core', 'store', 'daemon-0', 'daemon-1', 'daemon-2')
 
 
 
@@ -147,30 +152,37 @@ def uploaded(api, artifacts, name, job, task, members):
         return values
 
 
-def surface_jobs(jobs, surface, name, run, repository, owner):
-    """The jobs that make up one surface. Rust is either one whole job or,
-    when the run used the official partitions, exactly one leg per partition
-    (the gate job verified their receipts); never a mix, a subset, a
-    duplicate or an unknown partition suffix."""
+def surface_jobs(jobs, surface, name, run, repository, owner, status='success', rust_fanned_out=False):
+    """The jobs that make up one surface. Rust is one whole job. When the run
+    executed its unit tests in the fan-out (`rust_fanned_out`), it is that job
+    and the fan-out's verdict, or, for an older head, exactly one leg per
+    retired partition; never a mix, a subset, a duplicate or an unknown leg.
+    The gate job verified the receipts of either form."""
     if surface != 'rust':
         return [one_job(jobs, name, run, repository, owner)]
-    legs = [f'{name} ({partition})' for partition in partitions.PARTITIONS]
+    legs = [f'{name} ({partition})' for partition in RETIRED_RUST_PARTITIONS]
     found = [job for job in jobs if job['name'] == name or job['name'].startswith(name + ' (')]
     names = sorted(job['name'] for job in found)
-    r.require(names == [name] or names == sorted(legs),
+    r.require(names == [name] or (rust_fanned_out and names == sorted(legs)),
               'Missing or ambiguous required source-gate surface: ' + name)
+    # A skipped fan-out lists no verdict of its own.
+    if rust_fanned_out and names == [name] and status != 'skipped':
+        names.append(RUST_FANOUT_VERDICT)
     return [one_job(jobs, job_name, run, repository, owner) for job_name in names]
 
 
-def require_surfaces(jobs, record, run, repository, owner, retained, rust_retainable=False):
+def require_surfaces(jobs, record, run, repository, owner, retained, rust_retainable=False,
+                     rust_fanned_out=False):
     """Every required surface ran in `run` as `record` says. An ordinary source
     gate carries its own Rust evidence, so only an effort promotion
-    (`rust_retainable`) may skip `rust` on retained unit evidence."""
+    (`rust_retainable`) may skip `rust` on retained unit evidence, and only one
+    runs its unit tests in the fan-out (`rust_fanned_out`)."""
     r.require(set(record['jobs']) == qualification.REQUIRED_JOBS, 'Missing required source-gate surfaces')
     for surface, name in JOB_NAMES.items():
         expected = record['jobs'][surface]
         r.require(all(job['status'] == expected
-                      for job in surface_jobs(jobs, surface, name, run, repository, owner)),
+                      for job in surface_jobs(jobs, surface, name, run, repository, owner,
+                                              expected, rust_fanned_out)),
                   'Recorded source-gate surface status differs from actual job')
         r.require(expected == 'success' or (expected == 'skipped' and retained is not None
                   and surface in retained['lanes'] and (rust_retainable or surface != 'rust')),
@@ -259,7 +271,7 @@ def verify(api, number, head, main, root, run_id):
     jobs = api.pages(f'/actions/runs/{run_id}/jobs')
     gate = one_job(jobs, 'Main promotion gate', run_id, repository, owner)
     # An ordinary source gate always carries workspace Rust evidence, which
-    # keeps its Rust job whole; only evidence-free promotions are partitioned.
+    # keeps its Rust job whole; only evidence-free promotions use the fan-out.
     rust = one_job(jobs, JOB_NAMES['rust'], run_id, repository, owner)
     r.require(gate['status'] == rust['status'] == 'success', 'Actual source-gate jobs did not succeed')
     artifacts = api.pages(f'/actions/runs/{run_id}/artifacts')

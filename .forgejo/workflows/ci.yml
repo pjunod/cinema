@@ -123,8 +123,8 @@ jobs:
       docs_only: ${{ steps.scope.outputs.docs_only }}
       qualification: ${{ steps.scope.outputs.qualification }}
       measure_coverage: ${{ steps.coverage.outputs.measure }}
-      rust_matrix: ${{ steps.rust_matrix.outputs.rust_matrix }}
-      rust_partitions: ${{ steps.rust_matrix.outputs.rust_partitions }}
+      rust_fanout: ${{ steps.rust_fanout.outputs.rust_fanout }}
+      rust_fanout_base: ${{ steps.rust_fanout.outputs.rust_fanout_base }}
       promotion_binding: ${{ steps.promotion.outputs.promotion_binding }}
       promotion_pr: ${{ steps.promotion.outputs.promotion_pr }}
       promotion_base_sha: ${{ steps.promotion.outputs.promotion_base_sha }}
@@ -234,10 +234,11 @@ jobs:
             exit 1
           fi
           echo 'measure=true' >> "$GITHUB_OUTPUT"
-      - name: Select the Rust partitions for this kind of run
-        id: rust_matrix
+      - name: Select where this kind of run executes the Rust units
+        id: rust_fanout
         env:
           PROMOTION_BINDING: ${{ steps.promotion.outputs.promotion_binding }}
+          PROMOTION_BASE_SHA: ${{ steps.promotion.outputs.promotion_base_sha }}
           PREDECESSOR_RUN: ${{ inputs.predecessor_run }}
           MEASURE_COVERAGE: ${{ steps.coverage.outputs.measure }}
           WORKSPACE_RUST_EVIDENCE: ${{ inputs.workspace_rust_evidence }}
@@ -255,19 +256,18 @@ jobs:
           fi
           # The complete workspace suite exceeds the runners' 180-minute cap
           # as one job (runs 13264, 13333 and 13361), so uninstrumented
-          # official images and PR-bound promotion qualifications use the
-          # bounded official partitions. A continuation, which executes just
-          # its missing outcomes, stays whole.
-          # `check` runs every partition in a heavy label class VM.
+          # official images and PR-bound promotion qualifications run it in
+          # the `rust_units` fan-out. A continuation, which executes just its
+          # missing outcomes, stays in `check`.
           if [ "$MEASURE_COVERAGE" != true ] && { [ "$mode" = official-image ] ||
                { [ "$mode" = promotion ] && [ -z "$WORKSPACE_RUST_EVIDENCE" ]; }; }; then
-            echo 'rust_matrix={"partition":["core","store","daemon-0","daemon-1","daemon-2"]}' >> "$GITHUB_OUTPUT"
-            echo 'rust_partitions=true' >> "$GITHUB_OUTPUT"
+            echo 'rust_fanout=true' >> "$GITHUB_OUTPUT"
           else
-            echo 'rust_partitions=false' >> "$GITHUB_OUTPUT"
-            # An empty include creates one job without a generated name suffix.
-            echo 'rust_matrix={"include":[{}]}' >> "$GITHUB_OUTPUT"
+            echo 'rust_fanout=false' >> "$GITHUB_OUTPUT"
           fi
+          # The workspace scope runs every crate whatever the base; the base
+          # only has to be a commit of this checkout.
+          echo "rust_fanout_base=${PROMOTION_BASE_SHA:-$GITHUB_SHA}" >> "$GITHUB_OUTPUT"
       - name: Restore persistent runner workspace ownership
         if: always()
         run: |
@@ -605,6 +605,20 @@ jobs:
           owner="$(stat -c '%u:%g' "$GITHUB_WORKSPACE")"
           chown -R "$owner" "$GITHUB_WORKSPACE"
 
+  # Every unit crate's tests, whole, in one-job Firecracker VMs, for official
+  # images and full promotions (docs/ci/RUST-UNIT-WORKSPACE-RECEIPT.md). No pass
+  # of an earlier run is adopted. The gate and the publisher verify the receipt.
+  rust_units:
+    name: Rust unit fan-out
+    needs: [scope, preflight]
+    if: github.server_url != 'https://github.com' && (needs.scope.outputs.rust == 'true' && needs.scope.outputs.retain_rust != 'true' && needs.scope.outputs.rust_fanout == 'true')
+    uses: ./.forgejo/workflows/rust-units.yml
+    with:
+      base: ${{ needs.scope.outputs.rust_fanout_base }}
+      scope: workspace
+      adopt: false
+    secrets: inherit
+
   check:
     name: Rust unit and SQLite contracts
     needs: [scope, preflight]
@@ -612,10 +626,8 @@ jobs:
     # only runs when the diff can reach it; qualification and queue runs force
     # the complete fan-out.
     if: github.server_url != 'https://github.com' && (needs.scope.outputs.rust == 'true' && needs.scope.outputs.retain_rust != 'true')
-    # Every partition runs in a one-job CI Fleet VM of the heavy label class.
-    # The daemon suite's GDM test joins its multicast group on loopback, which
-    # a Firecracker guest without a multicast interface allows (bc2f4f4878),
-    # so it no longer needs a stock Docker carrier.
+    # A one-job CI Fleet VM of the heavy label class. When `rust_units` runs the
+    # unit tests, this job runs only the checks the fan-out does not.
     runs-on: [ci-fleet-plurx-heavy-v1]
     # Private, smoke-tested CI target; never expose the management credential.
     container:
@@ -624,12 +636,7 @@ jobs:
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
-    # Run 13264 hit the runner's 180-minute execution cap before completing
-    # the daemon binary. Split its exact test inventory across bounded jobs.
     timeout-minutes: 240
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.scope.outputs.rust_matrix) }}
     env:
       CARGO_BUILD_JOBS: "1"
       RUST_TEST_THREADS: "2"
@@ -734,7 +741,7 @@ jobs:
           major: "8"
           binary: /usr/lib/jellyfin-ffmpeg/ffmpeg
       - name: Validate HDR measurement colour conversion
-        if: needs.preflight.outputs.hdr_rgb_retained != 'true' && (!matrix.partition || matrix.partition == 'core')
+        if: needs.preflight.outputs.hdr_rgb_retained != 'true'
         env:
           PLURX_FFMPEG: /usr/lib/jellyfin-ffmpeg/ffmpeg
         run: make dv-rgb-conversion-check
@@ -752,21 +759,28 @@ jobs:
         run: python3 -m validation.workspace_rust_continuation
       - name: Prepare durable storage for Rust fixtures
         id: rust-fixture-storage
-        if: ${{ !matrix.partition && inputs.workspace_rust_evidence == '' && needs.scope.outputs.measure_coverage != 'true' }}
+        if: ${{ inputs.workspace_rust_evidence == '' && needs.scope.outputs.measure_coverage != 'true' }}
         shell: bash
         run: |
           set -euo pipefail
           # The custody store refuses the container's overlay or tmpfs /tmp.
           scratch="$(mktemp -d -- "$GITHUB_WORKSPACE/.plurx-rust.XXXXXXXX")"
           trap 'rm -rf --one-file-system -- "$scratch"' EXIT
-          python3 -c 'import sys; from validation.workspace_rust_partitions import require_custody_filesystem; require_custody_filesystem(sys.argv[1])' "$scratch"
+          python3 -c 'import sys; from validation.custody_filesystem import require_custody_filesystem; require_custody_filesystem(sys.argv[1])' "$scratch"
           printf 'path=%s\n' "$scratch" >> "$GITHUB_OUTPUT"
           trap - EXIT
       - name: Run format, Clippy, unit, and SQLite contracts
-        if: ${{ !matrix.partition && inputs.workspace_rust_evidence == '' && needs.scope.outputs.measure_coverage != 'true' }}
+        if: ${{ needs.scope.outputs.rust_fanout != 'true' && inputs.workspace_rust_evidence == '' && needs.scope.outputs.measure_coverage != 'true' }}
         env:
           TMPDIR: ${{ steps.rust-fixture-storage.outputs.path }}
         run: make ci-rust-gate
+      - name: Run the Rust checks the unit fan-out does not
+        if: needs.scope.outputs.rust_fanout == 'true'
+        env:
+          TMPDIR: ${{ steps.rust-fixture-storage.outputs.path }}
+        run: |
+          make fmt-check spike-lock-check lint test-socket-permission-check
+          cargo test --doc --workspace --locked --exclude plurx-cluster-check --features plurxd/cluster --no-fail-fast
       - name: Remove temporary Rust fixture storage
         if: always() && steps.rust-fixture-storage.outputs.path != ''
         env:
@@ -777,35 +791,6 @@ jobs:
         run: |
           make fmt-check spike-lock-check lint test-socket-permission-check
           cargo test --doc --workspace --locked --exclude plurx-cluster-check --features plurxd/cluster --no-fail-fast
-      - name: Run an official Rust partition
-        if: matrix.partition
-        env:
-          PARTITION: ${{ matrix.partition }}
-          # The pinned image's general FFprobe cannot parse descriptor-bound
-          # media inside the held-source sandbox. Use its packaged static parser.
-          PLURX_BOUND_FFPROBE: /usr/local/lib/plurx/ffprobe
-        run: |
-          test -x "$PLURX_BOUND_FFPROBE"
-          python3 -m validation.workspace_rust_partitions --run "$PARTITION"
-      # One text file per core of a test program a signal killed (docs/ci/TEST-CRASH-EVIDENCE.md).
-      - name: Keep the native backtraces of crashed test programs
-        if: always() && matrix.partition
-        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
-        with:
-          name: crash-evidence-official-rust-${{ matrix.partition }}
-          path: target/crash-evidence/
-          if-no-files-found: ignore
-          overwrite: true
-          retention-days: 30
-      - name: Keep the official Rust partition receipt
-        if: matrix.partition
-        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
-        with:
-          name: official-rust-${{ matrix.partition }}
-          path: target/validation/official-rust/official-rust-${{ matrix.partition }}.json
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 14
       - name: Compile the full workspace and execute missing Rust outcomes
         if: inputs.workspace_rust_evidence != ''
         run: python3 -m validation.workspace_rust_execute
@@ -1892,7 +1877,7 @@ jobs:
           workspace="$(cd -P -- "$GITHUB_WORKSPACE" && pwd -P)"
           scratch="$(mktemp -d -- "$workspace/.plurx-vod.XXXXXXXX")"
           trap 'rm -rf --one-file-system -- "$scratch"' EXIT
-          python3 -c 'import sys; from validation.workspace_rust_partitions import require_custody_filesystem; require_custody_filesystem(sys.argv[1])' "$scratch"
+          python3 -c 'import sys; from validation.custody_filesystem import require_custody_filesystem; require_custody_filesystem(sys.argv[1])' "$scratch"
           printf 'path=%s\n' "$scratch" >> "$GITHUB_OUTPUT"
           trap - EXIT
       - name: Run VOD browser acceptance
@@ -2627,6 +2612,7 @@ jobs:
       - mobile_version
       - preflight
       - structure
+      - rust_units
       - check
       - rust_coverage_report
       - cluster_store
@@ -2686,6 +2672,7 @@ jobs:
           PREFLIGHT_RESULT: ${{ needs.preflight.result }}
           STRUCTURE_RESULT: ${{ needs.structure.result }}
           CHECK_RESULT: ${{ needs.check.result }}
+          RUST_UNITS_RESULT: ${{ needs.rust_units.result }}
           MEASURE_COVERAGE: ${{ inputs.measure_coverage }}
           COVERAGE_TEST_RESULT: ${{ needs.rust_coverage_report.result }}
           CLUSTER_STORE_RESULT: ${{ needs.cluster_store.result }}
@@ -2712,9 +2699,13 @@ jobs:
             echo "The official image requires successful Store and Rust verdicts" >&2
             exit 1
           fi
+          if [ "$MEASURE_COVERAGE" != true ] && [ "$RUST_UNITS_RESULT" != success ]; then
+            echo "The official image requires the Rust unit fan-out: $RUST_UNITS_RESULT" >&2
+            exit 1
+          fi
           for result in \
             "$SCOPE_RESULT" "$MOBILE_VERSION_RESULT" \
-            "$PREFLIGHT_RESULT" "$CHECK_RESULT" \
+            "$PREFLIGHT_RESULT" "$CHECK_RESULT" "$RUST_UNITS_RESULT" \
             "$CLUSTER_STORE_RESULT" "$CLUSTER_TOPOLOGY_RESULT" \
             "$CLUSTER_TRANSPORT_RECOVERY_RESULT" "$CLUSTER_WAL_RESULT" \
             "$CLUSTER_DAEMON_RESULT" \
@@ -2730,16 +2721,22 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Download exact workspace Rust partition receipts
+      # A green fan-out alone does not prove that every test ran; require its
+      # receipt to account for every unit crate at this commit.
+      - name: Download this run's workspace Rust unit receipt
         if: inputs.measure_coverage != true
         uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
         with:
-          pattern: official-rust-*
+          name: rust-units-workspace-${{ github.run_id }}
           path: target/validation/publish-rust
-          merge-multiple: true
-      - name: Require all official workspace Rust partitions
+      - name: Require every workspace Rust unit test
         if: inputs.measure_coverage != true
-        run: python3 -m validation.workspace_rust_partitions --verify target/validation/publish-rust
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: >-
+          python3 -m validation.rust_units verify-workspace
+          --receipt target/validation/publish-rust/receipt.json
+          --head "$GITHUB_SHA" --run "$GITHUB_RUN_ID" --require-no-adoption
       - id: main-builder
         uses: https://github.com/docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
         with:
@@ -2816,6 +2813,7 @@ jobs:
       - mobile_version
       - preflight
       - structure
+      - rust_units
       - check
       - rust_coverage_report
       - cluster_store
@@ -2839,8 +2837,9 @@ jobs:
     defaults:
       run:
         shell: bash
-    # The exact-tree receipt repeats complete live evidence authentication.
-    timeout-minutes: 10
+    # The exact-tree receipt repeats complete live evidence authentication, and
+    # the workspace receipt is checked against every shard's log.
+    timeout-minutes: 25
     steps:
       - name: Require every selected job to pass
         env:
@@ -2849,6 +2848,8 @@ jobs:
           PREFLIGHT_RESULT: ${{ needs.preflight.result }}
           STRUCTURE_RESULT: ${{ needs.structure.result }}
           CHECK_RESULT: ${{ needs.check.result }}
+          RUST_UNITS_RESULT: ${{ needs.rust_units.result }}
+          RUST_FANOUT: ${{ needs.scope.outputs.rust_fanout }}
           MEASURE_COVERAGE: ${{ needs.scope.outputs.measure_coverage }}
           COVERAGE_RESULT: ${{ needs.rust_coverage_report.result }}
           CLUSTER_STORE_RESULT: ${{ needs.cluster_store.result }}
@@ -2871,9 +2872,17 @@ jobs:
             echo "Enrolled Rust qualification did not finish: checks=$CHECK_RESULT coverage=$COVERAGE_RESULT" >&2
             exit 1
           fi
+          # The fan-out and `check` share one selection, so neither may be
+          # missing when the other ran.
+          wanted=skipped
+          if [ "$RUST_FANOUT" = true ]; then wanted="$CHECK_RESULT"; fi
+          if [ "$RUST_UNITS_RESULT" != "$wanted" ]; then
+            echo "Rust unit fan-out ended with $RUST_UNITS_RESULT, expected $wanted" >&2
+            exit 1
+          fi
           for result in \
             "$SCOPE_RESULT" "$MOBILE_VERSION_RESULT" \
-            "$PREFLIGHT_RESULT" "$CHECK_RESULT" \
+            "$PREFLIGHT_RESULT" "$CHECK_RESULT" "$RUST_UNITS_RESULT" \
             "$CLUSTER_STORE_RESULT" "$CLUSTER_TOPOLOGY_RESULT" \
             "$CLUSTER_TRANSPORT_RECOVERY_RESULT" "$CLUSTER_WAL_RESULT" \
             "$CLUSTER_DAEMON_RESULT" \
@@ -2890,18 +2899,22 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      # Five green partition legs alone do not prove that every compiled
-      # target ran; require the same exact receipts the main publisher checks.
-      - name: Download exact workspace Rust partition receipts
-        if: needs.scope.outputs.rust_partitions == 'true' && needs.check.result == 'success'
+      # A green fan-out alone does not prove that every test ran; require its
+      # receipt to account for every unit crate at this commit.
+      - name: Download this run's workspace Rust unit receipt
+        if: needs.scope.outputs.rust_fanout == 'true' && needs.rust_units.result == 'success'
         uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
         with:
-          pattern: official-rust-*
+          name: rust-units-workspace-${{ github.run_id }}
           path: target/validation/promotion-rust
-          merge-multiple: true
-      - name: Require all official workspace Rust partitions
-        if: needs.scope.outputs.rust_partitions == 'true' && needs.check.result == 'success'
-        run: python3 -m validation.workspace_rust_partitions --verify target/validation/promotion-rust
+      - name: Require every workspace Rust unit test
+        if: needs.scope.outputs.rust_fanout == 'true' && needs.rust_units.result == 'success'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: >-
+          python3 -m validation.rust_units verify-workspace
+          --receipt target/validation/promotion-rust/receipt.json
+          --head "$GITHUB_SHA" --run "$GITHUB_RUN_ID" --require-no-adoption
       - name: Resolve the current qualification refs
         if: needs.scope.outputs.qualification == 'true' && github.event_name == 'pull_request'
         env:
@@ -3118,6 +3131,7 @@ jobs:
       - preflight
       - structure
       - rust_compile
+      - rust_units
       - check
       - cluster_store
       - cluster_topology
@@ -3156,7 +3170,7 @@ jobs:
           RUST_COMPILE_RESULT: ${{ needs.rust_compile.result }}
           RUST_TEST_RESULT: ${{ needs.check.result }}
           RESULTS: >-
-            ${{ needs.mobile_version.result }}
+            ${{ needs.mobile_version.result }} ${{ needs.rust_units.result }}
             ${{ needs.cluster_store.result }}
             ${{ needs.cluster_topology.result }}
             ${{ needs.cluster_transport_recovery.result }}

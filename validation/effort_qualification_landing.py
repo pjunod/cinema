@@ -46,6 +46,7 @@ from validation import source_gate_landing as surfaces
 
 WORKFLOW = "ci.yml"
 GATE_JOB = "Main promotion gate"
+COVERAGE_JOB = "Rust workspace coverage evidence"
 RECEIPT_MEMBER = "qualification-receipt.json"
 CREATOR_TASK = "pr_gate"
 
@@ -119,9 +120,13 @@ def verify(api, number: int, head: str, main: str, root: Path, run_id: int) -> d
                        GITHUB_WORKFLOW_REF=f"{slug}/{workflow_path}@refs/heads/{branch}",
                        PLURX_PROMOTION_PR=str(number), PLURX_PROMOTION_HEAD_SHA=head,
                        PLURX_PROMOTION_BASE_SHA=base, PLURX_PROMOTION_BINDING=json.dumps(binding))
+    # `ci.yml` runs the unit tests inside its Rust job only for a continuation
+    # and for an instrumented run; otherwise the fan-out's verdict must be there.
+    instrumented = any(job.get("name") == COVERAGE_JOB and job.get("status") == "success" for job in jobs)
     # The recorded job results are the forge's own, not the receipt's word.
     surfaces.require_surfaces(jobs, record, run_id, repo_id, owner_id, record.get("retained_unit_evidence"),
-                              rust_retainable=True)
+                              rust_retainable=True,
+                              rust_fanned_out=not inputs.get("workspace_rust_evidence") and not instrumented)
     if record.get("retained_unit_evidence") is not None:
         environment["PLURX_RETAINED_UNITS"] = json.dumps(record["retained_unit_evidence"])
     tree = qualification.git_object(root, head + "^{tree}")

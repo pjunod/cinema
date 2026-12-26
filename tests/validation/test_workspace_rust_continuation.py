@@ -290,9 +290,9 @@ test deliberately_skipped ... ignored
 
     def test_full_rust_fixture_storage_preserves_only_the_reviewed_fallback(self):
         current = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
-        self.assertNotIn(b'Prepare durable storage for Rust fixtures',
-                         proof.without_full_rust_fixture_storage(current))
         landed = self.closed_table_workflow()
+        self.assertNotIn(b'Prepare durable storage for Rust fixtures',
+                         proof.without_full_rust_fixture_storage(landed))
         with patch.object(proof, 'pinned_workflow', return_value=False):
             self.assertEqual(proof.selected_preflight_projection(landed),
                              proof.selected_preflight_projection(proof.without_full_rust_fixture_storage(landed)))
@@ -334,11 +334,12 @@ test deliberately_skipped ... ignored
         )
         self.assertEqual(proof.selected_preflight_projection(current),
                          self.on_current_image(proof.selected_preflight_projection(previous)))
-        check = proof.check_body(current)
-        self.assertIn(b'PLURX_BOUND_FFPROBE: /usr/local/lib/plurx/ffprobe', check)
-        changed = check.replace(b'/usr/local/lib/plurx/ffprobe', b'/usr/bin/ffprobe')
+        # The unit fan-out now runs these fixtures, for full runs only.
+        units = proof.job_body(current, 'rust_units', 'check')
+        self.assertIn(b'      adopt: false\n', units)
+        changed = units.replace(b'      adopt: false\n', b'      adopt: true\n')
         with self.assertRaisesRegex(receipts.ReceiptError, 'Unreviewed ordinary source-gate'):
-            proof.selected_preflight_projection(current.replace(check, changed, 1))
+            proof.selected_preflight_projection(current.replace(units, changed, 1))
 
     def test_official_wal_budget_preserves_reviewed_preflight(self):
         current = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
@@ -359,8 +360,8 @@ test deliberately_skipped ... ignored
         )
         self.assertEqual(proof.selected_preflight_projection(current),
                          self.on_current_image(proof.selected_preflight_projection(previous)))
-        self.assertIn(b'"daemon-0","daemon-1","daemon-2"', current)
-        changed = current.replace(b'"daemon-0","daemon-1","daemon-2"', b'"daemon-0","daemon-1"')
+        self.assertEqual(current.count(b'      scope: workspace\n'), 1)
+        changed = current.replace(b'      scope: workspace\n', b'      scope: selected\n')
         with self.assertRaisesRegex(receipts.ReceiptError, 'Unreviewed ordinary source-gate'):
             proof.selected_preflight_projection(changed)
 

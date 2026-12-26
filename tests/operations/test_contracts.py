@@ -2115,8 +2115,9 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("scope_event=effort_qualification", workflow)
         self.assertIn("qualification: ${{ steps.scope.outputs.qualification }}", workflow)
         metadata_jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
-        for name in ("scope", "pr_gate"):
-            self.assertRegex(metadata_jobs[name], r"(?m)^    timeout-minutes: 10$")
+        # The gate also reads the log of every shard of a full run.
+        for name, minutes in (("scope", 10), ("pr_gate", 25)):
+            self.assertRegex(metadata_jobs[name], rf"(?m)^    timeout-minutes: {minutes}$")
         fast_rust = workflow.split("  rust_compile:", 1)[1].split(
             "\n  check:", 1
         )[0]
@@ -3756,7 +3757,7 @@ assert.equal(context.ACT_TIMER, null);
     def test_full_unit_suite_has_dedicated_bounded_resident_capacity(self):
         job = workflow_job_blocks(".forgejo/workflows/ci.yml")["check"]
         header = job.split("    steps:\n", 1)[0]
-        # Every partition runs in a one-job VM of the heavy label class.
+        # It runs in a one-job VM of the heavy label class.
         self.assertEqual(runner_fleet_module.workflow_label_sets(header), [("ci-fleet-plurx-heavy-v1",)])
         self.assertIn(
             "      options: --memory 16g --memory-swap 16g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096\n",
@@ -3765,13 +3766,6 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn('    env:\n      CARGO_BUILD_JOBS: "1"\n      RUST_TEST_THREADS: "2"\n', header)
         self.assertIn('      RUST_MIN_STACK: "8388608"\n', header)
         self.assertRegex(header, r"(?m)^    timeout-minutes: 240$")
-        official_partition = workflow_step_blocks(job)["Run an official Rust partition"]
-        self.assertIn("          PLURX_BOUND_FFPROBE: /usr/local/lib/plurx/ffprobe", official_partition)
-        self.assertIn('          test -x "$PLURX_BOUND_FFPROBE"', official_partition)
-        self.assertIn(
-            '          python3 -m validation.workspace_rust_partitions --run "$PARTITION"',
-            official_partition,
-        )
         self.assertIn(
             FLEET_REGISTRY_EXPR + "/noirr/plurx-ci@sha256:"
             "0bceeb18293884dc3dd0fb4a8b1516d8083f69bdde97f7ad779c81d2945b34bc",
@@ -3786,7 +3780,13 @@ assert.equal(context.ACT_TIMER, null);
         fixtures = steps["Prepare durable storage for Rust fixtures"]
         full_suite = steps["Run format, Clippy, unit, and SQLite contracts"]
         cleanup = steps["Remove temporary Rust fixture storage"]
-        self.assertEqual(workflow_step_scalar(fixtures, "if"), workflow_step_scalar(full_suite, "if"))
+        # Both evidence-free modes need it: this suite, and the checks beside the fan-out.
+        needed = "inputs.workspace_rust_evidence == '' && needs.scope.outputs.measure_coverage != 'true'"
+        self.assertEqual(workflow_step_scalar(fixtures, "if"), f"${{{{ {needed} }}}}")
+        self.assertEqual(workflow_step_scalar(full_suite, "if"),
+                         f"${{{{ needs.scope.outputs.rust_fanout != 'true' && {needed} }}}}")
+        self.assertIn("TMPDIR: ${{ steps.rust-fixture-storage.outputs.path }}",
+                      steps["Run the Rust checks the unit fan-out does not"])
         self.assertIn('mktemp -d -- "$GITHUB_WORKSPACE/.plurx-rust.', fixtures)
         self.assertIn("require_custody_filesystem(sys.argv[1])", fixtures)
         self.assertIn("TMPDIR: ${{ steps.rust-fixture-storage.outputs.path }}", full_suite)
@@ -3931,71 +3931,103 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("--test store_contract -- --test-threads=1", makefile)
         self.assertIn("--features cluster-read-cost-validation,hiqlite-contract-tests", makefile)
 
-    def test_official_rust_matrix_preserves_the_legacy_job_identity(self):
+    def test_full_runs_execute_the_rust_units_in_the_fan_out(self):
+        # One workspace job exceeds the runners' 180-minute cap.
         jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
-        scope = workflow_step_blocks(jobs["scope"])["Select the Rust partitions for this kind of run"]
-        matrices = [json.loads(value) for value in re.findall(r"rust_matrix=([^']+)", scope)]
-        self.assertEqual(matrices, [
-            {"partition": ["core", "store", "daemon-0", "daemon-1", "daemon-2"]},
-            {"include": [{}]},
-        ])
+        caller = jobs["rust_units"]
+        self.assertIn("    uses: ./.forgejo/workflows/rust-units.yml\n", caller)
+        self.assertIn("      scope: workspace\n      adopt: false\n", caller)
+        self.assertIn("      base: ${{ needs.scope.outputs.rust_fanout_base }}\n", caller)
+        self.assertIn("needs.scope.outputs.rust == 'true' && needs.scope.outputs.retain_rust != 'true'"
+                      " && needs.scope.outputs.rust_fanout == 'true'", caller)
+
         check = jobs["check"]
         self.assertIn("name: Rust unit and SQLite contracts", check)
-        self.assertIn("matrix: ${{ fromJSON(needs.scope.outputs.rust_matrix) }}", check)
-        # Every partition and execution mode selects the one heavy label class:
-        # the daemon partitions' multicast test no longer needs a stock Docker
-        # carrier (bc2f4f4878).
-        self.assertEqual(runner_fleet_module.workflow_label_sets(check), [("ci-fleet-plurx-heavy-v1",)])
+        self.assertNotIn("matrix", check)
         steps = workflow_step_blocks(check)
-        self.assertIn("!matrix.partition && inputs.workspace_rust_evidence == ''",
-                      steps["Run format, Clippy, unit, and SQLite contracts"])
-        self.assertIn("!matrix.partition || matrix.partition == 'core'",
-                      steps["Validate HDR measurement colour conversion"])
-        self.assertEqual(workflow_step_scalar(steps["Run an official Rust partition"], "if"),
-                         "matrix.partition")
+        whole = steps["Run format, Clippy, unit, and SQLite contracts"]
+        self.assertIn("needs.scope.outputs.rust_fanout != 'true' && inputs.workspace_rust_evidence == ''", whole)
+        rest = steps["Run the Rust checks the unit fan-out does not"]
+        self.assertEqual(workflow_step_scalar(rest, "if"), "needs.scope.outputs.rust_fanout == 'true'")
+        # Together with the fan-out it covers what `make ci-rust-gate` does. The
+        # fan-out runs the restart regressions, as declared serial ignored tests.
+        recipe = read("Makefile").split("\nci-rust-gate: ", 1)[1].split("\n\n", 1)[0].splitlines()
+        commands = workflow_step_literal(rest, "run")
+        self.assertEqual(commands[0].split(), ["make", *recipe[0].split("#", 1)[0].split()])
+        doctest = commands[1].split()
+        self.assertEqual(doctest[:3], ["cargo", "test", "--doc"])
+        self.assertEqual(sorted(doctest[3:]), sorted(recipe[1].split()[2:]))
+        self.assertEqual(recipe[2].split()[1], "vodencode-restart-check")
+        self.assertEqual(len(recipe), 3)
+        restart = read("Makefile").split("\nvodencode-restart-check:", 1)[1].split("\n\n", 1)[0]
+        for test in re.findall(r"vodserve::tests::\w+", restart):
+            self.assertIn(f'"{test}"', read("validation/rust-unit-inputs.toml"))
 
-    def test_full_promotion_qualification_partitions_rust_like_main(self):
-        # One unpartitioned workspace job exceeds the runners' 180-minute cap.
+    def test_full_promotion_qualification_fans_rust_out_like_main(self):
         jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
-        scope = workflow_step_blocks(jobs["scope"])["Select the Rust partitions for this kind of run"]
+        scope = workflow_step_blocks(jobs["scope"])["Select where this kind of run executes the Rust units"]
         self.assertIn("WORKSPACE_RUST_EVIDENCE: ${{ inputs.workspace_rust_evidence }}", scope)
-        self.assertIn("rust_partitions: ${{ steps.rust_matrix.outputs.rust_partitions }}", jobs["scope"])
+        for output in ("rust_fanout", "rust_fanout_base"):
+            self.assertIn(f"      {output}: ${{{{ steps.rust_fanout.outputs.{output} }}}}\n", jobs["scope"])
         lines = textwrap.dedent(scope.split("run: |\n", 1)[1]).splitlines()
         start = next(i for i, line in enumerate(lines) if line.startswith('if [ "$MEASURE_COVERAGE" != true ]'))
-        end = next(i for i in range(start, len(lines)) if lines[i] == "fi")
-        selection = "\n".join(lines[start:end + 1])
-        partitioned = {"partition": ["core", "store", "daemon-0", "daemon-1", "daemon-2"]}
-        whole = {"include": [{}]}
+        selection = "\n".join(lines[start:])
         for mode, coverage, evidence, expected in (
-                ("official-image", "false", "", partitioned),
-                ("official-image", "true", "", whole),
-                ("promotion", "false", "", partitioned),
-                ("promotion", "true", "", whole),
-                ("promotion", "false", '{"sha256":"x"}', whole),
-                ("source-gate", "false", "", whole)):
+                ("official-image", "false", "", "true"),
+                ("official-image", "true", "", "false"),
+                ("promotion", "false", "", "true"),
+                ("promotion", "true", "", "false"),
+                ("promotion", "false", '{"sha256":"x"}', "false"),
+                ("source-gate", "false", "", "false")):
+            base = "" if mode == "official-image" else "b" * 40
             with self.subTest(mode=mode, coverage=coverage, evidence=bool(evidence)):
                 with tempfile.TemporaryDirectory() as directory:
                     output = Path(directory) / "output"
                     subprocess.run(["bash", "-euo", "pipefail", "-c", selection], check=True, env={
                         "PATH": os.environ["PATH"], "GITHUB_OUTPUT": str(output), "mode": mode,
+                        "GITHUB_SHA": "a" * 40, "PROMOTION_BASE_SHA": base,
                         "MEASURE_COVERAGE": coverage, "WORKSPACE_RUST_EVIDENCE": evidence})
                     values = dict(line.split("=", 1) for line in output.read_text().splitlines())
-                self.assertEqual(json.loads(values["rust_matrix"]), expected)
-                self.assertEqual(values["rust_partitions"], "true" if expected == partitioned else "false")
+                self.assertEqual(values, {"rust_fanout": expected, "rust_fanout_base": base or "a" * 40})
 
-        gate = workflow_step_blocks(jobs["pr_gate"])
-        condition = "needs.scope.outputs.rust_partitions == 'true' && needs.check.result == 'success'"
-        download = gate["Download exact workspace Rust partition receipts"]
-        self.assertEqual(workflow_step_scalar(download, "if"), condition)
-        self.assertIn("pattern: official-rust-*", download)
-        self.assertIn("path: target/validation/promotion-rust", download)
-        verify = gate["Require all official workspace Rust partitions"]
-        self.assertEqual(workflow_step_scalar(verify, "if"), condition)
-        self.assertIn("python3 -m validation.workspace_rust_partitions --verify target/validation/promotion-rust",
-                      verify)
-        order = list(gate)
-        self.assertLess(order.index("Require all official workspace Rust partitions"),
-                        order.index("Write the exact-tree effort qualification record"))
+    def test_the_gate_and_the_publisher_verify_the_workspace_receipt(self):
+        jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
+        for job, condition, before in (
+                ("pr_gate", "needs.scope.outputs.rust_fanout == 'true' && needs.rust_units.result == 'success'",
+                 "Write the exact-tree effort qualification record"),
+                ("publish_main", "inputs.measure_coverage != true", "Build once and publish the verified fleet image")):
+            with self.subTest(job=job):
+                self.assertIn("      - rust_units\n", jobs[job].split("    steps:\n", 1)[0])
+                steps = workflow_step_blocks(jobs[job])
+                download = steps["Download this run's workspace Rust unit receipt"]
+                self.assertEqual(workflow_step_scalar(download, "if"), condition)
+                self.assertIn("          name: rust-units-workspace-${{ github.run_id }}\n", download)
+                directory = re.search(r"(?m)^          path: (\S+)$", download)[1]
+                verify = steps["Require every workspace Rust unit test"]
+                self.assertEqual(workflow_step_scalar(verify, "if"), condition)
+                self.assertIn("          GITHUB_TOKEN: ${{ github.token }}\n", verify)
+                self.assertIn(f"--receipt {directory}/receipt.json", verify)
+                self.assertIn('--head "$GITHUB_SHA" --run "$GITHUB_RUN_ID" --require-no-adoption', verify)
+                order = list(steps)
+                self.assertLess(order.index("Require every workspace Rust unit test"), order.index(before))
+
+    def test_the_gate_requires_the_fan_out_exactly_when_the_rust_job_ran_beside_it(self):
+        jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
+        gate = workflow_step_blocks(jobs["pr_gate"])["Require every selected job to pass"]
+        script = "\n".join(workflow_step_literal(gate, "run"))
+        names = re.findall(r"(?m)^          ([A-Z_]+_RESULT): ", gate)
+        self.assertIn("RUST_UNITS_RESULT", names)
+        for fanout, check, units, passes in (
+                ("true", "success", "success", True), ("true", "skipped", "skipped", True),
+                ("false", "success", "skipped", True), ("true", "success", "skipped", False),
+                ("true", "success", "failure", False), ("true", "success", "cancelled", False),
+                ("false", "success", "success", False), ("true", "skipped", "success", False),
+                ("true", "failure", "failure", False)):
+            with self.subTest(fanout=fanout, check=check, units=units):
+                result = subprocess.run(["bash", "-e", "-c", script], capture_output=True, text=True, env={
+                    "PATH": os.environ["PATH"], **dict.fromkeys(names, "success"), "MEASURE_COVERAGE": "false",
+                    "RUST_FANOUT": fanout, "CHECK_RESULT": check, "RUST_UNITS_RESULT": units})
+                self.assertEqual(result.returncode == 0, passes, result.stderr + result.stdout)
 
     def test_workflow_mapping_keys_are_separated_from_expressions(self):
         # YAML needs a space after a mapping key's colon; `KEY:${{` makes the
@@ -4024,7 +4056,7 @@ assert.equal(context.ACT_TIMER, null);
     def test_full_store_verdict_requires_exact_shard_union_and_lineage(self):
         jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
         shard_jobs = workflow_job_blocks(".forgejo/workflows/store-shards.yml")
-        scope = workflow_step_blocks(jobs["scope"])["Select the Rust partitions for this kind of run"]
+        scope = workflow_step_blocks(jobs["scope"])["Select where this kind of run executes the Rust units"]
         self.assertIn("mode=official-image", scope)
         self.assertIn("mode=promotion", scope)
         self.assertIn('if [ "$binding_schema" = 1 ]', scope)
@@ -5234,10 +5266,10 @@ assert.equal(context.ACT_TIMER, null);
         scope_steps = workflow_step_blocks(jobs["scope"])
         self.assertIn(
             'if [ "$MEASURE_COVERAGE" != true ] && { [ "$mode" = official-image ] ||',
-            scope_steps["Select the Rust partitions for this kind of run"],
+            scope_steps["Select where this kind of run executes the Rust units"],
         )
         publish_steps = workflow_step_blocks(publish)
-        self.assertIn("if: inputs.measure_coverage != true", publish_steps["Require all official workspace Rust partitions"])
+        self.assertIn("if: inputs.measure_coverage != true", publish_steps["Require every workspace Rust unit test"])
         self.assertIn("secrets.LOCAL_REGISTRY_TOKEN", publish)
         self.assertIn("run: scripts/registry-push", publish)
         self.assertIn("PLURX_BUILD_SHA: ${{ github.sha }}", publish)

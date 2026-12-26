@@ -43,8 +43,7 @@ because it holds the job's environment.
 
 | Runner of test programs | Jobs |
 |---|---|
-| `validation.rust_units shard` | requested-lane unit shards, development checks (`compile.yml`) |
-| `validation.workspace_rust_partitions` | official Rust partitions in `ci.yml` |
+| `validation.rust_units shard` | unit shards of the requested lane, full promotions and official images; development checks (`compile.yml`) |
 | `validation.store_shard run` | replicated Store shards |
 | `validation.fanout.executor` | fan-out VMs; the text is in the container's log in S3 |
 

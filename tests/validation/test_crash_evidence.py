@@ -282,7 +282,7 @@ class CoreUnwindTests(unittest.TestCase):
 
 class CrashEvidenceWiringTests(unittest.TestCase):
     def test_each_runner_wraps_its_test_programs(self):
-        for runner in ("rust_units.py", "workspace_rust_partitions.py", "store_shard.py", "fanout/executor.py"):
+        for runner in ("rust_units.py", "store_shard.py", "fanout/executor.py"):
             text = (ROOT / "validation" / runner).read_text()
             made, done = text.index("CrashEvidence("), text.index("crashes.finish(")
             self.assertLess(made, done, runner)
@@ -295,15 +295,13 @@ class CrashEvidenceWiringTests(unittest.TestCase):
 
     def test_the_wrapped_jobs_upload_the_backtraces(self):
         for workflow, runner in (("rust-units.yml", "validation.rust_units shard"),
-                                 ("ci.yml", "validation.workspace_rust_partitions --run"),
                                  ("store-shards.yml", "validation.store_shard run")):
             text = (ROOT / ".forgejo/workflows" / workflow).read_text()
             step = text.index("Keep the native backtraces of crashed test programs")
             self.assertLess(text.index(runner), step, workflow)
             block = re.split(r"\n      - ", text[step:], maxsplit=1)[0]
             self.assertIn("if: always()", block, workflow)
-            # ci.yml's job may not use it, and needs none: only a crash, which fails the job, leaves files.
-            self.assertEqual("continue-on-error: true" in block, workflow != "ci.yml", workflow)
+            self.assertIn("continue-on-error: true", block, workflow)
             self.assertIn(f"path: {ce.DIRECTORY}/", block, workflow)
 
 
