@@ -186,6 +186,8 @@ struct BingeStatus: Decodable, Equatable {
     var waitingFor: [Int?]? = nil
     var requestedBy: BingeRequestedBy? = nil
     var approver: String? = nil
+    /// Why the owner declined, sent only to the person who asked.
+    var declinedReason: String? = nil
     var lookahead: Int? = nil
     var keepAfter: Int? = nil
     var pauseDays: Int? = nil
@@ -298,6 +300,8 @@ enum BingeCopy {
         "state.complete": "Finished · everyone has watched the last episode",
         "state.ended": "This binge has ended",
         "state.declined": "{approver} declined this binge",
+        "state.declined_unnamed": "This binge was declined",
+        "state.declined_reason": "Reason: {reason}",
         "waiting.space": "Waiting for space",
         "waiting.floor": "Waiting for space on the server",
         "waiting.approval": "Waiting for approval",
@@ -509,6 +513,9 @@ func bingeRole(_ status: BingeStatus?, _ viewer: BingeViewer) -> BingeRole {
     // A start the person withdrew, or a plan they are leaving, is pending:
     // nothing else may be offered until Curator has taken it back.
     if !(local.leaving ?? []).isEmpty || (local.starting ?? []).contains(where: { $0.leaving == true }) { return .leaving }
+    // Declined: the poller may not have cleared the membership or the accepted
+    // start yet. A start still on its way is a newer request.
+    if status.state == .declined, !(local.starting ?? []).contains(where: { $0.accepted != true }) { return .noPlan }
     if !(local.joined ?? []).isEmpty { return .member }
     if !(local.asked ?? []).isEmpty { return .asked }
     // A start that is not yet a membership: unanswered, or accepted by
@@ -568,7 +575,8 @@ func bingePersonName(_ id: Int?, people: [BingePerson]) -> String {
     id.flatMap { id in people.first { $0.id == id }?.username } ?? "Someone"
 }
 
-/// The plan's state line and waiting line for the strip and the Home rail.
+/// The plan's state line and waiting line for the strip and the Home rail. A
+/// declined plan waits for nothing; its second line is the owner's reason.
 func bingeStatusLine(_ status: BingeStatus?, people: [BingePerson] = []) -> (state: String?, waiting: String?) {
     guard let status, !status.isOff else { return (nil, nil) }
     let approver = status.approver ?? "the approver"
@@ -580,11 +588,14 @@ func bingeStatusLine(_ status: BingeStatus?, people: [BingePerson] = []) -> (sta
     case .dormant?: state = BingeCopy.text(status.open == true ? "state.open" : "state.dormant")
     case .complete?: state = BingeCopy.text("state.complete")
     case .ended?: state = BingeCopy.text("state.ended")
-    case .declined?: state = BingeCopy.text("state.declined", ["approver": approver])
+    case .declined?:
+        state = (status.approver ?? "").isEmpty ? BingeCopy.text("state.declined_unnamed") : BingeCopy.text("state.declined", ["approver": approver])
     default: state = nil
     }
     var waiting: String?
-    if status.waiting == .group {
+    if status.state == .declined {
+        if let reason = status.declinedReason, !reason.isEmpty { waiting = BingeCopy.text("state.declined_reason", ["reason": reason]) }
+    } else if status.waiting == .group {
         let who = bingeNameText(bingeNames(status, status.waitingFor ?? [], people: people))
         waiting = who.map { BingeCopy.text("waiting.group", ["names": $0]) } ?? BingeCopy.text("waiting.group_unknown")
     } else if let value = status.waiting, value != .unknown, BingeCopy.has("waiting.\(value.rawValue)") {

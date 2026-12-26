@@ -1618,6 +1618,89 @@ async fn real_source_shared_read_differential() {
 /// cannot finish in time fails every identity, promptly, and leaves no
 /// child behind.
 #[cfg(unix)]
+/// A pass stopped by this host or this run says nothing about the file, so it
+/// is a failure another attempt can follow and never the stored
+/// `unsupported` verdict, which is kept and shown as settled until the file
+/// changes.
+#[tokio::test]
+async fn a_pass_that_could_not_run_is_a_failure_not_a_verdict_on_the_file() {
+    let temp = crate::test_tempdir().expect("tempdir");
+    let file = hevc_file(None, None);
+    let videos = video_identities(&file, None, false, false);
+    let run_failed = |builds: &[IndexBuild], transient: bool| {
+        assert!(!builds.is_empty());
+        for build in builds {
+            let IndexOutcome::Failed(failure) = &build.outcome else {
+                panic!("a run condition must not be a verdict: {:?}", build.outcome);
+            };
+            assert_eq!(failure.code, IndexFailureCode::IndexProcessFailed);
+            assert_eq!(failure.transient_allowlisted, transient, "{failure:?}");
+        }
+    };
+
+    // Cancelled before the child was spawned.
+    let pass = shared_index_pass(
+        &file,
+        videos
+            .iter()
+            .map(|video| IndexOutput::new(&file, *video).expect("describable"))
+            .collect(),
+        Some("/dev/null"),
+        proof_expectation(),
+        None,
+    );
+    let cancel = tokio_util::sync::CancellationToken::new();
+    cancel.cancel();
+    let builds = build_with_args_shared(
+        &file,
+        pass,
+        None,
+        None,
+        temp.path(),
+        Duration::from_secs(1),
+        Instant::now(),
+        None,
+        Some(&cancel),
+    )
+    .await;
+    run_failed(&builds, true);
+
+    // More identities than one pass writes: the caller's limit, refused
+    // before the source is read at all.
+    let source = std::fs::File::open(temp.path()).expect("held source");
+    let too_many = vec![videos[0]; MAX_PASS_OUTPUTS + 1];
+    let builds = build_attested_pass(
+        &file,
+        &source,
+        "version",
+        &too_many,
+        temp.path(),
+        Duration::from_secs(1),
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(builds.len(), too_many.len());
+    run_failed(&builds, false);
+
+    // Whatever the reason, a run failure is never the verdict variant.
+    for (code, transient) in [
+        (IndexFailureCode::IndexSourceIo, true),
+        (IndexFailureCode::IndexProcessFailed, false),
+    ] {
+        let IndexOutcome::Failed(failure) = run_failure(code, "host condition", transient) else {
+            panic!("run_failure returned a verdict");
+        };
+        assert_eq!(
+            (failure.code, failure.transient_allowlisted),
+            (code, transient)
+        );
+        assert_ne!(failure.code.as_str(), "unsupported");
+    }
+}
+
 #[tokio::test]
 async fn a_shared_pass_that_runs_out_of_budget_fails_every_identity() {
     testfixtures::require_ffmpeg();

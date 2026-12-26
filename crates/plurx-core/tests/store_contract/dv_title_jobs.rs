@@ -46,7 +46,7 @@ fn stats() -> DvTitleStats {
         el_kind: TitleConstant::Unknown,
     }
 }
-async fn reprobe(store: &Arc<dyn Store>, file: &MediaFile) {
+pub(super) async fn reprobe(store: &Arc<dyn Store>, file: &MediaFile) {
     store
         .upsert_file(
             file.item_id,

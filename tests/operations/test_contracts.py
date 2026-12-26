@@ -652,30 +652,21 @@ assert.equal(context.ACT_TIMER, null);
 
     def test_store_verdict_handles_unused_forgejo_workflow_without_weakening_required_lane(self):
         verdict = workflow_job_blocks(".forgejo/workflows/ci.yml")["cluster_store"]
-        step = workflow_step_blocks(verdict)["Select the required Store graph"]
+        step = workflow_step_blocks(verdict)["Require the complete Store graph"]
         script = textwrap.dedent(step.split("        run: |\n", 1)[1])
-        states = ("success", "skipped", "failure", "cancelled", "", "unknown")
-        for mode in ("legacy", "shadow", "accelerated", "", "unknown"):
-            for legacy in states:
-                for shard in states:
-                    expected = (
-                        mode in ("legacy", "shadow")
-                        and legacy == "success"
-                        and shard in ("skipped", "success")
-                    ) or (
-                        mode == "accelerated"
-                        and legacy == "skipped"
-                        and shard == "success"
+        # An unused reusable workflow reports success and leaves its outputs empty.
+        for shard in ("success", "skipped", "failure", "cancelled", "", "unknown"):
+            for verified in ("true", "", "false"):
+                with self.subTest(shard=shard, verified=verified):
+                    result = subprocess.run(
+                        ["bash", "-e", "-o", "pipefail", "-c", script],
+                        env={**os.environ, "SHARD_RESULT": shard, "VERIFIED": verified,
+                             "TESTED_SHA": "a" * 40, "GITHUB_SHA": "a" * 40},
+                        capture_output=True,
+                        text=True,
                     )
-                    with self.subTest(mode=mode, legacy=legacy, shard=shard):
-                        result = subprocess.run(
-                            ["bash", "-e", "-o", "pipefail", "-c", script],
-                            env={**os.environ, "EXECUTION_MODE": mode,
-                                 "LEGACY_RESULT": legacy, "SHARD_RESULT": shard},
-                            capture_output=True,
-                            text=True,
-                        )
-                        self.assertEqual(result.returncode == 0, expected, result.stdout + result.stderr)
+                    self.assertEqual(result.returncode == 0, shard == "success" and verified == "true",
+                                     result.stdout + result.stderr)
 
     def test_ui_baseline_reserves_distinct_http_raft_and_api_ports(self):
         script = read("scripts/ui-baseline")
@@ -2130,7 +2121,7 @@ assert.equal(context.ACT_TIMER, null);
             "\n  check:", 1
         )[0]
         unit_rust = workflow.split("  check:", 1)[1].split(
-            "\n  cluster_store_legacy:", 1
+            "\n  cluster_store_shards:", 1
         )[0]
         self.assertIn("name: fast Rust gate", fast_rust)
         self.assertIn("timeout-minutes: 60", fast_rust)
@@ -3253,8 +3244,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("scripts/js-check", precommit_gate)
 
         # Five stable Rust verdicts own the PR: the fast gate plus Store,
-        # topology, WAL, and daemon. Store can internally select legacy or
-        # sharded execution without changing the required verdict name.
+        # topology, WAL, and daemon.
         gate = makefile.split(".PHONY: ci-rust-gate", 1)[1].split(".PHONY:", 1)[0]
         self.assertIn("--workspace --locked --exclude plurx-cluster-check", gate)
         # The lockfile check sits in front of Clippy on purpose. `tests/workspaces/
@@ -3268,10 +3258,6 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("run: make ci-rust-gate", workflow)
         self.assertIn("make fmt-check lint", lint)
         jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
-        self.assertIn("make cluster-store-check", jobs["cluster_store_legacy"])
-        self.assertNotIn(
-            "make cluster-harness-check", jobs["cluster_store_legacy"]
-        )
         self.assertIn("make cluster-harness-check", jobs["cluster_topology"])
         self.assertNotIn("make cluster-store-check", jobs["cluster_topology"])
         harness_commands = make_dry_run_commands("cluster-harness-check")
@@ -3607,41 +3593,7 @@ assert.equal(context.ACT_TIMER, null);
         workflow = read(".forgejo/workflows/ci.yml")
         makefile = read("Makefile")
         jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
-        store = workflow_step_blocks(jobs["cluster_store_legacy"])
         topology = workflow_step_blocks(jobs["cluster_topology"])
-
-        store_run = store["Run replicated Store contracts"]
-        self.assertEqual(workflow_step_scalar(store_run, "id"), "store_contracts")
-        self.assertEqual(workflow_step_scalar(store_run, "continue-on-error"), "true")
-        self.assertEqual(workflow_step_scalar(store_run, "run"), "|")
-        self.assertEqual(
-            workflow_step_literal(store_run, "run"),
-            [
-                "set -euo pipefail",
-                "mkdir -p target/validation",
-                'echo "command=make cluster-store-check" >> "$GITHUB_OUTPUT"',
-                "make cluster-store-check 2>&1 | tee target/validation/cluster-store.log",
-            ],
-        )
-
-        store_receipt = store["Record the Store lane result"]
-        self.assertEqual(workflow_step_scalar(store_receipt, "if"), "always()")
-        self.assertIn(
-            "LANE_RESULT: ${{ steps.store_contracts.outcome }}", store_receipt
-        )
-        self.assertIn('--result "$LANE_RESULT"', store_receipt)
-        self.assertIn('LANE_COMMAND: ${{ steps.store_contracts.outputs.command }}', store_receipt)
-        self.assertIn('--command "$LANE_COMMAND"', store_receipt)
-        store_upload = store["Retain the Store lane log and receipt"]
-        self.assertEqual(workflow_step_scalar(store_upload, "if"), "always()")
-        self.assertIn("target/validation/cluster-store.log", store_upload)
-        self.assertIn("target/validation/cluster-store-receipt.json", store_upload)
-        store_propagate = store["Propagate the Store contract result"]
-        self.assertEqual(
-            workflow_step_scalar(store_propagate, "if"),
-            "always() && steps.store_contracts.outcome != 'success'",
-        )
-        self.assertEqual(workflow_step_scalar(store_propagate, "run"), "exit 1")
 
         topology_run = topology["Run replicated topology contracts"]
         self.assertEqual(
@@ -3656,16 +3608,18 @@ assert.equal(context.ACT_TIMER, null);
             [
                 "set -euo pipefail",
                 "mkdir -p target/validation",
+                "# The harness clusters stay in this job's workspace, never the host's",
+                "# /tmp: a cancel kills the harness before it can clean up.",
                 "{",
                 '  if [ "$RUN_CLUSTER_AUTH" = true ]; then',
                 "    make hiqlite-vendor-clippy",
-                "    make cluster-harness-check",
+                "    python3 -m validation.job_scratch run -- make cluster-harness-check",
                 "  fi",
                 '  if [ "$RUN_HIQLITE_SPIKE" = true ]; then',
                 "    cargo clippy --locked --manifest-path "
                 "tests/workspaces/hiqlite-m0/Cargo.toml \\",
                 "      --tests --no-deps -- -D warnings",
-                "    make hiqlite-spike",
+                "    python3 -m validation.job_scratch run -- make hiqlite-spike",
                 "  fi",
                 "} 2>&1 | tee target/validation/cluster-topology.log",
             ],
@@ -3747,7 +3701,6 @@ assert.equal(context.ACT_TIMER, null);
         scratch = "python3 -m validation.job_scratch run -- "
         ci = workflow_job_blocks(".forgejo/workflows/ci.yml")
         store = workflow_job_blocks(".forgejo/workflows/store-shards.yml")
-        backstop = workflow_job_blocks(".forgejo/workflows/cluster-store-backstop.yml")
         for job, name, command in (
             (ci["cluster_transport_recovery_voter"], "Run 20 voter snapshot recovery cycles",
              "make cluster-transport-recovery-voter-check"),
@@ -3757,10 +3710,12 @@ assert.equal(context.ACT_TIMER, null);
              "scripts/require-test-count cargo test"),
             (store["lineage"], "Verify the full schema-lineage bridge and record its profiles",
              "scripts/require-test-count python3 -m validation.coverage_profiles capture"),
-            (backstop["cluster-store-backstop"], "Run the complete Store inventory without sharding",
-             "make cluster-store-check"),
+            (ci["cluster_topology"], "Run replicated topology contracts",
+             "make cluster-harness-check"),
+            (ci["cluster_topology"], "Run replicated topology contracts",
+             "make hiqlite-spike"),
         ):
-            with self.subTest(step=name):
+            with self.subTest(step=name, command=command):
                 step = workflow_step_blocks(job)[name]
                 lines = [line.strip() for line in workflow_step_literal(step, "run")
                          if not line.lstrip().startswith("#")]
@@ -3963,34 +3918,22 @@ assert.equal(context.ACT_TIMER, null);
         self.assertRegex(package, r"(?m)^ +\- arch: amd64\n +timeout_minutes: 90$")
         self.assertRegex(package, r"(?m)^ +\- arch: arm64\n +timeout_minutes: 150$")
         self.assertEqual(re.findall(r"(?m)^ +timeout_minutes: (\d+)$", package), ["90", "150"])
-        for name, minutes in (("preflight", 30), ("check", 240), ("cluster_store_legacy", 150), ("cluster_wal", 90)):
+        for name, minutes in (("preflight", 30), ("check", 240), ("cluster_wal", 90)):
             with self.subTest(job=name):
                 self.assertRegex(jobs[name], rf"(?m)^    timeout-minutes: {minutes}$")
-                # The serial Store suite is not a compiler lane; the full unit
-                # and WAL compilers bound Cargo concurrency on their queues.
-                if name == "cluster_store_legacy":
-                    self.assertNotIn("CARGO_BUILD_JOBS", jobs[name])
         unit = workflow_step_blocks(jobs["check"])
         self.assertEqual(workflow_step_scalar(
             unit["Run format, Clippy, unit, and SQLite contracts"], "run"), "make ci-rust-gate")
-        store = workflow_step_blocks(jobs["cluster_store_legacy"])
-        # The unretained branch still runs the complete Store suite; main's
-        # retained-unit continuation branch is pinned by its own contract.
-        self.assertIn(
-            "make cluster-store-check 2>&1 | tee target/validation/cluster-store.log",
-            "\n".join(workflow_step_literal(store["Run replicated Store contracts"], "run")),
-        )
         wal = workflow_step_blocks(jobs["cluster_wal"])
         self.assertIn("make cluster-wal-check", "\n".join(workflow_step_literal(
             wal["Run exact Hiqlite and WAL recovery regressions"], "run")))
-        self.assertIn("execution_mode != 'accelerated'", jobs["cluster_store_legacy"])
         makefile = read("Makefile")
         self.assertIn("--test store_contract -- --test-threads=1", makefile)
         self.assertIn("--features cluster-read-cost-validation,hiqlite-contract-tests", makefile)
 
     def test_official_rust_matrix_preserves_the_legacy_job_identity(self):
         jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
-        scope = workflow_step_blocks(jobs["scope"])["Resolve the fail-safe execution rollout mode"]
+        scope = workflow_step_blocks(jobs["scope"])["Select the Rust partitions for this kind of run"]
         matrices = [json.loads(value) for value in re.findall(r"rust_matrix=([^']+)", scope)]
         self.assertEqual(matrices, [
             {"partition": ["core", "store", "daemon-0", "daemon-1", "daemon-2"]},
@@ -4014,9 +3957,9 @@ assert.equal(context.ACT_TIMER, null);
     def test_full_promotion_qualification_partitions_rust_like_main(self):
         # One unpartitioned workspace job exceeds the runners' 180-minute cap.
         jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
-        scope = workflow_step_blocks(jobs["scope"])["Resolve the fail-safe execution rollout mode"]
+        scope = workflow_step_blocks(jobs["scope"])["Select the Rust partitions for this kind of run"]
         self.assertIn("WORKSPACE_RUST_EVIDENCE: ${{ inputs.workspace_rust_evidence }}", scope)
-        self.assertIn("rust_partitions: ${{ steps.execution_mode.outputs.rust_partitions }}", jobs["scope"])
+        self.assertIn("rust_partitions: ${{ steps.rust_matrix.outputs.rust_partitions }}", jobs["scope"])
         lines = textwrap.dedent(scope.split("run: |\n", 1)[1]).splitlines()
         start = next(i for i, line in enumerate(lines) if line.startswith('if [ "$MEASURE_COVERAGE" != true ]'))
         end = next(i for i in range(start, len(lines)) if lines[i] == "fi")
@@ -4029,8 +3972,7 @@ assert.equal(context.ACT_TIMER, null);
                 ("promotion", "false", "", partitioned),
                 ("promotion", "true", "", whole),
                 ("promotion", "false", '{"sha256":"x"}', whole),
-                ("legacy", "false", "", whole),
-                ("accelerated", "false", "", whole)):
+                ("source-gate", "false", "", whole)):
             with self.subTest(mode=mode, coverage=coverage, evidence=bool(evidence)):
                 with tempfile.TemporaryDirectory() as directory:
                     output = Path(directory) / "output"
@@ -4082,21 +4024,16 @@ assert.equal(context.ACT_TIMER, null);
     def test_full_store_verdict_requires_exact_shard_union_and_lineage(self):
         jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
         shard_jobs = workflow_job_blocks(".forgejo/workflows/store-shards.yml")
-        scope = workflow_step_blocks(jobs["scope"])["Resolve the fail-safe execution rollout mode"]
+        scope = workflow_step_blocks(jobs["scope"])["Select the Rust partitions for this kind of run"]
         self.assertIn("mode=official-image", scope)
         self.assertIn("mode=promotion", scope)
         self.assertIn('if [ "$binding_schema" = 1 ]', scope)
         self.assertIn('[ -z "$PREDECESSOR_RUN" ]', scope)
-        self.assertIn("official-image|promotion) echo \"store_shard_timeout=175\"", scope)
-        self.assertIn("execution_mode != 'promotion'", jobs["cluster_store_legacy"])
-        self.assertIn("execution_mode == 'promotion'", jobs["cluster_store_shards"])
-        self.assertIn("shard-timeout-minutes: ${{ fromJSON(needs.scope.outputs.store_shard_timeout) }}",
-                      jobs["cluster_store_shards"])
         call = read(".forgejo/workflows/store-shards.yml").split("  workflow_call:\n", 1)[1]
         call = call.split("  workflow_dispatch:", 1)[0]
         self.assertNotRegex(call, r"(?m)^    secrets:")
-        self.assertIn("shard-timeout-minutes:\n        type: number", call)
-        self.assertIn("timeout-minutes: ${{ inputs.shard-timeout-minutes }}", shard_jobs["shard"])
+        # Passing shards have needed 73 minutes, so 40 is not enough.
+        self.assertRegex(shard_jobs["shard"], r"(?m)^    timeout-minutes: 175$")
         self.assertIn("tested_sha: ${{ steps.validate_store_shards.outputs.tested_sha }}",
                       shard_jobs["aggregate"])
         for condition in (
@@ -4111,88 +4048,81 @@ assert.equal(context.ACT_TIMER, null);
         lineage = shard_jobs["lineage"]
         # Lineage reads nothing from the shards, so it must not wait for them.
         self.assertNotIn("needs:", lineage)
-        self.assertIn("inputs.execution-mode == 'official-image'", lineage)
+        # Every caller gets it: a mode without it would drop the only
+        # end-to-end test of the schema-lineage bridge.
+        self.assertNotRegex(lineage, r"(?m)^    if: .*inputs")
         self.assertEqual(self_hosted_label_sets(lineage), [("ci-nonvoter-store",)])
-        self.assertIn("inputs.execution-mode == 'promotion'", lineage)
         self.assertIn('RUST_MIN_STACK: "8388608"', lineage)
         self.assertIn("PLURX_EXPECT_TEST_NAMES: narrow_schema_lineage_bridge_preserves_and_refuses", lineage)
         self.assertIn("scripts/require-test-count cargo test --locked -p plurx-core", lineage)
         self.assertIn("--features cluster-read-cost-validation,hiqlite-contract-tests", lineage)
         self.assertIn("--test schema_lineage_upgrade -- --test-threads=1", lineage)
         aggregate = workflow_step_blocks(shard_jobs["aggregate"])
-        proof = aggregate["Require and record the official Store evidence"]
+        proof = aggregate["Require and record the complete Store evidence"]
         self.assertIn("LINEAGE_RESULT: ${{ needs.lineage.result }}", proof)
         self.assertIn('test "$LINEAGE_RESULT" = success', proof)
-        self.assertGreater(list(aggregate).index("Require and record the official Store evidence"),
+        self.assertNotIn("        if:", proof)
+        self.assertGreater(list(aggregate).index("Require and record the complete Store evidence"),
                            list(aggregate).index("Propagate the Store shard aggregate result"))
         publish = workflow_step_blocks(jobs["publish_main"])["Require the post-merge validation fan-out"]
         self.assertIn('[ "$CLUSTER_STORE_RESULT" != success ]', publish)
 
-        verdict = workflow_step_blocks(jobs["cluster_store"])["Select the required Store graph"]
-        self.assertIn("OFFICIAL_VERIFIED: ${{ needs.cluster_store_shards.outputs.official_verified }}", verdict)
+        verdict = workflow_step_blocks(jobs["cluster_store"])["Require the complete Store graph"]
+        self.assertIn("VERIFIED: ${{ needs.cluster_store_shards.outputs.verified }}", verdict)
+        self.assertIn("verified: ${{ steps.complete.outputs.verified }}", shard_jobs["aggregate"])
         script = "\n".join(workflow_step_literal(verdict, "run"))
         exact_sha = "a" * 40
-        for mode in ("official-image", "promotion"):
-            for legacy, shards, verified, tested_sha, accepted in (
-                ("skipped", "success", "true", exact_sha, True),
-                ("skipped", "success", "", exact_sha, False),
-                ("skipped", "success", "true", "", False),
-                ("skipped", "success", "true", "b" * 40, False),
-                ("skipped", "skipped", "true", exact_sha, False),
-                ("skipped", "failure", "true", exact_sha, False),
-                ("success", "success", "true", exact_sha, False),
-            ):
-                with self.subTest(mode=mode, legacy=legacy, shards=shards, verified=verified, tested_sha=tested_sha):
-                    result = subprocess.run(["bash", "-c", script], capture_output=True, env={
-                        **os.environ, "EXECUTION_MODE": mode, "LEGACY_RESULT": legacy,
-                        "SHARD_RESULT": shards, "OFFICIAL_VERIFIED": verified,
-                        "GITHUB_SHA": exact_sha, "TESTED_SHA": tested_sha,
-                    })
-                    self.assertEqual(result.returncode == 0, accepted)
+        for shards, verified, tested_sha, accepted in (
+            ("success", "true", exact_sha, True),
+            ("success", "", exact_sha, False),
+            ("success", "true", "", False),
+            ("success", "true", "b" * 40, False),
+            ("skipped", "true", exact_sha, False),
+            ("failure", "true", exact_sha, False),
+        ):
+            with self.subTest(shards=shards, verified=verified, tested_sha=tested_sha):
+                result = subprocess.run(["bash", "-c", script], capture_output=True, env={
+                    **os.environ, "SHARD_RESULT": shards, "VERIFIED": verified,
+                    "GITHUB_SHA": exact_sha, "TESTED_SHA": tested_sha,
+                })
+                self.assertEqual(result.returncode == 0, accepted)
 
-    def test_store_shards_are_dynamic_disjoint_and_roll_out_behind_one_verdict(self):
-        workflow = read(".forgejo/workflows/ci.yml")
+    def test_every_dispatch_runs_the_one_store_graph(self):
+        # A serial `cluster_store_legacy` job used to take every dispatch that
+        # was not a promotion or a main image. The suite outgrew its deadline,
+        # so those runs could never pass.
+        jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
+        self.assertEqual([name for name in jobs if name.startswith("cluster_store")],
+                         ["cluster_store_shards", "cluster_store"])
+        header = jobs["cluster_store_shards"]
+        condition = " ".join(header.split("    if: >-\n", 1)[1].split("    uses:", 1)[0].split())
+        self.assertEqual(condition, "needs.scope.outputs.cluster_auth == 'true' && inputs.predecessor_run == ''")
+        for path in sorted((ROOT / ".forgejo/workflows").glob("*.yml")):
+            with self.subTest(path=path.name):
+                # Nothing runs the whole inventory serially, or switches graphs.
+                self.assertNotIn("make cluster-store-check", path.read_text())
+                self.assertNotIn("CI_EXECUTION_MODE", path.read_text())
+                self.assertNotIn("inputs.execution-mode", path.read_text())
+
+    def test_store_shards_are_dynamic_disjoint_and_stand_behind_one_verdict(self):
         shards = read(".forgejo/workflows/store-shards.yml")
         jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
         shard_jobs = workflow_job_blocks(".forgejo/workflows/store-shards.yml")
-        legacy = jobs["cluster_store_legacy"]
         required = jobs["cluster_store_shards"]
-        shadow = jobs["cluster_store_shadow"]
         shard = shard_jobs["shard"]
         aggregate = shard_jobs["aggregate"]
         verdict = jobs["cluster_store"]
 
-        self.assertIn("execution_mode != 'accelerated'", legacy)
-        self.assertIn("execution_mode == 'accelerated'", required)
         self.assertIn("uses: ./.forgejo/workflows/store-shards.yml", required)
-        self.assertIn("execution_mode == 'official-image'", required)
-        self.assertIn("execution_mode != 'official-image'", legacy)
-        self.assertIn("execution-mode: ${{ needs.scope.outputs.execution_mode }}", required)
         self.assertIn("CI_REGISTRY_PULL_TOKEN: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}", required)
-        self.assertIn("execution_mode == 'shadow'", shadow)
-        self.assertIn("uses: ./.forgejo/workflows/store-shards.yml", shadow)
-        self.assertIn("execution-mode: shadow", shadow)
-        self.assertIn(
-            "continue-on-error: ${{ inputs.execution-mode == 'shadow' }}",
-            shard,
-        )
+        # A failed job fails the run; only the steps that must still retain
+        # their evidence may continue, and a later step propagates their result.
+        for name, block in shard_jobs.items():
+            self.assertNotRegex(block, r"(?m)^    continue-on-error:", name)
 
-        # The sharded path has to be provable before anyone flips the
-        # repository variable, and proving it must not cost pull-request
-        # traffic. `workflow_dispatch` runs the same jobs on demand and
-        # defaults to `shadow`, so a rehearsal is advisory unless it is asked
-        # to be otherwise. Both triggers declare `execution-mode`, so every
-        # expression reads the one resolved `inputs` value; `github.event.
-        # inputs` is dispatch-only and would be empty on every `workflow_call`.
-        call, dispatch = (
-            shards.split("  workflow_call:\n", 1)[1].split("  workflow_dispatch:\n", 1)
-        )
-        self.assertIn("      execution-mode:\n        description:", call)
-        self.assertIn("        required: true", call)
-        self.assertIn("        type: string", call)
-        self.assertIn("      execution-mode:\n        description:", dispatch)
-        self.assertIn("        default: shadow", dispatch)
-        self.assertIn("        type: choice", dispatch)
+        # A dispatch by hand runs the same jobs. `github.event.inputs` is
+        # dispatch-only and would be empty on every `workflow_call`.
+        self.assertIn("  workflow_dispatch:\n\njobs:\n", shards)
         self.assertNotIn(
             "github.event.inputs", shards.split("\njobs:\n", 1)[1]
         )
@@ -4287,23 +4217,10 @@ assert.equal(context.ACT_TIMER, null);
 
         self.assertIn("name: replicated Store contracts", verdict)
         self.assertNotIn("make cluster-store-check", verdict)
-        select = workflow_step_blocks(verdict)["Select the required Store graph"]
-        for contract in (
-            'test "$LEGACY_RESULT" = success',
-            'test "$LEGACY_RESULT" = skipped',
-            'skipped|success) ;;',
-            'test "$SHARD_RESULT" = success',
-            'echo "Store shadow evidence is intentionally outside this gate"',
-        ):
-            self.assertIn(contract, select)
         self.assertIn("needs.cluster_store_shards.result", verdict)
-        self.assertNotIn("cluster_store_shadow", verdict)
-        self.assertEqual(workflow.count("cluster_store_shadow"), 1)
         pr_gate = jobs["pr_gate"]
         self.assertIn("      - cluster_store\n", pr_gate)
-        self.assertNotIn("      - cluster_store_legacy\n", pr_gate)
         self.assertNotIn("      - cluster_store_shards\n", pr_gate)
-        self.assertNotIn("      - cluster_store_shadow\n", pr_gate)
 
         dockerfile = read("docker/Dockerfile.store-shard")
         self.assertIn("FROM rust:1.97.1-bookworm", dockerfile)
@@ -4322,33 +4239,6 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn('test "$#" -eq 1', dockerfile)
         self.assertIn("rustc -Vv > /rustc-vv.txt", dockerfile)
         self.assertIn("FROM scratch AS store-contract-binary", dockerfile)
-
-    def test_store_sharding_keeps_a_weekly_complete_unsharded_backstop(self):
-        workflow = read(".forgejo/workflows/cluster-store-backstop.yml")
-        job = workflow_job_blocks(".forgejo/workflows/cluster-store-backstop.yml")[
-            "cluster-store-backstop"
-        ]
-
-        self.assertNotIn("schedule:", workflow)
-        self.assertIn("workflow_dispatch:", workflow)
-        self.assertIn("runs-on: [ci-nonvoter-store]", job)
-        self.assertIn(
-            "uses: https://github.com/dtolnay/rust-toolchain@"
-            "4716b85f2fac3e324e64fa2810f6b5c3905760a5",
-            job,
-        )
-        self.assertIn("lane: cluster-store-backstop", job)
-        # No eligibility input any more: a self-hosted runner always gets the
-        # bounded runner-local cache, and always enforces it on the way out.
-        self.assertNotIn("persistent-eligible", job)
-        self.assertIn("uses: ./.github/actions/cargo-cache-finalize", job)
-        self.assertEqual(job.count("make cluster-store-check"), 2)
-        self.assertNotIn("validation.store_shard run", job)
-        self.assertNotIn("--exact", job)
-        self.assertIn("cluster-store-backstop-receipt.json", job)
-        self.assertIn(
-            "if: always() && steps.store_backstop.outcome != 'success'", job
-        )
 
     def test_amd_publisher_bounds_and_binds_all_four_actual_builds(self):
         publisher = workflow_job_blocks(".forgejo/workflows/publish-release.yml")["image"]
@@ -4697,10 +4587,8 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("target/validation/android-instrumentation.txt", makefile)
         self.assertIn("Android instrumentation did not report a passing suite", makefile)
 
-        # Store semantics and topology have independent caches, routing,
-        # failure logs, and exact-tree receipts.
+        # Topology keeps its own cache, failure log, and exact-tree receipt.
         jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
-        store = jobs["cluster_store_legacy"]
         topology = jobs["cluster_topology"]
         wal = workflow.split("  cluster_wal:", 1)[1].split(
             "\n  cluster_daemon:", 1
@@ -4708,10 +4596,6 @@ assert.equal(context.ACT_TIMER, null);
         daemon = workflow.split("  cluster_daemon:", 1)[1].split(
             "\n  web_layout:", 1
         )[0]
-        self.assertIn("uses: ./.github/actions/cargo-cache", store)
-        self.assertIn("lane: cluster-store-legacy", store)
-        self.assertNotIn("persistent-eligible", store)
-        self.assertIn("uses: ./.github/actions/cargo-cache-finalize", store)
         self.assertIn("uses: ./.github/actions/cargo-cache", topology)
         self.assertIn("lane: cluster-topology", topology)
         self.assertNotIn("persistent-eligible", topology)
@@ -4722,14 +4606,10 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("rustup which --toolchain 1.97.1 cargo", topology)
         self.assertIn("rustup which --toolchain 1.97.1 rustc", topology)
         self.assertNotIn("CARGO: rustup run 1.97.1 cargo", topology)
-        self.assertIn("make cluster-store-check", store)
-        self.assertNotIn("make cluster-harness-check", store)
         self.assertIn("make cluster-harness-check", topology)
         self.assertNotIn("make cluster-store-check", topology)
         self.assertIn("make hiqlite-spike", topology)
-        self.assertIn("cluster-store-receipt.json", store)
         self.assertIn("cluster-topology-receipt.json", topology)
-        self.assertIn("if: always()", store)
         self.assertIn("if: always()", topology)
         wal_run = workflow_step_blocks(wal)["Run exact Hiqlite and WAL recovery regressions"]
         self.assert_wal_run_uses_workspace_scratch(wal_run)
@@ -5354,7 +5234,7 @@ assert.equal(context.ACT_TIMER, null);
         scope_steps = workflow_step_blocks(jobs["scope"])
         self.assertIn(
             'if [ "$MEASURE_COVERAGE" != true ] && { [ "$mode" = official-image ] ||',
-            scope_steps["Resolve the fail-safe execution rollout mode"],
+            scope_steps["Select the Rust partitions for this kind of run"],
         )
         publish_steps = workflow_step_blocks(publish)
         self.assertIn("if: inputs.measure_coverage != true", publish_steps["Require all official workspace Rust partitions"])
@@ -5375,7 +5255,6 @@ assert.equal(context.ACT_TIMER, null);
 
     def test_every_actions_job_has_an_explicit_timeout(self):
         for path in (
-            ".forgejo/workflows/cluster-store-backstop.yml",
             ".forgejo/workflows/ci.yml",
             ".forgejo/workflows/effort-ci.yml",
             ".forgejo/workflows/lint.yml",
@@ -5480,7 +5359,6 @@ assert.equal(context.ACT_TIMER, null);
 
         for path in (
             ".forgejo/workflows/ci.yml",
-            ".forgejo/workflows/cluster-store-backstop.yml",
             ".forgejo/workflows/coverage.yml",
             ".forgejo/workflows/effort-ci.yml",
             ".forgejo/workflows/fix-evidence.yml",
@@ -5521,11 +5399,6 @@ assert.equal(context.ACT_TIMER, null);
                 elif path == ".forgejo/workflows/ci.yml" and name == "publish_main":
                     expected = "    runs-on: [ci-nonvoter-release-amd64]"
                 elif (
-                    path == ".forgejo/workflows/ci.yml"
-                    and name == "cluster_store_legacy"
-                ):
-                    expected = ci_store
-                elif (
                     path == ".forgejo/workflows/store-shards.yml"
                     and name == "shard"
                 ):
@@ -5533,15 +5406,6 @@ assert.equal(context.ACT_TIMER, null);
                 elif (
                     path == ".forgejo/workflows/store-shards.yml"
                     and name in {"build", "lineage"}
-                ):
-                    # Every shard selects the one label set, inline, exactly as
-                    # the legacy lane and the weekly backstop do. Reading it
-                    # from a per-shard matrix key is what let one row drift to
-                    # a label the fleet does not carry.
-                    expected = ci_store
-                elif (
-                    path == ".forgejo/workflows/cluster-store-backstop.yml"
-                    and name == "cluster-store-backstop"
                 ):
                     expected = ci_store
                 elif path == ".forgejo/workflows/ci.yml" and name in {

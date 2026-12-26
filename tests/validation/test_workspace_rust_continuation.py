@@ -334,7 +334,7 @@ test deliberately_skipped ... ignored
         )
         self.assertEqual(proof.selected_preflight_projection(current),
                          self.on_current_image(proof.selected_preflight_projection(previous)))
-        check = proof.job_body(current, 'check', 'cluster_store_legacy')
+        check = proof.check_body(current)
         self.assertIn(b'PLURX_BOUND_FFPROBE: /usr/local/lib/plurx/ffprobe', check)
         changed = check.replace(b'/usr/local/lib/plurx/ffprobe', b'/usr/bin/ffprobe')
         with self.assertRaisesRegex(receipts.ReceiptError, 'Unreviewed ordinary source-gate'):

@@ -1146,8 +1146,6 @@ def main(operation):
     run = receipts.positive(int(env['GITHUB_RUN_ID']))
     head, base = binding['head_sha'], binding['base_sha']
     if operation == 'prepare':
-        receipts.require(env.get('PLURX_CONTINUATION_STORE_MODE') == 'legacy',
-                         'This continuation requires the authenticated legacy Store command profile')
         reference, jvm, snapshot = prior_coverage(api, value, binding, pull, root, current_run=run)
         stage_android(root, expected_inventory_payload(binding, jvm, snapshot))
         selection = canonical({'head': head, 'base': base, 'run': run, 'due': reference['python_due']})

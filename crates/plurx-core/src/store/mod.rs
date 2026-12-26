@@ -354,12 +354,14 @@ mod planning_capacity;
 pub mod replicated;
 mod resource_settings_schema;
 pub use planning_capacity::{CapacityInstallation, PlanningCapacity};
+pub mod reader_turns;
 pub mod scan_request_v2;
 mod source_leases;
 #[cfg(all(test, feature = "hiqlite-store"))]
 mod source_leases_tests;
 mod storage_domain_pending;
 pub(crate) mod storage_domain_pending_api;
+mod subtitle_engine_receipts_schema;
 mod subtitle_managed_schema;
 pub mod subtitle_text_translation;
 mod subtitle_text_translation_schema;
@@ -2992,6 +2994,15 @@ pub trait SettingsStore: Send + Sync + 'static {
     /// recent save yet. It tells an idle reader whether a consistent read is
     /// owed at all; the consistent read stays the only thing that decides.
     async fn local_setting_hint(&self, key: &str) -> Result<Option<String>, StoreError>;
+    /// Every setting whose key starts with `prefix`, from one snapshot: a
+    /// family of records kept as settings, read without the whole table.
+    async fn settings_with_prefix(
+        &self,
+        prefix: &str,
+    ) -> Result<BTreeMap<String, String>, StoreError>;
+    /// Remove at most 32 named settings in one statement. Absent keys are
+    /// already removed.
+    async fn delete_settings(&self, keys: &[&str]) -> Result<(), StoreError>;
     async fn put_setting(&self, key: &str, value: &str) -> Result<(), StoreError>;
     /// Insert an immutable setting value. Returns false when the key already
     /// exists and leaves the first committed value unchanged.

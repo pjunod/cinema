@@ -67,6 +67,13 @@ expanded catalog to a pre-expand binary. M1's finding that ordinary startup
 does not reinstall the old claim trigger does not mean an old binary can
 restart against the expanded catalog.
 
+**Turns.** When a root or domain has no background reader free, analysis,
+Dolby Vision and subtitle work take turns at it by the time each has held it
+([rule and bounds](READER-TURNS-BUILD.md)). A claim refused for this counts in
+`plurx_background_claim_skipped_total{reason="turn"}`. A steady count means the
+storage is the limit: raise its reader setting only if the disk can serve
+another full-speed read.
+
 **How to read Activity.** Activity shows per-root occupancy and caps alongside
 the leases that consume them. Node occupancy is informational, not the rooted
 admission policy. A lease inside its 60 s grace still counts. One whose expiry

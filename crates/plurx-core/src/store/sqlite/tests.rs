@@ -911,8 +911,10 @@ async fn v6_rebuild_preserves_everything() {
     // v175 drops repeats of a failed forced analysis at its next run.
     // v176 keeps requests to sign in a new device from a signed-in one.
     // v177 records which of them nearby signed-in devices are offered.
+    // v178 adds the speech engine receipts beside the model receipts.
+    // v179 records turns at a full disk's readers.
     assert_eq!(
-        version, 177,
+        version, 179,
         "a new migration must be a deliberate bump, not a surprise — \
              the list is append-only and every entry is one somebody shipped"
     );

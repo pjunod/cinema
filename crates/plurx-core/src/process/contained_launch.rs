@@ -31,6 +31,7 @@ pub(crate) use finite_profile::{
     FIXED_PLANNER_INPUT_MAX_BYTES, FIXED_PLANNER_RECIPE_INPUT_MAX_BYTES,
 };
 pub(crate) use pipes::{install_native_stderr, install_native_stdout};
+pub use sandbox::{confine_writes, write_confinement_available};
 
 const MAX_ROOTS: usize = 16;
 // Ordinary two-input AVC/AAC VOD uses 88 argv entries plus the fixed

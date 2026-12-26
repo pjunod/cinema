@@ -3607,7 +3607,11 @@ async fn processed_root_reuse_rejects_expiry_scope_and_ended_exact_owner() {
 async fn encoded_vod_capacity_read_has_one_deadline_and_no_orphaned_wait() {
     let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("held admission policy");
-    let (_, encoding) = encoded_fixture(base.path()).await;
+    let (_, mut encoding) = encoded_fixture(base.path()).await;
+    // The deadline under test is production's, not the fixtures' hang guard.
+    Arc::get_mut(&mut encoding)
+        .expect("unshared encoding")
+        .hooks = Box::new(crate::vodencode::NoopEncodingHooks);
     tokio::time::pause();
     let before = tokio::time::Instant::now();
     assert!(encoding

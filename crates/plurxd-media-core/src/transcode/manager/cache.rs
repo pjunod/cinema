@@ -980,6 +980,7 @@ impl TranscodeManager {
             // A cached generation is served from its start.
             media_origin_exact: true,
             picture_lead_ms: 0,
+            muxer_picture_lead_ms: std::sync::OnceLock::new(),
             // A cache hit only ever answers a transcode request (`serve_cached`
             // is reached from the transcode path alone); the encoder label goes to
             // "cached" here, which is exactly why the method is not read off it.

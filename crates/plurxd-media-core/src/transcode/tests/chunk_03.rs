@@ -1705,17 +1705,15 @@
         let directory = crate::test_tempdir().expect("publication capacity");
         let session = test_session(directory.path().to_path_buf());
         let started = Instant::now();
-        let generation = session.progress.begin_attempt();
-        apply_progress_line(&session.progress, generation, "out_time_us=0");
-        session.progress.sample_wall_ms.store(-1_000, Relaxed);
-        session.progress.sample_out_ms.store(0, Relaxed);
-        apply_progress_line(&session.progress, generation, "out_time_us=1200000");
+        session.progress.begin_attempt();
+        // Explicit clock readings: the exact 1.2 below must not depend on how
+        // long this machine takes to reach each line.
+        let resumed_ms = 0;
+        let held_ms = resumed_ms - RECENT_SAMPLE_MAX_GAP_MS * 2;
+        session.progress.note_out_time_at(held_ms - 1_000, 0);
+        session.progress.note_out_time_at(held_ms, 1_200);
         assert_eq!(session.progress.recent_speed(), Some(1.2));
-        session
-            .progress
-            .sample_wall_ms
-            .store(-RECENT_SAMPLE_MAX_GAP_MS * 2, Relaxed);
-        apply_progress_line(&session.progress, generation, "out_time_us=2400000");
+        session.progress.note_out_time_at(resumed_ms, 2_400);
         assert_eq!(
             session.progress.recent_speed(),
             Some(1.2),

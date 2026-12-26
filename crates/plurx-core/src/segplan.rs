@@ -886,6 +886,17 @@ impl FragmentIndex {
         Ok(())
     }
 
+    /// How long after its decode time the film's first picture is shown.
+    ///
+    /// A planned segment starts at a decode time, which hls.js puts at the
+    /// segment's place in the playlist, so every picture shows this much late
+    /// there. Zero for an index that did not record it.
+    pub fn picture_lead_ms(&self) -> u32 {
+        let ticks = self.rows.first().and_then(|row| row.first_cto).unwrap_or(0);
+        let ms = ticks.max(0) as f64 * 1_000.0 / f64::from(self.timescale.max(1));
+        ms.round() as u32
+    }
+
     pub fn is_empty(&self) -> bool {
         self.rows.is_empty()
     }
@@ -2374,6 +2385,7 @@ mod tests {
         let measured = LandingTime::from_source_pts(31_781, 41, (1, 1_000), 16_000)
             .expect("measured packet clock");
         assert_eq!(index.rows[0].first_cto, Some(2_000));
+        assert_eq!(index.picture_lead_ms(), 125);
         assert_eq!(
             (index.rows[37].dts, index.rows[37].first_cto),
             (507_168, Some(3_328))
@@ -2423,6 +2435,7 @@ mod tests {
             Err(LandingError::AmbiguousPresentationTime { time: measured })
         );
         index.rows[0].first_cto = None;
+        assert_eq!(index.picture_lead_ms(), 0, "an older index names no lead");
         assert_eq!(
             match_landing_at(&index, &observed, 38, measured),
             Err(LandingError::MissingPresentationClock)

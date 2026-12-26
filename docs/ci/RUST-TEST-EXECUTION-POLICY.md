@@ -269,8 +269,8 @@ restart fixtures against whatever ffmpeg the `high-cpu` runner has;
 step with the same major or the two lanes disagree.
 
 **(b) Scheduled `ci.yml` on `main` every 4 h.** `on.schedule: cron: '0 */4
-* * *'`; a job condition on every cluster lane (`cluster_store_legacy`,
-`cluster_store_shards`, `cluster_store_shadow`, `cluster_store`,
+* * *'`; a job condition on every cluster lane (`cluster_store_shards`,
+`cluster_store`,
 `cluster_topology`, `cluster_transport_recovery_*`, `cluster_wal`,
 `cluster_daemon`, `android_device`, `apple`, `vod_web`) of
 `github.event_name != 'schedule'` so the heavy lanes stay out; the

@@ -26,7 +26,12 @@
 //! **Privacy.** A read sends `user_id` only when Curator may already
 //! associate that person with the plan: an admin; a user with an `active`
 //! local member row for that show's plan (for a read without show ids, any
-//! plan); and, from the poller only, a `requested` member whose own
+//! plan); a user whose own `binge_start` for the show Curator received,
+//! while the mirror has no open plan for the show and they have not left
+//! one there since, who is told why it was declined (the mirror can be a
+//! poll old, so this can name them on a read of a plan opened minutes ago);
+//! and,
+//! from the poller only, a `requested` member whose own
 //! `binge_join` for the plan Curator has received, reading that plan alone.
 //! Every other read is anonymous, and no read ever sends one person's id on
 //! behalf of another. Anonymous answers carry no member list, so they are
@@ -290,8 +295,9 @@ impl BingeClient {
     }
 
     /// The wire id to send for `asker`, or `None` for an anonymous read: an
-    /// admin, or an `active` member of an open plan for `show` (any plan
-    /// without one); and whether the person named is an admin.
+    /// admin, an `active` member of an open plan for `show` (any plan
+    /// without one), or someone whose start on `show` Curator already has,
+    /// while the mirror has no plan there; and whether the person named is an admin.
     async fn identity(
         &self,
         asker: Option<i64>,
@@ -329,6 +335,12 @@ impl BingeClient {
                     break;
                 }
             }
+        }
+        if let (false, Some(show)) = (named, show) {
+            named = store
+                .binge_start_answered(user_id, show.tmdb, show.imdb.as_deref())
+                .await
+                .map_err(|e| format!("reading the asker's start: {e}"))?;
         }
         if !named {
             return Ok((None, false));
@@ -417,6 +429,9 @@ pub async fn poll_once(store: &dyn Store) -> Result<PollOutcome, String> {
             tracing::warn!(target: "plurxd::integrate", plan_id = plan.plan_id, %error, "binge_status for a plan");
         }
     }
+    if let Err(error) = settle_unplanned_starts(store, &target, &issuer).await {
+        tracing::warn!(target: "plurxd::integrate", %error, "starts whose plan is already over");
+    }
     store
         .binge_invitation_expire(now())
         .await
@@ -426,6 +441,38 @@ pub async fn poll_once(store: &dyn Store) -> Result<PollOutcome, String> {
         .await
         .map_err(|e| format!("expiring starts: {e}"))?;
     Ok(PollOutcome::Polled { plans: plans.len() })
+}
+
+/// An accepted start whose show has no mirrored plan is asked about, without
+/// naming anyone: a plan opened since the mirror was read answers as open and
+/// waits for the next poll; no plan means it was declined or ended before any
+/// poll saw it, so the start is finished. Curator opens the plan before it
+/// answers the start, so an accepted start always finds it while it is open.
+async fn settle_unplanned_starts(
+    store: &dyn Store,
+    target: &(String, String),
+    issuer: &str,
+) -> Result<(), String> {
+    for start in store
+        .binge_starts_unplanned()
+        .await
+        .map_err(|e| format!("reading the starts without a plan: {e}"))?
+    {
+        let show = ShowIds {
+            tmdb: start.tmdb,
+            imdb: start.imdb,
+        };
+        let Some(answer) = read(target, issuer, Some(&show), None, false).await? else {
+            continue;
+        };
+        if answer.get("state").and_then(serde_json::Value::as_str) == Some("none") {
+            store
+                .binge_start_over(&start.start_id)
+                .await
+                .map_err(|e| format!("finishing a start: {e}"))?;
+        }
+    }
+    Ok(())
 }
 
 /// The per-show reads for one open plan: anonymous for its requester (which

@@ -236,6 +236,7 @@ fn analysis_filter_code(filter: AnalysisHistoryFilter) -> i64 {
         AnalysisHistoryFilter::Attention => 2,
         AnalysisHistoryFilter::Ready => 3,
         AnalysisHistoryFilter::Expected => 4,
+        AnalysisHistoryFilter::Counted => 5,
     }
 }
 
@@ -1523,6 +1524,7 @@ impl ClusterFragmentIndexStore for SqliteStore {
         let component = component.map(str::to_owned);
         let error_code = error_code.map(str::to_owned);
         let live = super::super::live_engine_targets_param(live_engines);
+        let stands = super::super::fragment_index_cluster::reopen_successor_stands_sql();
         let actionable =
             super::super::fragment_index_cluster::analysis_failure_actionable_sql("terminal", "?3");
         self.with_read(move |conn| {
@@ -1544,7 +1546,8 @@ impl ClusterFragmentIndexStore for SqliteStore {
                          AND successor.pipeline_version = terminal.pipeline_version
                          AND successor.video_identity = terminal.video_identity
                          AND successor.target_node_id = terminal.target_node_id
-                         AND successor.state IN ('queued','running','submitted','ready'))
+                         AND successor.state IN ('queued','running','submitted','ready')
+                         AND {stands})
                   ORDER BY terminal.updated_at_ms, terminal.request_id LIMIT ?4"
             ))?;
             let rows = statement.query_map(
@@ -1610,6 +1613,7 @@ impl ClusterFragmentIndexStore for SqliteStore {
         let live = super::super::live_engine_targets_param(live_engines);
         let actionable =
             super::super::fragment_index_cluster::analysis_failure_actionable_sql("original", "?4");
+        let coordinator = super::super::analysis_coordination::PIPELINE_PREFIX;
         let request_id = request_id.to_owned();
         let requested_generation = requested_generation.to_owned();
         self.with_conn(move |conn| {
@@ -1638,15 +1642,26 @@ impl ClusterFragmentIndexStore for SqliteStore {
                    FROM analysis_requests original
                   WHERE original.request_id = ?3
                     AND original.state IN ('failed', 'cancelled')
+                    -- A coordinator's generation is released below instead.
+                    AND original.pipeline_version NOT GLOB '{coordinator}*'
                     AND {actionable}
                  ON CONFLICT DO NOTHING"
                 ),
                 params![requested_generation, now_ms, request_id, live],
             )?;
+            let mut released = 0;
+            for sql in super::super::fragment_index_cluster::release_terminal_coordinator_sql() {
+                released = transaction.execute(&sql, params![now_ms, request_id, live])?;
+            }
+            let returned = if released == 1 {
+                &request_id
+            } else {
+                &requested_generation
+            };
             let request = transaction
                 .query_row(
                     &format!("SELECT {REQUEST_COLS} FROM analysis_requests WHERE request_id = ?1"),
-                    params![requested_generation],
+                    params![returned],
                     request_from_row,
                 )
                 .optional()?;
@@ -2154,6 +2169,8 @@ impl ClusterFragmentIndexStore for SqliteStore {
         });
         self.with_read(move |conn| {
             let canonical = super::super::fragment_index_cluster::analysis_canonical_cte("?1");
+            let counted =
+                super::super::background_jobs_observation::counted_request_failures_sql("?1");
             let sql = format!(
                 "{canonical}, matching AS (
                    SELECT * FROM classified
@@ -2161,7 +2178,8 @@ impl ClusterFragmentIndexStore for SqliteStore {
                       OR (?2 = 1 AND disposition IN ('working', 'automatic'))
                       OR (?2 = 2 AND disposition = 'attention')
                       OR (?2 = 3 AND disposition = 'ready')
-                      OR (?2 = 4 AND disposition IN ('expected', 'unsupported')))
+                      OR (?2 = 4 AND disposition IN ('expected', 'unsupported'))
+                      OR (?2 = 5 AND request_id IN ({counted})))
                       AND (?3 = '' OR LOWER(title) LIKE ?3 ESCAPE '\\'
                         OR CAST(file_id AS TEXT) LIKE ?3 ESCAPE '\\'
                         OR LOWER(row_key) LIKE ?3 ESCAPE '\\'

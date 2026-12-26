@@ -271,6 +271,10 @@ const _: () = assert!(migration_is(
     super::background_job_maintenance_indexes::SCHEMA
 ));
 const _: () = assert!(migration_is(
+    super::reader_turns::SQLITE_INTRODUCED_SCHEMA,
+    super::reader_turns::SCHEMA
+));
+const _: () = assert!(migration_is(
     JOB_RESOURCES_VERSION,
     super::source_leases::JOB_RESOURCES_MIGRATION
 ));
@@ -1635,6 +1639,11 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     super::device_sign_ins::SCHEMA,
     // v177: which of those requests nearby signed-in devices are offered.
     super::device_sign_ins::NEARBY_SCHEMA,
+    // v178: additive per-engine speech model receipts (GPU proof and the
+    // measured cold window time). The model receipt table is unchanged.
+    super::subtitle_engine_receipts_schema::SCHEMA,
+    // v179: kinds of background work take turns at a full disk's readers.
+    super::reader_turns::SCHEMA,
 ];
 
 /// Highest SQLite schema version this binary can read and migrate.
@@ -2663,6 +2672,7 @@ impl SqliteStore {
         super::dv_title_jobs_schema::verify_sqlite(conn)?;
         super::subtitle_text_translation_schema::verify_sqlite(conn)?;
         super::shared_caption_schema::verify_sqlite(conn)?;
+        super::subtitle_engine_receipts_schema::verify_sqlite(conn)?;
         super::playback_handoffs::verify_sqlite(conn)?;
         super::device_sign_ins::verify_sqlite(conn)?;
         super::access_tokens::verify_sqlite(conn)?;
@@ -2676,6 +2686,7 @@ impl SqliteStore {
         super::dv_m7_attempts::verify_sqlite(conn)?;
         super::dv_m7_outcomes::verify_sqlite(conn)?;
         super::dv_active_area::verify_sqlite(conn)?;
+        super::reader_turns::verify_sqlite(conn)?;
         if !Self::native_authority_schema_exists(conn)? {
             return Err(StoreError::Migration(
                 "missing native storage identity schema".into(),
@@ -3293,6 +3304,32 @@ impl SettingsStore for SqliteStore {
                 .query_map(params![keys], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
                 .collect::<Result<_, _>>().map_err(StoreError::from)
         }).await
+    }
+
+    async fn settings_with_prefix(
+        &self,
+        prefix: &str,
+    ) -> Result<std::collections::BTreeMap<String, String>, StoreError> {
+        let prefix = prefix.to_owned();
+        self.with_read(move |conn| {
+            conn.prepare("SELECT key, value FROM settings WHERE key >= ?1 AND key < ?1 || char(1114111) ORDER BY key")?
+                .query_map(params![prefix], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+                .collect::<Result<_, _>>().map_err(StoreError::from)
+        })
+        .await
+    }
+
+    async fn delete_settings(&self, keys: &[&str]) -> Result<(), StoreError> {
+        crate::resource_settings::validate_legacy_keys(keys.iter().copied())?;
+        let keys = super::selected_settings_json(keys)?;
+        self.with_conn(move |conn| {
+            conn.execute(
+                "DELETE FROM settings WHERE key IN (SELECT value FROM json_each(?1))",
+                params![keys],
+            )?;
+            Ok(())
+        })
+        .await
     }
 
     async fn local_setting_hint(&self, key: &str) -> Result<Option<String>, StoreError> {

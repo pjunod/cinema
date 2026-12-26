@@ -1369,6 +1369,21 @@ impl ResourceLedger {
         Ok(state.epoch)
     }
 
+    /// When the capacity sample a reservation made now would be judged by was
+    /// taken.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn capacity_evidence(&self) -> Option<std::time::Instant> {
+        self.inner.lock().ok()?.capacity_observed_at
+    }
+
+    /// Whether a sample taken at `observed_at` is now too old to reserve on.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn capacity_evidence_expired(&self, observed_at: std::time::Instant) -> bool {
+        self.inner
+            .lock()
+            .is_ok_and(|state| state.evidence_age(observed_at) > finalization_support::FRESH_FOR)
+    }
+
     /// Hold this ledger's evidence clock at `now`. A fixture's observation then
     /// ages only when the test moves the clock, never while a loaded host has
     /// the test descheduled. A runtime that refreshes real capacity must not
