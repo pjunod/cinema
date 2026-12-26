@@ -66,6 +66,7 @@ async fn finite_trial_refusal_uses_same_live_continuous_cutoff_and_refuses_missi
     ))
     .expect("real original node runtime");
     let clock = std::sync::Arc::new(crate::cluster::clock::ClusterClockGuard::new(false));
+    clock.hold_boottime_for_test();
     let original = clock
         .capture_continuous()
         .expect("actual Linux continuous clock")
@@ -103,8 +104,11 @@ async fn finite_trial_refusal_uses_same_live_continuous_cutoff_and_refuses_missi
     let paired = expiring
         .monotonic_cutoff()
         .expect("fixed scheduling cutoff");
-    std::thread::sleep(Duration::from_millis(40));
-    // Even an old scheduling timestamp cannot hide real BOOTTIME expiry.
+    expiring
+        .entry_remaining()
+        .expect("the cutoff is live until the clock moves");
+    clock.advance_held_boottime_for_test(Duration::from_millis(20));
+    // Even an old scheduling timestamp cannot hide BOOTTIME expiry.
     assert_eq!(
         refusal(Some(&expiring), paired, before),
         TrialRefusal::DeadlineBudget

@@ -214,13 +214,20 @@ mod tests {
     #[test]
     fn real_boottime_expiry_still_closes_entry() {
         let guard = Arc::new(ClusterClockGuard::new(false));
+        guard.hold_boottime_for_test();
         let deadline = guard
             .capture_continuous()
             .expect("healthy local BOOTTIME")
             .deadline_after(Duration::from_millis(50))
             .expect("live original cutoff");
         let scheduled = deadline.monotonic_cutoff().expect("scheduling instant");
+        deadline
+            .entry_remaining()
+            .expect("the cutoff is live until the clock moves");
         std::thread::sleep(Duration::from_millis(100));
+        // Holding again reads the real BOOTTIME after the sleep, so what
+        // closes the cutoff is time that really passed.
+        guard.hold_boottime_for_test();
         assert!(matches!(
             deadline.entry_remaining(),
             Err(ClockRefusal::Unknown)

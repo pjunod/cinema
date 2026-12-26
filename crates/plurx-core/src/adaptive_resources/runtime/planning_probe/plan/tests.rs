@@ -338,6 +338,7 @@ async fn expired_continuous_planning_closes_without_entry(arm_hevc_configuration
         .take_application_lease(64)
         .expect("actual original application alias");
     let clock = Arc::new(crate::cluster::clock::ClusterClockGuard::new(false));
+    clock.hold_boottime_for_test();
     let original = clock
         .capture_continuous()
         .expect("actual Linux clock")
@@ -352,7 +353,7 @@ async fn expired_continuous_planning_closes_without_entry(arm_hevc_configuration
         fixed_planning_native_profile(arm_hevc_configuration).original_root_slots
     );
     assert!(charged.peak_memory_bytes > 0);
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    clock.advance_held_boottime_for_test(Duration::from_millis(250));
     assert!(owner
         .prepare_inputs(Instant::now() + Duration::from_secs(30))
         .await
