@@ -1778,14 +1778,17 @@ async fn fetch_peer_artwork_checked(
 /// How one peer answered a request for artwork.
 enum PeerAnswer {
     Bytes(Vec<u8>),
-    /// It answered, and what it sent is not the artwork asked for.
+    /// It answered that it does not have the artwork (not found), or what
+    /// it sent is not the artwork asked for.
     Without,
-    /// No answer: the request or its body failed in transport.
+    /// No answer about the artwork: the request or its body failed in
+    /// transport, or the peer refused the request for a reason of its own
+    /// (authentication, capacity, an error: any status but not found).
     Silent,
 }
 
 /// What a race over the peers found: the artwork, or the peers (by base URL)
-/// that gave no answer at all, including those the race deadline cut off. A
+/// that gave no answer about it, including those the race deadline cut off. A
 /// peer that answered without the artwork is not among them.
 #[derive(Debug, Default)]
 struct PeerArtwork {
@@ -1828,13 +1831,20 @@ async fn fetch_peer_artwork_answers(
                 .send()
                 .await
             {
-                Ok(response) if response.status().is_success() => response,
-                Ok(_) => return (peer, PeerAnswer::Without),
+                Ok(response) => response,
                 Err(error) => {
                     tracing::debug!(peer, %error, "artwork peer request failed");
                     return (peer, PeerAnswer::Silent);
                 }
             };
+            let answered = response.status();
+            if answered == reqwest::StatusCode::NOT_FOUND {
+                return (peer, PeerAnswer::Without);
+            }
+            if !answered.is_success() {
+                tracing::debug!(peer, %answered, "artwork peer refused the request");
+                return (peer, PeerAnswer::Silent);
+            }
             if response
                 .content_length()
                 .is_some_and(|length| length > MAX_ARTWORK_BYTES)

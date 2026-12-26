@@ -126,6 +126,14 @@ async fn remember(state: &AppState, key: &str, location: Option<ArtworkLocation>
     );
 }
 async fn local_location(state: &AppState, key: &str) -> Option<ArtworkLocation> {
+    read_local_location(state, key).await.ok().flatten()
+}
+/// This node's location row for `key`. An error is a store read that failed,
+/// which says nothing about whether the node holds the artwork.
+async fn read_local_location(
+    state: &AppState,
+    key: &str,
+) -> Result<Option<ArtworkLocation>, StoreError> {
     if let Some(entry) = state.artwork_fetch.variants.lock().await.get(key).cloned() {
         let ttl = if entry.location.is_some() {
             VERIFIED_ARTWORK_TTL
@@ -133,18 +141,42 @@ async fn local_location(state: &AppState, key: &str) -> Option<ArtworkLocation> 
             Duration::from_secs(5)
         };
         if entry.observed.elapsed() < ttl {
-            return entry.location;
+            return Ok(entry.location);
         }
     }
     let location = state
         .store
         .artwork_locations(key, now_ms())
-        .await
-        .ok()?
+        .await?
         .into_iter()
         .find(|location| location.node_id == state.node_id);
     remember(state, key, location.clone()).await;
-    location
+    Ok(location)
+}
+/// This node's location row claims bytes the node could not produce, so the
+/// row is in doubt. Verification owns the truth of a location row
+/// ([`verify_location`]): it reads the bytes again, and when they are not
+/// the row's it retires the row and plans the repair (a copy from another
+/// holder, else a rebuild by the original derivative). This asks for that
+/// verification now rather than at the row's turn in the periodic rota, at
+/// most once an hour for one generation of the row.
+async fn question_location(state: &AppState, location: &ArtworkLocation) {
+    let generation = format!(
+        "{}:{}:unservable",
+        location.blob_sha256, location.built_at_ms
+    );
+    match crate::artifact_integrity::enqueue_artifact(
+        &state.store,
+        &state.node_id,
+        format!("artwork:{}", location.artifact_key),
+        &generation,
+        now_ms(),
+    )
+    .await
+    {
+        Ok(()) => state.artwork_fetch.wake.notify_one(),
+        Err(error) => tracing::warn!(%error, "artwork verification admission failed"),
+    }
 }
 async fn serve_location(
     state: &AppState,
@@ -232,12 +264,24 @@ pub(super) async fn serve_peer_variant(
     {
         return Err(ApiError::BadRequest("invalid artwork variant key".into()));
     }
-    let location = local_location(state, key)
+    // Not found is this node's answer that it does not hold the artwork, and
+    // the asking hydration takes it as one. A store read that failed is not
+    // that answer.
+    let location = read_local_location(state, key)
         .await
+        .map_err(|error| {
+            tracing::warn!(%error, "artwork location unavailable for a peer");
+            ApiError::ServiceUnavailable("artwork locations are unavailable".into())
+        })?
         .ok_or(ApiError::NotFound("artwork variant"))?;
-    serve_location(state, &location, headers)
-        .await?
-        .ok_or(ApiError::NotFound("artwork variant"))
+    match serve_location(state, &location, headers).await? {
+        Some(response) => Ok(response),
+        None => {
+            // The row a peer trusted is false as far as this read can tell.
+            question_location(state, &location).await;
+            Err(ApiError::NotFound("artwork variant"))
+        }
+    }
 }
 
 /// The peers that were asked for a copy none of them supplied, and those
@@ -248,48 +292,71 @@ struct PeersAsked {
     silent: Vec<String>,
 }
 
-/// Copy `location`'s bytes from a peer into the local cache. `Err(Some(_))`
-/// when the peers were asked and none supplied it; `Err(None)` when they were
-/// not asked or the copy failed here.
+/// Why a copy from a peer left nothing in the local cache.
+#[derive(Debug)]
+enum CopyMiss {
+    /// The peers were asked and none supplied it.
+    Asked(PeersAsked),
+    /// No peer was asked: a transfer permit, the HTTP client, the request's
+    /// signature or the peer directory was not to be had, or the worker was
+    /// stopped first.
+    NotAsked,
+    /// A peer supplied the bytes and they could not be written here.
+    Output,
+}
+
+/// Copy `location`'s bytes from a peer into the local cache.
 async fn copy_from_peer(
     state: &AppState,
     location: &ArtworkLocation,
     cancel: &CancellationToken,
-) -> Result<(), Option<PeersAsked>> {
-    let _peer = state.artwork_fetch.peer_permit().ok_or(None)?;
+) -> Result<(), CopyMiss> {
+    let _peer = state
+        .artwork_fetch
+        .peer_permit()
+        .ok_or(CopyMiss::NotAsked)?;
     let _bytes = state
         .artwork_fetch
         .local_permit(MAX_ARTWORK_BYTES)
         .await
-        .ok_or(None)?;
-    let client = state.artwork_fetch.client().ok_or(None)?;
+        .ok_or(CopyMiss::NotAsked)?;
+    let client = state.artwork_fetch.client().ok_or(CopyMiss::NotAsked)?;
     let name = format!("variant-{}", location.artifact_key);
-    let auth = state.cluster.artwork().sign(&name).map_err(|_| None)?;
-    let peers = state.cluster.artwork().peers().await.map_err(|_| None)?;
+    let auth = state
+        .cluster
+        .artwork()
+        .sign(&name)
+        .map_err(|_| CopyMiss::NotAsked)?;
+    let peers = state
+        .cluster
+        .artwork()
+        .peers()
+        .await
+        .map_err(|_| CopyMiss::NotAsked)?;
     let bases = peers
         .iter()
         .filter_map(|peer| peer.http_base.clone())
         .collect::<Vec<_>>();
     let found = tokio::select! {
-        () = cancel.cancelled() => return Err(None),
+        () = cancel.cancelled() => return Err(CopyMiss::NotAsked),
         found = fetch_peer_artwork_answers(&client, &bases, &name, &auth, Some((&location.blob_sha256, location.bytes))) => found,
     };
     if cancel.is_cancelled() {
-        return Err(None);
+        return Err(CopyMiss::NotAsked);
     }
     let Some(bytes) = found.bytes else {
-        return Err(Some(PeersAsked {
+        return Err(CopyMiss::Asked(PeersAsked {
             peers,
             silent: found.silent,
         }));
     };
     let directory = ensure_derived_dir(&state.artwork_dir)
         .await
-        .map_err(|_| None)?;
-    let local_name = location_filename(location).ok_or(None)?;
+        .map_err(|_| CopyMiss::Output)?;
+    let local_name = location_filename(location).ok_or(CopyMiss::Output)?;
     plurx_core::fs_secure::atomic_write_child(&directory, &local_name, &bytes)
         .await
-        .map_err(|_| None)?;
+        .map_err(|_| CopyMiss::Output)?;
     state.artwork_fetch.forget(&local_name).await;
     Ok(())
 }
@@ -321,14 +388,47 @@ fn unreachable_holder<'a>(
 /// The uncharged yield code of a hydration whose holder could not be asked.
 const HOLDER_UNREACHABLE: &str = "artwork_holder_unreachable";
 
+/// The uncharged yield code of a hydration that asked no holder, because the
+/// copy could not start on this node.
+const COPY_DEFERRED: &str = "artwork_copy_deferred";
+
+/// The stop code of a hydration left with no node to copy from.
+const NOT_HELD: &str = "artwork_not_held";
+
 /// Why a preparation published nothing.
 #[derive(Debug)]
 enum PrepareError {
     /// The node that holds the bytes could not be asked
     /// ([`unreachable_holder`]).
     HolderUnreachable(String),
+    /// No holder was asked: the copy could not start here
+    /// ([`CopyMiss::NotAsked`]), or the cluster roster that says which
+    /// holders are still members could not be read.
+    CopyDeferred,
+    /// No other node advertises the artwork, so a hydration has nothing to
+    /// copy and no manifest to copy it by.
+    NotHeld,
+    /// A read or write of the store failed.
+    Store(String),
+    /// The local artwork cache could not be written or read back.
+    Cache(String),
     /// A verdict on the work itself.
     Failed(String),
+}
+
+impl PrepareError {
+    fn store(error: StoreError) -> Self {
+        Self::Store(error.to_string())
+    }
+
+    /// The uncharged code this outcome hands the job back under, if any.
+    fn hand_back_code(&self) -> Option<&'static str> {
+        match self {
+            Self::HolderUnreachable(_) => Some(HOLDER_UNREACHABLE),
+            Self::CopyDeferred => Some(COPY_DEFERRED),
+            _ => None,
+        }
+    }
 }
 
 impl From<String> for PrepareError {
@@ -349,7 +449,9 @@ impl std::fmt::Display for PrepareError {
             Self::HolderUnreachable(holder) => {
                 write!(f, "artwork holder {holder} is unreachable")
             }
-            Self::Failed(reason) => f.write_str(reason),
+            Self::CopyDeferred => f.write_str("no artwork holder could be asked"),
+            Self::NotHeld => f.write_str("no node holds the artwork"),
+            Self::Store(reason) | Self::Cache(reason) | Self::Failed(reason) => f.write_str(reason),
         }
     }
 }
@@ -377,43 +479,62 @@ fn consecutive_hand_backs(
         .count() as i64
 }
 
-/// How an attempt of job `id` that published nothing settles. An interrupted
-/// worker and an unreachable holder hand the job back uncharged. The wait for
-/// a holder grows with `hand_backs`, the consecutive hand-backs for it so far
-/// ([`consecutive_hand_backs`]), and the job's `checkpoint` gains the holder's
-/// id. Anything else is a charged failure of the work, backed off by the
-/// `failed` attempts so far.
+/// How an attempt of job `id` that published nothing settles.
+///
+/// - An interrupted worker hands the job back uncharged.
+/// - So does a holder that could not be asked, and a copy that could not
+///   start here: neither says anything about the artwork. The wait grows
+///   with `hand_backs`, the consecutive hand-backs for that reason so far
+///   ([`consecutive_hand_backs`]). For an unreachable holder the job's
+///   `checkpoint` gains the holder's id.
+/// - A hydration with no node left to copy from is stopped (the job ends
+///   cancelled): there is nothing to run again.
+/// - Anything else is a charged failure, backed off by the `failed` attempts
+///   so far, under the code of what failed: the store, the local artwork
+///   cache, or the work itself (`artwork_unavailable`).
 fn unpublished_settlement(
     result: &Result<bool, PrepareError>,
     interrupted: bool,
     (id, failed, hand_backs, checkpoint): (&str, i64, i64, Option<&serde_json::Value>),
     now_ms: i64,
 ) -> JobSettlement {
+    let charged = |error_code: &str| JobSettlement::Retry {
+        error_code: error_code.into(),
+        not_before_ms: now_ms.saturating_add(crate::background_jobs::retry_delay_ms(id, failed)),
+    };
+    let handed_back = now_ms.saturating_add(crate::background_jobs::retry_delay_ms(id, hand_backs));
     if interrupted {
-        JobSettlement::Yield {
+        return JobSettlement::Yield {
             error_code: Some("worker_interrupted".into()),
             not_before_ms: now_ms.saturating_add(5000),
             checkpoint: None,
-        }
-    } else if let Err(PrepareError::HolderUnreachable(holder)) = result {
-        // The checkpoint replaces the job's, so what it held is kept.
-        let mut waiting = match checkpoint {
-            Some(serde_json::Value::Object(kept)) => kept.clone(),
-            _ => serde_json::Map::new(),
         };
-        waiting.insert(WAITING_FOR_NODE.into(), holder.as_str().into());
-        JobSettlement::Yield {
-            error_code: Some(HOLDER_UNREACHABLE.into()),
-            not_before_ms: now_ms
-                .saturating_add(crate::background_jobs::retry_delay_ms(id, hand_backs)),
-            checkpoint: Some(waiting.into()),
+    }
+    match result {
+        Err(PrepareError::HolderUnreachable(holder)) => {
+            // The checkpoint replaces the job's, so what it held is kept.
+            let mut waiting = match checkpoint {
+                Some(serde_json::Value::Object(kept)) => kept.clone(),
+                _ => serde_json::Map::new(),
+            };
+            waiting.insert(WAITING_FOR_NODE.into(), holder.as_str().into());
+            JobSettlement::Yield {
+                error_code: Some(HOLDER_UNREACHABLE.into()),
+                not_before_ms: handed_back,
+                checkpoint: Some(waiting.into()),
+            }
         }
-    } else {
-        JobSettlement::Retry {
-            error_code: "artwork_unavailable".into(),
-            not_before_ms: now_ms
-                .saturating_add(crate::background_jobs::retry_delay_ms(id, failed)),
-        }
+        Err(PrepareError::CopyDeferred) => JobSettlement::Yield {
+            error_code: Some(COPY_DEFERRED.into()),
+            not_before_ms: handed_back,
+            checkpoint: None,
+        },
+        Err(PrepareError::NotHeld) => JobSettlement::Stop {
+            error_code: NOT_HELD.into(),
+        },
+        Err(PrepareError::Store(_)) => charged("store_unavailable"),
+        Err(PrepareError::Cache(_)) => charged("cache_unavailable"),
+        Err(PrepareError::Failed(_)) | Ok(_) => charged("artwork_unavailable"),
     }
 }
 
@@ -444,13 +565,13 @@ async fn prepare(
         .store
         .artwork_locations(&key, now_ms())
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(PrepareError::store)?;
     let canonical = if locations.is_empty() {
         state
             .store
             .artwork_variant(&key)
             .await
-            .map_err(|e| e.to_string())?
+            .map_err(PrepareError::store)?
     } else {
         None
     };
@@ -459,22 +580,24 @@ async fn prepare(
         .find(|location| location.node_id == state.node_id)
         .or_else(|| locations.first())
         .or(canonical.as_ref());
+    // A hydration has no manifest of its own: it copies what a location row
+    // advertises. With no row, of any age, there is nothing to copy.
     let spec = supplied
         .clone()
         .or_else(|| original.map(|location| location.spec.clone()))
-        .ok_or("artwork manifest unavailable")?;
+        .ok_or(PrepareError::NotHeld)?;
     let name = filename(&spec).ok_or("unsupported artwork variant")?;
     let directory = ensure_derived_dir(&state.artwork_dir)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| PrepareError::Cache(e.to_string()))?;
     let _flight = state
         .artwork_fetch
         .filename(&format!("variant:{key}"))
         .await;
     let mut verified = None;
     let mut generated = false;
-    // The peers a copy was asked of when none of them supplied it.
-    let mut asked = None;
+    // Why a copy from a peer was missed, when one was tried.
+    let mut missed = None;
     let staging = format!(
         ".work-{}-{}.{}",
         job.id,
@@ -515,7 +638,7 @@ async fn prepare(
                         }
                     }
                 }
-                Err(missed) => asked = missed,
+                Err(miss) => missed = Some(miss),
             }
         }
     }
@@ -523,20 +646,51 @@ async fn prepare(
         // Delivery never starts a second encoder. Only the one canonical
         // derivative job may rebuild an output whose holders are unavailable.
         if supplied.is_none() {
-            // A holder that is down says nothing about the artwork: the job
-            // waits for it uncharged. Only holders that answered without the
-            // bytes, or that left the cluster, make this a failure.
-            if let Some(asked) = &asked {
-                let holders = locations
-                    .iter()
-                    .map(|location| location.node_id.as_str())
-                    .filter(|holder| *holder != state.node_id)
-                    .collect::<Vec<_>>();
-                if let Ok(roster) = state.cluster.membership_status().await {
-                    if let Some(holder) = unreachable_holder(&holders, &roster.nodes, asked) {
-                        return Err(PrepareError::HolderUnreachable(holder.to_owned()));
-                    }
+            // The bytes arrived and are not in the cache: this node's fault.
+            match missed {
+                Some(CopyMiss::Output) => {
+                    return Err(PrepareError::Cache(
+                        "copied artwork could not be written".into(),
+                    ))
                 }
+                None => {
+                    return Err(PrepareError::Cache(
+                        "copied artwork could not be read back".into(),
+                    ))
+                }
+                Some(CopyMiss::Asked(_) | CopyMiss::NotAsked) => {}
+            }
+            // This node's own row advertised bytes it does not have.
+            if let Some(own) = locations
+                .iter()
+                .find(|location| location.node_id == state.node_id)
+            {
+                question_location(state, own).await;
+            }
+            let holders = locations
+                .iter()
+                .map(|location| location.node_id.as_str())
+                .filter(|holder| *holder != state.node_id)
+                .collect::<Vec<_>>();
+            if holders.is_empty() {
+                return Err(PrepareError::NotHeld);
+            }
+            let Some(CopyMiss::Asked(asked)) = missed else {
+                return Err(PrepareError::CopyDeferred);
+            };
+            // A holder that could not be asked says nothing about the
+            // artwork: the job waits for it uncharged. Only holders that
+            // answered that they do not have it, or that left the cluster,
+            // make this a failure. A holder that answers so has its own row
+            // verified (`serve_peer_variant`), which retires the row when it
+            // is false, so the next attempt does not trust it again.
+            let roster = state
+                .cluster
+                .membership_status()
+                .await
+                .map_err(|_| PrepareError::CopyDeferred)?;
+            if let Some(holder) = unreachable_holder(&holders, &roster.nodes, &asked) {
+                return Err(PrepareError::HolderUnreachable(holder.to_owned()));
             }
             return Err("artwork holders unavailable".into());
         }
@@ -611,7 +765,7 @@ async fn prepare(
     if generated {
         plurx_core::fs_secure::atomic_write_child(&directory, &ready_name, &bytes.bytes)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| PrepareError::Cache(e.to_string()))?;
         state.artwork_fetch.forget(&ready_name).await;
         remove_derivative_temporary(&directory.join(&staging)).await;
     }
@@ -621,7 +775,7 @@ async fn prepare(
     if !fence
         .publish_artwork(location.clone())
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(PrepareError::store)?
     {
         return Ok(false);
     }
@@ -936,17 +1090,19 @@ async fn pass(
             }
             // `yield_count` counts only attempts the store has compacted away,
             // so the hand-backs so far are read from the attempts themselves.
-            let hand_backs = match (&result, interrupted) {
-                (Err(PrepareError::HolderUnreachable(_)), false) => {
-                    match state.store.job_attempts(&job.id).await {
-                        Ok(attempts) => consecutive_hand_backs(&attempts, HOLDER_UNREACHABLE),
-                        Err(error) => {
-                            tracing::warn!(job = job.id, %error, "artwork attempts unavailable");
-                            0
-                        }
+            let hand_back = match (&result, interrupted) {
+                (Err(error), false) => error.hand_back_code(),
+                _ => None,
+            };
+            let hand_backs = match hand_back {
+                Some(code) => match state.store.job_attempts(&job.id).await {
+                    Ok(attempts) => consecutive_hand_backs(&attempts, code),
+                    Err(error) => {
+                        tracing::warn!(job = job.id, %error, "artwork attempts unavailable");
+                        0
                     }
-                }
-                _ => 0,
+                },
+                None => 0,
             };
             let settlement = unpublished_settlement(
                 &result,
@@ -1138,14 +1294,19 @@ mod tests {
         }
 
         let job = ("job", 0, 0, None);
-        for verdict in [
-            Err("artwork manifest unavailable".into()),
-            Err("invalid artwork output".into()),
-            Ok(false),
+        for (verdict, code) in [
+            (
+                Err("artwork holders unavailable".into()),
+                "artwork_unavailable",
+            ),
+            (Err("invalid artwork output".into()), "artwork_unavailable"),
+            (Ok(false), "artwork_unavailable"),
+            (Err(PrepareError::Store("busy".into())), "store_unavailable"),
+            (Err(PrepareError::Cache("full".into())), "cache_unavailable"),
         ] {
             let charged = unpublished_settlement(&verdict, false, job, 1_000);
             assert!(
-                matches!(&charged, JobSettlement::Retry { error_code, .. } if error_code == "artwork_unavailable"),
+                matches!(&charged, JobSettlement::Retry { error_code, .. } if error_code == code),
                 "{verdict:?}: {charged:?}"
             );
         }
@@ -1153,6 +1314,237 @@ mod tests {
         assert!(
             matches!(&interrupted, JobSettlement::Yield { error_code: Some(code), .. } if code == "worker_interrupted"),
             "{interrupted:?}"
+        );
+    }
+
+    /// A hydration that asked no holder is handed back uncharged under its
+    /// own code, with the hand-back wait and the job's checkpoint untouched.
+    /// One with no node left to copy from is stopped, not failed.
+    #[test]
+    fn a_copy_that_asked_nobody_is_handed_back_and_one_with_no_holder_is_stopped() {
+        let deferred = Err(PrepareError::CopyDeferred);
+        let mut waits = Vec::new();
+        for hand_backs in 0..4 {
+            let JobSettlement::Yield {
+                error_code,
+                not_before_ms,
+                checkpoint,
+            } = unpublished_settlement(&deferred, false, ("job", 3, hand_backs, None), 1_000)
+            else {
+                panic!("a copy that asked nobody is handed back uncharged");
+            };
+            assert_eq!(error_code.as_deref(), Some("artwork_copy_deferred"));
+            assert_eq!(checkpoint, None);
+            waits.push((not_before_ms - 1_000) / 1_000);
+        }
+        for (wait, floor) in waits.iter().zip([5, 30, 120, 600]) {
+            assert!(
+                (floor..floor + floor / 5 + 1).contains(wait),
+                "{waits:?}: {wait} s is not the {floor} s step"
+            );
+        }
+        assert_eq!(
+            PrepareError::CopyDeferred.hand_back_code(),
+            Some("artwork_copy_deferred")
+        );
+        assert_eq!(
+            PrepareError::HolderUnreachable("holder".into()).hand_back_code(),
+            Some(HOLDER_UNREACHABLE)
+        );
+        assert_eq!(PrepareError::NotHeld.hand_back_code(), None);
+
+        let stopped = unpublished_settlement(
+            &Err(PrepareError::NotHeld),
+            false,
+            ("job", 0, 0, None),
+            1_000,
+        );
+        assert!(
+            matches!(&stopped, JobSettlement::Stop { error_code } if error_code == "artwork_not_held"),
+            "{stopped:?}"
+        );
+    }
+
+    /// Only "not found" is a peer's answer that it does not have the
+    /// artwork. A peer that refuses the request for another reason (here
+    /// authentication and capacity) has said nothing about it, and is
+    /// reported with the peers that gave no answer.
+    #[tokio::test]
+    async fn only_not_found_is_a_peer_answering_without_the_artwork() {
+        use axum::http::{StatusCode, Uri};
+        // One listener stands for three peers, told apart by their base path.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let address = listener.local_addr().expect("address");
+        let app = axum::Router::new().fallback(|uri: Uri| async move {
+            match uri.path().split('/').nth(1) {
+                Some("without") => StatusCode::NOT_FOUND,
+                Some("unauthorized") => StatusCode::UNAUTHORIZED,
+                _ => StatusCode::SERVICE_UNAVAILABLE,
+            }
+        });
+        let client = reqwest::Client::new();
+        let auth = plurx_core::cluster::membership_types::ArtworkPeerAuth {
+            node_id: "node".into(),
+            timestamp_ms: 0,
+            signature: String::new(),
+        };
+        let peers =
+            ["without", "unauthorized", "busy"].map(|peer| format!("http://{address}/{peer}"));
+        let mut found = tokio::select! {
+            served = axum::serve(listener, app) => panic!("the peers stopped: {served:?}"),
+            found = fetch_peer_artwork_answers(&client, &peers, "variant-x", &auth, None) => found,
+        };
+        assert!(found.bytes.is_none());
+        found.silent.sort();
+        let mut unasked = peers[1..].to_vec();
+        unasked.sort();
+        assert_eq!(found.silent, unasked);
+    }
+
+    /// The whole loop that grew Needs attention: a holder's location row
+    /// outlives its bytes, the hot-copy producer trusts the row and makes a
+    /// hydration, the holder answers that it does not have the bytes, the
+    /// hydration fails, and the producer makes it again. The holder's answer
+    /// now has its own row verified, which retires it; the producer then has
+    /// no holder to trust, and a hydration already made is stopped, not
+    /// failed.
+    #[tokio::test]
+    async fn a_holder_without_its_bytes_retires_its_row_and_the_hydration_is_not_made_again() {
+        let state = super::super::tests::derivative_state();
+        let source = "stale.png";
+        super::super::tests::write_test_image(
+            &state.artwork_dir.join(source),
+            "color=c=red:s=640x360",
+            &["-frames:v", "1"],
+        );
+        let bytes = tokio::fs::read(state.artwork_dir.join(source))
+            .await
+            .expect("source");
+        let spec = spec(Sha256::digest(&bytes).into(), ArtworkSize::W300, source)
+            .await
+            .expect("spec");
+        let key = spec.artifact_key();
+        // A viewer's request has the variant derived and advertised here.
+        drop(
+            serve_derivative(&state, source, &HeaderMap::new(), ArtworkSize::W300)
+                .await
+                .expect("fallback"),
+        );
+        assert!(run_one(&state).await.expect("derivative"));
+        let location = state
+            .store
+            .artwork_locations(&key, now_ms())
+            .await
+            .expect("locations")
+            .remove(0);
+        let hot = |state: &AppState| {
+            let (store, artifact) = (Arc::clone(&state.store), format!("artwork:{key}"));
+            async move {
+                store
+                    .hot_artifacts(now_ms())
+                    .await
+                    .expect("hot artifacts")
+                    .into_iter()
+                    .find(|hot| hot.artifact_key == artifact)
+            }
+        };
+        assert_eq!(
+            hot(&state).await.map(|hot| hot.holders),
+            Some(vec![state.node_id.clone()]),
+            "the producer trusts the row"
+        );
+
+        // The bytes go; the row stays, and a peer's hydration asks for them.
+        let ready = state
+            .artwork_dir
+            .join(DERIVED_DIR)
+            .join(location_filename(&location).expect("name"));
+        tokio::fs::remove_file(&ready)
+            .await
+            .expect("lose the bytes");
+        state
+            .artwork_fetch
+            .forget(&location_filename(&location).expect("name"))
+            .await;
+        let answer = serve_peer_variant(&state, &key, &HeaderMap::new()).await;
+        assert!(
+            matches!(answer, Err(ApiError::NotFound(_))),
+            "the holder says it does not have it"
+        );
+        assert!(run_one(&state).await.expect("verification"));
+        assert!(
+            state
+                .store
+                .artwork_locations(&key, now_ms())
+                .await
+                .expect("locations")
+                .is_empty(),
+            "the false row is retired"
+        );
+        assert!(
+            hot(&state).await.is_none(),
+            "the producer has no holder to trust, so it makes no hydration"
+        );
+
+        // A hydration the producer made while the row stood ends cancelled.
+        let (payload, digest) = plurx_core::store::background_jobs::hydration_identity(
+            &format!("artwork:{key}"),
+            &state.node_id,
+        )
+        .expect("identity");
+        let now = now_ms();
+        let id = uuid::Uuid::new_v4().to_string();
+        let accepted = state
+            .store
+            .enqueue_job(plurx_core::store::background_jobs::EnqueueJob {
+                id: id.clone(),
+                payload,
+                dedupe_key: format!("hydrate:{digest}"),
+                priority: 0,
+                not_before_ms: now,
+                now_ms: now,
+                request: plurx_core::store::background_jobs::JobRequest {
+                    scope: "automatic:hot-copy".into(),
+                    request_id: "a".repeat(64),
+                    request_digest: "b".repeat(64),
+                    consumer_kind: "hot_copy".into(),
+                    consumer_ref: format!("artwork:{key}"),
+                    target_node_id: Some(state.node_id.clone()),
+                    deadline_ms: Some(now + 1_200_000),
+                    retain_identity: false,
+                },
+            })
+            .await
+            .expect("enqueue");
+        assert!(
+            matches!(
+                accepted,
+                plurx_core::store::background_jobs::EnqueueOutcome::Accepted { .. }
+            ),
+            "{accepted:?}"
+        );
+        // Nothing was published, so the pass reports no progress.
+        assert!(!run_one(&state).await.expect("hydration"));
+        let job = state
+            .store
+            .background_job(&id)
+            .await
+            .expect("job")
+            .expect("the hydration");
+        assert_eq!(
+            (
+                job.state,
+                job.last_error_code.as_deref(),
+                job.failed_attempts
+            ),
+            (
+                plurx_core::store::background_jobs::JobState::Cancelled,
+                Some("artwork_not_held"),
+                0
+            ),
+            "stopped with nothing to copy, not failed"
         );
     }
 
