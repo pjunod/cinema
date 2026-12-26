@@ -4303,25 +4303,39 @@ pub async fn has_hevc_main10_vaapi_decode() -> bool {
         .await
 }
 
+/// The shipped clip as a held file the decoder inherits. On Linux, the only
+/// platform with VA-API, it lives in memory: the shipped unit's system
+/// temporary directory is read-only, and a 16 KiB clip needs no directory.
+async fn hevc_main10_probe_clip() -> std::io::Result<std::fs::File> {
+    use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+    let mut clip = plurx_core::fs_secure::anonymous_memory_file()?;
+    clip.write_all(HEVC_MAIN10_PROBE_CLIP).await?;
+    // `write_all` returns before the write lands; `flush` reports its failure.
+    clip.flush().await?;
+    clip.rewind().await?;
+    Ok(clip.into_std().await)
+}
+
 async fn probe_hevc_main10_vaapi_decode() -> bool {
     let device = plurx_core::transcode::vaapi_device();
     if !std::path::Path::new(&device).exists() {
         return false;
     }
-    let Ok(scratch) = tempfile::tempdir() else {
-        return false;
+    let clip = match hevc_main10_probe_clip().await {
+        Ok(clip) => clip,
+        Err(error) => {
+            tracing::warn!(%error, "the HEVC Main10 VA-API decode probe has no clip");
+            return false;
+        }
     };
-    let clip = scratch.path().join("main10.mkv");
-    if tokio::fs::write(&clip, HEVC_MAIN10_PROBE_CLIP)
-        .await
-        .is_err()
-    {
-        return false;
-    }
     let mut decode = tokio::process::Command::new(ffmpeg_bin());
     decode
-        .args(hevc_main10_decode_probe_args(&device, &clip))
+        .args(hevc_main10_decode_probe_args(
+            &device,
+            std::path::Path::new("/dev/fd/3"),
+        ))
         .kill_on_drop(true);
+    inherit_file_descriptors(&mut decode, &[(&clip, 3)]);
     tokio::time::timeout(
         HEVC_MAIN10_PROBE_DEADLINE,
         crate::process_control::status_job_owned(

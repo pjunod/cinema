@@ -3976,8 +3976,8 @@ async fn remux(spec: RemuxSpec<'_>) -> Result<Response, ApiError> {
     // This playback's A/V sync correction (positive = audio later). Copied audio
     // keeps the second `-itsoffset`'d input of the same file — copy moves
     // packets and filters need frames, so there is no other way in — with
-    // the same input-seek so resume stays aligned (make_zero below shifts
-    // all streams by one shared amount, preserving the correction). Audio
+    // the same input-seek so resume stays aligned (`finish_progressive_args`
+    // moves all streams by one shared amount, if any). Audio
     // that is being transcoded anyway takes the correction as a filter on
     // the one input instead of a second demuxer reading the whole source
     // again (review §3.4).
@@ -4051,27 +4051,11 @@ async fn remux(spec: RemuxSpec<'_>) -> Result<Response, ApiError> {
         );
     }
     // Fragmented MP4 so it streams without a seekable output.
-    // `-avoid_negative_ts make_zero` normalizes the first timestamp to zero: a
-    // source container that starts at a non-zero (or negative) PTS — very common
-    // in MKV remuxes — otherwise yields a first fragment with a non-zero
-    // baseMediaDecodeTime that some browsers sit on forever (gray screen, no
-    // error). Harmless when the input already starts at zero.
     // `delay_moov` holds the init moov until the first packet, so codecs whose
     // sample entry needs a packet peek — AC-3/E-AC-3 copy especially — don't
     // fail with "cannot write moov atom before AC3 packets". Harmless for
     // AAC/H.264 (verified: ftyp+moov still lead the stream).
-    args.extend(
-        [
-            "-avoid_negative_ts",
-            "make_zero",
-            "-movflags",
-            "frag_keyframe+empty_moov+default_base_moof+delay_moov",
-            "-f",
-            "mp4",
-            "pipe:1",
-        ]
-        .map(str::to_owned),
-    );
+    finish_progressive_args(&mut args, start, "pipe:1");
 
     #[cfg(windows)]
     let descriptors = crate::producer_spawn::Descriptors::default()
@@ -4176,7 +4160,7 @@ async fn remux(spec: RemuxSpec<'_>) -> Result<Response, ApiError> {
 
     // Probe after the remux starts opening the source, matching the HLS copy
     // path: the work overlaps instead of adding its full latency to startup.
-    // `make_zero` makes the earliest packet local time zero, so the requested
+    // After a seek the earliest packet is local time zero, so the requested
     // seek is not an accurate source-time origin for copied video.
     let start_seconds = start.unwrap_or(0.0).max(0.0);
     let origin_file = {
@@ -4267,6 +4251,33 @@ async fn remux(spec: RemuxSpec<'_>) -> Result<Response, ApiError> {
     #[cfg(target_os = "linux")]
     let response = protect_body(response, protection);
     Ok(response)
+}
+
+/// Add a progressive copy's muxer options and its output, which also decide
+/// where its zero is.
+///
+/// From the start of the film, its zero is the film's
+/// (`transcode::keep_progressive_within_film`). `make_zero` would move a source
+/// whose clock is too coarse for that, whose edit lists keep film time instead.
+///
+/// After a seek the zero is the earliest packet, whose source time the
+/// response names in [`MEDIA_ORIGIN_MS_HEADER`].
+fn finish_progressive_args(args: &mut Vec<String>, start: Option<f64>, output: &str) {
+    let start = start.unwrap_or(0.0);
+    let negative_ts = if start > 0.0 { "make_zero" } else { "disabled" };
+    args.extend(
+        [
+            "-avoid_negative_ts",
+            negative_ts,
+            "-movflags",
+            "frag_keyframe+empty_moov+default_base_moof+delay_moov",
+            "-f",
+            "mp4",
+            output,
+        ]
+        .map(str::to_owned),
+    );
+    plurx_core::transcode::keep_progressive_within_film(args, start);
 }
 
 fn progressive_audio_args(transcode_audio: bool) -> &'static [&'static str] {
@@ -4397,4 +4408,4 @@ fn decision_quality_candidate_id(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

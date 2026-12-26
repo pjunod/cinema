@@ -5829,7 +5829,61 @@ pub(super) async fn local_node_work(state: &AppState) -> super::internal_activit
         offline: json_rows(&offline).unwrap_or_default(),
         scans: scan_rows(state).await.unwrap_or_default(),
         disk_work: Some(disk_work()),
+        output_room_bytes: output_room(state).await,
     }
+}
+
+/// Bytes this node can still give one output preparation, or `None` when it
+/// cannot say.
+async fn output_room(state: &AppState) -> Option<i64> {
+    let stored = state
+        .applied
+        .setting(plurx_core::store::keys::CACHE_MAX_GB)
+        .await
+        .ok()?;
+    state
+        .transcode
+        .observed_output_room(crate::cachekeep::cache_budget(stored.as_deref()))
+}
+
+/// [`output_room`] of each of `nodes` that says. Peers are read once, through
+/// Activity's shared snapshot, and only when one of them is asked about.
+pub(super) async fn output_rooms(
+    state: &AppState,
+    nodes: &std::collections::BTreeSet<String>,
+) -> HashMap<String, i64> {
+    let mut rooms = HashMap::new();
+    if nodes.contains(&state.node_id) {
+        if let Some(room) = output_room(state).await {
+            rooms.insert(state.node_id.clone(), room);
+        }
+    }
+    if nodes.iter().any(|node| *node != state.node_id) {
+        rooms.extend(peer_output_rooms(&peer_activity(state).await, nodes));
+    }
+    rooms
+}
+
+/// The room each peer of `nodes` reported. One that did not answer, or that
+/// predates the field, is left out.
+fn peer_output_rooms(
+    peers: &PeerActivityRead,
+    nodes: &std::collections::BTreeSet<String>,
+) -> HashMap<String, i64> {
+    let PeerActivityRead::Peers(outcomes) = peers else {
+        return HashMap::new();
+    };
+    outcomes
+        .iter()
+        .filter(|(node_id, _)| nodes.contains(node_id))
+        .filter_map(|(node_id, outcome)| {
+            let PeerActivityOutcome::Answered(snapshot) = outcome else {
+                return None;
+            };
+            let room = snapshot.node_work.as_ref()?.output_room_bytes?;
+            Some((node_id.clone(), room))
+        })
+        .collect()
 }
 
 /// GET /api/v1/system/io — how Cinema is using the library disks, in the
@@ -6863,6 +6917,11 @@ pub async fn activity_detail(
         offline: json_rows(&offline)?,
         scans: scans.clone(),
         disk_work: user.0.is_admin.then(disk_work),
+        output_room_bytes: if user.0.is_admin {
+            output_room(&state).await
+        } else {
+            None
+        },
     };
     nodes.insert(
         state.node_id.clone(),
@@ -8011,7 +8070,8 @@ pub(crate) async fn metrics(
         // every scan in this library was written by the build serving it.
         probe_reporter_metrics = crate::ffmpeg::reporter_drift_prometheus(),
         auth_revocation_metrics = super::extract::prometheus_auth_revocations(),
-        login_metrics = super::auth::prometheus_login_attempts(),
+        login_metrics =
+            super::auth::prometheus_login_attempts() + &super::device_sign_ins::prometheus(),
         interlace_metrics = crate::decode_facts::interlace_prometheus(),
         // Node-wide statics, so this reads no lock a live segment GET can
         // hold and no `VodServe` handle that a cluster boot may have replaced.
