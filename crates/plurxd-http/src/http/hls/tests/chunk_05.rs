@@ -1940,6 +1940,7 @@ async fn web_hls_startup_init_probe_is_not_client_delivery_or_a_short_response()
         file_id: 1,
         start_seconds: 0.0,
         media_origin_seconds: 0.0,
+        film_zero_seconds: 0,
         codecs: "hvc1.2.4.L150.B0,mp4a.40.2".to_owned(),
         supplemental_codecs: None,
         frame_rate: None,
@@ -1982,6 +1983,7 @@ async fn web_hls_startup_failed_init_probe_is_internal_and_unavailable() {
         file_id: 1,
         start_seconds: 0.0,
         media_origin_seconds: 0.0,
+        film_zero_seconds: 0,
         codecs: "hvc1.2.4.L150.B0,mp4a.40.2".to_owned(),
         supplemental_codecs: None,
         frame_rate: None,
@@ -4275,7 +4277,7 @@ fn reconstructed_p81_claims_fel_only_from_processing_truth_and_its_fallback_says
 /// The indicator's route comes from the selected processing plan, not from
 /// whether the first window's report has arrived: a create that beats its
 /// report must still describe HDR10-E, and a staged copy successor keeps the
-/// native DYN pill.
+/// native rows, with no pill.
 /// A completed reconstructed 8.1 uses the truthful encoded carrier; its plan
 /// projection, not the PQ base label, supplies FEL+RPU+DYN.
 #[test]
@@ -4411,7 +4413,8 @@ fn the_enhancement_follows_the_selected_plan_before_any_report() {
         None,
     )
     .expect("a Dolby Vision source");
-    assert_eq!(kept.active, [EnhancementBadge::Dyn]);
+    // The source's own Dolby Vision, copied unchanged: rows, no badges.
+    assert!(kept.active.is_empty() && kept.details.len() >= 2, "{kept:?}");
 }
 
 #[test]

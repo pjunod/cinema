@@ -58,7 +58,7 @@ The helper bundle is application source: the [Dockerfile](../../Dockerfile)
 compiles it from the build context in its `dv-processing-helpers` stage, so
 the bundle always matches the daemon built beside it. Its dependencies are a
 published, digest-pinned image built by `dv-processing-dependencies` in
-`Dockerfile.media-runtime`; [MEDIA-RUNTIME.md](../ci/MEDIA-RUNTIME.md) says who
+`docker/Dockerfile.media-runtime`; [MEDIA-RUNTIME.md](../ci/MEDIA-RUNTIME.md) says who
 owns what and how a dependency change is published. That image uses the source
 pins above, Rust 1.97.1, Debian snapshot
 `20260928T000000Z`, and hash-pinned Python build tools. The
@@ -191,14 +191,14 @@ narrow; no helper JSON claim supplies missing source authority.
 The pinned [public mapper](https://code.videolan.org/videolan/libplacebo/-/blob/v7.387.0/src/include/libplacebo/utils/libav_internal.h)
 and [public shader](https://code.videolan.org/videolan/libplacebo/-/blob/v7.387.0/src/shaders/colorspace.c)
 normalize and reshape BL, add the paired EL's LINEAR_DZ residual, then apply
-color transforms. Every BL and EL plane is sampled bilinearly at its own siting
+color transforms. This paragraph describes `pq-bilinear-*`, which served
+pictures no longer use for FEL. Every BL and EL plane is sampled bilinearly at its own siting
 (EL luma co-sited horizontally, centred vertically), from UNORM16 storage holding
 each 10-bit code as code << 6. The resampled EL code is rounded to an integer
 before dequantization: NLQ offset is in EL codes, slope is S/2^23 and threshold
 T/2^23, the residual is sign(rr)·((|rr|−½)·slope+threshold) bounded by
-`vdr_in_max`, and the exact neutral code contributes zero. This is the native
-player's reconstruction, release for release and parameter for parameter;
-[the sampling record](DM-PRECISION-STATUS.md#reconstruction-sampling--one-master-for-the-server-and-the-player) has the pixel proof. This
+`vdr_in_max`, and the exact neutral code contributes zero.
+[The sampling record](DM-PRECISION-STATUS.md#reconstruction-sampling--one-master-for-the-server-and-the-player) has the pixel proof. This
 composition has no clamp, so under `pq-bilinear-*` the
 [`vdr_in_max` admission](../../tools/dv_processing/nlq_clipping.h) must still
 prove clipping cannot bind for any ten-bit EL code, including its rounding

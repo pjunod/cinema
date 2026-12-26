@@ -25,7 +25,9 @@ INDEX = DOCS / "README.md"
 # Directories under docs/ whose contents are records rather than prose:
 # per-build notes, generated evidence, and image assets. They are named on
 # the index as directories, so listing every file would only add noise.
-UNLISTED_DIRS = {"apple-builds", "evidence", "img", "mockups", "archive/retro-2026-08-09"}
+# status/ holds one entry per effort, folded into status/STATUS.md (scripts/fold);
+# its README says how to write one and the generated page lists them all.
+UNLISTED_DIRS = {"apple-builds", "evidence", "img", "mockups", "archive/retro-2026-08-09", "status"}
 
 # docs/ paths referenced in the repo that do not exist here. Each is prose in
 # an older document naming a companion that was never written, a reference to

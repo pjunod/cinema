@@ -37,7 +37,9 @@ use crate::error::ProbeError;
 /// than reinterpreting documents verified under this one.
 pub const PACKET_SAMPLE_FIELD: &str = "plurx_dv_packet_sample_v1";
 
-/// The in-band-only fact as a store selects it next to a file's columns.
+/// The in-band-only fact as a store selects it next to a file's columns,
+/// from this graft or the separate-layers one
+/// ([`crate::scan::dv_layers::LAYERS_FIELD`]).
 ///
 /// The graft is written only for a verified sample of a stream with no
 /// record, so its presence is the fact; both stores project it rather than
@@ -49,9 +51,11 @@ pub const PACKET_SAMPLE_FIELD: &str = "plurx_dv_packet_sample_v1";
 /// document that names the graft reads as not proven.
 macro_rules! file_in_band_projection {
     () => {
-        "CASE WHEN instr(probe_json,'plurx_dv_packet_sample_v1')>0 AND json_valid(probe_json) \
-         THEN json_type(probe_json,'$.plurx_dv_packet_sample_v1')='object' ELSE 0 END \
-         AS dv_in_band_only"
+        "CASE WHEN (instr(probe_json,'plurx_dv_packet_sample_v1')>0 \
+                    OR instr(probe_json,'plurx_dv_layers_v1')>0) AND json_valid(probe_json) \
+         THEN COALESCE(json_type(probe_json,'$.plurx_dv_packet_sample_v1')='object',0) \
+              OR COALESCE(json_type(probe_json,'$.plurx_dv_layers_v1')='object',0) \
+         ELSE 0 END AS dv_in_band_only"
     };
 }
 pub(crate) use file_in_band_projection;
@@ -164,7 +168,7 @@ pub(super) async fn read_sample(
     .await
     .map_err(|error| super::frame_read_io_failure(path, &error))?;
     if !output.status.success() || !output.stderr.is_empty() {
-        return Err(super::frame_read_exit_failure(
+        return Err(super::probe_exit_failure(
             path,
             output.status.code(),
             &output.stderr,

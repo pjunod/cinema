@@ -14,6 +14,9 @@ const TRIAL_CEILING: Duration = Duration::from_secs(5);
 /// Store and publish. It is reserved from the trial budget, so a verified trial
 /// is not refused merely because adoption outlasted the useful window.
 pub const LOCAL_TRIAL_ADOPTION_ALLOWANCE: Duration = Duration::from_secs(1);
+/// The longest cleanup observed for a graph that still qualifies for a local
+/// trial. A qualification rule, not an enforced limit on a running trial.
+pub const LOCAL_TRIAL_CLEANUP_BOUND: Duration = Duration::from_secs(1);
 const USEFUL_WINDOW: Duration = Duration::from_secs(2);
 const RUNWAY_FLOOR: Duration = Duration::from_secs(20);
 const FRESHNESS: Duration = Duration::from_secs(15);

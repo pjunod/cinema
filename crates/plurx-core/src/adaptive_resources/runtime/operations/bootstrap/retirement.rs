@@ -343,6 +343,14 @@ impl BootstrapMember {
             })
     }
 
+    /// Only this asset's own journal step stands in the way of an allocation.
+    pub(in crate::adaptive_resources::runtime::operations) fn response_allocation_waits(
+        &self,
+        transition_pending: bool,
+    ) -> bool {
+        self.retirement.is_none() && (transition_pending || self.change.is_some())
+    }
+
     /// Read-only prebuild fact. The one-shot native capability remains in this
     /// member until the outer settlement is completely validated.
     pub(in crate::adaptive_resources::runtime) fn retained_close_fact(

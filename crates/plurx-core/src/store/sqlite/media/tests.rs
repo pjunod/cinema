@@ -377,6 +377,7 @@ async fn media_facts_describe_the_best_version_and_count_them_all() {
                 bitrate: Some(5_000_000),
                 audio_streams: vec![AudioStream {
                     stream_id: None,
+                    sample_entry: None,
                     commentary: false,
                     descriptions: false,
                     profile: None,
@@ -412,6 +413,7 @@ async fn media_facts_describe_the_best_version_and_count_them_all() {
                 audio_streams: vec![
                     AudioStream {
                         stream_id: None,
+                        sample_entry: None,
                         commentary: false,
                         descriptions: false,
                         profile: None,
@@ -426,6 +428,7 @@ async fn media_facts_describe_the_best_version_and_count_them_all() {
                     },
                     AudioStream {
                         stream_id: None,
+                        sample_entry: None,
                         commentary: false,
                         descriptions: false,
                         profile: None,
@@ -587,6 +590,7 @@ async fn media_facts_cost_one_statement_whatever_the_page_size() {
                         bitrate: Some(20_000_000),
                         audio_streams: vec![AudioStream {
                             stream_id: None,
+                            sample_entry: None,
                             commentary: false,
                             descriptions: false,
                             profile: None,

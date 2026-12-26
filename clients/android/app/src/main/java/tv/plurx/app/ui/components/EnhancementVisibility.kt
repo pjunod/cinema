@@ -36,6 +36,7 @@ import tv.plurx.app.data.PictureStage
 import tv.plurx.app.ui.theme.Muted
 import tv.plurx.app.ui.theme.OnBg
 import tv.plurx.app.ui.theme.Outline
+import tv.plurx.app.ui.theme.Palette
 import tv.plurx.app.ui.theme.Warning
 
 // ---- labelled media facts (docs/features/ENHANCEMENT-VISIBILITY-PLAN.md) ----
@@ -125,7 +126,7 @@ internal fun FactSection(title: String, facts: List<LabelledFact>, modifier: Mod
                     Text(
                         f.value,
                         style = MaterialTheme.typography.bodyMedium,
-                        color = if (f.style == FactStyle.DolbyVision) DvGold else OnBg,
+                        color = if (f.style != FactStyle.DolbyVision) OnBg else if (Palette.isMarquee) Warning else DvGold,
                         fontWeight = if (f.style == FactStyle.DolbyVision) FontWeight.SemiBold else null,
                     )
                     Text(f.label, style = MaterialTheme.typography.labelSmall, color = Muted)

@@ -582,6 +582,7 @@ pub(super) fn served_live_playlist(
     first_retained: Option<i64>,
     last_retained: Option<i64>,
     takeover: Option<&SessionTakeoverStart>,
+    picture_lead_ms: i64,
 ) -> Option<Vec<u8>> {
     // A successor's numbering starts at its epoch floor, not at zero, so the
     // "nothing has been pruned yet" baseline is that floor.
@@ -690,6 +691,11 @@ pub(super) fn served_live_playlist(
     if !wrote_start {
         out.push_str("#EXT-X-START:TIME-OFFSET=0\n");
     }
+    // A comment to every player but ours (`hlsPictureLeadMs`).
+    // A copy from the film's start has it in the writer's header, copied above.
+    out.push_str(&plurx_core::fmp4::picture_lead_line(
+        u32::try_from(picture_lead_ms).unwrap_or(0),
+    ));
     for line in &lines[body_start..body_end] {
         out.push_str(line);
         out.push('\n');

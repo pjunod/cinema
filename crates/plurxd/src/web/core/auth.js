@@ -12,6 +12,7 @@ function clearLocalSession(expectedGeneration,notice){
   if(typeof sharingRetire==="function")sharingRetire();
   if(typeof sharedArtworkRetire==="function")sharedArtworkRetire();
   if(typeof sharedDecisionRetire==="function")sharedDecisionRetire();
+  if(typeof bingeRetire==="function")bingeRetire();
   stopLiveTv().catch(()=>{});
   clearLibraryChannelDraft(true);
   LIBRARY_CHANNEL_TUNE.stop();
@@ -32,9 +33,10 @@ function clearLocalSession(expectedGeneration,notice){
   refreshClientErrorReporterAuth();
   AUTH_NOTICE=notice||"";
   if(!NATIVE_READER_BOOT) localStorage.removeItem("plurx_token");
-  clearInterval(ACT_TIMER); ACT_TIMER=null; document.documentElement.classList.remove("working");
+  clearInterval(ACT_TIMER); ACT_TIMER=null; ACT_SHOWN=null; document.documentElement.classList.remove("working");
   clearInterval(DVR_REMINDER_TIMER); DVR_REMINDER_TIMER=null;
   DVR_DUE=[]; paintDvrReminder();
+  if(typeof deviceSignInNearbyStop==="function")deviceSignInNearbyStop();
   if(NATIVE_READER_BOOT){ nativeReaderPost("session-ended"); return; }
   render();
   return true;
@@ -99,6 +101,24 @@ async function refreshFeatures(){
   if(typeof layoutNavChanged==="function") layoutNavChanged();
   return true;
 }
+// The machine that served this page, named beside the logo on a cluster
+// member, where every node answers under the one server name. Its hostname is
+// for signed-in users only, so the sign-in page has no label. Behind a proxy
+// this is the node that answered while the page loaded.
+/** @type {string|null} */
+let SERVER_NODE=null;
+async function loadServerNode(){
+  // An advertised address alone sets cluster_enabled, so the node itself says
+  // whether it is a member; without that setting it cannot be one.
+  if(!SERVER||!SERVER.cluster_enabled) return;
+  try{
+    const node=await api("/server/node");
+    SERVER_NODE=node&&node.cluster_member===true&&typeof node.hostname==="string"?node.hostname:null;
+  }catch(e){ void e; }   // a label only: without it the page is unchanged
+}
+function nodeLabelHtml(){
+  return SERVER_NODE?`<span class="nodelabel" title="Served by ${esc(SERVER_NODE)}">${esc(SERVER_NODE)}</span>`:"";
+}
 async function boot(){
   // Before anything can build a /decision URL: the MediaCapabilities refinement
   // of PLAY_CAPS is async, and the server hears one capability answer per
@@ -125,7 +145,7 @@ async function boot(){
   if(typeof diagnosticProvisionForCurrentAccount==="function")void diagnosticProvisionForCurrentAccount();
   // Before the first chrome paint, so a disabled section never flashes in
   // the nav. Never throws: a failed read leaves every section showing.
-  await loadFeatures();
+  await Promise.all([loadFeatures(),loadServerNode()]);
   location.hash=location.hash||"#/";
   render();
 }
@@ -140,6 +160,32 @@ function authShell(title, sub, fields, btn, onsubmit, showReport=true){
     e.preventDefault(); const b=document.getElementById("ab"); b.disabled=true;
     try{ await onsubmit(); }catch(err){ document.getElementById("aerr").textContent=err.message; b.disabled=false; }
   });
+}
+// A link that needed a sign-in first is where the sign-in lands.
+function postLoginHash(hash){
+  return hash.startsWith("#/curator-consent?")||linkDeviceRoute(hash)?hash:"#/";
+}
+// Every way in (setup, password, another device) finishes here, on the answer
+// shape `{token, user}`.
+// `generation` is the one the request was sent under: a slower sign-in that
+// lands after another finished must not replace its session.
+async function completeSignIn(r,generation){
+  if(generation!==AUTH_GENERATION) return false;
+  deviceSignInStop();deviceSignInForget();
+  if(typeof sharedArtworkRetire==="function")sharedArtworkRetire();
+  if(typeof sharedDecisionRetire==="function")sharedDecisionRetire();
+  if(typeof bingeRetire==="function")bingeRetire();
+  TOKEN=r.token; AUTH_GENERATION++; AUTH_NOTICE=""; localStorage.setItem("plurx_token",TOKEN); ME=r.user;
+  refreshClientErrorReporterAuth(); await Promise.all([loadFeatures(),loadServerNode()]); location.hash=postLoginHash(location.hash); render();
+  return true;
+}
+// The password forms' way in. A late refusal is dropped too, once signed in; a
+// wrong password also moves the generation (api() ends the empty session), so
+// the test is the bearer, not the generation alone.
+async function signInWith(request){
+  const generation=AUTH_GENERATION;
+  try{ await completeSignIn(await request(),generation); }
+  catch(e){ if(generation===AUTH_GENERATION||!TOKEN) throw e; }
 }
 // The first account, and the one place a typo is unrecoverable from inside the
 // product: there is no other admin to reset it and no email to recover to. A
@@ -158,11 +204,7 @@ function renderSetup(){
       if(u.value.trim()==="") throw new Error("Pick a username.");
       if(p.value.length<8) throw new Error("Password must be at least 8 characters.");
       if(p.value!==p2.value){ p2.value=""; p2.focus(); throw new Error("Those two passwords don't match. Try again."); }
-      const r=await api("/setup",{method:"POST",body:{username:u.value.trim(),password:p.value}});
-      if(typeof sharedArtworkRetire==="function")sharedArtworkRetire();
-      if(typeof sharedDecisionRetire==="function")sharedDecisionRetire();
-      TOKEN=r.token; AUTH_GENERATION++; AUTH_NOTICE=""; localStorage.setItem("plurx_token",TOKEN); ME=r.user;
-      refreshClientErrorReporterAuth(); await loadFeatures(); location.hash=location.hash.startsWith("#/curator-consent?")?location.hash:"#/"; render();
+      await signInWith(()=>api("/setup",{method:"POST",body:{username:u.value.trim(),password:p.value}}));
     });
   markBootReady();
 }
@@ -180,11 +222,8 @@ function renderLogin(){
        <p>The code contains only the server address. Sign in inside the app with your usual account.</p>
      </details>`,
     "Sign in", async()=>{
-      const r=await api("/auth/login",{method:"POST",body:{username:u.value.trim(),password:p.value,device:"Web"}});
-      if(typeof sharedArtworkRetire==="function")sharedArtworkRetire();
-      if(typeof sharedDecisionRetire==="function")sharedDecisionRetire();
-      TOKEN=r.token; AUTH_GENERATION++; AUTH_NOTICE=""; localStorage.setItem("plurx_token",TOKEN); ME=r.user;
-      refreshClientErrorReporterAuth(); await loadFeatures(); location.hash=location.hash.startsWith("#/curator-consent?")?location.hash:"#/"; render();
+      await signInWith(()=>api("/auth/login",{method:"POST",body:{username:u.value.trim(),password:p.value,device:"Web"}}));
     },false);
+  deviceSignInShow();
   markBootReady();
 }

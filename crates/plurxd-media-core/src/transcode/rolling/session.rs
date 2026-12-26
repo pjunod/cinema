@@ -221,6 +221,13 @@ pub(super) struct Session {
     /// fallback to the requested start is not, and a sample-exact consumer
     /// (the speaker sidecar) refuses it.
     pub(super) media_origin_exact: bool,
+    /// How long after the output's earliest packet the first picture is shown.
+    /// A native HLS player calls that picture zero and hls.js that packet, so
+    /// the playlist tells the web player this difference.
+    pub(super) picture_lead_ms: i64,
+    /// The lead FFmpeg's own HLS muxer left in a copy from the film's start,
+    /// read once from its first segment. See [`Session::served_picture_lead_ms`].
+    pub(super) muxer_picture_lead_ms: std::sync::OnceLock<i64>,
     /// The create's pinned source object version
     /// (`SessionRequest::speaker_atmos_source`), bound once after start by
     /// the request that owns this session. Unset means no speaker sidecar.
@@ -237,10 +244,9 @@ pub(super) struct Session {
     /// not always what was asked for. A transcode seeks accurately and starts
     /// exactly at `start_seconds`; a copy session seeks with
     /// `-noaccurate_seek` and therefore begins at the keyframe before it, up
-    /// to a full GOP earlier. Anything that maps a source timestamp onto this
-    /// session's timeline has to subtract THIS, not the request — subtitle
-    /// cues did the latter and led the picture by up to six seconds on 4K
-    /// film GOPs.
+    /// to a full GOP earlier. This is the picture a native player shows at its
+    /// local zero, and what clients add to their position. Subtitle cues are
+    /// cut against the output's own zero instead: `HlsContext`'s origin.
     pub(super) media_origin_seconds: f64,
     /// RFC 6381 sample types present in the primary HLS rendition. A native
     /// subtitle master must advertise these; omitting or abbreviating the
@@ -460,6 +466,25 @@ pub(crate) trait SessionHooks: std::any::Any + Send + Sync {
 /// What production installs: every point is already ready and nothing is
 /// recorded.
 pub(crate) struct NoopSessionHooks;
+
+/// The init and first segment a writer playlist names, when they are plain
+/// file names and its writer named no picture lead.
+fn first_media_names(playlist: &str) -> Option<(&str, &str)> {
+    if playlist.contains(plurx_core::fmp4::PICTURE_LEAD_TAG) {
+        return None;
+    }
+    let init = playlist
+        .lines()
+        .find_map(|line| line.strip_prefix("#EXT-X-MAP:URI=\"")?.split('"').next())?;
+    let segment = playlist
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with('#'))?;
+    [init, segment]
+        .iter()
+        .all(|name| !name.contains(['/', '\\']))
+        .then_some((init, segment))
+}
 
 impl SessionHooks for NoopSessionHooks {
     fn before_path_owner_sample(&self) -> crate::seam_hooks::HookFuture<'static> {
@@ -990,6 +1015,40 @@ impl Session {
             }
             session.publication_worker_started.store(false, Release);
         });
+    }
+
+    /// The writer's own playlist, from the output that owns it: a selected
+    /// core copy keeps its playlist in core and never writes it to `dir`.
+    /// Reading that one charges a response buffer, which clients can briefly
+    /// use up, so it is retried: this answer decides whether a film finished.
+    pub(super) async fn produced_playlist(&self, deadline: Instant) -> Option<Vec<u8>> {
+        #[cfg(target_os = "linux")]
+        if self.selected_core_copy {
+            loop {
+                let output = self
+                    .core_copy
+                    .lock()
+                    .await
+                    .as_ref()
+                    .map(|owner| owner.output())?;
+                match output.produced_playlist_buffer(deadline).await {
+                    Ok(bytes) => return bytes.map(|bytes| bytes.to_vec()),
+                    Err(_) if self.control.is_retired() || Instant::now() >= deadline => {
+                        return None;
+                    }
+                    Err(_) => {}
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        if self.selected_core_copy || Instant::now() >= deadline {
+            return None;
+        }
+        plurx_core::transcode::manifest::read_bounded_playlist(&self.dir, "index.m3u8")
+            .await
+            .ok()
+            .flatten()
     }
 
     pub(super) async fn publication_cycle(&self, session_id: &str) -> Result<(), String> {
@@ -1578,6 +1637,7 @@ impl Session {
                 Some(first_segment),
                 (selected_last < last_segment).then_some(selected_last),
                 self.takeover.as_ref(),
+                self.served_picture_lead_ms(raw).await,
             )
             .ok_or_else(|| {
                 "rolling snapshot could not retain a complete media window".to_owned()
@@ -1590,6 +1650,7 @@ impl Session {
             Some(first_segment),
             (selected_last < last_segment).then_some(selected_last),
             self.takeover.as_ref(),
+            self.served_picture_lead_ms(raw).await,
         )
         .ok_or_else(|| "rolling snapshot could not retain a complete media window".to_owned())?;
         #[cfg(target_os = "linux")]
@@ -2074,6 +2135,54 @@ impl Session {
         context
             .terminal_producer_failures
             .record(incarnation_id, owner_epoch);
+    }
+
+    /// The lead to name in a served playlist, unless its writer already did.
+    ///
+    /// The copy segmenter measures the lead of a copy from the film's start
+    /// and writes it itself. FFmpeg's own HLS muxer, which the retry uses,
+    /// cannot, so it is read from the first segment that muxer finished.
+    pub(super) async fn served_picture_lead_ms(&self, raw: &[u8]) -> i64 {
+        let film_zero_seconds = self
+            .frozen_presentation
+            .as_ref()
+            .map_or(0, |frozen| frozen.context.film_zero_seconds);
+        if self.picture_lead_ms != 0 || film_zero_seconds == 0 {
+            return self.picture_lead_ms;
+        }
+        if let Some(lead) = self.muxer_picture_lead_ms.get() {
+            return *lead;
+        }
+        let Some((init, segment)) = std::str::from_utf8(raw).ok().and_then(first_media_names)
+        else {
+            return 0;
+        };
+        let (init, segment) = (self.dir.join(init), self.dir.join(segment));
+        let earliest = tokio::task::spawn_blocking(move || {
+            plurx_core::fmp4::earliest_decode_seconds(
+                &std::fs::read(init)?,
+                &mut std::fs::File::open(segment)?,
+            )
+        })
+        .await
+        .unwrap_or_else(|error| Err(std::io::Error::other(error)));
+        match earliest {
+            Ok(Some(earliest)) => {
+                let lead = (f64::from(film_zero_seconds) - earliest) * 1_000.0;
+                *self
+                    .muxer_picture_lead_ms
+                    .get_or_init(|| lead.round().max(0.0) as i64)
+            }
+            Ok(None) => 0,
+            Err(error) => {
+                tracing::warn!(
+                    target: "plurxd::transcode",
+                    %error,
+                    "could not read a copy's picture lead; hls.js may show it slightly late"
+                );
+                0
+            }
+        }
     }
 
     pub(super) fn compatibility_producer_attempt(&self) -> u64 {

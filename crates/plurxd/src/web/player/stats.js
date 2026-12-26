@@ -24,6 +24,7 @@ const STATS_ROWS=Object.freeze(Object.fromEntries(PI_ALL_FIELDS.map(field=>[fiel
 const PI_GLYPH={
   check:'<circle cx="12" cy="12" r="8.5"/><path d="M8.3 12.3l2.6 2.6 4.8-5.4"/>',
   swap:'<path d="M5 9h13l-3.2-3.2M19 15H6l3.2 3.2"/>',
+  info:'<circle cx="12" cy="12" r="8.5"/><path d="M12 11.5v5M12 7.6v.4"/>',
   warn:'<path d="M12 4.5l8.5 15h-17z"/><path d="M12 10.5v4M12 17v.4"/>',
   play:'<path d="M8 5.5v13l11-6.5z" fill="currentColor"/>',
   pause:'<path d="M9 6v12M15 6v12"/>',
@@ -46,7 +47,7 @@ function piGlyph(name,role){
 function playbackInfoMethod(kind){
   return kind==="D"?{word:"Direct Play",glyph:"check",role:"ok"}
     :kind==="R"?{word:"Direct Stream",glyph:"swap",role:"info"}
-    :kind==="T"||kind==="C"?{word:"Transcode",glyph:"warn",role:"warn"}
+    :kind==="T"||kind==="C"?{word:"Transcode",glyph:"info",role:"info"}
     :kind==="O"?{word:"Offline",glyph:"check",role:"ok"}:null;
 }
 // The header state: a glyph and a word, never colour alone (reference §2).
@@ -549,6 +550,64 @@ function piCycleTab(root,event){
   const at=items.indexOf(document.activeElement),step=event.shiftKey?-1:1;
   event.preventDefault();
   items[at<0?(step>0?0:items.length-1):(at+step+items.length)%items.length].focus();
+}
+// The page is the panel's one scroller, and the header (tabs, back, pin, close)
+// sits beside it, not in it. The browser scrolls whatever contains the focused
+// control, so from the header it would scroll the page behind the player; the
+// panel therefore moves its own page, wherever inside it focus is.
+const PI_LINE_STEP=64;
+function piScrollRoom(body,down){
+  return down?body.scrollHeight-body.clientHeight-body.scrollTop>1:body.scrollTop>0;
+}
+// Page Up, Page Down, Home and End. False when the key is none of them.
+function piPageKey(root,key){
+  const body=root.querySelector(".pi-body");
+  // A screenful less one line, so the last line read stays in view.
+  const screen=body?Math.max(PI_LINE_STEP,body.clientHeight-PI_LINE_STEP):0;
+  switch(key){
+    case "PageDown": if(body) body.scrollTop+=screen; return true;
+    case "PageUp": if(body) body.scrollTop-=screen; return true;
+    case "Home": if(body) body.scrollTop=0; return true;
+    case "End": if(body) body.scrollTop=body.scrollHeight; return true;
+    default: return false;
+  }
+}
+// An arrow inside the panel. Left and Right step through every control, the
+// tabs included. Up and Down treat the tab row as one stop, then read the
+// page: they take the next control once it is at most a line away, and scroll
+// while there is page left before it.
+function piMoveFocus(root,direction){
+  const active=document.activeElement,forward=direction==="down"||direction==="right",step=forward?1:-1;
+  if(direction==="left"||direction==="right"){
+    const items=piFocusables(root);
+    if(!items.length) return false;
+    const at=items.indexOf(active);
+    items[at<0?(forward?0:items.length-1):(at+step+items.length)%items.length].focus();
+    return true;
+  }
+  const stops=piTabbables(root),body=root.querySelector(".pi-body");
+  if(!stops.length) return false;
+  const inPage=node=>!!body&&body.contains(node);
+  const lastHeader=stops.reduce((last,node,index)=>inPage(node)?last:index,0);
+  let at=stops.indexOf(active);
+  // An unselected tab stands for its row; anything else reads from the page.
+  if(at<0) at=active&&active.getAttribute("role")==="tab"?stops.findIndex(node=>node.getAttribute("role")==="tab"):lastHeader;
+  const view=body?body.getBoundingClientRect():null;
+  // How far past the panel's edge a control still is; one the
+  // reading has started to pass is not a destination, or focusing it would
+  // scroll the page back.
+  const beyond=node=>{ const box=node.getBoundingClientRect(); return forward?box.bottom-view.bottom:view.top-box.top; };
+  const passed=node=>{ const box=node.getBoundingClientRect(); return forward?box.top<view.top-1:box.bottom>view.bottom+1; };
+  let next=at;
+  do{ next=(next+step+stops.length)%stops.length; }while(next!==at&&inPage(stops[next])&&passed(stops[next]));
+  const target=stops[next];
+  const reading=inPage(active)||at===lastHeader||inPage(target);
+  if(body&&reading&&piScrollRoom(body,forward)&&!(inPage(target)&&beyond(target)<=PI_LINE_STEP)){
+    body.scrollTop+=step*PI_LINE_STEP;
+    return true;
+  }
+  target.focus();
+  return true;
 }
 function playbackInfoMorph(root,html){
   const active=document.activeElement;
@@ -1447,10 +1506,12 @@ async function reportProgress(fileId, ended, attachedOwner){
   catch(e){ p.lastBeatMs=null; p.lastBeatAt=null; }
 }
 function closePlayer(options={}){
+  if(typeof closeUpNext==="function")closeUpNext(false);
   if(typeof sharedCaptionRetire==="function")sharedCaptionRetire("player closed");
   if(typeof textTranslationRetire==="function")textTranslationRetire(SUBTITLE_TEXT_TRANSLATION);
   if(typeof aiCaptionRetirePlayback==="function")aiCaptionRetirePlayback(options.pageHide===true);
   if(typeof translationRetire==="function")translationRetire("player closed");
+  if(typeof scrubRelease==="function")scrubRelease();
   if(WATCH_CLOSE_PROMISE)return WATCH_CLOSE_PROMISE;
   // Cancellation and first-frame rollback can change the authoritative
   // handle. Capture every bounded owner before any teardown clears it.
@@ -1473,6 +1534,8 @@ function closePlayer(options={}){
   // channel, Watch from start) so the page does not jump; any other close
   // gives the page its space back.
   if(closingWatch?.channelStage&&!options.keepChannelStage)closingWatch.channelStage.remove();
+  const sharedMoved=closingWatch?.sharedBrowser?watchUnmountShared(closingWatch,options.routeLeave):false;
+  const sharedAuth=sharedMoved?AUTH_GENERATION:null;
   const closingGeneration=WATCH_GENERATION;
   const closingRoute=location.hash;
   let settleClose;
@@ -1573,6 +1636,7 @@ function closePlayer(options={}){
   const current=()=>WATCH_CLOSE_PROMISE===closingPromise&&WATCH_GENERATION===closingGeneration&&!WATCH&&location.hash===closingRoute;
   Promise.resolve(finalProgress).then(async()=>{
     if(options.routeLeave||!current())return;
+    if(closingWatch?.shared){if(sharedMoved){if(sharedAuth!==AUTH_GENERATION)return;await viewSharedCatalogue();}if(current())restoreFocus();return;}
     const id=closingWatch?(closingWatch.accepted||(closingWatch.page?exactWireId(closingWatch.page.item):null)):
       (location.hash.startsWith("#/item/")?location.hash.split("/")[2]:null);
     if(id){await viewItem(id,current);if(current())restoreFocus();}
@@ -1623,6 +1687,8 @@ function playerHotkey(e,state){
     if(PLAYER) PLAYER._seekPending=e.key==="Home"?0:total;
     commitPendingSeek(); playerActivity(); e.preventDefault(); return true;
   }
+  // Inside Playback info the page keys read its page (contract §7).
+  if(state==="info"&&piPageKey(document.getElementById("statsov"),e.key)){ playerActivity(); e.preventDefault(); return true; }
   if((e.key==="i"||e.key==="I")&&!e.repeat){ toggleStats(); playerActivity(); e.preventDefault(); return true; }
   if(!onButton&&(e.key==="f"||e.key==="F")&&!e.repeat){ toggleFullscreen(); playerActivity(); e.preventDefault(); return true; }
   if(!onButton&&(e.key==="c"||e.key==="C")&&!e.repeat){ cycleSub(); playerActivity(); e.preventDefault(); return true; }
@@ -1699,8 +1765,9 @@ function applyPlayerOutcome(outcome,ctx={}){
       const menu=document.getElementById("pmenu");
       const open=menu&&menu.classList.contains("on")?menu:document.getElementById("statsov");
       if(!open||!open.classList.contains("on")) return false;
-      const items=open===menu?Array.from(new Set(Array.from(
-        open.querySelectorAll('button:not([disabled]),summary')))):piFocusables(open);
+      if(open!==menu) return piMoveFocus(open,direction);
+      const items=/** @type {any[]} */(Array.from(new Set(Array.from(
+        open.querySelectorAll('button:not([disabled]),summary')))));
       if(!items.length) return false;
       const at=items.indexOf(document.activeElement);
       const forward=direction==="down"||direction==="right";
@@ -1723,6 +1790,13 @@ function handlePlayerKeydown(e){
   if(WATCH&&WATCH.mode!=="full"&&!document.getElementById("player").contains(e.target))return;
   if(e.ctrlKey||e.metaKey||e.altKey) return;
   if(/^(INPUT|TEXTAREA|SELECT)$/.test((e.target&&e.target.tagName)||"")) return;
+  // The Up next card's buttons take their own Enter and Space; Back takes the
+  // card down and returns focus to the transport.
+  const upNext=document.getElementById("upnext");
+  if(upNext&&upNext.id==="upnext"&&e.target&&upNext.contains(e.target)){
+    if(playerContractInput(e,"transport")!=="back") return;
+    closeUpNext(true); e.preventDefault(); return true;
+  }
   const state=playerInputState();
   const input=playerContractInput(e,state);
   if(input==null){ playerHotkey(e,state); return; }

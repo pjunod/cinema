@@ -642,15 +642,7 @@ fn android_dv_delivery_native_progressive_mux_retains_record_and_rpus() {
             .arg(&input)
             .args(["-map", "0:v:0", "-an", "-sn", "-c:v", "copy"])
             .args(progressive_hevc_copy_args(&media, false, true, false))
-            .args([
-                "-avoid_negative_ts",
-                "make_zero",
-                "-movflags",
-                "frag_keyframe+empty_moov+default_base_moof+delay_moov",
-                "-f",
-                "mp4",
-            ])
-            .arg(&output);
+            .args(finished_progressive_args(None, &output));
         let result = command.output().expect("run progressive mux");
         assert!(
             result.status.success(),
@@ -1026,9 +1018,15 @@ fn decision_body_carries_the_delivered_dolby_vision_profile_at_top_level() {
     }
 
     let direct = body(planned(playback::PlaybackMethod::DirectPlay));
+    // Direct play hands the file's own Dolby Vision to the display: the rows
+    // say what it gets, and no badge claims it as the server's work.
     assert_eq!(
         direct.pointer("/enhancement/active"),
-        Some(&serde_json::json!(["DYN"]))
+        Some(&serde_json::json!([]))
+    );
+    assert_eq!(
+        direct.pointer("/enhancement/details/1/badge"),
+        Some(&serde_json::json!("DYN"))
     );
     let converted = body(planned(playback::PlaybackMethod::Remux));
     assert!(
@@ -1149,18 +1147,16 @@ fn direct_enhancement_reports_only_preserved_original_dolby_vision_metadata() {
     let decision = planned(playback::PlaybackMethod::DirectPlay);
     let (_, delivery) = delivery_plan(file.id, &decision, None, false);
     let enhancement = direct_enhancement(&file, &decision, &delivery, None)
-        .expect("preserved original Dolby Vision exposes dynamic metadata");
-    assert_eq!(enhancement.active, vec![EnhancementBadge::Dyn]);
+        .expect("preserved original Dolby Vision describes its metadata");
+    assert!(enhancement.active.is_empty());
     assert!(!enhancement.requires_effective_processing);
-    assert!(enhancement
-        .details
-        .iter()
-        .all(|detail| { detail.badge == EnhancementBadge::Dyn || !detail.active }));
     let wire = serde_json::to_value(&enhancement).expect("serialize enhancement report");
-    assert_eq!(wire["active"], serde_json::json!(["DYN"]));
-    assert!(enhancement.details.iter().any(|detail| {
-        detail.badge == EnhancementBadge::Rpu && !detail.active && detail.text.contains("display")
-    }));
+    assert_eq!(wire["active"], serde_json::json!([]));
+    for badge in [EnhancementBadge::Rpu, EnhancementBadge::Dyn] {
+        assert!(enhancement.details.iter().any(|detail| {
+            detail.badge == badge && !detail.active && detail.text.contains("display")
+        }));
+    }
 
     for rpu_present in [None, Some(false)] {
         let mut unknown_metadata = file.clone();
@@ -1326,6 +1322,7 @@ fn remux_omission_uses_the_preferred_audio_instead_of_stream_zero() {
 
     let track = |index: i64, language: &str, default: bool| AudioStream {
         stream_id: None,
+        sample_entry: None,
         commentary: false,
         descriptions: false,
         profile: None,
@@ -1388,6 +1385,7 @@ fn preferred_truehd_audio_is_transcoded_for_android_hdr_remux() {
         audio_streams: vec![
             AudioStream {
                 stream_id: None,
+                sample_entry: None,
                 commentary: false,
                 descriptions: false,
                 profile: None,
@@ -1402,6 +1400,7 @@ fn preferred_truehd_audio_is_transcoded_for_android_hdr_remux() {
             },
             AudioStream {
                 stream_id: None,
+                sample_entry: None,
                 commentary: false,
                 descriptions: false,
                 profile: None,
@@ -2168,6 +2167,128 @@ fn content_types() {
     assert_eq!(content_type(Path::new("a.pdf")), "application/pdf");
 }
 
+/// `/decision` must preview the soundtrack create delivers, so it reads the
+/// same saved Dolby Vision choice.
+#[tokio::test]
+async fn decision_previews_source_audio_unless_a_picture_upgrade_keeps_the_split() {
+    use plurx_core::domain::{
+        AudioStream, DolbyVisionFacts, ItemKind, LibraryKind, NewItem, NewLibrary, ProbeResult,
+    };
+    let (_, mut state) = super::super::tests::test_app_with_state();
+    // This server can copy the HDR10 base out of a Dolby Vision title.
+    let mut system = (*state.system).clone();
+    system.dovi_rpu = true;
+    state.system = std::sync::Arc::new(system);
+    let directory = crate::test_tempdir().expect("fixture directory");
+    let path = directory.path().join("dolby-vision.mkv");
+    std::fs::write(&path, b"presence only").expect("fixture file");
+    let library = state
+        .store
+        .create_library(&NewLibrary {
+            name: "Films".into(),
+            kind: LibraryKind::Movies,
+            paths: vec![],
+            anime: false,
+        })
+        .await
+        .expect("library");
+    let item = state
+        .store
+        .insert_item(&NewItem {
+            library_id: library.id,
+            kind: ItemKind::Movie,
+            parent_id: None,
+            title: "Film".into(),
+            year: None,
+            season_number: None,
+            episode_number: None,
+        })
+        .await
+        .expect("item");
+    let track = |index, codec: &str, channels| AudioStream {
+        index,
+        codec: codec.into(),
+        channels: Some(channels),
+        sample_rate: Some(48_000),
+        default: index == 1,
+        ..Default::default()
+    };
+    let id = state
+        .store
+        .upsert_file(
+            item,
+            path.to_str().expect("path"),
+            13,
+            1000,
+            &ProbeResult {
+                duration_ms: Some(600_000),
+                container: Some("mkv".into()),
+                video_codec: Some("hevc".into()),
+                width: Some(3840),
+                height: Some(2160),
+                bit_depth: Some(10),
+                hdr: Some("dolby_vision".into()),
+                hdr_format: Some("Dolby Vision · Profile 8 (HDR10-compatible)".into()),
+                dolby_vision: DolbyVisionFacts {
+                    profile: Some(8),
+                    level: Some(6),
+                    bl_compat_id: Some(1),
+                    rpu_present: Some(true),
+                    ..Default::default()
+                },
+                audio_streams: vec![track(1, "truehd", 8), track(2, "aac", 2)],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("file");
+    let caps: playback::DeviceCaps = serde_json::from_value(serde_json::json!({
+        "v": 2,
+        "video": [{"codec": "hevc", "max_height": 2160, "present": ["sdr", "pq"]}],
+        "audio": ["aac", "truehd"],
+        "audio_sinks": [{"codec": "aac", "max_channels": 2, "sample_rates_hz": [48000]}],
+        "containers": ["mp4"],
+        "transports": ["hls", "hls-split-av-v1"],
+        "hls_hevc_sample_entries": ["hvc1"],
+        // No progressive HEVC, so both settings deliver the copy over HLS.
+        "progressive_hevc_sample_entries": [],
+        "hls_audio_sample_entries": ["mlpa"],
+        "display": {"hdr": true}
+    }))
+    .expect("caps");
+    for (setting, copies) in [("0", true), ("1", false)] {
+        state
+            .store
+            .put_setting(plurx_core::store::keys::DV_HDR_PROCESSING, setting)
+            .await
+            .expect("setting");
+        let file = state.store.get_file(id).await.expect("read").expect("file");
+        let decision = decision_for_source_file(
+            &state,
+            file,
+            Caps {
+                caps_v2: Some(caps.clone()),
+                audio: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("decision");
+        assert_eq!(
+            decision.decision.method,
+            playback::PlaybackMethod::Remux,
+            "processing={setting}"
+        );
+        assert_eq!(decision.decision.delivered_dynamic_range, "hdr10");
+        assert_eq!(
+            decision.decision.delivered_audio.transcodes(),
+            !copies,
+            "processing={setting}: {:?}",
+            decision.decision.delivered_audio
+        );
+    }
+}
+
 /// Bound hangs on loaded shards. The test checks the stored markers and
 /// verifies that the decision leaves no backfill or queued analysis. A probe
 /// attempt that fails without side effects is outside these assertions.
@@ -2751,6 +2872,69 @@ async fn queued_media_frame_keeps_original_protection_after_body_drop() {
     );
 }
 
+/// The protected lane outlives the request: with every request-side alias gone
+/// it stays registered while ffmpeg runs, and through the owner's kill and
+/// reap until the stderr reader has closed too.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn remux_owner_releases_its_protected_lane_only_after_the_child_is_reaped() {
+    let admissions = crate::admission::Admissions::new();
+    let lane = ProtectedOriginalWork::new(
+        admissions
+            .try_acquire_protected_playback_lane()
+            .expect("no competing trial"),
+    );
+    lane.track_original(true);
+    let mut command = tokio::process::Command::new("sleep");
+    command.args(["60"]).process_group(0).kill_on_drop(true);
+    let child = command.spawn().expect("spawn remux stand-in");
+    let proc_entry = std::path::PathBuf::from(format!("/proc/{}", child.id().expect("child pid")));
+    let child_job = crate::process_control::ChildJob::attach(&child).expect("attach child job");
+    let (_serving, serving_rx) = tokio::sync::watch::channel(crate::serving_fence::ServingState {
+        ready: true,
+        loss_generation: 0,
+    });
+    let (close_stderr, stderr_closed) = tokio::sync::oneshot::channel::<()>();
+    let (guard, _fenced, owner) = spawn_remux_process_owner_with_source(
+        child,
+        child_job,
+        serving_rx,
+        0,
+        None,
+        None,
+        Some(RemuxProtection {
+            lane,
+            stderr: tokio::spawn(async move {
+                let _ = stderr_closed.await;
+            }),
+        }),
+    );
+    // An epoch is offered only while no protected playback is registered.
+    let released = || admissions.capture_trial_epoch().is_some();
+
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(proc_entry.exists(), "the stand-in is running");
+    assert!(!released(), "held while the child runs");
+
+    drop(guard);
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while proc_entry.exists() {
+            assert!(!released(), "held until the child is reaped");
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("a dropped body reaps the child");
+    assert!(!released(), "held until the stderr reader closes");
+
+    close_stderr.send(()).expect("the owner joins stderr");
+    tokio::time::timeout(std::time::Duration::from_secs(10), owner)
+        .await
+        .expect("the owner settles")
+        .expect("owner task must not panic");
+    assert!(released(), "a proven reap returns the lane");
+}
+
 /// Direct play, ranged the way a player fetches: the file as reassembled from
 /// its byte ranges carries every source RPU's extension blocks — the
 /// SYNTHETIC vector's L15, L18, extended L11 and level 200 included —
@@ -2864,17 +3048,8 @@ fn progressive_remux_keeps_every_extension_block_from_start_and_seek() {
             .arg(&input)
             .args(["-map", "0:V:0?", "-an", "-sn", "-c:v", "copy"])
             .args(progressive_hevc_copy_args(&media, false, true, false))
-            .args([
-                "-avoid_negative_ts",
-                "make_zero",
-                "-video_track_timescale",
-                &timescale.to_string(),
-                "-movflags",
-                "frag_keyframe+empty_moov+default_base_moof+delay_moov",
-                "-f",
-                "mp4",
-            ])
-            .arg(&output);
+            .args(["-video_track_timescale", &timescale.to_string()])
+            .args(finished_progressive_args(Some(start), &output));
         let result = command.output().expect("run progressive mux");
         assert!(
             result.status.success(),
@@ -3227,4 +3402,118 @@ fn compatible_hdr_base_override_refuses_a_base_that_cannot_be_delivered() {
         decision.preserve_dolby_vision,
         "a copy this node cannot strip"
     );
+}
+
+/// A progressive copy shows every picture and sound at its own film time, from
+/// the start and after a seek that lands on the film's first picture: with
+/// B-frames, whose decoding starts before zero, with sound a correction moves
+/// ahead of the film or behind it, and with a source clock of one tick a frame.
+/// A first picture that comes seconds after its sound is held from zero.
+#[test]
+fn progressive_copy_keeps_film_time() {
+    use std::process::Command;
+    plurx_core::testfixtures::require_ffmpeg();
+    let dir = crate::test_tempdir().expect("progressive clock");
+    let film = |name: &str, late: &str, output: &[&str]| {
+        let path = dir.path().join(name);
+        plurx_core::testfixtures::run(
+            Command::new(plurx_core::testfixtures::ffmpeg())
+                .args(["-v", "error", "-y", "-itsoffset", late])
+                .args(["-f", "lavfi", "-i"])
+                .arg("testsrc2=size=192x108:rate=25:duration=6")
+                .args(["-f", "lavfi", "-i", "sine=sample_rate=48000:duration=9"])
+                .args(["-c:v", "libx264", "-preset", "ultrafast"])
+                .args(["-pix_fmt", "yuv420p", "-g", "50", "-bf", "3"])
+                .args(output)
+                .arg(&path),
+        );
+        path
+    };
+    let ordinary = film("film.mkv", "0", &["-c:a", "eac3"]);
+    let late = film("late.mkv", "3", &["-c:a", "eac3"]);
+    let coarse = film(
+        "coarse.mp4",
+        "0",
+        &["-c:a", "aac", "-video_track_timescale", "25"],
+    );
+    for (source, start, correction) in [
+        (&ordinary, 0.0, "0"),
+        (&ordinary, 0.0, "-2.5"),
+        (&ordinary, 0.0, "2.5"),
+        (&ordinary, 1.0, "0"),
+        (&ordinary, 1.0, "-2.5"),
+        (&late, 0.0, "0"),
+        (&late, 0.0, "-2.5"),
+        (&coarse, 0.0, "0"),
+        (&coarse, 1.0, "0"),
+    ] {
+        let case = format!("{}, start {start}, sound {correction}", source.display());
+        let out = dir.path().join("out.mp4");
+        let mut args: Vec<String> = ["-v", "error", "-y"].map(str::to_owned).into();
+        for offset in ["0", correction] {
+            if start > 0.0 {
+                args.extend(plurx_core::transcode::copy_input_seek_args(start));
+            }
+            args.extend(["-itsoffset", offset, "-i"].map(str::to_owned));
+            args.push(source.to_string_lossy().into_owned());
+        }
+        args.extend(["-map", "0:v:0", "-map", "1:a:0", "-c", "copy"].map(str::to_owned));
+        // A copy's own filters stay in the chain.
+        args.extend(["-bsf:v", "filter_units=remove_types=9"].map(str::to_owned));
+        finish_progressive_args(&mut args, Some(start), &out.to_string_lossy());
+        plurx_core::testfixtures::run(Command::new(plurx_core::testfixtures::ffmpeg()).args(&args));
+        let (pictures, film) = (packet_times(&out, "v:0"), packet_times(source, "v:0"));
+        assert_eq!(pictures.len(), film.len(), "{case}");
+        // A coarse clock keeps its decode times, so a seek counts from the
+        // first of them.
+        let zero = if source == &coarse { pictures[0] } else { 0.0 };
+        assert!(start > 0.0 || zero < 0.001, "{case}: {zero}");
+        assert!(
+            (pictures[0] - zero).abs() < 0.001,
+            "{case}: {}",
+            pictures[0]
+        );
+        for (picture, expected) in pictures.iter().zip(&film).skip(1) {
+            assert!(
+                (picture - zero - expected).abs() < 0.001,
+                "{case}: a picture of {expected} is at {picture}"
+            );
+        }
+        let sounds = packet_times(&out, "a:0");
+        let expected = packet_times(source, "a:0").last().expect("sound")
+            + correction.parse::<f64>().expect("seconds");
+        let last = sounds.last().expect("sound") - zero;
+        assert!(
+            (last - expected).abs() < 0.002,
+            "{case}: {last}, not {expected}"
+        );
+        assert!(sounds[0] >= 0.0, "{case}: sound at {}", sounds[0]);
+    }
+}
+
+/// The times of the packets a player shows, in order.
+pub(crate) fn packet_times(path: &std::path::Path, track: &str) -> Vec<f64> {
+    let probe = plurx_core::testfixtures::run(
+        std::process::Command::new(plurx_core::testfixtures::ffprobe())
+            .args(["-v", "error", "-select_streams", track])
+            .args(["-show_entries", "packet=pts_time,flags"])
+            .args(["-of", "csv=p=0"])
+            .arg(path),
+    );
+    let mut times: Vec<f64> = String::from_utf8_lossy(&probe)
+        .lines()
+        // A discarded packet lies before the edit list's start.
+        .filter(|line| !line.contains('D'))
+        .filter_map(|line| line.split(',').next()?.parse().ok())
+        .collect();
+    times.sort_by(f64::total_cmp);
+    times
+}
+
+/// [`finish_progressive_args`] for a command that names its own streams and
+/// has no filters of its own to keep.
+fn finished_progressive_args(start: Option<f64>, output: &std::path::Path) -> Vec<String> {
+    let mut args = Vec::new();
+    finish_progressive_args(&mut args, start, &output.to_string_lossy());
+    args
 }

@@ -40,6 +40,22 @@ impl TrimmedFragment {
         }
     }
 
+    /// The same fragment without its slice data, for one framed whole.
+    pub(crate) fn trim(fragment: Fragment, init: &Init) -> Result<Self, Fmp4Error> {
+        let bytes = &fragment.bytes;
+        let moof = peek_box(bytes, 0)?.map_or(0, |header| header.size);
+        let payload = fragment.mdat_payload.start;
+        let mut trimmer =
+            FragmentTrimmer::begin(bytes[..moof].to_vec(), &bytes[moof..payload], init)?;
+        trimmer.push(&bytes[payload..]);
+        trimmer.finish()
+    }
+
+    /// The fragment, when nothing was dropped from it.
+    pub(crate) fn into_whole(self) -> Option<Fragment> {
+        self.dropped.is_empty().then_some(self.kept)
+    }
+
     /// What is held: a well-formed fragment of the kept bytes.
     pub fn kept(&self) -> &Fragment {
         &self.kept

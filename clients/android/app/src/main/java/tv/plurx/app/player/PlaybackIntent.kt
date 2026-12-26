@@ -56,6 +56,24 @@ class PlaybackIntent(
     internal fun applyRetention(body: CreateSessionReq): CreateSessionReq =
         if (retainOutput) body else body.copy(overrides = SessionOverrides(retain_output = false))
 
+    /**
+     * The device refused this title's own bytes and playback moved to a
+     * re-encode. A quality change rebuilds the controller, and without this
+     * the rebuilt one asked for the refused bytes again and failed again.
+     */
+    @Volatile
+    var originalRefused: Boolean = false
+        private set
+
+    fun noteOriginalRefused() {
+        originalRefused = true
+    }
+
+    /** The audio output changed: the refusal was the old output's. */
+    fun clearOriginalRefused() {
+        originalRefused = false
+    }
+
     /** Viewer transport intent survives plan/controller replacement too. */
     var playbackRequested: Boolean = true
         private set
@@ -746,6 +764,21 @@ internal class PlaybackTargetDeadline(private val timeoutMs: Long = 8_000) {
         if (expectedOwner != null && expectedOwner != owner) return false
         if (generation != event.sequence || !fired || recovered || event.terminal) return false
         recovered = true
+        fired = false
+        elapsedActiveMs = 0
+        observedAtMs = nowMs
+        return true
+    }
+
+    /**
+     * Starts the wait again without spending the one recovery. For a caller
+     * that answers the deadline by opening something different (the same
+     * media without tunnelling) and bounds that itself. A deadline that was
+     * already terminal stays terminal the next time it fires.
+     */
+    fun restartWait(event: Event, nowMs: Long, expectedOwner: Long? = null): Boolean {
+        if (expectedOwner != null && expectedOwner != owner) return false
+        if (generation != event.sequence || !fired) return false
         fired = false
         elapsedActiveMs = 0
         observedAtMs = nowMs

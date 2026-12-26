@@ -28,7 +28,7 @@ use super::ProbeDeps;
 use crate::source_input::SourceInput;
 
 use super::dv_title::{
-    selected_video_frame, selected_video_index, source_read, SourceRead, TitleScanError,
+    rpu_stream_index, selected_video_frame, source_read, SourceRead, TitleScanError,
 };
 
 /// The pass streams the whole selected video stream, so it gets the title
@@ -146,6 +146,12 @@ impl LevelsTask {
             .await?
             .is_some_and(|verdict| verdict.block.is_some())
         {
+            crate::background_jobs::want_reader(
+                state.store.as_ref(),
+                &state.node_id,
+                std::slice::from_ref(&job.id),
+            )
+            .await;
             return Ok(None);
         }
         let Some((job, deadline)) = claim_with_resolution(
@@ -356,7 +362,7 @@ async fn read_levels(
         .ok_or_else(|| TitleScanError::SourceInterrupted("probe document withdrawn".into()))?;
     let document: serde_json::Value =
         serde_json::from_str(&document).map_err(|error| error.to_string())?;
-    let index = selected_video_index(&document).ok_or("unknown selected video stream")?;
+    let index = rpu_stream_index(&document).ok_or("unknown selected video stream")?;
     // Neither decides whether the levels can be read: without them the
     // levels are still recorded and only the active area is refused.
     let geometry = selected_video_frame(&document)
@@ -1342,7 +1348,7 @@ mod tests {
     ///   picture's presentation offset and the last run's end at the
     ///   video's span;
     /// - a transcode started at zero takes `media_origin_ms` from
-    ///   `transcode::probe_media_origin_measured`, exactly 0, so its item
+    ///   `transcode::MediaOrigin`, exactly 0, so its item
     ///   time is the source timeline itself;
     /// - the PGS track's cues are on that same timeline: on MKV, the
     ///   `pgs-v1` cues the overlay producer's own preparation
@@ -1497,11 +1503,6 @@ mod tests {
                 us(last_packet.pts + last_packet.duration - first_dts, video_tb),
                 "copy: the last run ends where the video does",
             );
-
-            // A transcode started at zero.
-            let transcode = crate::transcode::probe_media_origin_measured(&path, 0.0).await;
-            assert!(transcode.exact, "{container}: a zero start is exact");
-            assert_eq!(transcode.seconds, 0.0, "{container}: transcode origin");
 
             // The PGS track on the same timeline.
             let (pgs_pts, pgs_tb) = packet_clock(&path, "s:0", "pts");

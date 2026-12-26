@@ -5376,8 +5376,10 @@ The owner (`transcode/source_direct.rs`) is a `SourceViewerInner` with a
 settlement tail of `run_source_owner` became `finish_source_owner`, used by
 both. It activates and publishes its route like the VOD owner. Its 10 s tick
 renews the lease and retires the session after 300 s with no open body and no
-byte open (the VOD idle bound). Status renews the lease but never counts as
-activity.
+byte open (the VOD idle bound), counted from the later of the last byte open
+and the end of the last byte body. Status renews the lease but never counts as
+activity, and neither does a connection kept open after a body: settlement
+waits for that connection to close, idleness does not.
 
 The fence is the file. `open_source_playback_fence` opens without following
 links, requires a regular file with the scanner's size and mtime, and pins the

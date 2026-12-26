@@ -130,14 +130,12 @@ packaging. Local profiles (`commit`, `full`, `nightly`) run `rust-gate` —
 `ci` profile and the PR workflow run `rust-gate-ci` — `make ci-rust-gate` —
 which owns formatting, Clippy, unit tests, and SQLite contracts in one job.
 Four stable verdicts separately own replicated Store semantics, the topology
-harness, WAL recovery, and real daemons. The Store verdict selects either the
-complete legacy run or two binary-level shards according to
-`CI_EXECUTION_MODE`; its required job name does not change during rollout.
+harness, WAL recovery, and real daemons. The Store verdict requires every
+binary-level shard, their union check, and the schema-lineage test.
 Each shard discovers the compiled binary's current inventory, executes one
 exact multi-filter invocation, and retains its assignment, outcomes, durations,
 candidate tree, compiler identity, and binary digest. The aggregate accepts
-only a disjoint exact union from byte-identical binaries. A weekly scheduled
-job runs the complete unsharded inventory as an independent backstop. Store and
+only a disjoint exact union from byte-identical binaries. Store and
 topology retain independent logs and exact-tree receipts, so a slow or failed
 lane is attributable without re-running the other one. Excluding
 `plurx-cluster-check` from the fast lane keeps Cargo's feature unification from
@@ -398,59 +396,32 @@ are not together evidence that a 27-minute three-voter hiqlite test will run on
 a machine. One green run of that test is. **Add a `ci-store` label, then prove
 it, then raise `SHARD_COUNT` — in that order.**
 
-### Execution mode — fail-safe rollout without renaming the gate
+### One Store graph for every dispatch
 
-`CI_EXECUTION_MODE` controls how eligible heavyweight lanes execute. It accepts
-`legacy`, `shadow`, or `accelerated`; an unset or unknown value resolves to
-`legacy`. In legacy mode the complete Store command is required and shards are
-not scheduled. In shadow mode the complete command remains required while the
-shard graph records comparison evidence through a separate reusable-workflow
-call that no required job depends on; an offline shadow runner therefore cannot
-delay the Store verdict or promotion gate. In accelerated mode the
-verified shard union becomes required and the legacy job is skipped. The
-stable `replicated Store contracts` verdict translates those internal results,
-so branch rules and the promotion gate never depend on rollout-only job names.
+Every `ci.yml` dispatch whose diff reaches replicated storage calls
+[`store-shards.yml`](../.forgejo/workflows/store-shards.yml): one build of the
+test binary, twelve shards, the schema-lineage test, and the union check. There
+is no switch between paths. The one exception is a `predecessor_run`
+continuation, which adopts the authenticated Store result of its earlier run. `replicated Store contracts`
+passes only when the shard graph succeeded, reported its complete evidence, and
+tested the dispatched commit. Forgejo reports a reusable workflow whose jobs
+were all skipped as a success, so the result alone is not enough.
 
-```bash
-scripts/ci-execution-mode status
-scripts/ci-execution-mode legacy
-scripts/ci-execution-mode shadow
-scripts/ci-execution-mode accelerated
-```
+To run the same tests on any branch without the rest of `ci.yml`, dispatch
+`replicated Store shards` on it. It takes no inputs, and its result is real.
 
-Changing the mode affects only new runs. The Store lane fans out to one shard
-per `ci-store` slot — three today — and every shard selects the same label set
-the legacy lane and the weekly backstop already use, so the sharded path
-schedules on verified non-voter hosts rather than waiting on a label nobody has
-assigned. Two is the floor `validation/store_shard.py` enforces, so the count
-tracks the fleet up and down without ever collapsing into a single unsharded
-job wearing the sharded lane's name.
+A serial job (`cluster_store_legacy`) and a manual unsharded backstop ran the
+whole inventory with one test at a time until 2026-12. The job last finished on
+2026-11-25, with 499 tests in 118 minutes. The suite has since grown to 665 tests
+and needs three to five hours that way. Every later run that nobody cancelled
+hit the job's deadline, and the backstop's 40 minutes never came close. What
+the backstop was for, a check that sharding drops no test, is the union check's
+job: each shard lists the binary's whole inventory, and the check compares the
+shards' outcomes with that list. `make cluster-store-check` still runs the suite
+serially on a developer's machine.
 
-Three shards on three slots trades throughput for latency, and it is worth
-being clear which. One pull request's Store lane should finish in a fraction of
-its present 22–29 minutes, but it occupies the whole `ci-store` pool while it
-does; with several pull requests in flight the shards interleave as slots free
-and aggregate throughput is roughly unchanged. The sharded lane has never run,
-so the per-shard figure is unmeasured — and each shard builds its own test
-binary, a fixed cost sharding does not divide. Rehearse with
-`workflow_dispatch` and read the real numbers before flipping the variable. The weekly `replicated Store backstop` workflow is
-unsharded in every mode and remains the assignment-independent safety net.
-
-Prove the sharded path before flipping the variable, not after. `replicated
-Store shards` accepts `workflow_dispatch` with an `execution-mode` input that
-defaults to `shadow`, so a manual run exercises the same jobs on the same fleet
-while `continue-on-error` keeps the result advisory:
-
-```bash
-# Forgejo → plurx → Actions → replicated Store shards → Run workflow
-# Set execution-mode to shadow.
-```
-
-The dispatch entry point is only visible once the workflow is on the default
-branch. A rehearsal that schedules, shards, and produces an aggregate receipt
-is what earns `scripts/ci-execution-mode accelerated`; it is not a substitute
-for the shadow campaign, only the cheapest way to find out whether the graph
-can run at all.
+Shards have a 175-minute deadline. Most take 11 to 30 minutes, but passing runs
+have had one take 43, 61 and 73 minutes on a busy host.
 
 Eligible packaging changes require both rows of the `package_smoke` matrix.
 The arm64 row selects the self-hosted Linux/ARM64 `ci-arm64` VM pool. It proves
@@ -519,7 +490,7 @@ a major. `tests/operations/test_contracts.py` enforces the two-major
 arrangement, the full-sweep image digest, and the retained fast-lane
 `make unit` coverage.
 
-### Base syncs — convention keeps the qualified tree current
+### Base syncs — merge `main` before qualification, not after it
 
 The private repository's current account plan does not expose branch
 protection or rulesets, so GitHub cannot require an up-to-date head. Before
@@ -529,11 +500,12 @@ review and recovery work.
 
 `Main promotion gate` tests the Forgejo candidate tree at the base current when
 the run starts and records that exact tree. Immediately before it writes a
-qualification receipt, it fetches the live head and base refs and compares
-both with the event-time SHAs. If either moved, the finished run remains useful
-diagnostic evidence but cannot issue a current-candidate success receipt. The
-operator merges current `main` into the effort and qualifies again. This is
-presently the "pretty please" rule: Paul controls every merge and does not
+qualification receipt, it fetches the live refs. The head must be unmoved and
+live `main` must still contain the tested base; otherwise the run is only
+diagnostic evidence. Once the scope job has bound the run, a `main` that only
+moves forward voids nothing and needs no merge or new run
+([DEVELOPMENT_PIPELINE.md §5](DEVELOPMENT_PIPELINE.md)).
+This is presently the "pretty please" rule: Paul controls every merge and does not
 merge a pending, red, or stale candidate. If strict branch protection becomes
 available, the same aggregate becomes the one required status check without
 changing the workflow contract.
@@ -865,6 +837,8 @@ lint, Rust formatting and Clippy, and embedded JavaScript syntax. It does not
 run tests, history or operations audits, or point-specific checks. Run
 `make validate-staged` explicitly when you need evidence selected from the
 staged diff.
+
+Cargo runs only when a Rust input is staged.
 
 ## Behavior fixes — prove the test distinguishes the correction
 
