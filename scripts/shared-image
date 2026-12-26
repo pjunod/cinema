@@ -357,6 +357,7 @@ def take_turn(registry, me: str, host: str, delay: float, sleep=time.sleep,
                     return clock() - claimed  # only reading it back had failed
                 # The write failed here but landed there, perhaps on a new
                 # holder: give that host time to take its turn back.
+                errors = 0
                 sleep(TURN_SLOW_SETTLE)
                 settled = True
                 continue
@@ -384,7 +385,7 @@ def take_turn(registry, me: str, host: str, delay: float, sleep=time.sleep,
             # The last write wins; every competing host reads the same winner.
             if registry.read().split()[:1] == [me]:
                 return clock() - claimed
-            errors = 0
+            errors, settled = 0, False  # an earlier claim may still land
         except (Skip, subprocess.TimeoutExpired) as error:
             if clock() - since >= TURN_LIMIT:
                 raise
@@ -407,7 +408,7 @@ def alive(pid: int) -> bool:
 def hold_turn(registry, me: str, host: str, pid: int, sleep=time.sleep,
               clock=time.monotonic, running=alive, age: float = 0) -> None:
     """Refresh the turn, last written `age` seconds ago, until the deploy's shell ends; then free it."""
-    beat, tried, written = 0, clock(), clock() - age
+    beat, tried, written = 0, clock() - age, clock() - age
     while running(pid):
         if clock() - tried >= TURN_REFRESH:
             beat, tried = beat + 1, clock()

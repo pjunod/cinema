@@ -390,6 +390,52 @@ class DeployTurnCase(unittest.TestCase):
                 self.assertEqual(len(self.kinds("build")), 1)
                 self.assertSerial("ab")
 
+    def test_an_abandoned_claim_that_lands_much_later_does_not_make_a_second_holder(self):
+        script, registry, hosts, write = self.script, self.registry, self.hosts, self.registry.write
+        claims: list[str] = []
+        def abandoned(value: str) -> None:
+            if value.split()[0] != "b" or claims:
+                return write(value)
+            claims.append(value)
+            hosts.sleep(30)
+            raise subprocess.TimeoutExpired("docker push", 30)
+        def lands() -> None:
+            hosts.sleep(150)
+            registry.value = claims[0]
+        for delay in (46, 47, 48, 49, 50):
+            with self.subTest(delay=delay), mock.patch.object(script.random, "uniform", return_value=0):
+                self.events.clear()
+                claims.clear()
+                registry.value, registry.write, self.image = "", abandoned, False
+                hosts.now = 0.0
+                hosts.run(a=self.deploy("a", delay=delay), b=self.deploy("b"), late=lands)
+                self.assertEqual(len(self.kinds("build")), 1)
+                self.assertSerial("ab")
+
+    def test_a_blip_after_the_long_wait_does_not_send_a_host_off_alone(self):
+        script, registry, hosts, read = self.script, self.registry, self.hosts, self.registry.read
+        registry.unreported = {"a": 29}
+        failures = []
+        def blip() -> str:
+            if hosts.now > script.TURN_SLOW_SETTLE and len(failures) < 2:
+                failures.append(hosts.now)
+                raise script.Skip("refused")
+            return read()
+        registry.read = blip
+        hosts.run(a=self.deploy("a"))
+        self.assertEqual((len(failures), self.kinds("build")), (2, ["a"]))
+
+    def test_a_holder_with_an_old_claim_refreshes_it_at_once(self):
+        script, registry, hosts = self.script, self.registry, self.hosts
+        registry.value = "a 0 a"
+        seen: list[str] = []
+        def running(_pid: int) -> bool:
+            seen.append(registry.value)
+            return hosts.now < 10
+        hosts.run(a=lambda: script.hold_turn(registry, "a", "a", 1, hosts.sleep, hosts.clock,
+                                             running, script.TURN_SLOW_SETTLE))
+        self.assertIn("a 1 a", seen)
+
     def test_one_failed_read_back_does_not_cost_a_settled_claim_another_wait(self):
         registry, read, reads = self.registry, self.registry.read, []
         def flaky() -> str:
@@ -427,7 +473,7 @@ class DeployTurnCase(unittest.TestCase):
         registry.value = "b 0 b"  # passed over a, whose claim is already stale
         hosts.run(a=lambda: script.hold_turn(
             registry, "a", "a", 1, hosts.sleep, hosts.clock, lambda _pid: hosts.now < 200,
-            script.TURN_STALE - 30))
+            script.TURN_STALE))
         self.assertEqual(registry.value, "b 0 b")
         self.registry.slow = {"c": 100}
         registry.value = "free"
