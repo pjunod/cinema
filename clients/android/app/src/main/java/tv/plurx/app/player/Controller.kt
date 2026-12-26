@@ -1199,6 +1199,15 @@ class Controller internal constructor(
 
     private fun currentPausedRetirement(): PausedRetirement? =
         pausedRetirement?.takeIf { it.sessionId == sessionId }
+
+    /**
+     * The session this client told the server it was finished with, by
+     * reporting the end of the title. Like [pausedRetirement] it names the
+     * session, so a successor retires it by identity.
+     */
+    @Volatile private var endDemandedSession: String? = null
+
+    private fun sessionEndedByClient(): Boolean = sessionId != null && endDemandedSession == sessionId
     private var activeMediaPath: String? = null
 
     private val playbackTelemetry = ControllerPlaybackTelemetry(
@@ -1882,6 +1891,27 @@ class Controller internal constructor(
                 surfaceOwner.logOnly(mediaMutationEpoch, "paused error parked (${error.errorCodeName})")
                 return
             }
+            // The title ended, this client released its session, and something
+            // moved the player back into it without going through [executeSeek].
+            if (reopensEndedSession(sessionEndedByClient(), mediaCompatibilityFailure)) {
+                // A seek that went to the end never presents, so its target can
+                // outlive it. Where the player was moved to is newer.
+                val staleTarget = playbackIntent.pendingSeek?.targetMs
+                if (staleTarget != null && plan.durationMs > 0 && staleTarget >= plan.durationMs) {
+                    playbackIntent.beginSeek(realPosition(), realPosition())
+                    sampleTargetPresentationDeadline()
+                }
+                val position = positionForPlaybackIntent()
+                playbackTelemetry.report(
+                    event = "playback_ended_session_reopen",
+                    level = "info",
+                    message = error.errorCodeName,
+                    code = error.errorCode,
+                    detail = "position_ms=$position",
+                )
+                restartAt(position, "ended-session")
+                return
+            }
             if (error === unreadablePictureFailure) {
                 unreadablePictureFailure = null
                 unreadablePictureEpoch = failureEpoch
@@ -2518,6 +2548,7 @@ class Controller internal constructor(
         playbackIntent.noteViewerDestination()
         resetAutoQualityBudgetForViewer()
         val t = targetMs.coerceIn(0, if (plan.durationMs > 0) plan.durationMs else Long.MAX_VALUE)
+        if (staysAtEnd(t)) return
         enqueueSeek { playbackIntent.beginSeek(t, realPosition()) }
     }
 
@@ -2527,10 +2558,26 @@ class Controller internal constructor(
         effectiveProcessingGeneration = null
         playbackIntent.noteViewerDestination()
         resetAutoQualityBudgetForViewer()
+        if (staysAtEnd(realPosition() + deltaMs)) return
         enqueueSeek {
             playbackIntent.beginRelativeSeek(deltaMs, realPosition(), plan.durationMs)
         }
     }
+
+    private fun finishedEndMs(): Long? =
+        finishedTitleEndMs(player.playbackState == Player.STATE_ENDED, realPosition(), plan.durationMs)
+
+    /** Asked of the player and not of the released session: this very seek
+     * would otherwise publish the end, and then find the session released. */
+    private fun staysAtEnd(targetMs: Long): Boolean = !directTransport && !progressiveTransport &&
+        seekStaysAtEnd(finishedEndMs(), playbackIntent.pendingSeek?.targetMs, targetMs)
+
+    /** The title finished and the viewer has not sought back into it. The old
+     * player still reads ended while a seek back opens its new session. */
+    val restsAtEnd: Boolean
+        get() = player.playbackState == Player.STATE_ENDED && playbackIntent.pendingSeek.let { pending ->
+            pending == null || pending.targetMs >= (finishedEndMs() ?: Long.MIN_VALUE)
+        }
 
     private fun enqueueSeek(begin: () -> PlaybackIntent.PendingSeek) {
         if (!playbackControlBootstrapFence.isActive()) return
@@ -2631,9 +2678,10 @@ class Controller internal constructor(
                 armTrackSelections()
             }
             // A cached session holds the whole stream: native seeking, no
-            // session churn. A live one can't be range-sought, so it reopens.
+            // session churn. A live one can't be range-sought, and one this
+            // client ended is gone from the server, so those reopen.
             PlaybackMediaTransport.HlsCopy,
-            PlaybackMediaTransport.HlsTranscode -> if (sessionIsVod) {
+            PlaybackMediaTransport.HlsTranscode -> if (seeksInsideSession(sessionIsVod, sessionEndedByClient())) {
                 progressiveCaptions.ownedMediaMutation { player.seekTo(t) }
                 incumbentPresented = false
                 playbackTelemetry.prepared(attempt)
@@ -4763,6 +4811,7 @@ class Controller internal constructor(
                         }
                 },
                 onGaveUp = ::controlReportingGaveUp,
+                onEndDemanded = { endDemandedSession = claim.sessionId },
             )
         }
     }

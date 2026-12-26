@@ -98,7 +98,6 @@ class PlaybackInfoScreenshotTest {
         startedIn = "1.4 s",
         build = "0.9.0 (412)",
         transport = "Continuous file · range requests · Android Media3",
-        surfaceKind = "None",
     )
 
     private fun direct() = base(SessionKind.DirectPlay).copy(
