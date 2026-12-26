@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import dataclasses
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
@@ -35,17 +36,17 @@ def versions(**changes) -> MobileVersions:
         android_runs_build_number=True,
         apple_name="0.2.2",
         apple_build=APPLE_PLACEHOLDER_BUILD,
-        apple_marketing_references=2,
-        apple_build_references=2,
-        apple_stamp_phases=2,
-        apple_runs_build_number=2,
+        apple_marketing_references=3,
+        apple_build_references=3,
+        apple_stamp_phases=3,
+        apple_runs_build_number=3,
     )
     return dataclasses.replace(good, **changes)
 
 
-def apple_project(build: int = 1, name: str = "0.2.2", *, stamps: int = 2) -> str:
+def apple_project(build: int = 1, name: str = "0.2.2", *, stamps: int = 3) -> str:
     targets = []
-    for index, target in enumerate(("ios", "tvos")):
+    for index, target in enumerate(("ios", "tvos", "top-shelf")):
         targets.append(
             f'''  {target}:
 {STAMP if index < stamps else ""}    info:
@@ -100,6 +101,16 @@ class MobileVersionCase(unittest.TestCase):
         self.assertEqual(current.apple_build, APPLE_PLACEHOLDER_BUILD)
         self.assertEqual(current.android_version_code, "plurxVersionCode")
 
+    def test_each_shipped_app_extension_declares_arm64(self):
+        """App Store Connect refuses a 64-bit extension that does not."""
+        project = (ROOT / "clients/apple/project.yml").read_text()
+        targets = re.split(r"(?m)^  (?=[\w-]+:\n)", project.split("\ntargets:\n", 1)[1])
+        extensions = [target for target in targets if "\n    type: app-extension\n" in target]
+        self.assertTrue(extensions)
+        for target in extensions:
+            with self.subTest(target=target.split(":", 1)[0]):
+                self.assertIn("\n        UIRequiredDeviceCapabilities:\n          - arm64\n", target)
+
     def test_mobile_marketing_versions_still_match_the_workspace_release(self):
         errors = validate_versions(versions(android_name="0.2.1", apple_name="0.2.3"))
 
@@ -130,7 +141,7 @@ class MobileVersionCase(unittest.TestCase):
         self.assertIn("do not bump it", errors[0])
 
     def test_each_apple_target_must_stamp_the_derived_build_number(self):
-        for changes in ({"apple_stamp_phases": 1}, {"apple_runs_build_number": 1}):
+        for changes in ({"apple_stamp_phases": 2}, {"apple_runs_build_number": 2}):
             with self.subTest(changes):
                 errors = validate_versions(versions(**changes))
 
@@ -139,7 +150,7 @@ class MobileVersionCase(unittest.TestCase):
 
     def test_both_targets_still_stamp_the_version_references(self):
         errors = validate_versions(
-            versions(apple_marketing_references=1, apple_build_references=1)
+            versions(apple_marketing_references=2, apple_build_references=2)
         )
 
         self.assertEqual(len(errors), 2)
@@ -151,7 +162,7 @@ class MobileVersionCase(unittest.TestCase):
             "clients/android/app/build.gradle.kts": android_gradle(),
         }
         self.assertEqual(validate_versions(read_versions(files.__getitem__)), ())
-        files["clients/apple/project.yml"] = apple_project(stamps=1)
+        files["clients/apple/project.yml"] = apple_project(stamps=2)
         self.assertTrue(validate_versions(read_versions(files.__getitem__)))
         files["clients/apple/project.yml"] = apple_project()
         files["clients/android/app/build.gradle.kts"] = android_gradle("210")

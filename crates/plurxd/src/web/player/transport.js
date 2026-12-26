@@ -570,6 +570,7 @@ function pbTick(){
     :(PLAYER._seekPreview!=null?PLAYER._seekPreview
     :(desired!=null?(desired>0&&tot>0?Math.min(desired,tot):desired):pbShownSec()));
   const f=tot>0?Math.min(1,Math.max(0,pos/tot)):0;
+  if(typeof scrubPreviewRender==="function") scrubPreviewRender(PLAYER,PLAYER._seekPending??PLAYER._seekPreview,tot);
   const fill=document.getElementById("pseekfill"), thumb=document.getElementById("pseekthumb"), buf=document.getElementById("pseekbuf");
   if(fill) fill.style.width=(f*100)+"%";
   if(thumb) thumb.style.left=(f*100)+"%";
@@ -825,7 +826,11 @@ function pbWireSeek(){
     // it behind froze the clock at a preview nobody could see any more.
     clearPendingSeekTimer(); PLAYER._seekPending=null; PLAYER._seekDragging=true;
     PLAYER._seekPreview=frac(e)*pbTotalSec(); pbTick(); playerActivity(); });
-  seek.addEventListener("pointermove",e=>{ if(!drag)return; PLAYER._seekPreview=frac(e)*pbTotalSec(); pbTick(); playerActivity(); });
+  // A mouse over the bar considers a place without choosing it: the tip says
+  // what is there, and the thumb, the clock and the pending seek stay put.
+  seek.addEventListener("pointerleave",()=>scrubPreviewHover(PLAYER,null));
+  seek.addEventListener("pointermove",e=>{ if(!drag){ if(e.pointerType==="mouse") scrubPreviewHover(PLAYER,frac(e)*pbTotalSec()); return; }
+    PLAYER._seekPreview=frac(e)*pbTotalSec(); pbTick(); playerActivity(); });
   // With no trustworthy total (see pbTotalSec) a fraction means nothing — drop
   // the drag rather than seeking to a number we made up.
   const done=e=>{ if(!drag)return; drag=false; const tot=pbTotalSec(); const t=frac(e)*tot;
@@ -849,6 +854,7 @@ function handlePlaybackPlaying(v,p){
   // A device notification may have preceded the first playable attachment.
   if(first&&!p.sessionId&&!p.sharedDirect&&!p.copyHls&&typeof scheduleAudioRouteCheck==="function")
     scheduleAudioRouteCheck();
+  if(first&&typeof scrubPreviewOpen==="function") void scrubPreviewOpen(p);
   // A decoder may emit playing without producing another frame or clock
   // advance. Only the independent progress monitor can retire its wait.
   if(!needsProgress&&!hlsStartupIncomplete(p)){
@@ -885,7 +891,11 @@ function wirePlayer(){
   // second answer to what a key does, and it made every `ignore` row in the
   // routing table have an effect anyway. The adapter reveals where the
   // contract says to.
-  ["mousemove","pointerdown","touchstart"].forEach(ev=>window.addEventListener(ev,()=>{
+  //
+  // Bound to the player, not the window: beside a compact picture the pointer
+  // is using the page, and that must leave the picture's chrome hidden. Menus
+  // and panels that hang past the picture are its descendants and still count.
+  ["mousemove","pointerdown","touchstart"].forEach(ev=>p.addEventListener(ev,()=>{
     const modal=document.getElementById("modal"); if(modal&&modal.classList.contains("open")) playerActivity();
   }));
   // Page-level, and therefore bound once here rather than per element: they

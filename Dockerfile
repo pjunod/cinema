@@ -115,7 +115,7 @@ RUN --mount=type=cache,id=plurx-cargo-registry,sharing=locked,target=/usr/local/
 # FFmpeg, libplacebo and libdovi built from pinned sources, with the compiler
 # and headers the helpers need. `scripts/media-runtime pin-dv-dependencies`
 # writes this digest and the dependency input identity below together.
-# The line below identifies the dependency stage of Dockerfile.media-runtime
+# The line below identifies the dependency stage of docker/Dockerfile.media-runtime
 # (its base, Debian snapshot and package list included) that this image was
 # published from. A contract fails when that recipe changes without a pin.
 # dv-dependency-recipe-sha256: 9872101c8f80468c5e841938d57c8b4582ac8d0c4369aa8130f03ff2f420d280
@@ -231,7 +231,8 @@ ENV CARGO_HOME=/usr/local/cargo \
     PATH=/usr/local/cargo/bin:/opt/playwright-venv/bin:${PATH} \
     PLURX_FFMPEG=/usr/lib/jellyfin-ffmpeg/ffmpeg \
     PLURX_FFPROBE=/usr/lib/jellyfin-ffmpeg/ffprobe \
-    PLURX_BOUND_FFPROBE=/usr/local/lib/plurx/ffprobe
+    PLURX_BOUND_FFPROBE=/usr/local/lib/plurx/ffprobe \
+    PLURX_TEST_MANAGED_FFMPEG=/usr/lib/jellyfin-ffmpeg/ffmpeg
 # Copy the pinned rustup launcher, not the source image's default compiler;
 # only the repository-pinned 1.97.1 toolchain belongs in this CI layer.
 COPY --from=ci-rust-toolchain /usr/local/cargo/bin /usr/local/cargo/bin
@@ -252,11 +253,11 @@ COPY licenses/ /usr/share/doc/plurx/licenses/
 RUN rm -rf /usr/lib/plurx/dv-processing \
     && ln -s /usr/lib/jellyfin-ffmpeg/ffmpeg /usr/local/bin/ffmpeg \
     && ln -s /usr/lib/jellyfin-ffmpeg/ffprobe /usr/local/bin/ffprobe \
-    # bookworm's curl is 7.88; scripts/provision-hiqlite-upstream needs 8.4
+    # bookworm's curl is 7.88; the lanes' bounded downloads need 8.4
     # (--max-filesize on unknown-length bodies). Only curl and libcurl4 come
     # from bookworm-backports, from a fixed snapshot so the build reproduces,
     # at exactly the versions below; the pin keeps every other package on
-    # bookworm. Same snapshot as Dockerfile.pi.
+    # bookworm. Same snapshot as docker/Dockerfile.pi.
     && printf 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20260928T000000Z bookworm-backports main\n' \
          > /etc/apt/sources.list.d/plurx-ci-backports.list \
     && printf 'Package: *\nPin: release n=bookworm-backports\nPin-Priority: 1\n\nPackage: curl libcurl4\nPin: version 8.14.1-2+deb13u2~bpo13+1\nPin-Priority: 900\n' \
@@ -265,6 +266,7 @@ RUN rm -rf /usr/lib/plurx/dv-processing \
     && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
         autoconf automake build-essential clang cmake dbus-daemon git jq libssl-dev lld llvm \
         make nasm ninja-build openssl libgtk-4-dev libdbus-1-dev pkg-config procps python3 \
+        libdrm-dev libva-dev xauth xvfb \
         curl=8.14.1-2+deb13u2~bpo13+1 libcurl4=8.14.1-2+deb13u2~bpo13+1 \
     && rm /etc/apt/sources.list.d/plurx-ci-backports.list \
     && curl -q --version | sed -n 1p | grep -E '^curl 8\.([4-9]|[1-9][0-9])\.' \
@@ -304,11 +306,50 @@ RUN rm -rf /usr/lib/plurx/dv-processing \
     && docker --version | grep -F 'Docker version 27.5.1' \
     && docker compose version \
     && autoconf --version | sed -n '1p' && aclocal --version | sed -n '1p' \
-    && command -v dbus-run-session pgrep openssl \
+    && command -v dbus-run-session pgrep openssl xvfb-run xauth \
     && pkg-config --exists openssl 'gtk4 >= 4.0' dbus-1 \
     && ffmpeg -version | grep -E '^ffmpeg version n?8' \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
+# FFmpeg 9 development files, for the tests that compile a C diagnostic against
+# libavcodec: Debian 12 has FFmpeg 5.1. They are the DV helpers' own published
+# static build. Its private libraries join `Libs`, so a plain `pkg-config --libs`
+# links, and /usr/local/lib/pkgconfig is on pkg-config's default path.
+COPY --from=dv-processing-dependencies /opt/dv-dependencies/ffmpeg /opt/dv-dependencies/ffmpeg
+RUN mkdir -p /usr/local/lib/pkgconfig \
+    && for library in libavutil libavcodec libavformat; do \
+         sed -E '/^Libs:/{h;d};/^Libs.private:/{s/^Libs.private://;H;x;s/\n/ /}' \
+           "/opt/dv-dependencies/ffmpeg/lib/pkgconfig/$library.pc" > "/usr/local/lib/pkgconfig/$library.pc" \
+         && grep -q '^Libs: -L' "/usr/local/lib/pkgconfig/$library.pc" || exit 1; \
+       done \
+    && pkg-config --atleast-version=63 libavformat \
+    && printf '#include <libavformat/avformat.h>\nint main(void) { return !avformat_version(); }\n' > /tmp/probe.c \
+    && cc /tmp/probe.c $(pkg-config --cflags --libs libavformat libavcodec libavutil) -o /tmp/probe \
+    && /tmp/probe && rm /tmp/probe /tmp/probe.c
+# Downloads two jobs would otherwise make: a Firecracker guest's egress proxy
+# refuses registry.npmjs.org and files.pythonhosted.org.
+# - The npm cache holds what tools/web-types/package-lock.json locks, so the
+#   `npm ci` in scripts/web-types checks the lock's integrity without a fetch.
+# - The NumPy wheel is a file, not an install: NumPy stays unimportable here,
+#   and validation/selected_python_dependencies.py, which owns this pin,
+#   verifies and stages it for its one case. The wheel is x86_64 only.
+ENV npm_config_cache=/opt/plurx-ci/npm-cache \
+    npm_config_prefer_offline=true \
+    npm_config_update_notifier=false
+COPY tools/web-types/package.json tools/web-types/package-lock.json /opt/plurx-ci/web-types/
+RUN npm ci --prefix /opt/plurx-ci/web-types --no-audit --no-fund \
+    && npm ci --offline --prefix /opt/plurx-ci/web-types --no-audit --no-fund \
+    && rm -rf /opt/plurx-ci/web-types \
+    && if [ "$TARGETARCH" = amd64 ]; then \
+         mkdir -p /opt/plurx-ci/wheels \
+         && curl -q --fail --location --proto '=https' --proto-redir '=https' --retry 3 \
+              --connect-timeout 20 --max-time 180 \
+              --output /opt/plurx-ci/wheels/numpy-2.2.6-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl \
+              "https://files.pythonhosted.org/packages/8c/3d/1e1db36cfd41f895d266b103df00ca5b3cbe965184df824dec5c08c6b803/numpy-2.2.6-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl" \
+         && printf '%s  %s\n' fd83c01228a688733f1ded5201c678f0c53ecc1006ffbc404db9f7a899ac6249 \
+              /opt/plurx-ci/wheels/numpy-2.2.6-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl \
+              | sha256sum --check --strict; \
+       fi
 
 # Keep the expensive, architecture-specific runtime asset assertions available
 # as their own CI target. The native release-build matrix already proves both

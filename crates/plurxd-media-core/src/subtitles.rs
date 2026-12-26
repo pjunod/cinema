@@ -1965,6 +1965,9 @@ const SPARSE_DEADLINE: Duration = Duration::from_secs(120);
 /// rebased one for [`SparseTimeline::Rebased`], the file's own for `Raw`.
 /// `source_version`, when given, is the object identity the subset must be
 /// read from (an attested source).
+/// `scratch` is an existing directory of the caller's cache: the subset is an
+/// unlinked file there, because the system temporary directory is read-only
+/// under the shipped unit.
 pub async fn sparse_subtitle_input(
     file: &MediaFile,
     ordinals: &[i64],
@@ -1972,6 +1975,7 @@ pub async fn sparse_subtitle_input(
     timeline: SparseTimeline,
     source_version: Option<&str>,
     work: crate::process_control::ChildWork,
+    scratch: &Path,
 ) -> Result<Option<SparseInput>, crate::mkv_sparse::SparseError> {
     // Explicitly propagate task cancellation across spawn_blocking and its
     // scoped read workers. Dropping the future also stops future read calls;
@@ -2034,6 +2038,7 @@ pub async fn sparse_subtitle_input(
         work,
         &cancellation,
         foreground_reader,
+        scratch,
     )
     .await;
     if let Some(input) = foreground_input {
@@ -2152,6 +2157,7 @@ async fn sparse_subtitle_input_optional(
     work: crate::process_control::ChildWork,
     cancellation: &tokio_util::sync::CancellationToken,
     foreground: Option<Arc<SparseRangeReader>>,
+    scratch: &Path,
 ) -> Option<SparseInput> {
     use crate::mkv_sparse::SparseError;
 
@@ -2282,7 +2288,26 @@ async fn sparse_subtitle_input_optional(
         input_args.push(format!("{:.6}", -start));
     }
     let blocks = subset.blocks;
-    let input = write_sparse_subset(subset.bytes).await?;
+    let input = match write_sparse_subset(subset.bytes, scratch).await {
+        Ok(input) => input,
+        Err(error) => {
+            // Once per file, as `note_sparse_refusal`: windows ask again.
+            if first_sparse_failure(file.id) {
+                tracing::warn!(
+                    file_id = file.id,
+                    %error,
+                    "the subtitle cue subset could not be staged; demuxing the source"
+                );
+            } else {
+                tracing::debug!(
+                    file_id = file.id,
+                    %error,
+                    "the subtitle cue subset could not be staged; demuxing the source"
+                );
+            }
+            return None;
+        }
+    };
     tracing::info!(
         file_id = file.id,
         ordinals = ?ordinals,
@@ -2359,28 +2384,36 @@ type SparseFile = (std::fs::File,);
 #[cfg(windows)]
 type SparseFile = (std::fs::File, tempfile::NamedTempFile);
 
-async fn write_sparse_subset(bytes: Vec<u8>) -> Option<SparseFile> {
+/// The cache directory a sidecar's temporary output is being written in.
+fn sidecar_directory(tmp: &Path) -> &Path {
+    tmp.parent().unwrap_or(tmp)
+}
+
+async fn write_sparse_subset(bytes: Vec<u8>, scratch: &Path) -> std::io::Result<SparseFile> {
     use std::io::{Seek, Write};
+    let scratch = scratch.to_path_buf();
     tokio::task::spawn_blocking(move || {
         #[cfg(unix)]
         {
-            let mut file = tempfile::tempfile().ok()?;
-            file.write_all(&bytes).ok()?;
-            file.rewind().ok()?;
-            Some((file,))
+            let mut file = tempfile::tempfile_in(&scratch)?;
+            file.write_all(&bytes)?;
+            file.rewind()?;
+            Ok((file,))
         }
         #[cfg(windows)]
         {
-            let mut named = tempfile::NamedTempFile::new().ok()?;
-            named.write_all(&bytes).ok()?;
-            named.flush().ok()?;
-            let mut file = named.reopen().ok()?;
-            file.rewind().ok()?;
-            Some((file, named))
+            let mut named = tempfile::Builder::new()
+                .prefix(".tmp-cue-subset-")
+                .tempfile_in(&scratch)?;
+            named.write_all(&bytes)?;
+            named.flush()?;
+            let mut file = named.reopen()?;
+            file.rewind()?;
+            Ok((file, named))
         }
     })
     .await
-    .ok()?
+    .map_err(std::io::Error::other)?
 }
 
 /// The empty-track answer a subset with no blocks stands for.
@@ -3161,6 +3194,7 @@ pub(crate) async fn extract_vtt_window(
         SparseTimeline::Rebased,
         None,
         crate::process_control::ChildWork::realtime("subtitle window for the playhead"),
+        sidecar_directory(tmp),
     )
     .await
     .map_err(|error| error.to_string())?
@@ -3524,10 +3558,17 @@ async fn extract_vtt_without_demux(
             .map_err(|e| e.to_string())?;
         return Ok(true);
     }
-    let Some(sparse) =
-        sparse_subtitle_input(file, &[index], None, SparseTimeline::Rebased, None, work)
-            .await
-            .map_err(|error| error.to_string())?
+    let Some(sparse) = sparse_subtitle_input(
+        file,
+        &[index],
+        None,
+        SparseTimeline::Rebased,
+        None,
+        work,
+        sidecar_directory(tmp),
+    )
+    .await
+    .map_err(|error| error.to_string())?
     else {
         return Ok(false);
     };

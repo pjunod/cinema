@@ -73,6 +73,20 @@ async fn brokered_packet_probe_launches_with_a_bound_descriptor_manifest() {
             source_lifetime::launch_snapshot().unverified,
             before.unverified + 1
         );
+        let folded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = std::sync::Arc::clone(&folded);
+        let output = super::brokered_packet_probe(
+            &mut command,
+            Duration::from_secs(5),
+            4,
+            Some(Box::new(move |chunk| {
+                seen.lock().expect("fold").extend_from_slice(chunk);
+            })),
+        )
+        .await
+        .expect("folded brokered packet probe");
+        assert!(output.status.success() && output.stdout.is_empty());
+        assert_eq!(*folded.lock().expect("fold"), b"{\"packets\":[]}\n");
     }
 }
 
@@ -1848,6 +1862,45 @@ fn a_failed_main10_decode_probe_is_retried_after_a_bounded_backoff() {
     assert!(super::HEVC_MAIN10_PROBE_CLIP.len() < 16 * 1024);
 }
 
+/// The clip reaches the decoder as a held descriptor, never as a file in the
+/// system temporary directory, which the shipped unit makes read-only: there
+/// the probe answered "no GPU decode" without running. Decoded in software
+/// here, because the claim is about the input and a runner has no GPU.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_main10_probe_clip_needs_no_system_temp_directory() {
+    plurx_core::testfixtures::require_ffmpeg();
+    if crate::without_system_temp(
+        "ffmpeg::tests::the_main10_probe_clip_needs_no_system_temp_directory",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let clip = super::hevc_main10_probe_clip().await.expect("probe clip");
+    let mut decode = tokio::process::Command::new(plurx_core::testfixtures::ffmpeg());
+    decode.args([
+        "-v",
+        "error",
+        "-xerror",
+        "-i",
+        "/dev/fd/3",
+        "-frames:v",
+        "1",
+        "-f",
+        "null",
+        "-",
+    ]);
+    super::inherit_file_descriptors(&mut decode, &[(&clip, 3)]);
+    let status = crate::process_control::status_job_owned(
+        &mut decode,
+        crate::process_control::ChildWork::background("test"),
+    )
+    .await
+    .expect("decoder ran");
+    assert!(status.success(), "{status}");
+}
+
 #[tokio::test]
 async fn source_capability_diagnostics_redact_quoted_urls_without_mutating_arguments() {
     let nonce = "0123456789abcdef0123456789ABCDEF";
@@ -2022,4 +2075,47 @@ fn a_child_dropped_off_the_runtime_tells_its_keeper_instead_of_panicking() {
         vec![OriginalWorkUncertainty::RuntimeUnavailable]
     );
     drop(runtime);
+}
+
+/// One failed startup probe must not decide the device for the process: a
+/// failure is asked again after its backoff, and a success is kept.
+#[tokio::test]
+async fn a_failed_device_proof_is_retried_and_a_success_is_kept() {
+    let proof = DeviceProof::new();
+    assert!(!proof.prove(true, || async { false }).await);
+    // Within the backoff nothing runs.
+    assert!(
+        !proof
+            .prove(true, || async { panic!("probed during its backoff") })
+            .await
+    );
+    proof.state().retry_at = Some(std::time::Instant::now());
+    assert!(proof.prove(true, || async { true }).await);
+    assert!(
+        proof
+            .prove(true, || async { panic!("probed a proved device") })
+            .await
+    );
+}
+
+/// A caller that must not wait answers `false` beside a running probe; one
+/// that may wait takes that probe's answer instead of running a second.
+#[tokio::test]
+async fn a_device_proof_runs_one_probe_at_a_time() {
+    let proof = DeviceProof::new();
+    let release = tokio::sync::Notify::new();
+    let first = proof.prove(true, || async {
+        release.notified().await;
+        true
+    });
+    let second = async {
+        assert!(
+            !proof
+                .prove(false, || async { panic!("second probe") })
+                .await
+        );
+        release.notify_one();
+        proof.prove(true, || async { panic!("second probe") }).await
+    };
+    assert_eq!(tokio::join!(biased; first, second), (true, true));
 }

@@ -77,6 +77,7 @@ libc = { workspace = true }
 futures-util = { workspace = true }
 mime_guess = { workspace = true }
 mdns-sd = { workspace = true }
+if-addrs = { workspace = true }
 uuid = { workspace = true }
 reqwest = { workspace = true }
 qrcode = { workspace = true }

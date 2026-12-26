@@ -40,8 +40,12 @@ pub struct TitleDemand {
     pub scanner_generation: i64,
     #[serde(default)]
     pub aggregate_current: bool,
+    /// The node a live viewer head or the stale-verdict sweep's reopen is for.
     #[serde(default)]
     pub fel_head_target: Option<String>,
+    /// The exact recipe a viewer's head was requested for. `None` for the
+    /// sweep's reopen, which has no deadline: its node measures the recipe it
+    /// runs when the reopen is claimed, not the one it ran when queued.
     #[serde(default)]
     pub fel_head_recipe: Option<String>,
 }
@@ -255,17 +259,23 @@ pub struct PublishTitleJob {
     pub now_ms: i64,
 }
 
+// `background_jobs_file_source` finds a file's jobs only when the other side
+// has no type affinity: against a bare INTEGER column SQLite converts the
+// payload value first and reads every job of the kind instead. The unary `+`
+// in `json_extract(j.payload_json,'$.file_id')=+file.id` removes it. Payload
+// file ids are always JSON integers, so the comparison is the same.
 const DEMAND_ROWS: &str = r#"
 WITH candidates AS (
  SELECT d.revision,d.terminal,d.scanner_digest,d.scanner_generation,d.aggregate_revision,file.id,file.size,file.mtime,file.probe_json,
- (SELECT json_object('node',w.target_node_id,'recipe',w.request_digest)
+ (SELECT json_object('node',w.target_node_id,
+   'recipe',CASE w.consumer_kind WHEN 'native_fel_head' THEN w.request_digest END)
   FROM background_jobs j JOIN background_job_waiters w ON w.job_id=j.id
   WHERE ((w.consumer_kind='native_fel_head' AND w.deadline_ms>json_extract($1,'$.now'))
     OR (w.consumer_kind='fel_requalification' AND w.deadline_ms IS NULL))
     AND w.state IN ('pending','awaiting_hydration')
     AND NOT EXISTS(SELECT 1 FROM settings WHERE key='internal.cluster_job_owner_removed.'||w.target_node_id)
     AND j.kind='dv_title_scan' AND j.payload_version=1 AND j.state IN ('queued','running')
-    AND json_extract(j.payload_json,'$.file_id')=file.id
+    AND json_extract(j.payload_json,'$.file_id')=+file.id
     AND json_extract(j.payload_json,'$.source_size')=file.size
     AND json_extract(j.payload_json,'$.source_mtime')=file.mtime
     AND json_extract(j.payload_json,'$.probe_revision')=d.revision
@@ -279,7 +289,7 @@ WITH candidates AS (
    THEN json_extract(file.probe_json,'$.plurx_dv_fel_requests_v3') ELSE '{}' END) r
    ON r.key=w.consumer_ref AND json_extract(r.value,'$.identity')=w.consumer_ref
   WHERE d.terminal=0 AND j.kind='dv_title_scan' AND j.payload_version=1 AND j.state IN ('queued','running')
-   AND json_extract(j.payload_json,'$.file_id')=file.id
+   AND json_extract(j.payload_json,'$.file_id')=+file.id
    AND json_extract(j.payload_json,'$.source_size')=file.size
    AND json_extract(j.payload_json,'$.source_mtime')=file.mtime
    AND json_extract(j.payload_json,'$.probe_revision')=d.revision
@@ -297,11 +307,11 @@ SELECT json_object('file_id',file.id,'probe_revision',file.revision,
  'fel_head_target',json_extract(file.fel_head,'$.node'),
  'fel_head_recipe',json_extract(file.fel_head,'$.recipe'),
  'active_job_id',(SELECT j.id FROM background_jobs j WHERE j.kind='dv_title_scan' AND j.payload_version=1 AND j.state IN ('queued','running')
-  AND json_extract(j.payload_json,'$.file_id')=file.id AND json_extract(j.payload_json,'$.probe_revision')=file.revision
+  AND json_extract(j.payload_json,'$.file_id')=+file.id AND json_extract(j.payload_json,'$.probe_revision')=file.revision
   AND json_extract(j.payload_json,'$.source_size')=file.size AND json_extract(j.payload_json,'$.source_mtime')=file.mtime
   AND json_extract(j.payload_json,'$.scanner_digest')=file.scanner_digest ORDER BY CASE WHEN j.state='running' AND j.lease_expires_ms>json_extract($1,'$.now') THEN 0 WHEN j.state='queued' THEN 1 ELSE 2 END,j.created_at_ms,j.id LIMIT 1),
  'queued_job_id',(SELECT j.id FROM background_jobs j WHERE j.kind='dv_title_scan' AND j.payload_version=1 AND j.state='queued'
-  AND json_extract(j.payload_json,'$.file_id')=file.id
+  AND json_extract(j.payload_json,'$.file_id')=+file.id
   AND json_extract(j.payload_json,'$.source_size')=file.size AND json_extract(j.payload_json,'$.source_mtime')=file.mtime
   AND json_extract(j.payload_json,'$.probe_revision')=file.revision
   AND json_extract(j.payload_json,'$.scanner_digest')=COALESCE(json_extract($1,'$.scanner'),file.scanner_digest)
@@ -321,7 +331,7 @@ WHERE file.revision>json_extract($1,'$.after') AND file.revision<=json_extract($
  AND (json_array_length(file.playback_recipes)>0 OR NOT EXISTS(SELECT 1 FROM json_each(CASE WHEN json_type(file.probe_json,'$.plurx_dv_fel_requests_v3')='object'
  THEN json_extract(file.probe_json,'$.plurx_dv_fel_requests_v3') ELSE '{}' END))
  OR NOT EXISTS(SELECT 1 FROM background_jobs j WHERE j.kind='dv_title_scan' AND (j.state='cancelling' OR (j.state='running' AND j.lease_expires_ms>json_extract($1,'$.now')))
-  AND json_extract(j.payload_json,'$.file_id')=file.id))
+  AND json_extract(j.payload_json,'$.file_id')=+file.id))
  -- A fragment-index pass about to read this file publishes the same
  -- aggregate from the same pages through its DvTitleRide (DV-TITLE-SCAN.md).
  -- A maintenance scan started meanwhile reads the whole remux a second time
@@ -447,7 +457,7 @@ FROM dv_title_jobs_demand d WHERE revision=json_extract($1,'$.revision')
   OR ((SELECT seq FROM sqlite_sequence WHERE name='dv_title_jobs_demand')<9223372036854775807
    AND NOT EXISTS(SELECT 1 FROM background_jobs j
     WHERE j.kind='dv_title_scan' AND j.state IN ('queued','running','cancelling')
-     AND json_extract(j.payload_json,'$.file_id')=d.file_id
+     AND json_extract(j.payload_json,'$.file_id')=+d.file_id
      AND json_extract(j.payload_json,'$.probe_revision')=d.revision
      AND (json_extract($1,'$.now_ms') IS NULL OR EXISTS(
       SELECT 1 FROM background_job_waiters w WHERE w.job_id=j.id
@@ -481,7 +491,7 @@ WHERE json_valid(f.probe_json)
  AND json_extract(f.probe_json,'$.plurx_dv_title_v1.complete')=1
  AND NOT EXISTS(SELECT 1 FROM background_jobs j WHERE j.kind='dv_title_scan'
   AND j.state IN ('queued','running','cancelling')
-  AND json_extract(j.payload_json,'$.file_id')=d.file_id)
+  AND json_extract(j.payload_json,'$.file_id')=+d.file_id)
 "#;
 
 /// Re-point title demand from a predecessor scanner to `scanner` in place,
@@ -666,7 +676,7 @@ WITH input AS (SELECT json($1) AS body), verdict AS (
   WHEN d.scanner_digest IS NOT json_extract(body,'$.output.scanner_digest')
    AND EXISTS(SELECT 1 FROM background_jobs job WHERE job.kind='dv_title_scan'
     AND job.state IN ('queued','running','cancelling')
-    AND json_extract(job.payload_json,'$.file_id')=d.file_id) THEN 'busy'
+    AND json_extract(job.payload_json,'$.file_id')=+d.file_id) THEN 'busy'
   WHEN d.scanner_generation<json_extract(body,'$.output.scanner_generation') THEN 'unbound'
   WHEN d.terminal=1 AND d.aggregate_revision=d.revision THEN 'current'
   ELSE 'published' END AS outcome
@@ -1239,9 +1249,9 @@ WHERE f.dv_profile=7 AND f.dv_el_present=1 AND json_valid(f.probe_json) AND ((",
    WHERE CASE WHEN r.type='object' THEN COALESCE(json_extract(r.value,'$.recipe_version'),0)<4 ELSE 1 END))"#
 );
 
-/// The most of `node`'s own queued sweep reopens one listing returns, so a
-/// pile of them cannot crowd out titles not yet reopened.
-const OWN_REOPEN_LISTING: u32 = 32;
+/// The most of each kind of queued title one listing returns, so a pile of
+/// them cannot crowd out titles not yet reopened.
+const QUEUED_STALE_LISTING: u32 = 32;
 
 /// The titles `node`'s `Requalify` turns should take, oldest generation
 /// first within each part, bounded by `limit`:
@@ -1252,9 +1262,15 @@ const OWN_REOPEN_LISTING: u32 = 32;
 ///   which is served first). The waiter is durable, so this listing is too:
 ///   a turn the reader cap refused, or a restart, does not lose the title to
 ///   the maintenance walk.
+/// - then titles whose queued title job is for no node in particular (an M7
+///   reopen) and which `node` may claim now. A title has one job at a time, so
+///   no reopen can be queued beside it; `node` measures its verdict under that
+///   job and hands it back, instead of leaving both to the maintenance walk
+///   (file 5420 waited behind one from 2026-12-20). Only with a current
+///   aggregate, so the turn never starts a whole-title scan.
 /// - then settled titles with no title job in flight.
 ///
-/// Both are complete Profile 7 FEL titles under `scanner` whose stored
+/// All are complete Profile 7 FEL titles under `scanner` whose stored
 /// verdict was measured under another FEL identity (reconstruction, recipe
 /// or encoder class): what a head measurement on the existing aggregate can
 /// re-qualify (the same conditions its enqueue admits).
@@ -1296,6 +1312,18 @@ pub(super) async fn stale_fel_titles<T: QueueSql>(
     );
     use super::background_jobs_observation::job_paused_sql;
     let claim = claim_state!();
+    let queued = "job.kind='dv_title_scan' AND job.payload_version=1 AND job.state='queued'
+     AND json_extract(job.payload_json,'$.file_id')=+f.id
+     AND json_extract(job.payload_json,'$.probe_revision')=d.revision
+     AND json_extract(job.payload_json,'$.scanner_digest')=d.scanner_digest
+     AND json_extract(job.payload_json,'$.source_size')=f.size
+     AND json_extract(job.payload_json,'$.source_mtime')=f.mtime";
+    // The claim's own job gates (pause, retry backoff and deadline, attempt
+    // budget, this node's membership): a job they refuse is not offered, or
+    // its turn would retry every backoff until they lift.
+    let claimable = format!(
+        "EXISTS(SELECT 1 FROM background_jobs WHERE background_jobs.id=job.id AND {claim})"
+    );
     let rows = store
         .queue_sql(
             format!(
@@ -1304,29 +1332,33 @@ pub(super) async fn stale_fel_titles<T: QueueSql>(
   FROM dv_title_jobs_demand d JOIN files f ON f.id=d.file_id
   WHERE d.terminal=0 AND d.scanner_digest=json_extract($1,'$.scanner') AND {stale}
    AND EXISTS(SELECT 1 FROM background_jobs job JOIN background_job_waiters w ON w.job_id=job.id
-    WHERE job.kind='dv_title_scan' AND job.payload_version=1 AND job.state='queued'
-     AND json_extract(job.payload_json,'$.file_id')=f.id
-     AND json_extract(job.payload_json,'$.probe_revision')=d.revision
-     AND json_extract(job.payload_json,'$.scanner_digest')=d.scanner_digest
-     AND json_extract(job.payload_json,'$.source_size')=f.size
-     AND json_extract(job.payload_json,'$.source_mtime')=f.mtime
+    WHERE {queued}
      AND w.consumer_kind='fel_requalification' AND w.state='pending'
      AND w.target_node_id=json_extract($1,'$.node')
      AND NOT EXISTS(SELECT 1 FROM background_job_waiters v WHERE v.job_id=job.id
       AND v.consumer_kind='native_fel_head' AND v.state IN ('pending','awaiting_hydration')
       AND v.deadline_ms>json_extract($1,'$.now'))
-     -- The claim's own job gates (pause, retry backoff and deadline,
-     -- attempt budget, this node's membership): a reopen they refuse is not
-     -- offered, or its turn would retry every backoff until they lift.
-     AND EXISTS(SELECT 1 FROM background_jobs WHERE background_jobs.id=job.id AND {claim}))
-  ORDER BY d.revision LIMIT json_extract($1,'$.own'))
+     AND {claimable})
+  ORDER BY d.revision LIMIT json_extract($1,'$.queued'))
  UNION ALL
  SELECT * FROM (SELECT f.id,1 AS part,d.revision AS revision
+  FROM dv_title_jobs_demand d JOIN files f ON f.id=d.file_id
+  WHERE d.terminal=0 AND d.scanner_digest=json_extract($1,'$.scanner')
+   AND d.aggregate_revision=d.revision AND {stale}
+   AND EXISTS(SELECT 1 FROM background_jobs job WHERE {queued}
+     AND NOT EXISTS(SELECT 1 FROM background_job_waiters v WHERE v.job_id=job.id
+      AND v.consumer_kind IN ('fel_requalification','native_fel_head','playback_qualification')
+      AND v.state IN ('pending','awaiting_hydration')
+      AND (v.deadline_ms IS NULL OR v.deadline_ms>json_extract($1,'$.now')))
+     AND {claimable})
+  ORDER BY d.revision LIMIT json_extract($1,'$.queued'))
+ UNION ALL
+ SELECT * FROM (SELECT f.id,2 AS part,d.revision AS revision
   FROM dv_title_jobs_demand d JOIN files f ON f.id=d.file_id
   WHERE d.terminal=1 AND d.scanner_digest=json_extract($1,'$.scanner') AND {stale}
    AND NOT EXISTS(SELECT 1 FROM background_jobs job WHERE job.kind='dv_title_scan'
     AND job.state IN ('queued','running','cancelling')
-    AND json_extract(job.payload_json,'$.file_id')=f.id)
+    AND json_extract(job.payload_json,'$.file_id')=+f.id)
   ORDER BY d.revision LIMIT json_extract($1,'$.limit'))
 ) ORDER BY part,revision LIMIT json_extract($1,'$.limit')"
             ),
@@ -1337,7 +1369,7 @@ pub(super) async fn stale_fel_titles<T: QueueSql>(
                 "now": now_ms,
                 "node_id": node,
                 "now_ms": now_ms,
-                "own": limit.min(OWN_REOPEN_LISTING),
+                "queued": limit.min(QUEUED_STALE_LISTING),
                 "limit": limit,
             }))?,
             false,
@@ -1409,7 +1441,7 @@ WHERE d.terminal=1 AND d.scanner_digest IS NOT NULL
   AND (o.identity IS NOT json_extract($1,'$.identity') OR o.fit_table IS NOT {current})) OR {legacy_stop})
  AND NOT EXISTS(SELECT 1 FROM background_jobs job WHERE job.kind='dv_title_scan'
   AND job.state IN ('queued','running','cancelling')
-  AND json_extract(job.payload_json,'$.file_id')=f.id)",
+  AND json_extract(job.payload_json,'$.file_id')=+f.id)",
         field = crate::scan::dv_title::PROBE_FIELD
     );
     let rows = store
@@ -1632,7 +1664,7 @@ UPDATE dv_title_jobs_demand AS d SET terminal=0 WHERE d.file_id=json_extract($1,
   AND json_extract(f.probe_json,'$.plurx_dv_fel_requests_v3.'||json_extract($1,'$.identity')||'.source_size')=f.size
   AND json_extract(f.probe_json,'$.plurx_dv_fel_requests_v3.'||json_extract($1,'$.identity')||'.source_mtime')=f.mtime)
  AND NOT EXISTS(SELECT 1 FROM background_jobs j WHERE j.kind='dv_title_scan' AND j.state IN ('queued','running','cancelling')
-  AND json_extract(j.payload_json,'$.file_id')=d.file_id)
+  AND json_extract(j.payload_json,'$.file_id')=+d.file_id)
 "#.into(),encoded.clone())]).await?;
     let rows=store.queue_sql(r#"
 SELECT 'true' AS result_json FROM files f WHERE f.id=json_extract($1,'$.file')
@@ -1651,6 +1683,37 @@ SELECT 'true' AS result_json FROM files f WHERE f.id=json_extract($1,'$.file')
     Ok(!rows.is_empty())
 }
 
+/// Whether `$.title_viewer` may hold demand on title `d`: the title is unbound
+/// or bound to the viewer's own scanner, the viewer's exact recipe is still
+/// registered (so unmeasured) for the current source, and this viewer's last
+/// scan of the generation was not cancelled or failed. Every statement of
+/// `attach_viewer` asks exactly this, so none can hold without the others.
+const VIEWER_MAY_ATTACH: &str = r#"d.file_id=json_extract($1,'$.title_viewer.file_id')
+ AND (d.scanner_digest IS NULL OR d.scanner_digest=json_extract($1,'$.title_viewer.scanner_digest'))
+ AND d.scanner_generation<=json_extract($1,'$.title_viewer.scanner_generation')
+ AND NOT EXISTS(SELECT 1 FROM background_job_waiters w JOIN background_jobs j ON j.id=w.job_id
+  WHERE w.request_scope='playback-qualification' AND w.request_id=json_extract($1,'$.title_viewer.viewer')
+   AND (w.consumer_ref=json_extract($1,'$.title_viewer.request.identity') OR w.consumer_ref=json_extract($1,'$.title_viewer.viewer'))
+   AND j.kind='dv_title_scan' AND j.state IN ('cancelling','cancelled','failed')
+   AND json_extract(j.payload_json,'$.probe_revision')=d.revision
+   AND json_extract(j.payload_json,'$.source_size')=json_extract($1,'$.title_viewer.request.source_size')
+   AND json_extract(j.payload_json,'$.source_mtime')=json_extract($1,'$.title_viewer.request.source_mtime'))
+ AND EXISTS(SELECT 1 FROM files f WHERE f.id=d.file_id AND f.size=json_extract($1,'$.title_viewer.request.source_size')
+  AND f.mtime=json_extract($1,'$.title_viewer.request.source_mtime') AND f.dv_profile=7 AND f.dv_el_present=1 AND json_valid(f.probe_json)
+  AND json_extract(f.probe_json,'$.plurx_dv_fel_requests_v3.'||json_extract($1,'$.title_viewer.request.identity')||'.identity')=json_extract($1,'$.title_viewer.request.identity')
+  AND json_extract(f.probe_json,'$.plurx_dv_fel_requests_v3.'||json_extract($1,'$.title_viewer.request.identity')||'.source_size')=f.size
+  AND json_extract(f.probe_json,'$.plurx_dv_fel_requests_v3.'||json_extract($1,'$.title_viewer.request.identity')||'.source_mtime')=f.mtime)"#;
+
+/// The live scan of title `d` a viewer can join, or NULL.
+const VIEWER_LIVE_SCAN: &str = r#"(SELECT live.id FROM background_jobs live
+ WHERE live.kind='dv_title_scan' AND live.payload_version=1 AND live.state IN ('queued','running')
+  AND json_extract(live.payload_json,'$.file_id')=+d.file_id
+  AND json_extract(live.payload_json,'$.source_size')=json_extract($1,'$.title_viewer.request.source_size')
+  AND json_extract(live.payload_json,'$.source_mtime')=json_extract($1,'$.title_viewer.request.source_mtime')
+  AND json_extract(live.payload_json,'$.probe_revision')=d.revision
+  AND json_extract(live.payload_json,'$.scanner_digest')=json_extract($1,'$.title_viewer.scanner_digest')
+ ORDER BY live.created_at_ms,live.id LIMIT 1)"#;
+
 /// The live-demand waiter a viewer holds on its title's scan while a play
 /// waits for that title's FEL measurement. Background source readers take
 /// turns one at a time, and only playback demand may read alongside them, so
@@ -1662,13 +1725,15 @@ SELECT 'true' AS result_json FROM files f WHERE f.id=json_extract($1,'$.file')
 /// settles the remaining maintenance work. It does not lift the hard cap on
 /// concurrent source readers or the foreground owner's own priority: the scan
 /// still reads only in the gaps the viewer's playback leaves.
+///
+/// The scan and the viewer's waiter commit together under one predicate: a scan
+/// is queued here only with the waiter that justifies it. A declined admission
+/// (a cancelling scan, a full queue) leaves the title reopened for a later try.
 pub(super) async fn attach_viewer<T: QueueSql>(
     store: &T,
     input: TitleViewerRequest,
 ) -> Result<bool, StoreError> {
-    use super::background_jobs::{
-        enqueue_body, EnqueueJob, EnqueueOutcome, JobPayload, JobRequest, ENQUEUE_SQL,
-    };
+    use super::background_jobs::{enqueue_body, EnqueueJob, JobPayload, JobRequest, ENQUEUE_SQL};
     if input.file_id <= 0
         || input.viewer.is_empty()
         || input.viewer.len() > 128
@@ -1681,138 +1746,128 @@ pub(super) async fn attach_viewer<T: QueueSql>(
     {
         return Err(StoreError::Task("invalid title viewer demand".into()));
     }
-    let body = encode(&input)?;
-    // Binding an unbound generation is safe; a viewer never rotates another
-    // installed scanner's authority. Reopening happens at the explicit event,
-    // never in the scheduler's read-only discovery loop.
-    let rows=store.queue_sql(r#"
-UPDATE dv_title_jobs_demand AS d SET scanner_digest=json_extract($1,'$.scanner_digest'),
- scanner_generation=json_extract($1,'$.scanner_generation'),terminal=0
-WHERE d.file_id=json_extract($1,'$.file_id') AND (scanner_digest IS NULL OR scanner_digest=json_extract($1,'$.scanner_digest'))
- AND scanner_generation<=json_extract($1,'$.scanner_generation')
- AND NOT EXISTS(SELECT 1 FROM background_job_waiters w JOIN background_jobs j ON j.id=w.job_id
-  WHERE w.request_scope='playback-qualification' AND w.request_id=json_extract($1,'$.viewer')
-   AND (w.consumer_ref=json_extract($1,'$.request.identity') OR w.consumer_ref=json_extract($1,'$.viewer'))
-   AND j.kind='dv_title_scan' AND j.state IN ('cancelling','cancelled','failed')
-   AND json_extract(j.payload_json,'$.probe_revision')=d.revision
-   AND json_extract(j.payload_json,'$.source_size')=json_extract($1,'$.request.source_size')
-   AND json_extract(j.payload_json,'$.source_mtime')=json_extract($1,'$.request.source_mtime'))
- AND EXISTS(SELECT 1 FROM files f WHERE f.id=d.file_id AND f.size=json_extract($1,'$.request.source_size')
-  AND f.mtime=json_extract($1,'$.request.source_mtime') AND f.dv_profile=7 AND f.dv_el_present=1 AND json_valid(f.probe_json)
-  AND json_extract(f.probe_json,'$.plurx_dv_fel_requests_v3.'||json_extract($1,'$.request.identity')||'.identity')=json_extract($1,'$.request.identity')
-  AND json_extract(f.probe_json,'$.plurx_dv_fel_requests_v3.'||json_extract($1,'$.request.identity')||'.source_size')=f.size
-  AND json_extract(f.probe_json,'$.plurx_dv_fel_requests_v3.'||json_extract($1,'$.request.identity')||'.source_mtime')=f.mtime)
-RETURNING json_object('revision',revision) AS result_json
-"#.into(),body.clone(),true,true).await?;
     #[derive(Deserialize)]
-    struct Bound {
+    struct Title {
         revision: i64,
+        live: bool,
     }
-    let Some(row) = rows.first() else {
-        return Ok(false);
-    };
-    let revision = decode::<Bound>(row)?.revision;
-    let mut body_value =
-        serde_json::to_value(&input).map_err(|e| StoreError::Task(e.to_string()))?;
-    body_value["revision"] = revision.into();
-    let body = encode(&body_value)?;
     let rows = store
         .queue_sql(
-            r#"
-SELECT json_quote(j.id) AS result_json FROM background_jobs j
-WHERE j.kind='dv_title_scan' AND j.payload_version=1 AND j.state IN ('queued','running')
- AND json_extract(j.payload_json,'$.file_id')=json_extract($1,'$.file_id')
- AND json_extract(j.payload_json,'$.source_size')=json_extract($1,'$.request.source_size')
- AND json_extract(j.payload_json,'$.source_mtime')=json_extract($1,'$.request.source_mtime')
- AND json_extract(j.payload_json,'$.probe_revision')=json_extract($1,'$.revision')
- AND json_extract(j.payload_json,'$.scanner_digest')=json_extract($1,'$.scanner_digest')
-ORDER BY j.created_at_ms,j.id LIMIT 1
-"#
-            .into(),
-            body.clone(),
+            format!(
+                "SELECT json_object('revision',d.revision,
+ 'live',json(CASE WHEN {VIEWER_LIVE_SCAN} IS NULL THEN 'false' ELSE 'true' END)) AS result_json
+FROM dv_title_jobs_demand d WHERE {VIEWER_MAY_ATTACH}"
+            ),
+            encode(&serde_json::json!({"title_viewer": input}))?,
             false,
             true,
         )
         .await?;
-    let job_id = if let Some(row) = rows.first() {
-        decode::<String>(row)?
-    } else {
-        let episode = uuid::Uuid::new_v4().to_string();
-        let enqueue = EnqueueJob {
-            id: episode.clone(),
-            payload: JobPayload::DvTitleScan {
-                file_id: input.file_id,
-                source_size: input.request.source_size,
-                source_mtime: input.request.source_mtime,
-                probe_revision: revision,
-                scanner_digest: input.scanner_digest.clone(),
-            },
-            dedupe_key: format!(
-                "dv-title-generation:{}:{}:{}",
-                input.file_id, revision, input.scanner_digest
-            ),
-            priority: 0,
-            not_before_ms: input.now_ms,
-            now_ms: input.now_ms,
-            request: JobRequest {
-                scope: "dv-title-maintenance".into(),
-                request_id: episode,
-                request_digest: input.request.identity.clone(),
-                consumer_kind: "dv_title_scan".into(),
-                consumer_ref: input.file_id.to_string(),
-                target_node_id: None,
-                deadline_ms: None,
-                retain_identity: false,
-            },
-        };
-        enqueue.validate()?;
-        // A viewer waits on this scan, so a draining group never declines
-        // it: drain holds back new background work, never a waiting viewer.
-        // Its playback waiter is attached below in a separate statement; if
-        // that writes nothing (the source or request moved on), the scan is
-        // left as ordinary title maintenance.
-        let mut body = enqueue_body(store, &enqueue).await?;
-        body["viewer_waited"] = 1.into();
-        let rows = store
-            .queue_sql(ENQUEUE_SQL.to_owned(), encode(&body)?, true, true)
-            .await?;
-        let outcome: EnqueueOutcome = decode(rows.first().ok_or_else(|| {
-            StoreError::Task("title viewer admission returned no verdict".into())
-        })?)?;
-        match outcome {
-            EnqueueOutcome::Accepted { job_id, .. }
-            | EnqueueOutcome::Existing {
-                job_id,
-                cancelled: false,
-                ..
-            } => job_id,
-            _ => return Ok(false),
-        }
+    let Some(row) = rows.first() else {
+        return Ok(false);
     };
-    body_value["job_id"] = job_id.into();
-    let rows=store.queue_sql(r#"
-INSERT INTO background_job_waiters(request_scope,request_id,request_digest,job_id,consumer_kind,consumer_ref,
+    let title = decode::<Title>(row)?;
+    let episode = uuid::Uuid::new_v4().to_string();
+    let enqueue = EnqueueJob {
+        id: episode.clone(),
+        payload: JobPayload::DvTitleScan {
+            file_id: input.file_id,
+            source_size: input.request.source_size,
+            source_mtime: input.request.source_mtime,
+            probe_revision: title.revision,
+            scanner_digest: input.scanner_digest.clone(),
+        },
+        dedupe_key: format!(
+            "dv-title-generation:{}:{}:{}",
+            input.file_id, title.revision, input.scanner_digest
+        ),
+        priority: 0,
+        not_before_ms: input.now_ms,
+        now_ms: input.now_ms,
+        request: JobRequest {
+            scope: "dv-title-maintenance".into(),
+            request_id: episode,
+            request_digest: input.request.identity.clone(),
+            consumer_kind: "dv_title_scan".into(),
+            consumer_ref: input.file_id.to_string(),
+            target_node_id: None,
+            deadline_ms: None,
+            retain_identity: false,
+        },
+    };
+    enqueue.validate()?;
+    // A viewer waits on this scan, so a draining group never declines it:
+    // drain holds back new background work, never a waiting viewer.
+    let mut body = enqueue_body(store, &enqueue).await?;
+    body["viewer_waited"] = 1.into();
+    body["title_viewer"] =
+        serde_json::to_value(&input).map_err(|error| StoreError::Task(error.to_string()))?;
+    let body = encode(&body)?;
+    let revision = "d.revision=json_extract($1,'$.payload.probe_revision')";
+    // Binding an unbound generation is safe; a viewer never rotates another
+    // installed scanner's authority. Reopening happens at the explicit event,
+    // never in the scheduler's read-only discovery loop.
+    let mut statements = vec![(
+        format!(
+            "UPDATE dv_title_jobs_demand AS d SET scanner_digest=json_extract($1,'$.title_viewer.scanner_digest'),
+ scanner_generation=json_extract($1,'$.title_viewer.scanner_generation'),terminal=0
+WHERE {revision} AND {VIEWER_MAY_ATTACH}"
+        ),
+        body.clone(),
+    )];
+    // A renewal joins the live scan without sending an admission it would not
+    // use. A scan that ends before this commits leaves the renewal unwritten,
+    // and the viewer's next exchange starts another.
+    if !title.live {
+        let provided = format!(
+            "WITH provided AS (SELECT json($1) AS body WHERE EXISTS(SELECT 1 FROM dv_title_jobs_demand d
+ WHERE {revision} AND {VIEWER_MAY_ATTACH} AND {VIEWER_LIVE_SCAN} IS NULL)), input AS MATERIALIZED ("
+        );
+        statements.push((
+            ENQUEUE_SQL.replacen(
+                "WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (",
+                &provided,
+                1,
+            ),
+            body.clone(),
+        ));
+    }
+    // One row per viewer, holding its current interest. Whether the viewer may
+    // wait is the predicate's answer alone: a row settled for an earlier
+    // request or generation does not refuse a recipe that is unmeasured again.
+    statements.push((
+        format!(
+            "INSERT INTO background_job_waiters(request_scope,request_id,request_digest,job_id,consumer_kind,consumer_ref,
  priority,state,target_node_id,deadline_ms,receipt_expires_ms,created_at_ms,updated_at_ms)
-SELECT 'playback-qualification',json_extract($1,'$.viewer'),json_extract($1,'$.viewer'),j.id,
- 'playback_qualification',json_extract($1,'$.request.identity'),3,'pending',NULL,
- json_extract($1,'$.deadline_ms'),json_extract($1,'$.deadline_ms'),json_extract($1,'$.now_ms'),json_extract($1,'$.now_ms')
-FROM background_jobs j JOIN dv_title_jobs_demand d ON d.file_id=json_extract(j.payload_json,'$.file_id')
- JOIN files f ON f.id=d.file_id
-WHERE j.id=json_extract($1,'$.job_id') AND j.kind='dv_title_scan' AND j.payload_version=1 AND j.state IN ('queued','running')
- AND d.terminal=0 AND d.revision=json_extract($1,'$.revision') AND d.scanner_digest=json_extract($1,'$.scanner_digest')
- AND json_extract(j.payload_json,'$.probe_revision')=d.revision AND json_extract(j.payload_json,'$.scanner_digest')=d.scanner_digest
- AND f.size=json_extract($1,'$.request.source_size') AND f.mtime=json_extract($1,'$.request.source_mtime')
- AND json_extract(j.payload_json,'$.source_size')=f.size AND json_extract(j.payload_json,'$.source_mtime')=f.mtime
- AND json_extract(f.probe_json,'$.plurx_dv_fel_requests_v3.'||json_extract($1,'$.request.identity')||'.identity')=json_extract($1,'$.request.identity')
- AND json_extract(f.probe_json,'$.plurx_dv_fel_requests_v3.'||json_extract($1,'$.request.identity')||'.source_size')=f.size
- AND json_extract(f.probe_json,'$.plurx_dv_fel_requests_v3.'||json_extract($1,'$.request.identity')||'.source_mtime')=f.mtime
+SELECT 'playback-qualification',json_extract($1,'$.title_viewer.viewer'),json_extract($1,'$.title_viewer.viewer'),
+ {VIEWER_LIVE_SCAN},'playback_qualification',json_extract($1,'$.title_viewer.request.identity'),3,'pending',NULL,
+ json_extract($1,'$.title_viewer.deadline_ms'),json_extract($1,'$.title_viewer.deadline_ms'),
+ json_extract($1,'$.now_ms'),json_extract($1,'$.now_ms')
+FROM dv_title_jobs_demand d
+WHERE {revision} AND d.terminal=0 AND {VIEWER_MAY_ATTACH} AND {VIEWER_LIVE_SCAN} IS NOT NULL
 ON CONFLICT(request_scope,request_id) DO UPDATE SET state='pending',job_id=excluded.job_id,
- consumer_ref=excluded.consumer_ref,request_digest=excluded.request_digest,result_ref=NULL,
- deadline_ms=excluded.deadline_ms,receipt_expires_ms=excluded.receipt_expires_ms,updated_at_ms=excluded.updated_at_ms
- WHERE background_job_waiters.state IN ('pending','awaiting_hydration','cancelled')
- OR background_job_waiters.consumer_ref!=excluded.consumer_ref
-RETURNING 'true' AS result_json
-"#.into(),encode(&body_value)?,true,true).await?;
+ consumer_ref=excluded.consumer_ref,request_digest=excluded.request_digest,result_ref=NULL,last_error_code=NULL,
+ deadline_ms=excluded.deadline_ms,receipt_expires_ms=excluded.receipt_expires_ms,updated_at_ms=excluded.updated_at_ms"
+        ),
+        body.clone(),
+    ));
+    store.queue_transaction(statements).await?;
+    // The waiter carrying this deadline is this call's own. A worker may
+    // already have settled it; that is success too.
+    let rows = store
+        .queue_sql(
+            r#"
+SELECT 'true' AS result_json FROM background_job_waiters
+WHERE request_scope='playback-qualification' AND request_id=json_extract($1,'$.title_viewer.viewer')
+ AND consumer_ref=json_extract($1,'$.title_viewer.request.identity')
+ AND deadline_ms>=json_extract($1,'$.title_viewer.deadline_ms')
+"#
+            .into(),
+            body,
+            false,
+            true,
+        )
+        .await?;
     Ok(!rows.is_empty())
 }
 
@@ -2111,3 +2166,7 @@ mod maintenance_query_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "job_file_lookup_tests.rs"]
+mod file_lookup_tests;

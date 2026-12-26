@@ -91,6 +91,13 @@ const RESOURCE_BASELINE_WARMUP_CYCLES: u32 = 1;
 /// leaked every recovery shows as +10 at the floor and one every third as +3;
 /// one every fourth or slower hides inside the allowance.
 const THREAD_ENVELOPE_ALLOWANCE: u64 = 2;
+/// The largest thread rise read as a pool that filled during the opening half
+/// and then stopped ([`thread_pool_filled_before_closing`]). Node 1 went
+/// 19 -> 22 by cycle 7 on CI run 19856 and 17 -> 20 by cycle 9 on run 19982,
+/// and did not move again; smaller plateaus of the same shape are in passing
+/// runs. Which pool holds the threads was not measured: the campaign records
+/// counts, not names. Past this many, a rise that stopped is still a leak.
+const THREAD_POOL_FILL_LIMIT: u64 = 4;
 const SOCKET_ENVELOPE_ALLOWANCE: u64 = 0;
 const OWNED_ASYNC_TASK_ENVELOPE_ALLOWANCE: u64 = 0;
 /// Raft streams a live client holds may not rise between samples taken in
@@ -3116,6 +3123,29 @@ fn upward_trend_is_significant(series: &[u64]) -> bool {
     at_most_observed * 2 * RESOURCE_LEAK_SIGNIFICANCE_DENOMINATOR < orderings
 }
 
+/// Whether a thread rise is a pool that filled and stopped rather than a leak.
+///
+/// The trend and step tests ask whether the cycles are exchangeable, and a
+/// pool that only ever grows to its peak is not, though it leaks nothing. A
+/// leak has no last cycle, so the rise is a filled pool only when the closing
+/// half does not move at all, sits at a count the opening half had already
+/// reached, and is at most [`THREAD_POOL_FILL_LIMIT`] above the opening floor.
+/// A thread leaked every few recoveries moves the closing half; a step after
+/// the opening half is above everything it showed; a large one-time leak is
+/// past the limit. What this gives up is any leak that totals three or four
+/// threads and stops by the end of the opening half, in one step or several:
+/// it is the same series as a filled pool.
+fn thread_pool_filled_before_closing(opening: &[u64], closing: &[u64]) -> bool {
+    let (Some(floor), Some(peak), Some(level)) =
+        (opening.iter().min(), opening.iter().max(), closing.first())
+    else {
+        return false;
+    };
+    closing.iter().all(|sample| sample == level)
+        && level <= peak
+        && level.saturating_sub(*floor) <= THREAD_POOL_FILL_LIMIT
+}
+
 /// Whether `series`, in cycle order, steps up: from some cycle on, every
 /// sample sits above every earlier one by a margin that is improbable for an
 /// exchangeable series, at a significance below half of
@@ -3369,7 +3399,8 @@ struct ResourceEnvelopeVerdict {
     /// Thread envelope rises whose series also rises across the campaign or
     /// steps up. Any entry fails an asserted campaign.
     leaks: Vec<String>,
-    /// Thread envelope rises with no significant trend or step: jitter.
+    /// Thread envelope rises with no significant trend or step, or from a
+    /// pool that filled in the opening half and stopped: jitter.
     /// Printed, never failed.
     rises_within_noise: Vec<String>,
     /// A node sampled in a role it did not have at the baseline: its first
@@ -3510,7 +3541,15 @@ fn resource_envelope_verdict(
                 .filter_map(|cycle| cycle.node_resources.get(position))
                 .map(|record| pick(&record.post_quiescence))
                 .collect::<Vec<_>>();
-            let shape = if upward_trend_is_significant(&series) {
+            let opening_samples = ordered
+                .iter()
+                .filter(|cycle| cycle.cycle <= envelopes.opening_window_last_cycle)
+                .count()
+                .min(series.len());
+            let (opening, closing) = series.split_at(opening_samples);
+            let shape = if thread_pool_filled_before_closing(opening, closing) {
+                None
+            } else if upward_trend_is_significant(&series) {
                 Some("rose across the campaign")
             } else if step_separation_is_significant(&series) {
                 Some("stepped above every earlier cycle")

@@ -52,9 +52,11 @@ fn representation(kind: Kind) -> Option<Representation> {
         Kind::SubtitleObject { .. } => ("image/png", MAX_IMAGE_BYTES, |bytes| {
             bytes.starts_with(b"\x89PNG\r\n\x1a\n")
         }),
-        Kind::ChapterThumbnail { .. } => ("image/jpeg", MAX_IMAGE_BYTES, |bytes| {
-            bytes.starts_with(b"\xff\xd8\xff")
-        }),
+        Kind::ChapterThumbnail { .. } | Kind::ScrubPreviewSheet { .. } => {
+            ("image/jpeg", MAX_IMAGE_BYTES, |bytes| {
+                bytes.starts_with(b"\xff\xd8\xff")
+            })
+        }
         Kind::Captions | Kind::CaptionManifest => {
             ("application/json", MAX_CAPTION_PAGE_BYTES, |bytes| {
                 bytes.first() == Some(&b'{')
@@ -63,9 +65,11 @@ fn representation(kind: Kind) -> Option<Representation> {
         Kind::CaptionSegment => ("application/json", MAX_CAPTION_SEGMENT_BYTES, |bytes| {
             bytes.first() == Some(&b'{')
         }),
-        Kind::DvActiveArea => ("application/json", MAX_MANIFEST_BYTES, |bytes| {
-            bytes.first() == Some(&b'{')
-        }),
+        Kind::ScrubPreviews | Kind::DvActiveArea => {
+            ("application/json", MAX_MANIFEST_BYTES, |bytes| {
+                bytes.first() == Some(&b'{')
+            })
+        }
         Kind::Decision | Kind::Start | Kind::Direct | Kind::Progressive => return None,
     };
     Some(Representation {

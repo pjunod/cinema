@@ -41,6 +41,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
@@ -51,6 +52,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.zIndex
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import androidx.compose.ui.platform.LocalContext
@@ -61,12 +63,15 @@ import tv.plurx.app.ui.theme.Accent
 import tv.plurx.app.ui.theme.Muted
 import tv.plurx.app.ui.theme.SurfaceHi
 import tv.plurx.app.ui.theme.Outline
+import tv.plurx.app.ui.theme.Palette
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.foundation.lazy.rememberLazyListState
 import kotlinx.coroutines.launch
 import tv.plurx.app.ui.FormFactor
+import tv.plurx.app.ui.LocalShellStartInset
 import tv.plurx.app.ui.currentFormFactor
+import tv.plurx.app.ui.mediaRowSide
 import tv.plurx.app.remote.*
 
 enum class PosterResolutionPlacement {
@@ -96,6 +101,9 @@ fun NetworkImage(
     )
 }
 
+/** Marquee's contract (§5) caps focus growth at 1.06; the other layouts keep 1.08. */
+internal fun posterFocusScale(marquee: Boolean): Float = if (marquee) 1.06f else 1.08f
+
 /**
  * A poster tile that grows and gains a red outline when focused — the D-pad
  * affordance on Android TV, and a pleasant hover on touch. For episodes it
@@ -110,21 +118,28 @@ internal fun PosterCard(
     landscape: Boolean = false,
     remoteEnabled: Boolean = true,
     remoteActivate: (() -> RemoteOutcome)? = null,
+    /** Lines in place of the year or episode number under the title (the Binging rail's state lines). */
+    captions: List<String>? = null,
+    /** The card's companion-remote id after the row's prefix; the item id unless one item has two cards. */
+    remoteId: String = item.id.toString(),
     onClick: () -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
-    val scale by animateFloatAsState(if (focused) 1.08f else 1f, label = "poster-scale")
+    val palette = Palette
     val badges = posterBadgeMetrics(width)
     val focusRing = tvFocusGradient()
     val marqueeFocus = LocalTvFocusStyle.current == TvFocusStyle.Marquee
+    val scale by animateFloatAsState(if (focused) posterFocusScale(marqueeFocus) else 1f, label = "poster-scale")
 
     Column(
         modifier
-            .remoteAction(LocalRemoteItemPrefix.current + ":" + item.id, item.title, enabled = remoteEnabled) { remoteActivate?.invoke() ?: run { onClick(); RemoteOutcome.Applied } }
+            // Above its neighbours, or the next poster would cover the shadow.
+            .zIndex(if (focused && marqueeFocus) 1f else 0f)
+            .remoteAction(LocalRemoteItemPrefix.current + ":" + remoteId, item.title, enabled = remoteEnabled) { remoteActivate?.invoke() ?: run { onClick(); RemoteOutcome.Applied } }
             .width(width)
             .scale(scale)
             // Offloaded: the files are gone, the title stays — dimmed, not hidden.
-            .then(if (item.offloaded) Modifier.alpha(0.5f) else Modifier)
+            .then(if (item.offloaded && !palette.isMarquee) Modifier.alpha(0.5f) else Modifier)
             .onFocusChanged { focused = it.isFocused }
             // One focus target, not two. `clickable` already delegates a
             // focusable node, so the trailing `focusable()` was a second focus
@@ -140,6 +155,7 @@ internal fun PosterCard(
                 .fillMaxWidth()
                 .testTag("poster-artwork")
                 .aspectRatio(if (landscape) 16f / 9f else 2f / 3f)
+                .then(if (focused && marqueeFocus) Modifier.shadow(12.dp, MaterialTheme.shapes.medium, clip = false) else Modifier)
                 .clip(MaterialTheme.shapes.medium)
                 .background(SurfaceHi)
                 .then(
@@ -154,7 +170,11 @@ internal fun PosterCard(
                     },
                 )
         ) {
-            NetworkImage(imageUrl(if (landscape) item.backdrop ?: item.poster else item.poster), Modifier.fillMaxSize())
+            NetworkImage(
+                imageUrl(if (landscape) item.backdrop ?: item.poster else item.poster),
+                // Marquee dims the picture alone, so the badge and title still read.
+                Modifier.fillMaxSize().then(if (item.offloaded && palette.isMarquee) Modifier.alpha(0.5f) else Modifier),
+            )
             if (item.hasOffloadedLeaves) {
                 Text(
                     if (item.offloaded) "Offloaded" else "${item.rollup?.offloaded ?: 0} offloaded",
@@ -183,12 +203,12 @@ internal fun PosterCard(
                     if (watched) {
                         Text(
                             "✓",
-                            color = Color.White,
+                            color = palette.accentBadgeInk,
                             fontWeight = FontWeight.Bold,
                             style = if (badges.compact) MaterialTheme.typography.labelSmall else LocalTextStyle.current,
                             modifier = Modifier
                                 .testTag("poster-watched")
-                                .background(Accent, MaterialTheme.shapes.small)
+                                .background(palette.accentFill, MaterialTheme.shapes.small)
                                 .padding(horizontal = horizontalPadding, vertical = 2.dp),
                         )
                     }
@@ -229,6 +249,12 @@ internal fun PosterCard(
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.padding(top = 6.dp),
         )
+        if (captions != null) {
+            captions.forEach { caption ->
+                Text(caption, style = MaterialTheme.typography.labelMedium, color = Muted, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+            return@Column
+        }
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text(
                 if (landscape) homeMediaMetadata(item) else subtitleFor(item),
@@ -260,23 +286,70 @@ fun MediaRow(
     onViewAll: (() -> Unit)? = null,
     landscape: Boolean = false,
     rowFocusRequester: FocusRequester? = null,
+    /** Where the screen puts focus on arrival. Unlike [rowFocusRequester] it redirects no key press. */
+    arrivalFocusRequester: FocusRequester? = null,
     previousRowFocusRequester: FocusRequester? = null,
     nextRowFocusRequester: FocusRequester? = null,
     remoteKey: String = title,
     onOpen: (Item) -> Unit,
+) = MediaCardRow(
+    title = title,
+    cards = items,
+    item = { it },
+    key = { it.id.toString() },
+    posterWidth = posterWidth,
+    resolutionPlacement = resolutionPlacement,
+    onViewAll = onViewAll,
+    landscape = landscape,
+    rowFocusRequester = rowFocusRequester,
+    arrivalFocusRequester = arrivalFocusRequester,
+    previousRowFocusRequester = previousRowFocusRequester,
+    nextRowFocusRequester = nextRowFocusRequester,
+    remoteKey = remoteKey,
+    onOpen = onOpen,
+)
+
+/**
+ * A shelf of poster cards, one per [cards] entry. [MediaRow] is the common
+ * case, one card per item; a row whose item can appear twice (the Binging
+ * rail: an invitation and a plan on one show) keys its cards by [key], which
+ * is also each card's companion-remote id. [cardModifier] lets the row's
+ * owner hold a card (to give focus back to it).
+ */
+@Composable
+internal fun <T> MediaCardRow(
+    title: String,
+    cards: List<T>,
+    item: (T) -> Item,
+    key: (T) -> String,
+    posterWidth: Dp = 128.dp,
+    resolutionPlacement: PosterResolutionPlacement = PosterResolutionPlacement.ArtworkOverlay,
+    onViewAll: (() -> Unit)? = null,
+    landscape: Boolean = false,
+    rowFocusRequester: FocusRequester? = null,
+    /** Where the screen puts focus on arrival. Unlike [rowFocusRequester] it redirects no key press. */
+    arrivalFocusRequester: FocusRequester? = null,
+    previousRowFocusRequester: FocusRequester? = null,
+    nextRowFocusRequester: FocusRequester? = null,
+    remoteKey: String = title,
+    /** Lines under each card's title instead of its year; null keeps the year. */
+    captions: ((T) -> List<String>)? = null,
+    cardModifier: (T) -> Modifier = { Modifier },
+    onOpen: (T) -> Unit,
 ) {
-    if (items.isEmpty()) return
+    if (cards.isEmpty()) return
+    val side = mediaRowSide(currentFormFactor(), LocalShellStartInset.current)
     val viewAllFocusRequester = remember { FocusRequester() }
     val remotePrefix = "row:" + remoteKey + ":item"
     val remoteRowState = rememberLazyListState()
     val remoteScope = rememberCoroutineScope()
-    RemoteRealizer { key ->
-        val index = items.indexOfFirst { remotePrefix + ":" + it.id == key }
+    RemoteRealizer { wanted ->
+        val index = cards.indexOfFirst { remotePrefix + ":" + key(it) == wanted }
         if (index >= 0) remoteScope.launch { remoteRowState.scrollToItem(index) }
     }
     Column(Modifier.padding(vertical = 10.dp)) {
         androidx.compose.foundation.layout.Row(
-            Modifier.fillMaxWidth().padding(start = 20.dp, end = 12.dp, bottom = 10.dp),
+            Modifier.fillMaxWidth().padding(start = side, end = side - 8.dp, bottom = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(title, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
@@ -335,22 +408,25 @@ fun MediaRow(
             modifier = Modifier
                 .testTag(shelfTestTag(title))
                 .then(rowFocusRequester?.let { Modifier.focusRequester(it) } ?: Modifier)
+                .then(arrivalFocusRequester?.let { Modifier.focusRequester(it) } ?: Modifier)
                 // Marquee asks every row to remember its last-focused card
                 // (design reference §3 rule 5); Standard and Meridian keep the
                 // container's own hand-off unchanged.
                 .then(if (LocalTvFocusStyle.current == TvFocusStyle.Marquee) Modifier.focusRestorer() else Modifier)
                 .focusGroup(),
-            contentPadding = PaddingValues(horizontal = 20.dp),
+            contentPadding = PaddingValues(horizontal = side),
             horizontalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            items(items, key = { item -> item.id }) { item ->
+            items(cards, key = key) { card ->
                 PosterCard(
-                    item,
-                    modifier = cardFocusOrder,
+                    item(card),
+                    modifier = cardModifier(card).then(cardFocusOrder),
+                    captions = captions?.invoke(card),
+                    remoteId = key(card),
                     width = posterWidth,
                     resolutionPlacement = resolutionPlacement,
                     landscape = landscape,
-                ) { onOpen(item) }
+                ) { onOpen(card) }
             }
         }
         }

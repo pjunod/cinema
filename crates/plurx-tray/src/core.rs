@@ -6,8 +6,8 @@
 use crate::command::{Choice, Command, MAX_LOG_LINES};
 use crate::model::{self, Action, Management, Snapshot, TrayHost};
 use crate::protocol::{
-    browser_url, release_notes_url, ControlFailure, ControlResult, OperationKind, StartupState,
-    UpdateState,
+    browser_url, release_notes_url, ControlFailure, ControlResult, ErrorCode, OperationKind,
+    StartupState, UpdateState,
 };
 
 /// An explicitly opened control window remains available without a tray, but
@@ -311,7 +311,26 @@ impl Core {
                 effects.push(Effect::Render);
                 return effects;
             }
-            Purpose::PollUpdate(_) => {
+            Purpose::PollUpdate(followed) => {
+                // The controller reports only the latest transaction. Once a
+                // later one replaces this one and status no longer names it,
+                // it is over; following it would hold the controls for good.
+                let named = self
+                    .snapshot
+                    .status
+                    .as_ref()
+                    .is_some_and(|s| s.transaction_id.as_deref() == Some(followed.as_str()));
+                let superseded = matches!(&result, Err(f) if f.code() == Some(ErrorCode::Unavailable))
+                    && self.snapshot.status_failure.is_none()
+                    && !named;
+                let still_shown = self
+                    .snapshot
+                    .update
+                    .as_ref()
+                    .is_some_and(|u| u.transaction_id.as_deref() == Some(followed.as_str()));
+                if superseded && still_shown {
+                    self.snapshot.update = None;
+                }
                 if let Ok(ControlResult::Update(update)) = result {
                     let needs_attention = matches!(
                         update.state,

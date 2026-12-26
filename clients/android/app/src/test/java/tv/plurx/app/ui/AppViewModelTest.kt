@@ -118,6 +118,22 @@ class AppViewModelTest {
     }
 
     @Test
+    fun aSignInQrOnTheConnectScreenGivesItsServerAddress() {
+        assertEquals(
+            "http://10.42.4.10:32400",
+            connectionOriginFromQr("http://10.42.4.10:32400/#/link-device?code=K7QM2XRD&server=abc"),
+        )
+        assertEquals(
+            "https://media.example.test",
+            connectionOriginFromQr("https://media.example.test/#/link-device?code=K7QM2XRD&server=abc"),
+        )
+        // A page served on port 80 must not be moved to 32400 on connect.
+        val plain = connectionOriginFromQr("http://media-box/#/link-device?code=K7QM2XRD&server=abc")
+        assertEquals("http://media-box:80", plain)
+        assertEquals("http://media-box:80", normalizeOrigin(plain!!))
+    }
+
+    @Test
     fun savedServerIdentityMatchesExactlyAndMigratesLegacyBonjourHosts() {
         val instanceId = "4f2cfb82-9162-4be0-a8bb-0123456789ab"
         assertEquals(true, matchesSavedServer(instanceId, instanceId, "http://old:32400"))

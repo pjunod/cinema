@@ -483,6 +483,219 @@ mod background_pass_tests {
         assert_eq!((again.retired, again.replaced), (0, 0));
     }
 
+    /// The subtitle half of the pass. Backfill rows are retired and left for
+    /// discovery to find again, and a viewer's row keeps its demand under a
+    /// live engine. Nothing is retired while a member is silent: it may be
+    /// the one worker that can still claim the row.
+    #[tokio::test]
+    async fn stranded_subtitle_sources_are_retired_without_losing_a_viewers_demand() {
+        let (_, state) = crate::http::tests::test_app_with_state();
+        let (live, old) = ("a".repeat(64), "b".repeat(64));
+        let local = state.node_id.clone();
+        let mut rows = Vec::new();
+        for (name, engine, priority) in [
+            ("sub-current", &live, "normal"),
+            ("sub-backfill", &old, "normal"),
+            ("sub-viewer", &old, "foreground"),
+        ] {
+            let stamp = plurx_core::store::SubtitleSourceStamp {
+                file_id: fixture_file(&state, name).await,
+                source_size: 100,
+                source_mtime: 1,
+                pipeline_version: plurx_core::store::subtitle_source_pipeline_version(engine),
+            };
+            rows.push(
+                state
+                    .store
+                    .enqueue_or_promote_subtitle_source(&stamp, priority, 10)
+                    .await
+                    .expect("enqueue")
+                    .expect("request"),
+            );
+        }
+        let engines = inventory(&[(local.as_str(), live.as_str())], Some(&[local.as_str()]));
+        let ctx = state.reconcile_context();
+        let mut cursor = String::new();
+        let learner = reconcile_retired_against(ctx, &engines, &mut cursor, 400, true)
+            .await
+            .expect("learner pass");
+        assert_eq!(learner.retired_subtitles, 0, "voters retire these");
+        let partial = inventory(
+            &[(local.as_str(), live.as_str())],
+            Some(&[local.as_str(), "silent-member"]),
+        );
+        let mut cursor = String::new();
+        let silent = reconcile_retired_against(ctx, &partial, &mut cursor, 400, false)
+            .await
+            .expect("partial pass");
+        assert_eq!(silent.retired_subtitles, 0, "a member has not reported");
+        let mut cursor = String::new();
+        let report = reconcile_retired_against(ctx, &engines, &mut cursor, 400, false)
+            .await
+            .expect("pass");
+        assert_eq!((report.retired_subtitles, report.replaced), (2, 0));
+
+        let page = state
+            .store
+            .analysis_reconciliation_page("", 100)
+            .await
+            .expect("page");
+        let mut left = page
+            .iter()
+            .map(|row| {
+                (
+                    row.file_id,
+                    row.priority.as_str(),
+                    row.pipeline_version.as_str(),
+                )
+            })
+            .collect::<Vec<_>>();
+        left.sort_unstable();
+        let version = plurx_core::store::subtitle_source_pipeline_version(&live);
+        let mut expected = vec![
+            (rows[0].file_id, "normal", version.as_str()),
+            (rows[2].file_id, "foreground", version.as_str()),
+        ];
+        expected.sort_unstable();
+        assert_eq!(left, expected);
+
+        let mut cursor = String::new();
+        let again = reconcile_retired_against(ctx, &engines, &mut cursor, 400, false)
+            .await
+            .expect("pass");
+        assert_eq!(again.retired_subtitles, 0);
+    }
+
+    /// A successor that already ended serves nobody, so it does not release
+    /// the viewer's stranded request.
+    #[tokio::test]
+    async fn a_viewers_stranded_subtitle_source_waits_when_its_successor_has_ended() {
+        let (_, state) = crate::http::tests::test_app_with_state();
+        let (live, old) = ("a".repeat(64), "b".repeat(64));
+        let local = state.node_id.clone();
+        let file_id = fixture_file(&state, "sub-ended").await;
+        let mut rows = Vec::new();
+        for engine in [&live, &old] {
+            let stamp = plurx_core::store::SubtitleSourceStamp {
+                file_id,
+                source_size: 100,
+                source_mtime: 1,
+                pipeline_version: plurx_core::store::subtitle_source_pipeline_version(engine),
+            };
+            let row = state
+                .store
+                .enqueue_or_promote_subtitle_source(&stamp, "foreground", 10)
+                .await
+                .expect("enqueue")
+                .expect("request");
+            if engine == &live {
+                assert!(state
+                    .store
+                    .cancel_analysis_request_admin(&row.request_id, 11)
+                    .await
+                    .expect("cancel")
+                    .is_some());
+            }
+            rows.push(row);
+        }
+        let engines = inventory(&[(local.as_str(), live.as_str())], Some(&[local.as_str()]));
+        let mut cursor = String::new();
+        let report =
+            reconcile_retired_against(state.reconcile_context(), &engines, &mut cursor, 400, false)
+                .await
+                .expect("pass");
+        assert_eq!(report.retired_subtitles, 0);
+        for (row, expected) in rows.iter().zip(["cancelled", "queued"]) {
+            let after = state
+                .store
+                .analysis_request(&row.request_id)
+                .await
+                .expect("read")
+                .expect("row");
+            assert_eq!(after.state, expected);
+        }
+    }
+
+    /// A submitted request is as stranded as a queued one while its build
+    /// names a retired engine: no worker takes that build. One whose engine
+    /// still runs is the worker's.
+    #[tokio::test]
+    async fn a_submitted_request_of_a_retired_engine_is_replaced() {
+        let (_, state) = crate::http::tests::test_app_with_state();
+        let (live, old) = ("a".repeat(64), "b".repeat(64));
+        let local = state.node_id.clone();
+        let mut rows = Vec::new();
+        for (name, engine) in [("built-current", &live), ("built-retired", &old)] {
+            let row = queued(&state, name, engine, &local).await;
+            let claimed = state
+                .store
+                .claim_analysis_request(&local, row.not_before_ms.max(10), i64::MAX / 2)
+                .await
+                .expect("claim")
+                .expect("claimable");
+            assert_eq!(claimed.request_id, row.request_id);
+            let (source, pipeline) = ("c".repeat(64), engine.replace(['a', 'b'], "d"));
+            let job = plurx_core::store::NewClusterFragmentIndexJob {
+                cache_key: plurx_core::store::cluster_fragment_index_key(
+                    claimed.file_id,
+                    claimed.source_size,
+                    claimed.source_mtime,
+                    &source,
+                    &pipeline,
+                )
+                .expect("cache key"),
+                file_id: claimed.file_id,
+                source_size: claimed.source_size,
+                source_mtime: claimed.source_mtime,
+                source_sha256: source,
+                pipeline_sha256: pipeline,
+                priority: claimed.priority.clone(),
+                trigger: claimed.trigger.clone(),
+                target_node_id: claimed.target_node_id.clone(),
+                not_before_ms: 11,
+                created_at_ms: 11,
+            };
+            assert!(state
+                .store
+                .submit_fragment_index_analysis(&claimed, &job, 11)
+                .await
+                .expect("submit"));
+            rows.push(row.request_id);
+        }
+        let engines = inventory(&[(local.as_str(), live.as_str())], Some(&[local.as_str()]));
+        let mut cursor = String::new();
+        let report =
+            reconcile_retired_against(state.reconcile_context(), &engines, &mut cursor, 400, false)
+                .await
+                .expect("pass");
+        assert_eq!((report.retired, report.replaced), (1, 1));
+        for (id, expected) in rows.iter().zip(["submitted", "cancelled"]) {
+            let after = state
+                .store
+                .analysis_request(id)
+                .await
+                .expect("read")
+                .expect("row");
+            assert_eq!(after.state, expected);
+        }
+        let current = state
+            .store
+            .analysis_request(&rows[0])
+            .await
+            .expect("read")
+            .expect("row");
+        let preview = candidate_in(state.reconcile_context(), &current, &engines.engines, false)
+            .await
+            .expect("preview");
+        assert_eq!((preview.reason, preview.eligible), ("worker_owned", false));
+        let mut cursor = String::new();
+        let again =
+            reconcile_retired_against(state.reconcile_context(), &engines, &mut cursor, 400, false)
+                .await
+                .expect("pass");
+        assert_eq!((again.retired, again.replaced), (0, 0));
+    }
+
     /// No inventory, no retirement: an empty map is unknown, not "every
     /// engine retired".
     #[tokio::test]

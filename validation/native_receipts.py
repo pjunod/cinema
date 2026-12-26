@@ -1,12 +1,17 @@
 """Authenticate original native passes and retain them for unchanged inputs.
 
-This emits adoption evidence, never a replacement native pass. The current
-Apple job still verifies its pinned tools. A successful original job and its
+This emits adoption evidence, never a replacement native pass. It reads git and
+the forge's API only, so the lane runs it on Linux first and starts the Apple
+job when something is left to run; that job verifies its pinned tools and runs
+this again before it executes anything. A successful original job and its
 reviewed producer bind both build and test operations to the unchanged inputs.
 Whole-suite adoption still requires a successful original job. A separate
 case planner retains authenticated native passes from failed original jobs;
 only its missing or inapplicable cases remain due. Builds retain their full
 original-job guard.
+The Apple job of a promotion qualification (ci.yml, dispatched) runs the same
+journeys and tray checks. It is an origin here under its own binding, and it
+plans its own journeys with this module; its unit tests are never retained.
 The schema-1 producer did not record a macOS build fingerprint: compatibility
 here is the original workflow's pinned Xcode/architecture/runtime contract,
 not a claim that the host OS or physical-device acceptance was reproduced.
@@ -15,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import functools
 import hashlib
 import http.client
 import json
@@ -23,13 +29,14 @@ from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
 import zlib
 
-from validation import mirror_guard
+from validation import mirror_guard, recipe_pins
 from validation.apple_simulator_runtime import runtime_identifier
 from validation.main_preflight_adoption import (
     UNADOPTABLE, read_workflow, api_context, bind_event, commit_available, git, input_digest,
@@ -37,7 +44,7 @@ from validation.main_preflight_adoption import (
 )
 from validation.native_tv_transcript import case_events, summary_matches_timeouts
 from validation.python_unit_receipts import (
-    IntegrityError, ReceiptError, atomic_json, bounded_json, positive, require,
+    API, IntegrityError, ReceiptError, atomic_json, bounded_json, positive, require,
 )
 
 JOB = 'Apple compile and native TV navigation'
@@ -57,13 +64,41 @@ RETENTION90_JOB_SHA256 = '7edf7a8e71d8096ce3f51b11afcab6184b6d91b51148d1668f055b
 # The same producer before it waited on the structural gate instead of
 # preflight: only its `needs`, condition and that condition's comment differ.
 PREFLIGHT_GATED_JOB_SHA256 = 'f5b2b114ccc2a74deee85edc19907ce76a0fc8209eb335e07a14c8084b9a38a9'
+# The same producer before a Linux lookup could stand it down: only its `needs`,
+# condition and that condition's comment differ.
+UNCONDITIONAL_JOB_SHA256 = '6200c36e97be09bcc7ef10e880c85a72064432b31db1dc8fc632e87581c646c1'
+# The qualification's Apple job: ci.yml, dispatched for one promotion.
+CI_JOB = 'Apple iOS + tvOS tests'
+CI_WORKFLOW = '.github/workflows/ci.yml'
+# Reviewed ci.yml producers from before that job planned its own journeys. All
+# three run the same pinned-tool checks, `make desktop-macos-check`,
+# `make apple-test` and then every journey. The two older ones differ only in
+# how the evidence was archived, and the oldest also held a concurrency group.
+CI_JOB_SHA256 = (
+    '054a80cbf1a84deb496ea4c90cd93e09f057817bf9717bd359c0c6708f47495b',
+    '90551d75cbd2b089700b8e8b868cf6626fe81d2c02d9d0b525dff609de6bcf46',
+    '72d1210a755112b755e3fc428d9c69e4914fcd17fd8f5c2831117c8c5e76cd42',
+)
+# That job prints every unit test twice over: a passing log is 5 MB, more than
+# the API client reads. This bound is for that one log only.
+MAX_CI_LOG = 32 * 1024 * 1024
 MAX_ARCHIVE = 512 * 1024 * 1024
 MAX_EXPANDED = 2 * 1024 * 1024 * 1024
 MAX_MEMBERS = 50000
 MAX_SOURCE = 1024 * 1024 * 1024
 MAX_CANDIDATES = 16
 MAX_ARTIFACT_PAGES = 20
-UNADOPTABLE_NATIVE = UNADOPTABLE + (zlib.error,)
+# Runs of the candidate's own branch and pull request whose artifacts are looked
+# up by name. The newest uploads of the whole repository reach back only hours.
+MAX_OWN_RUNS = 12
+MAX_OWN_LOOKUPS = 36
+MAX_ORIGINS = MAX_CANDIDATES + 2 * MAX_OWN_RUNS
+# zipfile and json also raise RuntimeError (unsupported or encrypted members,
+# nesting) and EOFError for an archive or document they cannot read.
+UNADOPTABLE_NATIVE = UNADOPTABLE + (zlib.error, RuntimeError, EOFError)
+# Looking for evidence must not use up the job it is meant to shorten.
+MAX_SECONDS = 600
+DEADLINE = None
 REPORT = Path('.main-preflight-receipts/native/receipt.json')
 COMMON = ['Makefile', '.gitattributes']
 CASE_TRANSCRIPT = 'validation/native_tv_transcript.py'
@@ -83,87 +118,11 @@ APPLE_EXTERNAL_INPUTS = [
     'tests/playback/playback-surface-contract.json', 'tests/playback/live-tv-guide-cases.json',
     'tests/playback/live-tv-start-cases.json', 'tests/playback/pgs-overlay-cases.json',
     'tests/playback/dvr-visibility-cases.json', 'tests/sharing/protocol-cases.json',
+    'tests/contracts/binge/**',
+    'crates/plurxd-media-core/src/subtitle_models/self-test.wav',
 ]
 BUILD_SPECS = {
-    # Reviewed #1552 arm64-only desktop recipes combined with main's #1550
-    # fast-rust-gate/paperwork-fix targets and offload web-test registration.
-    # Recipe changes still require review; project-counter normalization below
-    # does not authorize different recipe bytes or transfer native passes.
-    # #1653 removed only `@scripts/knowledge lint --scope pilot --body-env`
-    # #1653 removed only `@scripts/knowledge lint --scope pilot --body-env`
-    # from the validation-lint recipe (the retired knowledge pilot), PR #1586
-    # adds only the web curator-login-browser-check target, and A6 M3 adds the
-    # vendor hiqlite `applied_mark::watch_tests` run to cluster-wal-check; no
-    # native build recipe changed.
-    # PR #1666 adds only `node --test tests/playback/prepared-successor-chase.test.js`
-    # to the web-unit-check recipe (a Node web test); no native recipe changes.
-    # P49 adds only `node --test tests/playback/audio-alternation.test.js` to
-    # the web-unit-check recipe (a Node playback-lab observer test); no native
-    # recipe changes.
-    # #1866 changes only cluster-wal-check's exact `snapshot_metrics` hiqlite
-    # test count from 13 to 17 (four landed snapshot recovery contracts).
-    # Derived build numbers remove only the `apple-build-bump` target, reword
-    # the paperwork help and comment, and make android-release hand the
-    # host-derived build number to Gradle as a project property; no native
-    # recipe changes.
-    # C4 pre-vote (#1904) changes only cluster-wal-check: eight exact vendored
-    # hiqlite pre-vote tests, the vendored OpenRaft pre-vote module, and the
-    # OpenRaft snapshot regression run from vendor/openraft instead of the
-    # registry package located through cargo metadata; no native recipe changes.
-    # PR #1907 adds only `node --test tests/web/dv-version-facts.test.js` to
-    # the web-unit-check recipe (a Node web test); no native recipe changes.
-    # Effort E-DE100CBAEC: web-unit-check also runs tests/web/dv-provenance-rows.test.js;
-    # no native recipe changes.
-    # plurx#1953 changes only cluster-transport-recovery-contracts' expected
-    # test count from 76 to 79; no native recipe changes.
-    # P62 S1 adds only `node --test tests/playback/server-metrics.test.js`
-    # to the web-unit-check recipe (a Node playback-lab test); no native
-    # recipe changes.
-    # plurx#1979 changes only the docker-up deploy recipe (fleet-image
-    # pull/push around `docker compose up`) and its comment; no native recipe
-    # changes.
-    # AI subtitles extends the Node inventory. The Raft stream ledger
-    # changes the transport and WAL recipes. Native recipes stay unchanged.
-    # The HDR10+ row and pending-enhancement chip add Node tests.
-    # PR #2145 adds slow-apply diagnostics to cluster-wal-check.
-    # PR #2179 runs the Google TV feature gate in android and android-release.
-    # PR #2195 adds only the cluster features test to web-unit-check.
-    # PR #2203 adds the Activity cluster-path Node test to web-unit-check.
-    # PR #2259 adds two Node tests to web-unit-check and the separate
-    # activity-browser-check target; no native recipe changes.
-    # The Library channel stage fix adds library-channel-stage-browser-check;
-    # no native recipe changes.
-    # PR #2318 adds two Marquee Node tests to web-unit-check and the Marquee
-    # browser journey to the browser recipe; no native recipe changes.
-    # The standalone storage and Store query changes add Rust checks.
-    # The Store query-efficiency change adds the vendored writer page-cache
-    # contract to cluster-wal-check; no native recipe changes.
-    # plurx#1988 renames that helper to scripts/shared-image and rewords the
-    # docker-up comment; no native recipe changes.
-    # PR #2328 adds the Activity gap-fix Node test to web-unit-check; no
-    # native recipe changes.
-    # PR #2449 groups and trims Make help. Target prerequisites and recipes are unchanged.
-    # The plurxd lib/bin split (#2407) points the plurxd unit recipes at the
-    # library (`-p plurxd --lib`); no native recipe changes.
-    # The plurxd-cluster crate (split C1) points the serving_fence exact runs of
-    # cluster-wal-check at `-p plurxd-cluster --lib`; no native recipe changes.
-    # HTTP extraction changes only the package for 64 cluster-wal-check tests.
-    # Only build stamp comments changed in the Makefile.
-    # The SQLite promotion adds `--features cluster` to the daemon unit recipes,
-    # which build replicated fixtures; no native recipe changes.
-    # Playback info adds its page-model Node test to web-unit-check and the
-    # separate playback-info-browser-check target, whose fixture lives in a
-    # private mktemp directory; no native recipe changes.
-    # Playback info also runs android-test's Kotlin compiler out of process
-    # (one GRADLE_OPTS line; the gradlew line is unchanged); no native recipe
-    # changes.
-    # The HDR10+ delivered attribute adds its Node test to web-unit-check; no
-    # native recipe changes.
-    # The standalone default build chooses the daemon variant in the docker
-    # and docker-up recipes; no native recipe changes.
-    # Season air dates add their Node test to web-unit-check; no native recipe
-    # changes.
-    'Makefile': '5032803e290170222196a077ae18ed78dedbd78149039e1c5b1c1ad4a13e144a',
+    # The Makefile is pinned by recipe in validation/recipe-pins, not here.
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,
@@ -178,12 +137,31 @@ BUILD_SPECS = {
     # all are in-tree under clients/apple/UITests, which plurx-tvOSUITests
     # already builds whole. No script, flag, package or outside path changes.
     # release: v0.12.0 changes only MARKETING_VERSION "0.11.0" -> "0.12.0".
-    'clients/apple/project.yml': '9521525ec8edf052ef4574363c6cf37d3f87c8ab418f4016d062b15cf0c90671',
+    # Top Shelf adds the plurx-tvOSTopShelf extension target, embedded in
+    # plurx-tvOS, with its own copy of the build-number phase, an app-group
+    # entitlement on both, and a URL scheme. Every source is in-tree under
+    # clients/apple; no package or outside path changes.
+    # Binge adds the tests/contracts/binge fixture folder as a resource of the
+    # two Apple test targets (one folder entry each, read by the shared binge
+    # contract tests); it joins APPLE_EXTERNAL_INPUTS. No script, flag or
+    # package changes.
+    # The Apple UI redesign gives plurx-iOSUITests the whole in-tree
+    # UITests/Fixtures folder as its resource (was navigation.mp4 alone), so
+    # the phone Live TV journey can serve the bundled live stream that
+    # plurx-tvOSUITests already carries. No script, flag, package or outside
+    # path changes.
+    # On-device captions bundle one fixed speech clip, the self-test input,
+    # from crates/plurxd-media-core into both app targets as a resource; it
+    # joins APPLE_EXTERNAL_INPUTS. No script, flag or package changes.
+    # Top Shelf declares arm64 in its Info.plist, which App Store Connect
+    # requires. No script, flag, package or outside path changes.
+    'clients/apple/project.yml': '0beb5c523879d9f57f7434591cca8bfbb4d4e571e751e03d25a2d8652f2f37b8',
     'validation/apple_simulator_runtime.py': '76b4169a6c3dab2dbf32c28ee5f765f0c0b09a24ca9d83abce5cfa2e7ec95a32',
     'scripts/apple-tv-navigation-test': 'c758a25eb73a8991508d5ed165e615dd12c49b5e8edbb990f97826ddc1dc0b4e',
     'clients/server-tray/macos/Package.swift': '8e5ac76e4b9bece61bd85f3f92ecdceca2482bd99cfbd23bbdf4e0b6dee0c322',
     # PR #1552: the tray build accepts --arch arm64 only (Intel Macs dropped).
-    'clients/server-tray/macos/build': 'c39dcb201d45bbace9cd3bb59dd4ea47620c031b6f4468472978bf3be4fd48ea',
+    # The root layout cleanup reads the icons from docs/brand/export (was brand/).
+    'clients/server-tray/macos/build': '961f9d0126f83664a763e54dcfaa327b63ab607ef05089e899899a0913b2ea23',
 }
 FAMILY_SPECS = {
     'tv_navigation': ['Makefile', 'clients/apple/project.yml', 'scripts/apple-tv-navigation-test',
@@ -195,36 +173,52 @@ INPUTS = {
         'validation/apple_simulator_runtime.py', CASE_TRANSCRIPT,
         *APPLE_EXTERNAL_INPUTS],
     'desktop_macos': COMMON + ['clients/server-tray/macos/**', 'LICENSE', 'VERSION', 'Cargo.toml',
-        'brand/export/icon*'],
+        'docs/brand/export/icon*'],
 }
 
 
-def native_block(workflow):
-    matches = list(re.finditer(r'(?ms)^  apple_compile:\n.*?(?=^  [A-Za-z0-9_]+:|\Z)', workflow))
+def native_block(workflow, raw=False, job='apple_compile'):
+    matches = list(re.finditer(rf'(?ms)^  {job}:\n.*?(?=^  [A-Za-z0-9_]+:|\Z)', workflow))
     require(len(matches) == 1, 'Ambiguous Apple workflow producer')
-    return matches[0].group()
+    return matches[0].group() if raw else recipe_pins.without_next_comment(matches[0].group())
 
 
 def producer(commit, current):
-    old = native_block(mirror_guard.strip(read_workflow(commit, WORKFLOW, git)))
+    origin = mirror_guard.strip(read_workflow(commit, WORKFLOW, git))
+    old, original = native_block(origin), native_block(origin, raw=True)
     now = native_block(mirror_guard.strip(read_workflow(current, WORKFLOW, git)))
-    require(hashlib.sha256(old.encode()).hexdigest() in (LEGACY_JOB_SHA256, CASE_LEGACY_JOB_SHA256,
-                                                         RETENTION90_JOB_SHA256, PREFLIGHT_GATED_JOB_SHA256,
-                                                         COMBINED_TV_JOB_SHA256)
+    require(hashlib.sha256(original.encode()).hexdigest() in (LEGACY_JOB_SHA256, CASE_LEGACY_JOB_SHA256,
+                                                              RETENTION90_JOB_SHA256, PREFLIGHT_GATED_JOB_SHA256,
+                                                              COMBINED_TV_JOB_SHA256, UNCONDITIONAL_JOB_SHA256)
             or old == now,
             'Unknown native workflow producer')
     # The adapter's own adoption records are deliberately never accepted as
     # native origin evidence; producer output must still be an original pass.
 
 
+def ci_producer(commit, current):
+    """The qualification's Apple job at an origin: reviewed, or today's own."""
+    origin = mirror_guard.strip(read_workflow(commit, CI_WORKFLOW, git))
+    now = mirror_guard.strip(read_workflow(current, CI_WORKFLOW, git))
+    require(hashlib.sha256(native_block(origin, raw=True, job='apple').encode()).hexdigest() in CI_JOB_SHA256
+            or native_block(origin, job='apple') == native_block(now, job='apple'),
+            'Unknown qualification workflow producer')
+
+
 # The reviewed input closure is unchanged by the generated positive integer
 # build counter. Actual input fingerprints and case compatibility still use
 # complete Git blobs, so this does not transfer passes between build numbers.
-APPLE_PROJECT_SHAPE = "4aad98ce3bc74453103eee782edb9a58723e51b6510d68d3aa4e62ed8b2e43bc"
+APPLE_PROJECT_SHAPE = "e6c9482e0651b67261fc184eb3332dd97ce7b0b5d8222950f99169c707712592"
 APPLE_BUILD_COUNTER = re.compile(rb'(?m)^(    CURRENT_PROJECT_VERSION: ")[1-9][0-9]*(")$')
 
 
 def reviewed_build_spec(path, data):
+    if path == 'Makefile':
+        try:
+            recipe_pins.require_reviewed_makefile(data, recipe_pins.NATIVE_RULES)
+        except ReceiptError:
+            return False
+        return True
     if hashlib.sha256(data).hexdigest() == BUILD_SPECS[path]:
         return True
     if path != 'clients/apple/project.yml':
@@ -235,6 +229,10 @@ def reviewed_build_spec(path, data):
 
 def build_specs(commit, family):
     """Only the reviewed deterministic producers define this input closure."""
+    if family == 'tv_navigation':
+        # The journey runner's reviewed versions are recorded with its cases.
+        case_build_specs(commit)
+        return
     for path in FAMILY_SPECS[family]:
         data = subprocess.check_output(['git', 'show', commit + ':' + path], timeout=10)
         require(reviewed_build_spec(path, data),
@@ -264,6 +262,7 @@ def unchanged(commit, current, family):
     return input_digest(commit, row) == input_digest(current, row)
 
 
+@functools.lru_cache(maxsize=None)
 def full_source_digest(commit):
     """Reproduce schema-1 path+NUL+file-content hash from clean Git blobs.
 
@@ -422,38 +421,94 @@ def verify_desktop(data):
             'Original desktop native test completion unavailable')
 
 
+def ancestor(commit, current):
+    return subprocess.run(['git', 'merge-base', '--is-ancestor', commit, current],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10).returncode == 0
+
+
+def bind_dispatch(api, run, repository):
+    """Bind a dispatched ci.yml run to the one promotion it qualified.
+
+    A dispatch has no pull request of its own: its inputs name one, and the
+    `scope` job the Apple job needs has already proved them against the live
+    branch. Here they must still agree with the run's own source and ref, with
+    the pull request as the forge records it, and with a base in its history.
+    """
+    require(run.get('trigger_event') == 'workflow_dispatch' and run.get('event') in ('', 'workflow_dispatch')
+            and run.get('workflow_id') == 'ci.yml' and isinstance(run.get('event_payload'), str),
+            'Origin run is not a dispatched qualification')
+    event = bounded_json(run['event_payload'].encode())
+    require(isinstance(event, dict) and isinstance(event.get('inputs'), dict), 'Qualification has no inputs')
+    inputs, commit = event['inputs'], run['commit_sha']
+    require(event['repository']['id'] == run['repository']['id'] == repository
+            and event['repository']['full_name'] == run['repository']['full_name']
+            and event['workflow'] in ('.forgejo/workflows/ci.yml', '.github/workflows/ci.yml'),
+            'Qualification repository/workflow mismatch')
+    number, base = inputs.get('promotion_pr'), inputs.get('promotion_base_sha')
+    require(isinstance(number, str) and re.fullmatch(r'[1-9][0-9]{0,8}', number),
+            'Qualification names no promotion pull request')
+    require(isinstance(commit, str) and inputs.get('promotion_head_sha') == commit,
+            'Qualification head differs from its source')
+    require(isinstance(base, str) and re.fullmatch(r'[0-9a-f]{40}', base)
+            and commit_available(commit) and commit_available(base) and ancestor(base, commit),
+            'Qualification base is not in its source')
+    pull = api.get(f'/pulls/{number}')
+    head, ref = pull['head'], event['ref']
+    require(pull['number'] == int(number) and pull['base']['ref'] == 'main'
+            and head['repo']['id'] == pull['base']['repo']['id'] == repository,
+            'Qualification pull request is not a same-repository main promotion')
+    # The forge renames a merged pull request's head once its branch is deleted.
+    gone = pull['merged'] is True and head['ref'] == f'refs/pull/{number}/head'
+    require(isinstance(ref, str) and ref.startswith('refs/heads/')
+            and (gone or ref == 'refs/heads/' + head['ref']), 'Qualification ran on another branch')
+    return int(number), pull
+
+
+def qualification_log(api, job):
+    request = urllib.request.Request(api.root + f'/actions/jobs/{positive(job)}/logs',
+                                     headers={'Authorization': 'token ' + api.token})
+    try:
+        with api.opener.open(request, timeout=30) as response:
+            data = response.read(MAX_CI_LOG + 1)
+    except (OSError, http.client.HTTPException) as error:
+        raise ReceiptError('Qualification log unavailable: ' + type(error).__name__) from None
+    require(len(data) <= MAX_CI_LOG, 'Qualification log exceeds bound')
+    return data
+
+
 def origin(api, artifact, scope, current, current_run, *, tv_cases=False):
     rid = positive(artifact['run_id'])
     require((current_run is None or rid < current_run) and artifact.get('expired') is False,
             'Expired/current/future origin')
     run = api.get(f'/actions/runs/{rid}')
     require(run['id'] == rid and run['repository']['id'] == scope['repository'], 'Foreign origin run')
-    require(run.get('event') == 'pull_request', 'Origin run is not a pull request')
-    require(isinstance(run.get('event_payload'), str), 'Origin run lacks a PR event payload')
-    event = bounded_json(run['event_payload'].encode())
-    require(isinstance(event, dict) and type(event.get('number')) is int,
-            'Origin PR event lacks an integer pull request number')
-    old_scope = {'repository': scope['repository'], 'pr': positive(event['number'])}
-    bind_event(run, old_scope)
+    qualification = run.get('trigger_event') == 'workflow_dispatch' and run.get('workflow_id') == 'ci.yml'
+    pull = None
+    if qualification:
+        number, pull = bind_dispatch(api, run, scope['repository'])
+        old_scope = {'repository': scope['repository'], 'pr': number}
+    else:
+        require(run.get('event') == 'pull_request', 'Origin run is not a pull request')
+        require(isinstance(run.get('event_payload'), str), 'Origin run lacks a PR event payload')
+        event = bounded_json(run['event_payload'].encode())
+        require(isinstance(event, dict) and type(event.get('number')) is int,
+                'Origin PR event lacks an integer pull request number')
+        old_scope = {'repository': scope['repository'], 'pr': positive(event['number'])}
+        bind_event(run, old_scope)
     commit = run['commit_sha']
     require(commit_available(commit), 'Origin source unavailable')
-    require(subprocess.run(['git', 'merge-base', '--is-ancestor', commit, current],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10).returncode == 0,
-            'Origin source is not an ancestor')
+    require(ancestor(commit, current), 'Origin source is not an ancestor')
     if old_scope['pr'] != scope['pr']:
-        pull = api.get(f"/pulls/{old_scope['pr']}")
+        pull = pull or api.get(f"/pulls/{old_scope['pr']}")
         require(pull['merged'] is True and pull['state'] == 'closed'
                 and pull['head']['sha'] == commit
                 and pull['head']['repo']['id'] == pull['base']['repo']['id'] == scope['repository']
                 and pull['base']['ref'] == 'main', 'Cross-PR origin was not merged from this source')
         merged = pull['merge_commit_sha']
-        require(commit_available(merged)
-                and subprocess.run(['git', 'merge-base', '--is-ancestor', merged, current],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10).returncode == 0,
-                'Origin merge is not an ancestor')
-    producer(commit, current)
+        require(commit_available(merged) and ancestor(merged, current), 'Origin merge is not an ancestor')
+    (ci_producer if qualification else producer)(commit, current)
     jobs = api.pages(f'/actions/runs/{rid}/jobs')
-    jobs = [job for job in jobs if job['name'] == JOB]
+    jobs = [job for job in jobs if job['name'] == (CI_JOB if qualification else JOB)]
     require(len(jobs) == 1, 'Ambiguous original native job')
     job = jobs[0]
     require(job['run_id'] == rid and job['repo_id'] == scope['repository']
@@ -463,12 +518,17 @@ def origin(api, artifact, scope, current, current_run, *, tv_cases=False):
             and job['runs_on'] == RUNS_ON, 'Original native job did not pass its environment contract')
     name = artifact['name']
     require(name in (f'tv-navigation-{rid}-1', f'desktop-macos-check-{rid}-1'), 'Misnamed original artifact')
-    log = api.bytes(f"/actions/jobs/{positive(job['id'])}/logs").decode()
-    require(commit + f":refs/remotes/pull/{old_scope['pr']}/head" in log
-            and log.count(f'Artifact {name} has been successfully uploaded!') == 1
+    log = (qualification_log(api, job['id']) if qualification
+           else api.bytes(f"/actions/jobs/{positive(job['id'])}/logs")).decode()
+    # A pull request checkout fetches the commit by name. A branch checkout with
+    # full history does not, so there the commit it reports checking out counts.
+    checkout = (len(re.findall(rf'(?m)^(?:\S+ )?\[command\]\S*git log -1 --format=%H\n(?:\S+ )?{commit}$', log)) == 1
+                if qualification else commit + f":refs/remotes/pull/{old_scope['pr']}/head" in log)
+    require(checkout and log.count(f'Artifact {name} has been successfully uploaded!') == 1
             and 'Xcode 27.2' in log and 'Build version 27B52' in log,
             'Original checkout/toolchain/publication proof unavailable')
     return {'repository': scope['repository'], 'pr': old_scope['pr'], 'run': rid,
+            'workflow': 'ci.yml' if qualification else 'main-fast-lane.yml',
             'job': job['id'], 'attempt': 1, 'commit': commit, 'artifact': artifact['id'],
             'artifact_name': name, 'environment_contract': {'runs_on': RUNS_ON, 'xcode': XCODE}}
 
@@ -507,31 +567,122 @@ def native_artifacts(api, current_run):
     return candidates
 
 
-def adopt(api, scope, current, run_id, artifacts):
+def out_of_time():
+    if DEADLINE is None or time.monotonic() < DEADLINE:
+        return False
+    print('Native evidence search reached its time limit; what is left stays due')
+    return True
+
+
+def remember_reads(api):
+    """The two adoption passes read the same origins; ask the forge once."""
+    read, seen = api.bytes, {}
+
+    def remembered(path, query=None):
+        key = path, tuple(sorted((query or {}).items()))
+        if key not in seen:
+            seen[key] = read(path, query)
+        return seen[key]
+    api.bytes = remembered
+
+
+def reusable_families(commit, current):
+    """What this source might supply, by one diff: saves requests, proves nothing."""
+    changed = [path for path in git('diff', '--name-only', '--no-renames', '-z', commit, current).split('\0') if path]
+    # A reviewed transition of these may still keep the journeys' passes.
+    reviewed = {*FIXTURE_TRANSITIONS, 'Makefile', 'scripts/apple-tv-navigation-test', CASE_TRANSCRIPT}
+    return [family for family, patterns in INPUTS.items()
+            if not any(matches_input(path, pattern) for path in changed for pattern in patterns
+                       if family != 'tv_navigation' or path not in reviewed)]
+
+
+def own_artifacts(api, scope, current, run_id):
+    """Uploads of this pull request's own earlier runs, looked up by name.
+
+    `native_artifacts` sees only the newest uploads of the whole repository.
+    Like it, this finds candidates and authenticates none of them.
+    """
+    found, names = [], {'tv_navigation': 'tv-navigation', 'desktop_macos': 'desktop-macos-check'}
+    try:
+        head = api.get(f"/pulls/{scope['pr']}")['head']['ref']
+        require(isinstance(head, str) and re.fullmatch(r'[A-Za-z0-9._/-]+', head), 'Unusable head branch name')
+        runs = {}
+        for ref, workflow in ((f'refs/heads/{head}', 'ci.yml'),
+                              (f"refs/pull/{scope['pr']}/head", 'main-fast-lane.yml')):
+            batch = api.get('/actions/runs', {'ref': ref, 'workflow_id': workflow, 'page': 1, 'limit': 50})
+            for run in batch['workflow_runs']:
+                if type(run.get('id')) is int and 0 < run['id'] < run_id:
+                    runs[run['id']] = run['commit_sha']
+        families, uploaded, looked = {}, 0, 0
+        for rid in sorted(runs, reverse=True):
+            commit = runs[rid]
+            if commit not in families:
+                families[commit] = (reusable_families(commit, current)
+                                    if commit_available(commit) and ancestor(commit, current) else [])
+            # Most runs of a branch never had an Apple job: only those that
+            # uploaded something count towards the run bound.
+            if uploaded == MAX_OWN_RUNS or looked >= MAX_OWN_LOOKUPS or out_of_time():
+                break
+            before = len(found)
+            for family in families[commit]:
+                looked += 1
+                name = f'{names[family]}-{rid}-1'
+                rows = api.get('/actions/artifacts', {'name': name, 'page': 1, 'limit': 50})
+                require(isinstance(rows, list), 'Invalid artifact lookup')
+                found += [row for row in rows if isinstance(row, dict) and row.get('name') == name
+                          and row.get('run_id') == rid and type(row.get('id')) is int
+                          and row.get('expired') is False][:1]
+            uploaded += len(found) > before
+    except IntegrityError:
+        raise
+    except UNADOPTABLE_NATIVE as error:
+        print(f'Own native history incomplete — {reason(error)}; retaining found candidates')
+    return found
+
+
+def discover_artifacts(api, scope, current, run_id):
+    remember_reads(api)
+    artifacts = {row['id']: row for row in own_artifacts(api, scope, current, run_id)}
+    for row in native_artifacts(api, run_id):
+        artifacts.setdefault(row['id'], row)
+    return list(artifacts.values())
+
+
+def adopt(api, scope, current, run_id, artifacts, families=tuple(INPUTS)):
     adopted = {}
     candidates = [item for item in artifacts if re.fullmatch(
         r'(?:tv-navigation|desktop-macos-check)-[1-9][0-9]*-1', str(item.get('name', '')))]
     candidates.sort(key=lambda item: item.get('run_id', 0), reverse=True)
-    for artifact in candidates[:MAX_CANDIDATES]:
+    for artifact in candidates[:MAX_ORIGINS]:
         family = 'tv_navigation' if artifact['name'].startswith('tv-navigation-') else 'desktop_macos'
-        if family in adopted:
+        if family in adopted or family not in families:
             continue
+        if out_of_time():
+            break
         try:
             record = origin(api, artifact, scope, current, run_id)
             require(unchanged(record['commit'], current, family), 'Native input closure changed')
             with download(api, artifact) as stream:
                 data = archive_member(stream, 'receipt.json' if family == 'tv_navigation' else 'desktop-macos-check.log')
+                receipt = bounded_json(data) if family == 'tv_navigation' else None
+                if receipt and receipt.get('schema') == 2:
+                    stream.seek(0)
+                    raw_log = archive_member(stream, 'xcodebuild.log', 32 * 1024 * 1024)
+                    verify_tv_suite(receipt, raw_log.decode('utf-8'), record['commit'])
+                elif family == 'tv_navigation':
+                    verify_tv(receipt, record['commit'])
             if family == 'tv_navigation':
-                verify_tv(bounded_json(data), record['commit'])
                 record['environment_contract']['runtime'] = RUNTIME
             else:
                 verify_desktop(data)
             # A TV original artifact requires apple scope, whose reviewed job
-            # runs apple-build before the journeys. A desktop original XCTest
+            # runs apple-build before the journeys (a qualification builds the
+            # same two apps in apple-test instead). A desktop original XCTest
             # log requires desktop-macos-check, including the required arm64 build.
             # Adopted jobs emit no TV original artifact and no desktop XCTest
             # summary, so adoption records cannot become original evidence.
-            operations = (['make apple-build', 'make apple-tv-navigation-test']
+            build = 'make apple-test' if record.get('workflow') == 'ci.yml' else 'make apple-build'
+            operations = ([build, 'make apple-tv-navigation-test']
                           if family == 'tv_navigation' else ['make desktop-macos-check'])
             adopted[family] = {**record, 'disposition': 'adopted', 'operations': operations,
                 'original_member_sha256': hashlib.sha256(data).hexdigest(),
@@ -591,7 +742,9 @@ CASE_PRE_TIMEOUT_RUNNER_SHA256 = '834944f7ee9e7d235a921a604b4bb150e158b3ca4c169b
 # Reviewed required-journey addition: Playback info topics, paging and Back
 # keep native focus. Selection, parsing and simulator are unchanged; the
 # Makefile pin already separates receipts from before this runner.
-CASE_RUNNER_SHA256 = 'b679c8b7d78055ffa6fcb88bb3aeb2680f7f2e32730a0934607dc6ebf567136a'
+# The hold menu, Top Shelf, title logo and Live TV picture size journeys are
+# the same kind of addition.
+CASE_RUNNER_SHA256 = '36f196e4b7cab2cd74b70ccea856f1d54ab0234a133fa5d4234fa68c258597f1'
 CASE_TIMEOUT_TRANSCRIPT_SHA256 = '9f7e17957a8f0166093a3a95b55c6007b527e165754effee92d93b20c52f6ef7'
 CASE_TRANSCRIPT_SHA256 = '31e86fd3fcf09375c4b49c7b9de0fed02ab63ec2b68e4516d8cf98e619bb5aff'
 # PR #2449 changes the tvOS journey target's help marker, without changing
@@ -743,9 +896,22 @@ def verify_tv_cases(receipt, log, commit):
     return {test for test, outcome in outcomes.items() if outcome == 'passed'}
 
 
+def verify_tv_suite(receipt, log, commit):
+    """A schema-2 run stands in for the whole suite only if it ran all of it."""
+    required = required_tests(commit)
+    require(receipt.get('status') == 'passed' and receipt.get('native_suite_complete') is True
+            and receipt.get('selected_tests') == required and receipt.get('retained_passes') == {}
+            and verify_tv_cases(receipt, log, commit) == set(required),
+            'Original native run did not pass the whole suite itself')
+
+
 def adopt_tv_cases(api, scope, current, run_id, artifacts):
-    passes = {}
-    for artifact in sorted(artifacts, key=lambda item: item.get('run_id', 0), reverse=True)[:MAX_CANDIDATES]:
+    passes, required = {}, required_tests(current)
+    for artifact in sorted(artifacts, key=lambda item: item.get('run_id', 0), reverse=True)[:MAX_ORIGINS]:
+        if set(required) <= passes.keys():
+            break  # nothing older can add a journey
+        if out_of_time():
+            break
         if not re.fullmatch(r'tv-navigation-[1-9][0-9]*-1', str(artifact.get('name', ''))):
             continue
         try:
@@ -767,7 +933,6 @@ def adopt_tv_cases(api, scope, current, run_id, artifacts):
             raise
         except UNADOPTABLE_NATIVE as error:
             print(f"Native cases from artifact {artifact.get('id')}: not retained — {reason(error)}")
-    required = required_tests(current)
     passes = {test: source for test, source in passes.items() if test in required}
     return {'required_tests': required, 'passes': passes,
             'pending': [test for test in required if test not in passes]}
@@ -788,7 +953,7 @@ def planned_artifacts(api, cases):
             and all(isinstance(source, dict) for source in passes.values()),
             'Native plan original records malformed')
     identifiers = sorted({positive(source.get('artifact')) for source in passes.values()})
-    require(len(identifiers) <= MAX_CANDIDATES, 'Native plan origin bound exceeded')
+    require(len(identifiers) <= MAX_ORIGINS, 'Native plan origin bound exceeded')
     artifacts = []
     for ident in identifiers:
         artifact = api.get(f'/actions/artifacts/{ident}')
@@ -798,39 +963,118 @@ def planned_artifacts(api, cases):
     return artifacts
 
 
+def qualification_context():
+    """The current ci.yml run, bound to its live promotion like an origin is."""
+    binding = os.environ.get('PROMOTION_BINDING', '')
+    require(binding, 'This run qualifies no promotion')
+    binding = bounded_json(binding.encode())
+    commit, run_id = git('rev-parse', 'HEAD'), int(os.environ['GITHUB_RUN_ID'])
+    require(commit == os.environ['GITHUB_SHA'] == binding['head_sha'], 'Checkout/source mismatch')
+    require(not git('diff', '--name-only', 'HEAD'), 'Current tracked source differs from prepared commit')
+    require(os.environ.get('GITHUB_RUN_ATTEMPT', '1') == '1', 'Use a new attempt, not rerun')
+    root, slug = os.environ['GITHUB_API_URL'], os.environ['GITHUB_REPOSITORY']
+    require(root.startswith(os.environ['GITHUB_SERVER_URL'].rstrip('/') + '/'), 'CI API origin mismatch')
+    api = API(root, slug, os.environ.get('GITHUB_TOKEN'))
+    run = api.get(f'/actions/runs/{run_id}')
+    require(run['id'] == run_id and run['commit_sha'] == commit and run['repository']['full_name'] == slug
+            and binding['repository'] == slug, 'Current API run ID/source mismatch')
+    repository = positive(run['repository']['id'])
+    number, pull = bind_dispatch(api, run, repository)
+    require(number == binding['pull_request'] and pull['state'] == 'open' and pull['head']['sha'] == commit,
+            'Live promotion moved or closed')
+    return api, {'repository': repository, 'pr': number}, commit, run_id
+
+
+def nothing_retained(current):
+    required = required_tests(current)
+    return {'required_tests': required, 'passes': {}, 'pending': required}
+
+
+def write_report(scope, current, run_id, adopted, tv_cases):
+    safe_storage()
+    atomic_json(REPORT, {
+        'version': 1, 'scope': scope, 'current_commit': current,
+        'current_run': run_id, 'adoptions': adopted, 'tv_cases': tv_cases,
+        'compatibility': 'Pinned workflow toolchain contract; schema 1 has no host OS fingerprint'})
+
+
+def verify_plan(api, scope, current, run_id, *, partial=False):
+    """Authenticate the plan again. `partial` keeps the passes that still hold."""
+    safe_storage()
+    plan = bounded_json(REPORT.read_bytes())
+    require(plan.get('scope') == scope and plan.get('current_commit') == current
+            and plan.get('current_run') == run_id, 'Native plan current CI identity mismatch')
+    actual = adopt_tv_cases(api, scope, current, run_id, planned_artifacts(api, plan.get('tv_cases')))
+    if partial and plan['tv_cases'] != actual:
+        planned = plan['tv_cases']['passes']
+        passes = {test: source for test, source in actual['passes'].items() if planned.get(test) == source}
+        actual = {**actual, 'passes': passes,
+                  'pending': [test for test in actual['required_tests'] if test not in passes]}
+        write_report(scope, current, run_id, plan['adoptions'], actual)
+    else:
+        require(plan.get('tv_cases') == actual, 'Native plan lacks reauthenticated original case evidence')
+    print(f"Reauthenticated native plan: {len(actual['passes'])} retained; {len(actual['pending'])} due")
+
+
+def run_everything(error):
+    """Leave a qualification a plan that retains nothing.
+
+    Its run cannot be restarted and lasts hours, and the suite it runs without
+    a usable plan is the whole one, so losing the evidence costs time only.
+    """
+    print(f'Native evidence unavailable — {reason(error)}; builds and tests remain due')
+    current, run_id = git('rev-parse', 'HEAD'), int(os.environ['GITHUB_RUN_ID'])
+    adopted = {}
+    try:
+        # The tray may already have stood on an adoption: keep its record.
+        plan = bounded_json(REPORT.read_bytes())
+        if (plan['current_commit'], plan['current_run']) == (current, run_id):
+            adopted = plan['adoptions']
+    except UNADOPTABLE_NATIVE:
+        pass
+    write_report(None, current, run_id, adopted, nothing_retained(current))
+
+
 def main(argv=None):
+    global DEADLINE
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--verify-tv-plan', action='store_true',
                         help='Reauthenticate every original case immediately before native execution')
     options = parser.parse_args(argv)
-    api, scope, current, run_id = api_context()
-    if options.verify_tv_plan:
-        safe_storage()
-        plan = bounded_json(REPORT.read_bytes())
-        require(plan.get('scope') == scope and plan.get('current_commit') == current
-                and plan.get('current_run') == run_id, 'Native plan current CI identity mismatch')
-        actual = adopt_tv_cases(api, scope, current, run_id, planned_artifacts(api, plan.get('tv_cases')))
-        require(plan.get('tv_cases') == actual, 'Native plan lacks reauthenticated original case evidence')
-        print(f"Reauthenticated native plan: {len(actual['passes'])} retained; {len(actual['pending'])} due")
-        return
-    # api_context authenticates live same-repository PR/head/base/readiness and
-    # rejects stale worktrees, reruns, and forged local event metadata.
+    qualification = os.environ.get('GITHUB_EVENT_NAME') == 'workflow_dispatch'
+    # A qualification survives anything its evidence search can raise.
+    unavailable = Exception if qualification else UNADOPTABLE_NATIVE
+    if qualification or not options.verify_tv_plan:
+        DEADLINE = time.monotonic() + MAX_SECONDS
+    adopted = {}
     try:
-        artifacts = native_artifacts(api, run_id)
-        adopted = adopt(api, scope, current, run_id, artifacts)
-        tv_cases = adopt_tv_cases(api, scope, current, run_id, artifacts)
+        # Either context authenticates live same-repository PR/head/base and
+        # rejects stale worktrees, reruns, and forged local event metadata.
+        api, scope, current, run_id = qualification_context() if qualification else api_context()
+        if options.verify_tv_plan:
+            verify_plan(api, scope, current, run_id, partial=qualification)
+            return
     except IntegrityError:
         raise
-    except UNADOPTABLE_NATIVE as error:
-        print(f'Native history unavailable — {reason(error)}; builds and tests remain due')
-        adopted = {}
-        required = required_tests(current)
-        tv_cases = {'required_tests': required, 'passes': {}, 'pending': required}
-    report = {'version': 1, 'scope': scope, 'current_commit': current,
-              'current_run': run_id, 'adoptions': adopted, 'tv_cases': tv_cases,
-              'compatibility': 'Pinned workflow toolchain contract; schema 1 has no host OS fingerprint'}
-    safe_storage()
-    atomic_json(REPORT, report)
+    except unavailable as error:
+        if not qualification:
+            raise
+        run_everything(error)
+    else:
+        try:
+            artifacts = discover_artifacts(api, scope, current, run_id)
+            # A qualification plans its journeys one by one, never as a suite.
+            adopted = (adopt(api, scope, current, run_id, artifacts, families=('desktop_macos',)) if qualification
+                       else adopt(api, scope, current, run_id, artifacts))
+            tv_cases = adopt_tv_cases(api, scope, current, run_id, artifacts)
+        except IntegrityError:
+            raise
+        except unavailable as error:
+            print(f'Native history unavailable — {reason(error)}; builds and tests remain due')
+            adopted, tv_cases = {}, nothing_retained(current)
+        write_report(scope, current, run_id, adopted, tv_cases)
+    if options.verify_tv_plan:
+        return
     with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
         for family in INPUTS:
             output.write(f'{family}={str(family in adopted).lower()}\n')

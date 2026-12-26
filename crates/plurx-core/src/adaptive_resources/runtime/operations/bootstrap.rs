@@ -26,6 +26,23 @@ pub(super) fn io_progress_heap_bytes() -> usize {
     std::mem::size_of::<tokio::sync::Notify>() + 2 * std::mem::size_of::<usize>()
 }
 
+/// What a rolling producer's next segment would find.
+#[cfg(unix)]
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(dead_code, reason = "Current rolling producer callers are Linux-only.")
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::adaptive_resources::runtime) enum RollingSegmentSlot {
+    Ready,
+    /// The asset's own I/O or journal transition is still in flight. The
+    /// waiter settles one a departed client left behind, so a producer that
+    /// stays here for long is stalled.
+    Busy,
+    /// The bounded window has no room until a reader and retention move on.
+    WindowFull,
+}
+
 pub(super) struct BootstrapMember {
     plan: ScratchPlanV3,
     fold: Option<BootstrapFold>,
@@ -305,10 +322,14 @@ impl PreparedBootstrapTransfer {
 }
 
 impl BootstrapMember {
-    /// Metadata-only preflight for one new rolling segment. A false result
-    /// means the original producer may wait for a reader/retention transition;
-    /// it does not arm I/O or grant capacity. The queue rechecks everything
+    /// Metadata-only preflight for one new rolling segment. Any result but
+    /// `Ready` means the original producer waits for the next transition; it
+    /// does not arm I/O or grant capacity. The queue rechecks everything
     /// under the same role lock immediately before native entry.
+    ///
+    /// A segment never takes the room a playlist refresh needs. The refresh
+    /// holds its replacement beside the current playlist until the rename, so
+    /// a window the segments had filled refused it and ended the session.
     #[cfg(unix)]
     #[cfg_attr(
         not(target_os = "linux"),
@@ -320,7 +341,7 @@ impl BootstrapMember {
     pub(super) fn rolling_segment_slot_ready(
         &self,
         next_bytes: u64,
-    ) -> Result<bool, OperationError> {
+    ) -> Result<RollingSegmentSlot, OperationError> {
         let fold = self.fold.as_ref().ok_or(OperationError::State)?;
         let state = fold.state();
         if state.asset.lifecycle != ScratchLifecycleV1::Open
@@ -335,7 +356,7 @@ impl BootstrapMember {
             || state.asset.totals.pending_jobs != 0
             || !self.native_io_ready()
         {
-            return Ok(false);
+            return Ok(RollingSegmentSlot::Busy);
         }
         let limits = &self.plan.limits;
         if next_bytes == 0
@@ -347,22 +368,49 @@ impl BootstrapMember {
         let storage = limits
             .storage_for(next_bytes)
             .map_err(|_| OperationError::State)?;
-        Ok(
-            state.asset.totals.resident_file_objects < limits.resident_file_objects
-                && state.asset.totals.handles_reserved < limits.live_handles
-                && state
-                    .asset
-                    .totals
-                    .logical_bytes
-                    .checked_add(next_bytes)
-                    .is_some_and(|n| n <= limits.resident_logical_bytes)
-                && state
-                    .asset
-                    .totals
-                    .charged_storage_bytes
-                    .checked_add(storage)
-                    .is_some_and(|n| n <= limits.reserved_storage_bytes),
-        )
+        // The replacement alone once a playlist is resident, else the first
+        // playlist too. A rolling plan's playlist fits one admitted payload.
+        let has_playlist = fold
+            .files()
+            .iter()
+            .any(|file| file.published == Some(v2::scratch::OutputKey::Playlist));
+        let playlist_files: u32 = if has_playlist { 1 } else { 2 };
+        let playlist_bytes = limits
+            .one_file_logical_bytes
+            .min(limits.one_io_payload_bytes);
+        let playlist_storage = limits
+            .storage_for(playlist_bytes)
+            .map_err(|_| OperationError::State)?;
+        let with_playlist = |used: u64, segment: u64, playlist: u64, limit: u64| {
+            playlist
+                .checked_mul(u64::from(playlist_files))
+                .and_then(|n| n.checked_add(used))
+                .and_then(|n| n.checked_add(segment))
+                .is_some_and(|n| n <= limit)
+        };
+        let totals = &state.asset.totals;
+        let has_room = totals
+            .resident_file_objects
+            .checked_add(1 + playlist_files)
+            .is_some_and(|n| n <= limits.resident_file_objects)
+            && totals.handles_reserved < limits.live_handles
+            && with_playlist(
+                totals.logical_bytes,
+                next_bytes,
+                playlist_bytes,
+                limits.resident_logical_bytes,
+            )
+            && with_playlist(
+                totals.charged_storage_bytes,
+                storage,
+                playlist_storage,
+                limits.reserved_storage_bytes,
+            );
+        Ok(if has_room {
+            RollingSegmentSlot::Ready
+        } else {
+            RollingSegmentSlot::WindowFull
+        })
     }
 
     /// Dynamic native-cell metadata surviving the exact R→S move. The staged

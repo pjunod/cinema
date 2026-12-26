@@ -1520,9 +1520,14 @@ fn unresolved_transaction_refusal_names_phase_and_explicit_recovery() {
             )),
             matches!(
                 phase,
-                Phase::Prepared | Phase::ShutdownCommitted | Phase::CleanStop
+                Phase::Prepared | Phase::ShutdownCommitted | Phase::CleanStop | Phase::Restoring
             )
         );
+        // Files a transaction replaced need their own inspection.
+        let mut replaced = linux.clone();
+        replaced.last_transaction_id = Some(j.transaction_id.clone());
+        let error = ensure_resolved(&replaced, Some(&j)).expect_err("unresolved replacement");
+        assert!(phase != Phase::Restoring || !error.message.contains("--transaction"));
         assert_eq!(j.phase, phase, "preflight never changes transaction state");
     }
     for phase in [Phase::Committed, Phase::Cancelled] {
@@ -1680,4 +1685,106 @@ fn interrupted_committed_shutdown_recovers_only_with_exact_clean_exit_evidence()
         serde_json::to_value(committed.clean_receipt).expect("retained receipt"),
         serde_json::to_value(receipt).expect("original receipt")
     );
+}
+
+/// A packaged restart that outlasted its readiness wait: the daemon may be
+/// healthy, but the journal stays at `Restoring` with its start permit gone.
+#[test]
+fn a_slow_linux_restart_neither_holds_the_next_boot_nor_needs_package_repair() {
+    use plurx_desktop_control::{controller, transaction};
+    let scratch = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/linux-slow-restart-tests")
+        .join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir_all(&scratch).expect("scratch");
+    std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o700)).expect("private");
+    let scratch = scratch.canonicalize().expect("absolute scratch");
+    let mut i = installed();
+    assert_eq!(i.method, InstallMethod::LinuxDeb);
+    i.owner_uid = plurx_desktop_control::installation::native_uid();
+    i.paths.state = scratch.clone();
+
+    let mut j = journal();
+    j.operation = Operation::Restart;
+    j.old_version = i.current_version.clone();
+    j.target_version = None;
+    j.phase = Phase::Restoring;
+    j.detail = Some("readiness wait expired".into());
+    let id = j.transaction_id.clone();
+    let write = |j: &JournalV1, retained: &InstallationV1| {
+        let store = TransactionStore::locked(&i).expect("store");
+        store
+            .transactions
+            .child(&id, true)
+            .expect("transaction")
+            .write_json("installation-before.json", retained)
+            .expect("retained identity");
+        store.save(j).expect("journal");
+        store
+            .root
+            .write_json(
+                "active.json",
+                &serde_json::json!({"schema_version": 1, "transaction_id": id}),
+            )
+            .expect("active pointer");
+    };
+    write(&j, &i);
+    transaction::guard(&i).expect("the unchanged server may start at boot");
+    // A power cut during the wait: the permit is live, its controller is not.
+    let mut cut = j.clone();
+    cut.start_permit_expires = Some(u64::MAX);
+    cut.worker_pid = Some(i32::MAX as u32);
+    cut.worker_generation = Some("gone".into());
+    write(&cut, &i);
+    transaction::guard(&i).expect("the boot after a power cut starts the server");
+    write(&j, &i);
+    let settle = |i: &InstallationV1, keeps_running: bool| {
+        let store = TransactionStore::locked(i).expect("store");
+        let settled = store.settle_unchanged(i, keeps_running);
+        (settled, store.load(&id).expect("journal"))
+    };
+    let (settled, after) = settle(&i, false);
+    settled.expect("an upgrade must not leave the server down");
+    assert_eq!(after.phase, Phase::Restoring);
+    let (settled, after) = settle(&i, true);
+    settled.expect("the next operation takes over the unfinished start");
+    assert_eq!(after.phase, Phase::Committed);
+    ensure_resolved(&i, Some(&after)).expect("the next operation may begin");
+    write(&j, &i);
+    let mut elsewhere = i.clone();
+    elsewhere.current_commit = "b".repeat(40);
+    let (settled, after) = settle(&elsewhere, true);
+    settled.expect_err("files replaced outside the transaction need a person");
+    assert_eq!(after.phase, Phase::Restoring);
+
+    let mut replaced = i.clone();
+    replaced.last_transaction_id = Some(id.clone());
+    j.operation = Operation::Upgrade;
+    write(&j, &i);
+    transaction::guard(&replaced).expect_err("replaced packages still wait for inspection");
+    let (settled, after) = settle(&replaced, true);
+    settled.expect("another kind of journal is not this step's business");
+    assert_eq!(after.phase, Phase::Restoring);
+    j.operation = Operation::Restart;
+    j.initial_running = false;
+    write(&j, &i);
+    transaction::guard(&i).expect("a restart runs the server even if it found it down");
+    j.operation = Operation::Upgrade;
+    write(&j, &i);
+    transaction::guard(&i).expect_err("a deliberately stopped server stays stopped");
+
+    if !cfg!(target_os = "linux") {
+        // Recovery refuses to act on another platform's installation.
+        std::fs::remove_dir_all(scratch).expect("cleanup");
+        return;
+    }
+    let mut other = i.clone();
+    other.current_commit = "b".repeat(40);
+    write(&j, &other);
+    controller::recover(&i, &id).expect_err("changed files need their own inspection");
+    write(&j, &i);
+    controller::recover(&i, &id).expect("an upgrade that installed nothing");
+    let store = TransactionStore::locked(&i).expect("store");
+    assert_eq!(store.load(&id).expect("journal").phase, Phase::Cancelled);
+    drop(store);
+    std::fs::remove_dir_all(scratch).expect("cleanup");
 }

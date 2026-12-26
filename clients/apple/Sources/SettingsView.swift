@@ -58,17 +58,48 @@ enum TVSettingsCategory: String, CaseIterable, Identifiable {
 /// A menu picker on tvOS draws only its selected value. Keep its setting
 /// name outside the native control so both are visible before opening it.
 /// iPhone and iPad retain their ordinary Form picker presentation.
-struct SettingsPicker<Selection: Hashable, Content: View>: View {
+/// A setting's name with one line under it saying what it does, so the
+/// explanation sits on the row it explains instead of in a paragraph under
+/// the whole section.
+struct SettingsRowLabel: View {
+    let title: String
+    var help: String? = nil
+    var identifier: String? = nil
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            if let identifier {
+                Text(title).accessibilityIdentifier(identifier)
+            } else {
+                Text(title)
+            }
+            if let help {
+                Text(help)
+                    #if os(tvOS)
+                    .font(.system(size: MarqueeTVMetrics.secondary))
+                    #else
+                    .font(.footnote)
+                    #endif
+                    .foregroundStyle(Palette.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+}
+
+struct SettingsPicker<Selection: Hashable & Sendable, Content: View>: View {
     private let title: String
+    private let help: String?
     private let selection: Binding<Selection>
     private let value: String
     private let identifier: String
     private let controlIdentifier: String
     private let content: Content
 
-    init(_ title: String, value: String, selection: Binding<Selection>, identifier: String? = nil,
+    init(_ title: String, help: String? = nil, value: String, selection: Binding<Selection>, identifier: String? = nil,
          @ViewBuilder content: () -> Content) {
         self.title = title
+        self.help = help
         self.selection = selection
         self.value = value
         self.identifier = identifier ?? title
@@ -78,24 +109,68 @@ struct SettingsPicker<Selection: Hashable, Content: View>: View {
 
     @ViewBuilder var body: some View {
         #if os(tvOS)
+        SettingsMenu(title: title, help: help, value: value, identifier: identifier,
+                     controlIdentifier: controlIdentifier, selection: selection, content: content)
+            .equatable()
+        #else
+        Picker(selection: selection) { content } label: { SettingsRowLabel(title: title, help: help) }
+            .accessibilityIdentifier(identifier)
+        #endif
+    }
+}
+
+/// The Apple TV menu behind `SettingsPicker`, redrawn only when what it shows
+/// changes. SwiftUI rebuilds an open menu whenever this view is evaluated
+/// again, and a Down pressed during the rebuild restores focus instead of
+/// moving it. Settings observes the whole app model, so without this
+/// comparison any unrelated update could swallow a press. A caller whose choices vary by
+/// more than the current selection must reflect that in `value`.
+struct SettingsMenu<Selection: Hashable & Sendable, Content: View>: View, Equatable {
+    let title: String
+    let help: String?
+    let value: String
+    let identifier: String
+    let controlIdentifier: String
+    private let selected: Selection
+    /// Part of what is drawn: the theme can change while the value does not.
+    private let valueColor: Color
+    private let selection: Binding<Selection>
+    private let content: Content
+
+    init(title: String, help: String? = nil, value: String, identifier: String, controlIdentifier: String,
+         selection: Binding<Selection>, content: Content) {
+        self.title = title
+        self.help = help
+        self.value = value
+        self.identifier = identifier
+        self.controlIdentifier = controlIdentifier
+        self.selected = selection.wrappedValue
+        self.valueColor = Palette.muted
+        self.selection = selection
+        self.content = content
+    }
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.title == rhs.title && lhs.help == rhs.help && lhs.value == rhs.value && lhs.identifier == rhs.identifier
+            && lhs.controlIdentifier == rhs.controlIdentifier && lhs.selected == rhs.selected
+            && lhs.valueColor == rhs.valueColor
+    }
+
+    var body: some View {
         Menu {
             Picker(title, selection: selection) { content }
                 .pickerStyle(.inline)
         } label: {
             HStack {
-                Text(title).accessibilityIdentifier(identifier + "-title")
+                SettingsRowLabel(title: title, help: help, identifier: identifier + "-title")
                 Spacer(minLength: 24)
-                Text(value).foregroundStyle(Palette.muted)
+                Text(value).foregroundStyle(valueColor)
             }
             .frame(maxWidth: .infinity)
         }
         .accessibilityIdentifier(controlIdentifier)
         .accessibilityLabel(title)
         .accessibilityValue(value)
-        #else
-        Picker(title, selection: selection) { content }
-            .accessibilityIdentifier(identifier)
-        #endif
     }
 }
 
@@ -194,12 +269,10 @@ struct SettingsView: View {
         #endif
     }
 
+    /// Each setting explains itself on its own row; the footer keeps only
+    /// what belongs to the pair of switches above it.
     private var playbackFooter: String {
-        #if os(tvOS)
-        return "Track choices apply when a title has more than one. Instant subtitle switching prepares subtitles from the first frame; After a short pause builds them the first time you turn them on. HDR display peak applies to HDR10 playback of Dolby Vision titles when this device is not playing Dolby Vision natively, and takes effect on the next playback."
-        #else
-        return "Track choices apply when a title has more than one. Instant subtitle switching prepares subtitles from the first frame; After a short pause builds them the first time you turn them on. HDR display peak applies to HDR10 playback of Dolby Vision titles when this device is not playing Dolby Vision natively, and takes effect on the next playback. Pause/resume and quality handoff are on by default; their readiness rows are advisory and never change either switch."
-        #endif
+        "Pause/resume and quality handoff are on by default. Their readiness page is advisory and never changes either switch."
     }
 
     /// Pause/resume and quality handoff switches with their readiness page.
@@ -268,7 +341,8 @@ struct SettingsView: View {
     private var settingsForm: some View {
         Form {
             Section {
-                SettingsPicker("Quality", value: model.playbackQuality.label, selection: Binding(
+                SettingsPicker("Quality", help: "Auto follows what your connection can hold",
+                               value: model.playbackQuality.label, selection: Binding(
                     get: { model.playbackQuality },
                     set: { model.setPlaybackQuality($0) }
                 ), identifier: "settings-quality") {
@@ -277,7 +351,8 @@ struct SettingsView: View {
                     }
                 }
                 .focused($focusedEntry, equals: .playback)
-                SettingsPicker("HDR display peak", value: model.hdrDisplayPeak.label, selection: Binding(
+                SettingsPicker("HDR display peak", help: "For Dolby Vision titles played as HDR10. Applies from the next playback",
+                               value: model.hdrDisplayPeak.label, selection: Binding(
                     get: { model.hdrDisplayPeak },
                     set: { model.setHdrDisplayPeak($0) }
                 ), identifier: "settings-hdr-display-peak") {
@@ -285,10 +360,12 @@ struct SettingsView: View {
                         Text(peak.label).tag(peak)
                     }
                 }
-                SettingsPicker("Audio language", value: languages.first { $0.id == model.audioLang }?.name ?? model.audioLang, selection: audioBinding) {
+                SettingsPicker("Audio language", help: "Used when a title has more than one",
+                               value: languages.first { $0.id == model.audioLang }?.name ?? model.audioLang, selection: audioBinding) {
                     ForEach(languages) { Text($0.name).tag($0.id) }
                 }
-                SettingsPicker("Subtitle switching", value: model.subtitleReadiness.label, selection: Binding(
+                SettingsPicker("Subtitle switching", help: "Instant prepares subtitles from the first frame. After a short pause builds them the first time you turn them on",
+                               value: model.subtitleReadiness.label, selection: Binding(
                     get: { model.subtitleReadiness },
                     set: { model.setSubtitleReadiness($0) }
                 )) {
@@ -352,13 +429,15 @@ struct SettingsView: View {
             #endif
 
             Section {
-                SettingsPicker("Layout", value: model.layout.label, selection: Binding(
+                SettingsPicker("Layout", help: "How Home, libraries and title pages are arranged",
+                               value: model.layout.label, selection: Binding(
                     get: { model.layout }, set: { model.setLayout($0) }
                 ), identifier: "settings-viewer-layout") {
                     ForEach(ViewerLayout.allCases) { layout in Text(layout.label).tag(layout) }
                 }
                 .focused($focusedEntry, equals: .appearance)
-                SettingsPicker("Theme", value: model.theme.label, selection: Binding(
+                SettingsPicker("Theme", help: "The colours used across the app",
+                               value: model.theme.label, selection: Binding(
                     get: { model.theme },
                     set: { model.setTheme($0) }
                 )) {
@@ -366,7 +445,8 @@ struct SettingsView: View {
                         Text(theme.label).tag(theme)
                     }
                 }
-                SettingsPicker("Appearance", value: model.appearance.label, selection: Binding(
+                SettingsPicker("Appearance", help: "Light or dark, whatever the theme",
+                               value: model.appearance.label, selection: Binding(
                     get: { model.appearance },
                     set: { model.setAppearance($0) }
                 )) {
@@ -374,7 +454,8 @@ struct SettingsView: View {
                         Text(appearance.label).tag(appearance)
                     }
                 }
-                SettingsPicker("Poster size", value: model.posterSize.label, selection: Binding(
+                SettingsPicker("Poster size", help: "How many posters fit across a row",
+                               value: model.posterSize.label, selection: Binding(
                     get: { model.posterSize },
                     set: { model.setPosterSize($0) }
                 )) {
@@ -384,7 +465,8 @@ struct SettingsView: View {
                 }
                 #if os(tvOS)
                 if model.layout == .standard {
-                SettingsPicker("Home layout", value: (TvHomeLayout(rawValue: tvHomeLayoutRaw) ?? .classic).label, selection: Binding(
+                SettingsPicker("Home layout", help: "Theater adds a featured title with Play or Resume",
+                               value: (TvHomeLayout(rawValue: tvHomeLayoutRaw) ?? .classic).label, selection: Binding(
                     get: { TvHomeLayout(rawValue: tvHomeLayoutRaw) ?? .classic },
                     set: { tvHomeLayoutRaw = $0.rawValue }
                 ), identifier: "settings-tv-home-layout") {
@@ -399,7 +481,8 @@ struct SettingsView: View {
                         .foregroundStyle(Palette.muted)
                 }
                 #endif
-                SettingsPicker(libraryGroupingLabel, value: model.libraryGrouping.label, selection: Binding(
+                SettingsPicker(libraryGroupingLabel, help: "Group shelves by kind of media or by library",
+                               value: model.libraryGrouping.label, selection: Binding(
                     get: { model.libraryGrouping },
                     set: { model.setLibraryGrouping($0) }
                 )) {
@@ -409,12 +492,6 @@ struct SettingsView: View {
                 }
             } header: {
                 Text("Appearance")
-            } footer: {
-                #if os(tvOS)
-                Text("Classic keeps the current media shelves. Theater adds a featured title with a backdrop and Play or Resume controls. Library grouping and theme are independent of Home layout.")
-                #else
-                Text("Theme and room brightness are independent. Home layout groups shelves by media category or by individual library.")
-                #endif
             }
             .settingsCategory(.appearance, selection: category)
 
@@ -424,11 +501,14 @@ struct SettingsView: View {
             // the way Developer is: one focusable row that pushes the screen.
             Section {
                 #if os(tvOS)
-                SettingsPicker("Live TV layout", value: (TvLiveLayout(rawValue: liveTvLayoutRaw) ?? .guidePreview).label, selection: Binding(
-                    get: { TvLiveLayout(rawValue: liveTvLayoutRaw) ?? .guidePreview },
+                SettingsPicker("Live TV layout", help: "Changes the page only. What is playing keeps playing",
+                               value: (TvLiveLayout(rawValue: liveTvLayoutRaw) ?? .guidePreview).presented.label, selection: Binding(
+                    get: { (TvLiveLayout(rawValue: liveTvLayoutRaw) ?? .guidePreview).presented },
                     set: { liveTvLayoutRaw = $0.rawValue }
                 )) {
-                    ForEach(TvLiveLayout.allCases) { layout in
+                    // The layouts on offer: one retired layout shares a name
+                    // with the default and listed "Preview" twice.
+                    ForEach(TvLiveLayout.offered) { layout in
                         Text(layout.label).tag(layout)
                     }
                 }
@@ -439,11 +519,7 @@ struct SettingsView: View {
             } header: {
                 Text(heading(.liveTv, "Live TV"))
             } footer: {
-                #if os(tvOS)
-                Text("Layout changes presentation only; the current channel and tuner session continue playing. Server settings require administrator access.")
-                #else
                 Text("Server settings require administrator access.")
-                #endif
             }
             .settingsCategory(.liveTv, selection: category)
 
@@ -459,6 +535,9 @@ struct SettingsView: View {
                 LabeledContent("Server", value: serverSettingsLabel(name: model.serverName, hostname: model.serverHostname) ?? model.origin)
                 Button("Change server") { model.changeServer() }
                     .focused($focusedEntry, equals: .account)
+                #if os(iOS)
+                DeviceSignInApprovalRow()
+                #endif
                 Button("Sign out", role: .destructive) {
                     if DiagnosticReportModel.shared.hasPendingUnsubmitted { diagnosticSignOutConfirmation = true; return }
                     #if os(iOS)
@@ -507,6 +586,14 @@ struct SettingsView: View {
 
             Section("About") {
                 LabeledContent("App version", value: AppBuildInfo.current)
+            }
+            .settingsCategory(.about, selection: category)
+
+            // Still being built, so it sits under a Developer heading. It
+            // reports and measures; nothing here turns captions on or off.
+            Section("Developer") {
+                NavigationLink("On-device captions") { DeviceCaptionSettingsView() }
+                    .accessibilityIdentifier("settings-device-captions")
             }
             .settingsCategory(.about, selection: category)
         }

@@ -279,7 +279,7 @@ function activityCausesHtml(group,o){
   const total=causes.reduce((n,c)=>n+c.count,0);
   return actLane("lane:causes","Failed, by cause",`${actPlural(total,"job")} · grouped across the whole queue, not just this page${activityDraining(group)?" · retries are declined while draining":""}`,causes.map(c=>{
     const info=analysisErrorInfo(c.code),tone=info.tone==="bad"?"bad":info.tone==="warn"?"warn":"",n=activityCauseRetryCount(c),other=n>0&&!activityDraining(c.group)&&activityClustered()&&Object.keys(activityNames()).length>1;
-    return `<div class="act-cause" data-key="cause:${esc(c.code)}"><span class="act-dot ${tone}"></span><div class="b"><b>${esc(info.title)} · ${esc(actPlural(c.count,"job"))}</b><span>${esc(activityCauseWhere(c))}</span></div>${activityCauseShowButton(c,"Show")}${activityCauseRetryButton(c)}${other?`<button onclick='activityChooseNode(${esc(JSON.stringify((c.nodes||[])[0]||""))},node=>activityRetryCause(${esc(JSON.stringify(c.group))},${esc(JSON.stringify(c.code))},node))'>Retry on another node</button>`:""}</div>`;
+    return `<div class="act-cause" data-key="cause:${esc(c.code)}"><span class="act-dot ${tone}"></span><div class="b"><b>${esc(info.title)} · ${esc(actPlural(c.count,"job"))}</b><span>${esc(activityCauseWhere(c))}</span></div>${activityCauseShowButton(c,"Show",`cause-requests:${c.group}:${c.code}`)}${activityCauseRetryButton(c)}${other?`<button onclick='activityChooseNode(${esc(JSON.stringify((c.nodes||[])[0]||""))},node=>activityRetryCause(${esc(JSON.stringify(c.group))},${esc(JSON.stringify(c.code))},node))'>Retry on another node</button>`:""}</div>${activityCauseRequestOnly(c)&&activityIsOpen(`cause-requests:${c.group}:${c.code}`)?`<div data-key="cause-requests:${esc(c.code)}:det">${activityCauseRequestsHtml(c)}</div>`:""}`;
   }).join(""),"","attn");
 }
 // How many failures of a cause "Retry all" would act on now: retryable kinds
@@ -289,11 +289,29 @@ function activityCauseRetryButton(c){
   const n=activityDraining(c.group)?0:activityCauseRetryCount(c);
   return n?`<button${activityBusy(`cause:${c.group}:${c.code}`)} onclick='activityRetryCause(${esc(JSON.stringify(c.group))},${esc(JSON.stringify(c.code))})'>Retry all ${actNum(n)}</button>`:"";
 }
-// Show lists the cause's job rows; failed analysis requests that never had a
-// job (request_only) are not rows, so a cause made only of them has no Show.
-function activityCauseShowButton(c,label){
+// Show lists the cause's job rows in Work. Failed analysis requests that never
+// had a job (request_only) are not rows there, so a cause made only of them
+// opens its requests in place instead, under `key`.
+function activityCauseRequestOnly(c){return (Number(c.count)||0)>0&&(Number(c.count)||0)-(Number(c.request_only)||0)<=0&&c.group==="analysis";}
+function activityCauseShowButton(c,label,key){
+  if(activityCauseRequestOnly(c)){
+    const open=activityIsOpen(key);
+    return `<button aria-expanded="${open}" onclick='activityToggle(${esc(JSON.stringify(key))})'>${open?esc(label.replace(/^Show/,"Hide")):esc(label)}</button>`;
+  }
   if((Number(c.count)||0)-(Number(c.request_only)||0)<=0)return "";
   return `<button onclick='activityShowCause(${esc(JSON.stringify(c.group))},${esc(JSON.stringify(c.code))})'>${esc(label)}</button>`;
+}
+// The requests of a request-only cause: what each is for, where, how often it
+// was tried and when it last failed.
+function activityCauseRequestsHtml(c){
+  const held=ACTIVITY_DATA.causeRequests.get(c.code);
+  if(!held||!held.at)return actBox(actSection("Failed requests","",[],[],"Loading…"));
+  const rows=held.rows.filter(r=>!c.kind||r.component===c.kind).map(r=>[r.item_id?`<a href="#/item/${esc(r.item_id)}">${esc(r.title||`File ${r.file_id}`)}</a>`:esc(r.title||`File ${r.file_id}`),
+    esc(String(r.component||"").replace(/_/g," ")),esc(activityNodeName(r.target_node_id)||"—"),esc(actNum(Number(r.attempts)||0)),esc(actAgo(Number(r.updated_at_ms)))]);
+  const columns=[["Title","40%"],["Work","18%"],["Node","18%"],["Tries","8%","mono"],["Failed","16%","mono"]];
+  const [head,cells]=activityClustered()?[columns,rows]:actOmitColumn(columns,rows,2);
+  const note=held.error?`Couldn’t read the requests: ${held.error}`:held.more||rows.length<(Number(c.count)||0)?`Showing ${actNum(rows.length)} of ${actNum(Number(c.count)||0)}. These requests never reached a worker, so they have no job to open.`:"These requests never reached a worker, so they have no job to open.";
+  return actBox(actSection("Failed requests",actPlural(rows.length,"request"),head,cells,held.error?"Unknown":"None of them is in the newest page of the analysis history.")+actFoot(note,""));
 }
 function activityGroupHeaderHtml(group,o){
   const g=o&&o.groups.find(x=>x.id===group);
@@ -393,6 +411,8 @@ function activityJobState(j){
   const retry=activityRetryOf(j);
   if(retry==="live")return actState("acc","Retrying");
   if(retry==="fixed")return actState("good","Fixed by retry");
+  // A verdict about the file itself is a settled outcome, not a failure to act on.
+  if(j.state==="failed"&&j.settled)return actState("","Settled");
   if(j.state==="failed")return actState("bad",`Failed${j.failed_attempts?` · ${actPlural(j.failed_attempts,"try","tries")}`:""}`);
   if(j.state==="cancelled")return actState("","Cancelled");
   return actState("good","Done");
@@ -432,7 +452,7 @@ function activityJobProgressHtml(j){
   if(scan){const pr=scan.status.progress,pct=pr&&pr.found?Math.round(pr.processed/pr.found*100):null;
     return pct!=null?actProgress(pct,`${actNum(pr.processed)} of ${actNum(pr.found)} files`):`<div class="d">${esc(scan.status.phase==="enriching"?"Fetching metadata":"Finding files")}</div>`;}
   if(j.state==="running")return '<div class="d">Running · no progress reported</div>';
-  if(j.state==="failed")return `<div class="d bad">${esc(analysisErrorInfo(j.error_code).title)}${esc(activityOnNode(j.owner_node_id))}</div>`;
+  if(j.state==="failed")return `<div class="d${j.settled?"":" bad"}">${esc(analysisErrorInfo(j.error_code).title)}${esc(activityOnNode(j.owner_node_id))}</div>`;
   if(j.state==="queued")return `<div class="d">${esc(j.reason||activityJobWaitText(j))}</div>`;
   return `<div class="d">${esc(j.updated_at_ms?`Finished ${actAgo(j.updated_at_ms)}`:"")}</div>`;
 }
@@ -445,7 +465,7 @@ function activityScanFor(j){
 }
 function activityJobWaitText(j){
   if(j.not_before_ms>Date.now())return `Retrying at ${new Date(j.not_before_ms).toLocaleTimeString([], {hour:"numeric",minute:"2-digit"})}`;
-  if(j.waiting_on){const w=String(j.waiting_on),i=w.indexOf(":"),detail=w.slice(i+1),k=w.slice(0,i);return ({full_scan:`Waiting for the full scan of ${detail}`,root_unreadable:activityClustered()?`Waiting for a node that can read ${detail}`:`Waiting until this server can read ${detail}`,queue_position:`Queue position ${detail}`})[k]||w;}
+  if(j.waiting_on){const w=String(j.waiting_on),i=w.indexOf(":"),detail=w.slice(i+1),k=w.slice(0,i);return ({full_scan:`Waiting for the full scan of ${detail}`,root_unreadable:activityClustered()?`Waiting for a node that can read ${detail}`:`Waiting until this server can read ${detail}`,queue_position:`Queue position ${detail}`,output_capacity:`Waiting for playback cache space on ${activityNodeName(detail)||activityPlace()}`})[k]||w;}
   if(j.target_node_id)return `Waiting for ${activityNodeName(j.target_node_id)||activityPlace()}`;
   return "Waiting for a free slot";
 }
@@ -461,7 +481,7 @@ function activityJobActions(j,inDetail=false){
   const id=JSON.stringify(j.id),acts=[],cluster=activityClustered()&&Object.keys(activityNames()).length>1,busy=activityBusy("job:"+j.id);
   const queued=j.state==="queued";
   if(queued&&!j.blocked&&!j.front&&j.position!==1)acts.push(`<button${busy} onclick='activityJobFront(${esc(id)})'>Move to front</button>`);
-  if(queued&&cluster&&!j.targeted&&(j.blocked||inDetail))acts.push(`<button${busy} onclick='activityChooseNode(${esc(JSON.stringify(j.refused_by||""))},node=>activityJobRunOn(${esc(id)},node))'>Run on…</button>`);
+  if(queued&&cluster&&!j.targeted&&!j.node_bound&&!j.waits_for_node&&(j.blocked||inDetail))acts.push(`<button${busy} onclick='activityChooseNode(${esc(JSON.stringify(j.refused_by||""))},node=>activityJobRunOn(${esc(id)},node))'>Run on…</button>`);
   if(["failed","cancelled"].includes(j.state)&&j.retry_supported&&!activityRetryCovered(j)&&!activityDraining(j.group)){
     acts.push(`<button${busy} onclick='activityJobRetry(${esc(id)})'>Retry</button>`);
     if(inDetail&&cluster)acts.push(`<button${busy} onclick='activityChooseNode(${esc(JSON.stringify(j.owner_node_id||""))},node=>activityJobRetry(${esc(id)},node))'>Retry on another node</button>`);
@@ -481,10 +501,13 @@ const ACTIVITY_YIELD_REASONS={
   cache_maintenance:"Waited for cache maintenance",source_changed:"The source file changed",
   foreground_preempted:"Gave way to someone pressing play",preempted:"Gave way to more urgent work",
   worker_interrupted:"Its worker was interrupted",worker_retired:"Its worker was replaced",
+  artwork_holder_unreachable:"Waiting for the server that holds the artwork",
   source_registration_unavailable:"The source wasn’t registered yet",refit_interrupted:"Dolby Vision refit was interrupted",
   levels_preempted:"Gave way to playback while measuring levels",levels_source_interrupted:"Lost the source while measuring levels",
   title_interrupted:"Title pass was interrupted",title_yielded_to_probe:"Title pass gave way to a library scan",title_yielded_to_own_playback:"Title pass restarted for a viewer of this title",title_yielded_to_playback_title:"Title pass gave way to a title a viewer is waiting for",title_playback_released:"Its viewer left before the title pass finished",title_source_interrupted:"Lost the source during the title pass",
   m7_fit_changed:"Dolby Vision fit changed; starting again",fel_recipe_pending:"Waiting for the Dolby Vision recipe",
+  title_qualification_continuation:"This server’s Dolby Vision measurement is done or wasn’t needed; waiting for its own turn",fel_qualification_failed:"Couldn’t measure the Dolby Vision recipe",
+  fel_qualification_unavailable:"This server can’t measure the Dolby Vision recipe as it is set up",
   library_turn_limit:"Gave other libraries a turn",subtitle_admission_busy:"Subtitle work was full",
   reader_to_viewer:"Gave its reader to a viewer",node_draining:"Its node stopped taking new work",shutdown:"Its node was shutting down",paused:"Its group was paused"};
 function activityAttemptRefused(a){return ACTIVITY_REFUSAL_CODES.has(a.yield_reason||a.error_code||"");}
