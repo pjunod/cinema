@@ -132,6 +132,10 @@ def status_guard(before: str, after: str) -> str | None:
     return None if before == after else f"{STATUS_PAGE} changed; it is generated from {STATUS_DIR}/"
 
 
+def status_merged(now: str, main: str, forks: list[str]) -> bool:
+    return bool(now) and now == main
+
+
 # -- tests/client-fixes.toml ----------------------------------------------------------
 
 CLIENT_FIXES = "tests/client-fixes.toml"
@@ -174,6 +178,24 @@ def client_fixes_guard(before: str, after: str) -> str | None:
     return None
 
 
+def client_fixes_merged(now: str, main: str, forks: list[str]) -> bool:
+    """Whether every row was already in main's ledger or the branch's own, by `id`.
+
+    By `id`, not text: re-anchoring an existing row is allowed, so a merge of
+    main may carry main's new rows beside one the branch re-anchored.
+    """
+
+    def ids(text: str) -> list[str | None]:
+        return [row.get("id") for row in tomllib.loads(text).get("fixes", [])]
+
+    try:
+        mine = ids(now)
+        known = {name for text in (main, *forks) for name in ids(text)}
+    except tomllib.TOMLDecodeError:
+        return False
+    return bool(mine) and None not in mine and len(set(mine)) == len(mine) and known.issuperset(mine)
+
+
 # -- the folds ------------------------------------------------------------------------
 
 
@@ -186,11 +208,14 @@ class Fold:
     render: Callable[[Path, bool], tuple[str, list[str]]]
     # (page at the merge base, page now) -> why a pull request may not make that edit
     guard: Callable[[str, str], str | None]
+    # (page now, main's page, pages at the fork points) -> it holds only what a merge of main brings
+    merged: Callable[[str, str, list[str]], bool]
 
 
 FOLDS = (
-    Fold("status", f"{STATUS_DIR}/", STATUS_PAGE, render_status_fold, status_guard),
-    Fold("client-fixes", f"{CLIENT_FIXES_DIR}/", CLIENT_FIXES, render_client_fixes, client_fixes_guard),
+    Fold("status", f"{STATUS_DIR}/", STATUS_PAGE, render_status_fold, status_guard, status_merged),
+    Fold("client-fixes", f"{CLIENT_FIXES_DIR}/", CLIENT_FIXES, render_client_fixes, client_fixes_guard,
+         client_fixes_merged),
 )
 
 

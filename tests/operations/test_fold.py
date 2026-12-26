@@ -243,7 +243,7 @@ class PaperworkFoldCase(unittest.TestCase):
         for folder in (FOLD.STATUS_DIR, FOLD.CLIENT_FIXES_DIR, "scripts"):
             (repo / folder).mkdir(parents=True)
         shutil.copy(ROOT / "scripts/fold", repo / "scripts/fold")
-        (repo / FOLD.CLIENT_FIXES).write_text('version = 1\n[[fixes]]\nsha = "a"\n', encoding="utf-8")
+        (repo / FOLD.CLIENT_FIXES).write_text('version = 1\n[[fixes]]\nid = "a"\n', encoding="utf-8")
         (repo / FOLD.STATUS_PAGE).write_text(FOLD.render_status(repo), encoding="utf-8")
         git("add", ".")
         git("commit", "-qm", "shared")
@@ -254,7 +254,7 @@ class PaperworkFoldCase(unittest.TestCase):
         git("switch", "-q", "main")
         (repo / FOLD.STATUS_DIR / "2026-12-01-new.md").write_text(
             "- **2026-12-01 · New:** x.\n", encoding="utf-8")
-        (repo / FOLD.CLIENT_FIXES_DIR / "b.toml").write_text('[[fixes]]\nsha = "b"\n', encoding="utf-8")
+        (repo / FOLD.CLIENT_FIXES_DIR / "b.toml").write_text('[[fixes]]\nid = "b"\n', encoding="utf-8")
         pages, removed = FOLD.changes(repo, everything=True)
         for page, text in pages.items():
             (repo / page).write_text(text, encoding="utf-8")
@@ -302,7 +302,7 @@ class PaperworkFoldCase(unittest.TestCase):
         repo, git = self.synced_effort()
         ledger, page = repo / FOLD.CLIENT_FIXES, repo / FOLD.STATUS_PAGE
         merged = ledger.read_text(encoding="utf-8")
-        ledger.write_text(merged + '[[fixes]]\nsha = "hand"\n', encoding="utf-8")
+        ledger.write_text(merged + '[[fixes]]\nid = "hand"\n', encoding="utf-8")
         page.write_text(page.read_text(encoding="utf-8") + "\nBy hand.\n", encoding="utf-8")
         for state in ("uncommitted", "committed", "amended into the merge"):
             with self.subTest(state):
@@ -321,8 +321,58 @@ class PaperworkFoldCase(unittest.TestCase):
         # So does a sync that dropped main's fold and kept a hand row instead.
         git("reset", "-q", "--hard", "effort")
         git("merge", "-q", "--no-edit", "-s", "ours", "main")
-        ledger.write_text('version = 1\n[[fixes]]\nsha = "hand"\n[[fixes]]\nsha = "a"\n', encoding="utf-8")
+        ledger.write_text('version = 1\n[[fixes]]\nid = "hand"\n[[fixes]]\nid = "a"\n', encoding="utf-8")
         self.assertIn("gained 1 [[fixes]] row", self.judge().detail)
+
+    def test_a_sync_may_carry_mains_rows_beside_one_the_effort_re_anchored(self):
+        repo, git = self.synced_effort()
+        ledger = repo / FOLD.CLIENT_FIXES
+        ledger.write_text(ledger.read_text(encoding="utf-8").replace(
+            'id = "a"', 'id = "a"\nsource_anchor = "moved"'), encoding="utf-8")
+        git("commit", "-qam", "re-anchored")
+        synced = self.judge()
+        self.assertTrue(synced.ok, synced.detail)
+        ledger.write_text(ledger.read_text(encoding="utf-8") + '[[fixes]]\nid = "b"\n', encoding="utf-8")
+        self.assertFalse(self.judge().ok, "a row written twice")
+
+    def test_a_page_only_a_topic_branch_of_main_held_is_not_mains(self):
+        repo, git = self.synced_effort()
+        git("switch", "-qc", "topic", "main")
+        for path, text in ((FOLD.CLIENT_FIXES, '[[fixes]]\nid = "hand"\n'), (FOLD.STATUS_PAGE, "\nBy hand.\n")):
+            (repo / path).write_text((repo / path).read_text(encoding="utf-8") + text, encoding="utf-8")
+        git("commit", "-qam", "by hand")
+        held = git("rev-parse", "HEAD")
+        git("revert", "--no-edit", "HEAD")
+        git("switch", "-q", "main")
+        git("merge", "-q", "--no-ff", "--no-edit", "topic")
+        git("update-ref", "refs/remotes/origin/main", "main")
+        git("switch", "-q", "sync")
+        git("merge", "-q", "--no-edit", held)
+        self.assertEqual(git("merge-base", "origin/main", "HEAD"), held)
+        refused = self.judge()
+        self.assertIn("gained 2 [[fixes]] rows", refused.detail)
+        self.assertIn("generated from docs/status/", refused.detail)
+
+    def test_a_release_merged_from_main_does_not_excuse_a_hand_edit(self):
+        repo, git = self.synced_effort()
+        cargo = repo / "Cargo.toml"
+        for branch, version in (("effort", "0.8.0"), ("main", "0.9.0")):
+            git("switch", "-q", branch)
+            cargo.write_text(f'[workspace.package]\nversion = "{version}"\n', encoding="utf-8")
+            git("add", ".")
+            git("commit", "-qm", version)
+        git("update-ref", "refs/remotes/origin/main", "main")
+        git("switch", "-qC", "sync", "effort")
+        git("merge", "-q", "--no-commit", "-s", "ours", "main")
+        git("checkout", "main", "--", ".")
+        git("commit", "-qm", "sync")
+        self.assertTrue(self.judge().ok)
+        page = repo / FOLD.STATUS_PAGE
+        page.write_text(page.read_text(encoding="utf-8") + "\nBy hand.\n", encoding="utf-8")
+        self.assertFalse(self.judge().ok)
+        # The branch's own release still may write the pages.
+        cargo.write_text('[workspace.package]\nversion = "0.10.0"\n', encoding="utf-8")
+        self.assertTrue(self.judge().ok)
 
     def test_mains_newer_page_copied_without_merging_main_is_refused(self):
         repo, git = self.synced_effort()

@@ -190,25 +190,21 @@ def fork_points(base: str) -> list[str]:
 MAIN_REF = "refs/remotes/origin/main"
 
 
-def main_points() -> list[str] | None:
-    """The newest commits of `main` this branch contains, or None without `MAIN_REF`.
+def main_point() -> str | None:
+    """The newest commit of `main` this branch contains; "" for none, None without `MAIN_REF`.
 
-    For a branch into `main` these are its fork points. For one into an effort
-    branch they are what the effort, or this branch, last merged from `main`.
+    Only `main`'s own first-parent line counts. A merge base can instead be a
+    commit inside a topic branch that landed later, whose pages `main` never had.
     """
-    found = subprocess.run(["git", "merge-base", "--all", MAIN_REF, "HEAD"], cwd=ROOT,
+    found = subprocess.run(["git", "rev-list", "--first-parent", MAIN_REF, "^HEAD", "--"], cwd=ROOT,
                            capture_output=True, text=True)
-    # 1 is "no common history"; anything else is a missing ref.
-    return found.stdout.split() if found.returncode in (0, 1) else None
-
-
-def is_mains_copy(path: str, points: list[str]) -> bool:
-    """Whether the working tree's `path` reads exactly as `main`'s at one of `points`.
-
-    A path absent (or empty) here is never a copy.
-    """
-    here = _at(None, path)
-    return bool(here) and any(_at(point, path) == here for point in points)
+    if found.returncode != 0:
+        return None
+    missing = found.stdout.split()
+    point = f"{missing[-1]}^1" if missing else MAIN_REF
+    commit = subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"{point}^{{commit}}"], cwd=ROOT,
+                            capture_output=True, text=True)
+    return commit.stdout.strip()
 
 
 def changed_paths(base: str) -> list[str]:
@@ -464,7 +460,8 @@ def check_folded_pages(base: str, paths: list[str], title: str) -> Result:
     loader.exec_module(fold)
     name = "folded pages change only through scripts/fold"
     hint = ("edit your own file in the page's fragment folder (`scripts/fold --list` names them) "
-            "and revert the page; the fold workflow rewrites it after merge")
+            "and revert the page; the fold workflow rewrites it after merge. If the page came from a "
+            "merge of main, `git fetch origin main` first: it is judged against origin/main")
     problems = []
     try:
         fold.changes(ROOT)
@@ -484,15 +481,19 @@ def check_folded_pages(base: str, paths: list[str], title: str) -> Result:
         # Against the merge base, as `paths` is: `main` may have gained
         # fragments since the fold branched, and the merge keeps them.
         problems.extend(fold.verify(ROOT, fork_points(base)[0], paths))
-    if not (by_fold or cutover or _is_release_cut(base, paths)):
+    point = main_point()
+    # A version main already has came with a merge of main; it is not this branch's release.
+    releasing = _is_release_cut(base, paths) and point is not None and (
+        _workspace_version(_at(None, "Cargo.toml")) != _workspace_version(_at(point, "Cargo.toml")))
+    if not (by_fold or cutover or releasing):
         forks = fork_points(base)
-        points = main_points()
         refused = len(problems)
         for item in fold.FOLDS:
             # A merge of `main` into an effort branch brings main's own folds,
-            # which the effort's fork point predates. Only main's exact copy
-            # passes here; an edit on top of it meets the guards below.
-            if item.page in paths and is_mains_copy(item.page, points or []):
+            # which the effort's fork point predates. A page with nothing but
+            # that passes here; anything written on top meets the guards below.
+            if item.page in paths and point and item.merged(
+                    _at(None, item.page), _at(point, item.page), [_at(fork, item.page) for fork in forks]):
                 continue
             if item.page in paths and not any(_at(fork, item.page) for fork in forks):
                 # The page is new at this path: its fold moved (the root layout
@@ -511,7 +512,7 @@ def check_folded_pages(base: str, paths: list[str], title: str) -> Result:
                 found = [item.guard(_at(fork, item.page), _at(None, item.page)) for fork in forks]
                 if all(found):
                     problems.append(found[0])
-        if points is None and len(problems) > refused:
+        if point is None and len(problems) > refused:
             problems.append(f"{MAIN_REF} is not here, so a page merged from main cannot be told from "
                             "a hand edit; run `git fetch origin main` and check again")
     return Result(name, not problems, time.monotonic() - start, "\n".join(problems), hint)
