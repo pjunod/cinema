@@ -1544,7 +1544,8 @@ mod catalog_purge_tests {
 
         let store = fixture().await;
         assert!(store.has_local_dvr_commit_authority());
-        let deadline = || tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        // Never the thing under test: a stalled guest must not read as "no exclusion".
+        let deadline = || tokio::time::Instant::now() + std::time::Duration::from_secs(30);
         assert!(store
             .local_dvr_trial_exclusion(deadline())
             .await

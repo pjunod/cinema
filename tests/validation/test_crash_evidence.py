@@ -296,6 +296,9 @@ class CrashEvidenceWiringTests(unittest.TestCase):
             for job in re.split(r"(?m)^(?=  [A-Za-z_][\w-]*:\s*$)", jobs):
                 with self.subTest(workflow=path.name, job=job.partition(":")[0].strip()):
                     self.assertLessEqual(job.count("/upload-artifact@"), 23)
+                    # Every remote action shares the guest's 256 MB /run. 26 copies
+                    # fit in the verdict; its 27th did not.
+                    self.assertLessEqual(len(re.findall(r"uses: https?://", job)), 26)
 
     def test_the_wrapped_jobs_upload_the_backtraces(self):
         for workflow, runner in (("rust-units.yml", "validation.rust_units shard"),
