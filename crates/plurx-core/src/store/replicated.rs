@@ -309,6 +309,26 @@ pub const SQLITE_TRANSACTION_SITES: &[SqliteTransactionSite] = &[
         mechanism: TransactionMechanism::RusqliteTransaction,
         shape: TransactionShape::BatchWrite,
     },
+    // Device sign-in start: the request, and its opt-in to the nearby prompt
+    // when it has one. The replicated twin sends the same statements as one
+    // transaction.
+    SqliteTransactionSite {
+        module: "device_sign_ins.rs",
+        method: "create_device_sign_in",
+        is_async: true,
+        mechanism: TransactionMechanism::RusqliteTransaction,
+        shape: TransactionShape::BatchWrite,
+    },
+    // Device sign-in redemption: the login token and the request it spends,
+    // tied by the new token's digest. The replicated twin sends the same two
+    // statements as one transaction.
+    SqliteTransactionSite {
+        module: "device_sign_ins.rs",
+        method: "redeem_device_sign_in",
+        is_async: true,
+        mechanism: TransactionMechanism::RusqliteTransaction,
+        shape: TransactionShape::BatchWrite,
+    },
     // The password-matched mint admits both replacement writes; a collision
     // or later statement failure rolls the whole scoped replacement back.
     SqliteTransactionSite {
@@ -1453,6 +1473,10 @@ mod tests {
             include_str!("sqlite/playback_handoffs.rs"),
         ),
         (
+            "device_sign_ins.rs",
+            include_str!("sqlite/device_sign_ins.rs"),
+        ),
+        (
             "background_jobs.rs",
             include_str!("sqlite/background_jobs.rs"),
         ),
@@ -1742,7 +1766,9 @@ mod tests {
         // cancels the rows in one batch (`retire_stranded_subtitle_requests`).
         // Retiring an unused Dolby Vision recovery guard unlinks its row and
         // deletes the guard in one batch (`retire_dv_recovery_guard_intent`).
-        assert_eq!(methods.len(), 128);
+        // Device sign-in redemption adds one fixed mint/spend batch, and the
+        // start one for the request with its nearby-prompt opt-in.
+        assert_eq!(methods.len(), 130);
     }
 
     mod source_inventory {

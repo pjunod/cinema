@@ -2765,6 +2765,8 @@ impl HiqliteAuthStore {
         |store, admission, _| Box::pin(store.install_dv_title_jobs_schema(admission)),
         |store, admission, _| Box::pin(store.install_enhancement_admin_priority_schema(admission)),
         |store, admission, _| Box::pin(store.install_playback_handoffs_schema(admission)),
+        |store, admission, _| Box::pin(store.install_device_sign_ins_schema(admission)),
+        |store, admission, _| Box::pin(store.install_device_sign_in_nearby_schema(admission)),
         |store, admission, _| Box::pin(store.install_access_tokens_schema(admission)),
         |store, admission, _| Box::pin(store.install_delegation_schema(admission)),
         |store, admission, _| Box::pin(store.install_dispatch_turns(admission)),
@@ -5625,6 +5627,102 @@ impl HiqliteAuthStore {
         result?;
         Err(StoreError::Migration(
             "playback handoff schema install did not settle".into(),
+        ))
+    }
+
+    async fn device_sign_ins_schema_version(&self) -> Result<Option<i64>, StoreError> {
+        let rows = self
+            .client()
+            // authority: committed device sign-in shape fences extension migration and admission.
+            .query_consistent_map::<RemoteShapeRow, _>(
+                "device_sign_ins_schema_version",
+                super::device_sign_ins::SHAPE_SQL,
+                params!(),
+            )
+            .await?;
+        let shape = rows
+            .into_iter()
+            .map(|r| (r.name, r.sql))
+            .collect::<Vec<_>>();
+        let version = super::device_sign_ins::version(&shape)?;
+        if version == Some(1) {
+            let rows = self
+                .client()
+                // authority: admission must observe the committed marker paired with the shape.
+                .query_consistent_map::<CountRow, _>(
+                    "device_sign_ins_schema_version",
+                    super::device_sign_ins::MARKER_SQL,
+                    params!(),
+                )
+                .await?;
+            if !matches!(rows.as_slice(), [row] if row.count == 1) {
+                return Err(StoreError::Migration(
+                    "device sign-in schema marker missing".into(),
+                ));
+            }
+        }
+        Ok(version)
+    }
+
+    async fn install_device_sign_ins_schema(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        admit_schema_migration(admission)?;
+        if self.device_sign_ins_schema_version().await? == Some(1) {
+            return Ok(());
+        }
+        let statements = super::device_sign_ins::statements()
+            .into_iter()
+            .map(|sql| (sql, params!()))
+            .collect::<Vec<_>>();
+        admit_schema_migration(admission)?;
+        let result = self.schema_migration_transaction(statements).await;
+        if self.device_sign_ins_schema_version().await? == Some(1) {
+            return Ok(());
+        }
+        result?;
+        Err(StoreError::Migration(
+            "device sign-in schema install did not settle".into(),
+        ))
+    }
+
+    async fn has_device_sign_in_nearby_schema(&self) -> Result<bool, StoreError> {
+        let rows = self
+            .client()
+            // authority: the committed nearby table fences its own install and admission.
+            .query_consistent_map::<RemoteShapeRow, _>(
+                "device_sign_in_nearby_schema",
+                super::device_sign_ins::NEARBY_SHAPE_SQL,
+                params!(),
+            )
+            .await?;
+        let shape = rows
+            .into_iter()
+            .map(|r| (r.name, r.sql))
+            .collect::<Vec<_>>();
+        super::device_sign_ins::nearby_installed(&shape)
+    }
+
+    /// The nearby prompt's table beside `device_sign_ins`.
+    async fn install_device_sign_in_nearby_schema(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        admit_schema_migration(admission)?;
+        if self.has_device_sign_in_nearby_schema().await? {
+            return Ok(());
+        }
+        admit_schema_migration(admission)?;
+        let result = self
+            .schema_migration_transaction([(super::device_sign_ins::NEARBY_SCHEMA, params!())])
+            .await;
+        if self.has_device_sign_in_nearby_schema().await? {
+            return Ok(());
+        }
+        result?;
+        Err(StoreError::Migration(
+            "device sign-in nearby schema install did not settle".into(),
         ))
     }
 
@@ -8588,6 +8686,8 @@ impl HiqliteAuthStore {
             ("DELETE FROM binge_skip".to_owned(), params!()),
             ("DELETE FROM binge_holder_ref".to_owned(), params!()),
             ("DELETE FROM binge_holder_sent".to_owned(), params!()),
+            ("DELETE FROM device_sign_in_nearby".to_owned(), params!()),
+            ("DELETE FROM device_sign_ins".to_owned(), params!()),
             ("DELETE FROM trakt_auth".to_owned(), params!()),
             ("DELETE FROM watch_state".to_owned(), params!()),
             ("DELETE FROM reading_state".to_owned(), params!()),

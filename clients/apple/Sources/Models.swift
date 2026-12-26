@@ -1941,6 +1941,69 @@ struct PlaybackSessionStatus: Codable {
     var sentStream: SentStream?
 }
 
+// MARK: - Sign in with another device (docs/features/DEVICE-SIGN-IN.md)
+
+struct DeviceSignInStartRequest: Codable {
+    let device: String
+    /// Offers the request to signed-in devices on the same home network.
+    var nearby: Bool = true
+}
+
+struct DeviceSignInStart: Codable {
+    let id: String
+    let code: String
+    /// Stays on this device: it alone redeems the approval.
+    let secret: String
+    let expiresIn: Int
+    let interval: Int
+    /// Present only when the server can prompt nearby devices for this
+    /// request: the number a person picks there.
+    var match: Int?
+}
+
+struct DeviceSignInPollRequest: Codable {
+    let secret: String
+}
+
+struct DeviceSignInPoll: Codable {
+    /// `pending`, `scanned`, `approved`, `denied` or `expired`.
+    let status: String
+    var expiresIn: Int?
+    var token: String?
+    var user: User?
+}
+
+struct DeviceSignInClaimRequest: Codable {
+    let code: String
+}
+
+struct DeviceSignInClaim: Codable, Equatable, Identifiable {
+    let id: String
+    var device: String?
+    var address: String?
+    let sameNetwork: Bool
+    let expiresIn: Int
+}
+
+/// A waiting device this one may be asked about. It names no address.
+struct DeviceSignInNearbyRequest: Codable, Equatable {
+    let id: String
+    var device: String?
+    let expiresIn: Int
+    /// The new device's number and two decoys, ascending.
+    let choices: [Int]
+}
+
+struct DeviceSignInNearbyList: Codable, Equatable {
+    let requests: [DeviceSignInNearbyRequest]
+    /// Seconds until the next look; nil means this address is never prompted.
+    var pollAfter: Int?
+}
+
+struct DeviceSignInNumberRequest: Codable {
+    let number: Int
+}
+
 // MARK: - Request bodies
 
 struct LoginRequest: Codable {

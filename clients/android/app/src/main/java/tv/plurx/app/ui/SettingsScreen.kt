@@ -92,6 +92,10 @@ fun SettingsScreen(
             confirmButton={ TextButton(onClick={ diagnosticSignOutConfirmation=false; vm.logout() }) { Text("Clear local reports and sign out") } },
             dismissButton={ TextButton(onClick={ diagnosticSignOutConfirmation=false }) { Text("Cancel") } })
     }
+    var approvingDevice by rememberEntryPresentation("settings:approvingDevice") { mutableStateOf(false) }
+    if (approvingDevice && formFactor != FormFactor.Television) {
+        DeviceSignInApprover(vm, onClose = { approvingDevice = false })
+    }
     // A build fact, read once and shown in About: it has no switch, so it is
     // not a Developer entry (it left Developer on 2026-10-10).
     var profileStatus by remember { mutableStateOf("Checking release profile status…") }
@@ -269,6 +273,11 @@ fun SettingsScreen(
             SettingsSection("Account", null) {
                 LabeledValueRow("Signed in as", vm.username ?: "—")
                 LabeledValueRow("Server", serverSettingsLabel(vm.serverName, vm.serverHostname) ?: vm.origin)
+                // Approving from a television is out of scope, like scanning there.
+                if (formFactor != FormFactor.Television) {
+                    PreferenceAction("Sign in another device", onClick = { approvingDevice = true })
+                    PreferenceSwitch("Offer to sign in nearby devices", preferences.nearbySignIn, vm::setNearbySignIn)
+                }
                 PreferenceAction("Change server", onClick = vm::changeServer)
                 PreferenceAction(
                     "Sign out",

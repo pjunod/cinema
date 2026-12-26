@@ -280,8 +280,10 @@ test("binge forgets one person's plans before another person's first read", asyn
   const auth = fs.readFileSync(path.join(WEB, "core/auth.js"), "utf8");
   const end = auth.slice(auth.indexOf("function clearLocalSession"), auth.indexOf("stopLiveTv()"));
   assert.match(end, /bingeRetire\(\)/, "sign-out retires binge");
-  assert.equal((auth.match(/if\(typeof bingeRetire==="function"\)bingeRetire\(\);\n      TOKEN=r\.token;/g) || []).length, 2,
-    "both sign-in paths retire the previous person's binge state");
+  assert.equal((auth.match(/if\(typeof bingeRetire==="function"\)bingeRetire\(\);\n  TOKEN=r\.token;/g) || []).length, 1,
+    "the shared sign-in step retires the previous person's binge state");
+  assert.equal((auth.match(/await signInWith\(/g) || []).length, 2,
+    "setup and password sign-in both finish through it");
 });
 
 test("a write in flight keeps its button disabled through any repaint", () => {

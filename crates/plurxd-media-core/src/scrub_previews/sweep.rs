@@ -54,12 +54,11 @@ const BUSY: Duration = Duration::from_secs(20);
 /// The same for a file a viewer opened. Playback fills its buffer and then
 /// leaves the source alone for a while, and this has to find those times.
 const WANTED_BUSY: Duration = Duration::from_secs(10);
-/// How long a file a viewer opened stands in line for the background lane.
-const LANE_WAIT: Duration = Duration::from_secs(15);
+/// How long a file a viewer opened stands in line for the background lane. A
+/// job that keeps it longer may keep it for hours, so the run goes beside it.
+const LANE_WAIT: Duration = Duration::from_secs(2);
 /// How long its turn is kept while the store and the storage answer.
 const LANE_HOLD: Duration = Duration::from_secs(5);
-/// How long it stands in line again when they took longer: the source is held.
-const LANE_WAIT_AGAIN: Duration = Duration::from_secs(2);
 /// When to look again at a file a viewer opened and another node is making.
 const RECHECK: Duration = Duration::from_secs(30);
 const RECHECK_MAX: usize = 64;
@@ -884,7 +883,7 @@ impl Sweep {
             turn = self.deps.transcode.wanted_scrub_previews_turn(LANE_WAIT) => turn,
             () = shutdown.cancelled() => None,
         };
-        if turn.is_none() {
+        if shutdown.is_cancelled() || self.deps.transcode.wanted_scrub_previews_must_wait() {
             return Ended::Busy;
         }
         // Kept while the store and the storage answer, so nobody gets ahead,
@@ -955,7 +954,8 @@ impl Sweep {
         ended
     }
 
-    /// The lane and one thread: beside playback for a file a viewer opened,
+    /// One thread and, if it is free, the lane: beside playback and beside
+    /// the job that has the lane for a file a viewer opened,
     /// else only on a node with nothing to do.
     async fn admit(&self, wanted: bool, turn: &Turn) -> Option<FragmentAdmission> {
         let transcode = &self.deps.transcode;
@@ -963,15 +963,7 @@ impl Sweep {
             return transcode.admit_scrub_previews().await;
         }
         let kept = super::locked(turn).take();
-        let turn = match kept {
-            Some(turn) => turn,
-            None => {
-                transcode
-                    .wanted_scrub_previews_turn(LANE_WAIT_AGAIN)
-                    .await?
-            }
-        };
-        transcode.admit_wanted_scrub_previews(turn).await
+        transcode.admit_wanted_scrub_previews(kept).await
     }
 
     async fn make_tiles(

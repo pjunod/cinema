@@ -1862,6 +1862,45 @@ fn a_failed_main10_decode_probe_is_retried_after_a_bounded_backoff() {
     assert!(super::HEVC_MAIN10_PROBE_CLIP.len() < 16 * 1024);
 }
 
+/// The clip reaches the decoder as a held descriptor, never as a file in the
+/// system temporary directory, which the shipped unit makes read-only: there
+/// the probe answered "no GPU decode" without running. Decoded in software
+/// here, because the claim is about the input and a runner has no GPU.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_main10_probe_clip_needs_no_system_temp_directory() {
+    plurx_core::testfixtures::require_ffmpeg();
+    if crate::without_system_temp(
+        "ffmpeg::tests::the_main10_probe_clip_needs_no_system_temp_directory",
+    )
+    .is_none()
+    {
+        return;
+    }
+    let clip = super::hevc_main10_probe_clip().await.expect("probe clip");
+    let mut decode = tokio::process::Command::new(plurx_core::testfixtures::ffmpeg());
+    decode.args([
+        "-v",
+        "error",
+        "-xerror",
+        "-i",
+        "/dev/fd/3",
+        "-frames:v",
+        "1",
+        "-f",
+        "null",
+        "-",
+    ]);
+    super::inherit_file_descriptors(&mut decode, &[(&clip, 3)]);
+    let status = crate::process_control::status_job_owned(
+        &mut decode,
+        crate::process_control::ChildWork::background("test"),
+    )
+    .await
+    .expect("decoder ran");
+    assert!(status.success(), "{status}");
+}
+
 #[tokio::test]
 async fn source_capability_diagnostics_redact_quoted_urls_without_mutating_arguments() {
     let nonce = "0123456789abcdef0123456789ABCDEF";

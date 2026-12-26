@@ -99,9 +99,15 @@ It does not wait for an idle node, because its viewer may scrub any moment:
   mark buffered (48 s for a copied film). Other background work needs the first:
   a stream that ffmpeg reads never says so, and would keep pictures away for the
   whole film.
-- It waits its turn for the background lane, at most 15 s at a time, behind the
-  job that has it, and keeps that turn for up to 5 s while the store and the
-  storage answer. It does not stop the job in the lane.
+- It takes the background lane if that is free within 2 s, and keeps its turn
+  for up to 5 s while the store and the storage answer. If a job has the lane it
+  runs beside that job, because an encode for the cache may take hours. It does
+  not stop the job for the lane, though a job that reads the same media root
+  makes way there (above). A library scan, a playback test, an index or a
+  soundtrack or subtitle job that gets the lane next asks such a run to leave and
+  waits up to 2 s for that. An encode for the cache starts only between runs. The
+  tone-map census an operator starts may run beside one. A run without the lane
+  starts beside no other companion work.
 - It goes on until the set is done, also after the viewer left.
 
 Which node makes it is settled when the player asks for the manifest, at most

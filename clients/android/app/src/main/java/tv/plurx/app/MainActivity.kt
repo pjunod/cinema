@@ -708,6 +708,7 @@ internal fun MainNav(
             dismissButton = { TextButton(onClick = onInvitationUsed) { Text("Dismiss") } })
     }
     RemoteRootOverlay(remote, television = tv.plurx.app.player.isTelevision(context))
+    if (!tv.plurx.app.player.isTelevision(context)) NearbySignInOverlay(vm, preferences.nearbySignIn)
     }
     }
 }

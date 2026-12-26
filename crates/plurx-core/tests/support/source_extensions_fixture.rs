@@ -1457,6 +1457,45 @@ pub(super) fn rewind_watch_signals_to_v168(conn: &rusqlite::Connection) {
     .expect("remove watch signals");
 }
 
+/// Drop the v177 nearby-prompt opt-ins, which must be empty.
+fn rewind_device_sign_in_nearby_to_v176(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("nearby ordinal");
+    if version != 177 {
+        return;
+    }
+    let rows: i64 = conn
+        .query_row("SELECT count(*) FROM device_sign_in_nearby", [], |r| {
+            r.get(0)
+        })
+        .expect("nearby inventory");
+    assert_eq!(rows, 0, "nearby opt-ins cannot be discarded");
+    conn.execute_batch("DROP TABLE device_sign_in_nearby; PRAGMA user_version=176;")
+        .expect("remove nearby opt-ins");
+}
+
+/// Drop the v176 device sign-in requests, which must be empty.
+fn rewind_device_sign_ins_to_v175(conn: &rusqlite::Connection) {
+    rewind_device_sign_in_nearby_to_v176(conn);
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("device sign-in ordinal");
+    if version != 176 {
+        return;
+    }
+    let rows: i64 = conn
+        .query_row("SELECT count(*) FROM device_sign_ins", [], |r| r.get(0))
+        .expect("device sign-in inventory");
+    assert_eq!(rows, 0, "device sign-ins cannot be discarded");
+    conn.execute_batch(
+        "DROP TABLE device_sign_ins; \
+         DROP TABLE device_sign_ins_schema; \
+         PRAGMA user_version=175;",
+    )
+    .expect("remove device sign-ins");
+}
+
 /// Step the v174 watch-signal object set (version 3) back: its insert and
 /// update triggers go and the marker returns to version 2. The version-2
 /// bodies are not restored, because every caller continues past v171, whose
@@ -2103,6 +2142,7 @@ fn rewind_ai_authority_to_v144(conn: &rusqlite::Connection) {
 /// Step v175 (terminal history sweep version 3) back to the version-2
 /// trigger and marker. Requests and the cursor stay.
 fn rewind_history_sweep_v3_to_v174(conn: &rusqlite::Connection) {
+    rewind_device_sign_ins_to_v175(conn);
     let version = conn
         .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
         .expect("history sweep v3 ordinal");
@@ -2280,8 +2320,8 @@ pub(super) fn rewind_empty_native_identity_to_v161(conn: &rusqlite::Connection) 
 /// Restore the published v136 views and managed marker without discarding
 /// queued work or reservations.
 fn rewind_file_root_scope_to_v136(conn: &rusqlite::Connection) {
-    // Rewind appended extensions in reverse order: terminal history sweep
-    // version 3 (v175), binge and watch signals (v174 through v169), the queue
+    // Rewind appended extensions in reverse order: device sign-ins and their
+    // nearby opt-ins (v177, v176), terminal history sweep version 3 (v175), binge and watch signals (v174 through v169), the queue
     // maintenance indexes (v168), unconfirmed bindings (v167), the DV
     // active-area table (v166), the waiter consumer index (v165), the subtitle
     // scheduling indexes (v164, v163), native identity (v162), then DVR paging

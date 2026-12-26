@@ -376,6 +376,8 @@ impl TranscodeManager {
             interactive_library_waiters: tokio::sync::watch::Sender::new(0),
             playback_qualification_waiters: tokio::sync::watch::Sender::new(0),
             progressive_speech_waiters: tokio::sync::watch::Sender::new(0),
+            pictures_beside: Arc::new(tokio::sync::Semaphore::new(1)),
+            pictures_asked_aside: tokio::sync::watch::Sender::new(0),
             viewer_text_asked: tokio::sync::watch::Sender::new(None),
             offline_waiting: AtomicBool::new(false),
             dv_strippable: false,
@@ -1820,6 +1822,7 @@ impl TranscodeManager {
         limit: usize,
     ) -> Option<FragmentAdmission> {
         let restart_admission = self.serving_authority.try_restart_admission().await?;
+        let _aside = self.pictures_aside().await;
         let budget = self.software_budget().await;
         let threads = budget
             .checked_sub(self.admissions.software_in_use())?
@@ -2020,9 +2023,28 @@ impl TranscodeManager {
         self.admit_source_work(1).await
     }
 
+    /// Make the pictures that run beside the heavy lane leave, for a job that
+    /// just got the lane: it may need every thread, or time what it plays.
+    /// They stay away until the permit is dropped, which is after the job took
+    /// its capacity. Answers at once when none run. They leave within a tenth
+    /// of a second, or after a second more if the storage keeps a frame, so
+    /// `None` is for a node too busy to notice, and the job then tries anyway.
+    async fn pictures_aside(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.pictures_asked_aside.send_modify(|n| *n += 1);
+        let _asked = HeavyTurnWait(&self.pictures_asked_aside);
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            Arc::clone(&self.pictures_beside).acquire_owned(),
+        )
+        .await
+        .ok()?
+        .ok()
+    }
+
     /// A turn on the heavy lane for the pictures of a video somebody opened,
-    /// behind the job that has it, for at most `wait`. It stops no job. The
-    /// turn holds no capacity, so no stream waits for it.
+    /// behind the job that has it, for at most `wait`. Without one they run
+    /// beside that job, which may be an encode that takes hours. The turn
+    /// holds no capacity, so no stream waits for it.
     pub(crate) async fn wanted_scrub_previews_turn(
         &self,
         wait: Duration,
@@ -2041,11 +2063,25 @@ impl TranscodeManager {
     /// leaves as soon as one does not fit.
     pub(crate) async fn admit_wanted_scrub_previews(
         &self,
-        heavy: tokio::sync::OwnedSemaphorePermit,
+        heavy: Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> Option<FragmentAdmission> {
         let restart_admission = self.serving_authority.try_restart_admission().await?;
         let hardware_max = self.max_hw_sessions().await;
         let software_budget = self.software_budget().await;
+        let turn = match heavy {
+            Some(heavy) => heavy,
+            None => {
+                let beside = Arc::clone(&self.pictures_beside).try_acquire_owned().ok()?;
+                // A companion may be a qualification that a viewer waits for
+                // and that times what it plays, so they keep off it.
+                if self.admissions.in_use_beside_companions()
+                    != (self.admissions.in_use(), self.admissions.software_in_use())
+                {
+                    return None;
+                }
+                beside
+            }
+        };
         if self.wanted_scrub_previews_must_wait() {
             return None;
         }
@@ -2064,7 +2100,7 @@ impl TranscodeManager {
                 FragmentAdmission::admitted(
                     restart_admission,
                     permit,
-                    heavy,
+                    turn,
                     1,
                     // Yields to a start that lacks capacity, not to playback.
                     /* playback_qualification */
@@ -2087,6 +2123,9 @@ impl TranscodeManager {
                 .admissions
                 .refused_beside_companion_within(Duration::from_secs(10))
             || *self.playback_qualification_waiters.borrow() > 0
+            // Captions a viewer waits for need the lane and two threads.
+            || *self.progressive_speech_waiters.borrow() > 0
+            || *self.pictures_asked_aside.borrow() > 0
             || self
                 .offline_waiting
                 .load(std::sync::atomic::Ordering::Acquire)
@@ -2133,6 +2172,7 @@ impl TranscodeManager {
         .ok()?
         .ok()?;
         drop(waiting);
+        let _aside = self.pictures_aside().await;
         if self.admissions.live_is_waiting()
             || self
                 .offline_waiting
@@ -2194,6 +2234,7 @@ impl TranscodeManager {
         let heavy = Arc::clone(&self.background_heavy)
             .try_acquire_owned()
             .ok()?;
+        let _aside = self.pictures_aside().await;
         self.admissions
             .try_admit_bundle(
                 self.max_hw_sessions().await,
@@ -2250,6 +2291,11 @@ impl TranscodeManager {
         // All direct, title and FIFO source paths converge here before native
         // work; a heavy permit alone cannot cross the restart barrier.
         let restart_admission = self.serving_authority.try_restart_admission().await?;
+        // No reason to stop pictures for a job that something else keeps out.
+        if self.admissions.in_use_beside_companions() != (0, 0) {
+            return None;
+        }
+        let _aside = self.pictures_aside().await;
         if !self.pretranscode_worker_idle() {
             return None;
         }
