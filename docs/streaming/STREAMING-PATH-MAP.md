@@ -73,18 +73,21 @@ A start is four choices in a row. Each row of the tables is one choice and what 
 | Rolling encode | encoded-VOD declined | 2 segments and 4 s of media; hardware start has 12 s before software takes over |
 | Completed cache | an identical finished encode exists | nothing |
 
-### 2.4 Variations that change the recipe (and so the index identity)
+### 2.4 Variations that change the recipe
+
+A copy index is keyed by the source and the video recipe only. Rows that need an index of their own say so.
 
 | Variation | Effect on start |
 |---|---|
-| Audio the client cannot take (TrueHD, DTS; AC-3 on some browsers) | `aac` recipe: a different index identity from the plain copy |
+| Audio the client cannot take (TrueHD, DTS; AC-3 on some browsers) | the video is still copied and uses the same index as the plain copy; only the soundtrack is encoded, and the produced segments are cached separately. The codec follows what the client declares: FLAC or ALAC, E-AC-3, AC-3, else AAC (always AAC for a client that sends no audio capability claim) |
 | Split audio and video | hls.js asks for it on H.264 copies with 2+ soundtracks; the Apple, Android and Linux players advertise it for any title. Each soundtrack is probed at start and normally encoded; only a continuous-quality session can copy one |
 | Continuous quality (SDR transcode on web and Android) | extra serial calls before the player attaches: see section 4, item 9 |
 | DV Profile 7 for a Profile 8 client | conversion runs in the copy pipe; its own index identity |
 | DV Profile 5 off Apple | transcode with a per-source pixel proof, up to 2 x 30 s, repaid after every daemon restart |
 | HEVC, first play of a file revision | parameter-set census, up to 6 s |
-| Processed DV / HDR10-E | an upgrade after the first frame; not on the start path |
-| Burned subtitle (PGS, ASS) | forces transcode; refused on HDR |
+| Processed DV / HDR10-E | normally an upgrade after the first frame, off the start path. Two exceptions, both Dolby Vision FEL on a Linux server: a start from 0:00 that names the FEL quality rung renders and verifies its first processed window inside the start; and a qualified title that takes the native FEL split route starts on the rolling engine, using a cached FEL opening when one is ready in time |
+| Burned subtitle | forces a transcode, and the start waits up to 5 s for the track to be extracted from the file. If that is not finished the start answers `startup_timeout` with a 5 s retry while the extraction carries on; the code records about 400 s for a cold large remux. Refused only when the play would otherwise deliver HDR; an HDR title already tone-mapped to SDR can burn |
+| Which subtitles burn | picture formats (PGS, VobSub, DVB) in browsers and, off direct play, on the Linux player. The Apple and Android apps draw PGS themselves when the server's overlay is on, and burn the other picture formats. ASS burns on Apple and on Android off direct play; browsers and the Linux player fetch it as text |
 | Resume (start mid-file) | same engine, but slower: see 3.2 |
 | Shared-library title | owner node builds a growing copy with the same 16 s / 48 s rule, or scans a whole-title index inside the start |
 | Live TV, library channels | separate short-segment engine; not measured here |
