@@ -483,8 +483,9 @@ def check_folded_pages(base: str, paths: list[str], title: str) -> Result:
         problems.extend(fold.verify(ROOT, fork_points(base)[0], paths))
     point = main_point()
     # A version main already has came with a merge of main; it is not this branch's release.
-    releasing = _is_release_cut(base, paths) and point is not None and (
-        _workspace_version(_at(None, "Cargo.toml")) != _workspace_version(_at(point, "Cargo.toml")))
+    mains_version = _workspace_version(_at(point, "Cargo.toml")) if point else None
+    releasing = (_is_release_cut(base, paths) and point is not None
+                 and _workspace_version(_at(None, "Cargo.toml")) != mains_version)
     if not (by_fold or cutover or releasing):
         forks = fork_points(base)
         refused = len(problems)

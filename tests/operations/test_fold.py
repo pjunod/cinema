@@ -335,6 +335,13 @@ class PaperworkFoldCase(unittest.TestCase):
         ledger.write_text(ledger.read_text(encoding="utf-8") + '[[fixes]]\nid = "b"\n', encoding="utf-8")
         self.assertFalse(self.judge().ok, "a row written twice")
 
+    def test_an_odd_ledger_is_judged_not_a_crash(self):
+        twice = '[[fixes]]\nid = "a"\n' * 2
+        self.assertTrue(FOLD.client_fixes_merged(twice, twice, []))
+        for odd in ("", "not toml", '[[fixes]]\nid = ["b"]\n', "fixes = [1]\n", '[fixes]\nid = "b"\n', twice):
+            with self.subTest(odd):
+                self.assertFalse(FOLD.client_fixes_merged(odd, '[[fixes]]\nid = "a"\n', []))
+
     def test_a_page_only_a_topic_branch_of_main_held_is_not_mains(self):
         repo, git = self.synced_effort()
         git("switch", "-qc", "topic", "main")
