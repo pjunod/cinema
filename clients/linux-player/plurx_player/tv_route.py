@@ -29,6 +29,7 @@ from dataclasses import dataclass
 import glob
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -165,12 +166,18 @@ def probe(binary, env, preferred=None, which=shutil.which, edid_glob=EDID_GLOB, 
     return Probe(None, reason, candidates[0])
 
 
+def kernel_connector(connector):
+    """The kernel's name for GNOME's connector: HDMI-1 is HDMI-A-1, with the
+    same number (as output_chain.connected_edid has it)."""
+    return re.sub(r"^HDMI-(?=\d)", "HDMI-A-", connector)
+
+
 def _no_yuv422(tool, connector, env):
     """Why the driver cannot be set to YCbCr 4:2:2 on the connector, or None."""
     need = f"The display on {connector} takes low-latency Dolby Vision only as YCbCr 4:2:2, which needs "
     if not tool:
         return need + f"newer display tools ({OUTPUT})"
-    done = _run([tool, "--check", connector, *YUV422], env)
+    done = _run([tool, "--check", kernel_connector(connector), *YUV422], env)
     if done is None or done.returncode:
         return need + "a newer NVIDIA driver"
     return None
@@ -179,15 +186,19 @@ def _no_yuv422(tool, connector, env):
 def _sink(tool, connector, env, edid_glob):
     """The sink's maximum target luminance and whether it takes low latency
     over RGB, or a reason it cannot be used."""
-    paths = sorted(glob.glob(edid_glob.format(connector=connector)))
-    try:
-        # The kernel's edid attribute reports size 0 whatever it holds: read it.
-        with open(paths[0], "rb") as handle:
-            present = bool(handle.read(128)) if paths else False
-    except (IndexError, OSError):
-        present = False
-    if not present:
+    paths = []
+    for path in glob.glob(edid_glob.format(connector=kernel_connector(connector))):
+        try:
+            # The kernel's edid attribute reports size 0 whatever it holds: read it.
+            with open(path, "rb") as handle:
+                if handle.read(128):
+                    paths.append(path)
+        except OSError:
+            pass
+    if not paths:
         return f"{connector} reports no EDID"
+    if len(paths) > 1:  # two GPUs can each have an HDMI-A-1
+        return f"More than one graphics card has a display on {connector}"
     done = _run([tool, paths[0]], env)
     try:
         sink = json.loads(done.stdout) if done is not None else None
