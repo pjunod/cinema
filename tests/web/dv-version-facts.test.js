@@ -63,7 +63,7 @@ test("a title whose Full FEL was refused says why, with no upgrade dot",()=>{
   const next="Stays on the Dolby Vision 8.1 conversion: the enhancement layer adds less than re-encoding loses";
   const html=c.pictureRowHtml("7",{now:"Dolby Vision 8.1",next,state:"none",stages:[
     {id:"title_scan",label:"Title scan",state:"done"},
-    {id:"qualify_fel",label:"Qualify the FEL",state:"done",detail:"Declined"}]});
+    {id:"qualify_fel",label:"Qualify the FEL",state:"done",detail:"Declined: the enhancement layer adds less than re-encoding loses"}]});
   assert.ok(html.includes(`<span class="pic-next">${next}</span>`));
   assert.doesNotMatch(html,/pic-dot|Prepare</);
 });

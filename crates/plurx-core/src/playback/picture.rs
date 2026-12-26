@@ -81,8 +81,9 @@ pub struct PictureFacts<'a> {
     pub upgrade: UpgradeOutlook,
     pub title_scan: TitleScan,
     /// This node's stored FEL verdict covering the title's native recipe:
-    /// `None` while unmeasured. Only a Full FEL upgrade reads it, and Play
-    /// declines a refused one every time.
+    /// `None` while unmeasured. Only a Full FEL upgrade reads it, and this
+    /// node's plays decline a refused one. A peer with another encoder class
+    /// holds its own verdict, which the row does not consult.
     pub fel_verdict: Option<FelOutcome>,
 }
 
@@ -270,7 +271,7 @@ fn stages_for(
         });
     }
     if matches!(fel_verdict, Some(FelOutcome::Refused(_))) {
-        // Nothing follows a refusal: no play of this title switches.
+        // Nothing follows a refusal: this node's plays of the title never switch.
         return stages;
     }
     stages.push(stage(
@@ -330,8 +331,8 @@ pub fn picture_outlook(facts: &PictureFacts<'_>) -> PictureOutlook {
                 .fel_verdict
                 .filter(|_| *destination == DvDestination::Profile81);
             let stages = stages_for(*destination, &facts.title_scan, fel_verdict);
-            // Whatever the scan's state, Play declines a stored refusal, so
-            // neither Play nor Prepare can bring Full FEL to this title.
+            // Whatever the scan's state, this node's plays decline a stored
+            // refusal, so neither Play nor Prepare brings Full FEL from it.
             if let Some(FelOutcome::Refused(refusal)) = fel_verdict {
                 return PictureOutlook {
                     next: Some(format!(
