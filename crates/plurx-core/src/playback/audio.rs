@@ -2641,6 +2641,184 @@ mod tests {
         assert_eq!(encoded_copy_index(&file, 0, &tv, 0), Some(1));
     }
 
+    /// Parity (AC-1) of the whole program decision. Every route takes its
+    /// claim from one capability document, as a session create does. A row
+    /// names what each delivery sends: the source track it copies, or the
+    /// codec it encodes. A route may differ from its neighbours only where the
+    /// carrier table gives its packager a different cell.
+    ///
+    /// The split column is one rendition per soundtrack, so it never names a
+    /// sibling. The media owner keeps the muxed copy when that rendition would
+    /// encode a soundtrack the muxed copy sends as a copy.
+    #[test]
+    fn every_route_makes_the_same_program_decision_its_packager_can_carry() {
+        let caps: super::super::DeviceCaps = {
+            let sink = |codec: &str, channels: u8| {
+                serde_json::json!({"codec": codec, "max_channels": channels,
+                    "sample_rates_hz": [48000], "passthrough": false,
+                    "evidence": {"decode": true, "objects": codec == "eac3"}})
+            };
+            serde_json::from_value(serde_json::json!({
+                "v": 2, "audio": ["aac", "ac3", "eac3", "mp3", "flac", "truehd", "dts"],
+                "audio_sink_version": 2,
+                "audio_sinks": [sink("aac", 6), sink("ac3", 6), sink("eac3", 6), sink("mp3", 2),
+                    sink("flac", 8), sink("truehd", 8), sink("dts", 8)],
+                "hls_audio_sample_entries": ["mlpa", "mp4a.A9"],
+            }))
+            .expect("capability document")
+        };
+        // A client without a TrueHD or DTS decoder.
+        let mut lossy = caps.clone();
+        lossy.audio.retain(|c| c != "truehd" && c != "dts");
+        lossy
+            .audio_sinks
+            .retain(|s| s.codec != "truehd" && s.codec != "dts");
+
+        let track = |index, codec: &str, channels| AudioStream {
+            index,
+            ..source(codec, channels)
+        };
+        let alone = |codec: &str, channels| vec![track(0, codec, channels)];
+        let paired = |codec: &str| vec![track(0, codec, 8), track(1, "eac3", 6)];
+        let same_program = [AudioEquivalence {
+            a: 0,
+            b: 1,
+            lag_us: 2_000,
+        }];
+
+        // Columns: progressive, muxed HLS, rolling HLS, split HLS, encoded VOD.
+        const OWN: &str = "copy 0";
+        const SIBLING: &str = "copy 1";
+        const ENCODE: &str = "encode eac3";
+        const LATTICE: &str = "encode aac";
+        let rows = [
+            ("AAC", &caps, alone("aac", 6), [OWN; 5]),
+            ("AC-3", &caps, alone("ac3", 6), [OWN; 5]),
+            ("E-AC-3", &caps, alone("eac3", 6), [OWN; 5]),
+            (
+                "MP3",
+                &caps,
+                alone("mp3", 2),
+                [OWN, OWN, OWN, ENCODE, LATTICE],
+            ),
+            (
+                "FLAC",
+                &caps,
+                alone("flac", 6),
+                [OWN, OWN, ENCODE, ENCODE, LATTICE],
+            ),
+            (
+                "TrueHD the client decodes",
+                &caps,
+                alone("truehd", 8),
+                [ENCODE, OWN, ENCODE, ENCODE, LATTICE],
+            ),
+            (
+                "DTS the client decodes",
+                &caps,
+                alone("dts", 6),
+                [ENCODE, OWN, ENCODE, ENCODE, LATTICE],
+            ),
+            (
+                "TrueHD it decodes, with a sibling",
+                &caps,
+                paired("truehd"),
+                [SIBLING, OWN, SIBLING, ENCODE, SIBLING],
+            ),
+            (
+                "TrueHD it cannot take, with a sibling",
+                &lossy,
+                paired("truehd"),
+                [SIBLING, SIBLING, SIBLING, ENCODE, SIBLING],
+            ),
+            (
+                "DTS it cannot take, with a sibling",
+                &lossy,
+                paired("dts"),
+                [SIBLING, SIBLING, SIBLING, ENCODE, SIBLING],
+            ),
+            (
+                "TrueHD it cannot take, alone",
+                &lossy,
+                alone("truehd", 8),
+                [ENCODE, ENCODE, ENCODE, ENCODE, LATTICE],
+            ),
+        ];
+        for (name, caps, streams, expected) in rows {
+            let selected = &streams[0];
+            let equivalence = if streams.len() > 1 {
+                &same_program[..]
+            } else {
+                &[]
+            };
+            let claim = AudioClaim::for_muxed_copy(caps, Some(selected), 0)
+                .expect("valid claim")
+                .expect("a versioned claim");
+            let resolve = |route, offset| {
+                resolve_program_audio(
+                    &streams,
+                    equivalence,
+                    Some(selected),
+                    &claim.profile(),
+                    route,
+                    offset,
+                )
+            };
+            let routes = [
+                AudioRoute::Progressive,
+                claim.muxed_copy_route(),
+                AudioRoute::RollingHls,
+                AudioRoute::SplitAudio,
+                AudioRoute::EncodedVod,
+            ];
+            let mut encoded = None;
+            for (column, route) in routes.into_iter().enumerate() {
+                let delivery = resolve(route, 0);
+                assert!(delivery.valid_snapshot(), "{name} on {route:?}");
+                let sent = match &delivery.action {
+                    AudioAction::Copy { codec, channels } => {
+                        let index = delivery.delivered_index(Some(0)).expect("a copied track");
+                        let copied = streams.iter().find(|s| s.index == index).expect("a track");
+                        assert_eq!(
+                            (codec, i64::from(*channels)),
+                            (&copied.codec, copied.channels.expect("channels")),
+                            "{name} on {route:?}"
+                        );
+                        format!("copy {index}")
+                    }
+                    AudioAction::Encode { codec, .. } => format!("encode {codec}"),
+                    AudioAction::None => "nothing".to_owned(),
+                };
+                if route == AudioRoute::EncodedVod {
+                    // The encoded picture's own soundtrack is always the
+                    // lattice. Its independent child carries the copy.
+                    assert_eq!(sent, LATTICE, "{name}");
+                    let file = crate::domain::MediaFile {
+                        audio_streams: streams.clone(),
+                        audio_equivalence: equivalence.to_vec(),
+                        ..atmos_program().0
+                    };
+                    let child = encoded_copy_index(&file, 0, &claim.profile(), 0)
+                        .map_or(LATTICE.to_owned(), |index| format!("copy {index}"));
+                    assert_eq!(child, expected[column], "{name} beside an encoded picture");
+                } else {
+                    assert_eq!(sent, expected[column], "{name} on {route:?}: {delivery:?}");
+                    // Where routes encode, they encode one recipe.
+                    if delivery.transcodes() {
+                        assert!(
+                            encoded
+                                .get_or_insert_with(|| delivery.clone())
+                                .same_bytes(&delivery),
+                            "{name} on {route:?}: {delivery:?} vs {encoded:?}"
+                        );
+                    }
+                }
+                // A sync offset is applied by encoding, on every route.
+                assert!(resolve(route, 40).transcodes(), "{name} on {route:?}");
+            }
+        }
+    }
+
     /// Even without profile facts a measured sibling can avoid a lossy
     /// encode. Only a recorded equivalence for exactly that pair proves it.
     #[test]
