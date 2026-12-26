@@ -563,6 +563,9 @@ impl PreparationAllowance {
         }
         state.released = true;
         drop(state);
+        if let Some(shared) = self.shared.upgrade() {
+            shared.retained_artifacts.end_construction(self.nonce);
+        }
         if self.key().is_none() && self.finish() {
             return;
         }

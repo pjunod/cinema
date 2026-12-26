@@ -75,7 +75,7 @@ final class TVSecondaryNavigationTests: TVNavigationTestCase {
         assertFocus(episode, in: app, context: "Episode card")
         remote.press(.select, forDuration: 1.2)
         // tvOS hosts each menu action in a focusable cell around the item.
-        let details = app.cells.containing(NSPredicate(format: "identifier == %@", "episode-details:10003")).firstMatch
+        let details = app.cells.containing(NSPredicate(format: "identifier == %@", "title-details:10003")).firstMatch
         assertFocus(details, in: app, context: "Episode details menu item")
         remote.press(.select)
         XCTAssertTrue(app.buttons["detail:more"].waitForExistence(timeout: 10), app.debugDescription)
@@ -85,6 +85,94 @@ final class TVSecondaryNavigationTests: TVNavigationTestCase {
         XCTAssertFalse(app.buttons["player-play-pause"].exists)
         remote.press(.menu)
         assertFocus(episode, in: app, context: "Episode Back restores the episode card")
+    }
+
+    /// Hold Select on a library poster: change its watched state and watchlist
+    /// without leaving the grid, then play it.
+    func testHoldMenuActsOnPosterAndPlays() throws {
+        let server = try TVNavigationServer(playableTitles: true)
+        let origin = try server.start()
+        defer { server.stop() }
+        let app = openLibrary(origin: origin)
+        defer { app.terminate() }
+        let movie = app.descendants(matching: .any).matching(identifier: "item:1").firstMatch
+        reachForSetup(movie, in: app, limit: 8)
+        assertFocus(movie, in: app, context: "Movie poster")
+        func entry(_ key: String) -> XCUIElement {
+            app.cells.containing(NSPredicate(format: "identifier == %@", "title-\(key):1")).firstMatch
+        }
+        func label(_ key: String) -> String {
+            app.descendants(matching: .any).matching(identifier: "title-\(key):1").firstMatch.label
+        }
+        remote.press(.select, forDuration: 1.2)
+        assertFocus(entry("play"), in: app, context: "Hold opens the menu on Play")
+        let screenshot = XCTAttachment(screenshot: app.screenshot())
+        screenshot.name = "Poster hold menu"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+        XCTAssertFalse(app.buttons["detail:more"].exists, "Holding must not also open the title")
+        remote.press(.down)
+        remote.press(.down)
+        assertFocus(entry("watched"), in: app, context: "Mark as watched")
+        XCTAssertEqual(label("watched"), "Mark as watched", app.debugDescription)
+        remote.press(.select)
+        waitUntil("The title was marked watched", app: app, timeout: 10) {
+            server.requestCount("POST /api/v1/items/1/scrobble") == 1
+        }
+        assertFocus(movie, in: app, context: "The poster keeps focus after a menu action")
+
+        remote.press(.select, forDuration: 1.2)
+        assertFocus(entry("play"), in: app, context: "Second hold")
+        XCTAssertEqual(label("watched"), "Mark as unwatched", "The card must know its new state: \(app.debugDescription)")
+        for _ in 0..<3 { remote.press(.down) }
+        assertFocus(entry("watchlist"), in: app, context: "Add to Watchlist")
+        remote.press(.select)
+        waitUntil("The title was listed", app: app, timeout: 10) {
+            server.requestCount("PUT /api/v1/items/1/watchlist") == 1
+        }
+        assertFocus(movie, in: app, context: "The poster keeps focus after listing")
+        XCTAssertEqual(server.requestCount("/api/v1/files/1/decision"), 0)
+
+        remote.press(.select, forDuration: 1.2)
+        assertFocus(entry("play"), in: app, context: "Third hold")
+        XCTAssertEqual(label("watchlist"), "Remove from Watchlist", app.debugDescription)
+        remote.press(.select)
+        XCTAssertTrue(app.buttons["player-play-pause"].waitForExistence(timeout: 20), app.debugDescription)
+    }
+
+    /// The home screen hands the app a title from the Top Shelf. It must open
+    /// over whatever was on screen, a running player included.
+    func testTopShelfTitleOpensOverAPlayer() throws {
+        let server = try TVNavigationServer(includeShows: true, playableTitles: true)
+        let origin = try server.start()
+        defer { server.stop() }
+        let app = openSignIn(origin: origin)
+        defer { app.terminate() }
+        signInToFixture(in: app)
+        XCTAssertTrue(app.viewerTab("Settings").waitForExistence(timeout: 15), app.debugDescription)
+        // TopShelfAccess.account for the fixture server and its viewer.
+        let account = "ba8c1f03e5f9f29e"
+        func open(_ rest: String) { app.open(URL(string: "noirrcinema://title/" + rest)!) }
+
+        open("1?account=someone-else&play=1")
+        open("1?account=\(account)&play=1")
+        XCTAssertTrue(app.buttons["player-play-pause"].waitForExistence(timeout: 20), app.debugDescription)
+        XCTAssertEqual(server.requestCount("GET /api/v1/items/1"), 1, "Another viewer's title must not open")
+
+        // Back to the page the player was opened from, then Play it again.
+        remote.press(.menu)
+        waitUntil("The player closed onto its title page", app: app, timeout: 15) {
+            !app.buttons["player-play-pause"].exists && app.buttons["detail:more"].exists
+        }
+        open("1?account=\(account)&play=1")
+        XCTAssertTrue(app.buttons["player-play-pause"].waitForExistence(timeout: 20), "Play works on the page already open: \(app.debugDescription)")
+
+        open("10001?account=\(account)")
+        XCTAssertTrue(app.staticTexts["Fixture show"].waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertFalse(app.buttons["player-play-pause"].exists, "The player underneath must be gone")
+        assertFocus(app.buttons["detail:more"], in: app, context: "A page without Play starts on More")
+        remote.press(.menu)
+        XCTAssertTrue(app.viewerTab("Settings").waitForExistence(timeout: 10), "Back leads to Home: \(app.debugDescription)")
     }
 
     func testSettingsPickerHelpReportAndExactReturn() throws {

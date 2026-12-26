@@ -7,7 +7,7 @@ with `PLURX_DV_WINDOW_DESTINATION=profile81`), is compared with two
 alternatives over the same source frames:
 
 - reference: the helper's own FEL master render (`fel`,
-  `pq-bilinear-rgb48-v1`, native raster) - the composed picture before any
+  `pq-ccm001-rgb48-v1`, native raster) - the composed picture before any
   encode;
 - EL dropped: the plain P7 -> P8.1 conversion. The window's elementary stream
   is converted with `dovi_tool -m 2` (libdovi `To81`, the conversion plurx's
@@ -82,8 +82,10 @@ def video_facts(path):
     return doc['streams'][0]
 
 
-def render(work, source, mode, frames, raster, start, end, origin, export='pq-bilinear-rgb48-v1'):
+def render(work, source, mode, frames, raster, start, end, origin, export='rgb48-v1'):
     """Helper window render to a NUT; returns (nut path, decoder report)."""
+    # The exports the daemon requests: only a FEL picture is composed.
+    export = f"pq-{'ccm001' if mode == 'fel' else 'bilinear'}-{export}"
     out = work / f'render-{mode}-{source.stem}-{export}'
     out.mkdir()
     nut = out / 'picture.nut'
@@ -259,7 +261,7 @@ def main():
     # The same two pictures through production's pre-encode 4:2:0 export, so
     # chroma subsampling and the Y'CbCr -> R'G'B' step are identical for both
     # and the difference left is composition alone.
-    yuv = 'pq-bilinear-yuv420p10-v1'
+    yuv = 'yuv420p10-v1'
     composed_yuv, _, _, _ = render(work, source, 'fel', frames, raster, start, end, origin, yuv)
     dropped_yuv, _, _, _ = render(work, converted, 'base-rpu', frames, raster, conv_origin,
                                   conv_origin + window_seconds, conv_origin, yuv)

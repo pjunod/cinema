@@ -177,7 +177,7 @@ pull request a before reading from `/metrics` and names the after reading it
 expects, so the next reader can compare the fleet against the claim. The
 reading by path is `scripts/start-matrix` (`--save` before, `--compare` after):
 it shows every engine, media kind and client at once, so a change that speeds
-one path up cannot slow another unseen
+one path up cannot slow another unseen; `--check` exits 1 if one got worse
 ([path map](docs/streaming/STREAMING-PATH-MAP.md)).
 
 For a shared-start path change, include the base and candidate real-title

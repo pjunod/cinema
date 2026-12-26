@@ -155,6 +155,7 @@ test("Home uses one fixed preview batch and preserves category grouping", async 
   assert.match(source, /api\("\/hubs"\)/);
   assert.match(source, /api\("\/home\/previews"\)/);
   assert.match(source, /api\("\/coming-soon"\)/);
+  assert.match(source, /region\("binge",bingeHomeRail\(\)/, "the Binging rail is one more independent region");
   assert.doesNotMatch(source, /\/libraries\/\$\{/);
 });
 
@@ -182,7 +183,7 @@ test("Activity suppresses duplicate and overlapping cluster polls", async () => 
   assert.match(globalPoll, /\|\|ACT_POLLING\) return/);
   assert.match(globalPoll, /finally\{ ACT_POLLING=false; \}/);
 
-  const activity = { style: {}, innerHTML: "" };
+  const activity = { className: "activity", innerHTML: "" };
   const document = {
     visibilityState: "visible",
     getElementById: (id) => id === "activity" ? activity : null,
@@ -193,8 +194,10 @@ test("Activity suppresses duplicate and overlapping cluster polls", async () => 
   const api = (url) => new Promise((resolve) => requests.push({ url, resolve }));
   const harness = new Function(
     "document", "location", "api", "esc",
-    `let TOKEN="token",ME={is_admin:false},ACT_POLLING=false,PAGE_RENDER_GENERATION=1;
-     ${shippedSource("paintActivity")};
+    `let TOKEN="token",ME={is_admin:false},ACT_POLLING=false,ACT_SHOWN=null,PAGE_RENDER_GENERATION=1;
+     ${shippedSource("activityPillText")}
+     ${shippedSource("paintActivity")}
+     ${shippedSource("activityUnread")}
      ${globalPoll};
      return {pollActivity,busy:()=>ACT_POLLING,navigate:(hash)=>{location.hash=hash;PAGE_RENDER_GENERATION++;}};`,
   )(document, location, api, (value) => String(value));
@@ -215,7 +218,7 @@ test("Activity suppresses duplicate and overlapping cluster polls", async () => 
   assert.equal(requests.length, 2);
   requests[1].resolve([{ label: "Scanning" }]);
   await current;
-  assert.equal(activity.style.display, "flex");
+  assert.equal(activity.className, "activity on");
   assert.match(activity.innerHTML, /class="activitytext"/,
     "the header gives long activity copy its truncation hook");
 
@@ -246,13 +249,14 @@ function activityPillHarness(detail, extra = {}) {
 }
 
 test("Activity detail response keeps the shared header indicator current", () => {
-  const activity = { style: {}, innerHTML: "" };
+  const activity = { className: "activity", innerHTML: "" };
   const working = [];
   const document = {
-    getElementById: () => activity,
+    getElementById: (id) => id === "activity" ? activity : null,
     documentElement: { classList: { toggle: (_, value) => working.push(value) } },
   };
-  const paintActivity = new Function("document", "esc", `${shippedSource("paintActivity")}; return paintActivity;`)(
+  const paintActivity = new Function("document", "esc", `let ACT_SHOWN=null;
+${shippedSource("activityPillText")}\n${shippedSource("paintActivity")}\nreturn paintActivity;`)(
     document, (value) => String(value),
   );
   const detail = {
@@ -263,7 +267,7 @@ test("Activity detail response keeps the shared header indicator current", () =>
     deliveries: [{ id: "stream" }],
   };
   const overview = { groups: [{ id: "analysis", running: 2 }, { id: "library", running: 1 }] };
-  // The painter shows the first row and a count, so check the rows themselves.
+  // The painter shows counts, so check the rows themselves.
   const labels = activityPillHarness(detail, { overview, recording: [{ title: "News" }] })().map((row) => row.label);
   assert.deepEqual(labels, [
     "Recording News", "Scanning library", "1 active stream", "3 background jobs running", "1 offline download",
@@ -271,20 +275,69 @@ test("Activity detail response keeps the shared header indicator current", () =>
   const pill = activityPillHarness(detail, { overview });
   paintActivity(pill());
   assert.equal(working.at(-1), true);
-  assert.equal(activity.style.display, "flex");
-  assert.match(activity.innerHTML, /Scanning library/);
+  assert.equal(activity.className, "activity on");
+  assert.equal(activity.innerHTML.replace(/<[^>]*>/g, ""), "1 watching · 3 jobs running · 1 download",
+    "the running scan is one of the three jobs, not a fourth thing");
+  assert.match(activity.title, /Scanning library/);
   detail.scans[0].status.phase = "queued";
   paintActivity(pill());
-  assert.match(activity.innerHTML, /Library work queued/);
-  assert.doesNotMatch(activity.innerHTML, /Scanning library/);
+  assert.match(activity.title, /Library work queued/);
+  assert.doesNotMatch(activity.title, /Scanning library/);
   detail.scans[0].status.phase = "enriching";
   paintActivity(pill());
-  assert.match(activity.innerHTML, /Fetching metadata/);
-  assert.match(shippedSource("activityLoadDetail"), /paintActivity\(activityPillSummary\(\)\)/);
+  assert.match(activity.title, /Fetching metadata/);
+  for (const loader of ["activityLoadDetail", "activityLoadOverview"])
+    assert.equal(shippedSource(loader).match(/activityPaintPill\(\)/g).length, 2, `${loader} repaints on an answer and on a failure`);
 
   paintActivity([]);
   assert.equal(working.at(-1), false);
-  assert.equal(activity.style.display, "none");
+  assert.equal(activity.className, "activity on");
+  assert.match(activity.innerHTML, />Idle</);
+  paintActivity([], true);
+  assert.equal(activity.className, "activity", "an unread picture is not Idle");
+});
+
+test("The header pill leaves recordings to the chip beside it and never calls them Idle", () => {
+  const nodes = { activity: { className: "activity" }, "dvr-global": { className: "dvr-global on" } };
+  const { paintActivity, activityUnread } = new Function("document", "esc",
+    `let ACT_SHOWN=null;\n${shippedSource("activityPillText")}\n${shippedSource("paintActivity")}\n${shippedSource("activityUnread")}\nreturn {paintActivity,activityUnread};`)(
+    { getElementById: (id) => nodes[id], documentElement: { classList: { toggle() {} } } }, String);
+  const text = (rows) => { paintActivity(rows); return nodes.activity.innerHTML.replace(/<[^>]*>/g, ""); };
+  const capture = { kind: "record", label: "Recording News" };
+  const rows = [capture, { kind: "stream", count: 3 }, { kind: "live_tv", count: 1 }, { kind: "background_jobs", count: 1 }];
+  assert.equal(text(rows), "4 watching · 1 job running");
+  assert.equal(text([capture]), "", "the chip already says it");
+  assert.equal(text([]), "", "a capture on another node is only on the chip");
+  nodes["dvr-global"].className = "dvr-global";
+  assert.equal(text(rows), "4 watching · 1 recording · 1 job running");
+  assert.equal(text([{ kind: "produce", label: "Pre-transcoding Willow" }]), "Pre-transcoding Willow");
+  assert.equal(text([]), "Idle");
+  activityUnread();
+  assert.equal(nodes.activity.className, "activity", "a read that failed takes Idle back");
+  text([{ kind: "stream", count: 2 }]);
+  activityUnread();
+  assert.match(nodes.activity.innerHTML, /2 watching/, "the last counts stand");
+  text([]);
+  nodes["dvr-global"].className = "dvr-global unavailable unread";
+  assert.equal(text([]), "", "an unread recorder is not Idle");
+  nodes["dvr-global"].className = "dvr-global unavailable";
+  assert.equal(text([]), "Idle", "an old answer that said nothing records still stands");
+});
+
+test("Activity calls the header Idle only when it could read the queue and the recorder", () => {
+  const unknown = (data, dvr = {}) => {
+    let seen = "unpainted";
+    new Function("ACTIVITY_DATA", "ACTIVITY_DVR", "activityPillSummary", "paintActivity",
+      `${shippedSource("activityPaintPill")}\nactivityPaintPill();`)(data, dvr, () => [], (_, value) => { seen = value; });
+    return seen;
+  };
+  const detail = {}, overview = { groups: [] };
+  assert.equal(unknown({ detail, overview }), false);
+  assert.equal(unknown({ detail }), true, "a member, or an overview still on its way");
+  assert.equal(unknown({ detail, overview, overviewError: "503" }), true);
+  assert.equal(unknown({ detail, overview, detailError: "503" }), true);
+  assert.equal(unknown({ detail, overview }, { error: "no recorder" }), true);
+  assert.equal(unknown({ overview }), "unpainted");
 });
 
 test("Activity names missing cluster nodes in the header pill", () => {
@@ -304,6 +357,7 @@ test("Activity names missing cluster nodes in the header pill", () => {
     "node-b", "node-c", "node-d", "node-e", "node-f",
   ]);
   assert.deepEqual(activityPillHarness(detail)(), [{
+    kind: "cluster_degraded",
     label: "Activity incomplete",
     detail: "5 cluster nodes did not answer",
   }]);
@@ -319,7 +373,7 @@ function activityDetailHarness(api, location, document) {
      let ACTIVITY_SNAPSHOT=null,ACTIVITY_DETAIL_BUSY=0,ACTIVITY_EPOCH=0;
      const ACTIVITY_DVR={rows:[],loaded:false,error:null};
      function dvrSetOverview(){} function loadDvrRecent(){}
-     function activityPillSummary(){return [];} function paintActivity(){state.pills++;}
+     function activityPaintPill(){state.pills++;}
      function activityRepaint(){state.repaints++;}
      function activityCurrent(generation){return generation===state.generation&&location.hash==="#/activity";}
      ${shippedSource("activityLoadDetail")};
@@ -372,6 +426,7 @@ test("Activity keeps its last successful body on poll failures and never paints 
   await failed;
   assert.deepEqual(h.data.detail, { marker: "good" }, "a failed read keeps the last observation");
   assert.equal(h.data.detailError, "cluster timeout");
+  assert.equal(h.state.pills, 2, "the header hears about the failed read too");
   assert.match(shippedSource("activityPageHtml"), /Refresh failed: \$\{esc\(ACTIVITY_DATA\.detailError\)\} · showing/);
 
   h.data.detailError = null;
@@ -611,7 +666,7 @@ test("Home render generations refuse out-of-order route completions", async () =
   const phases = [];
   const api = (url) => new Promise((resolve, reject) => requests.push({ url, resolve, reject }));
   const harness = new Function(
-    "document", "location", "api", "homeGroup", "buildHomeSections", "layoutChrome", "layoutView", "wireRails", "restoreScroll", "setPagePhase", "registerLayoutPresentation", "homeRowsArrived",
+    "document", "location", "api", "homeGroup", "buildHomeSections", "layoutChrome", "layoutView", "wireRails", "restoreScroll", "setPagePhase", "registerLayoutPresentation", "homeRowsArrived", "bingeHomeRail", "bingeWatchHome",
     `let PAGE_RENDER_GENERATION=0,PHOTO_SET=[],LB_AT=-1;
      ${shippedTopLevelSource("viewHome")};
      return {viewHome,navigate:(hash)=>{location.hash=hash;PAGE_RENDER_GENERATION++;}};`,
@@ -621,6 +676,8 @@ test("Home render generations refuse out-of-order route completions", async () =
     (_, inner) => { main.innerHTML = inner; }, (_, page) => JSON.stringify(page),
     () => {}, () => {}, (_, generation, phase) => phases.push({ generation, phase }), () => {},
     (page, value) => { page.homeRows = value; return false; },
+    // The Binging rail has its own read (pages/binge.js); Home only waits on it.
+    () => Promise.resolve(null), () => {},
   );
 
   const current = harness.viewHome();
@@ -1440,8 +1497,9 @@ test("Settings executes exact required and secondary waves for every tab", async
     // readings arrive behind them because one of them asks membership for the
     // local applied roster.
     developer:{required:["/settings"],secondary:["/developer/readiness"]},
-    standalone:{tab:"cluster",clustered:false,required:[],secondary:[]},
-    sqlite:{tab:"cluster",legacy:true,roster:{unavailable:true,code:"membership_unavailable"},required:["/cluster/nodes"],secondary:[]},
+    // Without a cluster the section still holds the public address.
+    standalone:{tab:"cluster",clustered:false,required:[],secondary:["/settings"]},
+    sqlite:{tab:"cluster",legacy:true,roster:{unavailable:true,code:"membership_unavailable"},required:["/cluster/nodes"],secondary:["/settings"]},
   };
   for(const [caseName,expected] of Object.entries(cases)){
     const tab=expected.tab||caseName;
@@ -1475,8 +1533,11 @@ test("Settings executes exact required and secondary waves for every tab", async
       ()=>{},(_,__,phase)=>phases.push(phase),{getElementById:()=>null},
     );
     const load=harness.load(); await nextTurn();
-    assert.deepEqual(requests.map(request=>request.url),expected.required,`${tab} required wave`);
-    for(const request of requests.slice()) request.resolve(
+    // With nothing required there is nothing to wait for: the secondary wave is
+    // already out, and it is still pending below.
+    assert.deepEqual(requests.map(request=>request.url),
+      expected.required.length?expected.required:expected.secondary,`${caseName} required wave`);
+    for(const request of requests.slice(0,expected.required.length)) request.resolve(
       request.url==="/settings"?{}:request.url==="/trakt/status"?{}:
         request.url==="/system"?{}:request.url==="/cluster/nodes"?(expected.roster||{nodes:[]}):[],
     );

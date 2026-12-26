@@ -156,6 +156,10 @@ Resolved 2026-12-20: the media-origin probe is now the copy's own seek
 `-read_intervals` read the raw container clock, not the source timeline FFmpeg's
 `-ss` uses, so sources whose format start is not zero got a wrong origin.
 
+Extended 2026-12-23: the probe now copies the selected soundtrack too, up to the
+first picture. Sound kept from before that picture moves the output's zero, so
+the picture's decode time alone put resumed copy playback 10-102 ms out.
+
 ### B3. The audio tail changes `TARGETDURATION` and only a fixture with one shows it
 
 `audiotail-2397` (25 s of audio past the video) plans 4 video entries plus **2

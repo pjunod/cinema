@@ -7,14 +7,15 @@ const base=`/api/v1/shared/imports/${ref.import_id}/files/${"L".repeat(236)}`,re
 function detail(id="9007199254740993",life="9223372036854775807"){return `{"item":{"source":"shared","reference":${JSON.stringify(ref)}},"lifecycle_generation":${life},"files":[{"file_id":"${id}","revision":"${revision}","file_base":"${base}","reference":{"item":${JSON.stringify(ref)},"file_id":"${id}","revision":"${revision}","lifecycle_generation":${life}}}]}`;}
 function wire(id="9007199254740993",life="9223372036854775807"){return `{"file_id":"${id}","reference":{"item":${JSON.stringify(ref)},"file_id":"${id}","revision":"${revision}","lifecycle_generation":${life}},"method":"remux","play_url":"${base}/stream.mp4?audio=4095","delivery":{"mode":"remux","url":"${base}/stream.mp4?audio=4095","sessions_url":"${base}/hls/sessions"},"audio_tracks":[{"index":3,"codec":"aac","channels":6}],"subtitle_tracks":[{"index":1,"protocol":"vtt","format":"subrip"}],"quality_ladder":[{"height":1080,"bitrate":8000000}],"timeline_origin_ms":1234,"delivered_dynamic_range":"sdr","future_exact":9223372036854775807}`;}
 function response(text,url,status=200,options={}){const r=new Response(text,{status,headers:options.headers||{}});Object.defineProperty(r,"url",{value:options.url||url});Object.defineProperty(r,"redirected",{value:!!options.redirected});return r;}
-function harness(handler=null,diagnosticConsole=console,cryptoApi=undefined,pageOrigin="https://b.test"){const requests=[],ctx=vm.createContext({PlaybackPolicy:require("../../"+WEB+"playback-policy.js"),console:diagnosticConsole,crypto:cryptoApi,URL,URLSearchParams,Uint8Array,TextEncoder,TextDecoder,AbortController,setTimeout,clearTimeout,fetch:async(url,options)=>{requests.push({url,options});return handler?handler(url,options,requests.length):response(options.method==="GET"?detail():wire(),url);},location:{href:pageOrigin+"/#/shared",hash:"#/shared"},navigator:{userAgent:"actual-browser-fixture"}});
- const functions=[['pages/sharing-management.js',['sharingJSON','sharingInteger']],['pages/shared-libraries.js',['sharedCatalogueId','sharedCatalogueUuid','sharedCatalogueLibraryReference','sharedCatalogueReference']],['player/decode-tiers.js',['browserOutputChannels','browserOutputChannelsCached','browserAudioSinks','capsDocument','hdrDisplayPeakCaps','currentCapsDocument']],['core/api.js',['startupRemainingHeaders']]].flatMap(([file,names])=>names.map(n=>fn(file,n))).join('\n');
+function harness(handler=null,diagnosticConsole=console,cryptoApi=undefined,pageOrigin="https://b.test"){const requests=[],ctx=vm.createContext({PlaybackPolicy:require("../../"+WEB+"playback-policy.js"),console:diagnosticConsole,crypto:cryptoApi,URL,URLSearchParams,Uint8Array,TextEncoder,TextDecoder,AbortController,setTimeout,clearTimeout,performance,OBSERVED:[],fetch:async(url,options)=>{requests.push({url,options});return handler?handler(url,options,requests.length):response(options.method==="GET"?detail():wire(),url);},location:{href:pageOrigin+"/#/shared",hash:"#/shared"},navigator:{userAgent:"actual-browser-fixture"}});
+ const functions=[['pages/sharing-management.js',['sharingJSON','sharingInteger']],['pages/shared-libraries.js',['sharedCatalogueId','sharedCatalogueUuid','sharedCatalogueLibraryReference','sharedCatalogueReference']],['player/decode-tiers.js',['browserOutputChannels','browserOutputChannelsCached','browserAudioSinks','capsDocument','hdrDisplayPeakCaps','currentCapsDocument']],['core/api.js',['startupRemainingHeaders','diagnosticRouteFor','observeDiagnosticResponse']]].flatMap(([file,names])=>names.map(n=>fn(file,n))).join('\n');
+ vm.runInContext(fs.readFileSync(WEB+'core/diagnostics-wire.js','utf8')+'\nfunction observeDiagnosticRequest(domain,kind,facts){OBSERVED.push({domain,kind,...facts});}',ctx);
  vm.runInContext(`let TOKEN="first",API="/api/v1",AUTH_GENERATION=2,PAGE_RENDER_GENERATION=7;
  const SERVER={build:"test",playback_display_aware_auto:false},PLAY_CAPS={vcodec:"h264,hevc,hevc10",acodec:"aac",container:"mp4",maxheight:1080,progressiveHevcSampleEntries:["hvc1"]};
  let BROWSER_OUTPUT_CHANNELS=null;
  function decodeLimits(){return [];}function measuredPresentationTarget(){return null;}
  const PLAYBACK_ID="http-browser-fixture";function vodClientContract(){return {session:{}};}function capsDocumentIsUsable(caps){return caps?.v===2;}
- `+fs.readFileSync(WEB+'core/file-context.js','utf8')+'\n'+functions+'\n'+fn('player/session.js','newRequestId')+'\n'+fn('player/directed-change.js','openSession')+'\n'+fs.readFileSync(WEB+'core/shared-decision.js','utf8')+`\nthis.h={openSession,newRequestId,details:SHARED_DECISION.details,decision:SHARED_DECISION.decision,start:SHARED_DECISION.start,progress:SHARED_DECISION.progress,successor:SHARED_DECISION.successor,status:sharedPlaybackStatusMetrics,retire:sharedDecisionRetire,caps:currentCapsDocument,factory:sharedPlaybackFileContextFromDetail,key:playbackFileKey,change(){TOKEN="next";AUTH_GENERATION++;sharedDecisionRetire();},leave(){PAGE_RENDER_GENERATION++;sharedDecisionRetire();},origin(){API="https://other.test/api/v1";},overflow(){PLAY_CAPS.acodec="a".repeat(128*1024);},};`,ctx);return {...ctx.h,requests};}
+ `+fs.readFileSync(WEB+'core/file-context.js','utf8')+'\n'+functions+'\n'+fn('player/session.js','newRequestId')+'\n'+fn('player/directed-change.js','openSession')+'\n'+fs.readFileSync(WEB+'core/shared-decision.js','utf8')+`\nthis.h={openSession,newRequestId,details:SHARED_DECISION.details,decision:SHARED_DECISION.decision,start:SHARED_DECISION.start,progress:SHARED_DECISION.progress,successor:SHARED_DECISION.successor,status:sharedPlaybackStatusMetrics,retire:sharedDecisionRetire,caps:currentCapsDocument,factory:sharedPlaybackFileContextFromDetail,key:playbackFileKey,change(){TOKEN="next";AUTH_GENERATION++;sharedDecisionRetire();},leave(){PAGE_RENDER_GENERATION++;sharedDecisionRetire();},origin(){API="https://other.test/api/v1";},overflow(){PLAY_CAPS.acodec="a".repeat(128*1024);},};`,ctx);return {...ctx.h,requests,observed:()=>JSON.parse(JSON.stringify(ctx.OBSERVED)).map(({duration_ms,...event})=>event)};}
 test("actual v2 builder preserves complete engine fields and exact Source identities",async()=>{
  for(const id of ['0','9007199254740993','9223372036854775807']){
   const h=harness((url,o)=>response(o.method==='GET'?detail(id):wire(id),url)),r=await h.details(ref),c=r.files[0].context,d=await h.decision(c,{force:'original',audio:4095,subtitle:-1,audio_offset_ms:-15000});
@@ -520,4 +521,25 @@ test("fixture start_refusals: only the shared retry class reaches the create lad
  await assert.rejects(h.start((await h.details(ref)).files[0].context,startBody(h),null,9000),e=>e.message===F.fallback);
  for(const row of rows)if(row.code!==null&&row.body&&typeof row.body==="object"&&![401,403].includes(row.status))
   assert.equal(row.body.message,Object.hasOwn(F.sentences,row.code)?F.sentences[row.code]:F.fallback,row.id);
+});
+test("a refused shared decision or start is recorded as playback with the sharing host's typed code",async()=>{
+ const refusal={"/decision":[503,"sharing_decision_unavailable"],"/hls/sessions":[422,"copy_target_exceeded"]};
+ const h=harness((url,o)=>{if(o.method==="GET")return response(detail(),url);const [status,code]=refusal[url.endsWith("/hls/sessions")?"/hls/sessions":"/decision"];return response(JSON.stringify({code,message:"CANARY peer prose"}),url,status);},{warn(){}});
+ const context=(await h.details(ref)).files[0].context;
+ await assert.rejects(h.decision(context,{force:"auto"}));
+ await assert.rejects(h.start(context,startBody(h)));
+ assert.deepEqual(h.observed(),[
+  {domain:"network",kind:"request",route:"browse",method:"GET",status:200},
+  {domain:"network",kind:"request",route:"playback",method:"POST",status:503,code:"sharing_decision_unavailable"},
+  {domain:"network",kind:"request",route:"playback",method:"POST",status:422,code:"copy_target_exceeded"}]);
+});
+test("an unanswered shared start is a network error, and nothing is recorded once the account changed",async()=>{
+ let h=harness((url,o)=>{if(o.method==="GET")return response(detail(),url);throw new TypeError("Failed to fetch");});
+ let context=(await h.details(ref)).files[0].context;
+ await assert.rejects(h.start(context,startBody(h)));
+ assert.deepEqual(h.observed().at(-1),{domain:"network",kind:"error",route:"playback",method:"POST",failure:"browser_network"});
+ h=harness((url,o)=>{if(o.method==="GET")return response(detail(),url);h.change();throw new TypeError("Failed to fetch");});
+ context=(await h.details(ref)).files[0].context;
+ await assert.rejects(h.start(context,startBody(h)));
+ assert.equal(h.observed().length,1,"only the details read made under the first account");
 });

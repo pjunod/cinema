@@ -63,7 +63,11 @@ final class SharedPlayerController: ObservableObject {
     }
     #endif
     @Published private(set) var playback: SharedStartedMedia?
-    @Published private(set) var plan: SharedPlaybackPlan?
+    @Published private(set) var plan: SharedPlaybackPlan? {
+        // The plan, its B control channel and its progress name one origin.
+        didSet { originHold = plan == nil ? nil : (originHold ?? Session.shared.holdOrigin()) }
+    }
+    private var originHold: Session.OriginHold?
     @Published private(set) var failure: String?
     @Published private(set) var notice: String?
     @Published private(set) var starting = false
@@ -751,6 +755,7 @@ final class SharedPlayerController: ObservableObject {
         if let staged = preparedAdoption?.playback { unreleased.append(.hls(staged)); preparedAdoption = nil }
         if let client { await releaseUnreleased(client) }
         player.replaceCurrentItem(with: nil); historyOutput = nil; playback = nil; channel = nil; statusSummary = nil
+        originHold = nil
     }
 }
 
