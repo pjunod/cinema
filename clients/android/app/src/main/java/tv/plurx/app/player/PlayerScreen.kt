@@ -796,24 +796,40 @@ private fun surfaceActionLabel(action: SurfaceAction): String = when (action) {
 }
 
 /**
- * The ledger's `surface_kind`. The SURFACE group exists only after a surface
- * event (design §2.6), so a playback that has raised no fault has no reading;
- * after one, "None" is the reading that nothing is over the picture now.
+ * The ledger's `surface_kind`: what is over the picture now. Nothing over it is
+ * no reading, not "None": every start raises a preparing surface, so a "None"
+ * row would sit in Diagnostics through every healthy play.
  */
-internal fun surfaceKindLabel(surface: PlaybackSurface, surfaceEventSeen: Boolean): String? = when (surface) {
-    is PlaybackSurface.None -> "None".takeIf { surfaceEventSeen }
+internal fun surfaceKindLabel(surface: PlaybackSurface): String? = when (surface) {
+    is PlaybackSurface.None -> null
     is PlaybackSurface.Indicator -> "Indicator"
     is PlaybackSurface.Banner -> "Banner"
     is PlaybackSurface.Blocking -> "Blocking"
 }
 
 /**
- * The ledger's `surface_history`: one line a fault, newest first, so "what was
- * that overlay" is answered by the first. It carries the contract's content in
- * the Apple ledger's words, with times counted from [epochMs], the start of
- * this player, never the device's clock since boot.
+ * The ledger's `surface_history` as Diagnostics draws it: one line a fault,
+ * newest first, so "what was that overlay" is answered by the first. Times
+ * count from [epochMs], the start of this player. A demoted fault says so: it
+ * was raised over a moving picture. The sources, retirements and player samples
+ * are for the phone's report ([surfaceHistoryRecord]) and the client log.
  */
 internal fun surfaceHistoryLine(rows: List<SurfaceLedgerRow>, epochMs: Long): String? {
+    if (rows.isEmpty()) return null
+    fun at(ms: Long) = formatSeconds((ms - epochMs) / 1_000.0)
+    return rows.asReversed().joinToString("\n") { row ->
+        val name = row.cls.wire.replaceFirstChar { it.uppercase() }
+        val cleared = row.clearedAtMs
+        val span = if (cleared == null) "since ${at(row.raisedAtMs)}" else "${at(row.raisedAtMs)} → ${at(cleared)}"
+        if (row.disagreed) "$name · $span · demoted" else "$name · $span"
+    }
+}
+
+/**
+ * The same faults with the contract's whole content, in the Apple ledger's
+ * words, for the shared report.
+ */
+internal fun surfaceHistoryRecord(rows: List<SurfaceLedgerRow>, epochMs: Long): String? {
     if (rows.isEmpty()) return null
     return rows.asReversed().joinToString("\n") { row ->
         buildString {
@@ -3163,11 +3179,12 @@ private fun playerPlaybackInfo(
             progressiveAnswered = progressiveAnswered,
         ),
         control = sessionId?.let { "Client reporting active" },
-        surfaceKind = surfaceKindLabel(surface, surfaceFault != null || surfaceHistory.isNotEmpty()),
+        surfaceKind = surfaceKindLabel(surface),
         surfaceClass = surfaceFault?.cls?.wire,
         surfaceSource = surfaceFault?.source,
         surfaceIds = surfaceFault?.let { fault -> "${fault.attached} / ${fault.intent?.toString() ?: "—"}" },
         surfaceHistory = surfaceHistoryLine(surfaceHistory, controller.surfaceEpochMs),
+        surfaceHistoryRecord = surfaceHistoryRecord(surfaceHistory, controller.surfaceEpochMs),
         preparedSwitch = controller.preparedSwitchReading,
     )
     // The server status sample, its age and a failed last request (design §2.7).
