@@ -108,6 +108,18 @@ final class SharedSharingManagementTests: XCTestCase {
         XCTAssertNoThrow(try SharedSharingInvitationQR.scanned(sized(SharedSharingInvitationQR.maximumQRBytes)))
         XCTAssertThrowsError(try SharedSharingInvitationQR.scanned(sized(SharedSharingInvitationQR.maximumQRBytes + 1)))
     }
+    #if os(iOS)
+    @MainActor
+    func testTheScannerRetriesACameraThatRefusesToStartAtFirst() async {
+        struct Busy: Error {}
+        var tries = 0
+        let late = await QRCodeScannerStart.run(attempts: 5, pause: .zero) { tries += 1; if tries < 3 { throw Busy() }; return true }
+        XCTAssertTrue(late); XCTAssertEqual(tries, 3)
+        tries = 0
+        let never = await QRCodeScannerStart.run(attempts: 5, pause: .zero) { tries += 1; throw Busy() }
+        XCTAssertFalse(never); XCTAssertEqual(tries, 5)
+    }
+    #endif
     func testInvitationQRRejectsUnrelatedOrAmbiguousImagesAndOversizedPayloads() throws {
         XCTAssertNil(SharedSharingInvitationQR.image(for: "https://example.test/invitation"))
         for whitespace in ["\n", "\r", "\r\n", "\t", " "] {

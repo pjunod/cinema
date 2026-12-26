@@ -26,11 +26,12 @@ struct SharedSharingManagementView: View {
     @State private var editingImport: SharedSharingImport?
     @State private var editingEndpoints: SharedSharingEndpointTarget?
     #if os(iOS)
-    private struct QRRead { let id = UUID(); let revision: UInt64 }
+    private struct QRRead: Identifiable { let id = UUID(); let revision: UInt64 }
     @State private var qrRead: QRRead?
     @State private var showingQRFiles = false
     @State private var showingQRPhotos = false
-    @State private var showingQRScanner = false
+    /// The scan the camera sheet is open for. Presenting by item gives the sheet its request on the first open.
+    @State private var qrScan: QRRead?
     @State private var qrPhoto: PhotosPickerItem?
     @State private var qrDocument: SharedSharingQRDocument?
     @State private var showingQRSave = false
@@ -165,14 +166,13 @@ struct SharedSharingManagementView: View {
                 qrPhoto = nil
             }
         }
-        .sheet(isPresented: $showingQRScanner) {
-            if let request = qrRead {
-                QRCodeScannerView { payload in
-                    showingQRScanner = false
-                    acceptQR(payload, request: request)
-                }
-                .overlay(alignment: .topTrailing) { Button("Cancel") { showingQRScanner = false; qrRead = nil }.padding() }
+        .sheet(item: $qrScan) { request in
+            QRCodeScannerView { payload in
+                qrScan = nil
+                acceptQR(payload, request: request)
             }
+            .ignoresSafeArea()
+            .overlay(alignment: .topTrailing) { Button("Cancel") { qrScan = nil; qrRead = nil }.buttonStyle(.borderedProminent).padding() }
         }
         .fileExporter(isPresented: $showingQRSave, document: qrDocument, contentType: .png, defaultFilename: "Cinema-sharing-invitation") { result in
             qrDocument = nil
@@ -240,7 +240,7 @@ struct SharedSharingManagementView: View {
                         available: { DataScannerViewController.isAvailable })
                     guard let outcome, qrRead?.id == request.id, secrets.accepts(request.revision) else { return }
                     switch outcome {
-                    case .ready: showingQRScanner = true
+                    case .ready: qrScan = request
                     case .denied:
                         qrRead = nil; message = "Camera access is off. Allow Camera in Settings, or choose a QR image instead."
                     case .unavailable:
@@ -300,7 +300,7 @@ struct SharedSharingManagementView: View {
 
         #if os(iOS)
         qrRead = nil; qrPhoto = nil; qrDocument = nil
-        showingQRFiles = false; showingQRPhotos = false; showingQRScanner = false; showingQRSave = false
+        showingQRFiles = false; showingQRPhotos = false; qrScan = nil; showingQRSave = false
         #endif
     }
     #if os(iOS)
