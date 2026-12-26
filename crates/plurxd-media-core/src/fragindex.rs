@@ -2136,16 +2136,30 @@ pub async fn fragment_index_video_identity_options(
 
 /// Every copy-video identity any node may build for `file`, over every Dolby
 /// Vision capability, without repeats: which node asks must not decide which
-/// identities count.
+/// identities count. The file's facts are read once for all of them.
 pub async fn video_identity_options_any_node(
     store: &dyn Store,
     file: &MediaFile,
 ) -> Result<Vec<(transcode::CopyVideoOptions, String)>, StoreError> {
+    let probe_json = store.get_file_probe_json(file.id).await?;
+    // Read as a converting node: the enumeration drops it for the others.
+    let refit = crate::dv_refit_serving::index_digest(store, file, true)
+        .await
+        .map_err(StoreError::Task)?;
+    let hdr10plus = crate::hdr10plus_copy_serving::index_digest(store, file)
+        .await
+        .map_err(StoreError::Task)?;
     let mut all: Vec<(transcode::CopyVideoOptions, String)> = Vec::new();
     for (have_dovi, convert) in [(false, false), (true, false), (false, true), (true, true)] {
-        for (video, fingerprint) in
-            fragment_index_video_identity_options(store, file, have_dovi, convert).await?
-        {
+        for video in video_identities_with_transforms(
+            file,
+            probe_json.as_deref(),
+            have_dovi,
+            convert,
+            refit,
+            hdr10plus,
+        ) {
+            let fingerprint = identity_for(file, video).argv_fingerprint;
             if !all.iter().any(|(_, known)| *known == fingerprint) {
                 all.push((video, fingerprint));
             }

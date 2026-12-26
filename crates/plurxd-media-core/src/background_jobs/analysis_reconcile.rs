@@ -330,6 +330,36 @@ pub async fn candidate_in(
     Ok(row)
 }
 
+/// Requests whose queued build some worker was found able to make, and when.
+/// A backlog waits for days, and each check reads the file's facts from the
+/// Store. This binary's recipes cannot change while it runs, so only a changed
+/// file fact or engine can end the answer; one is noticed a TTL later, and an
+/// engine nobody runs any more is the retired-engine half's to find.
+static LIVE_RECIPES: std::sync::Mutex<BTreeMap<String, std::time::Instant>> =
+    std::sync::Mutex::new(BTreeMap::new());
+const LIVE_RECIPE_TTL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+/// Past this many a new answer is not kept, only checked again.
+const LIVE_RECIPES_MAX: usize = 8_192;
+
+fn recipe_recently_live(request_id: &str) -> bool {
+    LIVE_RECIPES.lock().is_ok_and(|seen| {
+        seen.get(request_id)
+            .is_some_and(|at| at.elapsed() < LIVE_RECIPE_TTL)
+    })
+}
+
+fn remember_live_recipe(request_id: &str) {
+    let Ok(mut seen) = LIVE_RECIPES.lock() else {
+        return;
+    };
+    if seen.len() >= LIVE_RECIPES_MAX {
+        seen.retain(|_, at| at.elapsed() < LIVE_RECIPE_TTL);
+    }
+    if seen.len() < LIVE_RECIPES_MAX {
+        seen.insert(request_id.to_owned(), std::time::Instant::now());
+    }
+}
+
 /// The replacement for a submitted request whose queued build no live worker
 /// can make although its engine still runs, or `None` when some worker can.
 ///
@@ -367,6 +397,9 @@ async fn recipe_candidate_in(
     {
         return Ok(None);
     }
+    if recipe_recently_live(&old.request_id) {
+        return Ok(None);
+    }
     let Some(build) = ctx
         .store
         .cluster_fragment_index_job(&old.result_cache_key, &old.target_node_id)
@@ -392,14 +425,16 @@ async fn recipe_candidate_in(
         }
     };
     let engines = live.digests();
-    if videos.is_empty()
-        || videos.iter().any(|(video, _)| {
-            engines.iter().any(|engine| {
-                crate::fragment_index_cluster::pipeline_digest(&file, engine, *video)
-                    == build.pipeline_sha256
-            })
+    if videos.is_empty() {
+        return Ok(None);
+    }
+    if videos.iter().any(|(video, _)| {
+        engines.iter().any(|engine| {
+            crate::fragment_index_cluster::pipeline_digest(&file, engine, *video)
+                == build.pipeline_sha256
         })
-    {
+    }) {
+        remember_live_recipe(&old.request_id);
         return Ok(None);
     }
     let generation = plurx_core::segplan::argv_fingerprint(&[
