@@ -1,10 +1,12 @@
 # AI subtitles — GPU and NPU acceleration
 
-**Status:** Metal and Vulkan variants and their selection are built (§9);
-review, merge and a daemon run are pending. The built engines have been
-measured on two Intel iGPUs and one Apple GPU (§7.3–§7.5), none of them
-through the daemon; on one of the Intel hosts the Linux write confinement was
-also run (§9). · **Effort:** E-26E588CD7F
+**Status:** Metal and Vulkan variants and their selection are on `main` (§9).
+On 2026-12-26 three nodes ran them and used the CPU only: the pinned media
+runtime was older than the Vulkan engine
+([MEDIA-RUNTIME.md](../ci/MEDIA-RUNTIME.md)). A GPU run through the daemon is
+pending. The built engines have been measured on two Intel iGPUs and one Apple
+GPU (§7.3–§7.5), none of them through the daemon; on one of the Intel hosts
+the Linux write confinement was also run (§9). · **Effort:** E-26E588CD7F
 Extends [AI-SUBTITLES-PLAN.md](AI-SUBTITLES-PLAN.md) §3.4 ("GPU: a Vulkan
 variant of the engine … used only where its self-test passes on that node")
 and stays inside [PROGRESSIVE-SUBTITLE-TRANSLATION-PLAN.md](PROGRESSIVE-SUBTITLE-TRANSLATION-PLAN.md).

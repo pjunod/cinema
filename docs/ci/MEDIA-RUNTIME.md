@@ -30,6 +30,25 @@ after publishing and committing a new pin; the application image refuses a
 runtime whose dovi_tool was built from another parser, so a change to the
 vendored parser crates needs both images republished.
 
+The speech engines are part of the runtime too, the Vulkan one included, so a
+change to them reaches a node only through a new publication. Three checks
+hold the pin to the tree:
+
+- The runtime records the files its engines were built from
+  (`scripts/subtitle-engine-inputs.sh`,
+  `/usr/share/doc/subtitle-engine/build-inputs.sha256`).
+- The application build prints the same list from its own tree and refuses a
+  runtime whose record differs.
+- `scripts/media-runtime pin` writes the recipe's identity above the runtime
+  pin (`# subtitle-engine-recipe-sha256:`): the `subtitle-engine-build` stage
+  and the files it builds from. `tests/operations/test_subtitle_engine_package.py`
+  fails when they change without a new pin. Run `pin` from a checkout of the
+  published source revision.
+
+**Why:** the Vulkan engine landed on 2026-12-26 (#2879) with no new runtime.
+The build of `b42c66ad6` ran on three nodes that day, and each reported that
+its package carried no GPU speech engine.
+
 ## The application owns the DV helper bundle
 
 The bundle at `/usr/lib/plurx/dv-processing` is application source.
