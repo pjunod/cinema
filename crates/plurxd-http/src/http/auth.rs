@@ -301,7 +301,7 @@ async fn login_jellyfin_user_inner(
 
 /// Whether `address` is a listed proxy's. A dual-stack listener reports IPv4
 /// peers as `::ffff:a.b.c.d`, which a list may name in either form.
-pub(super) fn is_trusted_proxy(trusted: &[ipnet::IpNet], address: IpAddr) -> bool {
+pub(crate) fn is_trusted_proxy(trusted: &[ipnet::IpNet], address: IpAddr) -> bool {
     trusted
         .iter()
         .any(|network| network.contains(&address) || network.contains(&address.to_canonical()))

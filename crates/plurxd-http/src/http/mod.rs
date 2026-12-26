@@ -16,7 +16,7 @@ pub(crate) mod curation;
 mod enhancement_work;
 pub(crate) mod playback_devices;
 mod preparation;
-pub(crate) use auth::{client_ip, LoginThrottle, PasswordCapacity, SignInCodeThrottle};
+pub(crate) use auth::{client_ip, is_trusted_proxy, LoginThrottle, PasswordCapacity, SignInCodeThrottle};
 mod browse;
 pub(crate) mod channel_subjects;
 pub(crate) mod chapter_thumbs;

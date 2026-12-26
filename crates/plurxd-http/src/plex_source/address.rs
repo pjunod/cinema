@@ -77,8 +77,9 @@ fn verified_peer(
     peer: Option<SocketAddr>,
     trusted: &[IpNet],
 ) -> Result<(), AddressUnverified> {
-    let peer = peer.map(|p| canonical(p.ip())).ok_or(AddressUnverified)?;
-    let proxied = trusted.iter().any(|net| net.contains(&peer));
+    let peer = peer.ok_or(AddressUnverified)?;
+    // The rule `client_ip` uses, so a proxy it believes is never refused here.
+    let proxied = crate::http::is_trusted_proxy(trusted, peer.ip());
     if !proxied && FORWARDING_HEADERS.iter().any(|h| headers.contains_key(*h)) {
         return Err(AddressUnverified);
     }
@@ -466,6 +467,25 @@ mod tests {
             request_viewer(&headers, peer("10.42.0.9"), &[net("10.42.0.9/32")]),
             Ok("1.1.1.1".parse().expect("fixture"))
         );
+    }
+
+    #[test]
+    fn a_trusted_proxy_is_known_in_either_address_form() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", "8.8.4.4".parse().expect("fixture"));
+        let viewer: IpAddr = "8.8.4.4".parse().expect("fixture");
+        for listed in ["10.0.0.0/8", "::ffff:10.0.0.0/104"] {
+            assert_eq!(
+                request_viewer(&headers, peer("::ffff:10.9.8.7"), &[net(listed)]),
+                Ok(viewer),
+                "{listed}"
+            );
+            assert_eq!(
+                request_viewer(&headers, peer("::ffff:203.0.113.9"), &[net(listed)]),
+                Err(AddressUnverified),
+                "{listed} does not name this peer"
+            );
+        }
     }
 
     #[test]
