@@ -19,7 +19,6 @@
 
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use axum::extract::{Path, State};
@@ -33,8 +32,6 @@ use super::extract::AuthUser;
 pub(crate) use crate::playback_cache::chapter_thumbs::cache_root;
 use crate::state::AppState;
 
-/// Width of every thumbnail. Height follows the source aspect.
-const THUMB_WIDTH: u32 = 320;
 /// Seek past the chapter mark so a fade-from-black chapter start still yields
 /// a picture, but never past the chapter's midpoint.
 const SEEK_OFFSET_MS: i64 = 2_000;
@@ -139,33 +136,51 @@ pub(crate) async fn enabled(state: &AppState) -> bool {
 /// the old ones become an orphan directory the operator can see counted on the
 /// Playback settings card, evicted with the playback budget or cleared with
 /// the runtime cache.
-pub(crate) fn title_dir(runtime_cache: &FsPath, file_id: i64, size: i64, mtime: i64) -> PathBuf {
-    cache_root(runtime_cache).join(format!("{file_id}-{size}-{mtime}-{}", recipe()))
+pub(crate) fn title_dir(
+    runtime_cache: &FsPath,
+    file_id: i64,
+    size: i64,
+    mtime: i64,
+    filter: &str,
+) -> PathBuf {
+    cache_root(runtime_cache).join(format!("{file_id}-{size}-{mtime}-{}", recipe(filter)))
+}
+
+/// The filter chain that shows a frame of `file` as an SDR JPEG at most 320
+/// wide. An HDR or Dolby Vision source is tone-mapped; one this ffmpeg cannot
+/// map has no thumbnail, because an unmapped frame is grey or green.
+pub(crate) async fn filter_for(
+    file: &plurx_core::domain::MediaFile,
+) -> Result<String, crate::still_picture::NoRenderer> {
+    use crate::still_picture::{filter, tools, Ending, STILL_WIDTH};
+    filter(
+        file,
+        &format!("'min({STILL_WIDTH},iw)':-2"),
+        Ending::Jpeg,
+        tools().await,
+    )
 }
 
 /// Digest the extraction arguments with placeholder source and seek values.
 /// Each chapter's effective seek also keys its JPEG, failure marker and ETag.
-fn recipe() -> &'static str {
-    static RECIPE: OnceLock<String> = OnceLock::new();
-    RECIPE.get_or_init(|| {
-        use sha2::{Digest, Sha256};
-        let placeholder = FsPath::new("source");
-        let command = extract_command("ffmpeg", placeholder, 0, FsPath::new("runtime"));
-        let mut digest = Sha256::new();
-        for arg in command.as_std().get_args() {
-            digest.update(arg.as_encoded_bytes());
-            digest.update(b"\0");
-        }
-        hex::encode(&digest.finalize()[..6])
-    })
+fn recipe(filter: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let placeholder = FsPath::new("source");
+    let command = extract_command("ffmpeg", placeholder, 0, filter, FsPath::new("runtime"));
+    let mut digest = Sha256::new();
+    for arg in command.as_std().get_args() {
+        digest.update(arg.as_encoded_bytes());
+        digest.update(b"\0");
+    }
+    hex::encode(&digest.finalize()[..6])
 }
 
 pub(crate) fn cache_stem(index: usize, seek: i64) -> String {
     format!("{index}-{seek}")
 }
 
-fn etag(file_id: i64, size: i64, mtime: i64, stem: &str) -> String {
-    format!("\"ch-{file_id}-{size}-{mtime}-{}-{stem}\"", recipe())
+fn etag(file_id: i64, size: i64, mtime: i64, filter: &str, stem: &str) -> String {
+    format!("\"ch-{file_id}-{size}-{mtime}-{}-{stem}\"", recipe(filter))
 }
 
 fn seek_ms(chapter: &ChapterDto) -> i64 {
@@ -226,7 +241,10 @@ async fn thumb_for_file(
 
     let seek = seek_ms(chapter);
     let stem = cache_stem(index, seek);
-    let etag = etag(file_id, file.size, file.mtime, &stem);
+    let filter = filter_for(file)
+        .await
+        .map_err(|_| ApiError::NotFound("a tone map for this chapter thumbnail"))?;
+    let etag = etag(file_id, file.size, file.mtime, &filter, &stem);
     if headers
         .get(header::IF_NONE_MATCH)
         .and_then(|value| value.to_str().ok())
@@ -240,7 +258,13 @@ async fn thumb_for_file(
         return Ok(not_modified(&etag));
     }
 
-    let dir = title_dir(&state.runtime_cache_dir, file_id, file.size, file.mtime);
+    let dir = title_dir(
+        &state.runtime_cache_dir,
+        file_id,
+        file.size,
+        file.mtime,
+        &filter,
+    );
     let path = dir.join(format!("{stem}.jpg"));
     let read_pin = crate::playback_cache::pin(&path).map_err(|error| {
         ApiError::ServiceUnavailable(format!("chapter thumbnail cache is busy: {error}"))
@@ -292,6 +316,7 @@ async fn thumb_for_file(
             ffmpeg_bin: crate::ffmpeg::ffmpeg_bin(),
             source: file.path.clone(),
             seek_ms: seek,
+            filter,
             dir: dir.clone(),
             target: path.clone(),
             marker,
@@ -319,6 +344,7 @@ struct ThumbnailJob {
     ffmpeg_bin: String,
     source: PathBuf,
     seek_ms: i64,
+    filter: String,
     dir: PathBuf,
     target: PathBuf,
     /// Where a failure is remembered, so the next page view does not retry.
@@ -470,6 +496,7 @@ async fn extract(job: &ThumbnailJob, yield_wanted: impl Fn() -> bool) -> Result<
         &job.ffmpeg_bin,
         &job.source,
         job.seek_ms,
+        &job.filter,
         &job.runtime_cache,
     );
     let child = crate::ffmpeg::BoundedDiagnosticChild::spawn_piped_output(
@@ -543,6 +570,7 @@ fn extract_command(
     ffmpeg_bin: &str,
     source: &FsPath,
     seek_ms: i64,
+    filter: &str,
     runtime_cache: &FsPath,
 ) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(ffmpeg_bin);
@@ -566,7 +594,7 @@ fn extract_command(
         "-frames:v",
         "1",
         "-vf",
-        &format!("scale='min({THUMB_WIDTH},iw)':-2:flags=lanczos,format=yuvj420p"),
+        filter,
         "-threads",
         "1",
         "-q:v",
@@ -595,7 +623,7 @@ impl futures_util::Stream for PinnedThumbnail {
     }
 }
 
-fn jpeg_response(
+pub(super) fn jpeg_response(
     bytes: Vec<u8>,
     etag: &str,
     pin: Option<crate::playback_cache::CachePin>,
@@ -638,6 +666,8 @@ fn not_modified(etag: &str) -> Response {
 mod tests {
     use super::*;
 
+    const FILTER: &str = "scale='min(320,iw)':-2:flags=lanczos,format=yuvj420p";
+
     fn chapter(start_ms: i64, end_ms: i64) -> ChapterDto {
         ChapterDto {
             index: 0,
@@ -655,7 +685,7 @@ mod tests {
             std::sync::Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
         let budget = crate::playback_cache::authority_budget_fixture(store, vec![runtime.clone()]);
         budget.configure_for_test(0);
-        let directory = title_dir(&runtime, 1, 2, 3);
+        let directory = title_dir(&runtime, 1, 2, 3, FILTER);
         let mut job = thumbnail_job(&runtime, FsPath::new("/does-not-exist"), EXTRACT_TIMEOUT);
         job.source = PathBuf::from("/missing-media");
         let Err(Unmade::Failed(error)) = extract(&job, || false).await else {
@@ -672,7 +702,7 @@ mod tests {
     async fn thumbnail_response_keeps_cache_pinned_until_body_is_dropped() {
         let temporary = tempfile::tempdir().expect("temporary");
         let runtime = std::fs::canonicalize(temporary.path()).expect("canonical runtime");
-        let directory = title_dir(&runtime, 1, 2, 3);
+        let directory = title_dir(&runtime, 1, 2, 3, FILTER);
         std::fs::create_dir_all(&directory).expect("directory");
         let path = directory.join("0.jpg");
         std::fs::write(&path, vec![0x5a; 8192]).expect("thumbnail");
@@ -705,11 +735,12 @@ mod tests {
     }
 
     fn thumbnail_job(runtime: &FsPath, encoder: &FsPath, timeout: Duration) -> ThumbnailJob {
-        let dir = title_dir(runtime, 1, 2, 3);
+        let dir = title_dir(runtime, 1, 2, 3, FILTER);
         ThumbnailJob {
             ffmpeg_bin: encoder.to_string_lossy().into_owned(),
             source: runtime.join("source.mkv"),
             seek_ms: 0,
+            filter: FILTER.into(),
             target: dir.join("0.jpg"),
             marker: dir.join("0.fail"),
             dir,
@@ -873,6 +904,7 @@ mod tests {
             "ffmpeg",
             FsPath::new("/media/Movies/Title (1993)/title.mkv"),
             568_250,
+            FILTER,
             FsPath::new("/cache"),
         );
         let argv: Vec<String> = command
@@ -923,21 +955,27 @@ mod tests {
 
     #[test]
     fn cache_key_names_the_file_identity_and_the_recipe() {
-        let dir = title_dir(FsPath::new("/cache"), 70, 7_100_000_000, 1_700_000_000);
+        let dir = title_dir(
+            FsPath::new("/cache"),
+            70,
+            7_100_000_000,
+            1_700_000_000,
+            FILTER,
+        );
         assert_eq!(
             dir,
             PathBuf::from(format!(
                 "/cache/chapter-thumbs/70-7100000000-1700000000-{}",
-                recipe()
+                recipe(FILTER)
             ))
         );
-        assert_eq!(recipe().len(), 12);
-        assert!(recipe().bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_eq!(recipe(FILTER).len(), 12);
+        assert!(recipe(FILTER).bytes().all(|byte| byte.is_ascii_hexdigit()));
     }
 
     #[test]
     fn etag_and_disk_key_carry_the_same_recipe() {
-        let dir = title_dir(FsPath::new("/cache"), 7, 123, 456);
+        let dir = title_dir(FsPath::new("/cache"), 7, 123, 456, FILTER);
         let key = dir
             .file_name()
             .expect("title dir")
@@ -947,8 +985,14 @@ mod tests {
         let changed = cache_stem(3, seek_ms(&chapter(10_000, 14_000)));
         assert_eq!(stem, "3-11500");
         assert_ne!(stem, changed);
-        assert_eq!(etag(7, 123, 456, &stem), format!("\"ch-{key}-{stem}\""));
-        assert_ne!(etag(7, 123, 456, &stem), etag(7, 123, 456, &changed));
+        assert_eq!(
+            etag(7, 123, 456, FILTER, &stem),
+            format!("\"ch-{key}-{stem}\"")
+        );
+        assert_ne!(
+            etag(7, 123, 456, FILTER, &stem),
+            etag(7, 123, 456, FILTER, &changed)
+        );
     }
 
     #[test]
@@ -968,14 +1012,20 @@ mod tests {
             hex::encode(&digest.finalize()[..6])
         };
         let args = |source: &str, runtime: &str| {
-            extract_command("ffmpeg", FsPath::new(source), 0, FsPath::new(runtime))
-                .as_std()
-                .get_args()
-                .map(ToOwned::to_owned)
-                .collect::<Vec<_>>()
+            extract_command(
+                "ffmpeg",
+                FsPath::new(source),
+                0,
+                FILTER,
+                FsPath::new(runtime),
+            )
+            .as_std()
+            .get_args()
+            .map(ToOwned::to_owned)
+            .collect::<Vec<_>>()
         };
         let canonical = args("source", "runtime");
-        assert_eq!(digest_of(&canonical), recipe());
+        assert_eq!(digest_of(&canonical), recipe(FILTER));
         assert_eq!(
             args("source", "/elsewhere"),
             canonical,
@@ -984,14 +1034,90 @@ mod tests {
         let mut changed = canonical.clone();
         let quality = changed.iter().position(|arg| arg == "-q:v").expect("-q:v") + 1;
         changed[quality] = "5".into();
-        assert_ne!(digest_of(&changed), recipe());
+        assert_ne!(digest_of(&changed), recipe(FILTER));
+    }
+
+    /// A muted HDR10 red through the real extraction. Shown unmapped, its PQ
+    /// code values are a greyish brown, red only 0x30 above green; mapped, it
+    /// is the strong red the film has.
+    #[tokio::test]
+    async fn an_hdr_chapter_is_shown_in_its_own_colours() {
+        use plurx_core::domain::{ItemKind, LibraryKind, NewItem, NewLibrary, ProbeResult};
+        let directory = tempfile::tempdir().expect("temporary");
+        let root = std::fs::canonicalize(directory.path()).expect("canonical");
+        let source = root.join("hdr.mkv");
+        let made = std::process::Command::new(crate::ffmpeg::ffmpeg_bin())
+            .args(["-nostdin", "-loglevel", "error", "-f", "lavfi", "-i"])
+            .arg("color=c=0x906050:s=640x360:r=1:d=4,format=yuv420p10le")
+            .args(["-c:v", "ffv1", "-color_primaries", "bt2020"])
+            .args(["-color_trc", "smpte2084", "-colorspace", "bt2020nc"])
+            .arg(&source)
+            .status();
+        if !made.is_ok_and(|status| status.success()) || !crate::still_picture::tools().await.zscale
+        {
+            eprintln!("skipping: ffmpeg with zscale not installed");
+            return;
+        }
+        let store: std::sync::Arc<dyn plurx_core::store::Store> =
+            std::sync::Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
+        let library = store
+            .create_library(&NewLibrary {
+                name: "films".into(),
+                kind: LibraryKind::Movies,
+                paths: vec![root.clone()],
+                anime: false,
+            })
+            .await
+            .expect("library");
+        let item = store
+            .insert_item(&NewItem {
+                library_id: library.id,
+                kind: ItemKind::Movie,
+                parent_id: None,
+                title: "film".into(),
+                year: None,
+                season_number: None,
+                episode_number: None,
+            })
+            .await
+            .expect("item");
+        let probe = ProbeResult {
+            hdr: Some("hdr10".into()),
+            width: Some(640),
+            height: Some(360),
+            ..Default::default()
+        };
+        let id = store
+            .upsert_file(item, source.to_str().expect("path"), 1, 1, &probe)
+            .await
+            .expect("file");
+        let file = store.get_file(id).await.expect("read").expect("row");
+        let mut job = thumbnail_job(&root, FsPath::new("ffmpeg"), EXTRACT_TIMEOUT);
+        job.ffmpeg_bin = crate::ffmpeg::ffmpeg_bin();
+        job.source = source;
+        job.filter = filter_for(&file).await.expect("a tone map");
+        let jpeg = extract(&job, || false).await.expect("a thumbnail");
+        let still = root.join("still.jpg");
+        std::fs::write(&still, jpeg).expect("still");
+        let pixel = std::process::Command::new(crate::ffmpeg::ffmpeg_bin())
+            .args(["-nostdin", "-loglevel", "error", "-i"])
+            .arg(&still)
+            .args(["-vf", "scale=1:1,format=rgb24", "-f", "rawvideo", "-"])
+            .output()
+            .expect("decode")
+            .stdout;
+        assert_eq!(pixel.len(), 3);
+        assert!(
+            i32::from(pixel[0]) - i32::from(pixel[1]) > 100,
+            "the red of the film: {pixel:?}"
+        );
     }
 
     #[test]
     fn footprint_counts_only_files_under_title_directories() {
         let tmp = tempfile::tempdir().expect("tempdir");
         assert_eq!(cache_footprint(tmp.path()), (0, 0));
-        let title = title_dir(tmp.path(), 1, 2, 3);
+        let title = title_dir(tmp.path(), 1, 2, 3, FILTER);
         std::fs::create_dir_all(&title).expect("dir");
         std::fs::write(title.join("0.jpg"), b"abcd").expect("write");
         std::fs::write(title.join("1.jpg"), b"ab").expect("write");

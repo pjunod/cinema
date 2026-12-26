@@ -93,6 +93,18 @@ impl NodeResourceRuntime {
         self.ledger
             .observe_capacity(sample.capacity, sample.measured_at)
     }
+
+    /// `refresh_admission_capacity` for a test that then reserves directly.
+    /// The sample is real; the guard keeps it fresh until the test has made
+    /// that reservation. No shipping build enables this.
+    #[cfg(any(test, all(feature = "fixtures", target_os = "linux")))]
+    pub async fn refresh_admission_capacity_held(
+        &self,
+        deadline: Instant,
+    ) -> Result<(u64, crate::adaptive_resources::HeldCapacitySample), AdmissionRefusal> {
+        let epoch = self.refresh_admission_capacity(deadline).await?;
+        Ok((epoch, self.ledger.hold_sampled_capacity()))
+    }
 }
 
 #[cfg(test)]

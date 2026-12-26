@@ -151,6 +151,14 @@ fn x265_params(kind: &str) -> &'static str {
             "keyint=42:min-keyint=42:open-gop=1:bframes=0:scenecut=0:\
              repeat-headers=1:log-level=none"
         }
+        // One GOP of a single picture: frame 85 is forced to a keyframe
+        // straight after the keyframe the cadence puts at 84 (see `source`).
+        // Disc remuxes have these, and a seek that lands on one is written
+        // by the audio-carrying muxer together with the GOP after it.
+        "short-gop" => {
+            "keyint=42:min-keyint=1:open-gop=0:bframes=0:scenecut=0:\
+             repeat-headers=1:log-level=none"
+        }
         // Different reference structure produces a second encoder-authored,
         // syntactically valid PPS for the multi-description fixture.
         "alternate-pps" => {
@@ -213,7 +221,8 @@ fn scratch_path(dir: &Path, stem: &str) -> PathBuf {
 
 /// Path to a source fixture, generating it on first use.
 ///
-/// Known kinds: `open-gop`, `closed-gop`, `clean-cra`, `alternate-pps`, `h264`, `vp9`.
+/// Known kinds: `open-gop`, `closed-gop`, `clean-cra`, `alternate-pps`, `short-gop`,
+/// `h264`, `vp9`.
 pub fn source(kind: &str) -> PathBuf {
     require_ffmpeg();
     let dir = fixture_dir();
@@ -253,8 +262,12 @@ pub fn source(kind: &str) -> PathBuf {
             }
             _ => {
                 cmd.args(["-c:v", "libx265", "-preset", "ultrafast"])
-                    .args(["-x265-params", x265_params(kind)])
-                    .args(["-c:a", "aac"]);
+                    .args(["-x265-params", x265_params(kind)]);
+                if kind == "short-gop" {
+                    cmd.args(["-forced-idr", "1"])
+                        .args(["-force_key_frames", "expr:eq(n,85)"]);
+                }
+                cmd.args(["-c:a", "aac"]);
             }
         }
         // `-f matroska` because the temp name has no extension ffmpeg knows;
@@ -286,6 +299,197 @@ pub fn source_with_eac3_audio() -> PathBuf {
             .arg(temporary));
     });
     path
+}
+
+/// The `closed-gop` video with a 48 kHz TrueHD track in Matroska: 40-sample
+/// access units on a millisecond clock, so two units often share one tick.
+pub fn source_with_truehd() -> PathBuf {
+    source_with_truehd_at(48_000)
+}
+
+/// [`source_with_truehd`] at another rate of the 48 kHz family.
+pub fn source_with_truehd_at(rate: u32) -> PathBuf {
+    let src = source("closed-gop");
+    let name = match rate {
+        48_000 => "truehd.mkv".to_owned(),
+        _ => format!("truehd-{}k.mkv", rate / 1000),
+    };
+    let path = fixture_dir().join(&name);
+    publish_fixture_if_absent(&path, &name, |temporary| {
+        run(Command::new(ffmpeg())
+            .args(["-y", "-v", "error", "-i"])
+            .arg(&src)
+            .args(["-f", "lavfi", "-i"])
+            .arg(format!("sine=frequency=440:sample_rate={rate}:duration=12"))
+            .args(["-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy"])
+            .args(["-c:a", "truehd", "-strict", "experimental", "-ac", "2"])
+            .args(["-shortest", "-f", "matroska"])
+            .arg(temporary));
+    });
+    path
+}
+
+/// The production remux pipe with copied audio, opened the way a producer
+/// generation opens it (`copy_input_seek_args`, no `-copyts`).
+pub fn copied_audio_pipe(source: &Path, seconds: f64) -> Vec<u8> {
+    copied_audio_pipe_with_offset(source, seconds, 0)
+}
+
+/// [`copied_audio_pipe`] with the file's A/V correction: copied audio read
+/// from a second open of the source, delayed by `offset_ms` on the film.
+pub fn copied_audio_pipe_with_offset(source: &Path, seconds: f64, offset_ms: i64) -> Vec<u8> {
+    let mut command = Command::new(ffmpeg());
+    command
+        .args(["-hide_banner", "-loglevel", "error"])
+        .args(crate::transcode::copy_input_seek_args(seconds))
+        .arg("-i")
+        .arg(source);
+    let audio = if offset_ms == 0 {
+        "0:a:0"
+    } else {
+        command
+            .args(crate::transcode::copy_input_seek_args(seconds))
+            .args(["-itsoffset", &format!("{:.3}", offset_ms as f64 / 1000.0)])
+            .arg("-i")
+            .arg(source);
+        "1:a:0"
+    };
+    run(command
+        .args(["-map_chapters", "-1", "-map", "0:v:0", "-map", audio, "-sn"])
+        .args(["-c:v", "copy", "-tag:v", "hvc1"])
+        .args(["-bsf:v", "filter_units=remove_types=32-34"])
+        .args(["-c:a", "copy", "-strict", "experimental"])
+        .args(["-avoid_negative_ts", "make_zero"])
+        .args([
+            "-movflags",
+            "frag_keyframe+empty_moov+default_base_moof+delay_moov",
+        ])
+        .args(["-use_editlist", "0", "-f", "mp4", "pipe:1"]))
+}
+
+/// The closed-GOP video with a stereo 48 kHz Opus track whose frames last
+/// 20, 60, 10 and then 40 ms, three seconds each: copied audio whose units
+/// differ in duration.
+pub fn source_with_variable_opus() -> PathBuf {
+    let src = source("closed-gop");
+    let dir = fixture_dir();
+    let path = dir.join("variable-opus.mkv");
+    publish_fixture_if_absent(&path, "variable-opus.mkv", |temporary| {
+        let mut list = String::new();
+        let mut parts = Vec::new();
+        for frame in ["20", "60", "10", "40"] {
+            let part = scratch_path(&dir, "variable-opus-part.mka");
+            run(Command::new(ffmpeg())
+                .args(["-y", "-v", "error", "-f", "lavfi", "-i"])
+                .arg("sine=frequency=440:sample_rate=48000:duration=3")
+                .args(["-c:a", "libopus", "-frame_duration", frame, "-ac", "2"])
+                .args(["-f", "matroska"])
+                .arg(&part));
+            list.push_str(&format!("file '{}'\n", part.display()));
+            parts.push(part);
+        }
+        let listing = scratch_path(&dir, "variable-opus.txt");
+        std::fs::write(&listing, list).expect("concat list");
+        run(Command::new(ffmpeg())
+            .args(["-y", "-v", "error", "-i"])
+            .arg(&src)
+            .args(["-f", "concat", "-safe", "0", "-i"])
+            .arg(&listing)
+            .args(["-map", "0:v:0", "-map", "1:a:0", "-c", "copy"])
+            .args(["-shortest", "-f", "matroska"])
+            .arg(temporary));
+        for scratch in parts.iter().chain([&listing]) {
+            let _ = std::fs::remove_file(scratch);
+        }
+    });
+    path
+}
+
+/// Video with no B-frames (`clean-cra`) and stereo 48 kHz Opus whose codec
+/// delay puts its first packet 7 ms before the first picture: copied audio
+/// that starts before the film does.
+pub fn source_with_leading_opus() -> PathBuf {
+    let src = source("clean-cra");
+    let path = fixture_dir().join("leading-opus.mkv");
+    publish_fixture_if_absent(&path, "leading-opus.mkv", |temporary| {
+        run(Command::new(ffmpeg())
+            .args(["-y", "-v", "error", "-i"])
+            .arg(&src)
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=12",
+            ])
+            .args(["-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy"])
+            .args(["-c:a", "libopus", "-ac", "2"])
+            .args(["-shortest", "-f", "matroska"])
+            .arg(temporary));
+    });
+    path
+}
+
+/// The source's first audio track as copied-audio evidence for `source_id`:
+/// each packet's source time, size and SHA-256 prefix, in order, written as
+/// production writes it.
+pub fn source_audio_evidence(
+    source: &Path,
+    source_id: [u8; 32],
+) -> std::sync::Arc<crate::fmp4::CopiedAudioEvidence> {
+    use std::io::Seek;
+    let stream = run(Command::new(ffprobe())
+        .args(["-v", "error", "-select_streams", "a:0"])
+        .args(["-show_entries", "stream=codec_name,sample_rate,time_base"])
+        .args(["-of", "csv=p=0"])
+        .arg(source));
+    let stream = String::from_utf8(stream).expect("ffprobe text");
+    let [codec, rate, time_base] = stream.trim().split(',').collect::<Vec<_>>()[..] else {
+        panic!("unreadable stream {stream:?}");
+    };
+    let (num, den) = time_base.split_once('/').expect("time base");
+    let mut writer = crate::fmp4::EvidenceWriter::new(
+        tempfile::tempfile().expect("temp"),
+        crate::fmp4::EvidenceStream {
+            codec: crate::fmp4::CopiedAudioCodec::from_source(codec),
+            rate: rate.parse().expect("rate"),
+            time_base: (num.parse().expect("num"), den.parse().expect("den")),
+            source: source_id,
+        },
+    )
+    .expect("writer");
+    let packets = run(Command::new(ffprobe())
+        .args(["-v", "error", "-select_streams", "a:0", "-show_packets"])
+        .args([
+            "-show_entries",
+            "packet=pts,duration,size,data_hash",
+            "-show_data_hash",
+            "sha256",
+        ])
+        .args(["-of", "csv=p=0"])
+        .arg(source));
+    for line in String::from_utf8(packets).expect("ffprobe text").lines() {
+        // Side data, such as Opus's skip samples, follows the hash.
+        let [pts, duration, size, hash, ..] = line.split(',').collect::<Vec<_>>()[..] else {
+            panic!("unreadable packet {line:?}");
+        };
+        let record = crate::fmp4::UnitRecord::from_hex(
+            size.parse().expect("size"),
+            hash.trim_start_matches("SHA256:"),
+        )
+        .expect("record");
+        writer
+            .push(
+                pts.parse().expect("pts"),
+                duration.parse().unwrap_or(0),
+                record,
+            )
+            .expect("push");
+    }
+    let mut file = writer.finish().expect("finish");
+    file.rewind().expect("rewind");
+    std::sync::Arc::new(
+        crate::fmp4::CopiedAudioEvidence::from_file(file, &source_id).expect("evidence"),
+    )
 }
 
 /// Keep the authored HDR10 video and mux a six-channel 48 kHz E-AC-3 encode.
@@ -1194,6 +1398,203 @@ pub fn assert_dv_blocks_kept(
         }
     }
     delivered.len()
+}
+
+/// An MP4 whose one audio track is stored under an `ac-3` sample entry with
+/// a `dac3` record for AC-3 5.1 at 640 kbit/s, while every sample carries an
+/// AC-3 core syncframe (`bsid` 6) followed by an E-AC-3 dependent-substream
+/// frame (`strmtyp` 1, `bsid` 16) that adds the Lrs/Rrs pair: the shape a
+/// Blu-ray Dolby Digital Plus 7.1 track has when a muxer labels it by its
+/// core. `samples` access units of 1536 frames at 48 kHz.
+///
+/// Built from the two frame headers alone, so no media is stored or
+/// generated: the payloads are zero. The frame sizes and the header fields
+/// are the ones measured on such a title (2560-byte core, `acmod` 7 with LFE;
+/// dependent frame with `chanmap` Lrs/Rrs). Each dependent frame ends in its
+/// valid CRC, which is what makes FFmpeg identify the stream as E-AC-3, as it
+/// does for the real one; the zero payload cannot be decoded and is only ever
+/// copied.
+pub fn ac3_labelled_eac3_mp4(samples: u32) -> Vec<u8> {
+    const SAMPLE_RATE: u32 = 48_000;
+    const FRAMES_PER_UNIT: u32 = 1536;
+    const CORE_BYTES: usize = 2560;
+    const DEPENDENT_BYTES: usize = 512;
+
+    struct Bits(Vec<u8>, usize);
+    impl Bits {
+        fn put(&mut self, width: usize, value: u32) {
+            for bit in (0..width).rev() {
+                if self.1.is_multiple_of(8) {
+                    self.0.push(0);
+                }
+                if value >> bit & 1 == 1 {
+                    *self.0.last_mut().expect("a byte was pushed") |= 0x80 >> (self.1 % 8);
+                }
+                self.1 += 1;
+            }
+        }
+    }
+    // ETSI TS 102 366 4.3 (AC-3 syncinfo and bsi) and E.1.2 (E-AC-3 bsi).
+    let core = {
+        let mut bits = Bits(Vec::new(), 0);
+        for (width, value) in [
+            (16, 0x0B77), // syncword
+            (16, 0),      // crc1, never checked on a copy
+            (2, 0),       // fscod: 48 kHz
+            (6, 36),      // frmsizecod: 640 kbit/s, 1280 words
+            (5, 6),       // bsid
+            (3, 0),       // bsmod
+            (3, 7),       // acmod: 3/2
+            (2, 0),       // cmixlev
+            (2, 0),       // surmixlev
+            (1, 1),       // lfeon
+        ] {
+            bits.put(width, value);
+        }
+        bits.0.resize(CORE_BYTES, 0);
+        bits.0
+    };
+    let dependent = {
+        let mut bits = Bits(Vec::new(), 0);
+        for (width, value) in [
+            (16, 0x0B77),                           // syncword
+            (2, 1),                                 // strmtyp: dependent
+            (3, 0),                                 // substreamid
+            (11, (DEPENDENT_BYTES / 2 - 1) as u32), // frmsiz
+            (2, 0),                                 // fscod: 48 kHz
+            (2, 3),                                 // numblkscod: six blocks
+            (3, 2),                                 // acmod: 2/0
+            (1, 0),                                 // lfeon
+            (5, 16),                                // bsid
+            (5, 31),                                // dialnorm
+            (1, 0),                                 // compre
+            (1, 1),                                 // chanmape
+            (16, 0x0200),                           // chanmap: Lrs/Rrs pair
+            (1, 0),                                 // mixmdate
+            (1, 0),                                 // infomdate
+            (1, 0),                                 // addbsie
+        ] {
+            bits.put(width, value);
+        }
+        bits.0.resize(DEPENDENT_BYTES, 0);
+        // crc2: CRC-16 (x^16 + x^15 + x^2 + 1) over everything after the
+        // syncword leaves a zero remainder.
+        let mut crc = 0u16;
+        for byte in &bits.0[2..DEPENDENT_BYTES - 2] {
+            crc ^= u16::from(*byte) << 8;
+            for _ in 0..8 {
+                crc = if crc & 0x8000 == 0 {
+                    crc << 1
+                } else {
+                    (crc << 1) ^ 0x8005
+                };
+            }
+        }
+        bits.0[DEPENDENT_BYTES - 2..].copy_from_slice(&crc.to_be_bytes());
+        bits.0
+    };
+    let unit_bytes = (CORE_BYTES + DEPENDENT_BYTES) as u32;
+
+    fn atom(kind: &[u8; 4], parts: &[&[u8]]) -> Vec<u8> {
+        let size = 8 + parts.iter().map(|part| part.len()).sum::<usize>();
+        let mut out = Vec::with_capacity(size);
+        out.extend_from_slice(&(size as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        for part in parts {
+            out.extend_from_slice(part);
+        }
+        out
+    }
+    fn words(values: &[u32]) -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|value| value.to_be_bytes())
+            .collect()
+    }
+    const IDENTITY: [u32; 9] = [0x1_0000, 0, 0, 0, 0x1_0000, 0, 0, 0, 0x4000_0000];
+    let media_duration = samples * FRAMES_PER_UNIT;
+    let movie_duration = (u64::from(media_duration) * 1000 / u64::from(SAMPLE_RATE)) as u32;
+
+    let ftyp = atom(b"ftyp", &[b"isom", &words(&[0x200]), b"isomiso2mp41"]);
+    // fscod 0, bsid 6, bsmod 0 | acmod 7, lfeon, bit_rate_code 18 (640 kbit/s).
+    let dac3 = atom(b"dac3", &[&[0x0C, 0x3E, 0x40]]);
+    let entry = atom(
+        b"ac-3",
+        &[
+            &[0; 6],
+            &1u16.to_be_bytes(), // data reference index
+            &[0; 8],
+            &2u16.to_be_bytes(), // channelcount: meaningless for AC-3
+            &16u16.to_be_bytes(),
+            &[0; 4],
+            &(SAMPLE_RATE << 16).to_be_bytes(),
+            &dac3,
+        ],
+    );
+    let mut sizes = words(&[0, 0, samples]);
+    sizes.extend(words(&vec![unit_bytes; samples as usize]));
+    let stbl = atom(
+        b"stbl",
+        &[
+            &atom(b"stsd", &[&words(&[0, 1]), &entry]),
+            &atom(b"stts", &[&words(&[0, 1, samples, FRAMES_PER_UNIT])]),
+            &atom(b"stsc", &[&words(&[0, 1, 1, samples, 1])]),
+            &atom(b"stsz", &[&sizes]),
+            &atom(b"stco", &[&words(&[0, 1, ftyp.len() as u32 + 8])]),
+        ],
+    );
+    let dinf = atom(
+        b"dinf",
+        &[&atom(
+            b"dref",
+            &[&words(&[0, 1]), &atom(b"url ", &[&words(&[1])])],
+        )],
+    );
+    let minf = atom(b"minf", &[&atom(b"smhd", &[&words(&[0, 0])]), &dinf, &stbl]);
+    let mdia = atom(
+        b"mdia",
+        &[
+            &atom(
+                b"mdhd",
+                &[
+                    &words(&[0, 0, 0, SAMPLE_RATE, media_duration]),
+                    &[0x55, 0xC4, 0, 0],
+                ],
+            ),
+            &atom(b"hdlr", &[&words(&[0, 0]), b"soun", &[0; 12], b"snd\0"]),
+            &minf,
+        ],
+    );
+    let tkhd = atom(
+        b"tkhd",
+        &[
+            &words(&[7, 0, 0, 1, 0, movie_duration, 0, 0]),
+            &[0, 0, 0, 0, 1, 0, 0, 0], // layer, group, volume 1.0
+            &words(&IDENTITY),
+            &[0; 8],
+        ],
+    );
+    let mvhd = atom(
+        b"mvhd",
+        &[
+            &words(&[0, 0, 0, 1000, movie_duration, 0x1_0000]),
+            &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            &words(&IDENTITY),
+            &[0; 24],
+            &words(&[2]),
+        ],
+    );
+    let moov = atom(b"moov", &[&mvhd, &atom(b"trak", &[&tkhd, &mdia])]);
+
+    let mut file = ftyp;
+    file.extend_from_slice(&(8 + samples * unit_bytes).to_be_bytes());
+    file.extend_from_slice(b"mdat");
+    for _ in 0..samples {
+        file.extend_from_slice(&core);
+        file.extend_from_slice(&dependent);
+    }
+    file.extend(moov);
+    file
 }
 
 #[cfg(test)]

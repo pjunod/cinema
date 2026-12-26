@@ -137,6 +137,7 @@ async fn admitted_activity_routes(app: &Router, signer: &MembershipManager, owne
     for (method, path) in [
         (Method::GET, internal_activity::PATH),
         (Method::POST, internal_activity::SOURCE_STOP_PATH),
+        (Method::POST, crate::sharing_handoff::PATH),
     ] {
         let unsigned = app
             .clone()
@@ -187,6 +188,21 @@ async fn admitted_activity_routes(app: &Router, signer: &MembershipManager, owne
         "no processed owner was installed"
     );
     assert!(body.is_empty(), "signed Stop acknowledgment has no payload");
+    // The sharing hand-off is admitted on the same terms: any member answers
+    // for its own node, and only the designated one for the account.
+    let sharing = crate::sharing_handoff::PATH;
+    let ask = |op: &str| serde_json::to_vec(&json!({ "op": op })).expect("sharing request");
+    let (status, body) =
+        signed_operation(app, signer, owner, Method::POST, sharing, ask("node")).await;
+    assert_eq!(status, StatusCode::OK);
+    let report: serde_json::Value = serde_json::from_slice(&body).expect("signed node report");
+    assert_eq!(report["node_id"], owner);
+    assert_eq!(report["holds_key"], false);
+    let (status, body) =
+        signed_operation(app, signer, owner, Method::POST, sharing, ask("status")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let refusal: serde_json::Value = serde_json::from_slice(&body).expect("signed refusal");
+    assert_eq!(refusal["code"], "sharing_handoff_not_holder");
 }
 
 /// A real Raft learner, including its durable maintenance phase, must reach

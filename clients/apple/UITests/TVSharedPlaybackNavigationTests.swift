@@ -33,7 +33,7 @@ final class TVSharedPlaybackNavigationTests: TVNavigationTestCase {
         }
         remote.press(.menu)
         assertFocus(about, in: app, context: "Shared About Back restores opener")
-        let play = app.buttons["Play Shared file"]
+        let play = app.buttons["shared-play"]
         reachForSetup(play, in: app, limit: 8)
         assertFocus(play, in: app, context: "Shared file Play")
         remote.press(.select)

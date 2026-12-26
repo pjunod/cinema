@@ -95,7 +95,16 @@ public final class TrayController {
         }
         snapshot.trayLogin = environment?.trayLoginStatus() ?? snapshot.trayLogin
         if let transaction = snapshot.activeTransaction {
-            if case let .success(.update(update)) = await control.run(.updatesStatus(transaction: transaction)) {
+            let result = await control.run(.updatesStatus(transaction: transaction))
+            // The controller reports only the latest transaction. Once a later
+            // one replaces this one and status no longer names it, it is over;
+            // following it would hold the controls for good.
+            if case let .failure(failure) = result, failure.code == .unavailable,
+               snapshot.statusFailure == nil, snapshot.status?.transactionId != transaction,
+               snapshot.update?.transactionId == transaction {
+                snapshot.update = nil
+            }
+            if case let .success(.update(update)) = result {
                 // A failure is announced once, when the transaction reaches it;
                 // the poll keeps following it without re-presenting the window
                 // (which takes focus) every cycle. Matches the shared tray core.

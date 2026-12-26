@@ -39,9 +39,9 @@ application owner is gone. Nonzero original overage is not cleared by task non-e
 Eight runtime/codec regressions are authored for these paths; exact-source
 compilation and behavioral execution are pending. This implements selected
 planning closure, not complete R1 selective recovery, native peak bounds or
-legacy admission coverage. Startup still refuses if
-`has_unreconciled_custody()` remains true after reconciliation, before competing
-legacy native work; its remaining replacement is tracked in the ledger.
+legacy admission coverage. Custody that stays unreconciled after startup
+reconciliation is held and charged while the daemon serves; see
+[Current refusal and platform behavior](#current-refusal-and-platform-behavior).
 
 ## Restart closure of fixed planning graphs — PID namespace extinction
 
@@ -71,7 +71,8 @@ fingerprint, so an edited audit fails. A different token, a non-init owner,
 an unknown boot or namespace, a witness registered or started earlier, and any
 graph with scratch, cgroup, tuner, remote or direct-source custody all stay
 held. A changed boot is not used. Native cgroup leaves are not P members; the
-native factory's clean-parent check fences them. The startup gate is unchanged.
+native factory's clean-parent check fences them. A start removes only the empty
+ones. The startup gate is unchanged.
 
 ## Historical storage and bridge record through b63cb217c
 
@@ -203,6 +204,105 @@ fixed planning graphs and rolling-copy graphs whose scratch already reached
 RetiredClosed (the daemon exited between scratch retirement and the graph's
 final settlement).
 
+**Amendment, 2026-12-23 — a direct play of an ended daemon is not charged.**
+Startup proves that an earlier daemon has ended when it was init of a destroyed
+PID namespace (above) or ran on an earlier boot. It then charges nothing for
+that daemon's direct sources and read domains, which were only its own
+descriptors and threads. After a reboot the same holds for its fixed planning
+graphs. The change is ledger-only (`resource_custody/ended_processes.rs`): the
+journal keeps those rows unsettled and every start derives the answer again,
+because an older release refuses a journal that settles with a proof it does not
+know. They still count toward the journal's limit of 1,024 active obligations.
+At that limit the journal refuses new work; it always opens. Startup warns with
+the count and the limit, and `resource_ownership.ended_custody` in the system
+report shows both, because `unreconciled_custody` leaves these rows out.
+Every proof from a later daemon relies on `.plurxd.lock`: a later daemon on the
+same data directory proves that the earlier one let go of the lock, and so
+ended. A data directory on a filesystem without working locks is unsafe. Two
+live daemons could open it, and the second would write off work that the first
+still does.
+What has scratch or output, a contained root, hardware, a tuner or a remote
+attempt stays fully charged by this rule, because files outlive the proof. A
+daemon that was not PID 1 proves nothing on the same boot.
+
+**Amendment, 2026-12-23 — the output of an encode or a rolling copy whose
+container ended is removed at the next start.** An indexed copy counts as an
+encode. This applies to a software root on the same boot, and only to removal:
+output of the ended run is never served or continued. The old daemon must have
+been the init of the PID namespace that ended.
+
+An uncontained root's own record names its PID namespace, and that must be the
+one that ended. A contained root ("native" in the code: launched into a cgroup of
+its own below the delegated root, whatever it encodes) records neither its
+namespace nor its cgroup, only that its recovery is live-only. Its process is
+still known to have ended. A process creates children only in its own PID
+namespace or in one below it, and both end with the daemon that is their init.
+So the end of the daemon's namespace is accepted for a contained root if the
+journal has its process, and nothing weaker is.
+
+As a second check, the daemon compares the namespace of each contained process
+with its own right after the launch. If they differ, it records no process and
+cleans up as after any failed launch. If the kernel does not show the namespace,
+the launch goes on. The kernel hides it for a process that the daemon may not
+trace, and the rule above does not depend on this check.
+
+After a daemon exit in a PID namespace that still exists the root stays held: the
+process may be alive, and no row says in which cgroup to look.
+
+At startup the daemon also removes the empty cgroups that earlier daemons left
+below the delegated root. It does this under the installation lock and before its
+first launch. The kernel refuses to remove a cgroup that has a process or a child
+cgroup, and the daemon ends no process to change that. The lock covers one
+installation, so **a delegated root belongs to one installation**. With two, one
+could remove the empty cgroup that the other is about to launch into, and that
+launch would fail.
+
+A restarted container has another mount namespace, so its start compares what a
+remount keeps: the inodes of the rendition root, the output directory and every
+file, the file lengths, and that all of them lie on one filesystem and mount.
+The mount id is never compared with the recorded one. The device number is, if
+it belongs to a block device: another number is another disk. An anonymous
+number (major 0: overlay, btrfs, tmpfs, ZFS, NFS) belongs to the mount and may
+change. One foreign or different entry leaves the whole output in place and
+charged. A missing file or output directory counts as removed, with one
+exception below.
+
+The start writes the retirement events that a live daemon writes, and the
+settlement, in one transaction. It checks and removes the files once the journal
+has accepted every row, and commits after that. It records no holder: the format
+admits none after the first one has written a cleanup event. An older release
+replays all of these rows.
+
+If this daemon crashes too, or a file cannot be removed, or the commit fails,
+the rows are still those of the ended daemon. The job stays held, the daemon
+starts, and the next start tries again. The same holds if the journal refuses to
+close the readers of an interrupted rolling copy. Only a commit with an unknown
+result stops the start. A journal with a history that cannot be read also stops
+it, even if the history is that of one job: the charges of the other jobs could
+then not be trusted either.
+
+Work in flight at the crash is written down as ended: a sync or read as failed, a
+removal as complete, a reader as closed. A write is recorded as never entered
+although it may have put a file on disk, which this start removed. The format
+has no other outcome that leaves no file and does not hold the job. An unrecorded
+file is accepted only under the two names of the one write in flight and up to
+its planned length.
+
+These stay held at every later start:
+
+| Held | Why | What an operator can do |
+|---|---|---|
+| The container was recreated and the rendition root was in its own layer | The recorded root is gone with the old layer, and the new one has another inode | Keep the rendition root on a volume, before the crash |
+| The disk of the rendition root has another block device number on the same boot | Another number is another disk | Attach the disk so that it gets the old number, and start again before a reboot |
+| The daemon ended between the removal and the commit, and the rendition root is itself the top of a mount with an anonymous device (btrfs subvolume, ZFS dataset, NFS, tmpfs) | The top directory of each such filesystem has the same inode, and the kernel reuses the device number. A missing directory then does not say whether the output is gone or another filesystem is mounted | Make the rendition root a directory below the mount, before the crash |
+| A write had already failed, a removal had an unknown result, or the output was being handed over for reuse | The record does not say what is on disk | None |
+| The process of the job was not recorded yet, or the daemon was not PID 1 | Nothing proves that every process has ended | Run the daemon as PID 1, before the crash |
+| A contained job whose daemon ended in a PID namespace that still exists | The process may be alive, and no row names its cgroup | Run the daemon as PID 1, before the crash |
+| Anything after a reboot, and finished output after a container restart | Not part of this change | None |
+
+No supported action releases the charge of a job that is held for good. Do not
+edit or delete the journal to get it back.
+
 **Amendment, 2026-12-20 — an extinct joined rolling copy stops serializing
 admission.** The rule above stands: a root wait and closed pipes alone are not
 descendant extinction. An uncontained rolling-copy root (no PID namespace) is
@@ -239,6 +339,25 @@ keeps ordinary legacy behavior and has NO physical ledger; that is not zero
 usage or permission for adaptive expansion. Existing authority there refuses.
 There is no fallback from a failed Unix journal open to empty accounting.
 
+## Container restart tests
+
+The tests that kill a daemon inside a container of its own are opt-in. No CI
+job runs them, because the containers of the CI hosts refuse PID and mount
+namespaces. Run them before shipping a change to how a restarted daemon clears
+what an ended container left behind:
+
+```bash
+make container-restart-check
+```
+
+It needs Linux and either root or a user who may create user namespaces, and
+FFmpeg with libx264. The tests of contained jobs also need x86_64, a user other
+than root, and a delegated cgroup v2 directory that nothing else uses, named in
+`PLURX_TEST_FINITE_NATIVE_ROOT`. Without that variable they are listed as not
+selected. The target prints one line per test and fails when a selected test
+did not run. `BINARY` takes a prebuilt `plurx-core` test binary instead of
+building one; the source path that it was built from must exist on that host.
+
 ## Backup, copies and moves
 
 This local authority is not part of logical cluster snapshots or peer state
@@ -248,12 +367,38 @@ relabel obligations when changing node identity. The offline restore/reidentity
 integration and its refusal cases remain part of the implementation backlog.
 A logical backup of a fresh node never settles the source node's physical work.
 
-The private v1 witness binds the retained directory's platform, canonical path,
-device and inode. It rejects detectable moves/copies and same-path directory
-replacement without rewriting identity. This is an installation-LOCATION guard,
-not authenticated host/deployment continuity, old-owner fencing or a refund.
-Missing/unknown identity does not migrate automatically. A remount may
-conservatively refuse; no supported move, rebind or force-adopt API exists.
+The private witness (`installation.json`) binds the retained directory's
+platform, canonical path, inode and, on Linux, filesystem. It rejects detectable
+moves/copies and same-path directory replacement without rewriting identity. This
+is an installation-LOCATION guard, not authenticated host/deployment continuity,
+old-owner fencing or a refund. No supported move, rebind or force-adopt API exists.
+
+**Amendment, 2026-12-25 — a new device number is still the same installation.**
+Linux assigns device numbers when it probes NVMe partitions, activates LVM
+volumes or mounts btrfs and ZFS, and macOS assigns them at mount. A reboot can
+change them. The witness used to compare the number on Linux, so a server whose
+NVMe partition came back as 259:10 instead of 259:4 refused to start with
+"custody installation binding differs". The number is still written, for diagnosis
+only.
+
+On Linux the identity is now version 2 and names the filesystem: `ext:`, `btrfs:`
+and `zfs:` with the `statfs` filesystem ID, `xfs:` with the UUID, because XFS puts
+its device number in that ID. A version 1 identity, which names no filesystem, is
+accepted on platform, path and inode, and replaced with version 2 at the next
+start, with a warning if the device number differs. That first start cannot detect
+a copy on another filesystem at the same path that kept the inode number, as a
+block clone, `zfs send` or `btrfs send` can. macOS keeps version 1.
+
+- A release from before this change refuses a version 2 witness ("invalid"), as it
+  refuses a newer journal schema. Rolling back past it needs a newer build, not an
+  edit of the file.
+- A filesystem whose own ID changes is another filesystem to this guard:
+  `tune2fs -U`, `xfs_admin -U`, `btrfstune -u`, a btrfs snapshot put in place of
+  the subvolume, or a cloned btrfs disk that is mounted while its original is (the
+  one mounted second gets a temporary ID, so the mount order decides). Restore the
+  ID, or keep the original disk. A filesystem with an all-zero ID is refused.
+- A crash while the witness is replaced leaves `installation-<uuid>.pending`. The
+  next start removes it once the published witness is verified.
 
 Matching fields do not detect coherent VM/filesystem clones, inode reuse,
 coincident cross-host identities or old DB+witness bytes restored INTO the same

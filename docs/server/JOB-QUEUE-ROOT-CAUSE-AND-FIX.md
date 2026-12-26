@@ -538,9 +538,10 @@ not tests claimed to exist or pass.
 4. **No queue purge to manufacture progress.** Accepted work and consumer
    identities survive recovery; history retention is not useful completion.
    Requests that name an engine no node runs are different: nothing can claim
-   them. Once every member has reported its engine, the reconciler retires
-   them: a viewer's request after a live successor is secured, a backfill
-   request without one, since an enabled backfill finds the file again.
+   them. The reconciler replaces an index request, queued or with its build
+   unclaimed, onto its target's live engine. Once every member has reported,
+   it retires subtitle requests: a viewer's after a live successor is
+   secured, a backfill one without, since backfill finds the file again.
 5. **No toggle for crash recovery correctness.** This is automatic internal
    infrastructure. Maintenance pause is a meaningful operator control, not a
    Developer feature gate for an unfinished fix.

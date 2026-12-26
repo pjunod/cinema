@@ -97,15 +97,63 @@ async fn rehearse(
     forward_ms: u64,
     hdr10plus: Option<Arc<plurx_core::store::hdr10plus_generated::Hdr10PlusGeneration>>,
 ) -> Result<StartWindow, String> {
-    let bytes = std::fs::read(&file.path).expect("bounded fixture bytes");
     let cache = crate::test_tempdir().expect("runtime cache");
     let stop = CancellationToken::new();
-    let recipe = CopyRecipe {
+    let recipe = recipe(video);
+    let Head {
+        census,
+        contract,
+        memory,
+        input,
+        _primary_file,
+    } = head(file, &recipe, cache.path(), &stop).await?;
+    rehearse_start_window(
+        StartWindowRehearsal {
+            file,
+            recipe: &recipe,
+            contract,
+            census: &census,
+            hdr10plus,
+            memory,
+            start_seconds,
+            forward_ms,
+            runtime_cache: cache.path(),
+            stop: &stop,
+            deadline: Instant::now() + Duration::from_secs(180),
+        },
+        input,
+    )
+    .await
+}
+
+fn recipe(video: CopyVideoOptions) -> CopyRecipe {
+    CopyRecipe {
         video,
         audio_index: None,
         transcode_audio: false,
         audio_delivery: None,
-    };
+    }
+}
+
+/// What a primary generation starts from: the head census, the
+/// normalization contract, the copy's memory and its Input.
+struct Head {
+    census: CopyClockCensus,
+    contract: Arc<CopyNormalizationContract>,
+    memory: Arc<crate::admission::CopyMemoryPermit>,
+    input: SourceInput,
+    /// Open until every child has joined.
+    _primary_file: std::fs::File,
+}
+
+async fn head(
+    file: &MediaFile,
+    recipe: &CopyRecipe,
+    runtime_cache: &Path,
+    stop: &CancellationToken,
+) -> Result<Head, String> {
+    let video = recipe.video;
+    let bytes = std::fs::read(&file.path).expect("bounded fixture bytes");
     let object_version = crate::fragment_index_cluster::inspect_source(file)
         .await
         .expect("fixture object version");
@@ -118,9 +166,9 @@ async fn rehearse(
         video,
         CopyGenerationOwner::Rehearsal,
         Arc::new(ProducerSlot::new()),
-        cache.path(),
+        runtime_cache,
         None,
-        &stop,
+        stop,
     )
     .await
     .map_err(|error| format!("head census: {error}"))?;
@@ -148,23 +196,77 @@ async fn rehearse(
             .map_err(|_| "copy memory".to_owned())?,
     );
     let (input, _primary_file) = SourceInput::qualification_fixture(&bytes).await;
-    rehearse_start_window(
-        StartWindowRehearsal {
-            file,
-            recipe: &recipe,
-            contract,
-            census: &census,
-            hdr10plus,
-            memory,
-            start_seconds,
-            forward_ms,
-            runtime_cache: cache.path(),
-            stop: &stop,
-            deadline: Instant::now() + Duration::from_secs(180),
-        },
+    Ok(Head {
+        census,
+        contract,
+        memory,
         input,
+        _primary_file,
+    })
+}
+
+/// The whole copy from `start_seconds`, through the same child and mux as
+/// [`rehearse`], as the fragmented MP4 it publishes. A rehearsal drops its
+/// media, so what a viewer is served is read here.
+async fn publish(
+    file: &MediaFile,
+    video: CopyVideoOptions,
+    start_seconds: f64,
+    hdr10plus: Arc<plurx_core::store::hdr10plus_generated::Hdr10PlusGeneration>,
+) -> Result<Vec<u8>, String> {
+    let cache = crate::test_tempdir().expect("runtime cache");
+    let recipe = recipe(video);
+    let head = head(file, &recipe, cache.path(), &CancellationToken::new()).await?;
+    let mut mux = ObservedCopyMux::new(
+        head.contract,
+        head.census.first_dts,
+        0,
+        recipe.tracks(file),
+        video,
+        plurx_core::transcode::copy_inspects_hevc(file),
+        head.memory,
+    )?
+    .with_hdr10plus(hdr10plus);
+    let mut running = spawn_source_generation(
+        head.input,
+        &file.path,
+        &recipe.args(file, start_seconds)?,
+        cache.path(),
+        CopyGenerationOwner::Rehearsal,
+        Arc::new(ProducerSlot::new()),
     )
+    .await?;
+    let copied = tokio::time::timeout(Duration::from_secs(180), async {
+        let mut published = Vec::new();
+        let mut take = |events: Vec<CopyMuxEvent>| {
+            for event in events {
+                match event {
+                    CopyMuxEvent::Init { av, .. } => published.extend(&av.bytes),
+                    CopyMuxEvent::Origin { .. } => {}
+                    CopyMuxEvent::Segment(output) => published.extend(output.segment.media.bytes),
+                }
+            }
+        };
+        loop {
+            let pipes = running
+                .pipes
+                .as_mut()
+                .ok_or("copy_output_readers_missing")?;
+            let event = pipes.next().await.ok_or("copy_output_readers_lost")?;
+            let eof = pipes.all_eof();
+            take(mux.feed(event)?);
+            if eof {
+                break;
+            }
+        }
+        take(mux.finish()?.0);
+        Ok::<_, String>(published)
+    })
     .await
+    .map_err(|_| "the copy did not finish".to_owned())
+    .and_then(|copied| copied);
+    running.settle(copied.is_ok()).await?;
+    copied
 }
 
 /// Countdown (shared-library file 1421, 2026-11-28): an SDR H.264 title is the one that
@@ -268,7 +370,8 @@ async fn generated_hdr10plus_timing_refusal_reaches_the_rehearsal() {
         mtime: file.mtime,
         version: HDR10PLUS_GENERATION_VERSION.into(),
         digest: "03".repeat(32),
-        // Deliberately differs from the Matroska packet clock.
+        // A seventh of a second is no whole number of the copied track's
+        // 1/16000 ticks, so no picture's time can be read in it.
         time_base: (1, 7),
         shots: vec![GeneratedShot {
             first_pts: 0,
@@ -287,6 +390,137 @@ async fn generated_hdr10plus_timing_refusal_reaches_the_rehearsal() {
     .await
     .expect_err("the copied pair proved the timing cannot be used");
     assert_eq!(refusal, "copy_hdr10plus_untimed:hdr10plus_scan_time_base");
+}
+
+/// A Matroska title's scan counts the source's 1/1000 while its packet clock
+/// is written in the MP4 track's 1/16000: every such film with a usable scan
+/// was refused as `hdr10plus_scan_time_base` (2026-12-22). Its copy starts,
+/// and each published picture carries the message of the shot its own source
+/// time falls in, from the title's start and from a resume. The resume lands
+/// on an open-GOP keyframe, whose leading pictures FFmpeg gives equal decode
+/// times that the MP4 muxer then raises off the millisecond.
+#[tokio::test]
+async fn a_matroska_copy_carries_each_pictures_generated_hdr10plus() {
+    use plurx_core::fmp4::{self, FragmentReader, Unit};
+    use plurx_core::store::hdr10plus_generated::Hdr10PlusGeneration;
+    use plurx_core::testfixtures;
+    use plurx_core::transcode::hdr10plus_scan::{GeneratedShot, HDR10PLUS_GENERATION_VERSION};
+
+    testfixtures::require_ffmpeg();
+    let fixture = crate::test_tempdir().expect("fixture directory");
+    let path = fixture.path().join("generated.mkv");
+    encode(
+        &path,
+        12,
+        &[
+            "-c:v",
+            "libx265",
+            "-preset",
+            "ultrafast",
+            "-x265-params",
+            "keyint=48:min-keyint=48:open-gop=1:bframes=4:b-adapt=0:b-pyramid=1:scenecut=0:pools=1:frame-threads=1:log-level=none",
+        ],
+    );
+    let probe = String::from_utf8(testfixtures::run(
+        std::process::Command::new(testfixtures::ffprobe())
+            .args(["-v", "error", "-of", "json", "-show_streams"])
+            .args(["-select_streams", "v:0", "-show_entries", "packet=pts"])
+            .arg(&path),
+    ))
+    .expect("probe text");
+    let document: serde_json::Value = serde_json::from_str(&probe).expect("probe");
+    assert_eq!(document["streams"][0]["time_base"], "1/1000");
+    // Every picture's source time, in the order the copy carries them.
+    let pictures: Vec<i64> = document["packets"]
+        .as_array()
+        .expect("packets")
+        .iter()
+        .map(|packet| packet["pts"].as_i64().expect("pts"))
+        .collect();
+    let mut shown = pictures.clone();
+    shown.sort_unstable();
+    // As the scan writes them: shots tile the title and each begins exactly
+    // on a picture's time, here on every keyframe and halfway between two.
+    let shots: Vec<GeneratedShot> = (0..shown.len())
+        .step_by(24)
+        .map(|first| GeneratedShot {
+            first_pts: shown[first],
+            end_pts: shown.get(first + 24).copied().unwrap_or(i64::MAX),
+            payload: testfixtures::st2094_40(first as u32 + 1),
+        })
+        .collect();
+    let file = media_file(path, "hevc", "Main", 12_000);
+    let video = CopyVideoOptions::from_probe(&file, Some(&probe), false, false)
+        .with_hdr10plus_generated(Some([3; 32]));
+    assert_eq!(video.packet_clock_timescale(), Some(16_000));
+    let generation = Arc::new(Hdr10PlusGeneration::succeeded(
+        file.id,
+        file.size,
+        file.mtime,
+        HDR10PLUS_GENERATION_VERSION,
+        (1, 1000),
+        shots,
+    ));
+    let mut raised = 0;
+    for start_seconds in [0.0, 5.0] {
+        rehearse(
+            &file,
+            video,
+            start_seconds,
+            3_000,
+            Some(Arc::clone(&generation)),
+        )
+        .await
+        .expect("the start reaches its window");
+        let published = publish(&file, video, start_seconds, Arc::clone(&generation))
+            .await
+            .expect("the copy completes");
+        let mut reader = FragmentReader::new();
+        reader.push(&published);
+        let (mut init, mut messages) = (None, Vec::new());
+        while let Some(unit) = reader.next_unit().expect("published media parses") {
+            match unit {
+                Unit::Init(value) => init = Some(value),
+                Unit::Fragment(fragment) => {
+                    let video = init.as_ref().and_then(|init| init.video()).expect("video");
+                    // The copy ends in an audio-only fragment.
+                    let Some(track) = fragment.track(video.id) else {
+                        continue;
+                    };
+                    let mut decode = track.base_decode_time;
+                    for (sample, bytes) in fragment.samples_with_bytes(video.id) {
+                        let message = fmp4::sample_st2094_40(
+                            bytes.expect("sample bytes"),
+                            video.nal_length_size,
+                        )
+                        .expect("sample parses")
+                        .expect("every picture carries a message");
+                        messages.push(message);
+                        raised += usize::from((decode as i64 + sample.cto) % 16 != 0);
+                        decode += u64::from(sample.duration);
+                    }
+                }
+                Unit::Trailer => {}
+            }
+        }
+        // The copy ran to the title's end, so its pictures are the last ones.
+        let landed = pictures.len() - messages.len();
+        assert_eq!(landed == 0, start_seconds == 0.0, "landed at {landed}");
+        for (pts, message) in pictures[landed..].iter().zip(&messages) {
+            let shot = generation
+                .shots
+                .iter()
+                .position(|shot| (shot.first_pts..shot.end_pts).contains(pts))
+                .expect("shots tile the title");
+            assert_eq!(
+                message, &generation.shots[shot].payload,
+                "from {start_seconds} s, the picture at {pts} ms is in shot {shot}"
+            );
+        }
+        let carried: std::collections::BTreeSet<_> = messages.iter().collect();
+        assert!(carried.len() > 4, "the copy crosses several cuts");
+    }
+    assert!(raised > 0, "a raised presentation time was exercised");
 }
 
 /// The same title asked for more than it holds: a short title's start is
@@ -373,6 +607,7 @@ fn varying_title(parts: &[&str]) -> (tempfile::TempDir, MediaFile, CopyVideoOpti
         samples: 7,
         differing: 6,
         index_attempts: 0,
+        reader: 0,
     };
     let probe = format!(
         r#"{{"{}":{}}}"#,

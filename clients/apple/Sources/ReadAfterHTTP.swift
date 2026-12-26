@@ -13,13 +13,18 @@ final class ReadAfterHTTP: @unchecked Sendable {
     private let authorization: () -> Authorization
     private let receipts: ReadAfterReceipt
     private let recordPeers: ([String], Authorization) -> Void
+    /// Set only for the app's shared transport: follow a session that moved to
+    /// another node, and find the next node for a read that could not connect.
+    private let relocate: ((URL, Authorization) -> URL?)?
     private static let authorizationKey = "tv.plurx.read-after.authorization"
 
     init(authorization: @escaping () -> Authorization, receipts: ReadAfterReceipt = ReadAfterReceipt(),
-         recordPeers: @escaping ([String], Authorization) -> Void = { _, _ in }) {
+         recordPeers: @escaping ([String], Authorization) -> Void = { _, _ in },
+         relocate: ((URL, Authorization) -> URL?)? = nil) {
         self.authorization = authorization
         self.receipts = receipts
         self.recordPeers = recordPeers
+        self.relocate = relocate
     }
 
     /// Local request metadata, never a header. Bind at the same instant as
@@ -39,7 +44,8 @@ final class ReadAfterHTTP: @unchecked Sendable {
 
     /// Custom bounded-body delegates use the same transaction without giving
     /// up their body ceilings, cancellation or redirect policy.
-    func prepare(for original: URLRequest) -> Exchange {
+    func prepare(for requested: URLRequest) -> Exchange {
+        let original = relocated(requested)
         let captured = URLProtocol.property(forKey: Self.authorizationKey, in: original) as? Authorization
         var request = original
         // Only this adapter's current, proven floor may leave the client.
@@ -88,7 +94,77 @@ final class ReadAfterHTTP: @unchecked Sendable {
         }
     }
 
+    /// The request as this session's current node should receive it.
+    private func relocated(_ request: URLRequest) -> URLRequest {
+        guard let relocate, let captured = Self.boundAuthorization(of: request),
+              let url = request.url, let target = relocate(url, captured) else { return request }
+        return rebound(request, to: target)
+    }
+
+    private func rebound(_ request: URLRequest, to url: URL) -> URLRequest {
+        var moved = request
+        moved.url = url
+        Self.bind(authorization(), to: &moved)
+        return moved
+    }
+
+    /// The account a request was authorized for, when it really carries it.
+    private static func boundAuthorization(of request: URLRequest) -> Authorization? {
+        guard let captured = URLProtocol.property(forKey: authorizationKey, in: request) as? Authorization,
+              let token = captured.token, !token.isEmpty,
+              request.value(forHTTPHeaderField: "Authorization") == "Bearer \(token)" else { return nil }
+        return captured
+    }
+
+    /// A GET or HEAD that could not reach its node is retried at the next
+    /// verified one, each node at most once. A mutation is never replayed: the
+    /// node may have applied it before the connection died. For a short while
+    /// after no node answered, a read fails as soon as its own node has failed
+    /// a quick probe.
     func data(for original: URLRequest, using session: URLSession, refuseRedirects: Bool = false) async throws -> (Data, URLResponse) {
+        var request = relocated(original)
+        var tried = Set<String>()
+        var firstFailure: Error?
+        request = try await afterFruitlessWalk(request)
+        while true {
+            do {
+                let result = try await exchangeOnce(request, using: session, refuseRedirects: refuseRedirects)
+                if relocate != nil, Self.boundAuthorization(of: request) != nil { Session.shared.forgetFruitlessWalk() }
+                return result
+            } catch {
+                guard Self.isNodeFailure(error) else { throw error }
+                let failure = firstFailure ?? error
+                firstFailure = failure
+                guard relocate != nil, Self.isRead(request),
+                      let captured = Self.boundAuthorization(of: request), let url = request.url,
+                      let failed = Session.origin(of: url),
+                      let next = await ClusterFailover.successor(after: failed, generation: captured.generation, tried: &tried),
+                      authorization().generation == captured.generation, !Task.isCancelled,
+                      let target = Session.rebase(url, onto: next) else { throw failure }
+                request = rebound(request, to: target)
+            }
+        }
+    }
+
+    /// For a short while after no node answered, a read first asks its own
+    /// node whether it is back. Kept out of `data(for:)`: with this inline,
+    /// the Swift 6.4 optimizer crashes on that function in Release builds.
+    private func afterFruitlessWalk(_ request: URLRequest) async throws -> URLRequest {
+        guard relocate != nil, Self.isRead(request), let captured = Self.boundAuthorization(of: request),
+              let origin = request.url.flatMap(Session.origin(of:)),
+              Session.shared.walkWasFruitless(from: origin, generation: captured.generation) else { return request }
+        guard await ClusterFailover.worthAsking(origin, generation: captured.generation) else {
+            try Task.checkCancellation()
+            throw URLError(.cannotConnectToHost)
+        }
+        return relocated(request)
+    }
+
+    private static func isRead(_ request: URLRequest) -> Bool {
+        ["GET", "HEAD"].contains(request.httpMethod?.uppercased() ?? "GET")
+    }
+
+    private func exchangeOnce(_ original: URLRequest, using session: URLSession, refuseRedirects: Bool) async throws -> (Data, URLResponse) {
         let exchange = prepare(for: original)
         let redirect = ReadAfterRedirect(refuse: refuseRedirects)
         let result: (Data, URLResponse)

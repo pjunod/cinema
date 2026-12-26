@@ -71,6 +71,18 @@ test("a Library channel play keeps a page stage that Smaller returns to",async()
     assert.match(s.now,/Beyond the horizon/,"the stage says what is playing");
     assert.equal(s.larger,"Larger","the size control is offered");
 
+    // Only the picture wakes its controls; the rest of the page is the page's.
+    const idle=()=>page.evaluate(()=>document.getElementById("player").classList.contains("idle"));
+    const over=async selector=>{const b=await page.locator(selector).boundingBox();await page.mouse.move(b.x+b.width/2,b.y+b.height/2,{steps:3});};
+    await over("#lc-stage-now");
+    await page.evaluate(()=>document.getElementById("player").classList.add("idle"));
+    await page.mouse.move(1430,990,{steps:3});
+    await over("#lc-stage-now");
+    await page.mouse.down();await page.mouse.up();
+    assert.equal(await idle(),true,"the pointer beside the picture leaves the controls hidden");
+    await over("#player");
+    assert.equal(await idle(),false,"the pointer over the picture shows them");
+
     await page.click("#pblarger");
     s=await state();
     assert.deepEqual([s.size,s.wide,s.larger,s.open],["wide",true,"Smaller",true],"Larger widens the stage");

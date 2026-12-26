@@ -65,7 +65,7 @@ struct AuthImage: View {
             return
         }
         #endif
-        let key = AuthImageCache.key(origin: Session.shared.credentials.origin, path: path,
+        let key = AuthImageCache.key(origin: Session.shared.identityOrigin, path: path,
                                      maxPixelSize: maxPixelSize)
         // Read memory and disk before touching the network. An expired disk
         // entry is still painted first, then refreshed in place below: launch
@@ -225,7 +225,7 @@ final class AuthImageCache: @unchecked Sendable {
     /// be decoded appropriately for both a grid card and a full-screen hero.
     func localImage(path: String, maxPixelSize: CGFloat, key: String) async -> AuthImageCacheHit? {
         if let hit = memoryHit(key) { return hit }
-        let source = Self.sourceKey(origin: Session.shared.credentials.origin, path: path)
+        let source = Self.sourceKey(origin: Session.shared.identityOrigin, path: path)
         guard let entry = await diskCache.entry(for: source) else { return nil }
         guard let decoded = Self.downsample(entry.data, maxPixelSize: maxPixelSize) else {
             await diskCache.remove(source)
@@ -256,16 +256,18 @@ final class AuthImageCache: @unchecked Sendable {
     /// poster stayed a placeholder for the life of the process — `.task(id:)`
     /// only re-runs when the path changes, and the path never does.
     func refreshImage(path: String, maxPixelSize: CGFloat, key: String) async -> UIImage? {
-        guard let url = Session.shared.url(path) else { return nil }
-        var authorizedRequest = URLRequest(url: url)
-        Session.shared.authorize(&authorizedRequest)
-        let request = authorizedRequest
-        let source = Self.sourceKey(origin: Session.shared.credentials.origin, path: path)
+        guard Session.shared.url(path) != nil else { return nil }
+        let source = Self.sourceKey(origin: Session.shared.identityOrigin, path: path)
         let diskGeneration = await diskCache.currentGeneration()
         let session = session
         let downloaded = await downloads.download(source) {
             for _ in 0..<2 {
                 if Task.isCancelled { return .transientFailure }
+                // Built per attempt: the session may have moved to another
+                // node since the first one failed.
+                guard let url = Session.shared.url(path) else { return .transientFailure }
+                var request = URLRequest(url: url)
+                Session.shared.authorize(&request)
                 let result: (Data, URLResponse)
                 do {
                     result = try await session.data(for: request)
