@@ -170,9 +170,30 @@ job is blocked as `holder_unreachable`, naming that holder. It is tried again
 after 5 seconds, then 30 seconds, then 2 minutes, then every 10 minutes for
 as long as the holder stays a member and cannot be asked: the step is the
 number of hand-backs in a row for this reason, read from the job's attempts.
-Holders that all answered without the bytes, a holder that has left the
-cluster, a missing manifest and bad output are still charged as
-`artwork_unavailable`.
+A holder that refuses the request for a reason of its own (any status but
+not found: authentication, capacity, an error) has said nothing about the
+artwork, and counts as one that gave no answer.
+
+Only *not found* is a holder's answer that it does not have the artwork.
+Holders that all answered so, or that have left the cluster, are charged as
+`artwork_unavailable`, and so is copied output that is not valid artwork. A
+store read or write that failed is charged as `store_unavailable`, and an
+artwork cache that could not be written or read back as `cache_unavailable`.
+A hydration that asked no holder, because a transfer permit, the request's
+signature, the peer directory or the cluster roster was not to be had on
+this node, is handed back uncharged as `artwork_copy_deferred` with the same
+steps.
+
+A holder that answers *not found* for artwork its own location row
+advertises asks for that row's verification at once (`artifact_verify`, at
+most once an hour for one generation of the row), as does a node whose own
+row a hydration found false. Verification reads the bytes again; when they
+are not the row's it retires the row and plans the repair: a copy from
+another holder, else a rebuild by the original derivative. Hot copies are
+made only for artwork a row advertises, so once the row is retired the
+hydration is not made again. A hydration left with no other node that
+advertises the artwork has nothing to copy: it is stopped with
+`artwork_not_held` (the job ends cancelled), not failed.
 
 A job whose payload names the node it runs on (its own copy of the media:
 artifact verification and hydration, output and audio preparation, subtitle
@@ -189,6 +210,27 @@ stopped with `worker_changed` (the job ends cancelled, and its row says the
 server restarted). The restarted worker's self-install pass makes its own
 operations again for the new boot. An Install or Verify an administrator
 asked for is not made again by itself; it is run again from Settings.
+
+A failed text model operation is settled with its cause, and the node log
+has the underlying error once, with the job id. A download that failed
+(`model_download_failed`), a model store that was held by another installer
+or could not be used (`model_store_unavailable`) and a store read or write
+that failed (`store_unavailable`) may pass on another attempt: each is
+charged and tried again after 5 seconds, 30 seconds, 2 minutes, then every
+10 minutes, until the job's attempt limit fails it. A bundle that does not
+match its catalog size or checksum (`model_verification_failed`), an engine
+that is missing or not qualified (`engine_unavailable`) or that stopped with
+an error (`text_engine_failed`), a full disk (`insufficient_disk`) and a
+failed self-test fail at once. A cause of no known family is still
+`text_translation_failed`.
+
+A newer operation for the same node and model is the later run of a failed
+model operation (`subtitle_text_model_operation` and
+`subtitle_model_operation`), whatever its key: the self-install pass keys
+each operation by the worker boot and its count of failures. While the newer
+one is queued or running the failure is shown as being retried; once it
+succeeds the failure leaves Needs attention; if it fails, it is the one
+failure that is counted.
 
 ### A title scan handed back as a continuation
 
