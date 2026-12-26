@@ -1275,7 +1275,8 @@ pub fn analysis_backoff_ms(identity: &str, attempt: i64, base_ms: i64, max_ms: i
 /// The disposition of one canonical history or summary row, over its `state`,
 /// `request_error_code`, `job_error_code` and `dead` columns. `dead` is 1 for
 /// a terminal request that [`analysis_failure_actionable_sql`] rules out: like
-/// a superseded one, nothing is left to do about it.
+/// a superseded one, nothing is left to do about it. A build that ended with
+/// a verdict about the file is settled whether or not a request names it.
 fn analysis_disposition_sql() -> String {
     let code = "COALESCE(NULLIF(job_error_code, ''), request_error_code)";
     format!(
@@ -1284,7 +1285,8 @@ fn analysis_disposition_sql() -> String {
            WHEN state IN ('queued', 'running', 'submitted') THEN 'working'
            WHEN state = 'ready' THEN 'ready'
            WHEN {code} = 'unsupported' THEN 'unsupported'
-           WHEN dead = 1 OR {code} IN ({SUPERSEDED_ANALYSIS_CODES_SQL}) THEN 'expected'
+           WHEN dead = 1 OR {code} IN ({SUPERSEDED_ANALYSIS_CODES_SQL})
+             OR {code} IN ({FILE_VERDICT_ANALYSIS_CODES_SQL}) THEN 'expected'
            ELSE 'attention'
          END"
     )
@@ -2336,6 +2338,68 @@ fn fragment_request_unclaimable_sql(row: &str, engine_gone: &str) -> String {
     )
 }
 
+/// The evidence that the engine a request names is retired, over the
+/// `analysis_requests` row aliased `row`: its own target reports, fresh, a
+/// different digest, and no reporting node runs the one it names. `live` is
+/// the JSON object of node id to digest, NULL when the inventory is unknown;
+/// then, and for a target that reports nothing, there is no evidence.
+fn analysis_engine_retired_sql(row: &str, live: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM json_each({live}) reported \
+          WHERE reported.key = {row}.target_node_id \
+            AND reported.value <> {row}.pipeline_version) \
+          AND NOT EXISTS (SELECT 1 FROM json_each({live}) runner \
+            WHERE runner.value = {row}.pipeline_version)"
+    )
+}
+
+/// A fragment-index request, over the `analysis_requests` row aliased `row`,
+/// that no worker will ever claim as it stands: its engine is retired
+/// ([`analysis_engine_retired_sql`]) or its target is fenced as removed. The
+/// rule a failed request is judged by ([`analysis_failure_actionable_sql`])
+/// and the rule that keeps such a request, while it is still queued, from
+/// standing for a retry of an earlier failure.
+pub(crate) fn analysis_request_unclaimable_sql(row: &str, live: &str) -> String {
+    fragment_request_unclaimable_sql(row, &analysis_engine_retired_sql(row, live))
+}
+
+/// The engine an administrator's retry of the request aliased `row` names: the
+/// digest the request's own target reports now, as a request that node files
+/// for itself would carry. A target that reports nothing is no evidence of
+/// anything, so the retry of its request names what the request named and
+/// waits for it, as the request did. Only a fragment-index build names an
+/// engine digest; every other pipeline version is kept.
+pub(crate) fn analysis_retry_pipeline_sql(row: &str, live: &str) -> String {
+    let coordinator = super::analysis_coordination::PIPELINE_PREFIX;
+    format!(
+        "CASE WHEN {row}.component = 'fragment_index' \
+            AND {row}.pipeline_version NOT GLOB '{coordinator}*' \
+          THEN COALESCE((SELECT reported.value FROM json_each({live}) reported \
+            WHERE reported.key = {row}.target_node_id LIMIT 1), {row}.pipeline_version) \
+          ELSE {row}.pipeline_version END"
+    )
+}
+
+/// The administrator retry's settlement of a failed fragment-index request
+/// whose engine is retired ([`analysis_engine_retired_sql`]): nothing can run
+/// it again, so it ends `pipeline_superseded`, the code every rule already
+/// reads as replaced by newer demand. Binds the clock, the request id and
+/// the live engines by node as `$1`, `$2`, `$3`, as
+/// [`release_terminal_coordinator_sql`] does.
+pub(crate) fn settle_retired_engine_request_sql() -> String {
+    let coordinator = super::analysis_coordination::PIPELINE_PREFIX;
+    let retired = analysis_engine_retired_sql("analysis_requests", "$3");
+    format!(
+        "UPDATE analysis_requests \
+            SET last_error_code = 'pipeline_superseded', updated_at_ms = $1 \
+          WHERE request_id = $2 AND state = 'failed' \
+            AND component = 'fragment_index' \
+            AND pipeline_version NOT GLOB '{coordinator}*' \
+            AND COALESCE(last_error_code, '') NOT IN ({SUPERSEDED_ANALYSIS_CODES_SQL}) \
+            AND {retired}"
+    )
+}
+
 /// Terminal codes that say newer demand replaced the request, so running it
 /// again can only end the same way.
 const SUPERSEDED_ANALYSIS_CODES_SQL: &str =
@@ -2343,15 +2407,17 @@ const SUPERSEDED_ANALYSIS_CODES_SQL: &str =
 
 /// Terminal codes that are a verdict about the file itself: the work ran and
 /// this revision of the source cannot be done (the indexer's
-/// `IndexRefusal::Unsupported`). Running the request again gives the same
-/// answer; a changed file is another source revision and is requested anew.
-/// The history shows these as their own `unsupported` disposition.
+/// `IndexRefusal::Unsupported`, or a video that ends before its own declared
+/// duration on a clean exit and vouched reads, `index_video_shortfall`).
+/// Running the request again gives the same answer; a changed file is
+/// another source revision and is requested anew. The history shows
+/// `unsupported` as its own disposition and a shortfall as `expected`.
 ///
 /// Only an index build's request carries that verdict. A copy coordinator
 /// (its pipeline version is not an engine digest) reads no file and no step
 /// of it ends this way, so the code on one is not a verdict and does not
 /// retire it: [`analysis_file_verdict_sql`].
-const FILE_VERDICT_ANALYSIS_CODES_SQL: &str = "'unsupported'";
+const FILE_VERDICT_ANALYSIS_CODES_SQL: &str = "'unsupported', 'index_video_shortfall'";
 
 /// A terminal request, over the `analysis_requests` row aliased `row`, whose
 /// last error is a verdict about the file: the code on anything but a copy
@@ -2384,16 +2450,7 @@ fn analysis_file_verdict_sql(row: &str) -> String {
 /// expression) for the JSON object of node id to digest
 /// ([`super::live_engine_targets_param`]), NULL when the inventory is unknown.
 pub(crate) fn analysis_failure_actionable_sql(row: &str, live: &str) -> String {
-    let unclaimable = fragment_request_unclaimable_sql(
-        row,
-        &format!(
-            "EXISTS (SELECT 1 FROM json_each({live}) reported \
-              WHERE reported.key = {row}.target_node_id \
-                AND reported.value <> {row}.pipeline_version) \
-              AND NOT EXISTS (SELECT 1 FROM json_each({live}) runner \
-                WHERE runner.value = {row}.pipeline_version)"
-        ),
-    );
+    let unclaimable = analysis_request_unclaimable_sql(row, live);
     let settled = copy_coordinator_settled_sql(row);
     let verdict = analysis_file_verdict_sql(row);
     format!(
@@ -3204,6 +3261,17 @@ pub trait ClusterFragmentIndexStore: Send + Sync + 'static {
     /// the deterministic terminal identity remains as a discovery tombstone.
     /// `None`, creating nothing, for a request that could only fail the same
     /// way again ([`analysis_failure_actionable_sql`]).
+    ///
+    /// The successor is derived for its target as that node's own request
+    /// would be, not copied: a fragment-index build names the engine digest
+    /// the target reports now ([`analysis_retry_pipeline_sql`]), so its
+    /// target can claim it. A failed build request whose engine is retired
+    /// (its target reports another digest and no node runs the one it names)
+    /// gets no successor and is settled instead
+    /// ([`settle_retired_engine_request_sql`]): the request itself is
+    /// returned, still `failed`, now `pipeline_superseded`. An unknown
+    /// inventory (`live_engines` `None`) and a target that reports nothing
+    /// judge nothing: the successor then names what the request named.
     ///
     /// A copy coordinator is not copied: no claim accepts a coordinator
     /// without its role. Its generation is released instead

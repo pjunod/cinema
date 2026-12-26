@@ -17,11 +17,18 @@ function activityKindLabel(kind){return ({library_scan:"library scan",metadata_r
 // A targeted library request shares the library_scan kind; the row says which it is.
 function activityJobKindLabel(j){return j&&j.targeted&&j.kind==="library_scan"?"targeted scan":activityKindLabel(j&&j.kind);}
 function activityCauseTitle(code){return analysisErrorInfo(code).title;}
+// Failures of a cause whose newest later run is queued or running (the
+// overview's `retrying`): they are being retried, which is not the same as
+// having no retry to offer. A cause made only of them is work in progress.
+function activityCauseRetrying(c){return Math.max(0,Math.min(Number(c&&c.count)||0,Number(c&&c.retrying)||0));}
+function activityCauseInProgress(c){const n=Number(c&&c.count)||0;return n>0&&activityCauseRetrying(c)>=n;}
+function activityCauseTone(c,tone){return activityCauseInProgress(c)?"acc":tone;}
 function activityCauseWhere(c){
   const nodes=(c.nodes||[]).map(activityNodeName).filter(Boolean);
-  const info=analysisErrorInfo(c.code);
-  if(!activityClustered())return info.next;
-  return `${nodes.length===1?`All on ${nodes[0]}. `:nodes.length?`On ${nodes.join(", ")}. `:""}${info.next}`;
+  const info=analysisErrorInfo(c.code),retrying=activityCauseRetrying(c);
+  const where=activityClustered()?(nodes.length===1?`All on ${nodes[0]}. `:nodes.length?`On ${nodes.join(", ")}. `:""):"";
+  if(activityCauseInProgress(c))return `${where}${retrying===1?"It failed and is":"They failed and are"} being retried now; this goes when the retry ends.`;
+  return `${where}${retrying?`${actNum(retrying)} being retried. `:""}${info.next}`;
 }
 function activityPaceText(g){
   if(!g)return "";
@@ -278,8 +285,8 @@ function activityCausesHtml(group,o){
   if(!causes.length)return "";
   const total=causes.reduce((n,c)=>n+c.count,0);
   return actLane("lane:causes","Failed, by cause",`${actPlural(total,"job")} · grouped across the whole queue, not just this page${activityDraining(group)?" · retries are declined while draining":""}`,causes.map(c=>{
-    const info=analysisErrorInfo(c.code),tone=info.tone==="bad"?"bad":info.tone==="warn"?"warn":"",n=activityCauseRetryCount(c),other=n>0&&!activityDraining(c.group)&&activityClustered()&&Object.keys(activityNames()).length>1;
-    return `<div class="act-cause" data-key="cause:${esc(c.code)}"><span class="act-dot ${tone}"></span><div class="b"><b>${esc(info.title)} · ${esc(actPlural(c.count,"job"))}</b><span>${esc(activityCauseWhere(c))}</span></div>${activityCauseShowButton(c,"Show",`cause-requests:${c.group}:${c.code}`)}${activityCauseRetryButton(c)}${other?`<button onclick='activityChooseNode(${esc(JSON.stringify((c.nodes||[])[0]||""))},node=>activityRetryCause(${esc(JSON.stringify(c.group))},${esc(JSON.stringify(c.code))},node))'>Retry on another node</button>`:""}</div>${activityCauseRequestOnly(c)&&activityIsOpen(`cause-requests:${c.group}:${c.code}`)?`<div data-key="cause-requests:${esc(c.code)}:det">${activityCauseRequestsHtml(c)}</div>`:""}`;
+    const info=analysisErrorInfo(c.code),tone=activityCauseTone(c,info.tone==="bad"?"bad":info.tone==="warn"?"warn":""),n=activityCauseRetryCount(c),other=n>0&&!activityDraining(c.group)&&activityClustered()&&Object.keys(activityNames()).length>1;
+    return `<div class="act-cause" data-key="cause:${esc(c.code)}"><span class="act-dot ${tone}"></span><div class="b"><b>${esc(info.title)} · ${esc(actPlural(c.count,"job"))}${activityCauseInProgress(c)?" · being retried":""}</b><span>${esc(activityCauseWhere(c))}</span></div>${activityCauseShowButton(c,"Show",`cause-requests:${c.group}:${c.code}`)}${activityCauseRetryButton(c)}${other?`<button onclick='activityChooseNode(${esc(JSON.stringify((c.nodes||[])[0]||""))},node=>activityRetryCause(${esc(JSON.stringify(c.group))},${esc(JSON.stringify(c.code))},node))'>Retry on another node</button>`:""}</div>${activityCauseRequestOnly(c)&&activityIsOpen(`cause-requests:${c.group}:${c.code}`)?`<div data-key="cause-requests:${esc(c.code)}:det">${activityCauseRequestsHtml(c)}</div>`:""}`;
   }).join(""),"","attn");
 }
 // How many failures of a cause "Retry all" would act on now: retryable kinds

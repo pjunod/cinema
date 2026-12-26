@@ -9998,8 +9998,13 @@ async fn retry_cause_retries_failed_analysis_builds_once() {
     let (_, overview) = call(&app, get("/api/v1/cluster/jobs/overview", Some(&admin))).await;
     let cause = overview_cause(&overview, "analysis", "worker_failed").expect("cause");
     assert_eq!(
-        (&cause["count"], &cause["retry_count"], &cause["retryable"]),
-        (&json!(1), &json!(0), &json!(false)),
+        (
+            &cause["count"],
+            &cause["retry_count"],
+            &cause["retrying"],
+            &cause["retryable"]
+        ),
+        (&json!(1), &json!(0), &json!(1), &json!(false)),
         "being retried: {cause}"
     );
 
@@ -10097,6 +10102,7 @@ async fn retry_cause_reopens_request_only_analysis_failures() {
         (&json!(1), &json!(1), &json!(1), &json!("skip_markers")),
         "{cause}"
     );
+    assert_eq!(cause["retrying"], 0, "{cause}");
     let retry_cause = || {
         post(
             "/api/v1/cluster/jobs/retry-cause",
@@ -10109,7 +10115,11 @@ async fn retry_cause_reopens_request_only_analysis_failures() {
     assert_eq!(body["retried"], 1, "{body}");
     let (_, overview) = call(&app, get("/api/v1/cluster/jobs/overview", Some(&admin))).await;
     let cause = overview_cause(&overview, "analysis", "source_unavailable").expect("cause");
-    assert_eq!(cause["retry_count"], 0, "{cause}");
+    assert_eq!(
+        (&cause["count"], &cause["retry_count"], &cause["retrying"]),
+        (&json!(1), &json!(0), &json!(1)),
+        "its retry is in flight: {cause}"
+    );
     let (status, body) = call(&app, retry_cause()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["retried"], 0, "a second call acts on none: {body}");
@@ -10555,6 +10565,18 @@ async fn retry_acts_on_the_failures_of_a_node_that_does_not_report() {
         .await;
         assert_eq!(status, expected, "{id}: {body}");
     }
+    // The refused one named an engine no node runs: it is settled, durably,
+    // as superseded, and nothing was queued for it.
+    let settled = state
+        .store
+        .analysis_request("retired-one")
+        .await
+        .expect("request")
+        .expect("row");
+    assert_eq!(
+        (settled.state.as_str(), settled.last_error_code.as_str()),
+        ("failed", "pipeline_superseded")
+    );
     let (status, body) = call(
         &app,
         post(
@@ -10566,8 +10588,8 @@ async fn retry_acts_on_the_failures_of_a_node_that_does_not_report() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
-        (&body["retried"], &body["skipped"]),
-        (&json!(1), &json!(0)),
+        (&body["retried"], &body["superseded"], &body["skipped"]),
+        (&json!(1), &json!(0), &json!(0)),
         "{body}"
     );
     // By the work they repeat, not their target: the queue pass a retry kicks
@@ -10672,6 +10694,14 @@ async fn retry_cause_never_recreates_a_dead_analysis_failure() {
 /// queue nothing, and its row stays in the failed history marked settled.
 #[tokio::test]
 async fn a_file_verdict_is_settled_and_never_retried() {
+    // The indexer's refusal of the content, and a video that ends before its
+    // own declared duration on a clean exit.
+    for code in ["unsupported", "index_video_shortfall"] {
+        file_verdict_is_settled_and_never_retried(code).await;
+    }
+}
+
+async fn file_verdict_is_settled_and_never_retried(code: &str) {
     let (app, state) = test_state();
     let admin = setup_admin(&app).await;
     let seeded = seed_content(&state).await;
@@ -10691,26 +10721,20 @@ async fn a_file_verdict_is_settled_and_never_retried() {
     .await
     .expect("identities");
     let digest = crate::fragment_index_cluster::pipeline_digest(&file, &engine, identities[0].0);
-    let verdict = failed_fragment_build_coded(
-        &state,
-        &file,
-        digest,
-        "internal:activity-test",
-        None,
-        "unsupported",
-    )
-    .await;
+    let verdict =
+        failed_fragment_build_coded(&state, &file, digest, "internal:activity-test", None, code)
+            .await;
 
     let (status, overview) = call(&app, get("/api/v1/cluster/jobs/overview", Some(&admin))).await;
     assert_eq!(status, StatusCode::OK, "{overview}");
-    assert_eq!(overview["causes"], json!([]), "{overview}");
+    assert_eq!(overview["causes"], json!([]), "{code}: {overview}");
 
     let (status, body) = call(
         &app,
         post(
             "/api/v1/cluster/jobs/retry-cause",
             Some(&admin),
-            json!({"group": "analysis", "code": "unsupported"}),
+            json!({"group": "analysis", "code": code}),
         ),
     )
     .await;
@@ -10746,7 +10770,7 @@ async fn a_file_verdict_is_settled_and_never_retried() {
     assert_eq!(row["id"], verdict.as_str(), "{list}");
     assert_eq!(
         (&row["settled"], &row["retry_supported"], &row["error_code"]),
-        (&json!(true), &json!(false), &json!("unsupported")),
+        (&json!(true), &json!(false), &json!(code)),
         "{row}"
     );
 }
