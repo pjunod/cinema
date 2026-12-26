@@ -1,0 +1,9 @@
+# A theme change left tab bars, pickers, progress bars and icons already on
+# screen in the old theme's colours: nothing told them to draw again.
+[[fixes]]
+id = "apple.theme-change-repaints-what-is-drawn"
+commits = ["cb215cc1eed214d272e17b6de25276e14b4272cb"]
+source = "clients/apple/Sources/Theme.swift"
+source_anchor = "static let affectsColorAppearance = true"
+test = "clients/apple/Tests/MarqueeTests.swift"
+test_anchor = "func testAShapeAlreadyDrawnIsDrawnAgainForANewTheme() throws {"
