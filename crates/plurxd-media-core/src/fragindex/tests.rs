@@ -479,6 +479,15 @@ fn dvh1_completeness_revision_retries_only_affected_copy_indexes() {
             affected,
             "{format} preserve={preserve} retain={retain}"
         );
+        // Refusals cached before header-only sources were repaired must retry.
+        old_recipe.insert(
+            old_recipe.len() - 2,
+            "--plurx-dvh1-completeness=1".to_owned(),
+        );
+        assert_ne!(
+            identity_for(&file, video).argv_fingerprint,
+            plurx_core::segplan::argv_fingerprint(&old_recipe)
+        );
     }
 }
 

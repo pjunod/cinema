@@ -1948,10 +1948,11 @@ fn identity_for_transform(
     if matches!(file.video_codec.as_deref(), Some("hevc" | "h265")) {
         // A failed pre-repair P5 index is a terminal persisted refusal.
         // Move only the affected recipe so it can rebuild after upgrading.
+        // 2: sources whose parameter sets are only in the header.
         if !video.retains_hevc_parameter_sets()
             && transcode::hevc_copy_tag_for_source(file, video.preserves_dolby_vision()) == "dvh1"
         {
-            recipe.push("--plurx-dvh1-completeness=1".into());
+            recipe.push("--plurx-dvh1-completeness=2".into());
         }
         recipe.push(format!(
             "--plurx-hdr10-index={}",

@@ -1,6 +1,6 @@
 # Dolby Vision Profile 5 startup — repairing the muxer's incomplete-array claim
 
-**Status:** rolling follow-up built; qualification and device acceptance pending · **Updated:** 2026-10-15
+**Status:** rolling follow-up built; qualification and device acceptance pending · **Updated:** 2026-12-26
 
 Companion to [PLAYBACK.md](../PLAYBACK.md) (the delivery path). This record
 explains the Apple TV failure for *Taylor Tomlinson: Prodigal Daughter*, the
@@ -62,12 +62,31 @@ tuple is not. Canonicalization makes ordering, repeated identical NALs and
 trailing-zero padding immaterial. This is header consistency evidence, not
 a new full-film parameter-stability proof; existing source gates still apply.
 
-A `--plurx-dvh1-completeness=1` token changes only the affected non-retaining
+A `--plurx-dvh1-completeness` token changes only the affected non-retaining
 preserved-DV recipe identity. Previously cached `Unsupported` index outcomes
 are terminal and otherwise would survive upgrading. HDR10, compatible-base
 P8, stripped and retaining recipes keep their previous identities. Old nodes
 cannot regenerate an init using an unknown proof field; existing promotion
 identity checks refuse that version skew rather than serving different bytes.
+
+## Parameter sets that are only in the header
+
+The first repair took evidence only from parameter sets repeated in the opening
+picture. A Profile 5 file that keeps VPS/SPS/PPS only in its container header
+repeats none, so it had no evidence and HLS copy still ended in the same 502.
+The HDR lab reproduced it on December 26, 2026 with FFmpeg 9.1 and the shipped
+Jellyfin 8.1.3: 0 of 3 starts played, against 3 of 3 for the same clip with the
+sets repeated in the video data. FFmpeg clears the flags for `dvh1` in both.
+
+When the opening picture defines no parameter sets, the ones in force are the
+header's, so `capture` now records those as the opening tuple. Everything after
+that is unchanged: the header must hold all three types, the rolling guard
+checks every sample before publication, and an index treats any other later
+tuple as a change. A partial or different tuple in the opening picture is still
+refused. The recipe token is now `--plurx-dvh1-completeness=2`, so cached
+refusals for these sources retry. Stored rows with an empty tuple keep their
+previous behavior, and the stored fields are the same, so an older node
+regenerates the same init from a new row.
 
 ## Review findings and their disposition
 

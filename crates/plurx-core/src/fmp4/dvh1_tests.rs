@@ -270,9 +270,13 @@ fn dvh1_completeness_survives_equivalent_descriptions_and_persisted_replay() {
     );
     let absent = PromotionInputs::from_fragment(&bare, &original);
     assert!(inputs.matches_later_parameter_sets(&absent));
+    assert_eq!(
+        absent.dvh1_parameter_sets, inputs.dvh1_parameter_sets,
+        "an opening that repeats nothing plays from the header's own sets"
+    );
     assert!(
-        !absent.matches_later_parameter_sets(&inputs),
-        "later evidence cannot bless unproved opening"
+        !legacy.matches_later_parameter_sets(&inputs),
+        "later evidence cannot bless a stored index that proved nothing"
     );
     let mut conflict = inputs.clone();
     conflict.dvh1_parameter_sets[0][2] ^= 1;
@@ -287,6 +291,60 @@ fn dvh1_completeness_survives_equivalent_descriptions_and_persisted_replay() {
         dvh1::capture(&original, &sample, 4).expect("valid DV test fixture operation"),
         inputs.dvh1_parameter_sets
     );
+}
+
+#[test]
+fn dvh1_completeness_accepts_parameter_sets_that_are_only_in_the_header() {
+    let (original, repeating) = dvh1_incomplete_fixture();
+    let video = original.video().expect("fixture video track").id;
+    let picture_only = |extra: &[&[u8]]| {
+        let mut nals = extra.to_vec();
+        nals.extend([&[0x7c, 1, 0x19][..], &[0x26, 1, 0x80][..]]);
+        fragment_with_first_video_sample(video, length_prefixed_hevc_nals(&nals))
+    };
+    let opening = picture_only(&[]);
+    let mut expected = original.bytes.clone();
+    for offset in dvh1_array_offsets(&original) {
+        expected[offset] |= 0x80;
+    }
+
+    let mut live = original.clone();
+    assert!(promote_hevc_parameter_sets(&mut live, &opening).expect("header-only repair"));
+    validate_hevc_decoder_configuration(&live).expect("publishable init");
+    assert_eq!(live.bytes, expected, "only completeness bits change");
+
+    let inputs = PromotionInputs::from_fragment(&opening, &original);
+    let restored: PromotionInputs =
+        serde_json::from_str(&serde_json::to_string(&inputs).expect("store")).expect("reload");
+    let mut planned = original.clone();
+    promote_from(&mut planned, &restored).expect("persisted replay");
+    assert_eq!(planned.bytes, live.bytes);
+
+    // Later samples may repeat the same sets or none, and nothing else.
+    for (later, accepted) in [
+        (picture_only(&[]), true),
+        (repeating, true),
+        (picture_only(&[&[0x44, 1, 0xff]]), false),
+    ] {
+        let later = PromotionInputs::from_fragment(&later, &original);
+        assert_eq!(inputs.matches_later_parameter_sets(&later), accepted);
+    }
+
+    // A partial or different opening definition is still a contradiction.
+    for definition in [&[0x44, 1, 0xc0][..], &[0x44, 1, 0xff][..]] {
+        let mut init = original.clone();
+        assert!(promote_hevc_parameter_sets(&mut init, &picture_only(&[definition])).is_err());
+        assert_eq!(init.bytes, original.bytes);
+    }
+
+    // A header that itself lacks a type has nothing to stand on.
+    let mut headless = original.clone();
+    let pps = *dvh1_array_offsets(&headless).last().expect("PPS array");
+    headless.bytes[pps] = 33;
+    let before = headless.bytes.clone();
+    let _ = promote_hevc_parameter_sets(&mut headless, &opening);
+    assert_eq!(headless.bytes, before);
+    assert!(validate_hevc_decoder_configuration(&headless).is_err());
 }
 
 #[test]

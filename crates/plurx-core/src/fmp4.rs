@@ -1933,8 +1933,10 @@ pub struct PromotionInputs {
     pub hevc_configuration: Option<crate::hevc_configuration::Proof>,
     /// HEVC VPS/SPS/PPS NAL units (types 32-34), in the order found.
     pub parameter_sets: Vec<Vec<u8>>,
-    /// Opening-sample evidence for FFmpeg's dvh1 completeness-bit omission.
-    /// Separate from missing-type promotion: later GOPs need not repeat it.
+    /// Parameter sets in force at the opening sample, for FFmpeg's dvh1
+    /// completeness-bit omission: the sample's own, or the header's when the
+    /// sample defines none. Separate from missing-type promotion: later GOPs
+    /// need not repeat it.
     /// Empty on old persisted indexes, which retain their previous behavior.
     #[serde(default)]
     pub dvh1_parameter_sets: Vec<Vec<u8>>,

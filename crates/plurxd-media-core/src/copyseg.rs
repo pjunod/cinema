@@ -3862,6 +3862,16 @@ mod tests {
     }
 
     fn replace_hvcc_array_type(bytes: &mut [u8], from: u8, to: u8) {
+        let at = hvcc_array_at(bytes, from);
+        bytes[at] = (bytes[at] & 0xc0) | to;
+    }
+
+    fn clear_hvcc_array_completeness(bytes: &mut [u8], kind: u8) {
+        let at = hvcc_array_at(bytes, kind);
+        bytes[at] &= 0x7f;
+    }
+
+    fn hvcc_array_at(bytes: &[u8], from: u8) -> usize {
         let kind_at = bytes
             .windows(4)
             .position(|window| window == b"hvcC")
@@ -3873,8 +3883,7 @@ mod tests {
             let array_kind = bytes[pos] & 0x3f;
             let count = u16::from_be_bytes([bytes[pos + 1], bytes[pos + 2]]) as usize;
             if array_kind == from {
-                bytes[pos] = (bytes[pos] & 0xc0) | to;
-                return;
+                return pos;
             }
             pos += 3;
             for _ in 0..count {
@@ -4360,6 +4369,96 @@ mod tests {
         assert!(reason.contains("complete VPS/SPS/PPS"), "{reason}");
         assert!(!dir.path().join("init.mp4").exists());
         assert!(!dir.path().join("index.m3u8").exists());
+    }
+
+    /// FFmpeg tags a preserved Profile 5 copy `dvh1` and leaves every
+    /// `array_completeness` flag clear, whatever the source's header said.
+    #[tokio::test]
+    async fn dvh1_with_parameter_sets_only_in_the_header_publishes_until_contradicted() {
+        // The fixture pipe carries its parameter sets only in hvcC.
+        let mut feed = pipe("closed-gop");
+        let tag = feed
+            .windows(4)
+            .position(|window| window == b"hvc1" || window == b"hev1")
+            .expect("HEVC sample entry");
+        // `ftyp` never carries these brands here; the entry is the first match.
+        assert!(tag > 32, "matched a brand, not the sample entry");
+        feed[tag..tag + 4].copy_from_slice(b"dvh1");
+        for kind in 32..=34 {
+            clear_hvcc_array_completeness(&mut feed, kind);
+        }
+        let mut reader = fmp4::FragmentReader::new();
+        reader.push(&feed);
+        let mut init = None;
+        let mut fragments = Vec::new();
+        while let Some(unit) = reader.next_unit().expect("fixture parses") {
+            match unit {
+                fmp4::Unit::Init(parsed) => init = Some(parsed),
+                fmp4::Unit::Fragment(fragment) => fragments.push(fragment),
+                _ => {}
+            }
+        }
+        let init = init.expect("fixture init");
+        assert!(fmp4::validate_hevc_sample_entries(&init).is_err());
+        let mut source = hevc_source(Some("dolby_vision"));
+        source.dolby_vision.profile = Some(5);
+        let options = plurx_core::transcode::CopyVideoOptions::new(true, true)
+            .with_parameter_set_retention(true);
+
+        for contradicted in [false, true] {
+            let mut pieces = fragments.clone();
+            if contradicted {
+                let video = init.video().expect("video").id;
+                fmp4::rewrite_video_samples(
+                    pieces.last_mut().expect("fragments"),
+                    &init.tracks,
+                    video,
+                    |sample| {
+                        let mut sample = sample.to_vec();
+                        sample.extend_from_slice(&[0, 0, 0, 3, 0x44, 1, 0xff]);
+                        Ok(sample)
+                    },
+                )
+                .expect("inject a different PPS");
+            }
+            let mut input = init.bytes.clone();
+            for fragment in &pieces {
+                input.extend_from_slice(&fragment.bytes);
+            }
+            let dir = crate::test_tempdir().expect("tempdir");
+            let outcome = run(
+                &input[..],
+                dir.path().to_path_buf(),
+                "test",
+                brisk(),
+                &source,
+                options,
+                None,
+            )
+            .await;
+            if contradicted {
+                assert!(
+                    matches!(outcome, Outcome::InvalidHevcConfiguration(_)),
+                    "{outcome:?}"
+                );
+                assert!(!playlist(dir.path()).contains("#EXT-X-ENDLIST"));
+                continue;
+            }
+            let Outcome::Completed(counts) = outcome else {
+                panic!("a header-only dvh1 copy did not publish: {outcome:?}");
+            };
+            assert!(counts.segments > 0);
+            let mut served = fmp4::FragmentReader::new();
+            served.push(&std::fs::read(dir.path().join("init.mp4")).expect("init.mp4"));
+            let Some(fmp4::Unit::Init(served)) = served.next_unit().expect("init parses") else {
+                panic!("init.mp4 is not an init");
+            };
+            assert_eq!(
+                fmp4::validate_hevc_sample_entries(&served).expect("publishable"),
+                fmp4::HevcSampleEntryLayout::Single
+            );
+            assert!(playlist(dir.path()).contains("#EXT-X-ENDLIST"));
+        }
     }
 
     #[tokio::test]
