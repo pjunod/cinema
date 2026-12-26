@@ -2807,6 +2807,7 @@ impl TranscodeManager {
             // An accurate transcode starts exactly at the requested start.
             media_origin_exact: true,
             picture_lead_ms: 0,
+            muxer_picture_lead_ms: std::sync::OnceLock::new(),
             method: crate::delivery::Method::Transcode,
             start_seconds,
             // A transcode seeks accurately, so its media begins exactly where
@@ -4462,6 +4463,7 @@ impl TranscodeManager {
             speaker_atmos_source: std::sync::OnceLock::new(),
             media_origin_exact: origin.exact,
             picture_lead_ms: (origin.lead_seconds * 1_000.0).round() as i64,
+            muxer_picture_lead_ms: std::sync::OnceLock::new(),
             method: crate::delivery::Method::HlsCopy,
             start_seconds,
             media_origin_seconds,

@@ -2398,7 +2398,9 @@ the requested `start` is used and a warning is logged.
 
 The remux is `-c:v copy` with
 `-movflags frag_keyframe+empty_moov+default_base_moof+delay_moov` and
-`-avoid_negative_ts make_zero`. Ordinary HEVC copies are tagged `hvc1`,
+`-avoid_negative_ts disabled` from the start of the film, which keeps film time,
+or `make_zero` after a seek. No packet is from before the film, and from the
+start a late first picture is held from zero. Ordinary HEVC copies are tagged `hvc1`,
 because an `hev1`-tagged MKV copy plays audio-only or black in Safari. A
 preserved native-DV copy instead derives `dvh1`/`dvhe` from the structured
 source facts used by admission and passes `-strict unofficial`, retaining the
@@ -2586,13 +2588,15 @@ The response carries `session_id`, `playlist_url`, `duration_ms`,
   from just before the first picture. The media playlist then carries the
   difference as a comment, `#PLURX-PICTURE-LEAD-MS:<ms>`, and a client built
   on hls.js subtracts it from `media_origin_ms`. The comment is absent when
-  there is no difference. Other players ignore the line.
+  there is no difference. Other players ignore the line. Every copy playlist
+  can carry it: growing, whole-film (`vod: true`) and retained.
 - A muxed copy session from 0:00 puts film time zero some whole seconds into
   its media timestamps, and a session served from a local copy range keeps the
   source's own clock, so decode times do not start at 0. Players rebase on the
   first segment, and WebVTT segments carry the same offset in
-  `X-TIMESTAMP-MAP`. A muxed film whose first picture comes after its first
-  sound shows that picture from zero.
+  `X-TIMESTAMP-MAP`. A muxed film whose first picture comes up to six seconds
+  after its first sound shows that picture from zero. Sound that
+  `audio_offset_ms` moves ahead of the film is not sent.
 - `vod` means the whole stream already exists on disk (a pre-transcode cache
   hit), so the player treats it like direct play and does not arm the stall
   watchdog's restart.

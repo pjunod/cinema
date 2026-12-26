@@ -3540,7 +3540,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-media-core/src/transcode/response.rs" = 1
 "crates/plurxd-media-core/src/transcode/rolling/retention.rs" = 1
 "crates/plurxd-media-core/src/transcode/rolling/retirement.rs" = 8
-"crates/plurxd-media-core/src/transcode/rolling/session.rs" = 1
+"crates/plurxd-media-core/src/transcode/rolling/session.rs" = 2
 "crates/plurxd-media-core/src/transcode/rolling/terminal_admission.rs" = 1
 # a8a08ecc8: the watchdog test for a selected copy with an absent owner
 # builds its raw session itself to set selected_core_copy (+1 test handle).
@@ -8170,8 +8170,8 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 "crates/plurxd-http/src/http/offline.rs" = 1
 "crates/plurxd-http/src/http/shared_source_playback.rs" = 8
 "crates/plurxd-http/src/http/source_voter_fixture.rs" = 1
-"crates/plurxd-http/src/http/stream/tests.rs" = 7
-"crates/plurxd-http/src/http/tests.rs" = 10
+"crates/plurxd-http/src/http/stream/tests.rs" = 10
+"crates/plurxd-http/src/http/tests.rs" = 11
 "crates/plurxd-http/src/sharing_host.rs" = 1
 "crates/plurxd-http/src/sharing_node.rs" = 1
 "crates/plurxd-http/src/subtitle_translation/installer.rs" = 1
@@ -8527,7 +8527,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 # `ac-3`-labelled E-AC-3 MP4 requires FFmpeg and has the scanner probe its
 # synthetic fixture; the probe and the progressive remux it then requests are
 # the production launch paths, awaited and reaped inside the test.
-"crates/plurxd-http/src/http/tests.rs" = 105
+"crates/plurxd-http/src/http/tests.rs" = 106
 "crates/plurxd-http/src/http/tests/activity_routes.rs" = 3
 "crates/plurxd-http/src/http/tests/public_copy_wire.rs" = 2
 "crates/plurxd-http/src/http/trakt.rs" = 1
