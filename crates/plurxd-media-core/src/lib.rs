@@ -5,6 +5,7 @@
 pub mod ai_subtitles;
 pub mod analysis_progress;
 pub mod api_error;
+pub mod audio_window;
 pub mod availability;
 pub mod background_jobs;
 pub mod background_work;
@@ -43,6 +44,7 @@ pub mod macos_video;
 pub mod media_pool;
 pub mod media_sessions;
 pub mod meter;
+pub(crate) mod object_render_stage;
 pub mod offline;
 pub mod panics;
 pub mod peer_attestation;
@@ -123,6 +125,10 @@ mod test_files;
 pub(crate) use test_files::test_temp_path;
 #[cfg(all(test, unix))]
 pub(crate) use test_files::write_test_executable;
+#[cfg(all(test, unix))]
+mod test_isolation;
+#[cfg(all(test, unix))]
+pub(crate) use test_isolation::without_system_temp;
 
 #[cfg(test)]
 #[path = "../../plurx-core/tests/support/queue_jobs_fixture.rs"]

@@ -1866,6 +1866,7 @@ impl TranscodeManager {
                         &req.playback_id,
                         req.automatic,
                         req.audio_delivery.as_ref(),
+                        req.audio_claim.as_ref(),
                         req.retain_output,
                         req.source_telemetry == Some(crate::transcode::SourceTelemetry::FilmV1),
                         allow_native_fel,
@@ -4297,7 +4298,9 @@ impl TranscodeManager {
             // or stored-account probe can authorize the foreign descriptor.
             (evidence.document().to_owned(), None)
         } else {
-            let probe = async {
+            // Boxed: `OnceCell::get_or_try_init` keeps this future three times
+            // over in its own, and that 45 KB sat in every future above it.
+            let probe = Box::pin(async {
                 let held_plan_handle = source.handle.try_clone().map(Arc::new).map_err(|error| {
                     vod_refusal_error(
                         "vod_source_rescan_required",
@@ -4331,7 +4334,7 @@ impl TranscodeManager {
                         None,
                     ),
                 })
-            };
+            });
             // Every soundtrack of one split copy start holds the same source
             // revision: one held verification serves them all.
             let shared = req
@@ -5194,8 +5197,7 @@ impl TranscodeManager {
             hooks: Box::new(crate::vodencode::NoopEncodingHooks),
         };
         if let Some((handle, stream)) = split_copy_audio {
-            let window = crate::vodencode::source_audio_probe_window(req.vod_copy_layout.as_ref());
-            if !encoding.prefer_split_source_audio(&handle, &held_probe, stream, self, file, &clock_reporter.digest, window).await
+            if !encoding.prefer_split_source_audio(&handle, &held_probe, stream, self, file, &clock_reporter.digest, req.vod_copy_layout.as_ref()).await
                 && matches!(req.vod_copy_layout, Some(VodCopyLayout::SplitV1 { .. }))
             {
                 return Err(vod_refusal_error(

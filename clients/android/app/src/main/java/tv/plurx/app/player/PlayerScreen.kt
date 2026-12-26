@@ -30,7 +30,9 @@ import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.absoluteOffset
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.calculateEndPadding
@@ -50,6 +52,7 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
@@ -89,6 +92,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
@@ -100,7 +104,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.geometry.Rect as ComposeRect
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
@@ -184,6 +191,7 @@ import tv.plurx.app.ui.theme.Muted
 import tv.plurx.app.ui.theme.OnBg
 import tv.plurx.app.ui.theme.Surface
 import tv.plurx.app.ui.theme.VideoChrome
+import tv.plurx.app.ui.theme.Palette
 
 // Each accepted load owns a new controller, even when a refreshed session's
 // decision fields match and only its newly generated HLS master has changed.
@@ -578,6 +586,9 @@ fun PlayerScreen(
     }
     val progressiveCaptionIntent = remember(itemId, fileId) { ProgressiveCaptionIntent() }
     DisposableEffect(progressiveCaptionIntent) { onDispose { progressiveCaptionIntent.retire() } }
+    val captionScope = rememberCoroutineScope()
+    val deviceCaptions = remember(itemId, fileId) { DeviceCaptionSession(captionScope) }
+    DisposableEffect(deviceCaptions) { onDispose { deviceCaptions.retire() } }
     val subtitleTextIntent = remember(itemId, fileId) { SubtitleTextTranslationIntent() }
     // Identity and outstanding destination belong to the presentation. A
     // quality change replaces both the plan and Controller, but not the viewer
@@ -681,6 +692,7 @@ fun PlayerScreen(
                 retainedSubtitle = playbackSubtitle,
                 progressiveCaptionIntent = progressiveCaptionIntent,
                 subtitleTextIntent = subtitleTextIntent,
+                deviceCaptions = deviceCaptions,
                 onSubtitleChanged = { playbackSubtitle = it },
                 onStoredPlan = refresh@{ incumbent, choice, id, embeddedIndex ->
                     val previous = plan ?: return@refresh
@@ -834,6 +846,7 @@ private fun PlayerContent(
     retainedSubtitle: SubtitleChoice?,
     progressiveCaptionIntent: ProgressiveCaptionIntent,
     subtitleTextIntent: SubtitleTextTranslationIntent,
+    deviceCaptions: DeviceCaptionSession,
     onSubtitleChanged: (SubtitleChoice) -> Unit,
     onStoredPlan: suspend (Controller, AISubtitlePlayback, String?, Long?) -> Unit,
     onReload: (Long, String, PlaybackQuality) -> Unit,
@@ -879,11 +892,30 @@ private fun PlayerContent(
             retainedSubtitle = retainedSubtitle,
             progressiveCaptionIntent = progressiveCaptionIntent,
             subtitleTextIntent = subtitleTextIntent,
+            deviceCaptions = deviceCaptions,
             refreshStoredPlan = onStoredPlan,
             replan = onReload,
         )
     }
     SideEffect { controller.updatePresentationTarget(presentationTarget) }
+    LaunchedEffect(controller) { controller.configureDeviceCaptions() }
+    // Android asks every SpeechRecognizer caller for the microphone permission;
+    // ask only when the viewer chooses device captions, and say why if refused.
+    val microphonePermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) controller.startDeviceCaptions(deviceCaptions.languageAwaitingPermission, onSubtitleChanged)
+        else controller.showCaptionNotice(deviceCaptionPermissionNotice(
+            activity?.shouldShowRequestPermissionRationale(DeviceSpeechEngine.PERMISSION) != false))
+    }
+    // Captions are fetched and recognized only while they can be drawn.
+    DisposableEffect(playbackLifecycleOwner, deviceCaptions) {
+        val observer = LifecycleEventObserver { owner, _ ->
+            deviceCaptions.setStarted(owner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+        }
+        playbackLifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { playbackLifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     // The one surface, projected from the player by the presenter.
     val collectedSurface by controller.surface.collectAsStateWithLifecycle()
     // A plain local, because a delegated property cannot be smart-cast.
@@ -1496,6 +1528,8 @@ private fun PlayerContent(
                             findingNext = false
                             when {
                                 next == null -> Unit
+                                // Seeked back while the next episode was looked up.
+                                controller.player.playbackState != Player.STATE_ENDED -> Unit
                                 isInPip && autoplayNext && next.playback != null -> playNext(next.playback)
                                 else -> upNext = next
                             }
@@ -1696,6 +1730,26 @@ private fun PlayerContent(
         }
     }
 
+    // The chip outlives the controls by MARKER_LINGER_MS, and a new offer
+    // made while they are hidden gets the same window.
+    val skipOffered = activeMarker != null && !(preferences.autoSkip && activeMarker.isAutoSkipEligible)
+    val offerStart = activeMarker?.start_ms?.takeIf { skipOffered }
+    var markerLingering by remember { mutableStateOf(false) }
+    LaunchedEffect(controlsVisible, offerStart) {
+        markerLingering = controlsVisible || offerStart != null
+        if (!controlsVisible) {
+            delay(MARKER_LINGER_MS)
+            markerLingering = false
+        }
+    }
+    // Where the overlay transport keeps the chip, in root coordinates. It is
+    // remembered while the controls are hidden so the chip does not move, and
+    // forgotten when the layout changes with nothing on screen to measure it
+    // again. With the controls up the transport reports the new place itself.
+    var markerSlot by remember { mutableStateOf<ComposeRect?>(null) }
+    LaunchedEffect(stageNode?.width, stageNode?.height, stage) { if (!controlsVisible) markerSlot = null }
+    var rootOrigin by remember { mutableStateOf(Offset.Zero) }
+
     // `reveal` and `close_menu` re-enter Controls from scratch, and Controls
     // asks for its own initial focus a frame later — so a request made here
     // was overwritten every time. The target now travels into Controls as
@@ -1767,6 +1821,7 @@ private fun PlayerContent(
     Box(
         Modifier.fillMaxSize()
             .then(stageNodeModifier)
+            .onGloballyPositioned { rootOrigin = it.positionInRoot() }
             .semantics { testTagsAsResourceId = true }
             .testTag(controller.lastTimeToFirstFrameMs?.let { "plurx-first-frame-$it" } ?: "plurx-first-frame-pending")
             .sleepTimerTouches { sleepTarget }
@@ -1816,9 +1871,11 @@ private fun PlayerContent(
             modifier = Modifier.fillMaxSize().padding(pictureInsets),
         )
 
-        if (!isInPip && controller.progressiveCaptions.text.isNotEmpty()) {
+        SideEffect { deviceCaptions.setPictureInPicture(isInPip) }
+        val drawnCaption = deviceCaptions.text.ifEmpty { controller.progressiveCaptions.text }
+        if (!isInPip && drawnCaption.isNotEmpty()) {
             Box(Modifier.fillMaxSize().padding(pictureInsets).padding(captionInsets).padding(horizontal = 24.dp, vertical = 48.dp)) {
-                Text(controller.progressiveCaptions.text, modifier = Modifier.align(Alignment.BottomCenter)
+                Text(drawnCaption, modifier = Modifier.align(Alignment.BottomCenter)
                     .background(Color.Black.copy(alpha = 0.75f)).padding(8.dp), color = Color.White,
                     textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                     style = MaterialTheme.typography.headlineSmall)
@@ -1906,37 +1963,6 @@ private fun PlayerContent(
             )
         }
 
-        // Not while a panel is open: like the transport row, the chip would be
-        // a focus target outside the panel (on a television, under it).
-        if (!isInPip && controlsVisible && panel == null && blockingFault == null && activeMarker != null && pendingMs == null &&
-            !(preferences.autoSkip && activeMarker.isAutoSkipEligible)
-        ) {
-            TvButton(
-                onClick = {
-                    recordMarkerEvent("marker_manual_skip", activeMarker.kind, "playback marker skipped")
-                    recordMarkerEvent("marker_prewarm", "miss", "skip destination was not prewarmed")
-                    lastMarkerSkipEndMs = activeMarker.end_ms
-                    seekWithMarkerUndo(activeMarker.end_ms)
-                    poke()
-                },
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(stageInsets)
-                    .padding(
-                        end = 28.dp,
-                        bottom = when {
-                            stage.docked -> 16.dp
-                            shortOverlay -> CoverTransportHeight + stageEdges.calculateBottomPadding() + 16.dp
-                            else -> 112.dp
-                        },
-                    )
-                    .focusRequester(controlFocus.marker)
-                    .onFocusChanged {
-                        if (it.isFocused) lastFocusedControl = PlayerControlId.Marker
-                    },
-            ) { Text(activeMarker.displayLabel, fontWeight = FontWeight.SemiBold) }
-        }
-
         upNext?.let { target ->
             UpNextCard(
                 vm = vm,
@@ -1987,7 +2013,8 @@ private fun PlayerContent(
                 initialFocus = focusAfterComposition ?: PlayerControlId.PlayPause,
                 focusRequestTicket = focusRequestTicket,
                 focus = controlFocus,
-                markerAvailable = activeMarker != null,
+                markerAvailable = skipOffered,
+                onMarkerSlot = { markerSlot = it },
                 lastFocusedControl = lastFocusedControl,
                 onControlFocused = { control ->
                     lastFocusedControl = control
@@ -2072,6 +2099,50 @@ private fun PlayerContent(
             )
         }
 
+        // After the transport, so its scrim and buttons never paint over the
+        // chip. Not while a panel is open: like the transport row, the chip
+        // would be a focus target outside the panel (on a television, under it).
+        val slot = markerSlot
+        val overlayChip = !stage.docked && !shortOverlay
+        // Not over the Up next card either: credits can still be offered at the end.
+        if (activeMarker != null && upNext == null && markerChipOnScreen(
+                isInPip, controlsVisible, markerLingering, panel, blockingFault != null, skipOffered, pendingMs != null,
+            ) && (!overlayChip || slot != null)
+        ) {
+            val chip: @Composable (Modifier) -> Unit = { placement ->
+                TvButton(
+                    onClick = {
+                        recordMarkerEvent("marker_manual_skip", activeMarker.kind, "playback marker skipped")
+                        recordMarkerEvent("marker_prewarm", "miss", "skip destination was not prewarmed")
+                        lastMarkerSkipEndMs = activeMarker.end_ms
+                        seekWithMarkerUndo(activeMarker.end_ms)
+                        poke()
+                    },
+                    modifier = placement
+                        .focusRequester(controlFocus.marker)
+                        .onFocusChanged {
+                            if (it.isFocused) lastFocusedControl = PlayerControlId.Marker
+                        },
+                ) { Text(activeMarker.displayLabel, fontWeight = FontWeight.SemiBold) }
+            }
+            if (overlayChip && slot != null) {
+                MarkerChipPlacement(slot.translate(-rootOrigin)) {
+                    // A large font may grow past the slot, into the gaps around it.
+                    chip(Modifier.wrapContentHeight(unbounded = true))
+                }
+            } else {
+                chip(
+                    Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(stageInsets)
+                        .padding(
+                            end = 28.dp,
+                            bottom = if (stage.docked) 16.dp else CoverTransportHeight + stageEdges.calculateBottomPadding() + 16.dp,
+                        ),
+                )
+            }
+        }
+
         DockDimLayer(
             dimmer,
             armed = dockDimArmed(
@@ -2079,7 +2150,7 @@ private fun PlayerContent(
                 waiting = findingNext || progressFault != null, failed = blockingFault != null,
                 panelOpen = panel != null || PlaybackCarry.listen != null || remoteTrackMenu != null || enhancementJob != null || stripPinned,
                 scrubbing = pendingMs != null,
-                skipOffered = activeMarker != null && !(preferences.autoSkip && activeMarker.isAutoSkipEligible),
+                skipOffered = skipOffered,
                 touchExploration = touchExplorationOn(),
             ),
             interaction = lastInteraction, stage = stage, title = playerHeading(plan.title, plan.subtitle),
@@ -2105,6 +2176,35 @@ private fun PlayerContent(
                 selectedServerAudio = controller.selectedAudio,
                 selectedServerSubtitle = controller.selectedSubtitle,
                 progressiveCaptions = controller.progressiveCaptions,
+                deviceCaptions = deviceCaptions,
+                offersDeviceCaptions = controller.offersDeviceCaptions,
+                onDeviceCaptions = { picked ->
+                    val tap = deviceCaptionTap(deviceCaptions.selected, deviceCaptions.probed, deviceCaptions.support,
+                        picked, deviceCaptions.language, DeviceSpeechEngine.permitted(context))
+                    when (tap) {
+                        DeviceCaptionTap.Stop -> { deviceCaptions.deselect(); true }
+                        DeviceCaptionTap.Wait -> {
+                            controller.showCaptionNotice("Still checking what this device can do. Try again in a moment.")
+                            true
+                        }
+                        is DeviceCaptionTap.Explain -> { controller.showCaptionNotice(tap.reason); true }
+                        DeviceCaptionTap.AskLanguage -> {
+                            deviceCaptions.choosingLanguage = !deviceCaptions.choosingLanguage
+                            if (deviceCaptions.choosingLanguage) deviceCaptions.start()
+                            false
+                        }
+                        DeviceCaptionTap.RequestPermission, DeviceCaptionTap.Start -> {
+                            deviceCaptions.choosingLanguage = false
+                            if (tap == DeviceCaptionTap.Start) {
+                                controller.startDeviceCaptions(picked, onSubtitleChanged)
+                            } else {
+                                deviceCaptions.languageAwaitingPermission = picked
+                                microphonePermission.launch(DeviceSpeechEngine.PERMISSION)
+                            }
+                            true
+                        }
+                    }
+                },
                 onAISubtitles = { route, language -> onSubtitleChanged(SubtitleChoice(null)); controller.toggleAISubtitles(route, language, onSubtitleChanged) },
                 onServerAudio = {
                     onAudioChanged(it)
@@ -2333,7 +2433,10 @@ internal fun Controls(
     /** The pending upgrade's stage; its one chip sits with the facts until active or declined. */
     enhancementStatus: tv.plurx.app.data.EnhancementStatus? = null,
     onViewJob: ((String) -> Unit)? = null,
+    /** A manual skip is offered: the chip is above the timeline. */
     markerAvailable: Boolean = false,
+    /** Where the overlay transport keeps the chip, in root coordinates. */
+    onMarkerSlot: (ComposeRect) -> Unit = {},
     focus: PlayerControlFocus? = null,
     lastFocusedControl: PlayerControlId = PlayerControlId.PlayPause,
     onControlFocused: (PlayerControlId) -> Unit = {},
@@ -2611,7 +2714,25 @@ internal fun Controls(
                 )
             }
 
-            Timeline(24.dp, Modifier.padding(top = 4.dp))
+            // Nothing at all without a timeline or an offer, as before: an
+            // empty child would still take the column's spacing.
+            if (durationMs > 0L || markerAvailable) Column {
+                // The chip's own row while offered, so it covers nothing. It
+                // reports its place either way (the timeline does not move), so
+                // an offer made with the controls hidden knows where to go.
+                // Not before the timeline exists: the place would be its own.
+                val density = LocalDensity.current
+                Spacer(
+                    Modifier
+                        .fillMaxWidth()
+                        .height(if (markerAvailable) MarkerChipHeight else 0.dp)
+                        .onGloballyPositioned {
+                            if (durationMs > 0L) onMarkerSlot(markerSlotAbove(it.positionInRoot(), it.size, with(density) { MarkerChipHeight.toPx() }))
+                        }
+                        .testTag("marker-slot"),
+                )
+                Timeline(24.dp, Modifier.padding(top = 4.dp))
+            }
 
             BoxWithConstraints(Modifier.fillMaxWidth().padding(top = 4.dp)) {
                 if (formFactor != FormFactor.Compact || maxWidth >= 700.dp) {
@@ -2767,12 +2888,12 @@ private fun TransportButtons(
         TvIconButton(
             onClick = onPlayPause,
             modifier = modifier(PlayerControlId.PlayPause, 56.dp * scale)
-                .then(if (filled) Modifier.background(MaterialTheme.colorScheme.primary, CircleShape) else Modifier),
+                .then(if (filled) Modifier.background(Palette.accentFill, CircleShape) else Modifier),
         ) {
             Icon(
                 if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
                 contentDescription = if (isPlaying) "Pause" else "Play",
-                tint = if (filled) MaterialTheme.colorScheme.onPrimary else Color.White,
+                tint = if (filled) Palette.onAccent else Color.White,
                 modifier = Modifier.size((if (filled) 32.dp else 42.dp) * scale),
             )
         }
@@ -2918,9 +3039,10 @@ private fun playerPlaybackInfo(
     val selectedServerAudio = plan.audio.firstOrNull { it.index == playingAudio }
         ?: plan.audio.firstOrNull { it.default }
     val captions = controller.progressiveCaptions.selected
+    val deviceCaptioned = controller.deviceCaptionsSelected
     val burntSubtitle = plan.subtitles.firstOrNull { it.index == controller.selectedSubtitle }
         ?.takeIf { controller.deliveryMode == "transcode" && !it.text }
-    val selectedSubtitle = captions?.let {
+    val selectedSubtitle = if (deviceCaptioned) "Captions on this device" else captions?.let {
         "${if (it.task == "transcribe") "Generated captions" else "English translation"} (${it.spokenLanguage}) · ${controller.progressiveCaptions.status}"
     } ?: selectedSubtitleLabel(player, plan.subtitles, controller.selectedSubtitle).let { label ->
         controller.pgsOverlayStatus.label?.let { "$label · $it" } ?: label
@@ -3063,6 +3185,40 @@ internal fun playbackTransportOnScreen(
     panel: PlayerPanel?,
     faulted: Boolean,
 ): Boolean = !isInPip && controlsVisible && panel == null && !faulted
+
+/** How long the skip chip stays after the controls hide. */
+internal const val MARKER_LINGER_MS = 5_000L
+
+/** The row the overlay transport reserves for the skip chip. */
+internal val MarkerChipHeight = 48.dp
+
+/** The skip chip's own rule: it shows with the controls and for a while after. */
+internal fun markerChipOnScreen(
+    isInPip: Boolean,
+    controlsVisible: Boolean,
+    lingering: Boolean,
+    panel: PlayerPanel?,
+    faulted: Boolean,
+    manualSkipOffered: Boolean,
+    scrubbing: Boolean,
+): Boolean = !isInPip && (controlsVisible || lingering) && panel == null && !faulted && manualSkipOffered && !scrubbing
+
+/** The chip's slot: [chipHeight] tall, ending where the reserved spacer ends (the timeline's top). */
+internal fun markerSlotAbove(origin: Offset, spacer: IntSize, chipHeight: Float): ComposeRect =
+    ComposeRect(origin.x, origin.y + spacer.height - chipHeight, origin.x + spacer.width, origin.y + spacer.height)
+
+/** Puts [content] at the end of [slot], which is relative to this box. */
+@Composable
+internal fun BoxScope.MarkerChipPlacement(slot: ComposeRect, content: @Composable () -> Unit) {
+    val size = with(LocalDensity.current) { DpSize(slot.width.toDp(), slot.height.toDp()) }
+    Box(
+        Modifier
+            .align(AbsoluteAlignment.TopLeft)
+            .absoluteOffset { IntOffset(slot.left.roundToInt(), slot.top.roundToInt()) }
+            .size(size),
+        contentAlignment = Alignment.CenterEnd,
+    ) { content() }
+}
 
 internal data class PictureReadings(
     /** The picture the stream carries: the decoder's cropped output, in coded pixels. */

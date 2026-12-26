@@ -532,6 +532,12 @@ impl TitleTask {
                 }) = verdict
                 {
                     crate::background_jobs::claim_skipped(JobKind::DvTitleScan, block);
+                    crate::background_jobs::want_reader(
+                        state.store.as_ref(),
+                        &state.node_id,
+                        std::slice::from_ref(id),
+                    )
+                    .await;
                     continue;
                 }
             }

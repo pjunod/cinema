@@ -11,8 +11,9 @@ import tempfile
 
 # Cargo launches the runner from each member's directory.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from validation import rust_units, store_shard
+from validation import crash_evidence, rust_units, store_shard
 from validation import workspace_rust_execute as workspace
+from validation.custody_filesystem import require_custody_filesystem
 
 
 # Keep the existing case shards with the library that now owns the server
@@ -122,27 +123,21 @@ def run_target(binary: str) -> None:
             resource.setrlimit(limit, (hard, hard))
         soft, hard = resource.getrlimit(limit)
         print(f"Daemon test open-file limit effective: soft={soft}, hard={hard}", flush=True)
-    if target == DAEMON_TARGET:
-        run_daemon_shard(executable, name, env)
-    else:
-        subprocess.run([executable], env=env, check=True)
+    crashes = crash_evidence.CrashEvidence(workspace.ROOT)
+    status = 0
+    try:
+        if target == DAEMON_TARGET:
+            run_daemon_shard(executable, name, env)
+        else:
+            subprocess.run([executable], env=env, check=True)
+    except subprocess.CalledProcessError as error:
+        status = error.returncode
+        raise
+    finally:
+        crashes.finish({-status} if status < 0 else (), target)
     index = sorted(plan["targets"].values()).index(target)
     with (OUTPUT / f"passed-{index}").open("x") as marker:
         marker.write(target)
-
-
-def require_custody_filesystem(directory: str) -> None:
-    if sys.platform != "linux":
-        return
-    magic, filesystem = subprocess.check_output(
-        ["stat", "-f", "-c", "%t %T", "--", directory], text=True
-    ).split()
-    # Match the Linux custody storage allowlist and the real-daemon CI fixture.
-    workspace.require(
-        magic in {"ef53", "58465342", "9123683e", "2fc12fc1"},
-        f"Official Rust test scratch requires a local custody filesystem: "
-        f"{directory} is {filesystem} (magic {magic})",
-    )
 
 
 def run_partition(name: str) -> None:

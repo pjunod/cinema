@@ -35,87 +35,112 @@ struct SharedSharingManagementView: View {
     @State private var qrDocument: SharedSharingQRDocument?
     @State private var showingQRSave = false
     #endif
-    @State private var showingInvitationText = false
     private enum Confirmation: Identifiable {
         case cancel(String), revoke(String), disconnect(String)
         var id: String { switch self { case .cancel(let id), .revoke(let id), .disconnect(let id): return id } }
-        var label: String { switch self { case .cancel: return "Cancel invitation"; case .revoke: return "Revoke export"; case .disconnect: return "Disconnect Source" } }
+        var label: String { switch self { case .cancel: return "Cancel this invitation?"; case .revoke: return "Stop sharing with this server?"; case .disconnect: return "Disconnect this server?" } }
+        var consequence: String {
+            switch self {
+            case .cancel: return "The invitation stops working. Nothing that is already shared changes."
+            case .revoke: return "That server and the people on it lose access to the libraries you share with it."
+            case .disconnect: return "People on this server can no longer watch that server's libraries."
+            }
+        }
+        var action: String { switch self { case .cancel: return "Cancel invitation"; case .revoke: return "Stop sharing"; case .disconnect: return "Disconnect" } }
     }
+    /// Which of the two ways to connect a server is open.
+    private enum Panel { case invite, use }
+    @State private var panel: Panel?
+    private var enteredInvitation: String { secrets.snapshot()?.invitation ?? "" }
     var body: some View {
         Form {
-            if secrets.snapshot() == nil { Text("Sharing authorization changed or was refused. Leave and reopen management.") }
+            if secrets.snapshot() == nil { Text("Sharing access changed. Go back and open this page again.") }
             else {
-                Section("Private network") {
-                    Text("Connect the server's Tailscale account once to create external Cinema invitations. The API key is encrypted on this server and never shared with recipients.").font(.caption)
-                    Link("Create a Tailscale user API key", destination: URL(string: "https://login.tailscale.com/admin/settings/keys")!)
-                    SecureField("Tailscale API key", text: Binding(get: { networkSecrets.snapshot()?.invitation ?? "" }, set: { networkSecrets.edit(invitation: $0) }))
-                    Button("Connect Tailscale account") { Task { await authorizeNetwork() } }.disabled(busy || (networkSecrets.snapshot()?.invitation.isEmpty ?? true))
+                if !message.isEmpty {
+                    Section { Label(message, systemImage: "info.circle").font(.callout).foregroundStyle(Palette.onBg) }
                 }
-                Section("Source invitations") {
-                    Text("Select this server's movie/show libraries. An invitation grants no access until you explicitly approve the recipient's pairing code.").font(.caption)
-                    ForEach(libraries) { library in
-                        Toggle(library.name, isOn: Binding(get: { selected.contains(library.sourceId) }, set: { value in
-                            if value { selected.insert(library.sourceId) } else { selected.remove(library.sourceId) }; secrets.edit()
-                        }))
-                    }
-                    Button("Create one-day invitation") { Task { await invite() } }.disabled(busy || selected.isEmpty)
-                    invitationExchange
-                    Text("Invitation material is transient and cleared on leaving or account changes.").font(.caption)
-                    if let invitationId { Button("Cancel this invitation", role: .destructive) { confirmation = .cancel(invitationId) }.disabled(busy) }
-                    if networkWaiting {
-                        ForEach(networkReasons, id: \.self) { Text($0).font(.caption) }
-                        Text(networkLinks.isEmpty ? (networkReasons.isEmpty ? "Cinema authorized the Tailscale connection with the saved API key. " : "") + "Import continues automatically when it can connect." : "Authorize with the Tailscale account used by the importing Cinema server. Import continues automatically when it can connect.").font(.caption)
+                // Beside the message, not inside a panel: the wait can
+                // outlast the panel it started from, and it holds every
+                // other action until it ends or is stopped.
+                if networkWaiting {
+                    Section {
+                        ForEach(networkReasons, id: \.self) { Text($0).font(.caption).foregroundStyle(Palette.muted) }
+                        Text(networkLinks.isEmpty ? (networkReasons.isEmpty ? "Cinema authorized the Tailscale connection with the saved API key. " : "") + "This continues by itself once the two servers can reach each other." : "Sign in with the Tailscale account the importing server uses. This continues by itself once the two servers can reach each other.").font(.caption).foregroundStyle(Palette.muted)
                         ForEach(networkLinks, id: \.tsFqdn) { share in
-                            if let url = URL(string: share.inviteUrl) { Link("Authorize connection to \(share.tsFqdn)", destination: url) }
+                            if let url = URL(string: share.inviteUrl) { Link("Allow the connection to \(share.tsFqdn)", destination: url) }
                         }
-                        Button("Cancel connection") { networkWaiting = false; networkLinks = [] }
+                        Button("Stop waiting") { networkWaiting = false; networkLinks = [] }
                     }
-                    Button("Import this invitation") { Task { await importSource() } }.disabled(busy || (secrets.snapshot()?.invitation.isEmpty ?? true))
                 }
-                Section("Imported Sources") {
-                    ForEach(imports) { row in
-                        VStack(alignment: .leading) {
-                            Text(row.import.sourceName).font(.headline)
-                            Text("\(row.import.sourceServerId) · \(row.import.catalogueEpoch)").font(.caption)
-                            Text("\(row.import.state) · Pairing code: \(row.pairingCode)").font(.caption)
-                            Text("Compare this code with the exporting server before approval.").font(.caption)
-                            SharedSharingEndpointSummary(endpoints: row.import.endpoints)
-                            Button("Edit Source endpoints") { editingEndpoints = .source(row.import) }.disabled(busy || !["claiming", "pending", "active"].contains(row.import.state))
-                            Text("Lifecycle \(row.import.lifecycleGeneration) · Assignments \(row.import.assignmentGeneration) · Endpoints \(row.import.endpointGeneration)").font(.caption)
-                            Button("Rotate credential") { Task { await rotate(row) } }.disabled(busy || row.import.state != "active")
-                            Button("Re-pair using entered invitation") { Task { await rePair(row) } }.disabled(busy || (secrets.snapshot()?.invitation.isEmpty ?? true))
-                            Button("Manage B viewer assignments") { editingImport = row }.disabled(busy || row.import.state != "active")
-                            Button("Disconnect Source", role: .destructive) { confirmation = .disconnect(row.id) }.disabled(busy)
-                        }
+                Section {
+                    Button { panel = panel == .invite ? nil : .invite } label: {
+                        SharedSharingActionRow(symbol: "paperplane.fill", title: "Invite a server",
+                                               detail: "Share some of this server's libraries", open: panel == .invite)
+                    }
+                    if panel == .invite { inviteContent }
+                    Button { panel = panel == .use ? nil : .use } label: {
+                        SharedSharingActionRow(symbol: "qrcode.viewfinder", title: "Use an invitation",
+                                               detail: "Add libraries another server shares with you", open: panel == .use)
+                    }
+                    if panel == .use { useContent }
+                }
+                Section("Shared with this server") {
+                    if imports.isEmpty && unmanagedImports.isEmpty {
+                        Text("No other server shares libraries with this one yet.").foregroundStyle(Palette.muted)
+                    } else {
+                        Text("Servers whose libraries people on this server can watch.").font(.caption).foregroundStyle(Palette.muted)
                     }
                     // Read-only: the app shows that the import exists, so it is
                     // neither mistaken for lost nor imported twice, but offers
                     // no action it could not check first.
                     ForEach(unmanagedImports) { row in
-                        VStack(alignment: .leading) {
-                            Text(row.sourceName ?? "Imported Source").font(.headline)
-                            if let state = row.state { Text(state).font(.caption) }
-                            Text("This app can’t manage this imported Source. Manage it from the web app. Your other Sources are unaffected.").font(.caption)
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text(row.sourceName ?? "Another server").font(.headline)
+                                Spacer()
+                                if let state = row.state { SharedSharingStateLabel(state: state) }
+                            }
+                            Text("Manage this server from the web app. Your other servers are unaffected.").font(.caption).foregroundStyle(Palette.muted)
                         }
                     }
-                    if imports.isEmpty && unmanagedImports.isEmpty { Text("No imported Sources.") }
                 }
-                Section("Exports") {
+                ForEach(imports) { row in importSection(row) }
+                Section("This server shares with") {
+                    if exports.isEmpty { Text("This server isn't sharing with anyone yet.").foregroundStyle(Palette.muted) }
                     ForEach(exports) { row in
-                        Button("\(row.recipientName) · \(row.grant.state)") { editingExport = row }
-                        Button("Revoke \(row.recipientName)", role: .destructive) { confirmation = .revoke(row.id) }.disabled(busy)
+                        Button { editingExport = row } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(row.recipientName).font(.headline)
+                                    Text(row.grant.state == "pending" ? "Open to approve their pairing code" : "Open to choose what they can watch")
+                                        .font(.caption).foregroundStyle(Palette.muted)
+                                }
+                                Spacer()
+                                SharedSharingStateLabel(state: row.grant.state)
+                            }
+                        }
+                        Button("Stop sharing with \(row.recipientName)", role: .destructive) { confirmation = .revoke(row.id) }.disabled(busy)
                     }
-                    if let nextExport { Button("Load more recipients") { Task { await loadMore(nextExport) } }.disabled(busy) }
+                    if let nextExport { Button("Show more") { Task { await loadMore(nextExport) } }.disabled(busy) }
                 }
-                Section("This server's endpoints") {
-                    if let manifest { Text("Revision \(manifest.revision)"); SharedSharingEndpointSummary(endpoints: manifest.endpoints) }
-                    else { Text("No configured endpoint manifest.") }
-                    Button("Edit this server’s endpoints") { editingEndpoints = .server }.disabled(busy)
+                Section("Connection") {
+                    SettingsDisclosure("Private network") {
+                        Text("Connect this server's Tailscale account once so it can create invitations for servers outside your network. The key is encrypted on this server and never sent to anyone you invite.").font(.caption).foregroundStyle(Palette.muted)
+                        Link("Create a Tailscale API key", destination: URL(string: "https://login.tailscale.com/admin/settings/keys")!)
+                        SecureField("Tailscale API key", text: Binding(get: { networkSecrets.snapshot()?.invitation ?? "" }, set: { networkSecrets.edit(invitation: $0) }))
+                        Button("Connect Tailscale") { Task { await authorizeNetwork() } }.disabled(busy || (networkSecrets.snapshot()?.invitation.isEmpty ?? true))
+                    }
+                    SettingsDisclosure("This server's addresses") {
+                        if let manifest { SharedSharingEndpointSummary(endpoints: manifest.endpoints); Text("Revision \(manifest.revision)").font(.caption).foregroundStyle(Palette.muted) }
+                        else { Text("No addresses are set for this server.").foregroundStyle(Palette.muted) }
+                        Button("Edit addresses") { editingEndpoints = .server }.disabled(busy)
+                    }
                 }
-                Section { Button("Refresh management") { Task { await load() } }.disabled(busy); Text(message).font(.caption) }
+                Section { Button { Task { await load() } } label: { Label("Refresh", systemImage: "arrow.clockwise") }.disabled(busy) }
             }
         }
-        .navigationTitle("Sharing management")
+        .cinemaForm()
+        .navigationTitle("Servers and invitations")
         .sheet(item: $editingEndpoints) { target in NavigationStack { SharedSharingEndpointEditor(target: target) } }
         .sheet(item: $editingImport) { row in NavigationStack { SharedSharingAssignmentEditor(source: row.import) } }
         .sheet(item: $editingExport) { row in NavigationStack { SharedSharingExportEditor(row: row, libraries: libraries) } }
@@ -161,39 +186,52 @@ struct SharedSharingManagementView: View {
         }
         .onDisappear { networkWaiting = false; networkLinks = []; networkSecrets.leave(); secrets.leave(); imports = []; unmanagedImports = []; exports = []; invitationId = nil; clearQRPresentation() }
         .alert(confirmation?.label ?? "Confirm", isPresented: Binding(get: { confirmation != nil }, set: { if !$0 { confirmation = nil } })) {
-            Button("Cancel", role: .cancel) { confirmation = nil }
-            Button("Confirm", role: .destructive) { if let action = confirmation { confirmation = nil; Task { await confirmed(action) } } }
-        } message: { Text("This changes access for the selected recipient or Source. It does not change sharing enablement.") }
+            Button("Keep", role: .cancel) { confirmation = nil }
+            Button(confirmation?.action ?? "Confirm", role: .destructive) { if let action = confirmation { confirmation = nil; Task { await confirmed(action) } } }
+        } message: { Text(confirmation?.consequence ?? "") }
     }
-    @ViewBuilder private var invitationExchange: some View {
-        if let invitation = secrets.snapshot()?.invitation, !invitation.isEmpty {
-            if let image = SharedSharingInvitationQR.image(for: invitation) {
+    @ViewBuilder private var inviteContent: some View {
+        Text("Choose the libraries to share. Nothing is shared until you approve the other server's pairing code.").font(.caption).foregroundStyle(Palette.muted)
+        ForEach(libraries) { library in
+            Toggle(library.name, isOn: Binding(get: { selected.contains(library.sourceId) }, set: { value in
+                if value { selected.insert(library.sourceId) } else { selected.remove(library.sourceId) }; secrets.edit()
+            }))
+        }
+        Button("Create a one-day invitation") { Task { await invite() } }.disabled(busy || selected.isEmpty)
+        if invitationId != nil, !enteredInvitation.isEmpty {
+            if let image = SharedSharingInvitationQR.image(for: enteredInvitation) {
                 Image(uiImage: image).interpolation(.none).resizable().scaledToFit().frame(maxWidth: 320, maxHeight: 320)
+                    .frame(maxWidth: .infinity)
                     .accessibilityLabel("Sharing invitation QR code")
-                Text("Send this QR code to the recipient. Importing still requires you to approve their pairing code.").font(.caption)
+                Text("Send this code to the other server's owner. They still need your approval before anything is shared.").font(.caption).foregroundStyle(Palette.muted)
                 #if os(iOS)
                 if let png = image.pngData() {
-                    HStack {
-                        Button("Save QR code", systemImage: "square.and.arrow.down") {
-                            qrDocument = SharedSharingQRDocument(png: png); showingQRSave = true
-                        }
-                        ShareLink(item: SharedSharingQRShare(png: png), preview: SharePreview("Cinema sharing invitation", image: Image(uiImage: image))) {
-                            Label("Share QR code", systemImage: "square.and.arrow.up")
-                        }
+                    Button("Save the QR code", systemImage: "square.and.arrow.down") {
+                        qrDocument = SharedSharingQRDocument(png: png); showingQRSave = true
+                    }
+                    ShareLink(item: SharedSharingQRShare(png: png), preview: SharePreview("Cinema sharing invitation", image: Image(uiImage: image))) {
+                        Label("Share the QR code", systemImage: "square.and.arrow.up")
                     }
                 }
                 #endif
             } else {
-                Text("This invitation is too large for a QR code. Expand Invitation text to copy it.").font(.caption)
+                Text("This invitation is too long for a QR code. Copy its text instead.").font(.caption).foregroundStyle(Palette.muted)
             }
+            SettingsDisclosure("Invitation text") {
+                Text(enteredInvitation).font(.caption.monospaced()).lineLimit(4)
+                #if os(iOS)
+                Button("Copy the invitation text", systemImage: "doc.on.doc") { UIPasteboard.general.string = enteredInvitation }
+                #endif
+            }
+            Text("The invitation is cleared when you leave this page.").font(.caption).foregroundStyle(Palette.muted)
         }
+        if let invitationId { Button("Cancel this invitation", role: .destructive) { confirmation = .cancel(invitationId) }.disabled(busy) }
+    }
+    @ViewBuilder private var useContent: some View {
         #if os(iOS)
-        HStack {
-            Button("Choose QR photo") { beginQRRead(); showingQRPhotos = qrRead != nil }.disabled(busy)
-            Button("Upload QR image") { beginQRRead(); showingQRFiles = qrRead != nil }.disabled(busy)
-        }
+        Text("Scan or choose the QR code the other server's owner sent you, or paste its text.").font(.caption).foregroundStyle(Palette.muted)
         if DataScannerViewController.isSupported {
-            Button("Scan invitation QR code", systemImage: "qrcode.viewfinder") {
+            Button("Scan the QR code", systemImage: "qrcode.viewfinder") {
                 beginQRRead()
                 guard let request = qrRead else { return }
                 Task {
@@ -204,34 +242,62 @@ struct SharedSharingManagementView: View {
                     switch outcome {
                     case .ready: showingQRScanner = true
                     case .denied:
-                        qrRead = nil; message = "Camera access is disabled. Allow Camera in Settings or upload a QR image."
+                        qrRead = nil; message = "Camera access is off. Allow Camera in Settings, or choose a QR image instead."
                     case .unavailable:
-                        qrRead = nil; message = "Camera scanning is unavailable on this device. Upload a QR image or use invitation text."
+                        qrRead = nil; message = "This device can't scan with its camera. Choose a QR image or paste the invitation text."
                     }
                 }
             }.disabled(busy)
         }
-        #endif
-        #if os(iOS)
-        DisclosureGroup("Invitation text", isExpanded: $showingInvitationText) { invitationText }
+        Button("Choose a QR photo", systemImage: "photo") { beginQRRead(); showingQRPhotos = qrRead != nil }.disabled(busy)
+        Button("Choose a QR image file", systemImage: "folder") { beginQRRead(); showingQRFiles = qrRead != nil }.disabled(busy)
         #else
-        Button(showingInvitationText ? "Hide invitation text" : "Show invitation text") { showingInvitationText.toggle() }
-        if showingInvitationText { invitationText }
+        Text("Enter the invitation text the other server's owner sent you.").font(.caption).foregroundStyle(Palette.muted)
         #endif
-    }
-    @ViewBuilder private var invitationText: some View {
-        TextField("Invitation to import or copy", text: Binding(get: { secrets.snapshot()?.invitation ?? "" }, set: { secrets.edit(invitation: $0) })).autocorrectionDisabled()
+        TextField("Invitation text", text: Binding(get: { secrets.snapshot()?.invitation ?? "" }, set: { secrets.edit(invitation: $0) })).autocorrectionDisabled()
         #if os(iOS)
             .textInputAutocapitalization(.never)
         #endif
-        #if os(iOS)
-        if let invitation = secrets.snapshot()?.invitation, !invitation.isEmpty {
-            Button("Copy invitation text") { UIPasteboard.general.string = invitation }
+        Button("Add this server") { Task { await importSource() } }.disabled(busy || enteredInvitation.isEmpty)
+    }
+    /// One server that shares with this one: what to do next first, the
+    /// rarely used actions under More, and its identifiers under Advanced.
+    @ViewBuilder private func importSection(_ row: SharedSharingImport) -> some View {
+        let state = row.import.state
+        Section {
+            HStack {
+                Text(row.import.sourceName).font(.headline)
+                Spacer()
+                SharedSharingStateLabel(state: state)
+            }
+            if ["claiming", "pending"].contains(state) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Pairing code").font(.caption).foregroundStyle(Palette.muted)
+                    Text(SharedSharingCopy.grouped(row.pairingCode))
+                        .font(.system(.title2, design: .monospaced).weight(.semibold))
+                        .foregroundStyle(Palette.onBg)
+                        .accessibilityLabel("Pairing code " + row.pairingCode.map(String.init).joined(separator: " "))
+                    Text("Read this code to the other server's owner. They approve it on their server.").font(.caption).foregroundStyle(Palette.muted)
+                }
+            }
+            Button("Choose who can watch") { editingImport = row }.disabled(busy || state != "active")
+            SettingsDisclosure("More") {
+                Button("Renew the connection key") { Task { await rotate(row) } }.disabled(busy || state != "active")
+                Button("Pair again with the invitation entered above") { Task { await rePair(row) } }.disabled(busy || enteredInvitation.isEmpty)
+                Button("Edit this server's addresses") { editingEndpoints = .source(row.import) }.disabled(busy || !["claiming", "pending", "active"].contains(state))
+                Button("Disconnect \(row.import.sourceName)", role: .destructive) { confirmation = .disconnect(row.id) }.disabled(busy)
+            }
+            SettingsDisclosure("Details") {
+                LabeledContent("Server ID", value: row.import.sourceServerId).font(.caption)
+                LabeledContent("Catalogue", value: row.import.catalogueEpoch).font(.caption)
+                LabeledContent("Pairing code", value: SharedSharingCopy.grouped(row.pairingCode)).font(.caption)
+                Text("Lifecycle \(row.import.lifecycleGeneration) · Assignments \(row.import.assignmentGeneration) · Addresses \(row.import.endpointGeneration)").font(.caption).foregroundStyle(Palette.muted)
+                SharedSharingEndpointSummary(endpoints: row.import.endpoints)
+            }
         }
-        #endif
     }
     private func clearQRPresentation() {
-        showingInvitationText = false
+
         #if os(iOS)
         qrRead = nil; qrPhoto = nil; qrDocument = nil
         showingQRFiles = false; showingQRPhotos = false; showingQRScanner = false; showingQRSave = false
@@ -253,10 +319,10 @@ struct SharedSharingManagementView: View {
     private func acceptQR(_ payload: String, request: QRRead) {
         guard qrRead?.id == request.id, secrets.accepts(request.revision) else { return }
         do {
-            let invitation = try SharedSharingInvitationQR.invitation(payload)
+            let invitation = try SharedSharingInvitationQR.scanned(payload)
             guard secrets.acceptInvitation(invitation, ifRevision: request.revision) else { return }
             qrRead = nil
-            message = "Invitation ready. Choose Import this invitation, then compare the pairing code with the exporting server."
+            message = "Invitation ready. Choose Add this server, then read the pairing code to the other server's owner."; panel = .use
         } catch { finishQRRead(request, error: error) }
     }
     private func finishQRRead(_ request: QRRead, error: Error) {
@@ -270,7 +336,7 @@ struct SharedSharingManagementView: View {
             let client = try SharedSharingManagementClient()
             let libs = try await client.libraries(); let imported = try await client.imports(); let page = try await client.exports(); let endpoints = try await client.endpoints()
             try client.requireCurrent(); guard secrets.snapshot() != nil else { return }
-            libraries = libs; imports = imported.managed; unmanagedImports = imported.unmanaged; exports = page.rows; nextExport = page.next; exportCursors = []; manifest = endpoints; message = "Current management snapshot loaded."
+            libraries = libs; imports = imported.managed; unmanagedImports = imported.unmanaged; exports = page.rows; nextExport = page.next; exportCursors = []; manifest = endpoints; message = ""
         } catch { message = error.localizedDescription }
     }
     private func loadMore(_ cursor: String) async {
@@ -288,15 +354,15 @@ struct SharedSharingManagementView: View {
         do {
             let client = try SharedSharingManagementClient(); let result = try await client.invite(libraries: selection); try client.requireCurrent()
             invitationId = result.id
-            guard secrets.accepts(request.revision) else { message = "Invitation created; a newer edit prevented replacing the draft. Refresh before another action."; return }
-            secrets.edit(invitation: result.invitation); invitationId = result.id; showingInvitationText = false
-            message = "Invitation created. Send the QR code and compare the recipient pairing code before approving."
+            guard secrets.accepts(request.revision) else { message = "The invitation was created, but something else changed here first. Refresh before doing anything more."; return }
+            secrets.edit(invitation: result.invitation); invitationId = result.id
+            message = "Invitation created. Send the QR code, then approve the pairing code the other server shows."
         } catch { message = error.localizedDescription }
     }
     private func authorizeNetwork() async {
         guard let request = networkSecrets.snapshot() else { return }
         networkSecrets.clear(ifRevision: request.revision); busy = true; defer { busy = false }
-        do { let client = try SharedSharingManagementClient(); try await client.authorizeNetwork(request.invitation); try client.requireCurrent(); message = "Tailscale account connected on this Cinema server." }
+        do { let client = try SharedSharingManagementClient(); try await client.authorizeNetwork(request.invitation); try client.requireCurrent(); message = "Tailscale is connected on this server." }
         catch { message = error.localizedDescription }
     }
     private func importSource() async { await consumeInvitation(accept: true) { try await $0.importSource(invitation: $1) } }
@@ -313,7 +379,7 @@ struct SharedSharingManagementView: View {
                 guard secrets.accepts(request.revision) else { return }
                 if !connection.connected && !connection.network.isEmpty {
                     networkLinks = first.links; networkReasons = first.reasons(late: false); networkWaiting = true
-                    message = networkLinks.isEmpty ? "Connecting to the other Cinema." : "Waiting for private connection authorization."
+                    message = networkLinks.isEmpty ? "Connecting to the other server." : "Waiting for the connection to be allowed in Tailscale."
                     for attempt in 0..<100 {
                         // An accepted share connects within seconds. After
                         // that, say what to check.
@@ -323,7 +389,7 @@ struct SharedSharingManagementView: View {
                         connection = try await client.connection(request.invitation, probe: true)
                         if connection.connected { break }
                     }
-                    guard connection.connected else { throw SharedSharingManagementError.invalid(first.links.isEmpty ? "The other Cinema did not answer. Check that it is running, then retry this invitation" : "Private connection is not ready. Finish Tailscale authorization and retry this invitation.") }
+                    guard connection.connected else { throw SharedSharingManagementError.invalid(first.links.isEmpty ? "The other server did not answer. Check that it is running, then try this invitation again." : "The two servers can't reach each other yet. Finish allowing the connection in Tailscale, then try this invitation again.") }
                 }
             }
             guard secrets.accepts(request.revision) else { return }
@@ -331,12 +397,12 @@ struct SharedSharingManagementView: View {
             let result = try await operation(client, request.invitation); try client.requireCurrent()
             guard secrets.snapshot() != nil else { return }
             imports.removeAll { $0.id == result.id }; imports.append(result); secrets.clear(ifRevision: request.revision)
-            message = "Source updated. Compare the pairing code with the exporting server."
-        } catch { networkWaiting = false; networkLinks = []; message = "\(error.localizedDescription). Refresh current generations before retrying explicitly." }
+            message = "Server added. Read its pairing code to the other server's owner so they can approve it."
+        } catch { networkWaiting = false; networkLinks = []; message = "\(error.localizedDescription) Refresh, then try again." }
     }
     private func rotate(_ row: SharedSharingImport) async {
         guard secrets.snapshot() != nil else { return }; busy = true; defer { busy = false }
-        do { let client = try SharedSharingManagementClient(); let result = try await client.rotate(row.import); try client.requireCurrent(); guard secrets.snapshot() != nil else { return }; imports.removeAll { $0.id == result.id }; imports.append(result); message = "Credential rotation completed." }
+        do { let client = try SharedSharingManagementClient(); let result = try await client.rotate(row.import); try client.requireCurrent(); guard secrets.snapshot() != nil else { return }; imports.removeAll { $0.id == result.id }; imports.append(result); message = "The connection key was renewed." }
         catch { message = error.localizedDescription }
     }
     private func confirmed(_ action: Confirmation) async {
@@ -345,7 +411,7 @@ struct SharedSharingManagementView: View {
             let client = try SharedSharingManagementClient()
             switch action { case .cancel(let id): try await client.cancelInvitation(id); case .revoke(let id): try await client.revoke(id); case .disconnect(let id): try await client.disconnect(id) }
             try client.requireCurrent(); guard secrets.snapshot() != nil else { return }
-            message = "Access change saved. Refresh management to see the current state."
+            message = "Saved."; await load()
             if case .cancel = action, let revision = secrets.snapshot()?.revision { secrets.clear(ifRevision: revision); invitationId = nil }
         } catch { message = error.localizedDescription }
     }
@@ -355,7 +421,7 @@ private struct SharedSharingEndpointSummary: View {
     let endpoints: [SharedSharingEndpoint]
     var body: some View { ForEach(Array(endpoints.enumerated()), id: \.offset) { _, endpoint in
         Text("\(endpoint.tsFqdn):\(endpoint.port) · \(endpoint.ipv4)").font(.caption)
-        Text("TLS pin: \(endpoint.spkiSha256)").font(.caption)
+        Text("Certificate pin \(endpoint.spkiSha256)").font(.caption2.monospaced()).foregroundStyle(Palette.muted).lineLimit(2)
     } }
 }
 
@@ -578,5 +644,80 @@ private struct SharedSharingEndpointEditor: View {
             try client.requireCurrent(); guard authority.accepts(request.revision) else { return }
             saved = true; message = "Endpoints saved. Reload the current revision or generation before another change."
         } catch { message = "\(error.localizedDescription). No automatic retry; reload and review before explicitly saving again." }
+    }
+}
+
+/// Words for the sharing management screens.
+enum SharedSharingCopy {
+    struct State: Equatable {
+        let role: StatusPalette.Role
+        let label: String
+        let symbol: String
+    }
+    /// A grant's or an import's state as colour, icon and word together.
+    static func state(_ state: String) -> State {
+        switch state.lowercased() {
+        case "active": return State(role: .ok, label: "Connected", symbol: "checkmark.circle.fill")
+        case "pending": return State(role: .info, label: "Waiting for approval", symbol: "clock.fill")
+        case "claiming": return State(role: .info, label: "Connecting", symbol: "arrow.triangle.2.circlepath")
+        case "disabled": return State(role: .warn, label: "Paused", symbol: "pause.circle.fill")
+        case "revoked": return State(role: .danger, label: "Stopped", symbol: "xmark.circle.fill")
+        case "": return State(role: .warn, label: "Unknown", symbol: "questionmark.circle.fill")
+        default: return State(role: .warn, label: state.prefix(1).uppercased() + state.dropFirst(), symbol: "exclamationmark.triangle.fill")
+        }
+    }
+    /// A pairing code in groups of four, so it can be read aloud.
+    static func grouped(_ code: String) -> String {
+        var groups: [String] = [], rest = Substring(code)
+        while !rest.isEmpty { groups.append(String(rest.prefix(4))); rest = rest.dropFirst(4) }
+        return groups.joined(separator: " ")
+    }
+}
+
+struct SharedSharingStateLabel: View {
+    let state: String
+    var body: some View {
+        let value = SharedSharingCopy.state(state)
+        Label(value.label, systemImage: value.symbol)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(StatusPalette.color(value.role))
+            .labelStyle(.titleAndIcon)
+    }
+}
+
+/// One of the two ways to connect a server, as a row that opens in place.
+private struct SharedSharingActionRow: View {
+    let symbol: String
+    let title: String
+    let detail: String
+    let open: Bool
+    var body: some View {
+        HStack(spacing: 14) {
+            Image(systemName: symbol).frame(width: 28).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.headline)
+                Text(detail).font(.caption).opacity(0.75)
+            }
+            Spacer()
+            Image(systemName: open ? "chevron.up" : "chevron.down").accessibilityHidden(true)
+        }
+        .frame(minHeight: 44)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+        .accessibilityValue(open ? "Expanded" : "Collapsed")
+    }
+}
+
+extension View {
+    /// The look every settings-style list in the app shares: the page colour
+    /// behind, amber controls, and the readable TV button on the Apple TV.
+    func cinemaForm() -> some View {
+        self.tint(Palette.accent)
+            .background(Palette.bg)
+            #if os(iOS)
+            .scrollContentBackground(.hidden)
+            #else
+            .buttonStyle(TVReadableButtonStyle(prominent: false))
+            #endif
     }
 }

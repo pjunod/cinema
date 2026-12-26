@@ -1053,20 +1053,41 @@ fn write_generated_pair(
     canonical: &mut TrimmedFragment,
     av: &mut Fragment,
 ) -> Result<Result<(), &'static str>, String> {
-    let source_time_base = (
-        clock.first_packet.time_base_num,
-        clock.first_packet.time_base_den,
+    let Some((timescale, track)) = canonical_init
+        .video()
+        .and_then(|video| Some((video.timescale, canonical.kept().track(video.id)?)))
+    else {
+        return Ok(Err("hdr10plus_no_video_track"));
+    };
+    // The clock was associated on the MP4 track's own ticks, which are finer
+    // than a Matroska source's: read each picture's time there, exactly, and
+    // only then in the scan's ticks. The scan's tick must be a whole number
+    // of the track's, as the source's always is.
+    let (num, den) = (
+        i128::from(generation.time_base.0),
+        i128::from(generation.time_base.1),
     );
-    if source_time_base != generation.time_base {
+    let scan_tick = num * i128::from(timescale);
+    if scan_tick == 0 || den == 0 || scan_tick % den != 0 {
         return Ok(Err("hdr10plus_scan_time_base"));
     }
+    let scan_tick = scan_tick / den;
+    // The source time of the fragment's first sample as the MP4 wrote it: a
+    // tick or more past its clock packet's when the muxer raised it, so it is
+    // counted back from the last sample's.
+    let before_last = track
+        .samples()
+        .take(track.sample_count().saturating_sub(1))
+        .map(|sample| i64::from(sample.duration))
+        .sum::<i64>();
+    let first_dts = clock.last_muxed_dts - before_last;
     let timed = |init: &Init, fragment: &Fragment| {
         let video = init.video()?;
         Some(plurx_core::transcode::dv_refit_serve::SourceClock {
             track_timescale: video.timescale,
             track_ticks: i128::from(fragment.track(video.id)?.base_decode_time),
-            source_pts: clock.first_packet.dts,
-            source_time_base,
+            source_pts: first_dts,
+            source_time_base: (1, timescale),
         })
     };
     let (Some(canonical_clock), Some(av_clock)) =
@@ -1076,9 +1097,25 @@ fn write_generated_pair(
     };
     let payload = |clock: plurx_core::transcode::dv_refit_serve::SourceClock| {
         move |time: fmp4::SampleTime| {
-            let pts = clock
-                .source_pts(time.presentation())
-                .map_err(|error| fmp4::Fmp4Error::Unsupported(error.to_string()))?;
+            let unsupported = |error: String| fmp4::Fmp4Error::Unsupported(error);
+            let ticks = i128::from(
+                clock
+                    .source_pts(time.presentation())
+                    .map_err(|error| unsupported(error.to_string()))?,
+            );
+            // A source picture presents on a whole scan tick. FFmpeg moves
+            // one off it only by raising it to its own decode time, where it
+            // is shown as it decodes. Usually that is inside the tick before.
+            // A leading picture restamped after an open-GOP seek can move by
+            // several pictures: it carries the message of the time it is
+            // shown at, because the clock no longer holds its own.
+            if ticks.rem_euclid(scan_tick) != 0 && time.cto != 0 {
+                return Err(unsupported(format!(
+                    "a picture at {ticks}/{timescale} is on no tick of the generated HDR10+ scan"
+                )));
+            }
+            let pts = i64::try_from(ticks.div_euclid(scan_tick))
+                .map_err(|error| unsupported(error.to_string()))?;
             Ok(crate::hdr10plus_copy_serving::payload_at(generation, pts))
         }
     };
@@ -1384,6 +1421,138 @@ mod hold_tests {
         }
         assert!(samples > 0);
         assert_eq!(shots.len(), 3, "the copy crosses both cuts");
+    }
+
+    /// Write a scan in 1/1000 into both twins of one fragment timed as
+    /// `table`: each sample's (decode, presentation, source milliseconds) in
+    /// 1/16000, the first two as the MP4 muxer wrote them. `first_dts` is the
+    /// clock's decode time for the first. Returns each picture's shot, where
+    /// every picture begins a shot of its own.
+    fn shots_written(table: &[(i64, i64, i64)], first_dts: i64) -> Result<Vec<i64>, &'static str> {
+        use plurx_core::segplan::packet_clock::{SourceFragmentClock, SourcePacketObservation};
+        use plurx_core::testfixtures;
+        use plurx_core::transcode::hdr10plus_scan::GeneratedShot;
+
+        let mut reader = FragmentReader::new();
+        reader.push(&testfixtures::video_only_pipe("closed-gop"));
+        let Some(Unit::Init(mut init)) = reader.next_unit().expect("init") else {
+            panic!("missing init");
+        };
+        let Some(Unit::Fragment(mut fragment)) = reader.next_unit().expect("fragment") else {
+            panic!("missing fragment");
+        };
+        for track in &mut init.tracks {
+            track.timescale = 16_000;
+        }
+        // The muxer shifts the whole output, so its decode times are not the
+        // source's; only their differences are.
+        fragment.tracks[0].base_decode_time = 4_000;
+        fragment.tracks[0].runs.truncate(1);
+        let samples = &mut fragment.tracks[0].runs[0].samples;
+        assert!(samples.len() >= table.len());
+        samples.truncate(table.len());
+        for (at, sample) in samples.iter_mut().enumerate() {
+            let (decode, presentation, _) = table[at];
+            let next = table.get(at + 1).map_or(decode + 672, |next| next.0);
+            sample.duration = u32::try_from(next - decode).expect("forward decode times");
+            sample.cto = presentation - decode;
+        }
+        let duration = fragment.tracks[0].duration();
+        let mut starts: Vec<i64> = table.iter().map(|picture| picture.2).collect();
+        starts.sort_unstable();
+        let shots: Vec<GeneratedShot> = starts
+            .iter()
+            .enumerate()
+            .map(|(at, &first_pts)| GeneratedShot {
+                first_pts,
+                end_pts: starts.get(at + 1).copied().unwrap_or(first_pts + 1),
+                payload: testfixtures::st2094_40(at as u32 + 1),
+            })
+            .collect();
+        let generation = plurx_core::store::hdr10plus_generated::Hdr10PlusGeneration::succeeded(
+            1,
+            1,
+            1,
+            "test",
+            (1, 1000),
+            shots,
+        );
+        let clock = SourceFragmentClock {
+            first_packet: SourcePacketObservation {
+                sequence: 0,
+                dts: first_dts,
+                pts: table[0].1,
+                duration: 656,
+                size: 1,
+                checksum: 0,
+                flags: 1,
+                side_data_count: 0,
+                time_base_num: 1,
+                time_base_den: 16_000,
+            },
+            canonical_dts: 0,
+            duration,
+            next_packet_sequence: table.len() as u64,
+            last_muxed_dts: table[table.len() - 1].0,
+        };
+        let mut canonical = plurx_core::fmp4::TrimmedFragment::whole(fragment.clone());
+        let mut av = fragment;
+        super::write_generated_pair(&generation, &clock, &init, &init, &mut canonical, &mut av)
+            .expect("the twins stay alike")?;
+        assert_eq!(canonical.kept().bytes, av.bytes);
+        let video = init.video().expect("video").id;
+        Ok(av
+            .samples_with_bytes(video)
+            .into_iter()
+            // The rewrite reads the fragment back from its bytes, which
+            // still hold the samples the table does not time.
+            .take(table.len())
+            .map(|(_, bytes)| {
+                let message = plurx_core::fmp4::sample_st2094_40(bytes.expect("sample"), 4)
+                    .expect("parses")
+                    .expect("every picture carries a message");
+                generation
+                    .shots
+                    .iter()
+                    .find(|shot| shot.payload == message)
+                    .expect("a shot of the scan")
+                    .first_pts
+            })
+            .collect())
+    }
+
+    /// A Matroska picture's time is a whole millisecond even where FFmpeg
+    /// synthesized a decode time that is not, or raised the picture to it.
+    #[test]
+    fn a_millisecond_scan_reaches_pictures_with_synthesized_decode_times() {
+        let source = |table: &[(i64, i64, i64)]| table.iter().map(|row| row.2).collect::<Vec<_>>();
+        // 'Avatar' restarted at 18.493 s, as the MP4 wrote it: its first
+        // decode times are no whole millisecond, its pictures' times are.
+        let seeked = [
+            (256_259, 258_928, 16_183),
+            (256_915, 261_600, 16_350),
+            (257_571, 260_256, 16_266),
+            (258_227, 259_600, 16_225),
+            (258_928, 260_928, 16_308),
+        ];
+        assert_eq!(shots_written(&seeked, 256_259), Ok(source(&seeked)));
+        // A fragment beginning on its predecessor's last decode time: the
+        // strict muxer wrote it a tick later than the clock has it, and the
+        // first picture, shown as it decodes, with it. The others keep their
+        // own times, each the first of its shot.
+        let raised = [
+            (32_001, 32_001, 2_000),
+            (32_002, 33_344, 2_084),
+            (32_672, 34_672, 2_167),
+        ];
+        assert_eq!(shots_written(&raised, 32_000), Ok(source(&raised)));
+        // No FFmpeg repair puts a reordered picture off the source's own
+        // ticks, so one that is there is not timed by guess.
+        let unexplained = [(32_000, 32_000, 2_000), (32_672, 33_345, 2_084)];
+        assert_eq!(
+            shots_written(&unexplained, 32_000),
+            Err("hdr10plus_write_refused")
+        );
     }
 
     /// The fragment with the most bytes across the Dolby Vision fixtures: a

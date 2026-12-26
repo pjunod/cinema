@@ -33,6 +33,9 @@ final class LiveTvPlayerController: ObservableObject {
     @Published private(set) var title: String?
     @Published private(set) var busy = false
     @Published private(set) var playing = false
+    /// A channel change from a playing picture: the page keeps the
+    /// picture's place until the new channel plays or the change fails.
+    @Published private(set) var retuning = false
     @Published private(set) var paused = false
     @Published private(set) var systemPaused = false
     /// True only for a sustained mid-stream stall. AVPlayer's ordinary
@@ -166,8 +169,10 @@ final class LiveTvPlayerController: ObservableObject {
         if busy { serial += 1 }
         serial += 1
         let expected = serial
+        let held = playing || retuning
         detach()
         busy = true
+        retuning = held
         message = "Starting \(channel.title)…"
         do {
             let info = try await lease.start(channel.id)
@@ -191,7 +196,7 @@ final class LiveTvPlayerController: ObservableObject {
             }
             endAudioSession()
         }
-        if serial == expected { busy = false }
+        if serial == expected { busy = false; retuning = false }
     }
 
     /// Only a current, explicit offer can invoke the normal start path. The
@@ -599,7 +604,7 @@ final class LiveTvPlayerController: ObservableObject {
         serial += 1
         let expected = serial
         detach()
-        busy = false
+        busy = false; retuning = false
         endAudioSession()
         Task {
             guard serial == expected else { return }
@@ -617,7 +622,7 @@ final class LiveTvPlayerController: ObservableObject {
     private func stopChecked() async throws {
         serial += 1
         detach()
-        busy = false
+        busy = false; retuning = false
         endAudioSession()
         try await lease?.stop()
     }
@@ -836,14 +841,17 @@ enum LiveTvGridMetrics {
 /// phone does not move.
 enum LiveTvType {
     #if os(tvOS)
+    // Nothing a viewer reads from the couch is under 23 pt, the television
+    // floor the rest of the app keeps. Only the capital-letter tags (badge,
+    // eyebrow, station chip) sit just below it.
     static let title = Font.system(size: 30, weight: .semibold)
-    static let primary = Font.system(size: 22, weight: .semibold)
-    static let cell = Font.system(size: 22)
-    static let secondary = Font.system(size: 20)
-    static let tertiary = Font.system(size: 18)
-    static let badge = Font.system(size: 16, weight: .bold)
-    static let eyebrow = Font.system(size: 14, weight: .bold)
-    static let chip = Font.system(size: 18, weight: .bold)
+    static let primary = Font.system(size: 25, weight: .semibold)
+    static let cell = Font.system(size: 24)
+    static let secondary = Font.system(size: 23)
+    static let tertiary = Font.system(size: 23)
+    static let badge = Font.system(size: 19, weight: .bold)
+    static let eyebrow = Font.system(size: 19, weight: .bold)
+    static let chip = Font.system(size: 20, weight: .bold)
     static let surfaceTitle = Font.system(size: 46, weight: .semibold)
     static let surfaceBody = Font.system(size: 24)
     static let surfaceButton = Font.system(size: 24, weight: .semibold)
@@ -1104,7 +1112,7 @@ struct LiveTvChannelRow: View {
         .padding(.horizontal, 22)
         .padding(.vertical, 14)
         .frame(minHeight: 100)
-        .opacity(channel.watchable ? 1 : 0.55)
+        .opacity(Palette.rowOpacity(available: channel.watchable, faded: 0.55))
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(selected ? [.isSelected] : [])
     }
@@ -1163,7 +1171,7 @@ struct LiveTvChannelRow: View {
                 RoundedRectangle(cornerRadius: cornerRadius).stroke(Palette.accent, lineWidth: 1)
             }
         }
-        .opacity(channel.watchable ? 1 : 0.55)
+        .opacity(Palette.rowOpacity(available: channel.watchable, faded: 0.55))
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(selected ? [.isSelected] : [])
     }
@@ -1630,6 +1638,9 @@ struct LiveTvGuideGrid: View {
         .accessibilityIdentifier("live-guide-grid")
         .coordinateSpace(name: "live-tv-guide-scroll")
         #if os(iOS)
+        // A lineup shorter than the page starts at the top, under its time
+        // heading, instead of floating in the middle of the space.
+        .defaultScrollAnchor(.topLeading)
         .onPreferenceChange(LiveTvGuideScrollOriginKey.self) { scrollOrigin = $0 }
         #endif
         .safeAreaInset(edge: .top, spacing: 0) {
@@ -2011,6 +2022,8 @@ struct LiveTvView: View {
     @State private var muted = false
     @State private var browse = LiveTvBrowseView.persisted()
     @AppStorage("plurx.liveTvLayout") private var tvLayoutRaw = TvLiveLayout.guidePreview.rawValue
+    @AppStorage(LiveTvPictureSize.onNowKey) private var onNowPictureRaw = LiveTvPictureSize.onNowDefault.rawValue
+    @AppStorage(LiveTvPictureSize.guideKey) private var guidePictureRaw = LiveTvPictureSize.guideDefault.rawValue
     @State private var favoritesOnly = false
     @State private var hideProtected = false
     @State private var showingSearch = false
@@ -2018,8 +2031,6 @@ struct LiveTvView: View {
     @State private var detailChannel: LiveTvChannel?
     @State private var overlayVisible = true
     @State private var temporaryGuide = false
-    @State private var showingTouchGuide = false
-    @State private var showingTouchRecordings = false
     @State private var showingInfo = false
     /// Where the viewer is inside the Playback info panel. Live TV always
     /// opens on Overview and never stores where it was.
@@ -2060,6 +2071,8 @@ struct LiveTvView: View {
     private enum FocusTarget: Hashable {
         // Page toolbar.
         case channels, guide, recordings, favorites, search, layout, more, guideTime, captions
+        // The toolbar's picture sizes, and Full screen beside them.
+        case pictureSmall, pictureMedium, pictureLarge, pictureFull
         // The detail region — the picture and the programme actions beside
         // the On now list, or in the stage above the guide grid. Reached and
         // left by explicit moves (`moveDetailFocus`), so a viewer who goes
@@ -2076,7 +2089,8 @@ struct LiveTvView: View {
 
         var isToolbar: Bool {
             switch self {
-            case .channels, .guide, .recordings, .favorites, .search, .layout, .more, .guideTime, .captions: true
+            case .channels, .guide, .recordings, .favorites, .search, .layout, .more, .guideTime, .captions,
+                 .pictureSmall, .pictureMedium, .pictureLarge, .pictureFull: true
             default: false
             }
         }
@@ -2219,6 +2233,22 @@ struct LiveTvView: View {
         nonmutating set { tvLayoutRaw = newValue.rawValue }
     }
 
+    /// The page lays itself out around a picture: one is playing, or a
+    /// channel change is about to put one back. Nothing jumps in between.
+    private var holdsPicture: Bool { live.playing || live.retuning }
+
+    /// The picture size of the page on show: On now and Guide keep their own.
+    private var pictureSize: LiveTvPictureSize {
+        get {
+            browse == .guide
+                ? LiveTvPictureSize(rawValue: guidePictureRaw) ?? LiveTvPictureSize.guideDefault
+                : LiveTvPictureSize(rawValue: onNowPictureRaw) ?? LiveTvPictureSize.onNowDefault
+        }
+        nonmutating set {
+            if browse == .guide { guidePictureRaw = newValue.rawValue } else { onNowPictureRaw = newValue.rawValue }
+        }
+    }
+
     static func liveSurfaceChips(
         status: LiveTvStatus?,
         delivery: LiveTvDelivery?,
@@ -2311,25 +2341,19 @@ struct LiveTvView: View {
             #else
             if horizontalSizeClass == .regular {
                 liveToolbar
-                let wide = geometry.size.width >= 850
-                let layout = wide
-                    ? AnyLayout(HStackLayout(alignment: .top, spacing: 20))
-                    : AnyLayout(VStackLayout(spacing: 16))
-                layout {
-                    tabletWatchPanel
-                        .frame(width: wide ? geometry.size.width * 0.57 : nil,
-                               height: wide ? nil : geometry.size.height * 0.48)
-                    touchChannelList
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
-                .padding(.horizontal, 16)
-                .searchable(text: $query, isPresented: $showingSearch,
-                            prompt: "Number, name, or what is on")
+                tabletBrowseRegion(in: geometry)
+                    .padding(.horizontal, 16)
+                    .searchable(text: $query, isPresented: $showingSearch,
+                                prompt: "Number, name, or what is on")
             } else {
                 // A fullscreen cover owns the only attached player surface.
                 if live.playing && !fullscreen {
-                    phonePicture(in: geometry)
-                    phoneCaption
+                    if pictureSize.phoneFullWidth {
+                        phonePicture(in: geometry)
+                        phoneCaption
+                    } else {
+                        phoneCompactPlayer
+                    }
                 }
                 liveToolbar
                 browseRegion
@@ -2352,7 +2376,7 @@ struct LiveTvView: View {
         #endif
         .background(Palette.bg)
         .remoteScope("live-tv")
-        .remoteRestricted(showingSearch || showingInfo || showingMore || showingLayout || detail != nil || showingDvrActivity || showingTouchRecordings)
+        .remoteRestricted(showingSearch || showingInfo || showingMore || showingLayout || detail != nil || showingDvrActivity)
         .remoteChoicePresentation(isPresented: Binding(get: { remoteMenu != nil }, set: { if !$0 { remoteMenu = nil } }), scope: "live-tv:" + (remoteMenu ?? "menu")) { liveRemoteMenu }
         .onAppear { attachLiveRemote(); updateLiveRemoteOrder() }
         #if os(tvOS)
@@ -2421,6 +2445,7 @@ struct LiveTvView: View {
             // has gone — because a write made while it is still animating out
             // targets a covered presentation and is dropped.
             fullscreenSurface
+                .marqueeDarkGround()
                 .background(RemoteOwnedPresentationProbe(navigation: remoteNavigation, token: remoteOwner, scope: "live-tv"))
                 .diagnosticReportHost(owner: "live-player")
                 .remoteScope("live-tv")
@@ -2439,19 +2464,6 @@ struct LiveTvView: View {
                 .sheet(isPresented: coverSheet($showingMore),
                        onDismiss: { returnFocusToCoverSheetOpener() }) { morePanel }
         }
-        #if os(iOS)
-        .sheet(isPresented: $showingTouchRecordings) {
-            NavigationStack {
-                DvrRecordingsPanel(dvr: dvr, now: now)
-                    .navigationTitle("Recordings")
-                    .toolbar { Button("Close") { showingTouchRecordings = false } }
-            }
-        }
-        .sheet(isPresented: $showingTouchGuide) {
-            touchGuidePanel { showingTouchGuide = false }
-                .sheet(item: $detail) { programme in programmeDetail(programme) }
-        }
-        #endif
         .sheet(item: rootProgrammeDetail, onDismiss: { returnGuideFocusAfterProgrammeSheet() }) { programme in
             programmeDetail(programme)
         }
@@ -2514,8 +2526,6 @@ struct LiveTvView: View {
         }
         .onChange(of: live.channels.map(\.id)) { _, _ in tuneReminderChannel() }
         .onChange(of: pendingReminderChannelId) { _, _ in tuneReminderChannel() }
-        .onChange(of: horizontalSizeClass) { _, _ in normalizeTabletBrowse() }
-        .onChange(of: browse) { _, _ in normalizeTabletBrowse() }
         #endif
         .onChange(of: fullscreen) { _, presented in
             guard !presented else { return }
@@ -2530,6 +2540,8 @@ struct LiveTvView: View {
             coverSheetOpener = nil
             #else
             temporaryGuide = false
+            // A panel opened over the picture must not re-present on the page.
+            showingInfo = false
             #endif
         }
         .onAppear {
@@ -2537,7 +2549,6 @@ struct LiveTvView: View {
             synchronizeGuideWindow()
             onScreen = true
             #if os(iOS)
-            normalizeTabletBrowse()
             // The action may have arrived before this page existed to hear it.
             claimReminderChannel()
             #endif
@@ -2561,7 +2572,7 @@ struct LiveTvView: View {
 
     private var rootProgrammeDetail: Binding<LiveTvProgramme?> {
         Binding(
-            get: { fullscreen || showingTouchGuide ? nil : detail },
+            get: { fullscreen ? nil : detail },
             set: { detail = $0 }
         )
     }
@@ -2939,7 +2950,9 @@ struct LiveTvView: View {
             }
             .overlay(RoundedRectangle(cornerRadius: 10).stroke(Palette.outline, lineWidth: 1))
             Text(toolbarSummary).font(LiveTvType.secondary).foregroundStyle(Palette.muted).lineLimit(1)
+                .layoutPriority(-1)
             Spacer(minLength: 8)
+            if showsPictureSizes { tvPictureSizes }
             Button { showingSearch = true } label: {
                 Label("Search", systemImage: "magnifyingglass")
             }
@@ -2963,25 +2976,44 @@ struct LiveTvView: View {
         .frame(height: 48)
         .padding(.horizontal, 12)
         #else
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 12) {
-                Menu {
-                    Button("On now") { setTouchBrowse(.list, favorites: false) }
-                    Button("Guide") { setTouchBrowse(.guide, favorites: false) }
-                    Button("Favorites") { setTouchBrowse(.list, favorites: true) }
-                    Button("Recordings") { showRecordings() }
-                } label: {
-                    Label(touchBrowseTitle, systemImage: "line.3.horizontal.decrease")
-                        .font(.subheadline.weight(.semibold))
-                        .padding(.horizontal, 12).padding(.vertical, 10)
-                        .background(Palette.surfaceHi, in: RoundedRectangle(cornerRadius: 10))
+        // The three views are always on show, as on the television: the guide
+        // and the recordings are pages of this screen, not panels over it.
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                HStack(spacing: 0) {
+                    segment("On now", active: browse == .list) { setTouchBrowse(.list) }
+                        .accessibilityIdentifier("live-view-on-now")
+                        .accessibilityAddTraits(browse == .list ? .isSelected : [])
+                    segment("Guide", active: browse == .guide) { setTouchBrowse(.guide) }
+                        .accessibilityIdentifier("live-view-guide")
+                        .accessibilityAddTraits(browse == .guide ? .isSelected : [])
+                    segment(recordingsLabel, active: browse == .recordings) { showRecordings() }
+                        .accessibilityIdentifier("live-view-recordings")
+                        .accessibilityAddTraits(browse == .recordings ? .isSelected : [])
                 }
-                .accessibilityLabel("Live TV view, \(touchBrowseTitle)")
-                Spacer(minLength: 8)
-                Button { showingDvrActivity = true } label: {
-                    Label("Recording activity", systemImage: "record.circle")
-                        .font(.subheadline)
-                        .fixedSize(horizontal: false, vertical: true)
+                .padding(2)
+                .background(Palette.surface, in: RoundedRectangle(cornerRadius: 10))
+                Spacer(minLength: 4)
+                Button { favoritesOnly.toggle() } label: {
+                    Image(systemName: favoritesOnly ? "star.fill" : "star")
+                        .foregroundStyle(favoritesOnly ? Palette.accent : Palette.onBg)
+                        .frame(width: 44, height: 44)
+                }
+                .accessibilityLabel("Favorites only")
+                .accessibilityAddTraits(favoritesOnly ? .isSelected : [])
+                if horizontalSizeClass == .regular {
+                    Button { showingDvrActivity = true } label: {
+                        Image(systemName: "record.circle").frame(width: 44, height: 44)
+                    }
+                    .accessibilityLabel("Recording activity")
+                }
+            }
+            .buttonStyle(.plain)
+            if holdsPicture || browse == .guide {
+                HStack(spacing: 8) {
+                    if holdsPicture && !fullscreen { touchPictureSizes }
+                    Spacer(minLength: 4)
+                    if browse == .guide { touchGuideTime }
                 }
             }
             Text(toolbarSummary)
@@ -2989,40 +3021,93 @@ struct LiveTvView: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.horizontal, 12).padding(.vertical, 8)
+        .padding(.horizontal, 12).padding(.vertical, 6)
         #endif
     }
 
+    #if os(tvOS)
+    /// The picture has a size only while there is one and the page draws it
+    /// beside its content: not on Recordings, nor where the guide lies over it.
+    private var showsPictureSizes: Bool {
+        holdsPicture && browse != .recordings && tvLayout.presented != .guideOverlay
+    }
+
+    /// Small, Medium and Large resize the picture where it is; Full is the
+    /// same press as selecting the picture. One outlined group, like the
+    /// browse segments at the other end of the toolbar.
+    private var tvPictureSizes: some View {
+        HStack(spacing: 0) {
+            Text("Picture").font(LiveTvType.secondary).foregroundStyle(Palette.muted)
+                .lineLimit(1).fixedSize()
+                .padding(.leading, 16).padding(.trailing, 10)
+                .accessibilityHidden(true)
+            pictureSegment(.small, target: .pictureSmall)
+            pictureSegment(.medium, target: .pictureMedium)
+            pictureSegment(.large, target: .pictureLarge)
+            segment("Full", active: false) { fullscreen = true }
+                .focused($focusedControl, equals: .pictureFull)
+                .modifier(toolbarInput(from: .pictureFull))
+                .accessibilityLabel("Full screen")
+                .accessibilityIdentifier("live-picture-full")
+        }
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Palette.outline, lineWidth: 1))
+    }
+
+    private func pictureSegment(_ size: LiveTvPictureSize, target: FocusTarget) -> some View {
+        segment(size.label, active: pictureSize == size) { pictureSize = size }
+            .focused($focusedControl, equals: target)
+            .modifier(toolbarInput(from: target))
+            .accessibilityLabel("\(size.label) picture")
+            .accessibilityAddTraits(pictureSize == size ? .isSelected : [])
+            .accessibilityIdentifier("live-picture-" + size.rawValue)
+    }
+    #endif
+
     #if os(iOS)
-    private func normalizeTabletBrowse() {
-        guard horizontalSizeClass == .regular else { return }
-        switch browse {
-        case .guide:
-            browse = .list
-            showingTouchGuide = true
-        case .recordings:
-            browse = .list
-            showingTouchRecordings = true
-        case .list: break
-        }
-    }
-
-    private var touchBrowseTitle: String {
-        switch browse {
-        case .recordings: return "Recordings"
-        case .guide: return "Guide"
-        case .list: return favoritesOnly ? "Favorites" : "On now"
-        }
-    }
-
-    private func setTouchBrowse(_ view: LiveTvBrowseView, favorites: Bool) {
-        if view == .guide && horizontalSizeClass == .regular {
-            showingTouchGuide = true
-            return
-        }
-        favoritesOnly = favorites
+    private func setTouchBrowse(_ view: LiveTvBrowseView) {
         browse = view
         browse.persist()
+    }
+
+    /// The picture's size where it sits, and Full screen beside it. A phone
+    /// has two sizes; a tablet has the television's three.
+    private var touchPictureSizes: some View {
+        let tablet = horizontalSizeClass == .regular
+        let sizes: [LiveTvPictureSize] = tablet ? LiveTvPictureSize.allCases : [.small, .large]
+        return HStack(spacing: 0) {
+            ForEach(sizes) { size in
+                let active = tablet ? pictureSize == size : pictureSize.phoneFullWidth == size.phoneFullWidth
+                segment(size.label, active: active) { pictureSize = size }
+                    .accessibilityLabel("\(size.label) picture")
+                    .accessibilityAddTraits(active ? .isSelected : [])
+            }
+            segment("Full", active: false) { fullscreen = true; overlayVisible = true }
+                .accessibilityLabel("Full screen")
+        }
+        .padding(2)
+        .background(Palette.surface, in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    /// Earlier, Now and Later for the guide in the page.
+    private var touchGuideTime: some View {
+        HStack(spacing: 0) {
+            Button { pageGuide(by: -1) } label: {
+                Image(systemName: "chevron.left").frame(width: 44, height: 44)
+            }
+            .disabled(!canPageGuide(by: -1))
+            .accessibilityLabel("Earlier")
+            Button { returnGuideToNow() } label: {
+                Text("Now").font(.subheadline.weight(.semibold)).frame(minWidth: 48, minHeight: 44)
+            }
+            .accessibilityLabel("Guide time, now")
+            Button { pageGuide(by: 1) } label: {
+                Image(systemName: "chevron.right").frame(width: 44, height: 44)
+            }
+            .disabled(!canPageGuide(by: 1))
+            .accessibilityLabel("Later")
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(Palette.onBg)
     }
     #endif
 
@@ -3060,12 +3145,6 @@ struct LiveTvView: View {
     }
 
     private func showRecordings() {
-        #if os(iOS)
-        if horizontalSizeClass == .regular {
-            showingTouchRecordings = true
-            return
-        }
-        #endif
         browse = .recordings
         browse.persist()
         #if os(tvOS)
@@ -3084,12 +3163,17 @@ struct LiveTvView: View {
             Text(label)
                 #if os(tvOS)
                 .font(LiveTvType.primary)
-                .padding(.horizontal, 20)
+                // A segment is one word and never shortens; the summary
+                // beside the segments gives way instead.
+                .lineLimit(1)
+                .fixedSize()
+                .padding(.horizontal, 16)
                 .frame(height: 48)
                 #else
                 .font(.system(size: 13, weight: .semibold))
+                .lineLimit(1)
                 .padding(.horizontal, 12)
-                .frame(height: 34)
+                .frame(height: 40)
                 #endif
                 .background(active ? Palette.surfaceHi : Color.clear, in: RoundedRectangle(cornerRadius: 8))
         }
@@ -3126,28 +3210,31 @@ struct LiveTvView: View {
                 .padding(10)
             }
             .overlay(alignment: .topTrailing) {
-                HStack(spacing: 14) {
+                HStack(spacing: 0) {
                     if pictureInPicture.isSupported {
                         Button { pictureInPicture.toggle() } label: {
-                            Image(systemName: "pip").frame(width: 30, height: 30)
+                            Image(systemName: "pip").frame(width: 44, height: 44)
                         }
+                        .accessibilityLabel("Picture in picture")
                     }
                     Button { fullscreen = true } label: {
                         Image(systemName: "arrow.up.left.and.arrow.down.right")
-                            .frame(width: 30, height: 30)
+                            .frame(width: 44, height: 44)
                     }
+                    .accessibilityLabel("Full screen")
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(.white)
-                .padding(10)
+                .shadow(color: .black.opacity(0.6), radius: 3)
+                .padding(2)
             }
             .overlay(alignment: .bottom) {
                 LiveTvProgressLine(value: airing.progress ?? 0, height: 3)
             }
     }
 
-    /// One 56 pt caption line where the six-line `nowBar` used to be.
-    private var phoneCaption: some View {
+    /// What is on, in two lines: the title, then its times and what follows.
+    private var phoneCaptionText: some View {
         let channel = live.watching
         let airing = channel.map { live.airing($0, now: now) } ?? .none
         let detail = [
@@ -3156,28 +3243,87 @@ struct LiveTvView: View {
             channel.flatMap { recordingContext(channel: $0, programme: airing.now) },
             airing.next.map { "Next: \($0.title)" }
         ].compactMap { $0 }.joined(separator: " · ")
-        return HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(airing.now?.title ?? live.title ?? "Live television")
-                    .font(.system(size: 15, weight: .semibold)).lineLimit(1)
-                Text(detail).font(.system(size: 12)).foregroundStyle(Palette.muted).lineLimit(1)
-            }
-            Spacer(minLength: 4)
+        return VStack(alignment: .leading, spacing: 2) {
+            Text(airing.now?.title ?? live.title ?? "Live television")
+                .font(.system(size: 15, weight: .semibold)).lineLimit(1)
+            Text(detail).font(.system(size: 12)).foregroundStyle(Palette.muted).lineLimit(1)
+        }
+    }
+
+    /// Captions, sound, stream information and stop, each a 44 pt target.
+    private var phoneCaptionButtons: some View {
+        HStack(spacing: 0) {
             LiveTvCaptionMenu(captions: live.captions).labelStyle(.iconOnly)
+                .frame(minWidth: 44, minHeight: 44)
             Button { muted.toggle(); live.player.isMuted = muted } label: {
                 Image(systemName: muted ? "speaker.slash" : "speaker.wave.2")
-                    .frame(width: 32, height: 32)
+                    .frame(width: 44, height: 44)
             }
+            .accessibilityLabel(muted ? "Unmute" : "Mute")
             Button { showingInfo = true } label: {
-                Image(systemName: "info.circle").frame(width: 32, height: 32)
+                Image(systemName: "info.circle").frame(width: 44, height: 44)
             }
+            .accessibilityLabel("Stream information")
             Button { Task { await live.stop() } } label: {
-                Image(systemName: "stop.circle").frame(width: 32, height: 32)
+                Image(systemName: "stop.circle").frame(width: 44, height: 44)
             }
+            .accessibilityLabel("Stop")
         }
         .buttonStyle(.plain)
+    }
+
+    /// One 56 pt caption line where the six-line `nowBar` used to be.
+    private var phoneCaption: some View {
+        HStack(spacing: 4) {
+            phoneCaptionText
+            Spacer(minLength: 4)
+            phoneCaptionButtons
+        }
         .frame(height: 56)
-        .padding(.horizontal, 12)
+        .padding(.leading, 12).padding(.trailing, 4)
+    }
+
+    /// The Small picture on a phone: a strip beside the title, so the list
+    /// or the guide keeps most of the screen. Tapping the picture makes it
+    /// full width again.
+    private var phoneCompactPlayer: some View {
+        let airing = live.watching.map { live.airing($0, now: now) } ?? .none
+        return VStack(spacing: 0) {
+            HStack(alignment: .center, spacing: 12) {
+                PlayerSurface(player: live.player, pictureInPicture: pictureInPicture,
+                              pgsOverlay: nil, allowsPictureInPicture: true)
+                    .frame(width: 160, height: 90)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .overlay(alignment: .bottom) {
+                        LiveTvProgressLine(value: airing.progress ?? 0, height: 3)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                    }
+                    .contentShape(Rectangle())
+                    .onTapGesture { pictureSize = .large }
+                    .accessibilityLabel("Live picture")
+                    .accessibilityHint("Makes the picture full width")
+                    .accessibilityAddTraits(.isButton)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("● LIVE · \(live.watching?.guideNumber ?? "") \(live.watching?.guideName ?? "")")
+                        .font(.system(size: 11, weight: .bold)).foregroundStyle(Palette.accent).lineLimit(1)
+                    phoneCaptionText
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 12).padding(.top, 8)
+            HStack(spacing: 0) {
+                Spacer(minLength: 0)
+                if pictureInPicture.isSupported {
+                    Button { pictureInPicture.toggle() } label: {
+                        Image(systemName: "pip").frame(width: 44, height: 44)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Picture in picture")
+                }
+                phoneCaptionButtons
+            }
+            .padding(.trailing, 4)
+        }
     }
 
     @ToolbarContentBuilder private var phoneNavigationActions: some ToolbarContent {
@@ -3190,6 +3336,7 @@ struct LiveTvView: View {
                     Task { await live.load(origin: model.origin, token: Session.shared.credentials.token) }
                 }
                 Button(hideProtected ? "Show protected" : "Hide protected") { hideProtected.toggle() }
+                Button("Recording activity") { showingDvrActivity = true }
                 if live.message.contains("Cleanup is unconfirmed") {
                     Button("Retry cleanup") { Task { await live.stop() } }
                 }
@@ -3238,70 +3385,159 @@ struct LiveTvView: View {
                 }
                 .disabled(!channel.watchable || live.busy)
                 .buttonStyle(.plain)
+                .accessibilityIdentifier("live-tv-channel-\(channel.guideNumber)")
                 .listRowInsets(EdgeInsets(top: 0, leading: 8, bottom: 0, trailing: 8))
                 .listRowBackground(Color.clear)
             }
             .listStyle(.plain)
     }
 
+    /// The tablet page under the toolbar. On now keeps the picture beside the
+    /// list; Guide and Recordings put it in a stage above their full-width
+    /// content. Nothing here is a sheet.
+    @ViewBuilder private func tabletBrowseRegion(in geometry: GeometryProxy) -> some View {
+        switch browse {
+        case .recordings:
+            // The picture stays while a channel plays: taking it away left
+            // the sound and the tuner running with nothing to look at.
+            VStack(spacing: 12) {
+                if holdsPicture && !fullscreen { tabletGuideStage(in: geometry) }
+                DvrRecordingsPanel(dvr: dvr, now: now)
+            }
+        case .guide:
+            VStack(spacing: 12) {
+                if holdsPicture && !fullscreen { tabletGuideStage(in: geometry) }
+                guideGrid
+            }
+        case .list:
+            if geometry.size.width >= 850 {
+                HStack(alignment: .top, spacing: 20) {
+                    tabletWatchPanel
+                        .frame(width: geometry.size.width * pictureSize.tabletOnNowShare)
+                    touchChannelList
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            } else {
+                // Too narrow for a list beside the picture: the same stage
+                // as the guide, so the three sizes mean the same thing.
+                VStack(spacing: 12) {
+                    if holdsPicture && !fullscreen { tabletGuideStage(in: geometry) }
+                    touchChannelList
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+        }
+    }
+
+    /// The picture and what is on it, above the page's own content. The
+    /// stage is exactly as tall as the picture, and the picture never takes
+    /// more than two fifths of the height, so the content below always has
+    /// room and a smaller picture always buys it rows.
+    private func tabletGuideStage(in geometry: GeometryProxy) -> some View {
+        let contentWidth = Double(geometry.size.width) - 32
+        let tallest = max(110, Double(geometry.size.height) * 0.4)
+        let width = min(pictureSize.tabletGuidePictureWidth(contentWidth: contentWidth), (tallest * 16 / 9).rounded())
+        let height = (width * 9 / 16).rounded()
+        return HStack(alignment: .top, spacing: 20) {
+            tabletPicture
+                .frame(width: width, height: height)
+            ViewThatFits(in: .vertical) {
+                VStack(alignment: .leading, spacing: 8) { tabletNowDetails(upNext: false) }
+                VStack(alignment: .leading, spacing: 6) { tabletNowDetails(upNext: false, compact: true) }
+            }
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+        }
+        .frame(height: height, alignment: .top)
+        .clipped()
+    }
+
+    @ViewBuilder private var tabletPicture: some View {
+        if live.playing && !fullscreen {
+            PlayerSurface(player: live.player, pictureInPicture: pictureInPicture,
+                          pgsOverlay: nil, allowsPictureInPicture: true)
+                .aspectRatio(16 / 9, contentMode: .fit)
+                .clipShape(RoundedRectangle(cornerRadius: 14))
+        } else if live.retuning {
+            RoundedRectangle(cornerRadius: 14).fill(Color.black)
+                .aspectRatio(16 / 9, contentMode: .fit)
+                .overlay { ProgressView().tint(.white) }
+                .accessibilityLabel("Changing channel")
+        } else if !live.playing {
+            ContentUnavailableView("Choose a channel", systemImage: "tv",
+                description: Text("Watch live television and browse what is on alongside the picture."))
+                .frame(maxWidth: .infinity)
+                .aspectRatio(16 / 9, contentMode: .fit)
+                .background(Palette.surface, in: RoundedRectangle(cornerRadius: 14))
+        }
+    }
+
+    /// `compact` is what fits beside a small picture: what is on, when, and
+    /// the picture's own controls. Record and Remind stay one tap away on
+    /// the programme itself.
+    @ViewBuilder private func tabletNowDetails(upNext: Bool, compact: Bool = false) -> some View {
+        if let channel = live.watching {
+            let airing = live.airing(channel, now: now)
+            HStack(spacing: 10) {
+                LiveTvStationChip(name: channel.guideName, logo: live.stationLogo(channel),
+                                  width: LiveTvStationChipMetrics.detail.width,
+                                  height: LiveTvStationChipMetrics.detail.height)
+                Text("LIVE · \(channel.title)").font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Palette.accent).lineLimit(1)
+            }
+            if compact {
+                Text(airing.now?.title ?? live.title ?? "Live television")
+                    .font(.headline).lineLimit(1)
+            } else {
+                Text(airing.now?.title ?? live.title ?? "Live television")
+                    .font(.title2.bold()).fixedSize(horizontal: false, vertical: true)
+                LiveTvFormatBadges(channel: channel)
+            }
+            if let programme = airing.now, compact {
+                Text("\(liveTvTime(programme.start))–\(liveTvTime(programme.end))")
+                    .font(.subheadline).foregroundStyle(Palette.muted)
+                LiveTvProgressLine(value: airing.progress ?? 0, height: 3)
+            } else if let programme = airing.now {
+                Text("\(liveTvTime(programme.start))–\(liveTvTime(programme.end))")
+                    .font(.subheadline).foregroundStyle(Palette.muted)
+                LiveTvProgressLine(value: airing.progress ?? 0, height: 3)
+                if let context = recordingContext(channel: channel, programme: programme) {
+                    Button { showingDvrActivity = true } label: {
+                        Label(context, systemImage: "record.circle.fill")
+                    }
+                }
+                programmeActions(channel, programme)
+            }
+            HStack {
+                Button { fullscreen = true; overlayVisible = true } label: {
+                    Label("Full screen", systemImage: "arrow.up.left.and.arrow.down.right")
+                }
+                LiveTvCaptionMenu(captions: live.captions)
+                Menu("More") {
+                    Button(muted ? "Unmute" : "Mute") { muted.toggle(); live.player.isMuted = muted }
+                    if pictureInPicture.isSupported {
+                        Button("Picture in picture") { pictureInPicture.toggle() }
+                    }
+                    Button("Stream information") { showingInfo = true }
+                    Button("Stop") { Task { await live.stop() } }
+                }
+            }.buttonStyle(.bordered)
+            if upNext, let next = airing.next {
+                Button { detailChannel = channel; detail = next } label: {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("UP NEXT · \(liveTvTime(next.start))").font(.caption.bold())
+                        Text(next.title).font(.headline)
+                    }.frame(maxWidth: .infinity, alignment: .leading).padding(16)
+                        .background(Palette.surface, in: RoundedRectangle(cornerRadius: 12))
+                }.buttonStyle(.plain)
+            }
+        }
+    }
+
     private var tabletWatchPanel: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                if live.playing && !fullscreen {
-                    PlayerSurface(player: live.player, pictureInPicture: pictureInPicture,
-                                  pgsOverlay: nil, allowsPictureInPicture: true)
-                        .aspectRatio(16 / 9, contentMode: .fit)
-                        .clipShape(RoundedRectangle(cornerRadius: 14))
-                } else if !live.playing {
-                    ContentUnavailableView("Choose a channel", systemImage: "tv",
-                        description: Text("Watch live television and browse what is on alongside the picture."))
-                        .frame(maxWidth: .infinity)
-                        .aspectRatio(16 / 9, contentMode: .fit)
-                        .background(Palette.surface, in: RoundedRectangle(cornerRadius: 14))
-                }
-                if let channel = live.watching {
-                    let airing = live.airing(channel, now: now)
-                    Text("LIVE · \(channel.title)").font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Palette.accent)
-                    Text(airing.now?.title ?? live.title ?? "Live television")
-                        .font(.title2.bold()).fixedSize(horizontal: false, vertical: true)
-                    if let programme = airing.now {
-                        Text("\(liveTvTime(programme.start))–\(liveTvTime(programme.end))")
-                            .font(.subheadline).foregroundStyle(Palette.muted)
-                        LiveTvProgressLine(value: airing.progress ?? 0, height: 3)
-                        if let context = recordingContext(channel: channel, programme: programme) {
-                            Button { showingDvrActivity = true } label: {
-                                Label(context, systemImage: "record.circle.fill")
-                            }
-                        }
-                        programmeActions(channel, programme)
-                    }
-                    HStack {
-                        Button { fullscreen = true; overlayVisible = true } label: {
-                            Label("Fullscreen", systemImage: "arrow.up.left.and.arrow.down.right")
-                        }
-                        Button { showingTouchGuide = true } label: {
-                            Label("Guide", systemImage: "rectangle.split.3x3")
-                        }
-                        Menu("More") {
-                            Button(muted ? "Unmute" : "Mute") { muted.toggle(); live.player.isMuted = muted }
-                            if pictureInPicture.isSupported {
-                                Button("Picture in picture") { pictureInPicture.toggle() }
-                            }
-                            Button("Stream information") { showingInfo = true }
-                            Button("Stop") { Task { await live.stop() } }
-                        }
-                    }.buttonStyle(.bordered)
-                    if let next = airing.next {
-                        Button { detailChannel = channel; detail = next } label: {
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text("UP NEXT · \(liveTvTime(next.start))").font(.caption.bold())
-                                Text(next.title).font(.headline)
-                            }.frame(maxWidth: .infinity, alignment: .leading).padding(16)
-                                .background(Palette.surface, in: RoundedRectangle(cornerRadius: 12))
-                        }.buttonStyle(.plain)
-                    }
-                }
+                tabletPicture
+                tabletNowDetails(upNext: true)
             }.padding(.bottom, 24)
         }
     }
@@ -3319,7 +3555,16 @@ struct LiveTvView: View {
                 Button("Close", action: onClose)
             }
             guideGrid
-        }.padding(16).background(Palette.bg)
+        }.padding(16).background(Palette.bg.opacity(0.88))
+    }
+
+    /// A 44 pt glyph over the full-screen picture, named for VoiceOver.
+    private func fullscreenButton(_ name: String, symbol: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol).font(.system(size: 18, weight: .semibold)).frame(width: 44, height: 44)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(name)
     }
 
     private var guideGrid: some View {
@@ -3381,20 +3626,29 @@ struct LiveTvView: View {
                     tvBrowseContent(contentWidth: contentWidth)
                 }
             } else {
+                let pictureWidth = pictureSize.tvOnNowPictureWidth(contentWidth: contentWidth)
+                // The column never gets narrower than its row of actions,
+                // however small the picture in it.
+                let columnWidth = max(pictureWidth, min(LiveTvView.tvDetailColumnFloor, contentWidth - LiveTvView.tvListColumnWidth - 24))
                 HStack(alignment: .top, spacing: 24) {
-                    tvChannelList.frame(width: LiveTvView.tvListColumnWidth)
-                    onNowDetail(contentWidth: contentWidth, contentHeight: contentHeight)
+                    tvChannelList.frame(width: max(LiveTvView.tvListColumnWidth, contentWidth - columnWidth - 24))
+                    onNowDetail(pictureWidth: pictureWidth, columnWidth: columnWidth, contentHeight: contentHeight)
                 }
             }
         }
     }
 
     static let tvListColumnWidth: CGFloat = 620
+    /// Room for Watch, Don't record, Record series and Forget reminder on one line.
+    static let tvDetailColumnFloor: Double = 820
+    /// The full-screen guide shows this many channels: enough to change
+    /// channel by, few enough that the picture keeps two thirds of the screen.
+    static let miniGuideRows = 3
+    static let miniGuideHeight = CGFloat(miniGuideRows) * LiveTvGridMetrics.rowHeight + 34 + 110
 
     /// The picture and everything known about what is on it, to the right of
     /// the list. The picture takes the width the list does not.
-    private func onNowDetail(contentWidth: Double, contentHeight: Double) -> some View {
-        let pictureWidth = max(420, contentWidth - Double(LiveTvView.tvListColumnWidth) - 24)
+    private func onNowDetail(pictureWidth: Double, columnWidth: Double, contentHeight: Double) -> some View {
         let pictureHeight = min(pictureWidth * 9 / 16, max(220, contentHeight - 120))
         return VStack(alignment: .leading, spacing: 12) {
             livePicture(width: pictureWidth, height: pictureHeight)
@@ -3403,20 +3657,24 @@ struct LiveTvView: View {
             if let channel = focusedTvChannel { channelSchedule(channel) }
             Spacer(minLength: 0)
         }
-        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .frame(width: columnWidth, alignment: .topLeading)
     }
 
     /// Reserve guide height for programmes; an idle preview has no action.
+    /// The stage is as tall as the chosen picture, so a larger picture costs
+    /// grid rows and nothing else moves.
     private func guideStage(contentWidth: Double) -> some View {
-        HStack(alignment: .top, spacing: 24) {
-            if live.playing {
-                livePicture(width: 284, height: 160)
+        let picture = pictureSize.tvGuidePicture
+        return HStack(alignment: .top, spacing: 24) {
+            if holdsPicture {
+                livePicture(width: picture.width, height: picture.height)
                     .modifier(detailInput(from: .picture, region: .guideStage))
             }
-            focusedProgrammeDetails(synopsisLines: 1, eyebrow: true, showFormats: false)
+            focusedProgrammeDetails(synopsisLines: holdsPicture ? pictureSize.tvGuideSynopsisLines : 1,
+                                    eyebrow: true, showFormats: holdsPicture && pictureSize != .small)
                 .frame(maxWidth: .infinity, alignment: .topLeading)
         }
-        .frame(height: 176)
+        .frame(height: holdsPicture ? picture.height + 16 : 176)
     }
 
     private enum DetailRegion { case onNow, guideStage }
@@ -3517,7 +3775,14 @@ struct LiveTvView: View {
     }
 
     private func returnToToolbar() {
-        focusedControl = lastToolbarFocus ?? (browse == .guide ? .guide : .channels)
+        let fallback: FocusTarget = browse == .guide ? .guide : .channels
+        // The picture sizes leave the toolbar when the picture does.
+        let sizes: [FocusTarget] = [.pictureSmall, .pictureMedium, .pictureLarge, .pictureFull]
+        if let last = lastToolbarFocus, !sizes.contains(last) || showsPictureSizes {
+            focusedControl = last
+        } else {
+            focusedControl = fallback
+        }
     }
 
     /// Up from the first row of the grid on the Guide page. Cells sit under
@@ -3653,6 +3918,7 @@ struct LiveTvView: View {
         .focusEffectDisabled()
         .focused($focusedControl, equals: .picture)
         .disabled(!live.playing)
+        .accessibilityIdentifier("live-picture")
     }
 
     private func focusedProgrammeDetails(synopsisLines: Int, eyebrow: Bool, showFormats: Bool = true) -> some View {
@@ -4147,17 +4413,6 @@ struct LiveTvView: View {
     #endif
 
     private func selectAiring(_ channel: LiveTvChannel) {
-        #if os(iOS)
-        if showingTouchGuide {
-            // Close the guide into the retained inline player. A cover cannot
-            // be presented by a root that is already presenting this sheet.
-            showingTouchGuide = false
-            if !live.playing || live.watching?.id != channel.id {
-                Task { await live.watch(channel) }
-            }
-            return
-        }
-        #endif
         if live.playing && live.watching?.id == channel.id {
             #if os(tvOS)
             // Selecting the playing channel in the temporary guide: the
@@ -4529,11 +4784,25 @@ struct LiveTvView: View {
                             }
                         }
                         Spacer()
-                        HStack {
-                            Button(muted ? "Unmute" : "Mute") { muted.toggle(); live.player.isMuted = muted }
-                            if pictureInPicture.isSupported { Button("PiP") { pictureInPicture.toggle() } }
-                            Button("Guide") { temporaryGuide = true; overlayGeneration &+= 1 }
-                            Button("Exit") { temporaryGuide = false; fullscreen = false }
+                        HStack(spacing: 0) {
+                            LiveTvCaptionMenu(captions: live.captions).labelStyle(.iconOnly)
+                                .frame(minWidth: 44, minHeight: 44)
+                            fullscreenButton(muted ? "Unmute" : "Mute",
+                                             symbol: muted ? "speaker.slash" : "speaker.wave.2") {
+                                muted.toggle(); live.player.isMuted = muted
+                            }
+                            if pictureInPicture.isSupported {
+                                fullscreenButton("Picture in picture", symbol: "pip") { pictureInPicture.toggle() }
+                            }
+                            fullscreenButton("Stream information", symbol: "info.circle") {
+                                showingInfo = true; overlayGeneration &+= 1
+                            }
+                            fullscreenButton("Guide", symbol: "rectangle.split.3x3") {
+                                temporaryGuide = true; overlayGeneration &+= 1
+                            }
+                            fullscreenButton("Exit full screen", symbol: "arrow.down.right.and.arrow.up.left") {
+                                temporaryGuide = false; fullscreen = false
+                            }
                         }
                     }
                     Spacer()
@@ -4569,8 +4838,9 @@ struct LiveTvView: View {
             #endif
             #if os(tvOS)
             if temporaryGuide {
-                // The identical panel the Over picture layout draws, so the
-                // grid a viewer meets from fullscreen is the grid they know.
+                // A lower third, not a page: three rows of the grid the viewer
+                // knows, on a scrim, with the picture still running above and
+                // showing through it.
                 GeometryReader { geometry in
                     VStack {
                         Spacer()
@@ -4592,7 +4862,7 @@ struct LiveTvView: View {
                             }
                             tvBrowseContent(
                                 contentWidth: max(640, Double(geometry.size.width) - 40),
-                                rows: 5
+                                rows: LiveTvView.miniGuideRows
                             )
                         }
                         // The guide's scroll/focus subtree must own Back.
@@ -4604,8 +4874,8 @@ struct LiveTvView: View {
                             apply: { outcome, _ in applyLiveOutcome(outcome) }
                         )
                         .padding(20)
-                        .frame(height: 520)
-                        .background(Palette.bg)
+                        .frame(height: LiveTvView.miniGuideHeight)
+                        .background(Palette.bg.opacity(0.86))
                     }
                 }
                 .transition(.move(edge: .bottom))
@@ -4615,11 +4885,12 @@ struct LiveTvView: View {
                 GeometryReader { geometry in
                     VStack {
                         Spacer(minLength: 0)
+                        // A lower third: the picture keeps most of the screen.
                         touchGuidePanel {
                             temporaryGuide = false
                             overlayGeneration &+= 1
                         }
-                        .frame(height: max(220, geometry.size.height * 0.6))
+                        .frame(height: max(220, geometry.size.height * 0.42))
                         .clipShape(RoundedRectangle(cornerRadius: 16))
                     }.padding(12)
                 }

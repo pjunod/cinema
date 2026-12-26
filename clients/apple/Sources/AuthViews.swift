@@ -9,6 +9,10 @@ enum ConnectionCode {
         var candidate = payload.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !candidate.isEmpty else { return nil }
 
+        // Another screen's sign-in code scanned before this device has a
+        // server: the server it names is the useful part.
+        if let link = DeviceSignInLink.parse(candidate) { candidate = link.webOrigin }
+
         if let code = URLComponents(string: candidate), code.scheme?.lowercased() == "plurx" {
             guard code.host?.lowercased() == "connect",
                   let encodedOrigin = code.queryItems?.first(where: {
@@ -35,10 +39,18 @@ struct PrimaryButton: View {
     var disabled: Bool = false
     let action: () -> Void
 
+    private var busyInk: Color {
+        #if os(tvOS)
+        return .white
+        #else
+        return Palette.accentInk
+        #endif
+    }
+
     var body: some View {
         Button(action: action) {
             ZStack {
-                if busy { ProgressView().tint(.white) }
+                if busy { ProgressView().tint(busyInk) }
                 Text(title).fontWeight(.semibold).opacity(busy ? 0 : 1)
             }
         }
@@ -58,6 +70,7 @@ private struct AuthScaffold<Content: View>: View {
     let error: String?
     var showReport = true
     var identityOrigin: String? = nil
+    var maxWidth: CGFloat = 460
     @ViewBuilder var content: Content
 
     var body: some View {
@@ -96,7 +109,7 @@ private struct AuthScaffold<Content: View>: View {
                 #endif
             }
         }
-        .frame(maxWidth: 460)
+        .frame(maxWidth: maxWidth)
         .padding(30)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -370,11 +383,84 @@ struct QRCodeScannerView: UIViewControllerRepresentable {
 
 struct LoginView: View {
     @EnvironmentObject var model: AppModel
+    @Environment(\.scenePhase) private var scenePhase
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    #endif
+    @StateObject private var deviceSignIn = DeviceSignInController()
     @State private var username = ""
     @State private var password = ""
 
+    private var sideBySide: Bool {
+        #if os(tvOS)
+        return true
+        #else
+        return horizontalSizeClass == .regular
+        #endif
+    }
+
+    private struct DeviceSignInRun: Equatable {
+        let foreground: Bool
+        let attempt: Int
+    }
+
     var body: some View {
-        AuthScaffold(subtitle: model.serverName ?? model.origin, error: model.authError, showReport: false, identityOrigin: model.origin) {
+        let run = DeviceSignInRun(foreground: scenePhase != .background, attempt: deviceSignIn.attempt)
+        screen
+            .onAppear { if username.isEmpty { username = model.username ?? "" } }
+            // Cancelled when this screen goes away (a password sign-in
+            // included) and while the app is in the background.
+            .task(id: run) {
+                guard run.foreground else { return }
+                await deviceSignIn.run(model: model)
+            }
+    }
+
+    @ViewBuilder
+    private var screen: some View {
+        #if os(tvOS)
+        scaffold
+        #else
+        // The code sits under the form on a phone, which then needs to scroll.
+        GeometryReader { proxy in
+            ScrollView {
+                scaffold.frame(minHeight: proxy.size.height)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+        }
+        #endif
+    }
+
+    private var scaffold: some View {
+        AuthScaffold(subtitle: model.serverName ?? model.origin, error: model.authError, showReport: false,
+                     identityOrigin: model.origin, maxWidth: sideBySide ? 960 : 460) {
+            // One layout that changes axis, so neither a rotation nor the
+            // panel arriving rebuilds the fields or moves focus off them.
+            let layout = sideBySide
+                ? AnyLayout(HStackLayout(alignment: .center, spacing: panelSpacing))
+                : AnyLayout(VStackLayout(spacing: 24))
+            layout {
+                form
+                    .frame(maxWidth: 400)
+                    .deviceSignInFocusSection()
+                if deviceSignIn.state != .hidden {
+                    DeviceSignInPanel(controller: deviceSignIn)
+                        .deviceSignInFocusSection()
+                }
+            }
+        }
+    }
+
+    private var panelSpacing: CGFloat {
+        #if os(tvOS)
+        return 80
+        #else
+        return 32
+        #endif
+    }
+
+    private var form: some View {
+        VStack(spacing: 16) {
             TextField("Username", text: $username)
                 .plurxFieldStyle()
                 .font(.system(.body, design: .monospaced))
@@ -399,10 +485,21 @@ struct LoginView: View {
                 .buttonStyle(.plain)
                 #endif
         }
-        .onAppear { if username.isEmpty { username = model.username ?? "" } }
     }
 
     private func signIn() { Task { await model.login(username, password) } }
+}
+
+private extension View {
+    /// Lets the remote move across to a button beside the form.
+    @ViewBuilder
+    func deviceSignInFocusSection() -> some View {
+        #if os(tvOS)
+        focusSection()
+        #else
+        self
+        #endif
+    }
 }
 
 /// A saved token is still valid until the server explicitly rejects it. A

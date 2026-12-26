@@ -1,19 +1,24 @@
 package tv.plurx.app.ui
 
+import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
+import com.google.zxing.EncodeHintType
 import com.google.zxing.RGBLuminanceSource
 import com.google.zxing.common.HybridBinarizer
 import com.google.zxing.qrcode.QRCodeReader
+import com.google.zxing.qrcode.QRCodeWriter
 import java.awt.image.BufferedImage
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import javax.imageio.ImageIO
+import kotlinx.serialization.json.*
 import org.junit.Assert.*
 import org.junit.Test
+import tv.plurx.app.data.SharedSharingValidation
 
 class SharingInvitationQRTest {
     @Test fun invitationPngRoundTripPreservesTheExactSecretAtTypicalAndMaximumSizes() {
-        for (size in listOf(800, SHARING_QR_MAX_BYTES)) {
+        for (size in listOf(800, SHARING_QR_MEDIUM_BYTES, SHARING_QR_MEDIUM_BYTES + 1, SHARING_QR_MAX_BYTES)) {
             val prefix = "cinema-share-v1:"
             val invitation = prefix + "a".repeat(size - prefix.length)
             val matrix = sharingInvitationQR(invitation)
@@ -25,6 +30,30 @@ class SharingInvitationQRTest {
             val source = RGBLuminanceSource(decodedImage.width, decodedImage.height, pixels)
             assertEquals(invitation, QRCodeReader().decode(BinaryBitmap(HybridBinarizer(source))).text)
         }
+    }
+    /** `tests/sharing/protocol-cases.json` `invitation_qr`: the QR-only compact form restores the exact
+     *  invitation text after an image round trip; a malformed or oversized one is refused. */
+    @Test fun scannedCompactQrRestoresTheExactInvitationText() {
+        val cases = Json.parseToJsonElement(checkNotNull(javaClass.classLoader?.getResource("protocol-cases.json")).readText())
+            .jsonObject.getValue("invitation_qr").jsonObject
+        fun rows(key: String) = cases.getValue(key).jsonArray.map { it.jsonObject }.also { assertTrue(it.isNotEmpty()) }
+        fun JsonObject.text(key: String) = getValue(key).jsonPrimitive.content
+        fun refused(id: String, qr: String) =
+            assertTrue(id, runCatching { SharedSharingValidation.scannedInvitation(qr) }.exceptionOrNull() is IllegalArgumentException)
+        for (row in rows("accepted")) {
+            val matrix = QRCodeWriter().encode(row.text("qr"), BarcodeFormat.QR_CODE, 768, 768, mapOf(EncodeHintType.MARGIN to 4))
+            val pixels = IntArray(matrix.width * matrix.height) { if (matrix[it % matrix.width, it / matrix.width]) 0 else 0xFFFFFF }
+            val read = QRCodeReader().decode(BinaryBitmap(HybridBinarizer(RGBLuminanceSource(matrix.width, matrix.height, pixels)))).text
+            assertEquals(row.text("id"), row.text("invitation"), SharedSharingValidation.scannedInvitation(read))
+            assertEquals(row.text("invitation"), SharedSharingValidation.scannedInvitation(row.text("invitation")))
+            // Only a scan reads the compact form: the text path stays v1.
+            assertFalse(SharedSharingValidation.invitation(row.text("qr")))
+        }
+        for (row in rows("refused")) refused(row.text("id"), row.text("qr"))
+        val small = rows("accepted").first().text("qr"); val (head, tail) = small.split("\n")
+        fun sized(length: Int) = head.dropLast(1) + " ".repeat(length - small.length) + "}\n" + tail
+        assertTrue(SharedSharingValidation.scannedInvitation(sized(SHARING_QR_MAX_BYTES)).startsWith("cinema-connect-v1:"))
+        refused("oversized", sized(SHARING_QR_MAX_BYTES + 1))
     }
     @Test fun oversizedAndUnrelatedQrMaterialIsRefusedWithTextFallbackAvailable() {
         for (invalid in listOf("https://example.test", "cinema-share-v1:" + "a".repeat(SHARING_QR_MAX_BYTES), "cinema-share-v1:abc\n")) {

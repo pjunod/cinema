@@ -1869,17 +1869,17 @@ mod tests {
         );
         #[cfg(feature = "hiqlite-store")]
         {
-            // 22 shared slots; on Linux the finite DVR trial's two capture
+            // 23 shared slots; on Linux the finite DVR trial's two capture
             // census watches (34eecfab4) follow every one of them.
             let linux_trial_slots = if cfg!(target_os = "linux") { 2 } else { 0 };
-            assert_eq!(tables.len(), 22 + linux_trial_slots);
+            assert_eq!(tables.len(), 23 + linux_trial_slots);
             assert_eq!(
-                &tables[17..19],
+                &tables[18..20],
                 &["offline_source_probes", "offline_packages"]
             );
-            assert_eq!(tables[19], "cluster_node_activity_keys");
-            assert_eq!(tables[20], "background_job_waiters");
-            assert_eq!(tables[21], "cluster_node_capabilities");
+            assert_eq!(tables[20], "cluster_node_activity_keys");
+            assert_eq!(tables[21], "background_job_waiters");
+            assert_eq!(tables[22], "cluster_node_capabilities");
         }
         #[cfg(target_os = "linux")]
         assert_eq!(

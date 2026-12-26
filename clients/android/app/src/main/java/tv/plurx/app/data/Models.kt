@@ -67,6 +67,68 @@ data class User(
 @Serializable
 data class LoginResp(val token: String, val user: User)
 
+/* Sign in a new device from a signed-in one (docs/features/DEVICE-SIGN-IN.md). */
+
+/** Neither field has a default, so that both are always encoded. `nearby`
+ *  asks for the number signed-in devices on this network can be prompted with. */
+@Serializable
+data class DeviceSignInStartReq(val device: String, val nearby: Boolean)
+
+@Serializable
+data class DeviceSignInStart(
+    val id: String,
+    val code: String,
+    val secret: String,
+    val expires_in: Long,
+    val interval: Long = 2,
+    /** The number to show; absent when the server cannot prompt for this request. */
+    val match: Int? = null,
+)
+
+@Serializable
+data class DeviceSignInPollReq(val secret: String)
+
+/** `token` and `user` arrive once, with `status == "approved"`. */
+@Serializable
+data class DeviceSignInPoll(
+    val status: String,
+    val expires_in: Long? = null,
+    val token: String? = null,
+    val user: User? = null,
+)
+
+@Serializable
+data class DeviceSignInClaimReq(val code: String)
+
+/** A request a signed-in device on the same network may be prompted for. */
+@Serializable
+data class DeviceSignInNearby(
+    val id: String,
+    val device: String? = null,
+    val expires_in: Long = 0,
+    val choices: List<Int> = emptyList(),
+)
+
+/** A null `poll_after` means: stop asking until the next time in front. */
+@Serializable
+data class DeviceSignInNearbyList(
+    val requests: List<DeviceSignInNearby> = emptyList(),
+    val poll_after: Long? = null,
+)
+
+@Serializable
+data class DeviceSignInNumberReq(val number: Int)
+
+@Serializable
+data class DeviceSignInClaim(
+    val id: String,
+    /** Null when the new device gave no label. */
+    val device: String? = null,
+    val address: String = "",
+    val same_network: Boolean = false,
+    val expires_in: Long = 0,
+)
+
 /**
  * `GET /api/v1/features` — which optional sections the server has switched
  * on, readable by any signed-in user (the switches themselves live in the
@@ -125,6 +187,8 @@ data class Item(
     val overview: String? = null,
     val poster: String? = null,
     val backdrop: String? = null,
+    /** The title's own artwork logo, on a movie or show's detail only. */
+    val logo: String? = null,
     val season_number: Int? = null,
     val episode_number: Int? = null,
     val air_date: String? = null,

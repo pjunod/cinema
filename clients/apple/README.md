@@ -155,6 +155,9 @@ only what this hardware genuinely can't play.
 - **Autoplay next episode**, including rollover to the next season; it is on
   by default to match the web client and can be toggled in the player or
   Settings.
+- **Captions on this device** (iOS/tvOS 26) when no stored track fits: the
+  app recognizes the soundtrack itself from bounded audio windows, and nothing
+  is uploaded or kept. [What it does and what is unmeasured](../../docs/features/DEVICE-CAPTIONS.md).
 - **Resume and progress** every 10 seconds and on exit, driving watch state and
   the server-side **Trakt** scrobble.
 - **Default audio/subtitle language** (English out of the box) in Settings, mapped
@@ -412,6 +415,18 @@ clients/apple/
 One authenticated path backs everything: API/image requests carry the bearer
 header, and AVPlayer/image URLs that can't set headers carry `?token=` inline —
 both accepted by the server's `AuthUser` extractor.
+
+## Top Shelf
+
+`TopShelf/` is a second tvOS target, `tv.plurx.app.topshelf`: the process the
+Apple TV home screen asks for Cinema's rows. It shares `TopShelfAccess.swift`,
+`TopShelfRows.swift`, `TokenVault.swift` and `PrivateServerCertificate.swift`
+with the app, and one app group,
+`group.tv.plurx.app` (`tvOS.entitlements`, `TopShelf.entitlements`), which
+carries the sign-in and the pictures the home screen draws. Automatic signing
+with `-allowProvisioningUpdates` registers the group and the extension's App ID
+on the first signed archive; manual profiles must carry both. An unsigned build
+has no group, so it shows only the still banner.
 
 ## Feature parity
 

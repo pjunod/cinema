@@ -1010,10 +1010,11 @@ project. Like acorn, it never reaches a browser, the binary, or a native client.
 
 Linux Docker images and native macOS packages carry whisper.cpp 1.9.2 at
 commit `306c88f4d1286aec1bf96e544632897886af5501`, including its vendored
-ggml CPU implementation. The recognizer runs as a separate program. Its
+ggml CPU implementation and, in the macOS package, its Metal implementation
+with the shader library embedded. The recognizer runs as a separate program. Its
 [MIT license](licenses/whisper.cpp.LICENSE.txt), Copyright (c) 2023–2026 The
 ggml authors, travels inside the `subtitle-engine/` package. The recipe pins
-the source archive SHA-256, portable CPU build options and executable digest
+the source archive SHA-256, each platform's exact build options and executable digest
 in the package manifest; `scripts/build-subtitle-engine` verifies them.
 
 OpenAI Whisper model weights converted to GGML are separately downloaded
@@ -1027,7 +1028,8 @@ Copyright (c) 2022 OpenAI, travels with the engine distribution.
 The small `self-test.wav` speech fixture comes from the pinned whisper.cpp
 source and is redistributed under its MIT repository license. It is an
 excerpt of President John F. Kennedy's January 20, 1961 inaugural address,
-a United States government presidential speech. The adjacent provenance
+a United States government presidential speech. The Apple and Android apps bundle the same
+file as the clip Settings → Developer times on-device captions with. The adjacent provenance
 record pins its source URL, SHA-256, byte count and historical source. It
 tests recognizer operation and timed output, not movie recognition quality.
 `tests/operations/test_subtitle_engine_package.py` holds the catalog, fixture

@@ -230,7 +230,7 @@ struct PDFReaderView: View {
                         Text(errorMessage ?? "Cinema could not open this document.")
                     } actions: {
                         Button("Try Again") { generation += 1 }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(.accentProminent)
                     }
                 }
             }

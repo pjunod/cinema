@@ -59,7 +59,7 @@ class OfficialWorkspaceRustTests(unittest.TestCase):
                 release.workspace.compiled_targets()
             self.assertIn("--no-run", compile_run.call_args.args[0])
             self.assertEqual(compile_run.call_args.kwargs["env"],
-                             {**environment, "RUST_MIN_STACK": "16777216"})
+                             {**environment, "RUST_MIN_STACK": "33554432"})
             self.assertEqual(dict(release.os.environ), environment)
 
     def daemon_cases(self, name):
@@ -363,6 +363,7 @@ class OfficialWorkspaceRustTests(unittest.TestCase):
             with patch.object(release, "OUTPUT", output), patch.object(release, "PLAN", plan), \
                     patch.object(release.sys, "platform", "linux"), \
                     patch.dict(sys.modules, {"resource": resource}), \
+                    patch.object(release.crash_evidence, "CrashEvidence"), \
                     patch.object(release, "run_daemon_shard") as run:
                 def check_launch(*_args, **_kwargs):
                     resource.setrlimit.assert_called_once_with(

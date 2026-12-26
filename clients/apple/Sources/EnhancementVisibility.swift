@@ -12,6 +12,8 @@ enum EnhancementPalette {
     static let amber = Color(red: 0xE0 / 255, green: 0xA2 / 255, blue: 0x2E / 255)
     static let green = Color(red: 0x3F / 255, green: 0xB9 / 255, blue: 0x6B / 255)
     static let gold = Color(red: 0xC9 / 255, green: 0x9A / 255, blue: 0x2B / 255)
+    /// Gold as text. Marquee's warning colour is the same hue and reads on its light page.
+    static var goldText: Color { Palette.isMarquee ? StatusPalette.color(.warn) : gold }
 }
 
 enum FactMetrics {
@@ -86,7 +88,7 @@ struct FactCell: View {
         VStack(alignment: .leading, spacing: 1) {
             Text(fact.value)
                 .font(.system(size: FactMetrics.valueSize, weight: .semibold, design: .rounded))
-                .foregroundStyle(fact.emphasis == .dolbyVision ? EnhancementPalette.gold : Palette.onBg)
+                .foregroundStyle(fact.emphasis == .dolbyVision ? EnhancementPalette.goldText : Palette.onBg)
                 .lineLimit(fact.emphasis == .wide ? 3 : 2)
                 .fixedSize(horizontal: false, vertical: true)
             Text(fact.label)

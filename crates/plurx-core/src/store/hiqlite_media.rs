@@ -11,16 +11,17 @@ use super::hiqlite::{
     database_error, trace_statement, validate_sql, HiqliteAuthStore, TimedClient,
 };
 use super::offload::MARK_KEPT_PREDICATE;
+use super::title_logos::{TitleLogoCandidate, TitleLogoOutcome};
 use super::{
     directory_family_identity, directory_family_path_bounds, directory_matches_movie_path,
     directory_matches_show_path, item_sort_order_by, normalized_directory, ArtworkInventoryItem,
     ArtworkRepairFence, BoundedPlaybackPlanningSnapshot, DvPacketSampleCandidate,
     IdentityRepairBlocker, IdentityRepairFile, IdentityRepairItem, IdentityRepairSnapshot,
     IdentityRepairWatch, MediaStore, MissingFieldOrder, MissingVideoCodecTag, ProgressRails,
-    ReconcileOutcome, RootFingerprintStatus, RootRemovalOutcome, SeriesHintOutcome, WatchStore,
-    WatchSummary, IDENTITY_REPAIR_EPISODES_MAX, IDENTITY_REPAIR_FILES_MAX,
-    IDENTITY_REPAIR_SEASONS_MAX, IDENTITY_REPAIR_SHOWS_MAX, IDENTITY_REPAIR_SHOWS_MIN,
-    IDENTITY_REPAIR_WATCHES_MAX, TOP_LEVEL_ITEM_PREDICATE,
+    ReconcileOutcome, RootFingerprintStatus, RootRemovalOutcome, SeriesHintOutcome,
+    StoredAudioStreams, WatchStore, WatchSummary, IDENTITY_REPAIR_EPISODES_MAX,
+    IDENTITY_REPAIR_FILES_MAX, IDENTITY_REPAIR_SEASONS_MAX, IDENTITY_REPAIR_SHOWS_MAX,
+    IDENTITY_REPAIR_SHOWS_MIN, IDENTITY_REPAIR_WATCHES_MAX, TOP_LEVEL_ITEM_PREDICATE,
 };
 use crate::domain::DolbyVisionFacts;
 use crate::domain::{
@@ -275,6 +276,7 @@ impl From<&mut Row<'_>> for ArtworkInventoryItem {
             id: row.get("id"),
             poster_path: row.get("poster_path"),
             backdrop_path: row.get("backdrop_path"),
+            logo_path: row.get("logo_path"),
         }
     }
 }
@@ -1231,6 +1233,24 @@ impl HiqliteAuthStore {
                 )
             })
             .collect())
+    }
+
+    pub(super) async fn local_title_logo(
+        &self,
+        item_id: i64,
+    ) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .client()
+            .query_map::<ArtworkFilenameRow, _>(
+                "local_title_logo",
+                crate::store::title_logos::CURRENT,
+                params!(item_id),
+            )
+            .await
+            .map_err(database_error)?
+            .into_iter()
+            .next()
+            .map(|row| row.filename))
     }
 
     pub(super) async fn local_get_item_children(
@@ -2524,9 +2544,13 @@ impl MediaStore for HiqliteAuthStore {
         self.client()
             .query_map::<ArtworkInventoryItem, _>(
                 "items_with_artwork",
-                "SELECT id, poster_path, backdrop_path FROM items \
-                 WHERE poster_path IS NOT NULL OR backdrop_path IS NOT NULL \
-                 ORDER BY id",
+                "SELECT i.id, i.poster_path, i.backdrop_path, logo.filename AS logo_path \
+                 FROM items i \
+                 LEFT JOIN title_logos_r1 logo \
+                   ON logo.item_id = i.id AND logo.tmdb_id = i.tmdb_id \
+                 WHERE i.poster_path IS NOT NULL OR i.backdrop_path IS NOT NULL \
+                    OR logo.filename IS NOT NULL \
+                 ORDER BY i.id",
                 params!(),
             )
             .await
@@ -2537,28 +2561,123 @@ impl MediaStore for HiqliteAuthStore {
         &self,
         after_item_id: i64,
         limit: i64,
-    ) -> Result<Vec<Item>, StoreError> {
+    ) -> Result<Vec<ArtworkInventoryItem>, StoreError> {
         if after_item_id < 0 || !(1..=256).contains(&limit) {
             return Err(StoreError::Task(
                 "invalid artwork inventory page".to_owned(),
             ));
         }
-        items(
-            self.client()
-                .query_consistent_map::<ItemRow, _>(
-                    "items_with_artwork_page",
-                    format!(
-                        "SELECT {i} FROM items i
-                         WHERE i.id > $1
-                           AND (i.poster_path IS NOT NULL OR i.backdrop_path IS NOT NULL)
-                         ORDER BY i.id LIMIT $2",
-                        i = item_cols("i")
-                    ),
-                    params!(after_item_id, limit),
-                )
-                .await
-                .map_err(database_error)?,
-        )
+        self.client()
+            .query_consistent_map::<ArtworkInventoryItem, _>(
+                "items_with_artwork_page",
+                "SELECT i.id, i.poster_path, i.backdrop_path, logo.filename AS logo_path \
+                 FROM items i \
+                 LEFT JOIN title_logos_r1 logo \
+                   ON logo.item_id = i.id AND logo.tmdb_id = i.tmdb_id \
+                 WHERE i.id > $1 \
+                   AND (i.poster_path IS NOT NULL OR i.backdrop_path IS NOT NULL \
+                        OR logo.filename IS NOT NULL) \
+                 ORDER BY i.id LIMIT $2",
+                params!(after_item_id, limit),
+            )
+            .await
+            .map_err(database_error)
+    }
+
+    async fn title_logo(&self, item_id: i64) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .client()
+            // authority: the fallback when the bounded replica is not proven fresh.
+            .query_consistent_map::<ArtworkFilenameRow, _>(
+                "title_logo",
+                crate::store::title_logos::CURRENT,
+                params!(item_id),
+            )
+            .await
+            .map_err(database_error)?
+            .into_iter()
+            .next()
+            .map(|row| row.filename))
+    }
+
+    async fn title_logo_candidates(
+        &self,
+        now: i64,
+        limit: i64,
+    ) -> Result<Vec<TitleLogoCandidate>, StoreError> {
+        #[derive(Debug)]
+        struct CandidateRow {
+            item_id: i64,
+            kind: String,
+            tmdb_id: i64,
+        }
+        impl From<&mut Row<'_>> for CandidateRow {
+            fn from(row: &mut Row<'_>) -> Self {
+                Self {
+                    item_id: row.get("id"),
+                    kind: row.get("kind"),
+                    tmdb_id: row.get("tmdb_id"),
+                }
+            }
+        }
+        Ok(self
+            .client()
+            // authority: a stale page would ask TMDB again for titles just recorded.
+            .query_consistent_map::<CandidateRow, _>(
+                "title_logo_candidates",
+                crate::store::title_logos::CANDIDATES,
+                params!(now, limit.max(0)),
+            )
+            .await
+            .map_err(database_error)?
+            .into_iter()
+            .filter_map(|row| {
+                Some(TitleLogoCandidate {
+                    item_id: row.item_id,
+                    kind: ItemKind::parse(&row.kind)?,
+                    tmdb_id: row.tmdb_id,
+                })
+            })
+            .collect())
+    }
+
+    async fn put_title_logo(
+        &self,
+        candidate: &TitleLogoCandidate,
+        outcome: &TitleLogoOutcome,
+        now: i64,
+    ) -> Result<bool, StoreError> {
+        let (filename, retry_at, keep) = crate::store::title_logos::upsert_values(outcome, now);
+        let changed = self
+            .client()
+            .execute(
+                "put_title_logo",
+                crate::store::title_logos::UPSERT,
+                params!(
+                    filename,
+                    now,
+                    retry_at,
+                    candidate.item_id,
+                    candidate.tmdb_id,
+                    keep
+                ),
+            )
+            .await
+            .map_err(database_error)?;
+        Ok(changed == 1)
+    }
+
+    async fn forget_title_logo(&self, item_id: i64, filename: &str) -> Result<bool, StoreError> {
+        let changed = self
+            .client()
+            .execute(
+                "forget_title_logo",
+                crate::store::title_logos::FORGET,
+                params!(item_id, filename),
+            )
+            .await
+            .map_err(database_error)?;
+        Ok(changed == 1)
     }
 
     async fn artwork_filename_is_referenced(&self, filename: &str) -> Result<bool, StoreError> {
@@ -2568,7 +2687,11 @@ impl MediaStore for HiqliteAuthStore {
                 "artwork_filename_is_referenced",
                 "SELECT 1 AS count FROM items
                   WHERE poster_path = $1 OR backdrop_path = $1
-                  LIMIT 1",
+                 UNION ALL
+                 SELECT 1 AS count FROM title_logos_r1 logo
+                  JOIN items i ON i.id = logo.item_id AND i.tmdb_id = logo.tmdb_id
+                  WHERE logo.filename = $1
+                 LIMIT 1",
                 params!(filename),
             )
             .await
@@ -2603,7 +2726,11 @@ impl MediaStore for HiqliteAuthStore {
                   WHERE poster_path IN (SELECT value FROM json_each($1))
                  UNION
                  SELECT backdrop_path AS filename FROM items
-                  WHERE backdrop_path IN (SELECT value FROM json_each($1))",
+                  WHERE backdrop_path IN (SELECT value FROM json_each($1))
+                 UNION
+                 SELECT logo.filename AS filename FROM title_logos_r1 logo
+                  JOIN items i ON i.id = logo.item_id AND i.tmdb_id = logo.tmdb_id
+                  WHERE logo.filename IN (SELECT value FROM json_each($1))",
                 params!(encoded),
             )
             .await
@@ -3828,6 +3955,81 @@ impl MediaStore for HiqliteAuthStore {
                 probe_json: row.probe_json,
             })
             .collect())
+    }
+
+    async fn files_with_stored_audio_streams(
+        &self,
+        after_id: i64,
+        limit: i64,
+    ) -> Result<Vec<StoredAudioStreams>, StoreError> {
+        #[derive(Debug)]
+        struct StoredRow(StoredAudioStreams);
+        impl From<&mut Row<'_>> for StoredRow {
+            fn from(row: &mut Row<'_>) -> Self {
+                Self(StoredAudioStreams {
+                    id: row.get("id"),
+                    path: row.get("path"),
+                    size: row.get("size"),
+                    mtime: row.get("mtime"),
+                    probe_json: row.get("probe_json"),
+                    audio_streams: row.get("audio_streams"),
+                })
+            }
+        }
+        // An empty page stamps the backfill done for good, and the cursor
+        // passes ids without revisiting them in a pass, so a lagging replica
+        // could leave a committed mislabelled row on direct play.
+        Ok(self
+            .client()
+            // authority: an empty page stamps the backfill done for good.
+            .query_consistent_map::<StoredRow, _>(
+                "files_with_stored_audio_streams",
+                "SELECT id, path, size, mtime, probe_json, audio_streams FROM files \
+                  WHERE probe_json IS NOT NULL \
+                    AND audio_streams IS NOT NULL AND audio_streams != '[]' \
+                    AND instr(audio_streams, '\"sample_entry\":') = 0 \
+                    AND EXISTS ( \
+                          SELECT 1 FROM ( \
+                            SELECT ',' || CASE WHEN json_valid(files.probe_json) \
+                                THEN json_extract(files.probe_json, '$.format.format_name') \
+                                END || ',' AS names) \
+                           WHERE instr(names, ',mp4,') > 0 OR instr(names, ',mov,') > 0) \
+                    AND id > $1 \
+                  ORDER BY id LIMIT $2",
+                params!(after_id, limit.max(0)),
+            )
+            .await
+            .map_err(database_error)?
+            .into_iter()
+            .map(|row| row.0)
+            .collect())
+    }
+
+    async fn set_file_audio_streams(
+        &self,
+        candidate: &StoredAudioStreams,
+        audio_streams: &str,
+    ) -> Result<bool, StoreError> {
+        let changed = self
+            .client()
+            .execute(
+                "set_file_audio_streams",
+                "UPDATE files SET audio_streams = $1 \
+                  WHERE id = $2 AND path = $3 AND size = $4 AND mtime = $5 \
+                    AND probe_json = $6 AND audio_streams = $7",
+                params!(
+                    audio_streams,
+                    candidate.id,
+                    candidate.path.as_str(),
+                    candidate.size,
+                    candidate.mtime,
+                    candidate.probe_json.as_str(),
+                    candidate.audio_streams.as_str()
+                ),
+            )
+            .await
+            .map_err(database_error)?;
+        Ok(changed == 1)
     }
 
     async fn files_missing_luminance(

@@ -642,15 +642,7 @@ fn android_dv_delivery_native_progressive_mux_retains_record_and_rpus() {
             .arg(&input)
             .args(["-map", "0:v:0", "-an", "-sn", "-c:v", "copy"])
             .args(progressive_hevc_copy_args(&media, false, true, false))
-            .args([
-                "-avoid_negative_ts",
-                "make_zero",
-                "-movflags",
-                "frag_keyframe+empty_moov+default_base_moof+delay_moov",
-                "-f",
-                "mp4",
-            ])
-            .arg(&output);
+            .args(finished_progressive_args(None, &output));
         let result = command.output().expect("run progressive mux");
         assert!(
             result.status.success(),
@@ -1329,6 +1321,7 @@ fn remux_omission_uses_the_preferred_audio_instead_of_stream_zero() {
 
     let track = |index: i64, language: &str, default: bool| AudioStream {
         stream_id: None,
+        sample_entry: None,
         commentary: false,
         descriptions: false,
         profile: None,
@@ -1391,6 +1384,7 @@ fn preferred_truehd_audio_is_transcoded_for_android_hdr_remux() {
         audio_streams: vec![
             AudioStream {
                 stream_id: None,
+                sample_entry: None,
                 commentary: false,
                 descriptions: false,
                 profile: None,
@@ -1405,6 +1399,7 @@ fn preferred_truehd_audio_is_transcoded_for_android_hdr_remux() {
             },
             AudioStream {
                 stream_id: None,
+                sample_entry: None,
                 commentary: false,
                 descriptions: false,
                 profile: None,
@@ -3052,17 +3047,8 @@ fn progressive_remux_keeps_every_extension_block_from_start_and_seek() {
             .arg(&input)
             .args(["-map", "0:V:0?", "-an", "-sn", "-c:v", "copy"])
             .args(progressive_hevc_copy_args(&media, false, true, false))
-            .args([
-                "-avoid_negative_ts",
-                "make_zero",
-                "-video_track_timescale",
-                &timescale.to_string(),
-                "-movflags",
-                "frag_keyframe+empty_moov+default_base_moof+delay_moov",
-                "-f",
-                "mp4",
-            ])
-            .arg(&output);
+            .args(["-video_track_timescale", &timescale.to_string()])
+            .args(finished_progressive_args(Some(start), &output));
         let result = command.output().expect("run progressive mux");
         assert!(
             result.status.success(),
@@ -3415,4 +3401,118 @@ fn compatible_hdr_base_override_refuses_a_base_that_cannot_be_delivered() {
         decision.preserve_dolby_vision,
         "a copy this node cannot strip"
     );
+}
+
+/// A progressive copy shows every picture and sound at its own film time, from
+/// the start and after a seek that lands on the film's first picture: with
+/// B-frames, whose decoding starts before zero, with sound a correction moves
+/// ahead of the film or behind it, and with a source clock of one tick a frame.
+/// A first picture that comes seconds after its sound is held from zero.
+#[test]
+fn progressive_copy_keeps_film_time() {
+    use std::process::Command;
+    plurx_core::testfixtures::require_ffmpeg();
+    let dir = crate::test_tempdir().expect("progressive clock");
+    let film = |name: &str, late: &str, output: &[&str]| {
+        let path = dir.path().join(name);
+        plurx_core::testfixtures::run(
+            Command::new(plurx_core::testfixtures::ffmpeg())
+                .args(["-v", "error", "-y", "-itsoffset", late])
+                .args(["-f", "lavfi", "-i"])
+                .arg("testsrc2=size=192x108:rate=25:duration=6")
+                .args(["-f", "lavfi", "-i", "sine=sample_rate=48000:duration=9"])
+                .args(["-c:v", "libx264", "-preset", "ultrafast"])
+                .args(["-pix_fmt", "yuv420p", "-g", "50", "-bf", "3"])
+                .args(output)
+                .arg(&path),
+        );
+        path
+    };
+    let ordinary = film("film.mkv", "0", &["-c:a", "eac3"]);
+    let late = film("late.mkv", "3", &["-c:a", "eac3"]);
+    let coarse = film(
+        "coarse.mp4",
+        "0",
+        &["-c:a", "aac", "-video_track_timescale", "25"],
+    );
+    for (source, start, correction) in [
+        (&ordinary, 0.0, "0"),
+        (&ordinary, 0.0, "-2.5"),
+        (&ordinary, 0.0, "2.5"),
+        (&ordinary, 1.0, "0"),
+        (&ordinary, 1.0, "-2.5"),
+        (&late, 0.0, "0"),
+        (&late, 0.0, "-2.5"),
+        (&coarse, 0.0, "0"),
+        (&coarse, 1.0, "0"),
+    ] {
+        let case = format!("{}, start {start}, sound {correction}", source.display());
+        let out = dir.path().join("out.mp4");
+        let mut args: Vec<String> = ["-v", "error", "-y"].map(str::to_owned).into();
+        for offset in ["0", correction] {
+            if start > 0.0 {
+                args.extend(plurx_core::transcode::copy_input_seek_args(start));
+            }
+            args.extend(["-itsoffset", offset, "-i"].map(str::to_owned));
+            args.push(source.to_string_lossy().into_owned());
+        }
+        args.extend(["-map", "0:v:0", "-map", "1:a:0", "-c", "copy"].map(str::to_owned));
+        // A copy's own filters stay in the chain.
+        args.extend(["-bsf:v", "filter_units=remove_types=9"].map(str::to_owned));
+        finish_progressive_args(&mut args, Some(start), &out.to_string_lossy());
+        plurx_core::testfixtures::run(Command::new(plurx_core::testfixtures::ffmpeg()).args(&args));
+        let (pictures, film) = (packet_times(&out, "v:0"), packet_times(source, "v:0"));
+        assert_eq!(pictures.len(), film.len(), "{case}");
+        // A coarse clock keeps its decode times, so a seek counts from the
+        // first of them.
+        let zero = if source == &coarse { pictures[0] } else { 0.0 };
+        assert!(start > 0.0 || zero < 0.001, "{case}: {zero}");
+        assert!(
+            (pictures[0] - zero).abs() < 0.001,
+            "{case}: {}",
+            pictures[0]
+        );
+        for (picture, expected) in pictures.iter().zip(&film).skip(1) {
+            assert!(
+                (picture - zero - expected).abs() < 0.001,
+                "{case}: a picture of {expected} is at {picture}"
+            );
+        }
+        let sounds = packet_times(&out, "a:0");
+        let expected = packet_times(source, "a:0").last().expect("sound")
+            + correction.parse::<f64>().expect("seconds");
+        let last = sounds.last().expect("sound") - zero;
+        assert!(
+            (last - expected).abs() < 0.002,
+            "{case}: {last}, not {expected}"
+        );
+        assert!(sounds[0] >= 0.0, "{case}: sound at {}", sounds[0]);
+    }
+}
+
+/// The times of the packets a player shows, in order.
+pub(crate) fn packet_times(path: &std::path::Path, track: &str) -> Vec<f64> {
+    let probe = plurx_core::testfixtures::run(
+        std::process::Command::new(plurx_core::testfixtures::ffprobe())
+            .args(["-v", "error", "-select_streams", track])
+            .args(["-show_entries", "packet=pts_time,flags"])
+            .args(["-of", "csv=p=0"])
+            .arg(path),
+    );
+    let mut times: Vec<f64> = String::from_utf8_lossy(&probe)
+        .lines()
+        // A discarded packet lies before the edit list's start.
+        .filter(|line| !line.contains('D'))
+        .filter_map(|line| line.split(',').next()?.parse().ok())
+        .collect();
+    times.sort_by(f64::total_cmp);
+    times
+}
+
+/// [`finish_progressive_args`] for a command that names its own streams and
+/// has no filters of its own to keep.
+fn finished_progressive_args(start: Option<f64>, output: &std::path::Path) -> Vec<String> {
+    let mut args = Vec::new();
+    finish_progressive_args(&mut args, start, &output.to_string_lossy());
+    args
 }

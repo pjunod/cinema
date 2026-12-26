@@ -18,6 +18,18 @@ Owner: Sol (source), coordinator (native/publication); [PR #1225](http://forge.l
 
 B #1211 merged (`9753284e`, lane5600 green). Pixel diagnostics are captured; simulator fix #1215 merged (`7a7d04c6`, lane5601 green). The [handoff](../streaming/DV-FOLLOWUPS-HANDOFF.md#processed-root-repair) separates local qualification from Paul's deployment and live verification.
 
+## 2026-11-03 · Enhanced playback preparation and web recovery
+
+- **2026-11-03 · Enhanced playback preparation and web recovery:** [incident and acceptance ledger](../streaming/HDR10E-PREPARATION-AND-WEB-RECOVERY.md). Owner Codex; branch `codex/m6-hdr10e-preparation`. Bounded owned-source read-ahead and cache inventory overlap retain all checks. Balanced 32-window controls pass: reader waits average 1.60 s, maximum 1.76 s for two-second media. Partial rewatch resume passes. Current-main integration, compiler/CLI gates and live acceptance remain open; its schema upgrade prevents old-image rollback after activation. Merged as [PR #1374](http://forge.lan:3000/noirr/plurx/pulls/1374) and deployed 2026-11-07 to media1, lab4 and lab6 (builds `4ddbf1229` and `edf6d08fa`, both contain it), so old-image rollback no longer applies on those nodes.
+
+## 2026-11-02 · Playback startup, Resume and native callbacks
+
+- **2026-11-02 · Playback startup, Resume and native callbacks:** Owner Codex/root; [delivery ledger](../streaming/PLAYBACK-STARTUP-IMPLEMENTATION-STATUS.md). Astra closed all seven source findings; narrow test-phase corrections are recorded in the delivery ledger. All 86 focused Rust cases pass with successful cases retained and failures retried only. C controls, Apple (1) and Android (10) tests pass on matching inputs. Pinned compiler checks pass. [PR #1366](http://forge.lan:3000/noirr/plurx/pulls/1366) records the live main-lane checks and landing. Deployed 2026-11-07 to media1, lab4 and lab6 (media1 and lab6 on build `4ddbf1229`, lab4 on `edf6d08fa`; #1366 is in both); runtime cold-start acceptance is not yet measured.
+
+## 2026-10-26 · CM29 analytic gamut reconstruction
+
+- **2026-10-26 · CM29 analytic gamut reconstruction:** [current rendering ledger](../streaming/DISPLAY-TARGETED-DV-BUILD.md). Owner Codex chat 01a17554. Standard IPT D65, the published colorfulness equation, analytic gamut interpolation and separate stock SDR/output blacks replace fitted gains; method v5 invalidates older targeted renditions. Selected-frame comparisons improve across all four titles, including Smile’s dark band. Adversarial review approved; native parity passed. [PR #1289](http://forge.lan:3000/noirr/plurx/pulls/1289) records final fast-lane qualification and landing. Private raw evidence is retained. No deployment: Paul deploys.
+
 ## 2026-11-03 · Playback publication and Resume overlay
 
 Codex/root repaired initial playlist consumption accounting and destination-owned web wait retirement ([PR #1376](http://forge.lan:3000/noirr/plurx/pulls/1376), merged as `edf6d08fa`); deployed 2026-11-07 to media1, lab4 and lab6 (media1 and lab6 on build `4ddbf1229`, which contains it; lab4 on `edf6d08fa`). [Live implementation, review and merge status](PLAYBACK-PUBLICATION-OVERLAY-STATUS.md).

@@ -5669,8 +5669,7 @@ impl super::TranscodeManager {
                     deadline,
                 )
                 .await
-                .err()
-                .expect("a different serving generation cannot Adopt");
+                .expect_err("a different serving generation cannot Adopt");
             assert!(ScalarAdaptiveDiagnostic::from(early).adopt_authority_lost());
             let expired = self
                 .adopt_adaptive_attempt(
@@ -5681,8 +5680,7 @@ impl super::TranscodeManager {
                     std::time::Instant::now(),
                 )
                 .await
-                .err()
-                .expect("deadline has already elapsed");
+                .expect_err("deadline has already elapsed");
             assert!(!ScalarAdaptiveDiagnostic::from(expired).adopt_authority_lost());
             let after_refusal = self
                 .store

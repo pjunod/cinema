@@ -244,7 +244,7 @@ impl Drop for ActiveJobLease {
 /// work, it would take the lease away from the voters that should own it.
 ///
 /// Every *cluster-wide* singleton job passes through here: `provider:artwork`,
-/// `provider:genres`, `scan:library:{id}`, `repair:probe`,
+/// `provider:genres`, `provider:title-logos`, `scan:library:{id}`, `repair:probe`,
 /// `candidate:pretranscode`, and any future resource of that kind.
 ///
 /// One lease deliberately does not, and saying "the only gate" without naming
