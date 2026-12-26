@@ -85,6 +85,27 @@ failure is classed by what stopped it:
   exit). Each counts itself in the record (`index_attempts`), so the bound
   holds across nodes and across the local and cluster paths; past it, index
   work takes the historical recipe its copies use.
+  Until 2026-12-21 this also caught every source with the 23-byte minimum
+  `hvcC`: the samples were tagged `hvc1`, for which ffmpeg writes that record
+  as an empty box, so no run could conclude. Samples are now tagged `hev1`,
+  which keeps the source's record, and the sets a record does not configure
+  are compared across the samples, in film order, instead of with the record.
+  An `inconclusive` record now names the reader that could not conclude
+  (`reader`); one from an older reader reads as absent, so only those files
+  are measured again. Verdicts carry no reader and stand, and the record's
+  revision did not change, so nodes of both versions read each other's.
+  During a rolling upgrade an older node may still replace a newer reader's
+  `inconclusive` record with its own; that file is then measured once more.
+- **What a varying source may index.** A retaining copy skips the decoder
+  configuration proof, so the index pass checks the promise itself: if no
+  fragment of a retaining copy carries a parameter set, the muxer dropped
+  them and the index is refused. FFmpeg 9.1's `hvc1` muxer does that for an
+  Annex B source and after a packet conversion (8.1.3 keeps them). A copy
+  that promotes its record converts packets, so a minimum-record source found
+  `varying` is refused before the pass (`retained_parameter_set_refusal`).
+  VOD would refuse that index anyway: its clean starts promote different
+  sets, which one immutable init cannot describe.
+  The rolling copy has no such check.
 - **The moment.** A sample never ran to an answer (it could not start,
   overran its bound, or read through a held read that was stopped: a
   revoked budget, a spent pause, a lost authority), or a start's run

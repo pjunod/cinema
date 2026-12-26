@@ -763,8 +763,45 @@ fn peer_status_refresh_keeps_strict_cycle_overhead_margin() {
     assert!(PEER_STATUS_REFRESH_INTERVAL < PEER_STATUS_CACHE_TTL);
 }
 
-#[tokio::test]
-async fn aggregate_request_reads_only_node_owned_projections() {
+/// Occupy the runtime's only blocking thread. Every `SqliteStore` operation
+/// runs on that thread, so until the returned sender is dropped the Store
+/// accepts work and finishes none of it, which is what a lost quorum looks
+/// like to a caller. Needs a runtime built with `max_blocking_threads(1)`.
+async fn wedge_store() -> std::sync::mpsc::Sender<()> {
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (parked, is_parked) = tokio::sync::oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        let _ = parked.send(());
+        let _ = released.recv();
+    });
+    is_parked.await.expect("the blocking thread is parked");
+    release
+}
+
+/// The answer of a request that waits for nothing: one poll has to finish it.
+/// No clock is involved, so a slow machine cannot fail it, and on a wedged
+/// Store a request that awaits any Store operation can never pass it.
+fn answer_without_waiting<T>(request: impl std::future::Future<Output = T>) -> Option<T> {
+    use futures_util::FutureExt;
+
+    tokio::task::unconstrained(request).now_or_never()
+}
+
+#[test]
+fn aggregate_request_reads_only_node_owned_projections() {
+    // The paused clock holds the five-second projections fresh however long
+    // the machine takes; the single blocking thread is what `wedge_store`
+    // occupies.
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .max_blocking_threads(1)
+        .build()
+        .expect("single-blocking-thread runtime")
+        .block_on(assert_aggregate_reads_only_node_owned_projections());
+}
+
+async fn assert_aggregate_reads_only_node_owned_projections() {
     use axum::body::Body;
     use axum::http::Request;
     use http_body_util::BodyExt;
@@ -841,18 +878,24 @@ async fn aggregate_request_reads_only_node_owned_projections() {
         )]))
         .await;
 
+    // The toggles behind `refusing_features` are Store reads too; the
+    // background loop samples them for these routes.
+    crate::cluster_feature_facts::sample_feature_toggles(&state).await;
+
+    let wedged = wedge_store().await;
+    assert!(
+        answer_without_waiting(state.store.user_for_token(&token_digest)).is_none(),
+        "the wedge must hold a Store read, or the requests below prove nothing"
+    );
+
     let status_request = Request::builder()
         .uri("/api/v1/cluster/status")
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .body(Body::empty())
         .expect("cluster status request");
-    let response = tokio::time::timeout(
-        Duration::from_millis(250),
-        app.clone().oneshot(status_request),
-    )
-    .await
-    .expect("cache-only status request must not wait for Store")
-    .expect("cluster status response");
+    let response = answer_without_waiting(app.clone().oneshot(status_request))
+        .expect("cache-only status request must not wait for Store")
+        .expect("cluster status response");
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         response.headers().get(header::CACHE_CONTROL),
@@ -868,24 +911,29 @@ async fn aggregate_request_reads_only_node_owned_projections() {
         serde_json::from_slice(&bytes).expect("cluster status JSON");
     assert_eq!(aggregate.nodes.len(), 2);
     assert_eq!(aggregate.nodes[1].observation, ObservationState::Answered);
+    assert!(
+        aggregate.nodes[0]
+            .placement
+            .as_ref()
+            .expect("local placement verdict")
+            .eligible_owner
+    );
 
     let support_request = Request::builder()
         .uri("/api/v1/cluster/support-bundle")
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .body(Body::empty())
         .expect("support bundle request");
-    let response = tokio::time::timeout(
-        Duration::from_millis(250),
-        app.clone().oneshot(support_request),
-    )
-    .await
-    .expect("cache-only support request must not wait for Store")
-    .expect("support bundle response");
+    let response = answer_without_waiting(app.clone().oneshot(support_request))
+        .expect("cache-only support request must not wait for Store")
+        .expect("support bundle response");
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         response.headers().get(header::CONTENT_TYPE),
         Some(&HeaderValue::from_static("application/zip"))
     );
+
+    drop(wedged);
 
     // Logout is a mutating route and therefore revalidates the bearer
     // against Store before it may fan out a cluster-wide proof fence.
@@ -1500,7 +1548,7 @@ async fn failed_fresh_preflight_releases_its_planned_outage_lease() {
         || async {
             Err::<(), _>(ApiError::typed(
                 StatusCode::SERVICE_UNAVAILABLE,
-                "test_preflight_failed",
+                "maintenance_preflight_unsafe",
                 "test preflight failed",
             ))
         },
@@ -2602,7 +2650,7 @@ fn test_replication_status() -> plurx_core::cluster::migration::status::Replicat
 // an actual selected singleton, original opaque claims and timed local tokens.
 // No cache, fake Store/clock, native close or resource refund is manufactured.
 #[cfg(target_os = "linux")]
-mod adaptive_outage_http_regressions {
+pub(crate) mod adaptive_outage_http_regressions {
     use super::*;
     use futures_util::FutureExt as _;
     use plurx_core::cluster::migration::SelectedStore;
@@ -2622,7 +2670,7 @@ mod adaptive_outage_http_regressions {
 
     // Keep this actual Store setup/body on a finite owned stack. A failure
     // cannot drop the runtime behind an unreturned original selector.
-    fn run_owned<F>(body: F)
+    pub(crate) fn run_owned<F>(body: F)
     where
         F: for<'a> FnOnce(
                 &'a mut HttpOutageFixture,
@@ -2684,7 +2732,7 @@ mod adaptive_outage_http_regressions {
         }
     }
 
-    struct HttpOutageFixture {
+    pub(crate) struct HttpOutageFixture {
         root: Option<tempfile::TempDir>,
         selector: Option<tokio::task::JoinHandle<Selected>>,
         selected: Option<SelectedStore>,
@@ -2703,7 +2751,7 @@ mod adaptive_outage_http_regressions {
             }
         }
 
-        fn state(&self) -> &AppState {
+        pub(crate) fn state(&self) -> &AppState {
             self.state
                 .as_ref()
                 .expect("original selected HTTP AppState")
@@ -2784,7 +2832,7 @@ mod adaptive_outage_http_regressions {
             );
         }
 
-        async fn outage(
+        pub(crate) async fn outage(
             &mut self,
             duration: Duration,
         ) -> (Arc<ClusterOperationLease>, PlannedOutageFenceToken) {
@@ -3047,6 +3095,145 @@ mod adaptive_outage_http_regressions {
         });
     }
 
+    /// A Claim that this worker never registered has no owner to wait for, so
+    /// it cannot stop a planned restart.
+    #[test]
+    fn http_outage_closes_an_attempt_that_never_registered_before_requiring_zero() {
+        run_owned(|fixture| {
+            Box::pin(async move {
+                let (_dir, runtime, _root, _client) =
+                    plurx_core::adaptive_resources::runtime::attempt_root::bookkeeping_fixture()
+                        .await;
+                let mut state = fixture.state().clone();
+                state.resource_runtime = Some(Arc::clone(&runtime));
+                let mut claim = claim_input(state.store.as_ref(), &state.node_id).await;
+                claim.worker_instance_id = runtime.owner().owner_id;
+                assert!(matches!(
+                    state
+                        .store
+                        .claim_adaptive_attempt(&claim)
+                        .await
+                        .expect("actual durable Claim"),
+                    AttemptMutation::Applied(_)
+                ));
+                let (original, token) = fixture.outage(Duration::from_secs(60)).await;
+                require_adaptive_outage_zero(&state, &original, token)
+                    .await
+                    .expect("the ownerless attempt is closed under the outage");
+                let status = state
+                    .store
+                    .adaptive_request_status(&claim.binding.key, &claim.binding.principal)
+                    .await
+                    .expect("actual status")
+                    .expect("same request");
+                assert_eq!(status.attempts[0].phase, AttemptPhase::Closed);
+                release_exact(&state, &original, token).await;
+            })
+        });
+    }
+
+    /// A container crashes while it plays an adopted attempt, and restarts by
+    /// itself. The viewer is gone, so another node's maintenance ends the
+    /// route. The attempt then stops no planned restart.
+    ///
+    /// The earlier run is only an owner record that left no custody. A real
+    /// FEL run can leave its fixed planning graphs. That their restart closure
+    /// settles them is shown by the `planning_exit` tests, not here.
+    #[test]
+    fn http_outage_passes_after_a_crashed_container_lost_its_adopted_attempt() {
+        run_owned(|fixture| {
+            Box::pin(async move {
+                let (_dir, runtime, _root, _client, earlier) =
+                    plurx_core::adaptive_resources::runtime::attempt_root::restarted_bookkeeping_fixture()
+                        .await;
+                let mut state = fixture.state().clone();
+                state.resource_runtime = Some(Arc::clone(&runtime));
+                let mut claim = claim_input(state.store.as_ref(), &state.node_id).await;
+                claim.worker_instance_id = earlier.replaced;
+                assert!(matches!(
+                    state
+                        .store
+                        .claim_adaptive_attempt(&claim)
+                        .await
+                        .expect("actual durable Claim"),
+                    AttemptMutation::Applied(_)
+                ));
+                crate::http::internal_media_sessions::advance_claim(&state, &claim, true, true)
+                    .await;
+                let phase = || async {
+                    state
+                        .store
+                        .adaptive_request_status(&claim.binding.key, &claim.binding.principal)
+                        .await
+                        .expect("actual status")
+                        .expect("same request")
+                        .attempts[0]
+                        .phase
+                };
+
+                // The daemon's fence monitor does not run here. Without serving
+                // authority the passes would wait and never read a row.
+                state.cluster.test_fence().validation_set_ready(true).await;
+                // The row outlasts far more Store reads than a pass needs.
+                let still_held = || async {
+                    for _ in 0..100 {
+                        assert_eq!(phase().await, AttemptPhase::Winner);
+                    }
+                };
+                let maintenance = tokio::sync::watch::Sender::new(());
+                let passes = crate::close_previous_adaptive_attempts(
+                    state.clone(),
+                    maintenance.subscribe(),
+                    tokio_util::sync::CancellationToken::new(),
+                );
+                tokio::pin!(passes);
+                tokio::select! {
+                    () = &mut passes => panic!("the restarted daemon gave up on the row"),
+                    () = still_held() => {}
+                }
+
+                let (early, token) = fixture.outage(Duration::from_secs(60)).await;
+                let error = require_adaptive_outage_zero(&state, &early, token)
+                    .await
+                    .expect_err("the route may still have its viewer");
+                assert!(matches!(
+                    error,
+                    ApiError::Typed {
+                        status: StatusCode::CONFLICT,
+                        code: "adaptive_outage_cleanup_pending",
+                        ..
+                    }
+                ));
+                assert_eq!(phase().await, AttemptPhase::Winner);
+                release_exact(&state, &early, token).await;
+
+                // Another node's clock may be ahead of this one's.
+                state
+                    .store
+                    .maintain_media_sessions(
+                        i64::try_from(unix_ms()).expect("fixture clock") + 1_200_000,
+                    )
+                    .await
+                    .expect("another node's maintenance");
+                tokio::select! {
+                    () = &mut passes => panic!("this node had no signal yet"),
+                    () = still_held() => {}
+                }
+                maintenance.send_replace(());
+                tokio::time::timeout(Duration::from_secs(20), passes)
+                    .await
+                    .expect("the pass after this node's own maintenance");
+                assert_eq!(phase().await, AttemptPhase::Closed);
+
+                let (planned, token) = fixture.outage(Duration::from_secs(60)).await;
+                require_adaptive_outage_zero(&state, &planned, token)
+                    .await
+                    .expect("the planned restart goes ahead");
+                release_exact(&state, &planned, token).await;
+            })
+        });
+    }
+
     #[test]
     fn http_outage_zero_rejects_released_claim_and_superseded_original_token() {
         run_owned(|fixture| {
@@ -3215,7 +3402,7 @@ fn placement_view_names_each_node_and_why_it_cannot_own() {
     annotate_placement(
         &mut aggregate,
         "node-1",
-        &placement_test_snapshot("node-1"),
+        crate::media_pool::placement_refusal(&placement_test_snapshot("node-1")),
         &peers,
     );
     let views: Vec<_> = aggregate
@@ -3261,13 +3448,58 @@ fn local_placement_view_reports_an_unavailable_egress() {
     };
     let mut local = placement_test_snapshot("node-1");
     local.egress_pressure = crate::media_pool::PressureBand::Unavailable;
-    annotate_placement(&mut aggregate, "node-1", &local, &BTreeMap::new());
+    annotate_placement(
+        &mut aggregate,
+        "node-1",
+        crate::media_pool::placement_refusal(&local),
+        &BTreeMap::new(),
+    );
     let view = aggregate.nodes[0]
         .placement
         .clone()
         .expect("placement fixture");
     assert!(!view.eligible_owner);
     assert_eq!(view.reason.as_deref(), Some("egress_unavailable"));
+}
+
+#[tokio::test]
+async fn cached_feature_report_uses_the_sampled_toggles_and_never_rereads_them() {
+    use crate::cluster_feature_facts::{cached_local_features, sample_feature_toggles};
+    use plurx_core::store::keys::CLUSTER_MEDIA_POOL_ENABLED;
+
+    let store = std::sync::Arc::new(
+        plurx_core::store::SqliteStore::open_in_memory().expect("feature toggle store"),
+    );
+    let state = crate::http::tests::test_state_with_store(store.clone(), "node-1".into());
+    let remote_placement = || {
+        let report = serde_json::to_value(cached_local_features(&state)?).expect("report");
+        let row = report["features"]
+            .as_array()
+            .expect("feature rows")
+            .iter()
+            .find(|row| row["id"] == "remote_placement")
+            .expect("remote placement row")
+            .clone();
+        Some(row["setting"].clone())
+    };
+    assert!(remote_placement().is_none(), "nothing is sampled yet");
+
+    let set = |value: &'static str| state.store.put_setting(CLUSTER_MEDIA_POOL_ENABLED, value);
+    set("1").await.expect("enable remote placement");
+    sample_feature_toggles(&state).await;
+    let enabled = remote_placement().expect("sampled");
+    set("0").await.expect("disable remote placement");
+    assert_eq!(remote_placement().expect("sampled"), enabled);
+    sample_feature_toggles(&state).await;
+    let disabled = remote_placement().expect("sampled again");
+    assert_ne!(disabled, enabled);
+
+    // A Store that refuses the read must not be sampled as "everything off".
+    set("1").await.expect("enable remote placement again");
+    sample_feature_toggles(&state).await;
+    store.close().await.expect("close the Store");
+    sample_feature_toggles(&state).await;
+    assert_eq!(remote_placement().expect("last good sample"), enabled);
 }
 
 fn learner_worker_sample() -> super::super::internal_activity::ActivityWorkers {

@@ -68,20 +68,26 @@ const SHARED_DECISION=(()=>{
     const valid=()=>mode==="session"||mode==="restart"?authorized(c):current(c);
     if(!valid()||signal?.aborted)fail("request_lifecycle");const controller=new AbortController(),job={controller,reader:null};jobs.add(job);
     const abort=()=>controller.abort();signal?.addEventListener("abort",abort,{once:true});const timer=setTimeout(abort,mode==="start"||mode==="restart"?310000:30000);
+    // Recorded like api()'s requests: the closed code only, and only while the
+    // sign-in that sent it is still the current one.
+    const method=body===null?"GET":"POST",route=diagnosticRouteFor(path.replace(/^\/api\/v1/,"")),started=performance.now();
+    const observe=(status,code)=>{if(authorized(c))observeDiagnosticResponse(route,method,status,started,code);};
+    const refuse=(status,value)=>{observe(status,value?.code);refusal(status,value,mode);};
     try{
-      const expected=origin(c)+path,response=await fetch(expected,{method:body===null?"GET":"POST",headers:{authorization:"Bearer "+c.token,...startupRemainingHeaders(startupRemainingMs),...(body===null?{}:{"content-type":"application/json"})},...(body===null?{}:{body}),credentials:"omit",cache:"no-store",redirect:"error",signal:controller.signal});
+      const expected=origin(c)+path,response=await fetch(expected,{method:body===null?"GET":"POST",headers:{authorization:"Bearer "+c.token,...startupRemainingHeaders(startupRemainingMs),...(body===null?{}:{"content-type":"application/json"})},...(body===null?{}:{body}),credentials:"omit",cache:"no-store",redirect:"error",signal:controller.signal}).catch(error=>{if(authorized(c))observeDiagnosticRequest("network","error",{route,method,duration_ms:Math.round(performance.now()-started),failure:controller.signal.aborted?"cancelled":"browser_network"});throw error;});
       if(!valid()||controller.signal.aborted||response.redirected||response.url!==expected){await response.body?.cancel();fail("response_origin_or_lifecycle");}
-      if(response.status===401||response.status===403){retireAuthorization();void response.body?.cancel().catch(()=>{});refusal(response.status,null,mode);}
+      if(response.status===401||response.status===403){retireAuthorization();void response.body?.cancel().catch(()=>{});refuse(response.status,null);}
       const rejected=response.status!==200&&!(conflict&&response.status===409),maximum=rejected?16384:MAX;
-      const declared=response.headers.get("content-length");if(declared!==null&&(!/^(0|[1-9][0-9]*)$/.test(declared)||BigInt(declared)>BigInt(maximum))){await response.body?.cancel();if(rejected){if(response.status===401||response.status===403)retire();refusal(response.status,null,mode);}fail();}
+      const declared=response.headers.get("content-length");if(declared!==null&&(!/^(0|[1-9][0-9]*)$/.test(declared)||BigInt(declared)>BigInt(maximum))){await response.body?.cancel();if(rejected){if(response.status===401||response.status===403)retire();refuse(response.status,null);}fail();}
       const reader=response.body?.getReader();if(!reader)fail();job.reader=reader;const chunks=[];let length=0;
-      try{for(;;){const p=await reader.read();if(!valid()||controller.signal.aborted)fail();if(p.done)break;if(!(p.value instanceof Uint8Array))fail();length+=p.value.byteLength;if(length>maximum){if(rejected){if(response.status===401||response.status===403)retire();refusal(response.status,null,mode);}fail();}chunks.push(p.value);}}
+      try{for(;;){const p=await reader.read();if(!valid()||controller.signal.aborted)fail();if(p.done)break;if(!(p.value instanceof Uint8Array))fail();length+=p.value.byteLength;if(length>maximum){if(rejected){if(response.status===401||response.status===403)retire();refuse(response.status,null);}fail();}chunks.push(p.value);}}
       catch(e){await reader.cancel().catch(()=>{});throw e;}finally{job.reader=null;reader.releaseLock();}
       if(!valid()||controller.signal.aborted)fail();const bytes=new Uint8Array(length);let offset=0;for(const p of chunks){bytes.set(p,offset);offset+=p.byteLength;}
       let value;
       try{value=sharingJSON(new TextDecoder("utf-8",{fatal:true}).decode(bytes));}
       catch(error){if(!rejected)throw error;}
-      if(rejected){if(response.status===401||response.status===403)retire();refusal(response.status,value,mode);}
+      if(rejected){if(response.status===401||response.status===403)retire();refuse(response.status,value);}
+      observe(response.status,value?.code);
       return conflict?{status:response.status,value}:value;
     }finally{clearTimeout(timer);signal?.removeEventListener("abort",abort);jobs.delete(job);}
   }

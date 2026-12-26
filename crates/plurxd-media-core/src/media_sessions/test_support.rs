@@ -25,6 +25,88 @@ pub fn relay_response_with_limits_observed(
     )
 }
 
+#[cfg(target_os = "linux")]
+pub fn adaptive_prepare_fixture(worker_node_id: String) -> AdaptiveAttemptPrepareV1 {
+    adaptive_prepare_for(valid_start_request(), worker_node_id)
+}
+
+/// The same request for an actual user under a fresh route, so that a test can
+/// commit its Claim beside others.
+#[cfg(target_os = "linux")]
+pub fn adaptive_prepare_fixture_for_user(
+    worker_node_id: String,
+    user_id: i64,
+) -> AdaptiveAttemptPrepareV1 {
+    let mut recipe = valid_start_request();
+    recipe.principal = plurx_core::playback_principal::PlaybackPrincipal::LocalUser { user_id };
+    recipe.incarnation_id = uuid::Uuid::new_v4().to_string();
+    recipe.request.request_id = Some(recipe.incarnation_id.clone());
+    adaptive_prepare_for(recipe, worker_node_id)
+}
+
+#[cfg(target_os = "linux")]
+fn adaptive_prepare_for(
+    mut recipe: RemoteStartRequest,
+    worker_node_id: String,
+) -> AdaptiveAttemptPrepareV1 {
+    use plurx_core::store::adaptive_resource_attempts::{
+        AttemptClaim, AttemptKey, MutationContext, RequestBinding, RequestKey,
+    };
+    let request_key = RequestKey {
+        request_id: uuid::Uuid::new_v4().to_string(),
+        request_incarnation_id: uuid::Uuid::new_v4(),
+    };
+    let intent_digest = recipe
+        .adaptive_root_intent_digest(request_key.request_incarnation_id)
+        .expect("legacy root intent");
+    let claim = AttemptClaim {
+        context: MutationContext {
+            operation_id: uuid::Uuid::new_v4(),
+            expected_request_sequence: 0,
+            expected_attempt_sequence: 0,
+            now_ms: unix_ms(),
+        },
+        binding: RequestBinding {
+            version: 1,
+            key: request_key.clone(),
+            principal: recipe.principal.clone(),
+            request_fingerprint: "a".repeat(64),
+            playback_id: recipe.request.playback_id.clone(),
+            recovery_epoch: uuid::Uuid::new_v4(),
+            planning_generation: 1,
+            planning_source_digest: "b".repeat(64),
+            source_scope: None,
+            settings_digest: "c".repeat(64),
+            intent_digest,
+            original_deadline_ms: unix_ms().saturating_add(60_000),
+            expected_predecessor_incarnation_id: None,
+            expected_predecessor_owner_epoch: None,
+            expected_desired_revision: None,
+        },
+        key: AttemptKey {
+            request: request_key,
+            attempt_id: uuid::Uuid::new_v4(),
+            route_incarnation_id: uuid::Uuid::parse_str(&recipe.incarnation_id).expect("route"),
+            session_id: uuid::Uuid::new_v4(),
+            worker_node_id,
+            owner_epoch: 1,
+            ordinal: 1,
+        },
+        worker_instance_id: uuid::Uuid::new_v4(),
+        serving_generation: 0,
+        domains: vec!["processing:test-node".into()],
+    };
+    claim
+        .validate()
+        .expect("well-formed control claim; not a native permit");
+    AdaptiveAttemptPrepareV1 {
+        purpose: AdaptivePreparePurpose::Create,
+        version: ADAPTIVE_ATTEMPT_VERSION,
+        claim,
+        recipe,
+    }
+}
+
 pub(super) fn valid_start_request() -> RemoteStartRequest {
     let incarnation_id = "00000000-0000-4000-8000-0000000000a1".to_owned();
     RemoteStartRequest {

@@ -520,7 +520,7 @@ async fn cold_auto_fel_keeps_origin_until_verified_peer_commit() {
         .await
         .expect("controlled FEL settings");
     assert_eq!(settings.status(), StatusCode::OK);
-    let file = scan_fixture(
+    let (file, item_path) = scan_fixture(
         &cluster.client,
         &mut cluster.node_a,
         &a,
@@ -560,15 +560,15 @@ async fn cold_auto_fel_keeps_origin_until_verified_peer_commit() {
     // own source-object proof. The peer's index completion cannot supply it.
     // Wait before any viewer opens so the actual startup and FEL deadlines
     // still apply, and leave the peer's processed rendition cold.
-    let deadline = Instant::now() + Duration::from_secs(90);
-    while !cluster.node_a.has_built_fragment_index(file) {
-        assert!(
-            Instant::now() < deadline,
-            "origin never built the ordinary HEVC fragment index{}",
-            cluster.logs()
-        );
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
+    prepare_fragment_index(
+        &cluster.client,
+        &a,
+        &cluster.token,
+        &item_path,
+        file,
+        || cluster.logs(),
+    )
+    .await;
     let occupied = start(&cluster, file, "fel-original-slot").await;
     let ordinary = start(&cluster, file, "fel-cold-origin").await;
     let relays = cluster.proxy_b.hits(RELAY_PATH);

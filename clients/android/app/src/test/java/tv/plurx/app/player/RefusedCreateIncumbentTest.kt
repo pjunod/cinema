@@ -2,9 +2,11 @@ package tv.plurx.app.player
 
 import android.app.Application
 import android.os.Looper
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
+import java.io.IOException
 import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Proxy
 import java.time.Duration
@@ -19,6 +21,7 @@ import kotlinx.coroutines.cancel
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -33,7 +36,10 @@ import tv.plurx.app.data.DisplayCaps
 import tv.plurx.app.data.HlsStart
 import tv.plurx.app.data.PlaybackQuality
 import tv.plurx.app.data.PlurxApi
+import tv.plurx.app.data.QualityCandidate
 import tv.plurx.app.data.RefusalException
+import tv.plurx.app.data.ReopenReason
+import tv.plurx.app.data.Session
 import tv.plurx.app.data.offline.OfflineBooks
 import tv.plurx.app.data.offline.OfflineDownloads
 import tv.plurx.app.ui.AppViewModel
@@ -52,6 +58,7 @@ class RefusedCreateIncumbentTest {
     private val context = RuntimeEnvironment.getApplication()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val creates = ArrayDeque<Continuation<HlsStart>>()
+    private val statusAsks = mutableListOf<String>()
     private val listeners = mutableListOf<Player.Listener>()
     private lateinit var real: ExoPlayer
     private lateinit var controller: Controller
@@ -60,6 +67,7 @@ class RefusedCreateIncumbentTest {
         override val title = "Refusal fixture"
         override val videoCodec = codec
         override val requestedQuality = PlaybackQuality.Auto
+        override val displayAwareAutoProtocol = "route-v1"
         override val fileId = 42L
         override val playUrl = "http://plurx.test/video"
         override val mode = "transcode"
@@ -77,6 +85,7 @@ class RefusedCreateIncumbentTest {
     @Suppress("UNCHECKED_CAST")
     private val api = Proxy.newProxyInstance(javaClass.classLoader, arrayOf(PlurxApi::class.java)) { _, method, args ->
         if (method.name.startsWith("createHlsSession")) creates += args.last() as Continuation<HlsStart>
+        if (method.name == "hlsSessionStatus") statusAsks += args.first { it is String } as String
         COROUTINE_SUSPENDED
     } as PlurxApi
 
@@ -133,6 +142,8 @@ class RefusedCreateIncumbentTest {
         controller.release()
         scope.cancel()
         settle()
+        Session.displayAwareAuto = false
+        Session.displayAwareAutoProtocol = null
     }
 
     private fun field(name: String) =
@@ -151,7 +162,9 @@ class RefusedCreateIncumbentTest {
     private fun restart(ms: Long = 60_000) = call("restartAt", ms, "selection", monotonicNowMs())
 
     private fun accept(id: String, vod: Boolean = false) {
-        creates.removeFirst().resume(HlsStart(session_id = id, playlist_url = "/hls/$id/index.m3u8", vod = vod))
+        creates.removeFirst().resume(HlsStart(
+            session_id = id, playlist_url = "/hls/$id/index.m3u8", vod = vod, encoder = "$id-encoder",
+        ))
         settle()
     }
 
@@ -192,13 +205,7 @@ class RefusedCreateIncumbentTest {
 
     @Test fun aRefusedStallReopenLeavesThePresentedStreamEstablished() {
         play()
-        // The hard deadline: no control ask stands between the stall and the reopen.
-        val event = OpenPlaybackStallTracker.Event(
-            durationMs = 20_000, positionMs = controller.realPosition(),
-            controlMayDefer = false, establishedPlayback = true,
-        )
-        call("onStall", event, Continuation<Unit>(Dispatchers.Main) { it.getOrThrow() })
-        assertEquals("the reopen was sent", 1, creates.size)
+        stall()
         assertFalse(established)
         refuse()
         assertTrue(established)
@@ -279,6 +286,166 @@ class RefusedCreateIncumbentTest {
         restart()
         refuse()
         assertTrue(established)
+    }
+
+    /** The hard deadline: no control ask stands between the stall and the reopen. */
+    private fun stall() {
+        val event = OpenPlaybackStallTracker.Event(
+            durationMs = 20_000, positionMs = controller.realPosition(),
+            controlMayDefer = false, establishedPlayback = true,
+        )
+        call("onStall", event, Continuation<Unit>(Dispatchers.Main) { it.getOrThrow() })
+        assertEquals("the reopen was sent", 1, creates.size)
+    }
+
+    /** Auto has evidence against the playing candidate, so the next reopen names its predecessor. */
+    private fun recoverAuto() {
+        Session.displayAwareAuto = true
+        Session.displayAwareAutoProtocol = "route-v1"
+        field("autoActiveCandidateId").set(controller, "current")
+        field("autoDesiredCandidate").set(controller, QualityCandidate(
+            id = "next", recipe_digest = emptyList(), route = "encode", width = 1280, height = 720,
+            target_height = 720, grade = "sdr", decoder_compatible = true, complete_cache = false,
+            sustainable = true,
+        ))
+        field("autoRecoveryCause").set(controller, AutoRecoveryCauseTicket(
+            "incumbent", controller.player, "current", "next", ReopenReason.Decode, monotonicNowMs(),
+        ))
+    }
+
+    private fun routeReopen() =
+        call("startRouteReopen", AudioRouteReopenState.Attempt("incumbent", emptyList()))
+
+    private fun refuseFresh() {
+        statusAsks.clear()
+        refuse()
+    }
+
+    /** Playback info, the status poll and in-place seeking all still describe the playing session. */
+    private fun assertIncumbentDescribed() {
+        assertEquals("incumbent", field("sessionId").get(controller))
+        assertEquals("incumbent-encoder", controller.encoder)
+        assertTrue("the session is still the whole stream", controller.currentSessionIsVod)
+        assertEquals("the playing session is polled again", listOf("incumbent"), statusAsks)
+        call("executeSeek", 120_000L, 1L)
+        assertTrue("a seek moves within the session", creates.isEmpty())
+        assertEquals(120_000L, controller.player.currentPosition)
+    }
+
+    /** The session is gone or replaced: nothing may bring its description back. */
+    private fun assertIncumbentNotRevived() {
+        assertNull(controller.encoder)
+        assertFalse(controller.currentSessionIsVod)
+        assertNull(field("statusPollingJob").get(controller))
+    }
+
+    @Test fun aRefusedAutoRecoveryLeavesThePlayingSessionDescribed() {
+        play(vod = true)
+        recoverAuto()
+        restart()
+        assertEquals("the predecessor is kept", "incumbent", field("sessionId").get(controller))
+        refuseFresh()
+        assertIncumbentDescribed()
+    }
+
+    @Test fun aRefusedAutoStallRecoveryLeavesThePlayingSessionDescribed() {
+        play(vod = true)
+        recoverAuto()
+        stall()
+        assertEquals("the predecessor is kept", "incumbent", field("sessionId").get(controller))
+        refuseFresh()
+        assertIncumbentDescribed()
+    }
+
+    @Test fun aRefusedRouteReopenLeavesThePlayingSessionDescribed() {
+        play(vod = true)
+        routeReopen()
+        refuseFresh()
+        assertIncumbentDescribed()
+    }
+
+    @Test fun aRevokedRouteReopenThatIsRefusedLeavesThePlayingSessionDescribed() {
+        play(vod = true)
+        routeReopen()
+        revokeRequest()
+        refuseFresh()
+        assertIncumbentDescribed()
+    }
+
+    /** The second request finds the description already cleared by the first. */
+    @Test fun twoRefusedReopensLeaveThePlayingSessionDescribed() {
+        play(vod = true)
+        routeReopen()
+        revokeRequest()
+        recoverAuto()
+        restart()
+        refuse()
+        assertNull("the newer request still owns playback", controller.encoder)
+        refuseFresh()
+        assertIncumbentDescribed()
+    }
+
+    /** The server replaced the old session when it answered, even though nobody attached the answer. */
+    @Test fun aRevokedReopenThatIsAnsweredDoesNotReviveTheReplacedSession() {
+        play(vod = true)
+        routeReopen()
+        revokeRequest()
+        accept("dropped")
+        assertIncumbentNotRevived()
+    }
+
+    @Test fun aRefusalAfterAnAnsweredReopenDoesNotReviveTheReplacedSession() {
+        play(vod = true)
+        routeReopen()
+        revokeRequest()
+        recoverAuto()
+        restart()
+        accept("dropped")
+        refuse()
+        assertIncumbentNotRevived()
+    }
+
+    /** The failover re-attaches the same session, and sends no create that could settle it. */
+    @Test fun aNodeFailoverDuringARevokedReopenKeepsThePlayingSessionDescribed() {
+        play(vod = true)
+        routeReopen()
+        revokeRequest()
+        Session.configureNodeOrigins(listOf("http://other.test:8080"), "http://plurx.test")
+        try {
+            call("retryMediaOnNextNode", PlaybackException("lost", null, PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED))
+            assertEquals("other.test", controller.player.currentMediaItem?.localConfiguration?.uri?.host)
+        } finally {
+            Session.configureNodeOrigins(emptyList(), "http://plurx.test")
+        }
+        refuseFresh()
+        assertFalse("the re-attached item owes its own frame", established)
+        assertIncumbentDescribed()
+    }
+
+    /** The server may have replaced the session before the answer was lost. */
+    @Test fun aLostAnswerDoesNotReviveThePossiblyReplacedSession() {
+        play(vod = true)
+        routeReopen()
+        creates.removeFirst().resumeWithException(IOException("reset"))
+        settle()
+        assertIncumbentNotRevived()
+    }
+
+    @Test fun aRefusedChangeDoesNotReviveTheReleasedSession() {
+        play(vod = true)
+        restart()
+        refuse()
+        assertNull(field("sessionId").get(controller))
+        assertIncumbentNotRevived()
+    }
+
+    @Test fun aRefusalAfterReleaseRevivesNothing() {
+        play(vod = true)
+        routeReopen()
+        controller.release()
+        refuse()
+        assertNull(field("sessionId").get(controller))
+        assertIncumbentNotRevived()
     }
 
     private fun tearDownFirst() {

@@ -294,6 +294,12 @@ pub struct ClusterConfig {
     /// Empty derives `http://<advertise_host>:<server port>` and deliberately
     /// does not inherit `join_url`, which may name a shared load balancer.
     pub artwork_url: String,
+    /// Origin this node's household clients use, published to them through
+    /// `GET /api/v1/cluster/ingress`. Empty derives it from `advertise_host`:
+    /// `https://` on the visible HTTPS port when HTTPS is enabled, otherwise
+    /// `http://` on the server port. With `advertise_host` empty too, the node
+    /// publishes none.
+    pub client_url: String,
     /// Single-use join-token file; empty means bootstrap/reopen one voter.
     pub join_token_file: PathBuf,
     /// Required network boundary when inter-node transport is not using TLS.
@@ -444,6 +450,7 @@ impl Default for ClusterConfig {
             advertise_host: String::new(),
             join_url: String::new(),
             artwork_url: String::new(),
+            client_url: String::new(),
             join_token_file: PathBuf::new(),
             trusted_network: String::new(),
             credential_key_file: PathBuf::new(),
@@ -485,6 +492,44 @@ impl Config {
     /// configuration key stays supported so upgrades retain the same master.
     pub fn credential_key_path(&self) -> PathBuf {
         self.cluster.credential_key_path(&self.storage.data_dir)
+    }
+
+    /// The origin household clients use for this node: `cluster.client_url`,
+    /// else `advertise_host` on the visible HTTPS port, or on the HTTP port
+    /// while HTTPS is off. `published_https_port` is the value of
+    /// [`https::HTTPS_REDIRECT_PORT_ENV`]. `None` without either setting (a
+    /// derived loopback or bind address would name nothing a client can
+    /// reach), or when `advertise_host` forms no origin.
+    pub fn published_client_origin(
+        &self,
+        published_https_port: Result<String, std::env::VarError>,
+    ) -> Result<Option<String>, ConfigError> {
+        use crate::cluster::membership_types::normalize_internal_http_base;
+        let configured = self.cluster.client_url.trim();
+        if !configured.is_empty() {
+            return normalize_internal_http_base(configured)
+                .map(Some)
+                .ok_or_else(|| ConfigError::Value {
+                    key: "cluster.client_url".to_owned(),
+                    message: "must be an http(s) origin without credentials or a path".to_owned(),
+                });
+        }
+        let host = self.cluster.advertise_host.trim();
+        if host.is_empty() {
+            return Ok(None);
+        }
+        let https = &self.server.https;
+        let (scheme, port) =
+            match https::visible_port(https.enabled.then_some(https.port), published_https_port)? {
+                Some(port) => ("https", port),
+                None => ("http", self.server.bind.port()),
+            };
+        let origin = if host.contains(':') && !host.starts_with('[') {
+            format!("{scheme}://[{host}]:{port}")
+        } else {
+            format!("{scheme}://{host}:{port}")
+        };
+        Ok(normalize_internal_http_base(&origin))
     }
 
     /// Load configuration.
@@ -877,6 +922,7 @@ mod tests {
         assert_eq!(config.cluster.api_bind.port(), DEFAULT_CLUSTER_API_PORT);
         assert!(config.cluster.join_url.is_empty());
         assert!(config.cluster.artwork_url.is_empty());
+        assert!(config.cluster.client_url.is_empty());
         assert!(config.cluster.bounded_replica_reads);
         assert_eq!(
             config.cluster.bounded_replica_max_lag_entries,

@@ -1,6 +1,9 @@
 # Audio carrier qualification matrix
 
-**Status:** open — no new cell is qualified yet.
+**Status:** open. Qualified so far: encoded FLAC 7.1 and side 5.1 at 48 kHz on the
+muxed remux and its rolling copy fallback for AVPlayer on tvOS (receipts
+below, effort E-292F8E56AD). Only the
+tvOS build declares it, so no other player receives it.
 
 Effort E-7C1CCB6AAD, brief
 [AUDIO-TRANSPORT-PARITY-PLAN.md](AUDIO-TRANSPORT-PARITY-PLAN.md) 3.1.
@@ -27,6 +30,62 @@ demoted.
 | split audio rendition | truehd (prepared) | with `mlpa` claim and a 48 kHz TrueHD passthrough sink, or a stated decode ceiling that covers the source (mpv decoding; receipt pending on the ROG, E-2F9343736C) | audio-only |
 | encoded VOD lattice | none | refused | — |
 
+### Direct play and the source's own sample entry
+
+Direct play is the one carrier whose sample entry the server does not write,
+and it was the one carrier with no sample-entry check.
+`AudioStream.sample_entry` records an ISO-BMFF track's own label beside the
+probed codec, and `AudioStream::sample_entry_contradiction` names the one
+measured disagreement: an `ac-3` entry (`dac3`, AC-3 5.1) whose samples each
+hold an AC-3 core frame and an E-AC-3 dependent-substream frame, which FFmpeg
+identifies as 8-channel E-AC-3. On an Amlogic Google TV box Media3 opened
+AC-3 passthrough from the entry and the audio HAL refused the dependent
+frames ("Unsupported bitstream id"); AVFoundation and MSE read the same
+label. `playback::evaluate` therefore refuses the container for every client
+and the title is delivered by copy remux.
+
+The rule is on the file, not on the judged track. A direct play hands over
+every track, and the player may start on another than the server judged (its
+own language rule, when the policy default differs from the container
+default and no `audio=` is sent) or be switched to it mid-play. One
+mislabelled track anywhere therefore refuses direct play, whichever track is
+selected; the reason says "another audio track is labelled …" when the judged
+track is sound. The Jellyfin facade narrows the file to the chosen track
+before it asks the decision, so `PlaybackInfo` applies the same whole-file
+check itself before answering `SupportsDirectPlay`. A copy delivery carries
+only the tracks its packager maps, each under the entry the muxer writes for
+its samples, so the rule needs nothing further from the copy routes.
+
+Catalogued rows receive the label from their saved probe by a one-time walk
+(`store::audio_sample_entry_backfill_page`). The store lists only ISO-BMFF
+rows whose audio document still lacks the label, so a row a fenced write
+missed, or one an older node rescanned unlabelled during a rolling deploy, is
+found again; the walk is stamped complete only by a pass that meets nothing
+it could label, and rows whose saved probe has no usable tag are stepped over
+without keeping it alive. The label is left out of the Jellyfin play
+fingerprint, so the walk does not end a negotiated play.
+
+No cell above changes. E-AC-3 is already carried by the muxed remux, the
+rolling copy pipe and the split rendition, and their writer (FFmpeg's MP4
+muxer, with `delay_moov` so the `moov` is written from the packets) emits
+`ec-3` with a `dec3` that declares the dependent substream; the same copy
+without `delay_moov` fails rather than mislabel. FFmpeg through 9.0, the
+shipped Jellyfin 8.1 builds included, records an Lrs/Rrs pair in that `dec3`
+as Lsd/Rsd (`chan_loc` 0x10 rather than 0x02; 9.1 writes 0x02). The channel
+count is the same and the copied frames keep their own channel map; whether
+any receiver reads the box's location instead is part of the owed receipt. The copy pipe's own argv is
+proved on a synthetic fixture of this shape in `fmp4/tests.rs`
+(`a_copy_of_ac3_labelled_eac3_is_written_under_an_ec3_entry_for_all_eight_channels`)
+and the progressive remux end to end in `plurxd-http`. No other
+label/essence pair is inferred, and a row with no recorded label keeps its
+direct play.
+
+Owed: the device receipt on the Amlogic box for the copy delivery
+(passthrough of the relabelled 7.1 stream, seek and sync), recorded here when
+it is taken. A peer's shared catalogue does not carry the label
+(`SourceAudioTrack` is a closed wire type), so a decision made from a shared
+catalogue row has no label to judge and is unchanged.
+
 ## 2. Cells to qualify
 
 Each row needs a receipt on every player build that would be offered it:
@@ -35,7 +94,7 @@ MSE, mpv/libavformat (version).
 
 | Packager | Codec | Rendition | Why it matters | State |
 |---|---|---|---|---|
-| rolling copy pipe | flac, alac | muxed | lossless copy on rolling HLS (AC-2) | not run |
+| rolling copy pipe | flac, alac | muxed | lossless copy on rolling HLS (AC-2) | encoded FLAC 7.1 and 5.1(side) at 48 kHz qualified on AVPlayer tvOS 27 as the copy session's fallback (receipt below); copied FLAC, ALAC and other players not run |
 | rolling copy pipe | truehd, dts | muxed | copy on rolling HLS for passthrough receivers (AC-2) | not run |
 | split audio rendition | eac3 with JOC | audio-only | Atmos to the Hisense U7 and Sonos Arc (AC-7) | not run |
 | split audio rendition | flac | audio-only | lossless split (AC-2) | not run |
@@ -43,7 +102,8 @@ MSE, mpv/libavformat (version).
 | encoded VOD companion | AAC-LC at 44.1 and 48 kHz, AC-3 and E-AC-3 at 48 kHz | audio-only | brief 3.1, encoded VOD | existing split writer, player receipts pending |
 | encoded VOD companion | other codecs | audio-only | brief 3.1, encoded VOD | needs a qualified writer |
 | muxed remux | encoded ALAC (lossless rank) | muxed HLS and progressive | TrueHD/DTS-HD MA at a verified speaker layout | standard 7.1 refused, see below |
-| muxed remux | encoded FLAC (lossless rank) | muxed HLS and progressive | the same for clients that decode FLAC multichannel | seek and speaker map failures below |
+| muxed remux | encoded FLAC (lossless rank) | muxed HLS and progressive | the same for clients that decode FLAC multichannel | 7.1 and 5.1(side) at 48 kHz qualified on AVPlayer tvOS 27, muxed HLS (receipt below), declared by the tvOS build only; progressive and other players not run |
+| muxed remux | object render, `pcm_s24le` 7.1.4 (`ipcm`) | muxed HLS | TrueHD Atmos heights on a 12+ channel route (plan 3.2, rank 2b) | 48 kHz on AVPlayer tvOS 27, muxed HLS (receipt below), declared by the tvOS build only; other players, 9.1.6 and E-AC-3 JOC sources not run |
 
 The encoded companion reuses the split audio writer alongside projected
 video. The manager fixture compares every copied payload with FFmpeg
@@ -69,9 +129,156 @@ the input. With mpv 0.42.0, dump signed 32-bit PCM on cold starts at 0,
   maps and exact normal starts missed 512 and 3,328 samples on the two
   seeks. This control used FFmpeg's HLS muxer.
 
-Keep the qualification list empty. A future entry covers a specific
-writer, codec, speaker map and rate. It still needs player and device
-receipts for every route that would receive it.
+Each entry in `LOSSLESS_ENCODE_CELLS` covers a specific writer, codec,
+speaker map and rate, with player and device receipts for every route that
+would receive it.
+
+A lossless encode needs two halves of qualification, and the rank uses it
+only when both hold:
+
+- **The server half** is the `LOSSLESS_ENCODE_CELLS` entry: this writer
+  produces exact samples and the right speaker map in this packager.
+- **The player half** is the client's own sink evidence,
+  `lossless_encode_layouts` on its FLAC or ALAC sink: this player build
+  played that encode on a device. The server accepts the field only on a
+  decoded `flac` or `alac` sink, with names from the rank's own layout list.
+
+A client that decodes FLAC but declares nothing keeps the lossy ladder, so a
+cell's receipt never extends to a player it did not cover. Today only the
+Apple tvOS build declares a layout, `5.1(side)` and `7.1` on FLAC (receipt
+below). iOS, Android, web and the Linux player declare none. Media pool
+protocol 29 carries the field (`media_pool.rs`, with its rollback note).
+
+The cells name the muxed remux, which both the HLS muxed copy and the
+progressive `stream.mp4` use. The tvOS client sends its claim only with HLS
+session requests and decisions, never on `stream.mp4`, and a request
+without a claim never reaches the lossless rank. Its declaration therefore
+covers exactly the HLS route the receipt ran on. A client that declares a
+layout and also requests progressive audio with its claim needs its own
+progressive receipt first.
+
+### Receipt: encoded FLAC on the muxed remux, AVPlayer tvOS (2026-12-17)
+
+Effort E-292F8E56AD. Cells `(MuxedRemux, flac, 7.1, 48000)` and
+`(MuxedRemux, flac, 5.1(side), 48000)`.
+
+- **Player and route:** AVPlayer, tvOS 27.3, Apple TV 4K (AppleTV14,1) over HDMI
+  into a Sonos Arc. The route reported 32 output channels; the Arc reports Dolby
+  Atmos (MAT) for all app audio.
+- **Server:** plurxd built from `effort/apple-lossless-audio`, FFmpeg 9.1. The
+  session was created with the Apple client's caps v2 document (versioned sink
+  claim including `flac` decode, max 8). The decision chose the lossless rank
+  on the muxed fMP4 VOD route.
+- **Sources (synthetic, 180 s, HEVC 1080p):**
+  - A: `pcm_s24le` 7.1 at 48 kHz in MOV; delivered as FLAC 7.1.
+  - B: TrueHD `5.1(side)` at 48 kHz in MKV; delivered as FLAC 5.1(side).
+- **Sample entry:** `fLaC`/`dfLa` with STREAMINFO 24-bit, 48 kHz, 8 or 6
+  channels. Blocks are 4096 samples.
+  - The first device run of B failed (AVFoundation -11829/-12848, "Cannot
+    Open"). Without `-frame_size`, FFmpeg's FLAC encoder took TrueHD's
+    40-sample frames as its block size, and Apple's decoder refuses that.
+  - The writer now passes `-frame_size:a 4096` for FLAC
+    (`push_audio_delivery_args`).
+- **Bit-exactness:** the complete delivered stream decodes to the source's
+  decoded PCM sample for sample over all 8,640,000 frames, for both A and B.
+  The low byte of the 24-bit samples is carried. Segments 1, 7, 15, 29 and 30,
+  each decoded on its own from the init segment, match the source exactly at
+  their `tfdt`. Seek starts lose no samples. This is unlike the FFmpeg HLS
+  muxer control above.
+- **Device:**
+  - Both titles played with video (`hvc1` 1920x1080) and audio (`fLaC` at 8
+    or 6 channels, 48 kHz) on the HDMI route.
+  - Three exact seeks (to 95 s, 30 s and 150 s) completed. Playback resumed
+    within 0.2 s, with no stalls and no dropped video frames.
+- **Not covered:** a listener check of the speaker order. FLAC and FFmpeg
+  share the 7.1 channel order (FL FR FC LFE BL BR SL SR), and the decoded PCM
+  is identical. The Arc has no discrete surrounds to confirm placement by ear.
+  The split audio rendition, other players, and FLAC above 8
+  channels (impossible) remain unqualified.
+- **Result:** pass.
+
+### Receipt: encoded FLAC on the rolling copy fallback, AVPlayer tvOS (2026-12-26)
+
+Effort E-292F8E56AD. When the VOD path refuses a copy session, for example
+while a new film's HEVC preparation is queued, the session falls back to the
+rolling copy pipe. It keeps the audio answer planned for the muxed remux
+(`claim.muxed_copy_route()`), so a tvOS session gets FLAC there too. An object
+render becomes the FLAC bed. `LOSSLESS_ENCODE_CELLS` has no rolling entry, on
+purpose: `AudioRoute::RollingHls` also plans sessions that re-encode video
+through another muxer, and this receipt does not cover those.
+
+- **Player and route:** the same Apple TV 4K and HDMI route as above, on
+  tvOS 27.2.1 (24K157) as `devicectl` reports it; 32 output channels.
+- **Server:** plurxd at main 739a8a1a93, FFmpeg 9.1, the tvOS caps document
+  with its `lossless_encode_layouts`. Every session was refused by VOD and
+  answered `vod: false`.
+- **Sources:** 180 s of rotating tones with 1080p HEVC, as TrueHD 5.1(side) and
+  24-bit PCM 7.1.
+- **Bit-exact:** the segments served in the first 40 s decode to the source PCM
+  exactly, from the start of both films and from a 63 s start (picture origin
+  62.563 s, first audio sample 62.573 s). The 7.1 bed of a TrueHD Atmos excerpt
+  is exact to its last sample.
+- **Device:** TrueHD 5.1 from the start and from 63 s, and PCM 7.1 from the
+  start, played with `hvc1` 1920x1080 and `flac` at 6 or 8 channels. Each did
+  one exact seek, done in under 0.2 s. No stalls, dropped frames or errors. The
+  playlist is held until about 48 s of media exists, so playback began about
+  15 s after the request.
+- **Not covered:** the Atmos excerpt on the device (compared, not played there);
+  long play (each case ran about 14 s, seek included); sessions that re-encode
+  video (all three copied HEVC); takeover by another node; retained output;
+  ALAC; other players.
+- **Result:** pass.
+
+### Receipt: object render 7.1.4 PCM on the muxed remux, AVPlayer tvOS (2026-12-18)
+
+Effort E-292F8E56AD. Cell `(MuxedRemux, pcm_s24le, 7.1.4, 48000)` in
+`OBJECT_RENDER_CELLS` (plan 3.2, rank 2b).
+
+- **Player and route:** AVPlayer, tvOS 27.3, Apple TV 4K (AppleTV14,1) over HDMI
+  into a Sonos Arc. The route reported 32 output channels. The Apple TV carries
+  all app PCM inside Dolby MAT, so the Arc's input reads Dolby Atmos whatever
+  plays; that indication is not evidence of objects and is not used here.
+- **Server:** plurxd built from `effort/apple-object-render`, FFmpeg 9.1. The
+  session used the tvOS caps v2 document with the new `pcm_s24le` sink
+  (decode, `decode_max_channels` 16, `max_channels` 16 on this route,
+  `object_render_layouts: ["7.1.4"]`). The decision chose the object render on
+  the muxed fMP4 VOD route. The session's first create was refused by the VOD
+  path while the new file's HEVC preparation was queued; that fallback
+  (rolling copy) never carries the render. In this run it sent E-AC-3 5.1;
+  since #2639 it sends the FLAC bed (receipt above).
+- **Source:** a 28.5 s excerpt of a commercial TrueHD Atmos title (7.1 bed,
+  12 decoded channels: one LFE bed and 11 dynamic objects), muxed with
+  synthetic HEVC 1080p video. The excerpt is not committed.
+- **Sample entry:** `ipcm` with `chnl` (7.1.4) and `pcmC` (24-bit little
+  endian), 12 channels at 48 kHz.
+- **Render fidelity:** the served PCM, decoded from the delivered segments,
+  equals the independent spike render of the same excerpt within one 24-bit
+  LSB on every channel, at zero lag (cross-correlation 1.0). Per-channel RMS
+  (FL FR FC LFE BL BR SL SR TFL TFR TBL TBR, dBFS): -27.2 -27.7 -21.7 -31.0
+  -42.3 -42.9 -33.4 -33.8 -81.1 -78.3 -69.4 -66.6. Heights are quiet because
+  the scene's high objects carry little signal, not because of the map. The
+  speaker map itself is covered by the panner unit tests (each speaker
+  position renders to its own channel at unit gain).
+- **Device:**
+  - The title played with video (`hvc1` 1920x1080) and audio (LPCM, 12
+    channels, 24-bit, 48 kHz as AVFoundation reports the track) on the HDMI
+    route, with no stalls and no dropped video frames.
+  - Three exact seeks (to 20 s, 6 s and 14 s) completed. Playback resumed
+    within 0.2 s.
+  - A cold first run started late: the first sample reached 2.6 s after 12 s.
+    The master declared the source container rate (4.7 Mb/s) for a variant
+    that carries 13.8 Mb/s of PCM alone. The copy master now adds the
+    render's rate (`object_render_bandwidth`; 18.5 Mb/s for this title), and
+    the rerun with it played from 0 and through the same three seeks with
+    the same results.
+- **Listener:** the near-field A/B on the same route (DEVICE-PROBE, effort
+  scratch) placed a 7.1.4 PCM top-left burst on the Arc's up-firing driver, so
+  height channels survive the MAT link. The Arc has two up-firers and no
+  discrete surrounds, so only height versus bed is audible.
+- **Not covered:** other players, 9.1.6, E-AC-3 JOC sources, the rolling copy
+  (it sends the FLAC bed instead, receipt above) and split audio (the render is
+  never planned there), a full-length film.
+- **Result:** pass.
 
 ## 3. Receipt template
 

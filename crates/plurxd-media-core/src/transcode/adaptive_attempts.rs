@@ -45,6 +45,10 @@ pub(super) const PLANNING_TO_R_HANDOFF_BYTES: usize = 16 * 1024 * 1024;
 #[path = "adaptive_attempts/processed.rs"]
 mod processed;
 
+#[path = "adaptive_attempts/ownerless.rs"]
+mod ownerless;
+pub use ownerless::{AttemptWorker, OwnerlessRows, OwnerlessSweep};
+
 // One prepared product per attempt, moved once into adoption and never kept
 // in a collection, so the Finite variant's size costs nothing.
 #[allow(clippy::large_enum_variant)]
@@ -724,6 +728,9 @@ pub(super) fn projected_application_owner_bytes(
 
 pub(super) struct AdaptiveAttemptRegistry {
     slots: Mutex<[Option<AttemptRef>; MAX_LOCAL_ATTEMPTS]>,
+    /// Registrations and ownerless Closes in progress. Locked after `slots`
+    /// when both are needed.
+    in_flight: Mutex<ownerless::InFlight>,
     client: Mutex<Option<AttemptRootClient>>,
     /// Signalled when an attempt's coordinator or control future returns, so
     /// the manager reconciles at once instead of on its next repair tick.
@@ -935,6 +942,7 @@ impl Default for AdaptiveAttemptRegistry {
     fn default() -> Self {
         Self {
             slots: Mutex::new(std::array::from_fn(|_| None)),
+            in_flight: Mutex::default(),
             client: Mutex::new(None),
             task_returned: Arc::new(tokio::sync::Notify::new()),
         }
@@ -946,8 +954,8 @@ impl AdaptiveAttemptRegistry {
         Arc::clone(&self.task_returned)
     }
 
-    /// Claim one inline slot before scheduling any native-owning work. A
-    /// replay selects only the exact same local process and serving epoch.
+    /// A registration that no Store read precedes.
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn reserve(
         &self,
         attempt_id: Uuid,
@@ -957,6 +965,28 @@ impl AdaptiveAttemptRegistry {
         local_cutoff: Option<plurx_core::cluster::clock::ContinuousDeadline>,
         local_activation_cutoff: Option<plurx_core::cluster::clock::ContinuousDeadline>,
     ) -> Result<AttemptRef, &'static str> {
+        self.reserve_registered(
+            &self.begin_registration(attempt_id)?,
+            request_incarnation_id,
+            worker_instance_id,
+            serving_generation,
+            local_cutoff,
+            local_activation_cutoff,
+        )
+    }
+
+    /// Claim one inline slot before scheduling any native-owning work. A
+    /// replay selects only the exact same local process and serving epoch.
+    fn reserve_registered(
+        &self,
+        registration: &ownerless::Registration<'_>,
+        request_incarnation_id: Uuid,
+        worker_instance_id: Uuid,
+        serving_generation: u64,
+        local_cutoff: Option<plurx_core::cluster::clock::ContinuousDeadline>,
+        local_activation_cutoff: Option<plurx_core::cluster::clock::ContinuousDeadline>,
+    ) -> Result<AttemptRef, &'static str> {
+        let attempt_id = registration.attempt_id();
         if attempt_id.is_nil() || request_incarnation_id.is_nil() || worker_instance_id.is_nil() {
             return Err("adaptive attempt has a nil identity");
         }
@@ -978,6 +1008,7 @@ impl AdaptiveAttemptRegistry {
                 Err("adaptive attempt identity collided with an existing owner")
             };
         }
+        registration.admit()?;
         let vacant = slots
             .iter_mut()
             .find(|slot| slot.is_none())
@@ -1035,6 +1066,7 @@ impl AdaptiveAttemptRegistry {
     /// reserved, so the local cutoff is fixed exactly once with the slot.
     fn reserve_local(
         &self,
+        registration: &ownerless::Registration<'_>,
         claim: &AttemptClaim,
         deadline: std::time::Instant,
     ) -> Result<(AttemptRef, std::time::Instant), String> {
@@ -1045,8 +1077,8 @@ impl AdaptiveAttemptRegistry {
         if std::time::Instant::now() >= deadline {
             return Err("deadline_budget: original local preparation allowance expired".into());
         }
-        let entry = self.reserve(
-            claim.key.attempt_id,
+        let entry = self.reserve_registered(
+            registration,
             claim.key.request.request_incarnation_id,
             claim.worker_instance_id,
             claim.serving_generation,
@@ -2247,6 +2279,11 @@ impl super::TranscodeManager {
         restart_admission: crate::serving_fence::RestartAdmission,
     ) -> Result<AdaptiveRemoteRegistrationStart, String> {
         preflight_attempt_payload(&mut request)?;
+        // Before the Store read, so an ownerless Close cannot come between it
+        // and the reservation.
+        let registration = self
+            .adaptive_attempts
+            .begin_registration(request.claim.key.attempt_id)?;
         self.verify_adaptive_claim(&request.claim, request.purpose)
             .await
             .map_err(str::to_owned)?;
@@ -2270,8 +2307,8 @@ impl super::TranscodeManager {
             .map_err(|error| error.to_string())?;
         let entry = self
             .adaptive_attempts
-            .reserve(
-                request.claim.key.attempt_id,
+            .reserve_registered(
+                &registration,
                 request.claim.key.request.request_incarnation_id,
                 request.claim.worker_instance_id,
                 request.claim.serving_generation,
@@ -2424,6 +2461,11 @@ impl super::TranscodeManager {
                 AdaptivePrepareReplay::Pending => AdaptivePrepareStart::Pending,
             });
         }
+        // Before the Store read, as for a remote registration.
+        let registration = self
+            .adaptive_attempts
+            .begin_registration(request.claim.key.attempt_id)
+            .map_err(str::to_owned)?;
         self.verify_adaptive_claim(&request.claim, request.purpose)
             .await
             .map_err(str::to_owned)?;
@@ -2434,9 +2476,9 @@ impl super::TranscodeManager {
         let consider_trial = crate::admission::CONSIDER_LOCAL_PLAYBACK_TRIAL
             .try_with(Clone::clone)
             .unwrap_or_default();
-        let (entry, deadline) = self
-            .adaptive_attempts
-            .reserve_local(&request.claim, deadline)?;
+        let (entry, deadline) =
+            self.adaptive_attempts
+                .reserve_local(&registration, &request.claim, deadline)?;
         let admission = entry.admit_coordinator().map_err(str::to_owned)?;
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         let (frame_tx, frame_rx) = tokio::sync::oneshot::channel();
@@ -5627,8 +5669,7 @@ impl super::TranscodeManager {
                     deadline,
                 )
                 .await
-                .err()
-                .expect("a different serving generation cannot Adopt");
+                .expect_err("a different serving generation cannot Adopt");
             assert!(ScalarAdaptiveDiagnostic::from(early).adopt_authority_lost());
             let expired = self
                 .adopt_adaptive_attempt(
@@ -5639,8 +5680,7 @@ impl super::TranscodeManager {
                     std::time::Instant::now(),
                 )
                 .await
-                .err()
-                .expect("deadline has already elapsed");
+                .expect_err("deadline has already elapsed");
             assert!(!ScalarAdaptiveDiagnostic::from(expired).adopt_authority_lost());
             let after_refusal = self
                 .store
@@ -6259,6 +6299,15 @@ mod tests {
         assert!(retained.entry_remaining().is_err());
     }
 
+    fn reserve_local(
+        registry: &AdaptiveAttemptRegistry,
+        claim: &AttemptClaim,
+        deadline: std::time::Instant,
+    ) -> Result<(AttemptRef, std::time::Instant), String> {
+        let registration = registry.begin_registration(claim.key.attempt_id)?;
+        registry.reserve_local(&registration, claim, deadline)
+    }
+
     #[tokio::test]
     async fn local_attempt_carries_the_create_cutoff_into_entry_deadline() {
         let (fixture, _receiver) = remote_control_fixture();
@@ -6267,12 +6316,12 @@ mod tests {
         let registry = AdaptiveAttemptRegistry::default();
         *registry.client.lock().expect("fixture publication") = Some(client);
         let later = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        assert!(registry.reserve_local(&claim, later).is_err());
+        assert!(reserve_local(&registry, &claim, later).is_err());
         // An unproved replicated cluster: local evidence alone carries the cutoff.
         let clock = Arc::new(plurx_core::cluster::clock::ClusterClockGuard::new(true));
         let budget = crate::media_pool::CreateStartupBudget::new_with_clock(1_000, &clock);
         let (entry, deadline) = budget
-            .scope(async { registry.reserve_local(&claim, later) })
+            .scope(async { reserve_local(&registry, &claim, later) })
             .await
             .expect("fresh local reservation inside its create");
         let original = budget
@@ -6296,7 +6345,7 @@ mod tests {
         // A replay in another create selects the SAME entry and condition.
         let other = crate::media_pool::CreateStartupBudget::new_with_clock(5_000, &clock);
         let (replay, _) = other
-            .scope(async { registry.reserve_local(&claim, later) })
+            .scope(async { reserve_local(&registry, &claim, later) })
             .await
             .expect("replay of the same attempt");
         assert!(entry.same_original(&replay));
@@ -6323,7 +6372,7 @@ mod tests {
         // 600 ms create: P/R entry closes at 350 ms, activation at 600 ms.
         let budget = crate::media_pool::CreateStartupBudget::new_with_clock(600, &clock);
         let (entry, _) = budget
-            .scope(async { registry.reserve_local(&claim, later) })
+            .scope(async { reserve_local(&registry, &claim, later) })
             .await
             .expect("fresh local reservation inside its create");
         let early = original_adopt_deadline(&entry, later).expect("adopt before both cutoffs");

@@ -79,6 +79,22 @@ impl BootstrapFold {
     pub(crate) fn files(&self) -> &[FileObservedV1] {
         &self.output.files
     }
+    /// The one armed operation, if any, whose outcome is not recorded.
+    #[cfg(any(target_os = "linux", test))]
+    pub(in crate::resource_custody) fn pending_io(&self) -> Option<PendingIo> {
+        let directory = self
+            .pending
+            .clone()
+            .map(|(io_id, operation)| PendingIo::Directory(io_id, operation));
+        directory.or_else(|| {
+            let (io_id, operation) = self.output.pending()?.clone();
+            Some(PendingIo::Output(io_id, operation))
+        })
+    }
+    #[cfg(any(target_os = "linux", test))]
+    pub(in crate::resource_custody) fn readers(&self) -> &[ReaderLeaseV1] {
+        self.output.readers()
+    }
     pub(crate) fn has_reader_for_file(&self, file_id: Id) -> bool {
         self.output.has_reader_for_file(file_id)
     }

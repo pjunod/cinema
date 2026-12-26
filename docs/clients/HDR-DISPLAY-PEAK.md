@@ -158,4 +158,6 @@ presentation, HDMI change or photometric result is claimed.
 
 Physical acceptance remains open: prove actual HDR
 presentation before using the comparison, and verify HDMI changes reach a new
-session while the current session and successors keep the admitted target.
+session while the current session and successors keep the admitted target. The
+owner waived the Apple check on a physical HDR10 display on 2026-12-02; it was
+not run.

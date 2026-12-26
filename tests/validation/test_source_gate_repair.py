@@ -259,3 +259,21 @@ class GateRepairCase(unittest.TestCase):
             digest.return_value = 'f' * 64
             with self.assertRaises(ReceiptError):
                 repair.formal_input_projection('durable-jobs', document, CURRENT)
+
+    def test_evidence_cache_preserves_values_and_refreshes_main(self):
+        class API:
+            def __init__(self):
+                self.calls = 0
+
+            def get(self, path, query=None):
+                self.calls += 1
+                return {'values': [self.calls]}
+
+        origin = API()
+        cached = repair.CachedReadAPI(origin)
+        first = cached.get('/actions/runs/1')
+        first['values'].append('mutated')
+        self.assertEqual(cached.get('/actions/runs/1'), {'values': [1]})
+        self.assertEqual(origin.calls, 1)
+        self.assertEqual(cached.get('/branches/main'), {'values': [2]})
+        self.assertEqual(cached.get('/branches/main'), {'values': [3]})

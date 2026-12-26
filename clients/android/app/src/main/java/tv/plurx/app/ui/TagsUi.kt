@@ -49,6 +49,8 @@ import tv.plurx.app.ui.components.RequestInitialFocus
 import tv.plurx.app.ui.components.TvOutlinedButton
 import tv.plurx.app.ui.components.TvTextButton
 import tv.plurx.app.ui.theme.Muted
+import tv.plurx.app.ui.theme.OnBg
+import tv.plurx.app.ui.theme.Palette
 
 /** One tag as a small coloured chip; a private tag carries a lock. */
 @Composable
@@ -60,7 +62,8 @@ internal fun TagChip(tag: Tag) {
         horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         if (tag.isPrivate) Icon(Icons.Filled.Lock, contentDescription = "Private tag", tint = color, modifier = Modifier.size(12.dp))
-        Text(tag.name, color = color, style = MaterialTheme.typography.labelMedium, maxLines = 1)
+        // The viewer picks the colour, so Marquee keeps it on the outline and lock only.
+        Text(tag.name, color = if (Palette.isMarquee) OnBg else color, style = MaterialTheme.typography.labelMedium, maxLines = 1)
     }
 }
 

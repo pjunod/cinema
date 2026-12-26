@@ -198,13 +198,17 @@ use uuid::Uuid;
 
 mod apply_diagnostics;
 
+use super::apply_stages::ApplyStages;
+
 fn warn_slow_apply(
     diagnostic: &apply_diagnostics::ApplyDiagnostic,
     log_id: &LogId<NodeId>,
     elapsed: Duration,
+    stages: &ApplyStages,
 ) {
     if elapsed >= Duration::from_millis(100) {
         let (shape, schema_token) = diagnostic.sql_evidence().unzip();
+        let stages = stages.totals();
         warn!(
             raft_index = log_id.index,
             term = log_id.leader_id.term,
@@ -214,6 +218,10 @@ fn warn_slow_apply(
             sql_statements = diagnostic.statement_count,
             sql_shape_partial = diagnostic.partial,
             elapsed_ms = elapsed.as_millis() as u64,
+            prepare_ms = stages.prepare.as_millis() as u64,
+            execute_ms = stages.execute.as_millis() as u64,
+            vm_steps = stages.vm_steps,
+            recompiles = stages.recompiles,
             "slow database state-machine apply"
         );
     }
@@ -1221,6 +1229,7 @@ impl RaftStateMachine<TypeConfigSqlite> for StateMachineSqlite {
             let backup_owner = committed_backup_owner(&entry.log_id);
             let last_applied_log_id = Some(entry.log_id);
             let apply_started = std::time::Instant::now();
+            self.applied_mark.stages.begin();
             let diagnostic = apply_diagnostics::ApplyDiagnostic::capture(&entry.payload);
 
             #[cfg(feature = "validation-test-helpers")]
@@ -1424,7 +1433,12 @@ impl RaftStateMachine<TypeConfigSqlite> for StateMachineSqlite {
                 }
             };
 
-            warn_slow_apply(&diagnostic, &entry.log_id, apply_started.elapsed());
+            warn_slow_apply(
+                &diagnostic,
+                &entry.log_id,
+                apply_started.elapsed(),
+                &self.applied_mark.stages,
+            );
             replies.push(resp);
         }
 

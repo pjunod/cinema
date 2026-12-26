@@ -164,6 +164,11 @@ WEB_LAYOUT_PATHS = (
     "scripts/contrast-*",
     "scripts/control-reporter-browser-check",
     "scripts/js-check",
+    # `vod_web` runs on this same selection. The lab is its check, and loads
+    # the frame clock on every start.
+    "scripts/playback-frame-clock.js",
+    "scripts/playback-lab",
+    "scripts/playwright-node",
     "scripts/themes-proposed.json",
     "scripts/web-jsconfig",
     "scripts/web-types",
@@ -239,6 +244,8 @@ HELPER_TREES = (
 )
 
 RUST_GATE_ONLY_TOOLING = (
+    # The gate's macOS type-check step.
+    "scripts/check-macos-cross",
     # `make standalone-graph-check`, a prerequisite of fast-rust-gate.
     "scripts/check-standalone-graph",
     # Wraps cargo in unit-core and cluster-wal-check (`override CARGO := ...`).
@@ -298,7 +305,6 @@ RELEASE_BUILD_PATHS = (
     # Copied into the runtime-assets stage that package-smoke builds.
     "scripts/build-static-ffprobe",
     "scripts/ci-buildkit-prune",
-    "scripts/ci-execution-mode",
     "scripts/release-package-candidate",
     "tests/operations/test_release_publication.py",
     "validation/release_artifact.py",

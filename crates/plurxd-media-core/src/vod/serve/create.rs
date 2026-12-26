@@ -2040,12 +2040,18 @@ impl VodServe {
         }
         // Sharing may return an existing rendition and discard this Recipe.
         // Issued proof compatibility belongs to this incoming resolved request.
-        let incoming_logical = Some(crate::vodserve::retained_manifest::LogicalOutput::resolve(
+        let audio_excluded = !prepared.split_soundtracks.is_empty() && prepared.encoding.is_none();
+        let logical = crate::vodserve::retained_manifest::LogicalOutput::resolve(
             req,
             prepared.encoding.as_deref(),
             file,
             video,
-        ));
+        );
+        let incoming_logical = Some(if audio_excluded {
+            logical.without_soundtrack()
+        } else {
+            logical
+        });
         // A split copy binds its shared video to the exact source revision its
         // soundtracks are prepared from, so the family can prove one source.
         let source_object_version = match source_object_version {
@@ -2083,7 +2089,7 @@ impl VodServe {
             file: file.clone(),
             audio_index: req.audio_index,
             aac,
-            audio_excluded: !prepared.split_soundtracks.is_empty() && prepared.encoding.is_none(),
+            audio_excluded,
             audio_delivery: prepared
                 .encoding
                 .as_ref()
@@ -2097,6 +2103,11 @@ impl VodServe {
             split_video_index_artifact,
             encoding: prepared.encoding.take(),
         };
+        // Copied audio serves only against prepared evidence, the same
+        // prerequisite refusal as a missing index.
+        self.shared
+            .copied_audio_gate(&recipe, index.is_some())
+            .await?;
         Ok(PreparedVodRecipe {
             identity,
             index,
@@ -4098,8 +4109,8 @@ impl VodServe {
             &pending.file,
             &pending.settings,
             VodAttribution {
-                user_name: "Shared viewer",
-                item_title: "Shared playback",
+                user_name: SHARED_VIEWER_NAME,
+                item_title: SHARED_PLAYBACK_TITLE,
                 supersession_user: &principal_scope,
             },
             session_id.into(),
@@ -5002,6 +5013,9 @@ impl VodServe {
             split_video_index_artifact: None,
             encoding: prepared.encoding,
         };
+        self.shared
+            .copied_audio_gate(&recipe, index.is_some())
+            .await?;
         let canonical_key = source_binding.map_or_else(
             || rendition_key(&recipe, &identity),
             |binding| source_rendition_key(binding, &recipe, &identity),

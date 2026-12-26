@@ -263,7 +263,7 @@ function catalogChrome(active, inner){
    <div class="px-shell" id="pxshell" data-layout-shell>
      <aside class="px-side">
        <div class="px-head">
-         <div class="px-brand"><a href="#/" class="logo">${APP_NAME}</a></div>
+         <div class="px-brand"><a href="#/" class="logo">${APP_NAME}</a>${nodeLabelHtml()}</div>
          ${headerSearchHtml()}
        </div>
        <div class="px-scroll" id="pxnav">
@@ -625,14 +625,14 @@ function catalogItemBody(p){
     }).join("");
   } else if(p.shape==="episodes"){
     const a=watchControls(it);
-    acts=(a?`<div class="actions">${a}</div>`:'')+offloadContainerActions(it);
+    acts=bingeStripSlot(it)+(a?`<div class="actions">${a}</div>`:'')+offloadContainerActions(it);
     rest=`<h2 class="section">${d.children.length} episode${d.children.length>1?'s':''}</h2>
       <div class="eplist">${d.children.map(episodeRow).join("")}</div>`;
   } else if(p.shape==="children"){
     const label = it.kind==='folder'? 'Contents'
                 : p.childLabel==='Seasons'? 'Seasons' : 'Episodes';
     const a=watchControls(it);
-    acts=(a?`<div class="actions">${a}</div>`:'')+offloadContainerActions(it);
+    acts=bingeStripSlot(it)+(a?`<div class="actions">${a}</div>`:'')+offloadContainerActions(it);
     rest=`<h2 class="section">${label}</h2>${grid(d.children)}`;
   } else if(it.kind==='folder'){
     rest=`<div class="empty">This folder is empty.</div>`;
@@ -649,7 +649,7 @@ function catalogItemBody(p){
     <div class="dwrap">
       <div class="poster">${artHtml(it)}</div>
       <div class="dhead">${crumbs}${kick}
-        <h1>${esc(it.title)}${editBtn}${artBtn}${p.canFixMatch?fixMatchButton(p,"px-admin"):""}</h1>${bookByline(it)}
+        <h1>${itemTitleHtml(it)}${editBtn}${artBtn}${p.canFixMatch?fixMatchButton(p,"px-admin"):""}</h1>${bookByline(it)}
         ${chips.length?`<div class="chips">${chips.join("")}</div>`:''}
         ${ratingsSlot(it)}
         ${(it.tags&&it.tags.length)?`<div class="chips px-tags">${it.tags.map(t=>`<span>${esc(t)}</span>`).join("")}</div>`:''}

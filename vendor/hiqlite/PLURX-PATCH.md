@@ -1,7 +1,7 @@
 # Vendored Hiqlite 0.14.0
 
 This directory is the crates.io `hiqlite` 0.14.0 package, licensed under
-Apache-2.0. Plurx carries thirty-nine patches for clustered deployments. An
+Apache-2.0. Plurx carries forty patches for clustered deployments. An
 upstream release can retire the twelve generic bugs and the one dependency-only
 constraint. Twenty-six patches encode Plurx policies.
 
@@ -50,6 +50,7 @@ made-up URL and prevents the fork from being declared fully tracked.
 | 37 | Negotiated Raft pre-vote transport | plurx policy | — | Never; Plurx's C4 remedy needs pre-vote negotiated per Raft stream so a rolling upgrade never resets a stream. Retire the transport half only when native OpenRaft pre-vote travels on an equally negotiated, authenticated RPC. |
 | 38 | Stable SQLite plans on the replicated writer | plurx policy | — | Never; use an upstream writer-only configuration once it provides binding-stable plans and preserves schema invalidation. |
 | 39 | 64 MiB page cache on the replicated writer | plurx policy | — | Never; use an upstream writer-only cache configuration once it exists. |
+| 40 | Stage timing on the slow-apply warning | plurx policy | — | Never; Plurx attributes slow applies from production logs. Retire it once upstream reports prepare, execute and recompile figures per applied entry. |
 
 - `NodeConfig` selects the local node by `Node::id` and rejects duplicate ids.
   Raft ids are durable identities, so a roster such as `1, 3` is valid when an
@@ -732,12 +733,23 @@ patch description remains the historical/local contract; row 19 stays
   delaying the node's quorum proof. Read connections keep the default. The
   `only_the_writer_gets_the_larger_page_cache` test checks both.
   Source is `src/store/state_machine/sqlite/state_machine.rs`.
+- The slow-apply warning reports `prepare_ms`, `execute_ms`, `vm_steps` and
+  `recompiles` beside `elapsed_ms`. A single wall-clock figure could not tell a
+  recompiled statement from extra work or a writer that was not running. Time
+  outside prepare and execute is channel wait, commit and reply. A batch or
+  migration reports zeros. The
+  `stages_separate_a_recompiled_statement_from_a_cached_one` and
+  `stages_count_failed_statements_and_survive_later_writer_requests` tests
+  cover it.
+  Files: `src/store/state_machine/sqlite/apply_stages.rs`,
+  `src/store/state_machine/sqlite/mod.rs`, `writer.rs`, `state_machine.rs` and
+  `state_machine/apply_diagnostics.rs` beside it, and `src/applied_mark.rs`.
 
 Remove this vendor when both halves of its exit hold. First, the rows an
 upstream release can retire (rows 1, 8, 9, 10, 11, 17, 18, 19, 26, 28, 32, 34 and 36: the
 `generic bug` and `dependency-only` kinds) have met their drop conditions in
 releases Plurx has upgraded to. Second, none of the `plurx policy` rows
-(rows 2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 16, 20, 21, 22, 23, 24, 25, 27, 29, 30, 31, 33, 35, 37, 38 and 39)
+(rows 2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 16, 20, 21, 22, 23, 24, 25, 27, 29, 30, 31, 33, 35, 37, 38, 39 and 40)
 still needs a patch. Their drop condition is `Never` by design (ARCHITECTURE §7 decision 10), so no
 upstream release retires them on its own: a policy row leaves only when
 upstream offers a way to express it without patching this source, or when the

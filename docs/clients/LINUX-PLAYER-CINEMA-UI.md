@@ -11,6 +11,23 @@ contract) and [the launcher README](../../clients/linux-player/README.md)
 package qualification, installation and physical acceptance. It does not
 qualify a different Dolby Vision processor or change the display stack.
 
+## Seek bar pictures (unreleased source)
+
+Moving along the seek bar shows the server's picture of the target above it,
+beside the time ([SCRUB-PREVIEWS.md](../server/SCRUB-PREVIEWS.md)). The
+launcher (`plurx_player/scrub.py`) asks for the manifest after playback has
+started, loads one sheet at a time off the control loop, and has a second,
+windowless `mpv` turn it into raw pixels. `scripts/cinema.lua` draws the tile
+with `overlay-add` and asks for the sheet it needs; it never waits for one.
+Without a picture the time shows alone.
+
+mpv 0.39 and later take a press that moves as a drag of the window, which
+cancelled a drag along the seek bar after its first movement. The script turns
+`input-builtin-dragging` off while the pointer is over a control; elsewhere the
+window still drags. Checked with mpv 0.42 on macOS: pictures at the middle and
+both ends of the bar, and a release that seeks. Physical acceptance on Linux is
+pending.
+
 ## Quality pills (unreleased source)
 
 **Owner:** Claude (Opus 5.5). **State:** source and overlay/launcher unit

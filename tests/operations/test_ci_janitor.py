@@ -324,6 +324,17 @@ class JanitorContractCase(unittest.TestCase):
         self.assertEqual(self.systemctl_calls(), ["stop", UNIT, "start", UNIT])
         self.assertEqual(self.last_run()["reset"], 1)
 
+    def test_a_stop_timeout_systemd_prints_in_parts_proves_a_drain(self):
+        # The installed TimeoutStopSec=181min reads back as `3h 1min`.
+        self.environment["FIXTURE_USED_KB"] = str(41 * 1024 * 1024)
+        self.environment["FIXTURE_SYSTEMD_STOP"] = "3h 1min"
+
+        result = self.run_janitor()
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.systemctl_calls(), ["stop", UNIT, "start", UNIT])
+        self.assertEqual(self.last_run()["reset"], 1)
+
     def test_new_assignment_requires_a_loaded_full_job_drain(self):
         self.environment["FIXTURE_USED_KB"] = str(41 * 1024 * 1024)
         original = self.config.read_text()
@@ -1228,7 +1239,8 @@ class JanitorContractCase(unittest.TestCase):
         self.assertIn("systemctl enable --now plurx-ci-janitor.timer", installer)
         # Without this drop-in systemd kills a running job 90 seconds into a
         # graceful stop, and the janitor becomes the thing that breaks CI.
-        self.assertIn("TimeoutStopSec=30min", installer)
+        # `mixed` signals the runner alone, and 181min outlasts the 3h job limit.
+        self.assertIn("\\nKillMode=mixed\\nTimeoutStopSec=181min\\n", installer)
         self.assertIn("--dry-run", installer)
 
         # A host with no checkout still installs in one command, because a
@@ -1491,7 +1503,7 @@ class MacosJanitorContractCase(unittest.TestCase):
     """The Apple runner has no systemd, and launchd will not wait for a job.
 
     `systemctl stop` drains -- the Linux installer raises TimeoutStopSec to
-    thirty minutes so it can -- and `launchctl bootout` does not: SIGTERM, then
+    181 minutes so it can -- and `launchctl bootout` does not: SIGTERM, then
     SIGKILL about twenty seconds later, which on this runner would be a killed
     Xcode build. So on macOS the idle check is the entire safety mechanism, and
     these tests are mostly about it.

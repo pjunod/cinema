@@ -105,11 +105,13 @@ fn artwork_inventory_deduplicates_bare_names_and_rejects_paths() {
             id: 10,
             poster_path: Some("shared.jpg".to_owned()),
             backdrop_path: Some("nested/rejected.jpg".to_owned()),
+            logo_path: None,
         },
         ArtworkInventoryItem {
             id: 20,
             poster_path: Some("shared.jpg".to_owned()),
             backdrop_path: Some("hero.jpg".to_owned()),
+            logo_path: None,
         },
     ]);
     assert_eq!(references.len(), 2);
@@ -124,6 +126,7 @@ fn orphan_sweep_only_matches_exact_plurx_artwork_names() {
     let digest = "a".repeat(64);
     assert!(managed_artwork_filename("84-poster.jpg"));
     assert!(managed_artwork_filename("84-backdrop.png"));
+    assert!(managed_artwork_filename("84-logo.png"));
     assert!(managed_artwork_filename(&format!(
         "84-poster-{digest}.webp"
     )));
@@ -147,6 +150,12 @@ fn bounded_orphan_classifier_authenticates_both_generation_formats() {
     assert!(artwork_bytes_match_name(&curator, bytes));
     assert!(!artwork_bytes_match_name(&scoped, b"corrupt"));
     assert!(!artwork_bytes_match_name(&curator, b"corrupt"));
+
+    // A title logo is authenticated and swept like any other generation.
+    let logo = format!("84-logo-c{}.png", &digest[..16]);
+    assert!(content_addressed_artwork_name(&logo));
+    assert!(artwork_bytes_match_name(&logo, bytes));
+    assert!(!artwork_bytes_match_name(&logo, b"corrupt"));
 
     assert!(!content_addressed_artwork_name(&format!(
         "84-backdrop-{digest}.jpg"
@@ -507,6 +516,263 @@ async fn ffmpeg_derivative_is_bounded_and_preserves_the_original() {
     );
 }
 
+/// A title logo is drawn over a backdrop, so a resized one has to stay see
+/// through: TMDB serves both RGBA and palette PNGs.
+#[tokio::test]
+async fn a_resized_logo_keeps_its_transparency() {
+    for format in ["rgba", "pal8"] {
+        let coordinator = ArtworkCoordinator::new();
+        let directory = crate::test_tempdir().expect("artwork");
+        let source_name = "84-logo-c0123456789abcdef.png";
+        let source_path = directory.path().join(source_name);
+        let filter = if format == "pal8" {
+            // A palette with a transparent entry, as optimised PNGs have.
+            "split[a][b];[a]palettegen=reserve_transparent=1[p];[b][p]paletteuse"
+        } else {
+            "null"
+        };
+        let status = std::process::Command::new(crate::ffmpeg::ffmpeg_bin())
+            .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i"])
+            .arg("color=c=white@0.0:s=640x360:r=1:d=1,format=rgba,drawbox=x=160:y=90:w=320:h=180:c=white@1.0:t=fill:replace=1")
+            .args(["-vf", filter, "-frames:v", "1", "-pix_fmt", format, "-y"])
+            .arg(&source_path)
+            .status()
+            .expect("fixture ffmpeg");
+        assert!(status.success(), "{format}");
+        let bytes = tokio::fs::read(&source_path).await.expect("source");
+        let digest: [u8; 32] = Sha256::digest(&bytes).into();
+        let derived_dir = ensure_derived_dir(directory.path())
+            .await
+            .expect("derived directory");
+        let derived_name =
+            derivative_filename(digest, ArtworkSize::W300, source_name).expect("name");
+        assert!(derived_name.ends_with(".png"));
+        let source_identity = open_local_artwork(source_path.clone())
+            .await
+            .expect("source identity")
+            .identity;
+        generate_derivative(
+            &coordinator,
+            DerivativeJob {
+                runtime_cache: directory.path(),
+                source_path: &source_path,
+                source_name,
+                source_identity,
+                derived_dir: &derived_dir,
+                derived_name: &derived_name,
+                size: ArtworkSize::W300,
+            },
+        )
+        .await
+        .expect("generate derivative");
+        let raw = std::process::Command::new(crate::ffmpeg::ffmpeg_bin())
+            .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-i"])
+            .arg(derived_dir.join(&derived_name))
+            .args(["-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"])
+            .output()
+            .expect("decode derivative")
+            .stdout;
+        let alpha = |x: usize, y: usize| raw[(y * 300 + x) * 4 + 3];
+        assert_eq!(raw.len(), 300 * 168 * 4, "{format}");
+        assert_eq!(alpha(5, 5), 0, "{format}: the surround stays clear");
+        assert_eq!(alpha(150, 84), 255, "{format}: the lettering stays solid");
+    }
+}
+
+/// PNG variants made before they were written as RGBA must not be served as
+/// current, and JPEG ones, which did not change, must not be derived again.
+#[tokio::test]
+async fn only_png_variants_are_keyed_to_the_transparent_pipeline() {
+    let key = |name: &'static str| async move {
+        worker::spec([7; 32], ArtworkSize::W300, name)
+            .await
+            .expect("variant spec")
+            .pipeline
+    };
+    let jpeg = key("84-poster.jpg").await;
+    assert!(jpeg.starts_with("ffmpeg-lanczos-fit-v1:"), "{jpeg}");
+    for name in ["84-logo.png", "84-poster.gif"] {
+        let png = key(name).await;
+        assert!(png.starts_with("ffmpeg-lanczos-fit-v1-rgba:"), "{png}");
+    }
+}
+
+/// A standalone server has no peer to copy a lost logo from, so the title is
+/// asked about again; one whose file is there, or whose whole artwork
+/// directory is missing, is left alone.
+#[tokio::test]
+async fn a_standalone_server_asks_again_for_a_logo_whose_file_is_gone() {
+    use plurx_core::domain::{ItemKind, LibraryKind, MetadataPatch, NewItem, NewLibrary};
+    use plurx_core::store::title_logos::{TitleLogoCandidate, TitleLogoOutcome};
+    let state = derivative_state();
+    let library = state
+        .store
+        .create_library(&NewLibrary {
+            name: "Movies".into(),
+            kind: LibraryKind::Movies,
+            paths: vec!["/movies".into()],
+            anime: false,
+        })
+        .await
+        .expect("library");
+    let mut items = Vec::new();
+    for name in ["kept.png", "lost.png"] {
+        let item_id = state
+            .store
+            .insert_item(&NewItem {
+                library_id: library.id,
+                kind: ItemKind::Movie,
+                parent_id: None,
+                title: name.into(),
+                year: None,
+                season_number: None,
+                episode_number: None,
+            })
+            .await
+            .expect("item");
+        let patch = MetadataPatch {
+            tmdb_id: Some(item_id),
+            enriched: true,
+            ..Default::default()
+        };
+        state
+            .store
+            .apply_metadata(item_id, &patch)
+            .await
+            .expect("match");
+        let title = TitleLogoCandidate {
+            item_id,
+            kind: ItemKind::Movie,
+            tmdb_id: item_id,
+        };
+        assert!(state
+            .store
+            .put_title_logo(&title, &TitleLogoOutcome::Stored(name.into()), 1)
+            .await
+            .expect("logo"));
+        items.push(item_id);
+    }
+    tokio::fs::write(state.artwork_dir.join("kept.png"), b"logo")
+        .await
+        .expect("kept file");
+    let pass = || async {
+        materialize_once(
+            &state,
+            ArtworkReconciliation::Full,
+            &mut HashMap::new(),
+            &mut 0,
+            &mut ArtworkOrphanWalker::default(),
+        )
+        .await
+        .expect("pass")
+    };
+
+    let aside = state.artwork_dir.with_extension("aside");
+    std::fs::rename(&state.artwork_dir, &aside).expect("unmount");
+    pass().await;
+    std::fs::create_dir(&state.artwork_dir).expect("empty mount point");
+    pass().await;
+    for item in &items {
+        let logo = state.store.title_logo(*item).await.expect("read");
+        assert!(logo.is_some());
+    }
+    std::fs::remove_dir(&state.artwork_dir).expect("empty mount point");
+    std::fs::rename(&aside, &state.artwork_dir).expect("mount");
+
+    pass().await;
+    assert!(state
+        .store
+        .title_logo(items[0])
+        .await
+        .expect("read")
+        .is_some());
+    let due = state
+        .store
+        .title_logo_candidates(2, 10)
+        .await
+        .expect("candidates");
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].item_id, items[1]);
+}
+
+/// The logo a title page shows is kept; the one a rematch left behind goes.
+#[tokio::test]
+async fn orphan_sweep_keeps_the_current_title_logo_only() {
+    use plurx_core::store::title_logos::{TitleLogoCandidate, TitleLogoOutcome};
+    let state = derivative_state();
+    let library = state
+        .store
+        .create_library(&plurx_core::domain::NewLibrary {
+            name: "Movies".into(),
+            kind: plurx_core::domain::LibraryKind::Movies,
+            paths: vec!["/movies".into()],
+            anime: false,
+        })
+        .await
+        .expect("library");
+    let item = state
+        .store
+        .insert_item(&plurx_core::domain::NewItem {
+            library_id: library.id,
+            kind: plurx_core::domain::ItemKind::Movie,
+            parent_id: None,
+            title: "Logo".into(),
+            year: None,
+            season_number: None,
+            episode_number: None,
+        })
+        .await
+        .expect("item");
+    let matched = |tmdb_id: i64| plurx_core::domain::MetadataPatch {
+        tmdb_id: Some(tmdb_id),
+        ..Default::default()
+    };
+    state
+        .store
+        .apply_metadata(item, &matched(1))
+        .await
+        .expect("match");
+    let bytes = b"\x89PNG\r\n\x1a\nlogo";
+    let digest = hex::encode(Sha256::digest(bytes));
+    let filename = format!("{item}-logo-c{}.png", &digest[..16]);
+    let path = state.artwork_dir.join(&filename);
+    tokio::fs::write(&path, bytes).await.expect("logo");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .expect("open logo")
+        .set_times(std::fs::FileTimes::new().set_modified(
+            std::time::SystemTime::now() - CONTENT_ORPHAN_GRACE - Duration::from_secs(60),
+        ))
+        .expect("age logo");
+    assert!(state
+        .store
+        .put_title_logo(
+            &TitleLogoCandidate {
+                item_id: item,
+                kind: plurx_core::domain::ItemKind::Movie,
+                tmdb_id: 1,
+            },
+            &TitleLogoOutcome::Stored(filename),
+            1,
+        )
+        .await
+        .expect("record"));
+
+    let mut walker = ArtworkOrphanWalker::default();
+    assert_eq!(sweep_content_orphans(&state, &mut walker).await, 0);
+    assert!(path.is_file());
+
+    state
+        .store
+        .apply_metadata(item, &matched(2))
+        .await
+        .expect("rematch");
+    let mut walker = ArtworkOrphanWalker::default();
+    assert_eq!(sweep_content_orphans(&state, &mut walker).await, 1);
+    assert!(!path.exists());
+}
+
 #[tokio::test]
 async fn failed_corruption_restore_leaves_a_sweep_eligible_quarantine() {
     let coordinator = ArtworkCoordinator::new();
@@ -571,6 +837,7 @@ async fn versioned_repair_name_invalidates_old_bytes_on_every_voter() {
         id: 84,
         poster_path: Some(new.to_owned()),
         backdrop_path: None,
+        logo_path: None,
     }]);
     assert_eq!(references.len(), 1);
     assert_eq!(references[0].filename, new);

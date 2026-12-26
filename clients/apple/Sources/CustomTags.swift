@@ -91,14 +91,14 @@ struct RowItemsPage: Decodable {
 
 /// One Home section in the order the reader chose.
 enum HomeSection: Hashable {
-    case continueWatching, nextUp, watchlist, favorites, recentlyAdded, comingSoon
+    case continueWatching, nextUp, binging, watchlist, favorites, recentlyAdded, comingSoon
     case row(Int)
 }
 
 enum HomeSectionOrder {
     /// The order Home has always drawn.
     static let standard: [HomeSection] = [
-        .continueWatching, .nextUp, .watchlist, .favorites, .recentlyAdded, .comingSoon,
+        .continueWatching, .nextUp, .binging, .watchlist, .favorites, .recentlyAdded, .comingSoon,
     ]
 
     /// Sections to draw. `nil` (no answer, 404, or an error) is today's Home.
@@ -112,6 +112,7 @@ enum HomeSectionOrder {
             switch entry.key {
             case "continue_watching": out.append(.continueWatching)
             case "next_up": out.append(.nextUp)
+            case "binging": out.append(.binging)
             case "watchlist": out.append(.watchlist)
             case "favorites": out.append(.favorites)
             case "recently_added": out.append(.recentlyAdded)
@@ -225,9 +226,11 @@ struct TagChip: View {
         #else
         .font(.caption.weight(.semibold))
         #endif
-        .foregroundStyle(tag.swiftUIColor)
+        // A viewer picks the tag's colour, so it cannot be relied on as text:
+        // Marquee keeps it on the outline and writes the name in the text colour.
+        .foregroundStyle(Palette.isMarquee ? Palette.onBg : tag.swiftUIColor)
         .padding(.horizontal, 10).padding(.vertical, 4)
-        .background(tag.swiftUIColor.opacity(0.16), in: Capsule())
+        .background(Palette.isMarquee ? Palette.surfaceHi : tag.swiftUIColor.opacity(0.16), in: Capsule())
         .overlay(Capsule().stroke(tag.swiftUIColor.opacity(0.5), lineWidth: 1))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(tag.isPrivate ? "\(tag.name), private tag" : tag.name)
@@ -373,6 +376,7 @@ struct CustomRowRail: View {
                                 PosterCard(item: item, width: model.posterSize.posterWidth)
                             }
                             .posterButtonStyle()
+                            .titleQuickActions(item)
                         }
                         if body_.total > body_.items.count {
                             NavigationLink {
@@ -432,6 +436,7 @@ struct CustomRowGrid: View {
                         PosterCard(item: item, width: model.posterSize.posterWidth)
                     }
                     .posterButtonStyle()
+                    .titleQuickActions(item)
                     .onAppear { if item.id == items.last?.id { Task { await loadMore() } } }
                 }
             }
@@ -441,6 +446,7 @@ struct CustomRowGrid: View {
         }
         .background(Palette.bg.ignoresSafeArea())
         .navigationTitle(title)
+        .onTitleChange { items = items.applyingReaderState(of: $0) }
         .task { if items.isEmpty { await loadMore() } }
     }
 

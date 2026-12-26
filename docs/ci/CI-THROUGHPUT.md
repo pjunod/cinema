@@ -211,9 +211,9 @@ the build slice (11 GiB) and plurxd exceed 30 GiB.
 
 ### 3. The Rust gate
 
-Pinned image, cgroup-sized parallelism and a single type-check; it stays on
-the nonvoter compile pool because the idle high-CPU runners do not apply the
-job's CPU, PID and swap limits. Details and timings:
+Pinned image, cgroup-sized parallelism and a single type-check; it runs in a
+one-job VM of the `ci-fleet-plurx-heavy-v1` label class, not on the idle
+high-CPU runners, which do not apply the job's CPU, PID and swap limits. Details and timings:
 [RUST-GATE-IMAGE.md](RUST-GATE-IMAGE.md).
 
 ### 4. The general lane

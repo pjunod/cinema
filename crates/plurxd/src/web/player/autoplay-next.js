@@ -32,6 +32,19 @@ function takeAutoplayNextPreparation(id){
   return prepared&&autoNextOn()&&prepared.page.id===String(id)
     &&performance.now()-prepared.began<NEXT_EPISODE_METADATA_MS?prepared:null;
 }
+// Where the episode just watched sits, for the Up next card: the plan may
+// know what follows it before the library does.
+function upNextAfter(itemId,data){
+  const show=(data.ancestors||[]).find(a=>a&&a.kind==="show");
+  return {itemId,season:Number(data.item?.season_number)||0,episode:Number(data.item?.episode_number)||0,
+    showId:show?exactWireId(show):null};
+}
+// The same for a player at its end, when the library has nothing after it.
+async function resolveEndedEpisode(p,preparation){
+  const itemId=ITEM_FOR_FILE[playbackFileKey(playbackFileContextForPlayer(p))];if(!itemId)return null;
+  const data=await preparation.run(signal=>api(`/items/${itemId}`,{signal}));
+  return data.item?.kind==="episode"?upNextAfter(itemId,data):null;
+}
 async function resolveNextEpisodePage(itemId,preparation){
   const read=path=>preparation.run(signal=>api(path,{signal}));
   const cur=await read(`/items/${itemId}`);
@@ -51,13 +64,13 @@ async function resolveNextEpisodePage(itemId,preparation){
       next=(nsd?.children||[]).find(c=>c.kind==="episode");
     }
   }
-  // An offloaded successor has no file: stop here, prepare nothing. Next Up
-  // still lists it, flagged, and Get it back is on its page.
-  if(!next||next.offloaded)return null;
+  // An offloaded successor has no file, so autoplay never opens it, but the
+  // Up next card still names it and says why it is not available.
+  if(!next)return null;
   const id=exactWireId(next);
   const data=await read(`/items/${id}`);
   const libs=await preparation.run(()=>libsCached());
-  return itemPageModel(id,data,libs);
+  return Object.assign(itemPageModel(id,data,libs),{after:upNextAfter(itemId,cur)});
 }
 function prepareNextEpisodeIfNearEnd(p,video){
   const state=p?.nextEpisodePreparation;
@@ -79,8 +92,36 @@ function prepareNextEpisodeIfNearEnd(p,video){
   p.nextEpisodePreparation=next;
   next.promise=resolveNextEpisodePage(itemId,next.owner).then(page=>{
     if(nextEpisodePreparationCurrent(p,next))next.page=page;
+    // The Up next card reads the next episode's binge state at the end.
+    if(next.page&&typeof upNextWarm==="function")upNextWarm(next.page);
     return next.page;
   }).catch(()=>null).finally(()=>next.owner.finish());
+}
+// The next episode's page for a local player, consuming a ready or in-flight
+// successor once. Null when there is none or `current` stopped holding.
+async function resolvePreparedNextEpisode(p,preparation,current){
+  const itemId=ITEM_FOR_FILE[playbackFileKey(playbackFileContextForPlayer(p))];if(!itemId)return null;
+  const state=p.nextEpisodePreparation;
+  let page=null;
+  if(state&&nextEpisodePreparationCurrent(p,state)){
+    page=await preparation.run(()=>state.promise);
+    if(!nextEpisodePreparationCurrent(p,state))page=null;
+  }
+  if(!current())return null;
+  cancelNextEpisodePreparation(p);
+  if(!page)page=await resolveNextEpisodePage(itemId,preparation);
+  return current()?page:null;
+}
+// Open the next episode and play it: in the watch-and-browse slot when that
+// is mounted, else by navigating to its page with AUTOPLAY set.
+async function openNextEpisodePage(page){
+  const prepared={page,began:performance.now()};
+  if(WATCH&&watchBrowserMounted())return await watchPlayEpisode(page.id,prepared);
+  AUTOPLAY_NEXT_PREPARED=prepared;
+  AUTOPLAY=page.id;
+  toast("▶ Up next: "+page.item.title);
+  location.hash="#/item/"+page.id;
+  return true;
 }
 // A cold/manual Next uses the same resolver. A ready or in-flight successor is
 // consumed once; errors in background preparation leave the normal path intact.
@@ -89,26 +130,12 @@ async function playNextEpisode(){
   const current=()=>continuation()&&autoNextOn();
   if(p&&playbackFileContextForPlayer(p).source_ref.kind!=="local")return playNextSharedEpisode(current);
   if(!p)return false;
-  const itemId=ITEM_FOR_FILE[playbackFileKey(playbackFileContextForPlayer(p))];if(!itemId)return false;
-  const state=p.nextEpisodePreparation;
+  if(!ITEM_FOR_FILE[playbackFileKey(playbackFileContextForPlayer(p))])return false;
   const preparation=beginPlaybackPreparation(current);
   try{
-    let page=null;
-    if(state&&nextEpisodePreparationCurrent(p,state)){
-      page=await preparation.run(()=>state.promise);
-      if(!nextEpisodePreparationCurrent(p,state))page=null;
-    }
-    if(!current())return false;
-    cancelNextEpisodePreparation(p);
-    if(!page)page=await resolveNextEpisodePage(itemId,preparation);
-    if(!current()||!page)return false;
-    const prepared={page,began:performance.now()};
-    if(WATCH&&watchBrowserMounted())return await watchPlayEpisode(page.id,prepared);
-    AUTOPLAY_NEXT_PREPARED=prepared;
-    AUTOPLAY=page.id;
-    toast("▶ Up next: "+page.item.title);
-    location.hash="#/item/"+page.id;
-    return true;
+    const page=await resolvePreparedNextEpisode(p,preparation,current);
+    if(!current()||!page||page.item.offloaded)return false;
+    return await openNextEpisodePage(page);
   }catch(error){
     if(current())toast("Could not load the next episode. Choose it from the library to retry.");
     return false;
@@ -143,13 +170,25 @@ async function playNextAudiobookPart(){
   await play(next.id,PLAYER.title,0,next.duration_ms||0,m);
   return true;
 }
-// Video reached its natural end (or auto-skipped credits hit the end): play the
-// next episode if autoplay is on, otherwise fall back to prior behavior.
+// Video reached its natural end (or auto-skipped credits hit the end). A local
+// episode raises the Up next card, whatever the autoplay setting (which only
+// decides whether its countdown runs); anything else plays the next episode if
+// autoplay is on, otherwise falls back to prior behavior.
 async function finishPlayback(closeIfNoNext){
   const current=playbackContinuation(PLAYER);
   if(PLAYER&&PLAYER.libraryChannel){ await libraryChannelBoundary(); return; }
   if(PLAYER&&PLAYER.bookParts){ closePlayer(); return; }
-  if(autoNextOn()){
+  if(PLAYER&&PLAYER.meta?.kind==="episode"&&playbackFileContextForPlayer(PLAYER).source_ref.kind==="local"){
+    const intent=`autonext:${PLAYER.attemptId||"?"}`;
+    raisePlaybackSurface("client_preparing",{intent,
+      title:"Up next…",detail:"finding the next episode"});
+    const shown=await showUpNextAtEnd(PLAYER);
+    if(!current()) return;
+    // The card is the answer to the lookup: the pending destination settles
+    // either way, and the card (not the overlay) shows what comes next.
+    playbackSurfaceStep({intent_settled:intent});
+    if(shown) return;
+  }else if(autoNextOn()){
     // A destination the viewer asked for by letting autoplay run: it has an
     // intent, so the search settling is what retires it, not a frame.
     const intent=`autonext:${(PLAYER&&PLAYER.attemptId)||"?"}`;

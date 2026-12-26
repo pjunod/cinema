@@ -90,8 +90,13 @@ APPLE = textwrap.dedent(
           properties:
             CFBundleShortVersionString: "$(MARKETING_VERSION)"
             CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+      tvOSTopShelf:
+        info:
+          properties:
+            CFBundleShortVersionString: "$(MARKETING_VERSION)"
+            CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
     """
-) + STAMP + STAMP
+) + STAMP * 3
 
 # The status lines that quote the version, in the shape the real documents
 # carry them (validation/doc_versions.py pins those shapes on the real tree).

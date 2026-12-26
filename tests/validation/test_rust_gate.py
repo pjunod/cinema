@@ -28,6 +28,7 @@ def gate_repo(directory):
     for path, text in {
         "Makefile": "fast-rust-gate:\n",
         "scripts/check-standalone-graph": "#!/bin/sh\n",
+        "scripts/check-macos-cross": "#!/bin/sh\n",
         "docker/Dockerfile.rust-gate": "FROM scratch\n",
         "tests/workspaces/spike/Cargo.lock": "# lock\n",
         "tests/support/inventory.rs": "mod nested;\n",
@@ -43,7 +44,7 @@ def gate_repo(directory):
         repo.write(path, text)
     config = (repo.root / "validation/rust-unit-inputs.toml").read_text()
     repo.write("validation/rust-unit-inputs.toml", config.replace(
-        'exempt = [', 'exempt = ["Makefile", "scripts/**", "docker/**", "clients/**", '))
+        'exempt = [', 'exempt = ["Makefile", "scripts/**", "docker/**", "clients/**", ".forgejo/**", '))
     return repo
 
 
@@ -64,7 +65,8 @@ class KeyTests(Case):
         for path in ("crates/leaf/src/lib.rs", "crates/harness/src/lib.rs", "crates/app/Cargo.toml",
                      "Cargo.toml", "Cargo.lock", "clippy.toml", "rust-toolchain.toml", ".cargo/config.toml",
                      "vendor/fork/src/lib.rs", "vendor/fork/src/lib.md", "tests/data/leaf.json",
-                     "Makefile", "scripts/check-standalone-graph", "docker/Dockerfile.rust-gate",
+                     "Makefile", "scripts/check-standalone-graph", "scripts/check-macos-cross",
+                     "docker/Dockerfile.rust-gate",
                      "tests/workspaces/spike/Cargo.lock", "tests/support/inventory.rs", "validation/rust_gate.py",
                      "validation/rust-unit-inputs.toml"):
             with self.subTest(path=path):
@@ -100,6 +102,8 @@ class KeyTests(Case):
                      ".forgejo/workflows/main-fast-lane.yml", ".github/actions/cargo-cache/action.yml",
                      ".github/actions/ffmpeg/action.yml", "scripts/ci-cargo-jobs", "validation/rust_units.py"):
             self.assertIn(path, covered)
+        # The committed exemption the hook's "a workflow only" skip rests on.
+        self.assertNotIn(".forgejo/workflows/fold.yml", covered)
 
 
 class ReceiptTests(Case):
@@ -235,6 +239,68 @@ class CommandTests(Case):
         (self.repo.root / "crates/leaf/src/bin/extra.rs").unlink()
         self.repo.write("Cargo.lock", "# written by the build\n")
         self.assertEqual(self.run_command("record", "--key", self.key)[0], 1)
+
+
+class StagedTests(Case):
+    """The pre-commit hook's skip: Cargo runs unless the staged key is HEAD's."""
+
+    def setUp(self):
+        super().setUp()
+        self.repo.write(".forgejo/workflows/fold.yml", "name: fold\n")
+        self.repo.write("crates/leaf/src/extra.rs", "\n")
+        self.repo.commit("files to edit and delete")
+
+    def skipped(self):
+        before = os.getcwd()
+        os.chdir(self.repo.root)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                code = gate.main(["staged"])
+        finally:
+            os.chdir(before)
+        self.assertEqual("skipping cargo" in output.getvalue(), code == 0)
+        return code == 0
+
+    def stage(self, path, text="# changed\n"):
+        self.repo.git("reset", "-q", "--hard")
+        if text is None:
+            (self.repo.root / path).unlink()
+        else:
+            self.repo.write(path, text)
+        self.repo.git("add", "-A", "--", path)
+
+    def test_the_skip_decision(self):
+        for label, path, text, skip in (
+            ("docs only", "manual/guide.md", "new\n", True),
+            ("a workflow only", ".forgejo/workflows/fold.yml", "name: other\n", True),
+            ("a .rs file", "crates/leaf/src/extra.rs", "pub fn added() {}\n", False),
+            ("Cargo.lock", "Cargo.lock", "# lock v2\n", False),
+            ("a deleted .rs file", "crates/leaf/src/extra.rs", None, False),
+        ):
+            with self.subTest(label):
+                self.stage(path, text)
+                self.assertEqual(self.skipped(), skip)
+
+    def test_only_what_is_staged_is_judged(self):
+        self.stage("manual/guide.md", "new\n")
+        self.repo.write("crates/leaf/src/extra.rs", "pub fn not_staged() {}\n")
+        self.assertTrue(self.skipped())
+
+    def test_the_index_git_hands_the_hook_is_the_one_judged(self):
+        # `git commit -a` and `git commit <paths>` run the hook on a temporary index.
+        self.stage("manual/guide.md", "new\n")
+        other = str(self.repo.root / ".git/commit-index")
+        with mock.patch.dict(os.environ, {"GIT_INDEX_FILE": other}):
+            self.repo.git("read-tree", "HEAD")
+            self.repo.write("crates/leaf/src/extra.rs", "pub fn committed_by_path() {}\n")
+            self.repo.git("add", "--", "crates/leaf/src/extra.rs")
+            self.assertFalse(self.skipped())
+        self.assertTrue(self.skipped())
+
+    def test_nothing_staged_or_no_key_runs_cargo(self):
+        self.assertFalse(self.skipped())
+        self.stage("Makefile", None)
+        self.assertFalse(self.skipped())
 
 
 def job(name):

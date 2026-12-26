@@ -211,9 +211,16 @@ explicit recovery with the transaction ID from the error:
 "$HOME/Library/Application Support/plurx/runtime/control/plurx-recovery" --transaction <UUID>
 ```
 
-A restart that outlasts its readiness wait stays at `restoring` with its files
-untouched. The server may start again, at boot included, and recovery finishes
-the transaction on macOS and Linux. A server disabled since then stays stopped.
+A restart that outlasts its readiness wait reports the failure and ends there if
+the new server process is up. It replaced no files, so it holds nothing: the
+server may finish starting, start again at boot, and take any later command. If
+no server process came up, or the controller was killed during the wait, the
+journal stays at `restoring` as the record that the server should be running.
+The server may still start, at boot included, and a start, stop or restart from
+the command line closes the journal once it has checked that the files are the
+same. An update or package operation closes it only while the server is running;
+otherwise it names the recovery command, which starts the server first. Recovery
+leaves a server disabled since then stopped.
 
 A macOS upgrade interrupted at `restoring` can finish after its exact promoted
 runtime, app and controllers, installed commit, original node, readiness and

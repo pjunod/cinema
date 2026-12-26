@@ -1132,6 +1132,7 @@ static void send_layer(struct layer *layer, AVPacket *packet) {
        "split receive");
   av_packet_free(&out);
 }
+#include "layer_join.h"
 #include "refit_mode.h"
 int main(int argc, char **argv) {
   if (argc >= 2 && (!strcmp(argv[1], "--refit-stats") || !strcmp(argv[1], "--dump-composed") ||
@@ -1142,6 +1143,12 @@ int main(int argc, char **argv) {
                     !strcmp(argv[1], "--m7-census-candidate-v1") ||
                     !strcmp(argv[1], "--m7-export-full-planes-v1")))
     return refit_main(argc, argv);
+  // --enhancement-track N: the enhancement layer and RPUs are in stream N.
+  int enhancement_index = -1;
+  if (argc >= 3 && !strcmp(argv[argc - 2], "--enhancement-track")) {
+    enhancement_index = number(argv[argc - 1], 0, 255);
+    argc -= 2;
+  }
   bool held_origin = argc >= 3 && !strcmp(argv[argc - 2], "--held-source-origin");
   struct rational supplied_origin = {0, 1};
   if (held_origin) {
@@ -1171,7 +1178,7 @@ int main(int argc, char **argv) {
        "usage: segment_decode_render SOURCE OUTPUT_DIR VIDEO_INDEX "
        "MAX_FRAMES BL_W BL_H EL_W EL_H DEBUG OUTPUT_POLICY [NUT_OUTPUT [START "
        "END MAX_PREROLL [base-rpu|fel [EXPORT_W EXPORT_H EXPORT_POLICY "
-       "[TITLE_MIN_1E4 TITLE_PEAK]]]]] [--held-source-origin N/D]");
+       "[TITLE_MIN_1E4 TITLE_PEAK]]]]] [--held-source-origin N/D] [--enhancement-track N]");
   bool streaming = argc >= 12;
   base_only = argc >= 16 && !strcmp(argv[15], "base-rpu");
   window_mode = argc >= 15;
@@ -1202,6 +1209,8 @@ int main(int argc, char **argv) {
     av_max_alloc(64ULL * 1024 * 1024);
   }
   int stream_index = number(argv[3], 0, 255);
+  need(enhancement_index < 0 || (window_mode && enhancement_index != stream_index),
+       "a separate enhancement track requires a bounded window and another stream");
   frame_cap = number(argv[4], 1, 64);
   expected_w[0] = number(argv[5], 64, 4096);
   expected_h[0] = number(argv[6], 64, 2160);
@@ -1310,7 +1319,7 @@ int main(int argc, char **argv) {
       input->streams[stream_index]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO &&
       input->streams[stream_index]->codecpar->codec_id == AV_CODEC_ID_HEVC) {
     for (unsigned i = 0; i < input->nb_streams; i++)
-      if (i != (unsigned)stream_index)
+      if (i != (unsigned)stream_index && (int)i != enhancement_index)
         input->streams[i]->discard = AVDISCARD_ALL;
   }
   AVDictionary *probe_options[256] = {0};
@@ -1334,19 +1343,26 @@ int main(int argc, char **argv) {
            input->streams[stream_index]->codecpar->codec_id == AV_CODEC_ID_HEVC,
        "selected absolute HEVC video stream");
   for (unsigned i = 0; i < input->nb_streams; i++)
-    if (i != (unsigned)stream_index)
+    if (i != (unsigned)stream_index && (int)i != enhancement_index)
       input->streams[i]->discard = AVDISCARD_ALL;
-  AVStream *stream = input->streams[stream_index];
+  AVStream *stream = input->streams[stream_index], *record_stream = stream;
+  struct layer_join join = {0};
+  if (enhancement_index >= 0) {
+    need((unsigned)enhancement_index < input->nb_streams, "selected enhancement track");
+    record_stream = input->streams[enhancement_index];
+    join_open(&join, stream, record_stream);
+  }
   source_time_base = stream->time_base;
   if (base_only) {
     const AVPacketSideData *config = av_packet_side_data_get(
-        stream->codecpar->coded_side_data, stream->codecpar->nb_coded_side_data,
-        AV_PKT_DATA_DOVI_CONF);
+        record_stream->codecpar->coded_side_data,
+        record_stream->codecpar->nb_coded_side_data, AV_PKT_DATA_DOVI_CONF);
     need(config && config->size >= sizeof(AVDOVIDecoderConfigurationRecord),
          "declared source Dolby Vision configuration");
     const AVDOVIDecoderConfigurationRecord *cfg = (const void *)config->data;
     source_profile = cfg->dv_profile;
-    need(cfg->dv_version_major == 1 && cfg->bl_present_flag &&
+    need(cfg->dv_version_major == 1 &&
+             (cfg->bl_present_flag || enhancement_index >= 0) &&
              cfg->rpu_present_flag && cfg->dv_md_compression == 0 &&
              ((source_profile == 5 && !cfg->el_present_flag &&
                cfg->dv_bl_signal_compatibility_id == 0) ||
@@ -1435,7 +1451,22 @@ int main(int argc, char **argv) {
     need(++packets <= 4096U * (unsigned)run_windows &&
              packet->size <= 16 * 1024 * 1024,
          "finite segment packet/byte envelope");
-    if (packet->stream_index == stream_index) {
+    bool video = packet->stream_index == stream_index;
+    if (enhancement_index >= 0) {
+      // Two packets go in for each access unit that comes out.
+      video = join_push(&join, packet);
+      av_packet_unref(packet);
+    }
+    while (video) {
+      if (enhancement_index >= 0) {
+        AVPacket *joined = join_next(&join, false);
+        if (!joined)
+          break;
+        av_packet_move_ref(packet, joined);
+        av_packet_free(&joined);
+      } else {
+        video = false;
+      }
       need(++video_packets <=
                (window_mode ? 2 * (preroll_cap + (unsigned)run_windows *
                                                      ((unsigned)frame_cap + 1))
@@ -1446,6 +1477,9 @@ int main(int argc, char **argv) {
       send_layer(&layers[0], packet);
       if (!window_done && !base_only)
         send_layer(&layers[1], packet);
+      av_packet_unref(packet);
+      if (window_done)
+        break;
     }
     av_packet_unref(packet);
     if (window_done)
@@ -1455,6 +1489,10 @@ int main(int argc, char **argv) {
   need(!movie_io.exhausted, "window source read budget exhausted");
   source_eof = result == AVERROR_EOF;
   need(window_done || source_eof, "complete bounded source read");
+  // Every complete pair has already left the join, so a remainder is unpaired.
+  if (enhancement_index >= 0 && !window_done)
+    need(join_next(&join, true) == NULL, "complete layer tracks");
+  join_close(&join);
   for (int k = 0; !window_done && k < (base_only ? 1 : 2); k++) {
     need_decoder(avcodec_send_packet(layers[k].decoder, NULL) >= 0, "decoder drain");
     receive(&layers[k]);

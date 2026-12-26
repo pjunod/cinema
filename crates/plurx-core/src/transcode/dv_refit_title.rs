@@ -21,7 +21,7 @@
 //! over exactly those integers, so it names the RPU bits a session serves.
 use super::dv_refit::{
     check_refit_run, held_out_verdict, servable, summarise, QuantisedCurves, RefitCurves,
-    RefitScene, RefitSummary, ServableCurves, FIT_VERSION,
+    RefitScene, RefitSummary, ServableCurves,
 };
 use crate::store::dv_refit_jobs::{
     valid_time_base, RefitSceneRow, RefitTitle, RefitVerdict, MAX_REASON_BYTES, MAX_SCENES,
@@ -230,7 +230,7 @@ pub struct TitleFit {
 /// The guards the stored curves are checked against when they are read
 /// ([`ServableCurves::from_quantised`]) are applied here too, so a scene is
 /// served only if its stored integers will load.
-fn quantised(curves: &RefitCurves) -> Result<QuantisedCurves, String> {
+pub(super) fn quantised(curves: &RefitCurves) -> Result<QuantisedCurves, String> {
     let q = servable(curves).map_err(|e| e.to_string())?.quantised();
     ServableCurves::from_quantised(&q).map_err(|e| format!("as stored: {e}"))?;
     Ok(q)
@@ -378,6 +378,9 @@ pub struct RefitSource {
     pub video_index: i64,
     pub probe_revision: i64,
     pub helper_identity: String,
+    /// The fit method: the full fit's, or the quick fit's
+    /// ([`super::dv_refit_quick`]).
+    pub fit_version: String,
 }
 
 impl TitleFit {
@@ -409,7 +412,7 @@ impl TitleFit {
             video_index: source.video_index,
             probe_revision: source.probe_revision,
             helper_identity: source.helper_identity.clone(),
-            fit_version: FIT_VERSION.into(),
+            fit_version: source.fit_version.clone(),
             curve_digest: self.curve_digest.clone(),
             verdict: self.verdict,
             reason: self.reason.as_deref().map(bounded_reason),
@@ -450,7 +453,7 @@ pub fn refusal(source: &RefitSource, reason: &str) -> RefitTitle {
         video_index: source.video_index,
         probe_revision: source.probe_revision,
         helper_identity: source.helper_identity.clone(),
-        fit_version: FIT_VERSION.into(),
+        fit_version: source.fit_version.clone(),
         curve_digest: empty_digest(),
         verdict: RefitVerdict::Refused,
         reason: Some(bounded_reason(reason)),

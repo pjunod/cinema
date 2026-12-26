@@ -10,6 +10,8 @@ one content key and keeps one receipt per key
   job that passed under exactly that key authenticates against the forge.
 * ``record`` runs in the gate job after the gate passed and writes the receipt
   the job then uploads.
+* ``staged`` runs in the local pre-commit hook and exits 0 only when the staged
+  change leaves the key as HEAD has it, so there is nothing for Cargo to check.
 
 The key, the forge client and the receipt checks are validation/rust_units.py's;
 only what a gate receipt has to prove differs. Anything missing, unreadable or
@@ -46,6 +48,8 @@ GATE_INPUTS = (
     # The recipe: which cargo commands run, with which features and lints.
     "Makefile",
     "scripts/check-standalone-graph",
+    # The job's macOS type-check, whose packages and features live in the script.
+    "scripts/check-macos-cross",
     # The job refuses an image that was built from another recipe.
     "docker/Dockerfile.rust-gate",
     # spike-lock-check resolves these separate workspaces' lockfiles.
@@ -194,6 +198,42 @@ def command_record(args):
     return 0
 
 
+def staged_key_unchanged(repository="."):
+    """True only when something is staged and the index has HEAD's gate key.
+
+    Comparing keys, not path names, means a deletion, a rename, or a file that
+    Rust includes from outside its crate is judged the way the lane judges it.
+    An index that equals HEAD is not a commit being made (the checks were run by
+    hand), so it is never a reason to skip.
+    """
+    def git(*arguments, env=None):
+        return subprocess.run(["git", "-C", str(repository), *arguments], check=True, env=env,
+                              stdout=subprocess.PIPE, text=True).stdout.strip()
+
+    tree = git("write-tree")
+    if tree == git("rev-parse", "HEAD^{tree}"):
+        return False
+    # The key is read from a commit. This one is never referenced, and git
+    # collects it; its identity is fixed so it needs no user configuration.
+    identity = {f"GIT_{role}_{field}": value for role in ("AUTHOR", "COMMITTER")
+                for field, value in (("NAME", "pre-commit"), ("EMAIL", "pre-commit@example.invalid"))}
+    commit = git("commit-tree", "--no-gpg-sign", tree, "-m", "staged", env={**os.environ, **identity})
+    return key_of(commit, repository)[1] == key_of("HEAD", repository)[1]
+
+
+def command_staged(args):
+    """Exit 0 to skip Cargo, 1 to run it. Doubt runs it."""
+    try:
+        unchanged = staged_key_unchanged()
+    except (UnitsError, OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f"pre-commit: cannot compare Rust inputs ({type(error).__name__}: {error}); running Cargo.")
+        return 1
+    if not unchanged:
+        return 1
+    print("pre-commit: no staged change to a Rust input; skipping cargo fmt and Clippy.")
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     commands = parser.add_subparsers(dest="command", required=True)
@@ -203,6 +243,8 @@ def main(argv=None):
     record = commands.add_parser("record", help="write this passed gate's receipt")
     record.add_argument("--key", required=True, help="the key the lookup job computed")
     record.set_defaults(run=command_record)
+    staged = commands.add_parser("staged", help="exit 0 if the staged change leaves every Rust input alone")
+    staged.set_defaults(run=command_staged)
     args = parser.parse_args(argv)
     try:
         return args.run(args)

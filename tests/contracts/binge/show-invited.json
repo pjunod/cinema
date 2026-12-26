@@ -1,0 +1,31 @@
+{
+  "matched": true,
+  "plan_id": 44,
+  "state": "pending_approval",
+  "waiting": "approval",
+  "approver": "Paul",
+  "lookahead": 3,
+  "keep_after": 1,
+  "pause_days": 21,
+  "episodes": [],
+  "supported": true,
+  "show": 100,
+  "me": 4,
+  "local": {
+    "starting": [],
+    "asked": [],
+    "joined": [],
+    "leaving": [],
+    "invitations": [
+      {
+        "id": "inv-1",
+        "show": 100,
+        "inviter": 3,
+        "plan_id": 44,
+        "created_at": 1765500000
+      }
+    ],
+    "invited": [],
+    "skips": []
+  }
+}

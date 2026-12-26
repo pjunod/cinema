@@ -863,12 +863,9 @@ Jellyfin plays carry no client network identity: both negotiation and native
 activation run with no network prior. So they agree, and these plays take no
 part in priors or candidate recovery.
 
-Open, rare: on an SDR HEVC High-tier copy with no text tracks, the native
-master still serves its direct media-playlist envelope, because Apple's
-eligibility check rejects High-tier declarations in a multivariant. Infuse
-would see a media playlist at the master URL for that file. Negotiation
-already refuses HDR copy, so it reaches only that source class; J6 decides it
-with the physical client.
+Closed 2026-12-21: the native master no longer has a direct media-playlist
+envelope for any High-tier title, so Infuse always sees a multivariant master
+at the master URL. The envelope had applied only to HDR.
 
 ## 12. Reachable by host alone (2026-10-04)
 
@@ -958,4 +955,4 @@ request logs. A per-play capability would be tighter but needs new storage;
 it stays open as hardening (SECURITY.md).
 
 Still open (J6): the physical Infuse and Android TV matrix on this candidate,
-HDR/Dolby Vision, the multipage corpus, and the SDR HEVC High-tier master case.
+HDR/Dolby Vision, and the multipage corpus.

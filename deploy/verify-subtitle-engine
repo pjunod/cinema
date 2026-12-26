@@ -37,7 +37,7 @@ verify_dependencies() {
 [ -d "$package" ] && [ ! -L "$package" ] || die 'package is not a real directory'
 for member in "$package"/* "$package"/.[!.]* "$package"/..?*; do
   [ -e "$member" ] || [ -L "$member" ] || continue
-  case ${member##*/} in whisper-cli|whisper-cli-avx2|subtitle-engine.json|self-test.wav|whisper.cpp.LICENSE.txt|whisper-models.LICENSE.txt) ;;
+  case ${member##*/} in whisper-cli|whisper-cli-avx2|whisper-cli-metal|subtitle-engine.json|self-test.wav|whisper.cpp.LICENSE.txt|whisper-models.LICENSE.txt) ;;
     *) die 'package contains unexpected files' ;; esac
 done
 [ -f "$manifest" ] && [ ! -L "$manifest" ] || die 'missing regular package manifest'
@@ -45,11 +45,16 @@ done
 [ "$(field adapter_contract)" = whisper.cpp-1.9.2-cpu-v1 ] || die 'unqualified adapter'
 [ "$(field source_commit)" = 306c88f4d1286aec1bf96e544632897886af5501 ] || die 'unqualified source'
 [ "$(field source_archive_sha256)" = f3585ebf64df3e41b26c45d93bdb38b423ca1de0bf40cc4b6d320254867a75df ] || die 'unqualified source archive'
-# plutil serializes dictionaries in key order. This digest covers the complete
-# pinned option dictionary, including unknown/extra options, without Python.
-[ "$(/usr/bin/plutil -extract build_options xml1 -o - "$manifest" | /usr/bin/shasum -a 256 | /usr/bin/awk '{print $1}')" = 918636af5ba727d99000d9d1998acb8ffb1a157cc902bcfce8ba26fcb86671d1 ] || die 'unqualified build options'
 # macOS releases are Apple Silicon only.
 [ "$(field platform)" = macos-arm64 ] || die 'package is not macOS arm64'
+# plutil serializes dictionaries in key order. This digest covers the complete
+# pinned option dictionary, including unknown/extra options, without Python.
+options_digest() {
+  /usr/bin/plutil -extract "$1" xml1 -o - "$manifest" | /usr/bin/shasum -a 256 | /usr/bin/awk '{print $1}'
+}
+# The primary executable is the portable CPU build.
+[ "$(options_digest build_options)" = 918636af5ba727d99000d9d1998acb8ffb1a157cc902bcfce8ba26fcb86671d1 ] || die 'unqualified build options'
+! field gpu_backend >/dev/null 2>&1 || die 'unqualified GPU backend'
 # The only CPU variant (x86_64 AVX2) is for x86_64 Linux; an arm64 macOS
 # package carries none.
 if /usr/bin/plutil -extract cpu_variants json -o - "$manifest" >/dev/null 2>&1; then
@@ -58,6 +63,19 @@ fi
 [ ! -e "$package/whisper-cli-avx2" ] && [ ! -L "$package/whisper-cli-avx2" ] || die 'CPU variant is not described'
 verify_binary whisper-cli ""
 if /usr/bin/plutil -extract runtime_dependencies json -o - "$manifest" >/dev/null 2>&1; then verify_dependencies ""; fi
+# The Metal variant sits beside the CPU build; the daemon proves it on this Mac.
+metal=gpu_variants.arm64-metal
+if /usr/bin/plutil -extract gpu_variants xml1 -o - "$manifest" >/dev/null 2>&1; then
+  [ "$(keys gpu_variants)" = arm64-metal ] || die 'unqualified GPU variants'
+  [ "$(field "$metal.filename")" = whisper-cli-metal ] || die 'unqualified GPU variant identity'
+  [ "$(field "$metal.gpu_backend")" = metal ] || die 'unqualified GPU backend'
+  [ "$(options_digest "$metal.build_options")" = fdcfbd2a41e4a4fee7e996a7a3b2ca76800e8078c66686837eb21ea285a8a765 ] || die 'unqualified GPU build options'
+  verify_binary whisper-cli-metal "$metal."
+  verify_dependencies "$metal."
+  /usr/bin/codesign --verify --strict "$package/whisper-cli-metal"
+else
+  [ ! -e "$package/whisper-cli-metal" ] && [ ! -L "$package/whisper-cli-metal" ] || die 'GPU variant is not described'
+fi
 for name in self-test.wav whisper.cpp.LICENSE.txt whisper-models.LICENSE.txt; do
   [ -f "$package/$name" ] && [ ! -L "$package/$name" ] || die "missing regular $name"
   # Dots are key-path separators in plutil. Extract the companion dictionary

@@ -256,6 +256,13 @@ apps use the same server data ([section 14](#5a-native-clients-at-a-glance--whic
 - **Home hubs:** Continue watching, Next up, Recently added, Watchlist and
   Favorites, plus a best-first row per library. **Customize Home** reorders or
   hides rows and adds rows built from custom tags.
+- **Hold menu (iPhone, iPad, Apple TV):** touch and hold a title card, or hold
+  Select, for Play or Resume, Details, watched and Watchlist without opening
+  the page. Shared libraries' cards do not have it.
+- **Top Shelf (Apple TV):** with Cinema in the top row of the home screen,
+  highlighting it shows Continue Watching, Next Up and Recently Added above
+  the apps. Play starts a title where you left off; Select opens its page.
+  Signing out clears it.
 - **Library view:** the whole library loads in pages and shows as **Rows** or a
   **Grid** (remembered per browser). **Sort:** Title, Recently added, Date
   recorded, Year, Resolution. **Show:** Everything, Unwatched, In progress,
@@ -265,6 +272,11 @@ apps use the same server data ([section 14](#5a-native-clients-at-a-glance--whic
   `tag:name`, review TMDB keyword suggestions, build Home rows. Admins can
   set a household default and delegate tag management. Tags never leave the
   server through Jellyfin, Plex or shared libraries.
+- **Title logos:** on the web, Android, Android TV, Apple TV, iPhone and iPad a
+  movie or show's page shows the title's own artwork logo in place of its name.
+  The name stays when there is no logo in English or without a language, when
+  it cannot be loaded, or when it would be hard to read on the page. Existing
+  libraries gain logos in the background, without a refresh.
 - **Item detail:** backdrop, poster, clickable breadcrumb (Home / Show /
   Season), spec chips, overview, and labeled Video, Dolby Vision (profile, base
   layer, every metadata level, including ones Cinema cannot read) and File facts
@@ -707,6 +719,8 @@ and [PLAYBACK.md](PLAYBACK.md).
   disk conversion asks for it; it shows as "Dolby Vision F+ curve fit" in
   Activity, resumes after a preemption, and a failed or cancelled title is not
   refit again until its file changes or you retry.
+  Recently played or added titles go first. While a switch is on, a quick fit
+  from a sample of the title's pictures serves until the full fit replaces it.
 - **Permanent conversion** (Profile 7 to 8.1 on disk) is the admin-only
   library action described in §12; it waits for a current fit or recorded
   refusal before dropping an enhancement layer.
@@ -775,6 +789,12 @@ Android and Linux players follow the same decisions.
   last 30% as the last chapter; skipping a tail region finishes the item.
 - **Auto-skip** (opt-in, per user, default off) skips intros and credits, never
   previews.
+- **Pictures on the seek bar.** Moving along the bar shows a small picture of
+  the target next to its time, in ordinary colours for HDR and Dolby Vision too.
+  An idle server makes them ahead of time, newest titles first and sooner for a
+  title someone opened; until then, and for offline downloads and Live TV, the
+  time shows alone. Settings → Playback → **Show pictures on the seek bar**
+  ([SCRUB-PREVIEWS.md](server/SCRUB-PREVIEWS.md)).
 - **Seek** is native for direct play; remux and transcode restart the server
   stream at the offset. On foldable Android the player uses the hinge, and
   folding does not restart playback.
@@ -968,8 +988,9 @@ Content (**Libraries**, **Metadata**, **Live TV**); Playback (**Playback**,
 - **System:** versions and FFmpeg runtimes, transcoder and hardware
   acceleration, one **Resources** card (what this node admits against and
   why), playback performance, the live **log viewer**, and **HTTPS**.
-- **Cluster** appears only when clustering is configured; a standalone server
-  says "Clustering is not enabled".
+- **Cluster** holds the cluster's controls when clustering is configured; a
+  standalone server says "Clustering is not enabled" and holds only the public
+  address.
 - **Developer** holds only features not yet fully active or tested (today Mac
   video processing, Mac HEVC output, unverified HEVC copy), each stating what it
   waits on; its readiness checks are advisory and never block a switch
@@ -1008,8 +1029,8 @@ HTTP. Client trust and playback qualification remain open
 **What it does:** the same `plurxd` binary can run as a cluster of three or more
 nodes with no external database. Writes are replicated (Raft, embedded
 Hiqlite); every node serves reads, streams and transcodes; a standalone server
-uses plain SQLite and shows only "Clustering is not enabled" under Settings →
-Cluster. The cluster is supported, but it is the least-trodden path and
+uses plain SQLite, and its Settings → Cluster says "Clustering is not enabled"
+and holds only the public address and the switch that stops its redirect. The cluster is supported, but it is the least-trodden path and
 individual features are qualified on a small fleet.
 
 - **Cluster tab.** Settings → Cluster (admin only) shows state (Not clustered,
@@ -1021,6 +1042,9 @@ individual features are qualified on a small fleet.
   a refused action shows its blocker. Features that are on, refused or not
   applicable are listed per node, with a banner when an enabled feature refuses
   every request.
+- **One server to clients.** Apps and Plex-compatible clients see one server;
+  *Show individual nodes* reverses that. *Public address* gives the web app one
+  address ([operations](cluster/CLUSTER-IDENTITY-OPERATIONS.md)).
 - **Voters and learners.** Voters hold the quorum (three tolerate one failure;
   two voters are not redundancy). Learners replicate and relay but cannot vote
   or open a tuner.

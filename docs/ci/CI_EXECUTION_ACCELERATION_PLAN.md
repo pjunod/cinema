@@ -4,6 +4,16 @@
 Fable · **Implementation started:** 2026-09-01 · **Baseline:** `main` at
 `950db83d`
 
+> **Update, 2026-12-25: the Store rollout is finished and its switch is gone.**
+> Every `ci.yml` dispatch now runs the sharded Store graph with the lineage test.
+> `CI_EXECUTION_MODE`, `scripts/ci-execution-mode`, the `legacy`, `shadow` and
+> `accelerated` modes, the serial Store job and the unsharded backstop were
+> removed: the serial suite had outgrown every deadline it had, so there was
+> nothing to roll back to. Read the passages about them below (§2 item 3, §3,
+> §11's rehearsal and backstop, §13 and §15) as history.
+> [VALIDATION.md](../VALIDATION.md#one-store-graph-for-every-dispatch) describes
+> what runs today.
+
 This is the complete implementation and operating contract for accelerating
 Plurx CI. It stands on its own: no earlier CI-overhaul document is required to
 interpret, implement, operate, or roll it back. The development/promotion

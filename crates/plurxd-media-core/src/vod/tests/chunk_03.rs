@@ -8229,7 +8229,16 @@ fn prepared_vod_start_hint_rejects_nonfinite_negative_and_outside_duration() {
 #[tokio::test]
 async fn prepared_vod_start_hint_is_attachment_scoped_and_owner_fenced() {
     let base = crate::test_tempdir().expect("base");
-    let (serve, file) = serve_on(base.path()).await;
+    let file = fixture_file();
+    let (store, mut index) = store_with_index(&file).await;
+    // The film has no B-frames; record two frames of reorder for its start.
+    let reorder = i64::from(index.timescale / 12);
+    index.rows[0].first_cto = Some(reorder);
+    store
+        .put_fragment_index(file.id, &index)
+        .await
+        .expect("store the index");
+    let serve = local_serve(base.path().to_path_buf(), store);
     let attribution = VodAttribution {
         user_name: "test",
         item_title: "Fixture",
@@ -8275,7 +8284,16 @@ async fn prepared_vod_start_hint_is_attachment_scoped_and_owner_fenced() {
         .rendition
         .clone()
         .expect("validated playlist or attachment");
-    assert_eq!(rendition.playlist, untouched);
+    // The response names the lead; the stored playlist keeps its bytes.
+    let tag = plurx_core::fmp4::picture_lead_line(83);
+    for served in [&hinted, &untouched] {
+        let text = std::str::from_utf8(served).expect("playlist");
+        assert_eq!(text.matches(&tag).count(), 1);
+    }
+    assert_eq!(
+        String::from_utf8_lossy(&untouched).replace(&tag, "").as_bytes(),
+        rendition.playlist
+    );
     fetch(&serve, "hinted-session", "seg00000.m4s").await;
     assert_eq!(
         serve

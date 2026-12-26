@@ -35,8 +35,8 @@ pub(crate) const REQUALIFY_RETRY: Duration = Duration::from_secs(6 * 60 * 60);
 
 #[derive(Debug, Default)]
 pub(crate) struct FelRequalification {
-    /// The last stale listing (this node's queued reopens, then settled
-    /// titles, oldest revision first in each), less the titles already
+    /// The last stale listing (this node's queued reopens, titles held by a
+    /// queued job for any node, then settled titles, oldest revision first in each), less the titles already
     /// attempted; a yielded title goes first until the next pass.
     queue: VecDeque<i64>,
     /// Titles attempted here (measurement started, or no reopen possible),

@@ -32,7 +32,9 @@ import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
@@ -352,6 +354,19 @@ class DetailTabletopLayoutTest {
         check(Case("clamshell-series-meridian", season, 498, marquee = false, meridian = true, resume = resume))
         check(Case("clamshell-film-marquee", film, 498))
         check(Case("clamshell-film-standard", film, 498, marquee = false))
+        // The title's logo in the name's place, inside the same bounds.
+        TitleLogos.measured.evictAll()
+        val logo = Case("clamshell-film-logo", film.copy(item = film.item.copy(logo = "/art/backdrop-logo.png")), 498)
+        show(logo)
+        val deadline = System.nanoTime() + 20_000_000_000
+        while (compose.onAllNodesWithTag("title-logo", useUnmergedTree = true).fetchSemanticsNodes().isEmpty()) {
+            assertTrue("the logo never arrived", System.nanoTime() < deadline)
+            Thread.sleep(10)
+            show(logo)
+        }
+        check(logo)
+        val hinge = 498 * density
+        assertTrue("the logo is above the hinge", bounds(compose.onNodeWithTag("title-logo", useUnmergedTree = true).fetchSemanticsNode()).bottom <= hinge - 8 * density)
         check(Case("clamshell-long-title", longTitle, 498))
         check(Case("clamshell-no-artwork", noArt, 498, resume = resume))
         check(Case("clamshell-poster-only", posterOnly, 498, marquee = false))

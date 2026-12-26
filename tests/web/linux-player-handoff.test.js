@@ -287,6 +287,7 @@ test("every layout's Play and Start over buttons route the clicked version only"
       function playbackFileContextForFile(f){return {source_ref:{kind:"local",file_id:f.id}};}
       function play(...args){observed.push(args);}
       ${declaration("core/cards.js","itemSpanText")}
+      ${declaration("detail/helpers.js","itemTitleHtml")}
       ${declaration("detail/preplay-selection.js","playCall")}
       ${declaration(file,name)}
     `,h.ctx);

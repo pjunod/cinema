@@ -276,7 +276,7 @@ async fn hold_domains<B: Backend>(
          SELECT value,{attempt} FROM json_each({keys}) WHERE ({admission})
          ON CONFLICT(domain_key) DO NOTHING"
     ));
-    store.attempt_transaction(statements).await?;
+    store.attempt_transaction(statements.into()).await?;
 
     let owns_reservation = if protect_dvr {
         own_dvr

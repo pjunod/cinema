@@ -209,7 +209,7 @@ function openFixMatch(button){
 // something real and a single toggle would have to lie about one of them. So a
 // container gets whichever of the two actually changes anything.
 function watchControls(it){
-  return watchedControls(it)+listToggleSlot(it);
+  return watchedControls(it)+bingeSkipSlot(it)+listToggleSlot(it);
 }
 function watchedControls(it){
   const r=it.rollup;

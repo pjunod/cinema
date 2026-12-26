@@ -12,4 +12,9 @@
 [[skip]]
 suite = "tests/operations"
 test = "test_codec_hdr_cvvdp.CodecHdrCvvdpTests.test_rgb16_worker_known_channel_and_normalization_control"
-reason = "NumPy is not in the image by design: the selected lane stages its pinned NumPy 2.2.6 wheel for the operations process only (docs/ci/RUST-UNIT-FANOUT.md), where this control runs without a skip"
+reason = "NumPy is not importable in the image by design: the image carries only the pinned 2.2.6 wheel file, which the selected lane stages for the operations process only (docs/ci/RUST-UNIT-FANOUT.md), where this control runs without a skip"
+
+[[skip]]
+suite = "tests/operations"
+test = "test_dv_two_track_reader.TwoTrackReader.test_transport_stream"
+reason = "the image's FFmpeg 9 development files are the DV helper's own build, which has no transport stream muxer or demuxer; the suite's other tests run against it (see the module's docstring)"
