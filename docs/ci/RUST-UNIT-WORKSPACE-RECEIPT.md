@@ -48,9 +48,14 @@ Adopted passes and adopted listings are authenticated again with the same
 adopt. In both cases the publishing job and every shard must also be on their
 first attempt, so a failure cannot be rerun away unseen.
 
-Workspace scope never uses the AWS fan-out, whatever `RUST_UNITS_FANOUT` says:
-its controller accepts a pass from any attempt of a batch, and its log does
-not authenticate the machines that ran the tests.
+A workspace-scope run never uses the AWS fan-out, whatever `RUST_UNITS_FANOUT`
+says: its controller accepts a pass from any attempt of a batch, and its log
+does not authenticate the machines that ran the tests.
+
+**Promotion, image publishing and landing must pass
+`--require-no-adoption`.** An adopted pass is worth what the requested lane
+makes of it, and no more: its crate receipt has no logged digest, and its run
+may have used the fan-out.
 
 `ci.yml` is not a key input, and any branch can dispatch it. A `ci.yml` run's
 evidence therefore counts only when the `ci.yml` it ran is byte-identical to

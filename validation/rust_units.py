@@ -1939,9 +1939,9 @@ def adopted_sources(forge, authenticator, crate, key, runs):
                 and artifact["run_id"] in runs and artifact["run_id"] not in found:
             try:
                 found[artifact["run_id"]] = authenticator.authenticate(artifact, crate, key)
-            except NotAdopted as error:
-                # As in `history`: a run may hold an expired or replaced copy beside the good one.
-                refused[artifact["run_id"]] = str(error)
+            except (NotAdopted, UnitsError, KeyError, TypeError, ValueError, zipfile.BadZipFile) as error:
+                # As in `history`: a run may hold an expired or unreadable copy beside the good one.
+                refused[artifact["run_id"]] = f"{type(error).__name__}: {error}"
     missing = {source: refused.get(source, "absent") for source in sorted(set(runs) - set(found))}
     require(not missing, f"{crate}: no receipt of run(s) {missing} under key {key[:16]}")
     return found

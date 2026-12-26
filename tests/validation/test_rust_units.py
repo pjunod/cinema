@@ -6,7 +6,7 @@ objects, the same way CI does; nothing here mocks a key or a boolean.
 
 from __future__ import annotations
 
-from contextlib import chdir
+from contextlib import chdir, redirect_stdout
 import hashlib
 import io
 import json
@@ -997,6 +997,15 @@ class WorkspaceReceiptTests(unittest.TestCase):
         self.refused(receipt, "does not state this receipt's digest",
                      forge=self.run_forge(receipt, stated=written))
 
+    def test_the_publisher_states_the_digest_of_the_file_it_writes(self):
+        path = Path(self.temporary.name) / "workspace" / "receipt.json"
+        output = io.StringIO()
+        with mock.patch.dict(os.environ, {"GITHUB_OUTPUT": ""}), redirect_stdout(output):
+            ru.publish_workspace_receipt(path, self.receipt())
+        written = json.loads(path.read_text(encoding="utf-8"))
+        self.assertIn(ru.workspace_statement(written), output.getvalue().splitlines())
+        self.assertEqual(self.verify(written), dict.fromkeys(self.keys.units, 2))
+
     def test_a_test_the_shard_logs_report_cannot_be_left_out(self):
         receipt = self.receipt()
         logged = {t: "PASS" for e in receipt["crates"].values() for t in e["passed"]}
@@ -1095,14 +1104,23 @@ class WorkspaceReceiptTests(unittest.TestCase):
 
     def test_an_unusable_copy_of_an_adopted_receipt_does_not_hide_the_good_one(self):
         receipt = self.adopted_app(self.receipt())
+        for copy in ({"id": 9999, "expired": True}, {"id": 9998}):
+            with self.subTest(copy=copy):
+                self.check_unusable_copy(receipt, copy)
+
+    def check_unusable_copy(self, receipt, copy):
         forge = self.run_forge(receipt, self.forge())
-        get = forge.get
+        get, read = forge.get, forge.bytes
+
+        def corrupt(path, query=None, limit=0):
+            return b"not a zip" if "/9998" in path else read(path, query, limit)
+        forge.bytes = corrupt
 
         def with_expired_copy(path, query=None):
             found = get(path, query)
             if path == "/actions/artifacts":
                 listed = found["artifacts"] if isinstance(found, dict) else found
-                return [dict(listed[0], id=9999, expired=True), *listed]
+                return [dict(listed[0], **copy), *listed]
             return found
         forge.get = with_expired_copy
         self.assertEqual(self.verify(receipt, forge=forge)["app"], 0)
