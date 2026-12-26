@@ -43,7 +43,11 @@ hold the pin to the tree:
   pin (`# subtitle-engine-recipe-sha256:`): the `subtitle-engine-build` stage
   and the files it builds from. `tests/operations/test_subtitle_engine_package.py`
   fails when they change without a new pin. Run `pin` from a checkout of the
-  published source revision.
+  published source revision. It refuses to record a changed recipe for the
+  digest already pinned.
+
+The builder script and its manifest also make the macOS engines. An edit meant
+only for macOS still needs a new runtime before any Linux image builds.
 
 **Why:** the Vulkan engine landed on 2026-12-26 (#2879) with no new runtime.
 The build of `b42c66ad6` ran on three nodes that day, and each reported that

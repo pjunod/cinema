@@ -411,7 +411,14 @@ class SubtitleEnginePackageCase(unittest.TestCase):
         self.assertIn("subtitle-engine-inputs.sh /src > /opt/subtitle-engine-inputs.sha256", stage)
         self.assertIn(f"COPY --from=subtitle-engine-build /opt/subtitle-engine-inputs.sha256 {record}\n", media)
         runtime = (ROOT / "Dockerfile").read_text().split("\nFROM runtime-assets AS runtime\n", 1)[1].split("\nFROM ", 1)[0]
-        self.assertIn(f"cmp /tmp/subtitle-engine-inputs.sha256 {record}", runtime)
+        check = next(line for line in re.sub(r"\\\n", " ", runtime).splitlines()
+                     if line.startswith("RUN ") and "subtitle-engine-inputs.sh" in line)
+        for name in MEDIA_RUNTIME.SUBTITLE_ENGINE_INPUTS:
+            self.assertIn(f"source={name},target=/engine-inputs/{name} ", check)
+        # A mismatch ends the build: the only alternative to cmp exits 1.
+        self.assertIn(f"cmp /tmp/subtitle-engine-inputs.sha256 {record} ", check)
+        self.assertEqual(check.count("||"), 1)
+        self.assertRegex(check, r"\|\| \{ [^}]*exit 1; \}; \}\s+&& rm /tmp/subtitle-engine-inputs\.sha256$")
 
     def test_cpu_variant_metadata_rejects_unknown_features_options_fields_and_architecture(self):
         baseline = fixture_variant(self.package, self.facts)

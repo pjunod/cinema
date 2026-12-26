@@ -197,6 +197,9 @@ jobs:
           docker run --rm "$image" /usr/lib/jellyfin-ffmpeg/ffmpeg -version
           docker run --rm "$image" /usr/local/lib/plurx/ffprobe -version
           docker run --rm "$image" /usr/local/bin/subtitle-engine/whisper-cli --version
+          if test '${{ matrix.arch }}' = amd64; then
+            docker run --rm "$image" /usr/local/bin/subtitle-engine/whisper-cli-vulkan --version
+          fi
           if test "$AUDITED_AMD64" = true; then
             docker run --rm --entrypoint sh "$image" -eu -c '
               provenance=/usr/lib/jellyfin-ffmpeg/provenance
@@ -270,7 +273,7 @@ jobs:
           printf 'DV-Build-Dependencies: %s@%s\ndv-dependencies-amd64: %s\ndv-dependencies-arm64: %s\n' \
             "$RUNTIME_IMAGE" "$dv_digest" "$dv_amd64" "$dv_arm64" >> media-candidate/receipt.txt
           printf '\nNext: run the public media-runtime copy workflow once for each of the two source indexes above.\n' >> media-candidate/receipt.txt
-          printf 'After anonymous public verification, run: scripts/media-runtime pin ghcr.io/pjunod/cinema-media-runtime@%s\n' "$digest" >> media-candidate/receipt.txt
+          printf 'After anonymous public verification, run from the published source revision: scripts/media-runtime pin ghcr.io/pjunod/cinema-media-runtime@%s\n' "$digest" >> media-candidate/receipt.txt
           printf 'and, from the published source revision: scripts/media-runtime pin-dv-dependencies ghcr.io/pjunod/cinema-media-runtime@%s\n' "$dv_digest" >> media-candidate/receipt.txt
           printf 'Do not commit a Dockerfile pin that is available only in the private registry.\n' >> media-candidate/receipt.txt
       - uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4

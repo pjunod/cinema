@@ -82,6 +82,12 @@ class MediaRuntimeTests(unittest.TestCase):
                 media_runtime.pin_image(image, dockerfile)
             self.engine_recipe.assert_called_once_with(dockerfile.resolve().parent)
             self.assertEqual(dockerfile.read_text(), SOURCE.replace(OLD, NEW).replace(ENGINE_RECIPE, "6" * 64))
+            # The image already pinned was not built from a recipe changed since.
+            dockerfile.write_text(SOURCE)
+            with patch.object(media_runtime, "run", return_value=index("amd64", "arm64")), patch.object(media_runtime, "verify_public_image"):
+                with self.assertRaisesRegex(ValueError, "recipe changed"):
+                    media_runtime.pin_image("registry.example/noirr/plurx-media-runtime@" + OLD, dockerfile)
+            self.assertEqual(dockerfile.read_text(), SOURCE)
 
     def test_pin_verifies_index_and_updates_only_digest_and_identity(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -270,10 +270,14 @@ def pin_image(image: str, dockerfile: Path, *, insecure: bool = False,
         updated = DIGEST_ARG.sub(f'ARG PLURX_MEDIA_RUNTIME_DIGEST="{digest}"', updated)
         # The image records the engine inputs it was built from, and the
         # application build compares them with its tree. This line lets a
-        # contract fail on a changed recipe before any image is built.
-        updated = ENGINE_RECIPE.sub(
-            "# subtitle-engine-recipe-sha256: "
-            + subtitle_engine_recipe(dockerfile.resolve().parent), updated)
+        # contract fail on a changed recipe before any image is built. The
+        # image does not record the stage itself, so a new recipe is never
+        # attributed to the image already pinned.
+        recipe = "# subtitle-engine-recipe-sha256: " + subtitle_engine_recipe(dockerfile.resolve().parent)
+        if PIN.findall(source)[0][1] == digest and ENGINE_RECIPE.findall(source) != [recipe]:
+            raise ValueError("the speech engine recipe changed since this image was pinned; "
+                             "publish a new media runtime from this revision")
+        updated = ENGINE_RECIPE.sub(recipe, updated)
     # Keep the mirror repository configurable while making the selected bytes immutable.
     temporary: str | None = None
     try:

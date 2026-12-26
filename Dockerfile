@@ -437,8 +437,11 @@ RUN --mount=type=bind,from=dv-processing-helpers,source=/opt/dv-controls,target=
 # The runtime's speech engines must have been built from this tree's recipe
 # (scripts/subtitle-engine-inputs.sh): a stale runtime pin would ship without
 # an engine the daemon looks for, and every node would report it missing.
-RUN --mount=type=bind,source=scripts,target=/engine-inputs/scripts \
-    --mount=type=bind,source=licenses,target=/engine-inputs/licenses \
+RUN --mount=type=bind,source=scripts/subtitle-engine-inputs.sh,target=/engine-inputs/scripts/subtitle-engine-inputs.sh \
+    --mount=type=bind,source=scripts/build-subtitle-engine,target=/engine-inputs/scripts/build-subtitle-engine \
+    --mount=type=bind,source=scripts/subtitle-engine-manifest.json,target=/engine-inputs/scripts/subtitle-engine-manifest.json \
+    --mount=type=bind,source=licenses/whisper.cpp.LICENSE.txt,target=/engine-inputs/licenses/whisper.cpp.LICENSE.txt \
+    --mount=type=bind,source=licenses/whisper-models.LICENSE.txt,target=/engine-inputs/licenses/whisper-models.LICENSE.txt \
     --mount=type=bind,source=crates/plurxd-media-core/src/subtitle_models/self-test.wav,target=/engine-inputs/crates/plurxd-media-core/src/subtitle_models/self-test.wav \
     sh /engine-inputs/scripts/subtitle-engine-inputs.sh /engine-inputs > /tmp/subtitle-engine-inputs.sha256 \
     && { cmp /tmp/subtitle-engine-inputs.sha256 /usr/share/doc/subtitle-engine/build-inputs.sha256 \
