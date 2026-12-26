@@ -1,8 +1,14 @@
 package tv.plurx.app.ui
 
 import com.google.zxing.BarcodeFormat
+import com.google.zxing.BinaryBitmap
+import com.google.zxing.DecodeHintType
 import com.google.zxing.EncodeHintType
+import com.google.zxing.LuminanceSource
+import com.google.zxing.ReaderException
 import com.google.zxing.common.BitMatrix
+import com.google.zxing.common.HybridBinarizer
+import com.google.zxing.qrcode.QRCodeReader
 import com.google.zxing.qrcode.QRCodeWriter
 import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
 import tv.plurx.app.data.SharedSharingValidation
@@ -19,3 +25,21 @@ internal fun sharingInvitationQR(text: String): BitMatrix {
     return QRCodeWriter().encode(text, BarcodeFormat.QR_CODE, 768, 768,
         mapOf(EncodeHintType.ERROR_CORRECTION to correction, EncodeHintType.MARGIN to 4))
 }
+
+/**
+ * The text of the one QR code in an uploaded image. Searching a dense code (four serving nodes, version 39) for finder
+ * patterns can settle on data modules that look like one, so about one clean image in ten is refused. A saved
+ * invitation is a clean, upright image and PURE_BARCODE reads it without that search; photos, screenshots with other
+ * content and inverted codes fall through to the searches.
+ */
+internal fun sharingInvitationQRText(source: LuminanceSource): String {
+    val harder = mapOf(DecodeHintType.TRY_HARDER to true)
+    val attempts = listOf(source to mapOf(DecodeHintType.PURE_BARCODE to true), source to emptyMap(), source to harder)
+    for ((image, hints) in attempts) {
+        try { return readSharingQR(image, hints) } catch (_: ReaderException) { }
+    }
+    return readSharingQR(source.invert(), harder)
+}
+
+private fun readSharingQR(image: LuminanceSource, hints: Map<DecodeHintType, Any>): String =
+    QRCodeReader().decode(BinaryBitmap(HybridBinarizer(image)), hints).text

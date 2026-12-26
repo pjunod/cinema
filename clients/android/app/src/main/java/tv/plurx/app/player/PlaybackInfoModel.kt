@@ -164,6 +164,8 @@ internal data class PlaybackInfoDetails(
     val surfaceSource: String? = null,
     val surfaceIds: String? = null,
     val surfaceHistory: String? = null,
+    /** [surfaceHistory] with its sources and player samples; the report's text for that row. */
+    val surfaceHistoryRecord: String? = null,
     val preparedSwitch: PreparedSwitchReading? = null,
     val live: LiveReadings? = null,
 )
@@ -905,7 +907,8 @@ internal fun playbackInfoReport(
         appendLine(page.label)
         pageRows.forEach { row ->
             // One line a row: the surface history is drawn on several.
-            append(row.label).append(": ").append(row.value?.replace("\n", "  |  "))
+            val text = details.surfaceHistoryRecord.takeIf { row.id == "surface_history" } ?: row.value
+            append(row.label).append(": ").append(text?.replace("\n", "  |  "))
             row.note?.let { append(" (").append(it.replace('\n', ' ')).append(')') }
             appendLine()
         }
