@@ -1,0 +1,8 @@
+# A report could not name the Plex refusal a viewer received: the clients' code lists lacked every Plex code, so it was recorded as unlisted.
+[[fixes]]
+id = "web.plex-diagnostic-codes"
+commits = ["181ecabfd6f31e59e1e71d418a1bde054226abed"]
+source = "crates/plurxd/src/web/core/diagnostics-wire.js"
+source_anchor = "'sharing_plex_viewer_link_required'"
+test = "tests/web/diagnostics-wire.test.js"
+test_anchor = "test('the wire carries exactly the code list plurx-core validates'"
