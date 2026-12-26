@@ -63,6 +63,13 @@ async fn an_import_keeps_deleted_account_ids_retired() {
         .expect("deleted");
     assert!(standalone.delete_user(deleted.id).await.expect("delete"));
     drop(standalone);
+    rusqlite::Connection::open(source.path().join("plurx.db"))
+        .expect("source database")
+        .execute(
+            "UPDATE settings SET value=?1 WHERE key='instance.id'",
+            [super::CONTRACT_INSTANCE_ID],
+        )
+        .expect("align source identity");
     let prepared = super::prepare_sqlite_import(source.path()).expect("prepare import");
     store
         .import_sqlite_backup(
