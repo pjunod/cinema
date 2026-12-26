@@ -5254,8 +5254,7 @@ impl TranscodeManager {
             hooks: Box::new(crate::vodencode::NoopEncodingHooks),
         };
         if let Some((handle, stream)) = split_copy_audio {
-            let window = crate::vodencode::source_audio_probe_window(req.vod_copy_layout.as_ref());
-            if !encoding.prefer_split_source_audio(&handle, &held_probe, stream, self, file, &clock_reporter.digest, window).await
+            if !encoding.prefer_split_source_audio(&handle, &held_probe, stream, self, file, &clock_reporter.digest, req.vod_copy_layout.as_ref()).await
                 && matches!(req.vod_copy_layout, Some(VodCopyLayout::SplitV1 { .. }))
             {
                 return Err(vod_refusal_error(

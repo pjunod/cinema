@@ -125,15 +125,7 @@ final class ReadAfterHTTP: @unchecked Sendable {
         var request = relocated(original)
         var tried = Set<String>()
         var firstFailure: Error?
-        if relocate != nil, Self.isRead(request), let captured = Self.boundAuthorization(of: request),
-           let origin = request.url.flatMap(Session.origin(of:)),
-           Session.shared.walkWasFruitless(from: origin, generation: captured.generation) {
-            guard await ClusterFailover.worthAsking(origin, generation: captured.generation) else {
-                try Task.checkCancellation()
-                throw URLError(.cannotConnectToHost)
-            }
-            request = relocated(request)
-        }
+        request = try await afterFruitlessWalk(request)
         while true {
             do {
                 let result = try await exchangeOnce(request, using: session, refuseRedirects: refuseRedirects)
@@ -152,6 +144,20 @@ final class ReadAfterHTTP: @unchecked Sendable {
                 request = rebound(request, to: target)
             }
         }
+    }
+
+    /// For a short while after no node answered, a read first asks its own
+    /// node whether it is back. Kept out of `data(for:)`: with this inline,
+    /// the Swift 6.4 optimizer crashes on that function in Release builds.
+    private func afterFruitlessWalk(_ request: URLRequest) async throws -> URLRequest {
+        guard relocate != nil, Self.isRead(request), let captured = Self.boundAuthorization(of: request),
+              let origin = request.url.flatMap(Session.origin(of:)),
+              Session.shared.walkWasFruitless(from: origin, generation: captured.generation) else { return request }
+        guard await ClusterFailover.worthAsking(origin, generation: captured.generation) else {
+            try Task.checkCancellation()
+            throw URLError(.cannotConnectToHost)
+        }
+        return relocated(request)
     }
 
     private static func isRead(_ request: URLRequest) -> Bool {

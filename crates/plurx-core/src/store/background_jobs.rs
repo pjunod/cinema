@@ -26,11 +26,11 @@ pub use super::background_jobs_library::{
 use super::background_jobs_maintenance::{CANCEL_WAITER_SQL, MAINTENANCE_NEEDED, MAINTENANCE_SQL};
 pub use super::background_jobs_migration::JobMigrationStatus;
 pub use super::background_jobs_observation::{
-    analysis_lane_draining_sql, job_drain_key, job_group, job_pause_key, kind_supports_retry,
-    summarize_activity, ActivitySummary, BlockedFacts, CauseActivity, FailureCause,
-    FinishedActivity, FinishedAttempt, GroupActivity, GroupState, JobChurn, JobListCursor,
-    JobListPage, JobListQuery, JobListRow, JobListState, JobOverviewObservation, JobRetry,
-    KindAttemptWindow, KindQueueObservation, NodeJobCount, RequestFailure, ScanTotals,
+    analysis_lane_draining_sql, failure_is_file_verdict, job_drain_key, job_group, job_pause_key,
+    kind_supports_retry, summarize_activity, ActivitySummary, BlockedFacts, CauseActivity,
+    FailureCause, FinishedActivity, FinishedAttempt, GroupActivity, GroupState, JobChurn,
+    JobListCursor, JobListPage, JobListQuery, JobListRow, JobListState, JobOverviewObservation,
+    JobRetry, KindAttemptWindow, KindQueueObservation, NodeJobCount, RequestFailure, ScanTotals,
     JOB_CAUSE_WINDOW_MS, JOB_CHURN_WINDOW_MS, JOB_FINISHED_WINDOW_MS, JOB_GROUPS,
     JOB_PACE_WINDOW_MS,
 };
@@ -1482,13 +1482,17 @@ const CANDIDATE_ADMISSION_SQL: &str = concat!(
 /// Keys whose want is fresh are left out.
 fn wanted_job_keys_sql() -> String {
     let now = "json_extract($1,'$.now_ms')";
-    let group = super::reader_turns::reader_turn_group!("background_jobs.kind");
+    let group = super::reader_turns::reader_want_group!("background_jobs.kind");
     let key = "required.resource_key";
     format!(
-        "SELECT DISTINCT json_object('key',{key},'grp',{group}) AS result_json
+        "SELECT DISTINCT json_object('key',{key},'grp',{group},'joins',{joins}) AS result_json
         FROM background_jobs JOIN background_job_required_resources required ON required.job_id=background_jobs.id
         WHERE background_jobs.id IN (SELECT value FROM json_each($1,'$.jobs')) AND {group} IS NOT NULL
-          AND {blocked} AND {stale} AND NOT {live} AND {admissible}",
+          AND {blocked} AND {stale} AND NOT ({group}={soundtracks} AND {checking})
+          AND NOT {live} AND {admissible}",
+        joins = super::reader_turns::starts_uncharged_wait(key, group, now),
+        soundtracks = super::reader_turns::SOUNDTRACK_GROUP,
+        checking = super::reader_turns::soundtrack_check_reads(key, now),
         blocked = super::reader_turns::blocked_key(key, group, "json_extract($1,'$.node_id')", now),
         stale = super::reader_turns::want_is_stale(key, group, now),
         live = live_job_interest!("background_jobs.id", "0", "json_extract($1,'$.now_ms')", current),
@@ -1518,7 +1522,7 @@ fn waiting_jobs_sql() -> String {
             AND NOT {live} AND {admissible})
         WHERE nth<={WAITING_JOBS_PER_KEY} ORDER BY wanted_key,nth",
         wanted = super::reader_turns::wanted_keys_cte(
-            super::reader_turns::reader_turn_group!("json_extract($1,'$.kind')"),
+            super::reader_turns::reader_want_group!("json_extract($1,'$.kind')"),
             "json_extract($1,'$.node_id')",
             now
         ),
@@ -4012,6 +4016,10 @@ pub trait BackgroundJobStore: Send + Sync {
         &self,
         node_id: &str,
     ) -> Result<Vec<super::background_jobs_transcription::SubtitleModelReceipt>, StoreError>;
+    async fn subtitle_engine_receipts(
+        &self,
+        node_id: &str,
+    ) -> Result<Vec<super::background_jobs_transcription::SubtitleEngineReceipt>, StoreError>;
     async fn publish_transcription_job(
         &self,
         request: super::background_jobs_transcription::PublishTranscription,
@@ -5674,6 +5682,12 @@ LIMIT 1
         node_id: &str,
     ) -> Result<Vec<super::background_jobs_transcription::SubtitleModelReceipt>, StoreError> {
         super::background_jobs_transcription::model_receipts(self, node_id).await
+    }
+    async fn subtitle_engine_receipts(
+        &self,
+        node_id: &str,
+    ) -> Result<Vec<super::background_jobs_transcription::SubtitleEngineReceipt>, StoreError> {
+        super::background_jobs_transcription::engine_receipts(self, node_id).await
     }
     async fn publish_transcription_job(
         &self,

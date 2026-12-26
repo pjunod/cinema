@@ -1770,6 +1770,36 @@ async fn fetch_peer_artwork_checked(
     auth: &ArtworkPeerAuth,
     expected: Option<(&str, i64)>,
 ) -> Option<Vec<u8>> {
+    fetch_peer_artwork_answers(client, peers, filename, auth, expected)
+        .await
+        .bytes
+}
+
+/// How one peer answered a request for artwork.
+enum PeerAnswer {
+    Bytes(Vec<u8>),
+    /// It answered, and what it sent is not the artwork asked for.
+    Without,
+    /// No answer: the request or its body failed in transport.
+    Silent,
+}
+
+/// What a race over the peers found: the artwork, or the peers (by base URL)
+/// that gave no answer at all, including those the race deadline cut off. A
+/// peer that answered without the artwork is not among them.
+#[derive(Debug, Default)]
+struct PeerArtwork {
+    bytes: Option<Vec<u8>>,
+    silent: Vec<String>,
+}
+
+async fn fetch_peer_artwork_answers(
+    client: &reqwest::Client,
+    peers: &[String],
+    filename: &str,
+    auth: &ArtworkPeerAuth,
+    expected: Option<(&str, i64)>,
+) -> PeerArtwork {
     // Build an owned synchronous request list before constructing any future.
     // Returning an async block from a borrowed iterator adapter makes the
     // composed handler lifetime-specific even when the block clones its input.
@@ -1780,6 +1810,10 @@ async fn fetch_peer_artwork_checked(
             None => tracing::warn!(peer, "ignoring invalid artwork peer URL"),
         }
     }
+    let mut waiting = requests
+        .iter()
+        .map(|(peer, _)| peer.clone())
+        .collect::<Vec<_>>();
     let requests = requests.into_iter().map(|(peer, url)| {
         let client = client.clone();
         let auth = auth.clone();
@@ -1795,17 +1829,17 @@ async fn fetch_peer_artwork_checked(
                 .await
             {
                 Ok(response) if response.status().is_success() => response,
-                Ok(_) => return None,
+                Ok(_) => return (peer, PeerAnswer::Without),
                 Err(error) => {
                     tracing::debug!(peer, %error, "artwork peer request failed");
-                    return None;
+                    return (peer, PeerAnswer::Silent);
                 }
             };
             if response
                 .content_length()
                 .is_some_and(|length| length > MAX_ARTWORK_BYTES)
             {
-                return None;
+                return (peer, PeerAnswer::Without);
             }
             let is_image = response
                 .headers()
@@ -1813,27 +1847,27 @@ async fn fetch_peer_artwork_checked(
                 .and_then(|value| value.to_str().ok())
                 .is_some_and(|value| value.to_ascii_lowercase().starts_with("image/"));
             if !is_image {
-                return None;
+                return (peer, PeerAnswer::Without);
             }
 
             let mut body = response.bytes_stream();
             let mut bytes = Vec::new();
             let mut digest = Sha256::new();
-            let mut failed = false;
             while let Some(chunk) = body.next().await {
                 match chunk {
                     Ok(chunk) if bytes.len() as u64 + chunk.len() as u64 <= MAX_ARTWORK_BYTES => {
                         digest.update(&chunk);
                         bytes.extend_from_slice(&chunk);
                     }
-                    _ => {
-                        failed = true;
-                        break;
+                    Ok(_) => return (peer, PeerAnswer::Without),
+                    Err(error) => {
+                        tracing::debug!(peer, %error, "artwork peer body failed");
+                        return (peer, PeerAnswer::Silent);
                     }
                 }
             }
-            if failed || bytes.is_empty() {
-                return None;
+            if bytes.is_empty() {
+                return (peer, PeerAnswer::Without);
             }
             let digest: [u8; 32] = digest.finalize().into();
             let matches = match expected {
@@ -1842,21 +1876,40 @@ async fn fetch_peer_artwork_checked(
                 }
                 None => artwork_digest_matches_name(&filename, digest),
             };
-            matches.then_some(bytes)
+            let answer = if matches {
+                PeerAnswer::Bytes(bytes)
+            } else {
+                PeerAnswer::Without
+            };
+            (peer, answer)
         }
     });
-    tokio::time::timeout(PEER_RACE_DEADLINE, async {
-        let mut requests = stream::iter(requests).buffer_unordered(PEER_RACE_CONCURRENCY);
-        while let Some(bytes) = requests.next().await {
-            if bytes.is_some() {
-                return bytes;
+    let deadline = tokio::time::Instant::now() + PEER_RACE_DEADLINE;
+    let mut requests = stream::iter(requests).buffer_unordered(PEER_RACE_CONCURRENCY);
+    let mut found = PeerArtwork::default();
+    loop {
+        match tokio::time::timeout_at(deadline, requests.next()).await {
+            Ok(Some((_, PeerAnswer::Bytes(bytes)))) => {
+                return PeerArtwork {
+                    bytes: Some(bytes),
+                    silent: Vec::new(),
+                };
+            }
+            Ok(Some((peer, answer))) => {
+                waiting.retain(|other| *other != peer);
+                if matches!(answer, PeerAnswer::Silent) {
+                    found.silent.push(peer);
+                }
+            }
+            Ok(None) => break,
+            // The deadline cut the rest off before they answered.
+            Err(_) => {
+                found.silent.append(&mut waiting);
+                break;
             }
         }
-        None
-    })
-    .await
-    .ok()
-    .flatten()
+    }
+    found
 }
 
 fn peer_auth_from_headers(headers: &HeaderMap) -> Option<ArtworkPeerAuth> {

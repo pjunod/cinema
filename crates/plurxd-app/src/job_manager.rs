@@ -5742,6 +5742,7 @@ impl JobManager {
                             lease_ms: policy.lease_ms,
                             renew_every: policy.renew_every(),
                             retry_ms: policy.backoff_base_ms,
+                            retry_max_ms: policy.backoff_max_ms,
                             metrics: jobs.analysis_metrics.clone(),
                             copy_memory: transcode.admissions().copy_memory(),
                         };

@@ -406,6 +406,10 @@ const SETTINGS_METHODS: &[&str] = &[
     // The replica-local read the idle observers use to decide whether a
     // consistent read is owed; `local_setting_hint_reads_this_replicas_copy`.
     "local_setting_hint",
+    // A family of records kept as settings, listed and removed by key;
+    // `prefixed_settings_are_listed_and_removed_by_key`.
+    "settings_with_prefix",
+    "delete_settings",
     "put_setting",
     "put_setting_if_absent",
     "put_setting_if_absent_if_artwork_repair_current",
@@ -896,6 +900,7 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "observe_subtitle_job",
     "publish_subtitle_model",
     "subtitle_model_receipts",
+    "subtitle_engine_receipts",
     // Covered on both backends by
     // `background_jobs_transcription_publication_is_atomic_namespaced_and_stop_fenced`
     // (store_contract/background_jobs.rs).
@@ -2972,6 +2977,64 @@ async fn local_setting_hint_reads_this_replicas_copy() {
             None,
             "{backend}: one key's value is not another's hint"
         );
+    })
+    .await;
+}
+
+/// Records kept as settings under one key prefix are listed without their
+/// neighbours, and removing named ones is repeatable and leaves the rest.
+#[tokio::test]
+async fn prefixed_settings_are_listed_and_removed_by_key() {
+    for_each_backend(|store, backend| async move {
+        for (key, value) in [
+            ("contract.family.a", "1"),
+            ("contract.family.b", "2"),
+            ("contract.family", "parent"),
+            ("contract.family/", "neighbour"),
+            ("contract.famine", "other"),
+        ] {
+            store
+                .put_setting(key, value)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: write {key}: {error}"));
+        }
+        let listed = || async {
+            store
+                .settings_with_prefix("contract.family.")
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: list: {error}"))
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            listed().await,
+            [
+                ("contract.family.a".to_owned(), "1".to_owned()),
+                ("contract.family.b".to_owned(), "2".to_owned()),
+            ],
+            "{backend}"
+        );
+        for _ in 0..2 {
+            store
+                .delete_settings(&["contract.family.a", "contract.family.absent"])
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: delete: {error}"));
+            assert_eq!(
+                listed().await,
+                [("contract.family.b".to_owned(), "2".to_owned())],
+                "{backend}"
+            );
+        }
+        for kept in ["contract.family", "contract.family/", "contract.famine"] {
+            assert!(
+                store
+                    .get_setting(kept)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: read {kept}: {error}"))
+                    .is_some(),
+                "{backend}: {kept} is outside the family"
+            );
+        }
     })
     .await;
 }
@@ -14824,7 +14887,7 @@ async fn replicated_maintenance_indexes_install_and_reopen() {
     }
 }
 
-/// A voter adds the reader turns (standalone v178) to a catalog that predates
+/// A voter adds the reader turns (standalone v179) to a catalog that predates
 /// them, reopening keeps them, and an incomplete set refuses.
 #[cfg(feature = "hiqlite-contract-tests")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -24337,7 +24400,10 @@ fn contract_inventory_matches_every_store_method() {
     // removes together, in one transaction. Named in CURATION_METHODS, covered
     // on both backends by curation_contract_runs_through_dyn_store.
     // No new trait or supertrait of `Store`.
-    // 713 -> 717: reader turns (E-FEC6AF02B6): `jobs_waiting_for_reader`,
+    // 713 -> 714: `subtitle_engine_receipts` reads a node's bounded proofs per
+    // speech engine. Named in `BACKGROUND_JOB_METHODS`, covered on both
+    // backends by the managed_subtitle_model_operations contract.
+    // 714 -> 718: reader turns (E-FEC6AF02B6): `jobs_waiting_for_reader`,
     // `want_reader_for_jobs`,
     // `want_reader_for_analysis` and `reader_turn_is_over` share a full
     // disk's readers between kinds of background work. Named in
@@ -24345,12 +24411,18 @@ fn contract_inventory_matches_every_store_method() {
     // reader_turns::kinds_of_background_work_take_turns_at_a_full_disk_on_every_backend
     // and analysis_requests_take_turns_and_a_viewer_does_not_wait_on_every_backend.
     // No new trait or supertrait of `Store`.
-    // 717 -> 718: `dv_refit_title` reads a title's current F+ record without
+    // 718 -> 720: `settings_with_prefix` lists a family of records kept as
+    // settings and `delete_settings` removes named ones; the sharing key
+    // holder keeps its Tailscale share records there. Named in
+    // SETTINGS_METHODS, covered on both backends by
+    // prefixed_settings_are_listed_and_removed_by_key. No new trait or
+    // supertrait of `Store`.
+    // 720 -> 721: `dv_refit_title` reads a title's current F+ record without
     // its scenes, for the pairing record a FEL receipt cites. Named in
     // BACKGROUND_JOB_METHODS, covered on both backends by the supersession
     // case in store_contract/dv_refit_jobs.rs.
     // No new trait or supertrait of `Store`.
-    assert_eq!(declared.len(), 718, "review the Store method count");
+    assert_eq!(declared.len(), 721, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
@@ -33061,7 +33133,7 @@ async fn failed_analysis_retries_leave_every_recipe_marker_through_dyn_store() {
                         &claim.request_id,
                         &claim.owner_node_id,
                         claim.fence,
-                        "unsupported",
+                        "index_process_failed",
                         now + 1,
                     )
                     .await
@@ -33262,7 +33334,7 @@ async fn analysis_admin_retry_queues_only_its_forced_generation_through_dyn_stor
                 &original_worker.target_node_id,
                 &original_worker.owner_node_id,
                 original_worker.fence,
-                "unsupported",
+                "index_process_failed",
                 false,
                 12,
                 12,
