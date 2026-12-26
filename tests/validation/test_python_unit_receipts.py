@@ -581,7 +581,9 @@ class Case(unittest.TestCase):
             def get(self, path):
                 return {"id": 7}
 
-            def pages(self, *args, **kwargs):
+            def pages(self, path, query=None):
+                # The unfiltered list takes the forge longer than the request timeout.
+                assert (path, query) == ("/pulls", {"state": "open", "head": "codex/fix"})
                 return self.pulls
         valid = {"number": 42, "head": {"ref": "codex/fix", "sha": COMMIT,
                                           "repo": {"id": 7}},

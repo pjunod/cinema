@@ -221,7 +221,9 @@ def identity(api, branch, commit):
     require(branch and not branch.startswith("/") and "\n" not in branch,
             "Invalid dispatched branch")
     candidates = []
-    for pull in api.pages("/pulls", {"state": "open"}):
+    # Ask for this branch only: the forge renders a full page of open PRs in
+    # 10-15 s, past the request timeout. Every field is still checked below.
+    for pull in api.pages("/pulls", {"state": "open", "head": branch}):
         head, base = pull["head"], pull["base"]
         if (head["ref"] == branch and head["repo"]["id"] == repo_id
                 and head["sha"] == commit and base["repo"]["id"] == repo_id
