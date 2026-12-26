@@ -184,7 +184,8 @@ class CrashEvidenceTests(unittest.TestCase):
         frames = re.findall(r"^  #\d+ .*", died, re.M)
         self.assertFalse([frame for frame in frames if "[cfi," not in frame and "[registers" not in frame], frames)
         chain = [name for frame in frames for name in re.findall(r" (\w+)\+0x", frame)]
-        ours = [name for name in chain if name in CRASH_C]
+        # glibc has `raise` under a second name, and either can be the one that is shown.
+        ours = [name.replace("gsignal", "raise") for name in chain if name in CRASH_C or name == "gsignal"]
         self.assertEqual(ours, ["fault", "in_handler", "raise", "send_signal", "worker"], died)
         self.assertIn("end: the outermost frame", died)
         self.assertTrue(any("other_thread" in other for other in others), output.getvalue())
