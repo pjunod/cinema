@@ -877,7 +877,9 @@ jobs:
           set -euo pipefail
           mkdir -p target/validation
           echo "command=make cluster-store-check" >> "$GITHUB_OUTPUT"
-          make cluster-store-check 2>&1 | tee target/validation/cluster-store.log
+          # The fixtures' databases stay in this job's workspace, never the host's
+          # /tmp: a cancel kills the tests before they can clean up.
+          python3 -m validation.job_scratch run -- make cluster-store-check 2>&1 | tee target/validation/cluster-store.log
       - name: Record the Store lane result
         if: always()
         env:
@@ -1047,15 +1049,17 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p target/validation
+          # The harness clusters stay in this job's workspace, never the host's
+          # /tmp: a cancel kills the harness before it can clean up.
           {
             if [ "$RUN_CLUSTER_AUTH" = true ]; then
               make hiqlite-vendor-clippy
-              make cluster-harness-check
+              python3 -m validation.job_scratch run -- make cluster-harness-check
             fi
             if [ "$RUN_HIQLITE_SPIKE" = true ]; then
               cargo clippy --locked --manifest-path tests/workspaces/hiqlite-m0/Cargo.toml \
                 --tests --no-deps -- -D warnings
-              make hiqlite-spike
+              python3 -m validation.job_scratch run -- make hiqlite-spike
             fi
           } 2>&1 | tee target/validation/cluster-topology.log
       - name: Record the topology lane result

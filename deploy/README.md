@@ -398,6 +398,11 @@ commit. A mismatch is refused before the startup-budget checker or replacement
 runs; use the exact revision printed by the target rather than guessing which
 commit a moving tag contains.
 
+On Linux, a server that has started once on a build with the 2026-12-25 custody
+change (a new device number is still the same installation) does not start on an
+older one: roll back only to a commit that contains it. Why:
+[custody record](../docs/performance/ADAPTIVE-RESOURCE-CUSTODY.md#backup-copies-and-moves).
+
 If the registry is unavailable, the tracked `build:` block remains the local
 fallback. Build the checked-out revision with `make docker-up`; it preserves
 the build stamp and does not require the registry to answer. The noirr fleet's

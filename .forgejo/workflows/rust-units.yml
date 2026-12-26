@@ -14,7 +14,8 @@ name: Rust units
 #             Firecracker VMs; each pass
 #             is checkpointed in the job log as it happens.
 # verdict  -> proves every planned test ran exactly once, publishes receipts.
-# baseline -> only when something failed: runs the failures at the merge-base;
+# baseline -> only when something failed: runs the failures at the head and at
+#             the merge-base on one machine;
 #             classifies failure provenance for diagnostics only.
 #             Every required case still needs a positive same-key pass.
 # gate     -> the one result the caller reads.
@@ -662,8 +663,8 @@ jobs:
           overwrite: true
           retention-days: 7
       # Every shard job succeeded, every planned test ran and none failed: no
-      # shard is rerun and the merge-base check builds its own, so nothing
-      # reads the archive again.
+      # shard is rerun and there is no failure for the merge-base check to
+      # rerun at the head, so nothing reads the archive again.
       - name: Drop this run's archive
         if: >-
           always() && needs.shard.result == 'success' && steps.verdict.outcome == 'success' &&
@@ -743,18 +744,14 @@ jobs:
         with:
           name: rust-units-failures-${{ github.run_id }}
           path: target/rust-units
-      # The head's tools judge the merge-base: keep them outside the tree,
-      # then check the merge-base out in place so the persistent target
-      # directory rebuilds only what the change touched.
-      - name: Check out the merge-base beside the head's tools
+      # The head's tools judge the merge-base: keep them outside the tree.
+      - name: Keep the head's tools outside the tree
         run: |
           tools="$RUNNER_TEMP/rust-units-tools-$GITHUB_RUN_ID"
           rm -rf "$tools" && mkdir -p "$tools"
           cp -R validation "$tools/validation"
           cp .config/nextest.toml "$tools/nextest.toml"
           cp target/rust-units/failures.json "$tools/failures.json"
-          base="$(python3 -c 'import json; print(json.load(open("target/rust-units/failures.json"))["base"])')"
-          git checkout --quiet --detach "$base"
           echo "RUST_UNITS_TOOLS=$tools" >> "$GITHUB_ENV"
       - uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
       - uses: ./.github/actions/rust-native-deps
@@ -790,6 +787,34 @@ jobs:
           rm -- "$dir/nextest.tar.gz"
           "$dir/cargo-nextest" nextest --version | grep -F "cargo-nextest $NEXTEST_VERSION"
           echo "$dir" >> "$GITHUB_PATH"
+      # A shard has fewer CPUs than this job, so a pass at the merge-base alone
+      # does not show that the change broke a test. Run the failures at the
+      # head here too, from the archive the shards ran, before the tree
+      # becomes the merge-base. Without the archive (swept, or refused) the
+      # classification reports the failures as new, as if this step were absent.
+      - name: Fetch the archive the shards ran
+        id: head-archive
+        continue-on-error: true
+        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
+        with:
+          name: rust-units-archive-${{ github.run_id }}
+          path: target/rust-units/head
+      - name: Run the failing tests again at the head
+        if: steps.head-archive.outcome == 'success'
+        continue-on-error: true
+        env:
+          PLURX_BOUND_FFPROBE: /usr/local/lib/plurx/ffprobe
+        run: |
+          python3 -m validation.rust_units head-rerun \
+            --failures "$RUST_UNITS_TOOLS/failures.json" --plan target/rust-units/head/plan.json \
+            --archive target/rust-units/head/archive.tar.zst --log "$RUST_UNITS_TOOLS/head-nextest.log"
+      # In place, so the persistent target directory rebuilds only what the
+      # change touched. Forced: a test that just ran may have left a file.
+      - name: Check out the merge-base
+        run: |
+          rm -rf target/rust-units/head
+          base="$(python3 -c 'import json, os; print(json.load(open(os.environ["RUST_UNITS_TOOLS"] + "/failures.json"))["base"])')"
+          git checkout --quiet --force --detach "$base"
       # The tools run from their own directory: `python3 -m` puts the working
       # directory first on the path, and the merge-base's validation package
       # need not contain this module.
@@ -860,7 +885,8 @@ jobs:
           rm -rf -- "$(dirname -- "$TMPDIR")"
           cd "$RUST_UNITS_TOOLS"
           python3 -m validation.rust_units classify \
-            --failures "$RUST_UNITS_TOOLS/failures.json" --log "$output" "${base[@]}"
+            --failures "$RUST_UNITS_TOOLS/failures.json" --log "$output" \
+            --head-log "$RUST_UNITS_TOOLS/head-nextest.log" "${base[@]}"
       - name: Enforce persistent Cargo bounds
         if: always() && steps.cargo-cache.outputs.local == 'true'
         continue-on-error: true

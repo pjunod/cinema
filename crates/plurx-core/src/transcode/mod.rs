@@ -2726,6 +2726,14 @@ pub fn copy_video_args(source: &MediaFile, options: CopyVideoOptions) -> Vec<Str
                 "-bsf:v:1".into(),
                 "filter_units=pass_types=62".into(),
             ]);
+            // A seek lands on the picture's keyframe, which the enhancement
+            // track need not share. FFmpeg would drop that track up to its own
+            // next keyframe, and with it the RPUs of the first pictures. An RPU
+            // needs no keyframe. The MP4 demuxer starts the track at an earlier
+            // keyframe itself, so those recipes keep their identity.
+            if !starts_each_track_at_a_keyframe(source) {
+                args.push("-copyinkf:v:1".into());
+            }
         }
         args.push(DV_CONVERT_MARKER.into());
     }
@@ -2739,6 +2747,16 @@ pub fn copy_video_args(source: &MediaFile, options: CopyVideoOptions) -> Vec<Str
         args.push(HEVC_RETAIN_PARAMETER_SETS_MARKER.into());
     }
     args
+}
+
+/// Whether FFmpeg's demuxer moves every track of this source back to a keyframe
+/// of its own on a seek. Only the MP4 one does.
+fn starts_each_track_at_a_keyframe(source: &MediaFile) -> bool {
+    source.container.as_deref().is_some_and(|container| {
+        ["mp4", "m4v", "mov"]
+            .iter()
+            .any(|name| container.eq_ignore_ascii_case(name))
+    })
 }
 
 /// The marker `copy_video_args` carries for a copy that keeps its in-band HEVC
@@ -3369,10 +3387,22 @@ pub fn rolling_copy_film_zero_seconds(source: &MediaFile, start_seconds: f64) ->
 /// Its fragments start at zero whatever the output offset is, which it writes
 /// as an edit list that hls.js does not read. The nested MP4 muxer needs the
 /// pipe's options for the offset to reach the fragments.
+///
+/// No segmenter follows it to hold a late first picture from film zero
+/// (`fmp4::Segmenter::placing_film_zero`), so the first packet is moved there
+/// instead. The muxer gives it the time up to the second. Nor does anything
+/// drop the sound a correction moved ahead of the film, so the command does.
 pub fn place_hls_film_zero(args: &mut Vec<String>, seconds: u32) {
+    // Held no longer than a segment has room for beside a ten-second group of
+    // pictures: a session ends on a segment over sixteen seconds.
+    const HOLD: &str = "setts=pts='if(eq(N,0)*lte(PTS*TB,6),min(PTS,0),PTS)':\
+                        dts='if(eq(N,0)*lte(PTS*TB,6),DTS-max(PTS,0),DTS)'";
+    const DROP: &str = "noise=drop='lt(pts*tb,-0.1)'";
     const TIMELINE: &str =
         "avoid_negative_ts=make_non_negative:movflags=+frag_discont:use_editlist=0";
     place_film_zero(args, seconds);
+    append_bitstream_filter(args, "-bsf:v", HOLD);
+    append_bitstream_filter(args, "-bsf:a", DROP);
     // A repeated option replaces the first, so join the one TrueHD sets.
     if let Some(at) = args.iter().position(|arg| arg == "-hls_segment_options") {
         args[at + 1] = format!("{}:{TIMELINE}", args[at + 1]);
@@ -3383,6 +3413,60 @@ pub fn place_hls_film_zero(args: &mut Vec<String>, seconds: u32) {
             ["-hls_segment_options".to_owned(), TIMELINE.to_owned()],
         );
     }
+}
+
+/// Run `filter` after the bitstream filters `option` already names, in an FFmpeg
+/// command whose last argument is its output. A repeated option would replace
+/// them.
+fn append_bitstream_filter(args: &mut Vec<String>, option: &str, filter: &str) {
+    if let Some(at) = args.iter().rposition(|arg| arg == option) {
+        args[at + 1] = format!("{},{filter}", args[at + 1]);
+    } else {
+        let output = args.len().saturating_sub(1);
+        args.splice(output..output, [option.to_owned(), filter.to_owned()]);
+    }
+}
+
+/// Keep a progressive copy that starts at `seconds` inside the film, in an
+/// FFmpeg command whose last argument is its output.
+///
+/// B-frames decode before the film's first picture, AAC primes before it, and
+/// a correction can move sound before it. Players disagree about such packets,
+/// and an origin before the film cannot be named. So decode times are packed a
+/// tick apart from film zero, and sound that ends before it is not sent. The
+/// pictures keep their times. A seek to a later group of pictures is unchanged.
+///
+/// From the start, a first picture that comes well after the first sound is
+/// held from zero, as copied HLS holds it: AVPlayer honours that gap only in an
+/// edit list, and Media3 only outside one. A lead under a quarter second may be
+/// an open group's leading pictures and is left alone.
+///
+/// A source whose clock has no room for the packed ticks, down to one tick a
+/// frame, keeps its decode times.
+pub fn keep_progressive_within_film(args: &mut Vec<String>, seconds: f64) {
+    let start = seconds.max(0.0);
+    let late = if start > 0.0 {
+        "0"
+    } else {
+        "eq(N,0)*gt(PTS*TB,0.25)"
+    };
+    append_bitstream_filter(
+        args,
+        "-bsf:v",
+        &format!(
+            "setts=pts='if({late},0,PTS)':\
+             dts='if(gt(TB,0.001)+eq(DTS,NOPTS),DTS-if({late},PTS,0),\
+             if({late},0,max(DTS,N-{start}/TB)))'"
+        ),
+    );
+    append_bitstream_filter(
+        args,
+        "-bsf:a",
+        &format!(
+            "noise=drop='lte((pts+duration)*tb,-{start})',\
+             setts=ts='if(eq(TS,NOPTS),TS,max(TS,-{start}/TB))'"
+        ),
+    );
 }
 
 /// Put film zero at `seconds` in an FFmpeg command whose last argument is its

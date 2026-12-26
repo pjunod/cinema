@@ -57,6 +57,8 @@ test("the strip offers each role's actions, and nothing when binge is off", () =
   assert.equal(strip("show-unsupported"), "");
   assert.deepEqual(actions(strip("show-none")), ["start"]);
   assert.deepEqual(actions(strip("show-starting")), ["withdraw"]);
+  assert.deepEqual(actions(strip("show-declined")), [], "a declined request is not asked again at once");
+  assert.match(strip("show-declined"), /This binge was declined[\s\S]*Reason: No room until January/);
   assert.match(strip("show-starting"), new RegExp(COPY["local.starting"]));
   assert.deepEqual(actions(strip("show-invited")), ["accept", "decline"]);
   assert.match(strip("show-invited"), /sam invited you to binge Severance/);
@@ -90,6 +92,21 @@ test("the strip offers each role's actions, and nothing when binge is off", () =
     assert.match(html, /<p class="binge-error" role="alert">/, `${name}: errors are announced`);
     assert.match(html, /aria-live="polite"/, `${name}: pending changes are announced`);
   }
+});
+
+test("a declined plan shows its reason before the poller has cleared it, as text", () => {
+  const ctx = context(), me = {id: 2};
+  const with_ = local => { const s = fixture("show-declined"); Object.assign(s.local, local); return s; };
+  for (const local of [{joined: [41]}, {starting: [{show: 100, accepted: true, leaving: false}]}]) {
+    const html = ctx.bingeStripHtml(with_(local), {me});
+    assert.match(html, /Reason: No room until January/);
+    assert.deepEqual(actions(html), []);
+  }
+  const newer = ctx.bingeStripHtml(with_({starting: [{show: 100, accepted: false, leaving: false}]}), {me});
+  assert.deepEqual(actions(newer), ["withdraw"], "a request still on its way is a newer one");
+  const markup = fixture("show-declined");
+  markup.declined_reason = "<img src=x>";
+  assert.doesNotMatch(ctx.bingeStripHtml(markup, {me}), /<img/);
 });
 
 test("an inline strip error is drawn inside the strip", () => {
@@ -280,8 +297,10 @@ test("binge forgets one person's plans before another person's first read", asyn
   const auth = fs.readFileSync(path.join(WEB, "core/auth.js"), "utf8");
   const end = auth.slice(auth.indexOf("function clearLocalSession"), auth.indexOf("stopLiveTv()"));
   assert.match(end, /bingeRetire\(\)/, "sign-out retires binge");
-  assert.equal((auth.match(/if\(typeof bingeRetire==="function"\)bingeRetire\(\);\n      TOKEN=r\.token;/g) || []).length, 2,
-    "both sign-in paths retire the previous person's binge state");
+  assert.equal((auth.match(/if\(typeof bingeRetire==="function"\)bingeRetire\(\);\n  TOKEN=r\.token;/g) || []).length, 1,
+    "the shared sign-in step retires the previous person's binge state");
+  assert.equal((auth.match(/await signInWith\(/g) || []).length, 2,
+    "setup and password sign-in both finish through it");
 });
 
 test("a write in flight keeps its button disabled through any repaint", () => {

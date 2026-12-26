@@ -121,10 +121,19 @@ mod background_job_dispatch;
 mod background_job_maintenance_indexes;
 mod background_job_waiter_indexes;
 pub mod delegation;
+pub mod device_sign_ins;
+#[cfg(feature = "hiqlite-store")]
+mod hiqlite_device_sign_ins;
 #[cfg(feature = "hiqlite-store")]
 mod hiqlite_playback_handoffs;
 pub mod playback_handoffs;
 pub use delegation::DelegationStore;
+pub use device_sign_ins::{
+    ClaimedDeviceSignIn, DeviceSignInDecision, DeviceSignInDecisionOutcome, DeviceSignInProgress,
+    DeviceSignInRedemption, DeviceSignInStatus, DeviceSignInStore, NearbyDeviceSignIn,
+    NewDeviceSignIn, DEVICE_SIGN_IN_MAX_LIVE, DEVICE_SIGN_IN_MAX_PER_ADDRESS,
+    DEVICE_SIGN_IN_MAX_PER_PROXY, DEVICE_SIGN_IN_TTL_SECS,
+};
 pub use playback_handoffs::{
     NewPlaybackHandoff, PlaybackHandoff, PlaybackHandoffRedeemOutcome, PlaybackHandoffRedemption,
     PlaybackHandoffStore, PlaybackHandoffTokenScope, PLAYBACK_HANDOFF_CODE_TTL_SECS,
@@ -351,6 +360,7 @@ mod source_leases;
 mod source_leases_tests;
 mod storage_domain_pending;
 pub(crate) mod storage_domain_pending_api;
+mod subtitle_engine_receipts_schema;
 mod subtitle_managed_schema;
 pub mod subtitle_text_translation;
 mod subtitle_text_translation_schema;
@@ -7285,6 +7295,7 @@ pub trait Store:
     + OfflinePackageStore
     + FileGrantStore
     + PlaybackHandoffStore
+    + DeviceSignInStore
     + DelegationStore
     + AccessTokenStore
     + BingeStore
@@ -7351,6 +7362,7 @@ impl<T> Store for T where
         + OfflinePackageStore
         + FileGrantStore
         + PlaybackHandoffStore
+        + DeviceSignInStore
         + DelegationStore
         + AccessTokenStore
         + BingeStore
