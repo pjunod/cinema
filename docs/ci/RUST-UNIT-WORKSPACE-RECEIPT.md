@@ -30,7 +30,7 @@ hold:
 - Its commit and run are the ones given.
 - Its crates are exactly the unit crates at `SHA`, with the keys this code
   computes there.
-- No crate has a failure.
+- No crate has a failure. (A run with a failed test publishes no receipt.)
 - Each crate's passes from this run and from adoption are disjoint, and
   together they match the crate's listing exactly (count and digest).
 

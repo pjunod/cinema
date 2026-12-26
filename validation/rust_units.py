@@ -1835,11 +1835,13 @@ def command_verdict(args):
         # the original receipts and logs, including non-readers from a parent.
         out.append(crate_receipt(plan, crate, claimed, run, JOB_VERDICT, shards))
     write_crate_receipts(args.output, out)
-    if plan.get("scope") == "workspace":
+    failures = {crate: r["failed"] for crate, r in zip(sorted(plan["crates"]), out) if r["failed"]}
+    if plan.get("scope") == "workspace" and not failures:
+        # A run with a failed test proves nothing, so it gets no receipt; its
+        # failures take the job's one spare upload step instead.
         # Only what the shards themselves reported: a killed shard's
         # checkpoints are for later runs, never this run's proof.
         publish_workspace_receipt(STATE / "workspace" / "receipt.json", workspace_receipt(plan, run, outcome))
-    failures = {crate: r["failed"] for crate, r in zip(sorted(plan["crates"]), out) if r["failed"]}
     passed = sum(len(r["passed"]) for r in out)
     lines = [f"Rust units verdict: {passed} passed, {sum(map(len, failures.values()))} failed, "
              f"{sum(len(c['adopted']) for c in plan['crates'].values())} adopted."]

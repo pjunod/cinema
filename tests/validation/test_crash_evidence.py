@@ -289,9 +289,13 @@ class CrashEvidenceWiringTests(unittest.TestCase):
 
     def test_compile_has_no_room_for_another_upload_step(self):
         # The runner checks out one copy of an action per step that uses it, on a
-        # small disk. The 24th copy failed every compile on 2026-12-26.
-        text = (ROOT / ".forgejo/workflows/compile.yml").read_text()
-        self.assertLessEqual(text.count("/upload-artifact@"), 23)
+        # small disk. The 24th copy failed every compile on 2026-12-26, and then
+        # the Rust units verdict of run 21349.
+        for path in sorted((ROOT / ".forgejo/workflows").glob("*.yml")):
+            jobs = path.read_text().partition("\njobs:\n")[2]
+            for job in re.split(r"(?m)^(?=  [A-Za-z_][\w-]*:\s*$)", jobs):
+                with self.subTest(workflow=path.name, job=job.partition(":")[0].strip()):
+                    self.assertLessEqual(job.count("/upload-artifact@"), 23)
 
     def test_the_wrapped_jobs_upload_the_backtraces(self):
         for workflow, runner in (("rust-units.yml", "validation.rust_units shard"),

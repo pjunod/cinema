@@ -681,24 +681,19 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: 90
-      - name: Publish the workspace receipt
-        if: always() && steps.verdict.outputs.workspace_receipt != ''
+      # The failures for the merge-base check or, in workspace scope with none,
+      # the workspace receipt: never both. They share a step because the runner
+      # checks out one copy of an action per step that uses it, and a 24th copy
+      # of this one no longer fits (docs/ci/TEST-CRASH-EVIDENCE.md).
+      - name: Hand on the failures or the workspace receipt
+        if: always() && (steps.verdict.outputs.failures == 'true' || steps.verdict.outputs.workspace_receipt != '')
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
         with:
-          name: ${{ steps.verdict.outputs.workspace_receipt }}
-          path: target/rust-units/workspace/receipt.json
+          name: ${{ steps.verdict.outputs.workspace_receipt || format('rust-units-failures-{0}', github.run_id) }}
+          path: target/rust-units/${{ steps.verdict.outputs.workspace_receipt != '' && 'workspace/receipt.json' || 'failures.json' }}
           if-no-files-found: error
           overwrite: true
-          retention-days: 90
-      - name: Hand the failures to the merge-base check
-        if: always() && steps.verdict.outputs.failures == 'true'
-        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
-        with:
-          name: rust-units-failures-${{ github.run_id }}
-          path: target/rust-units/failures.json
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 7
+          retention-days: ${{ steps.verdict.outputs.workspace_receipt != '' && 90 || 7 }}
       # Every shard job succeeded, every planned test ran and none failed: no
       # shard is rerun and there is no failure for the merge-base check to
       # rerun at the head, so nothing reads the archive again.
