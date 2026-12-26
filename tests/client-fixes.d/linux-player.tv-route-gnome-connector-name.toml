@@ -1,0 +1,9 @@
+# E-90A3817DCA: GNOME's HDMI-1 is the kernel's HDMI-A-1, so the TV route
+# never found the television's EDID.
+[[fixes]]
+id = "linux-player.tv-route-gnome-connector-name"
+commits = ["ac6f95b8e1ba8884df60695430df01d1048f8991"]
+source = "clients/linux-player/plurx_player/tv_route.py"
+source_anchor = "def kernel_connector(connector):"
+test = "clients/linux-player/tests/test_tv_route.py"
+test_anchor = "def test_a_low_latency_rgb_sink_on_an_offered_connector_is_a_route(self):"
