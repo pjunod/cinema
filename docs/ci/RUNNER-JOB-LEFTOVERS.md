@@ -68,8 +68,8 @@ On x1e `/tmp` is a tmpfs, so 2.7 G of leftovers counted as memory. On
 2026-12-24 a Rust archive build beside them ran out of it (job 215149).
 
 [`validation/job_scratch.py`](../../validation/job_scratch.py) now runs the voter
-and learner roles, the lineage job, the Store backstop, and the cluster tests of
-`cluster_topology` and `cluster_store_legacy` in `ci.yml`. It points `TMPDIR` at
+and learner roles, the lineage job, and the cluster tests of `cluster_topology`
+in `ci.yml`. It points `TMPDIR` at
 `.plurx-cluster-scratch.*` in the job's workspace, refuses a tmpfs, and deletes
 the directory when the command and everything it started have ended. After a
 cancel the runner deletes it with the workspace.

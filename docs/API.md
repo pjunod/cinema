@@ -29,7 +29,7 @@ This file is the specification in the meantime, written by reading the routers
 and the handlers on 2026-09-07. Where a plan document and the code disagreed,
 the code won and the disagreement is recorded in §23.
 
-As of 2026-12-25, Cinema has 525 routes declared by the ordinary listener's
+As of 2026-12-25, Cinema has 527 routes declared by the ordinary listener's
 assembled router. The ordinary HTTP listener (`:32400` by default) and optional
 HTTPS listener (`:32443`, off by default) serve the identical five surfaces
 below. HTTPS requires restart and explicit client trust.
@@ -38,7 +38,7 @@ Sharing uses a separate private TLS listener with its own peer credentials
 API is the only one under a version prefix, and §7-§18 state that prefix once
 per section rather than repeating it in every row.
 
-plurx has 525 routes across the registered routers.
+plurx has 527 routes across the registered routers.
 
 A test keeps that number and this inventory honest:
 `tests/operations/test_api_doc_routes.py` parses the router and fails the
@@ -3702,7 +3702,7 @@ valid URL, the only way forward is to release and start over.
 | POST | `/api/v1/items/{id}/get-it-back` | admin | Ask Curator to download an offloaded movie, episode, season or show again (synchronous `reacquire` webhook). 200 `{matched, state, message}`; 409 `not_offloaded` / `no_external_ids` / `curator_not_configured`; 502 `curator_unreachable` / `curator_too_old` / `curator_refused_key` |
 | GET | `/api/v1/items/{id}/offload-status` | bearer | Curator's current state for an offloaded title, read through and never stored (`reacquire_status` webhook). Same answer and errors as `get-it-back`; `state` also `offloading`, `offloaded`, and an unknown state is relayed as text |
 | GET | `/api/v1/binge` | bearer | The caller's binge plans as Curator reports them (`plans`, `plan_shows`), plus joinable `open_plans`. Each `plans` or `open_plans` entry includes `show` (the local show item id matched by TMDB/IMDb id, or `null`). The response also includes `me` (the caller's user id) and `local` (`starting`, `asked`, `joined`, `leaving`, `invitations`, `invited`, `skips`). Wire ids become local user ids (`null` if unknown), `issuer` is dropped, `requested_by` only for members and admins. Off: 200 `{supported:false, reason}` (`upgrading`, `no_curator`, `unsupported`); 502 `curator_unreachable` |
-| GET | `/api/v1/binge/shows/{id}` | bearer | One show's plan, the same way, with `show`, `me` and `local` for that show. 404 `show`; 409 `no_external_ids` |
+| GET | `/api/v1/binge/shows/{id}` | bearer | One show's plan, the same way, with `show`, `me` and `local` for that show. To the person whose request the owner declined in the last 7 days, `state` is `declined` with the owner's `declined_reason`; everyone else reads `none`. 404 `show`; 409 `no_external_ids` |
 | GET | `/api/v1/binge/people` | bearer | Who the caller may invite: `{supported, people:[{id, username}]}`, every other user by username (the set `start` accepts; no wire ids). Off: 200 `{supported:false, reason}` |
 | POST | `/api/v1/binge/shows/{id}/start` | bearer | Start a plan: body `{from?, invite?: [user ids]}` (deduplicated, self dropped, at most 20; an unknown user is 404). 200 `{started, invitations}`; 409 `plan_exists` / `already_starting` / `not_startable`. Every binge write: 409 `upgrading` / `no_curator` / `unsupported`, 502 `curator_unreachable`, except the consent withdrawals (leave, taking a skip back, decline, withdraw), which answer whatever Curator's state and are refused only 409 `upgrading` |
 | POST | `/api/v1/binge/shows/{id}/join` | bearer | Ask to join (or resume in) the show's open plan with the lowest id; body `{from?}`. 200 `{asked, plan_id}`; 409 `no_open_plan`, or `already_starting` while a start the caller withdrew on the show is still being taken back |
@@ -5343,7 +5343,9 @@ including errors, carries `Cache-Control: no-store`.
 | GET | `/api/v1/sharing/status` | Read this serving node's timestamped listener, certificate, egress and import observations. Unobserved host Serve and node-key state are `unknown`. |
 | GET / PUT | `/api/v1/sharing/endpoints` | Read or replace approved source endpoints with `expected_revision` CAS. |
 | DELETE | `/api/v1/sharing/own-node` | Admin. Docker only (404 elsewhere); `409 sharing_own_node_enabled` while sharing is on. Deletes Cinema's own Tailscale device with the saved API key where it can and wipes its sign-in state; returns `device_removed` (`false` when no key could delete it). |
-| GET / PUT | `/api/v1/sharing/network-authorization` | Inspect node-local authorization/cleanup facts or seal a verified user-owned Tailscale API key; never returns the key. GET also returns the key's `tailnet` and, every 30 s, whether each recent device share was `accepted` and `accepted_by` which login (`shares`, `observed_at_ms`, `observation_error`). |
+| GET / PUT | `/api/v1/sharing/network-authorization` | Inspect the Tailscale account link and its cleanup facts, or seal a verified user-owned Tailscale API key; never returns the key. In a cluster every member gives the same answer (`scope: "cluster"`), asked of the server that keeps the key (`holder_node_id`, `holder_reachable`, `holder_in_cluster`); `stranded` lists records Cinema cannot finish, each with a `reason`. GET also returns the key's `tailnet` and, every 30 s, whether each recent device share was `accepted` and `accepted_by` which login (`shares`, `observed_at_ms`, `observation_error`). |
+| DELETE | `/api/v1/sharing/network-authorization/stranded/{invitation}` | Admin. Discard Cinema's record of a share it cannot finish (`reason` `other_account`, `unknown_outcome` or `unreadable`); nothing is changed at Tailscale. `404 sharing_not_found`; `409 sharing_network_not_stranded` when Cinema can act on the record again; `503 sharing_network_holder_unreachable` when the server that keeps the key does not answer. |
+| GET | `/api/v1/sharing/nodes` | Admin. One row per cluster member, this server first: `node_id`, `name`, `is_self`, `reachable`, `holds_key`, `setup_state`, `tailscale_online` and its own Tailscale device (`tailscale`), each asked over the signed internal route. A standalone server returns its own row. |
 | POST | `/api/v1/sharing/connection` | Inspect a combined invitation, return bounded Tailscale consent links, or probe pinned reachability with `probe: true`; never accepts provider permissions on behalf of the recipient. |
 | POST | `/api/v1/sharing/invitations` | Issue one expiring Cinema invitation including single-use Tailscale device shares for selected local movie/show libraries. `include_network: false` explicitly issues the legacy format for an existing private connection. |
 | GET | `/api/v1/sharing/invitations` | List this Source's open, unexpired invitations that nobody has used yet: `id`, `library_ids`, `created_at_ms`, `expires_at_ms`. Never returns the secret. |

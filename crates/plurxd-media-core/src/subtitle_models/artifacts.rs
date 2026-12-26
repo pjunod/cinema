@@ -4,7 +4,14 @@ use plurx_core::fs_secure::FileIdentity;
 use std::path::Path;
 use tokio_util::sync::CancellationToken;
 
-pub use plurxd_media::subtitle_models::{identity_key, CatalogModel, Engine, ManagedModel};
+pub use plurxd_media::subtitle_models::{
+    identity_key, CatalogModel, Engine, Engines, ManagedModel, RecognizerDevice,
+    GPU_CHILD_DIRECTORY, RECOGNIZER_CAPTION_BYTES,
+};
+#[cfg(test)]
+pub(crate) use plurxd_media::subtitle_models::{
+    SHADER_CACHE_MAX_SIZE, SHADER_CACHE_VARIABLES, VULKAN_ENVIRONMENT,
+};
 
 #[cfg(unix)]
 mod local {
@@ -222,7 +229,13 @@ mod local {
         }
     }
 
-    fn engine_dependencies(facts: &Value, platform: &str) -> Result<(), String> {
+    fn engine_dependencies(
+        facts: &Value,
+        platform: &str,
+        // The libraries a GPU engine adds. `None` is a CPU engine, whose
+        // packages are held to the rules they were built under and no more.
+        gpu: Option<&[&str]>,
+    ) -> Result<(), String> {
         let dependencies = facts["runtime_dependencies"]
             .as_array()
             .filter(|items| !items.is_empty() && items.len() <= 16)
@@ -252,7 +265,7 @@ mod local {
                     || dependency.trim().starts_with("/System/Library/")
             } else {
                 let name = dependency.split_whitespace().next().unwrap_or("");
-                [
+                let known = [
                     "linux-vdso.so.1",
                     "libstdc++.so.6",
                     "libm.so.6",
@@ -260,14 +273,179 @@ mod local {
                     "libc.so.6",
                 ]
                 .contains(&name)
+                    || gpu.is_some_and(|libraries| libraries.contains(&name))
                     || name.starts_with("/lib/ld-linux-")
-                    || name.starts_with("/lib64/ld-linux-")
+                    || name.starts_with("/lib64/ld-linux-");
+                // The file the loader resolved, not only its name: the vdso
+                // alone is no file.
+                let resolved = dependency
+                    .rsplit("=>")
+                    .next()
+                    .and_then(|path| path.split_whitespace().next())
+                    .unwrap_or("");
+                known
+                    && (gpu.is_none()
+                        || name == "linux-vdso.so.1"
+                        || (["/lib/", "/lib64/", "/usr/lib/", "/usr/lib64/"]
+                            .iter()
+                            .any(|directory| resolved.starts_with(directory))
+                            && !Path::new(resolved)
+                                .components()
+                                .any(|part| part == std::path::Component::ParentDir)))
             };
             if !qualified {
                 return Err("packaged_engine_dependencies_unqualified".into());
             }
         }
         Ok(())
+    }
+
+    /// An executable that names its own library search path (`DT_RPATH`,
+    /// `DT_RUNPATH`) could load something the recorded dependencies never
+    /// showed. Both Linux targets are 64-bit little-endian ELF; anything that
+    /// is not ELF (the macOS engines) has no such entry to read here.
+    fn engine_search_path(binary: &File) -> Result<(), String> {
+        use std::os::unix::fs::FileExt;
+        const INVALID: &str = "packaged_engine_elf_invalid";
+        let mut magic = [0_u8; 4];
+        if binary.read_exact_at(&mut magic, 0).is_err() || &magic != b"\x7fELF" {
+            return Ok(());
+        }
+        let read = |buffer: &mut [u8], offset: u64| {
+            binary
+                .read_exact_at(buffer, offset)
+                .map_err(|_| INVALID.to_owned())
+        };
+        let word = |bytes: &[u8]| {
+            u64::from_le_bytes(
+                bytes[..8]
+                    .try_into()
+                    .expect("eight bytes of a fixed record"),
+            )
+        };
+        let mut header = [0_u8; 64];
+        read(&mut header, 0)?;
+        let table = word(&header[32..]);
+        let size = u16::from_le_bytes([header[54], header[55]]);
+        let count = u16::from_le_bytes([header[56], header[57]]);
+        if header[4..6] != [2, 1] || size != 56 || count > 128 {
+            return Err(INVALID.into());
+        }
+        for index in 0..u64::from(count) {
+            let mut segment = [0_u8; 56];
+            read(&mut segment, table.checked_add(index * 56).ok_or(INVALID)?)?;
+            // PT_DYNAMIC
+            if segment[..4] != 2_u32.to_le_bytes() {
+                continue;
+            }
+            let length = word(&segment[32..]);
+            if length > 64 * 1024 {
+                return Err(INVALID.into());
+            }
+            let mut entries = vec![0_u8; length as usize];
+            read(&mut entries, word(&segment[8..]))?;
+            for entry in entries.chunks_exact(16) {
+                match word(entry) {
+                    0 => break,
+                    // DT_RPATH, DT_RUNPATH
+                    15 | 29 => return Err("packaged_engine_library_search_path".into()),
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The primary executable of a package is the portable CPU build at its
+    /// exact pinned recipe. GPU builds are variants beside it.
+    fn engine_primary(manifest: &Value, pin: &Value) -> Result<(), String> {
+        if pin.get("build_options").is_none()
+            || manifest.get("build_options") != pin.get("build_options")
+            || manifest.get("gpu_backend").is_some()
+        {
+            return Err("packaged_engine_unqualified".into());
+        }
+        Ok(())
+    }
+
+    /// The package's GPU executable for this platform, checked against its
+    /// pin: the facts, the file name and the device its proof must show.
+    fn engine_gpu_variant<'a>(
+        manifest: &'a Value,
+        pin: &Value,
+        platform: &str,
+        avx2: bool,
+    ) -> Result<Option<(&'a Value, String, RecognizerDevice)>, String> {
+        let Some(variants) = manifest.get("gpu_variants") else {
+            return Ok(None);
+        };
+        let variants = variants
+            .as_object()
+            .filter(|items| items.len() <= 1)
+            .ok_or("packaged_engine_variants_invalid")?;
+        let Some((name, fact)) = variants.iter().next() else {
+            return Ok(None);
+        };
+        let expected = pin["gpu_variants"]
+            .get(name)
+            .and_then(Value::as_object)
+            .ok_or("packaged_engine_variants_unqualified")?;
+        let target = match platform {
+            "linux-amd64" => "linux-x86_64",
+            other => other,
+        };
+        if expected.get("platform").and_then(Value::as_str) != Some(target) {
+            return Err("packaged_engine_variants_unqualified".into());
+        }
+        if fact
+            .as_object()
+            .is_none_or(|fields| fields.len() != expected.len() + 3)
+        {
+            return Err("packaged_engine_variants_invalid".into());
+        }
+        if expected
+            .iter()
+            .any(|(key, value)| fact.get(key) != Some(value))
+        {
+            return Err("packaged_engine_variants_unqualified".into());
+        }
+        let device = match expected.get("gpu_backend").and_then(Value::as_str) {
+            Some("metal") => RecognizerDevice::Metal,
+            Some("vulkan") => RecognizerDevice::Vulkan,
+            _ => return Err("packaged_engine_pin_invalid".into()),
+        };
+        // The name is joined to the package directory: one plain member.
+        let filename = expected
+            .get("filename")
+            .and_then(Value::as_str)
+            .filter(|name| {
+                name.starts_with("whisper-cli-")
+                    && name
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            })
+            .ok_or("packaged_engine_pin_invalid")?;
+        if !fact["binary_sha256"].as_str().is_some_and(valid_digest)
+            || !fact["binary_bytes"]
+                .as_u64()
+                .is_some_and(|bytes| bytes > 0 && bytes <= MAX_ENGINE_BYTES)
+        {
+            return Err("packaged_engine_variants_invalid".into());
+        }
+        let system_libraries = expected
+            .get("system_libraries")
+            .and_then(Value::as_array)
+            .ok_or("packaged_engine_pin_invalid")?
+            .iter()
+            .map(|library| library.as_str().ok_or("packaged_engine_pin_invalid"))
+            .collect::<Result<Vec<_>, _>>()?;
+        engine_dependencies(fact, platform, Some(&system_libraries))?;
+        // A variant whose CPU code needs the AVX2 set is no engine for a
+        // processor without it.
+        if expected.contains_key("required_features") && !avx2 {
+            return Err("packaged_engine_variant_needs_cpu_features".into());
+        }
+        Ok(Some((fact, filename.to_owned(), device)))
     }
 
     fn engine_cpu_variant<'a>(
@@ -317,15 +495,43 @@ mod local {
         {
             return Err("packaged_engine_variants_invalid".into());
         }
-        engine_dependencies(fact, platform)?;
+        engine_dependencies(fact, platform, None)?;
         Ok((linux_x86_64 && avx2).then_some(fact))
     }
 
-    pub(super) async fn inspect_engine_at(path: PathBuf) -> Result<Engine, String> {
-        inspect_engine_at_with_cpu(path, supports_avx2_engine()).await
+    /// Verify one executable's bytes against its manifest facts and hold it.
+    fn hold_executable(facts: &Value, path: &Path) -> Result<(File, FileIdentity, String), String> {
+        let sha = facts["binary_sha256"]
+            .as_str()
+            .filter(|value| valid_digest(value))
+            .ok_or("packaged_engine_manifest_invalid")?
+            .to_owned();
+        let size = facts["binary_bytes"]
+            .as_u64()
+            .filter(|size| *size > 0 && *size <= MAX_ENGINE_BYTES)
+            .ok_or("packaged_engine_manifest_invalid")?;
+        let mut handle =
+            open_read_nofollow_blocking(path).map_err(|_| "packaged_engine_unavailable")?;
+        use std::os::unix::fs::PermissionsExt;
+        if handle
+            .metadata()
+            .map_err(|_| "packaged_engine_unavailable")?
+            .permissions()
+            .mode()
+            & 0o111
+            == 0
+        {
+            return Err("packaged_engine_not_executable".into());
+        }
+        let identity = hash_held(&mut handle, &sha, size).map_err(|_| "packaged_engine_changed")?;
+        Ok((handle, identity, sha))
     }
 
-    async fn inspect_engine_at_with_cpu(path: PathBuf, avx2: bool) -> Result<Engine, String> {
+    pub(super) async fn inspect_engines_at(path: PathBuf) -> Result<Engines, String> {
+        inspect_engines_at_with_cpu(path, supports_avx2_engine()).await
+    }
+
+    async fn inspect_engines_at_with_cpu(path: PathBuf, avx2: bool) -> Result<Engines, String> {
         crate::subtitle_models::admitted_work::spawn_blocking(move || {
             if !path.is_absolute() {
                 return Err("packaged_engine_path_not_absolute".into());
@@ -365,7 +571,6 @@ mod local {
                 "adapter_contract",
                 "source_commit",
                 "source_archive_sha256",
-                "build_options",
             ] {
                 if manifest.get(key) != pin.get(key) {
                     return Err("packaged_engine_unqualified".into());
@@ -389,6 +594,7 @@ mod local {
                 .as_str()
                 .ok_or("packaged_engine_platform_mismatch")?
                 .to_owned();
+            engine_primary(&manifest, &pin)?;
             let companions = manifest["companions"]
                 .as_object()
                 .filter(|items| items.len() == COMPANIONS.len())
@@ -411,58 +617,64 @@ mod local {
                     fixture = Some((file, identity, sha.to_owned()));
                 }
             }
-            engine_dependencies(&manifest, &platform)?;
+            engine_dependencies(&manifest, &platform, None)?;
             let variant = engine_cpu_variant(&manifest, &pin, &platform, avx2)?;
             let (facts, path) = match variant {
                 Some(facts) => (facts, parent.join("whisper-cli-avx2")),
-                None => (&manifest, path),
+                None => (&manifest, path.clone()),
             };
-            let sha = facts["binary_sha256"]
+            let adapter_contract = pin["adapter_contract"]
                 .as_str()
-                .filter(|value| valid_digest(value))
-                .ok_or("packaged_engine_manifest_invalid")?
+                .ok_or("packaged_engine_pin_invalid")?
                 .to_owned();
-            let size = facts["binary_bytes"]
-                .as_u64()
-                .filter(|size| *size > 0 && *size <= MAX_ENGINE_BYTES)
-                .ok_or("packaged_engine_manifest_invalid")?;
-            let mut handle =
-                open_read_nofollow_blocking(&path).map_err(|_| "packaged_engine_unavailable")?;
-            use std::os::unix::fs::PermissionsExt;
-            if handle
-                .metadata()
-                .map_err(|_| "packaged_engine_unavailable")?
-                .permissions()
-                .mode()
-                & 0o111
-                == 0
-            {
-                return Err("packaged_engine_not_executable".into());
-            }
-            let identity =
-                hash_held(&mut handle, &sha, size).map_err(|_| "packaged_engine_changed")?;
-            let (self_test_handle, self_test_identity, self_test_sha256) =
+            let (fixture, fixture_identity, fixture_sha) =
                 fixture.ok_or("packaged_engine_companion_missing")?;
-            Ok(Engine {
-                handle,
-                path,
-                binary_sha256: sha,
-                adapter_contract: pin["adapter_contract"]
-                    .as_str()
-                    .ok_or("packaged_engine_pin_invalid")?
-                    .into(),
-                platform,
-                identity,
-                self_test_handle,
-                self_test_identity,
-                self_test_sha256,
+            let engine = |facts: &Value, path: PathBuf, device| -> Result<Engine, String> {
+                let (handle, identity, binary_sha256) = hold_executable(facts, &path)?;
+                if device != RecognizerDevice::Cpu {
+                    engine_search_path(&handle)?;
+                }
+                Ok(Engine {
+                    device,
+                    handle,
+                    path,
+                    binary_sha256,
+                    adapter_contract: adapter_contract.clone(),
+                    platform: platform.clone(),
+                    identity,
+                    self_test_handle: fixture
+                        .try_clone()
+                        .map_err(|_| "packaged_engine_companion_missing")?,
+                    self_test_identity: fixture_identity,
+                    self_test_sha256: fixture_sha.clone(),
+                })
+            };
+            // The CPU engine first: it alone decides whether the package is
+            // usable. Whatever is wrong with a GPU engine leaves this node
+            // without one, and says why.
+            let cpu = engine(facts, path, RecognizerDevice::Cpu)?;
+            let (accelerated, accelerated_unavailable) =
+                match engine_gpu_variant(&manifest, &pin, &platform, avx2).and_then(|variant| {
+                    variant
+                        .map(|(facts, filename, device)| {
+                            engine(facts, parent.join(filename), device)
+                        })
+                        .transpose()
+                }) {
+                    Ok(accelerated) => (accelerated, None),
+                    Err(reason) => (None, Some(reason)),
+                };
+            Ok(Engines {
+                cpu,
+                accelerated,
+                accelerated_unavailable,
             })
         })
         .await
         .map_err(|_| "engine_verification_task_failed")?
     }
 
-    pub(crate) async fn inspect_engine() -> Result<Engine, String> {
+    pub(crate) async fn inspect_engines() -> Result<Engines, String> {
         let path = match std::env::var_os("PLURX_SUBTITLE_ENGINE") {
             Some(value) => PathBuf::from(value),
             None => std::env::current_exe()
@@ -471,7 +683,29 @@ mod local {
                 .ok_or("packaged_engine_location_unavailable")?
                 .join("subtitle-engine/whisper-cli"),
         };
-        inspect_engine_at(path).await
+        let engines = inspect_engines_at(path).await?;
+        #[cfg(target_os = "linux")]
+        let engines =
+            confinable_engines(engines, plurx_core::process::write_confinement_available());
+        Ok(engines)
+    }
+
+    /// A Vulkan child runs only with its writes confined. A node whose kernel
+    /// cannot do that has no GPU engine, and readiness says so.
+    #[cfg(any(target_os = "linux", test))]
+    fn confinable_engines(mut engines: Engines, confinement: std::io::Result<()>) -> Engines {
+        let vulkan = engines
+            .accelerated
+            .as_ref()
+            .is_some_and(|engine| engine.device == RecognizerDevice::Vulkan);
+        if vulkan {
+            if let Err(error) = confinement {
+                tracing::debug!(%error, "not using the packaged GPU speech engine");
+                engines.accelerated = None;
+                engines.accelerated_unavailable = Some("gpu_write_confinement_unavailable".into());
+            }
+        }
+        engines
     }
 
     #[cfg(test)]
@@ -1103,6 +1337,76 @@ mod local {
                 sha256: format!("{:x}", Sha256::digest(bytes)), url: format!("https://huggingface.co/ggerganov/whisper.cpp/resolve/{REVISION}/ggml-base.en.bin"), source: "test".into(), license: "MIT".into() }
         }
 
+        async fn inspect_engine_at(path: PathBuf) -> Result<Engine, String> {
+            let engines = inspect_engines_at(path).await?;
+            Ok(engines.accelerated.unwrap_or(engines.cpu))
+        }
+
+        fn packaged(accelerated: RecognizerDevice) -> Engines {
+            let engine = |device| {
+                let file = std::fs::File::open(std::env::current_exe().expect("test binary"))
+                    .expect("open");
+                let identity = plurx_core::fs_secure::local_file_identity(&file).expect("identity");
+                Engine {
+                    device,
+                    handle: file.try_clone().expect("handle"),
+                    path: PathBuf::from("engine"),
+                    binary_sha256: String::new(),
+                    adapter_contract: String::new(),
+                    platform: String::new(),
+                    identity,
+                    self_test_handle: file,
+                    self_test_identity: identity,
+                    self_test_sha256: String::new(),
+                }
+            };
+            Engines {
+                cpu: engine(RecognizerDevice::Cpu),
+                accelerated: Some(engine(accelerated)),
+                accelerated_unavailable: None,
+            }
+        }
+
+        fn no_confinement() -> std::io::Result<()> {
+            Err(std::io::ErrorKind::Unsupported.into())
+        }
+
+        #[test]
+        fn a_vulkan_engine_is_dropped_where_its_writes_cannot_be_confined() {
+            let engines = confinable_engines(packaged(RecognizerDevice::Vulkan), no_confinement());
+            assert!(engines.accelerated.is_none());
+            assert_eq!(
+                engines.accelerated_unavailable.as_deref(),
+                Some("gpu_write_confinement_unavailable")
+            );
+            assert_eq!(engines.cpu.device, RecognizerDevice::Cpu);
+        }
+
+        #[test]
+        fn a_vulkan_engine_stays_where_its_writes_can_be_confined() {
+            let engines = confinable_engines(packaged(RecognizerDevice::Vulkan), Ok(()));
+            assert_eq!(
+                engines.accelerated.map(|engine| engine.device),
+                Some(RecognizerDevice::Vulkan)
+            );
+            assert_eq!(engines.accelerated_unavailable, None);
+        }
+
+        #[test]
+        fn another_engine_does_not_depend_on_write_confinement() {
+            let engines = confinable_engines(packaged(RecognizerDevice::Metal), no_confinement());
+            assert_eq!(
+                engines.accelerated.map(|engine| engine.device),
+                Some(RecognizerDevice::Metal)
+            );
+            assert_eq!(engines.accelerated_unavailable, None);
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        async fn inspect_engine_at_with_cpu(path: PathBuf, avx2: bool) -> Result<Engine, String> {
+            Ok(inspect_engines_at_with_cpu(path, avx2).await?.cpu)
+        }
+
         fn engine_companions(root: &Path, manifest: &mut Value) {
             manifest["companions"] = serde_json::json!({});
             for (name, size, sha) in COMPANIONS {
@@ -1322,8 +1626,186 @@ mod local {
             let mut fact = pin["cpu_variants"]["x86_64-avx2"].clone();
             fact["binary_bytes"] = bytes.len().into();
             fact["binary_sha256"] = format!("{:x}", Sha256::digest(bytes)).into();
-            fact["runtime_dependencies"] = serde_json::json!(["libc.so.6"]);
+            fact["runtime_dependencies"] = serde_json::json!(["libc.so.6 => /lib/libc.so.6"]);
             fact
+        }
+
+        #[test]
+        fn only_a_gpu_engines_dependencies_must_resolve_inside_system_libraries() {
+            let facts =
+                |dependency: &str| serde_json::json!({ "runtime_dependencies": [dependency] });
+            let check = |dependency: &str| {
+                engine_dependencies(
+                    &facts(dependency),
+                    "linux-x86_64",
+                    Some(&["libvulkan.so.1"]),
+                )
+            };
+            // A CPU package built before the GPU rule still loads.
+            for dependency in ["libc.so.6", "libc.so.6 => /opt/other/libc.so.6"] {
+                assert_eq!(
+                    engine_dependencies(&facts(dependency), "linux-x86_64", None),
+                    Ok(()),
+                    "{dependency}"
+                );
+            }
+            for accepted in [
+                "linux-vdso.so.1",
+                "libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6",
+                "libvulkan.so.1 => /usr/lib64/libvulkan.so.1",
+                "/lib64/ld-linux-x86-64.so.2",
+            ] {
+                assert_eq!(check(accepted), Ok(()), "{accepted}");
+            }
+            for refused in [
+                "libc.so.6",
+                "libc.so.6 => /opt/other/libc.so.6",
+                "libvulkan.so.1 => /usr/local/lib/libvulkan.so.1",
+                "libvulkan.so.1 => /usr/lib/../../home/x/libvulkan.so.1",
+                "/lib64/ld-linux-x86-64.so.2 => /opt/loader",
+            ] {
+                assert!(check(refused).is_err(), "{refused}");
+            }
+        }
+
+        #[test]
+        fn an_engine_with_its_own_library_search_path_is_refused() {
+            // A header, one PT_DYNAMIC segment and its two entries.
+            let elf = |tag: u64| {
+                let mut bytes = vec![0_u8; 152];
+                bytes[..6].copy_from_slice(b"\x7fELF\x02\x01");
+                bytes[32..40].copy_from_slice(&64_u64.to_le_bytes());
+                bytes[54..56].copy_from_slice(&56_u16.to_le_bytes());
+                bytes[56..58].copy_from_slice(&1_u16.to_le_bytes());
+                bytes[64..68].copy_from_slice(&2_u32.to_le_bytes());
+                bytes[72..80].copy_from_slice(&120_u64.to_le_bytes());
+                bytes[96..104].copy_from_slice(&32_u64.to_le_bytes());
+                bytes[120..128].copy_from_slice(&tag.to_le_bytes());
+                bytes
+            };
+            let root = tempfile::tempdir().expect("root");
+            let check = |bytes: &[u8]| {
+                let path = root.path().join("engine");
+                std::fs::write(&path, bytes).expect("engine");
+                engine_search_path(&File::open(&path).expect("held engine"))
+            };
+            assert_eq!(check(&elf(1)), Ok(()));
+            assert_eq!(check(b"not an ELF file"), Ok(()));
+            for tag in [15, 29] {
+                assert_eq!(
+                    check(&elf(tag)).err().as_deref(),
+                    Some("packaged_engine_library_search_path")
+                );
+            }
+            assert_eq!(
+                check(&elf(1)[..100]).err().as_deref(),
+                Some("packaged_engine_elf_invalid")
+            );
+        }
+
+        #[test]
+        fn the_primary_engine_is_the_portable_recipe_on_every_platform() {
+            let pin: Value = serde_json::from_str(PIN).expect("pin");
+            let primary = serde_json::json!({"build_options": pin["build_options"]});
+            assert_eq!(engine_primary(&primary, &pin), Ok(()));
+            for backend in [serde_json::json!("metal"), Value::Null] {
+                let mut claimed = primary.clone();
+                claimed["gpu_backend"] = backend;
+                assert!(engine_primary(&claimed, &pin).is_err());
+            }
+            let mut extra = primary.clone();
+            extra["build_options"]["UNKNOWN"] = "ON".into();
+            assert!(engine_primary(&extra, &pin).is_err());
+            let mut metal = primary.clone();
+            metal["build_options"] = pin["gpu_variants"]["arm64-metal"]["build_options"].clone();
+            assert!(engine_primary(&metal, &pin).is_err());
+        }
+
+        fn gpu_fact(pin: &Value, name: &str, bytes: &[u8]) -> Value {
+            let mut fact = pin["gpu_variants"][name].clone();
+            fact["binary_bytes"] = bytes.len().into();
+            fact["binary_sha256"] = format!("{:x}", Sha256::digest(bytes)).into();
+            fact["runtime_dependencies"] =
+                serde_json::json!(["/System/Library/Frameworks/Metal.framework/Metal"]);
+            fact
+        }
+
+        #[test]
+        fn a_gpu_variant_is_accepted_only_at_its_pin_and_on_its_platform() {
+            let pin: Value = serde_json::from_str(PIN).expect("pin");
+            let metal = &pin["gpu_variants"]["arm64-metal"];
+            assert_eq!(metal["build_options"]["GGML_METAL"], "ON");
+            assert_eq!(metal["build_options"]["GGML_METAL_EMBED_LIBRARY"], "ON");
+            let manifest = serde_json::json!({
+                "gpu_variants": {"arm64-metal": gpu_fact(&pin, "arm64-metal", b"metal")}
+            });
+            let (_, filename, device) = engine_gpu_variant(&manifest, &pin, "macos-arm64", true)
+                .expect("pinned variant")
+                .expect("present");
+            assert_eq!(filename, "whisper-cli-metal");
+            assert_eq!(device, RecognizerDevice::Metal);
+            for platform in ["linux-x86_64", "linux-aarch64", "macos-universal"] {
+                assert!(engine_gpu_variant(&manifest, &pin, platform, true).is_err());
+            }
+            assert!(
+                engine_gpu_variant(&serde_json::json!({}), &pin, "macos-arm64", true)
+                    .expect("CPU-only package")
+                    .is_none()
+            );
+            for (key, value) in [
+                ("filename", serde_json::json!("../external")),
+                ("gpu_backend", serde_json::json!("vulkan")),
+                ("build_options", serde_json::json!({"GGML_NATIVE":"ON"})),
+                ("binary_sha256", serde_json::json!("not-a-digest")),
+                ("binary_bytes", serde_json::json!(0)),
+                (
+                    "runtime_dependencies",
+                    serde_json::json!(["libvulkan.so.1"]),
+                ),
+                ("unknown", serde_json::json!(true)),
+            ] {
+                let mut changed = manifest.clone();
+                changed["gpu_variants"]["arm64-metal"][key] = value;
+                assert!(
+                    engine_gpu_variant(&changed, &pin, "macos-arm64", true).is_err(),
+                    "{key}"
+                );
+            }
+            let mut vulkan = gpu_fact(&pin, "x86_64-vulkan", b"vulkan");
+            vulkan["runtime_dependencies"] = serde_json::json!([
+                "libvulkan.so.1 => /lib/x86_64-linux-gnu/libvulkan.so.1",
+                "libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6"
+            ]);
+            let vulkan = serde_json::json!({"gpu_variants": {"x86_64-vulkan": vulkan}});
+            for platform in ["linux-x86_64", "linux-amd64"] {
+                let (_, filename, device) = engine_gpu_variant(&vulkan, &pin, platform, true)
+                    .expect("pinned variant")
+                    .expect("present");
+                assert_eq!(filename, "whisper-cli-vulkan");
+                assert_eq!(device, RecognizerDevice::Vulkan);
+            }
+            assert!(engine_gpu_variant(&vulkan, &pin, "linux-aarch64", true).is_err());
+            // Its CPU code is the AVX2 build's: a processor without those
+            // features has no GPU engine here. The Metal build needs none.
+            assert_eq!(
+                engine_gpu_variant(&vulkan, &pin, "linux-x86_64", false)
+                    .err()
+                    .as_deref(),
+                Some("packaged_engine_variant_needs_cpu_features")
+            );
+            assert!(engine_gpu_variant(&manifest, &pin, "macos-arm64", false).is_ok());
+            let avx2 = &pin["cpu_variants"]["x86_64-avx2"];
+            let mut expected = avx2["build_options"].clone();
+            expected["GGML_VULKAN"] = "ON".into();
+            let recipe = &pin["gpu_variants"]["x86_64-vulkan"];
+            assert_eq!(recipe["build_options"], expected);
+            assert_eq!(recipe["required_features"], avx2["required_features"]);
+            // The loader is the variant's one extra library, never the CPU's.
+            let loader = serde_json::json!({"runtime_dependencies": ["libvulkan.so.1"]});
+            assert!(engine_dependencies(&loader, "linux-x86_64", None).is_err());
+            let mut unknown = manifest.clone();
+            unknown["gpu_variants"]["other"] = serde_json::json!({});
+            assert!(engine_gpu_variant(&unknown, &pin, "macos-arm64", true).is_err());
         }
 
         #[test]
@@ -1480,6 +1962,56 @@ mod local {
             );
         }
 
+        /// The CPU engine is the package: a GPU variant that is missing,
+        /// altered or unqualified costs the node only its GPU engine.
+        #[tokio::test]
+        async fn a_broken_gpu_variant_never_takes_the_cpu_engine_with_it() {
+            use std::os::unix::fs::PermissionsExt;
+            let (platform, name) = match (std::env::consts::OS, std::env::consts::ARCH) {
+                ("macos", "aarch64") => ("macos-arm64", "arm64-metal"),
+                ("linux", "x86_64") => ("linux-x86_64", "x86_64-vulkan"),
+                _ => return,
+            };
+            let temporary_root = tempfile::tempdir().expect("root");
+            let root = temporary_root.path().canonicalize().expect("canonical");
+            let path = root.join("whisper-cli");
+            let bytes = b"synthetic executable bytes";
+            std::fs::write(&path, bytes).expect("engine");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+                .expect("executable");
+            let pin: Value = serde_json::from_str(PIN).expect("pin");
+            let mut manifest = pin.clone();
+            let object = manifest.as_object_mut().expect("object");
+            object.remove("cpu_variants");
+            object.remove("gpu_variants");
+            manifest["binary_bytes"] = bytes.len().into();
+            manifest["binary_sha256"] = format!("{:x}", Sha256::digest(bytes)).into();
+            manifest["platform"] = platform.into();
+            engine_companions(&root, &mut manifest);
+            let mut described = gpu_fact(&pin, name, b"gpu engine");
+            if platform == "linux-x86_64" {
+                described["runtime_dependencies"] =
+                    serde_json::json!(["libvulkan.so.1 => /lib/libvulkan.so.1"]);
+            }
+            // The executable it describes is not in the package.
+            for variant in [described, serde_json::json!({"filename": "../external"})] {
+                manifest["gpu_variants"] = serde_json::json!({ name: variant });
+                std::fs::write(
+                    root.join("subtitle-engine.json"),
+                    serde_json::to_vec(&manifest).expect("JSON"),
+                )
+                .expect("manifest");
+                let engines = inspect_engines_at_with_cpu(path.clone(), true)
+                    .await
+                    .expect("the CPU engine stays usable");
+                assert_eq!(engines.cpu.device, RecognizerDevice::Cpu);
+                assert!(engines.accelerated.is_none());
+                assert!(engines
+                    .accelerated_unavailable
+                    .is_some_and(|reason| reason.starts_with("packaged_engine_")));
+            }
+        }
+
         #[tokio::test]
         async fn engine_manifest_digest_options_and_symlink_are_enforced() {
             use std::os::unix::fs::PermissionsExt;
@@ -1504,6 +2036,10 @@ mod local {
                 _ => panic!("test requires qualified host"),
             }
             .into();
+            manifest
+                .as_object_mut()
+                .expect("object")
+                .remove("gpu_variants");
             engine_companions(&root, &mut manifest);
             let manifest_path = root.join("subtitle-engine.json");
             std::fs::write(&manifest_path, serde_json::to_vec(&manifest).expect("JSON"))
@@ -1896,12 +2432,12 @@ mod local {
 }
 
 #[cfg(unix)]
-pub(crate) use local::{inspect_engine, install_model, model_identity, open_model_cancellable};
+pub(crate) use local::{inspect_engines, install_model, model_identity, open_model_cancellable};
 
 #[cfg(all(unix, feature = "test-support"))]
 #[doc(hidden)]
 pub async fn inspect_engine_for_test() -> Result<Engine, String> {
-    inspect_engine().await
+    Ok(inspect_engines().await?.cpu)
 }
 
 #[cfg(all(unix, test))]
@@ -1910,7 +2446,7 @@ pub(super) use local::hash_held_lifetime_fixture;
 pub(crate) use local::open_model;
 
 #[cfg(not(unix))]
-pub(crate) async fn inspect_engine() -> Result<Engine, String> {
+pub(crate) async fn inspect_engines() -> Result<Engines, String> {
     Err("managed_engine_platform_unqualified".into())
 }
 #[cfg(all(not(unix), test))]

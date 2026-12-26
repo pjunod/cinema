@@ -13,6 +13,8 @@
   "state.complete": "Finished · everyone has watched the last episode",
   "state.ended": "This binge has ended",
   "state.declined": "{approver} declined this binge",
+  "state.declined_unnamed": "This binge was declined",
+  "state.declined_reason": "Reason: {reason}",
   "waiting.space": "Waiting for space",
   "waiting.floor": "Waiting for space on the server",
   "waiting.approval": "Waiting for approval",
