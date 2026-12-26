@@ -411,13 +411,17 @@ internal data class QualityOption(val quality: PlaybackQuality, val label: Strin
  * source — never an upscale, and never a rung the ladder dropped. An empty
  * ladder means an older server, so the stored enum is the fallback menu.
  */
-internal fun qualityOptions(ladder: List<Rung>): List<QualityOption> {
-    val head = listOf(
+internal fun qualityOptions(ladder: List<Rung>, originalRefused: Boolean = false): List<QualityOption> {
+    // A title whose own bytes the device refused does not offer them again:
+    // picking Original reopened the refused stream and failed a second time.
+    val head = listOfNotNull(
         QualityOption(PlaybackQuality.Auto, PlaybackQuality.Auto.label),
-        QualityOption(PlaybackQuality.Original, PlaybackQuality.Original.label),
+        QualityOption(PlaybackQuality.Original, PlaybackQuality.Original.label).takeUnless { originalRefused },
     )
     if (ladder.isEmpty()) {
-        return PlaybackQuality.entries.map { QualityOption(it, it.label) }
+        return PlaybackQuality.entries
+            .filterNot { originalRefused && it == PlaybackQuality.Original }
+            .map { QualityOption(it, it.label) }
     }
     val rungs = ladder
         .sortedByDescending { it.height }

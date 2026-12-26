@@ -3288,6 +3288,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-cluster/src/serving_fence.rs" = 8
 "crates/plurxd-http/src/admission/tests.rs" = 1
 "crates/plurxd-http/src/background_jobs/daemon_tests.rs" = 1
+"crates/plurxd-http/src/background_jobs/source_tests.rs" = 1
 "crates/plurxd-http/src/desktop_control.rs" = 2
 # Fix Match owns the scan and artwork leases through publication and release.
 "crates/plurxd-http/src/discovery.rs" = 3
@@ -5406,7 +5407,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # Cluster feature visibility (#2198): one 2 s deadline bounds the admin
 # fan-out to peers' local feature reports; a late peer is reported unreachable.
 "crates/plurxd-http/src/background_jobs/daemon_tests.rs" = 3
-"crates/plurxd-http/src/background_jobs/source_tests.rs" = 2
+"crates/plurxd-http/src/background_jobs/source_tests.rs" = 7
 "crates/plurxd-http/src/clock_offset.rs" = 21
 # +1: one 2 s `timeout` bounds the background sample of the feature toggles; no task, producer or owner is added.
 "crates/plurxd-http/src/cluster_feature_facts.rs" = 2

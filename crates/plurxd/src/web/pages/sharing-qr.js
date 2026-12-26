@@ -50,6 +50,7 @@ function sharingQRMatrix(text){
 function sharingQRCanvas(text){
   const qr=sharingQRMatrix(text),scale=Math.max(4,Math.floor(1024/(qr.size+8))),canvas=document.createElement("canvas");
   canvas.width=canvas.height=(qr.size+8)*scale;
+  canvas.style.width=(qr.size+8)*4+"px";
   const ctx=canvas.getContext("2d");if(!ctx)throw new Error("QR images are unavailable in this browser. Expand Invitation text to copy it.");
   ctx.fillStyle="#fff";ctx.fillRect(0,0,canvas.width,canvas.height);ctx.fillStyle="#000";
   for(let y=0;y<qr.size;y++)for(let x=0;x<qr.size;x++)if(qr.getModule(x,y))ctx.fillRect((x+4)*scale,(y+4)*scale,scale,scale);
@@ -57,14 +58,19 @@ function sharingQRCanvas(text){
 }
 function sharingQRImage(invitation){
   if(!invitation.qrImage&&!invitation.qrError){
-    try{invitation.qrImage=sharingQRCanvas(invitation.invitation).toDataURL("image/png");}
+    try{
+      const canvas=sharingQRCanvas(invitation.invitation);
+      // A dense code is shown at 4 CSS pixels a module. Any other width gives a 1x monitor uneven modules.
+      if(invitation.invitation.length>1300)invitation.qrWidth=canvas.style.width;
+      invitation.qrImage=canvas.toDataURL("image/png");
+    }
     catch(error){invitation.qrError=error.message;}
   }
   return invitation.qrImage;
 }
 function sharingQRResultHTML(s){
   const invitation=s.invitation,image=sharingQRImage(invitation);
-  return `<section id="sharing-invitation-result" class="sharing-invitation" tabindex="-1"><h4>Invitation created</h4><p role="status">Your invitation is ready.</p>${image?`<p>Send this QR code to the other owner. On their Cinema they open Settings → Sharing → Accept invitation and scan or upload it.</p><img class="sharing-qr-image${invitation.invitation.length>1300?" dense":""}" src="${image}" alt="Cinema sharing invitation QR code"><p>${sharingButton("Save QR code","sharingQRExport(false)",s.busy)} ${typeof navigator!=="undefined"&&navigator.share?sharingButton("Share QR code","sharingQRExport(true)",s.busy):""}</p>`:`<p role="status">${esc(invitation.qrError)}</p>`}<p>${image?"This QR code":"This text"} contains a secret invitation. Share it only with the intended Cinema owner. The secret is cleared here when you leave Sharing; saved copies remain on your device.</p><details id="sharing-invitation-details"${!image||s.invitationTextOpen?" open":""}><summary>Invitation text</summary><textarea id="sharing-invitation-text" aria-label="Invitation to copy" readonly autocomplete="off" spellcheck="false" onfocus="this.select()">${esc(invitation.invitation)}</textarea>${sharingButton("Copy invitation","sharingCopyInvitation()",s.busy)}</details><p role="status" aria-live="polite">${esc(s.invitationCopyNotice||"")}</p><div class="sx-panelfoot">${sharingButton("Done","sharingClearInvitation()",s.busy)}${sharingButton("Revoke invitation","sharingCancelInvitation()",s.busy,"danger sm")}</div></section>`;
+  return `<section id="sharing-invitation-result" class="sharing-invitation" tabindex="-1"><h4>Invitation created</h4><p role="status">Your invitation is ready.</p>${image?`<p>Send this QR code to the other owner. On their Cinema they open Settings → Sharing → Accept invitation and scan or upload it.</p><img class="sharing-qr-image"${invitation.qrWidth?` style="width:min(100%,${invitation.qrWidth})"`:""} src="${image}" alt="Cinema sharing invitation QR code"><p>${sharingButton("Save QR code","sharingQRExport(false)",s.busy)} ${typeof navigator!=="undefined"&&navigator.share?sharingButton("Share QR code","sharingQRExport(true)",s.busy):""}</p>`:`<p role="status">${esc(invitation.qrError)}</p>`}<p>${image?"This QR code":"This text"} contains a secret invitation. Share it only with the intended Cinema owner. The secret is cleared here when you leave Sharing; saved copies remain on your device.</p><details id="sharing-invitation-details"${!image||s.invitationTextOpen?" open":""}><summary>Invitation text</summary><textarea id="sharing-invitation-text" aria-label="Invitation to copy" readonly autocomplete="off" spellcheck="false" onfocus="this.select()">${esc(invitation.invitation)}</textarea>${sharingButton("Copy invitation","sharingCopyInvitation()",s.busy)}</details><p role="status" aria-live="polite">${esc(s.invitationCopyNotice||"")}</p><div class="sx-panelfoot">${sharingButton("Done","sharingClearInvitation()",s.busy)}${sharingButton("Revoke invitation","sharingCancelInvitation()",s.busy,"danger sm")}</div></section>`;
 }
 async function sharingQRExport(share){
   const s=SHARING_MANAGEMENT,invitation=s?.invitation;if(!invitation||s.busy||!sharingCurrent(s.capture))return;
