@@ -678,6 +678,7 @@ async fn seed_unprobed(store: &Arc<dyn Store>, name: &str) -> i64 {
 async fn audio_equivalence_jobs_page_claim_once_and_fence_publication() {
     for fixture in super::super::sqlite_fixtures() {
         equivalence_job_contract(&fixture.store, fixture.name).await;
+        equivalence_revision_contract(&fixture.store, fixture.name).await;
     }
     #[cfg(feature = "hiqlite-contract-tests")]
     {
@@ -686,7 +687,119 @@ async fn audio_equivalence_jobs_page_claim_once_and_fence_publication() {
         let cluster = ContractCluster::start().await;
         let store: Arc<dyn Store> = Arc::new(open_contract_hiqlite_store(&cluster).await);
         equivalence_job_contract(&store, "hiqlite-3-voter").await;
+        equivalence_revision_contract(&store, "hiqlite-3-voter").await;
     }
+}
+
+/// A revision 2 record is measured again only where revision 3 can judge
+/// otherwise, and then once.
+async fn equivalence_revision_contract(store: &Arc<dyn Store>, backend: &str) {
+    use plurx_core::scan::audio_equivalence::{job_key, AudioEquivalenceRecord, PROBE_FIELD};
+    let near = seed(store, "equivalence-near-miss").await;
+    let settled = seed(store, "equivalence-settled").await;
+    let request = |file: &MediaFile| EnqueueJob {
+        id: uuid::Uuid::new_v4().to_string(),
+        payload: JobPayload::AudioEquivalenceScan {
+            file_id: file.id,
+            source_size: file.size,
+            source_mtime: file.mtime,
+        },
+        dedupe_key: job_key(file.id, file.size, file.mtime),
+        priority: 0,
+        not_before_ms: 1000,
+        now_ms: 1000,
+        request: JobRequest {
+            scope: "audio-equivalence".into(),
+            request_id: "revision".into(),
+            request_digest: "b".repeat(64),
+            consumer_kind: "audio_equivalence_scan".into(),
+            consumer_ref: file.id.to_string(),
+            target_node_id: None,
+            deadline_ms: None,
+            retain_identity: false,
+        },
+    };
+    for (file, verdict) in [(&near, "different"), (&settled, "equivalent")] {
+        let mut record = serde_json::to_value(equivalence_record(2_000)).expect("record");
+        record["schema"] = 2.into();
+        record["algorithm"] = 2.into();
+        record["pairs"][0]["verdict"] = verdict.into();
+        store
+            .upsert_file(
+                file.item_id,
+                file.path.to_str().expect("path"),
+                file.size,
+                file.mtime,
+                &ProbeResult {
+                    audio_streams: two_soundtracks(),
+                    raw_json: Some(
+                        serde_json::json!({"streams": [], PROBE_FIELD: record}).to_string(),
+                    ),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("probe with a revision 2 record");
+    }
+    let selected = || async {
+        missing_ids(
+            &store
+                .files_missing_audio_equivalence(0, 100)
+                .await
+                .expect("page"),
+        )
+    };
+    let page = selected().await;
+    assert!(
+        page.contains(&near.id) && !page.contains(&settled.id),
+        "{backend}: {page:?}"
+    );
+    assert!(
+        !matches!(
+            store.enqueue_job(request(&settled)).await,
+            Ok(EnqueueOutcome::Accepted { .. })
+        ),
+        "{backend}: a settled record has no demand"
+    );
+    let job = request(&near);
+    assert!(matches!(
+        store.enqueue_job(job.clone()).await.expect("enqueue"),
+        EnqueueOutcome::Accepted { .. }
+    ));
+    let queued = store
+        .background_job(&job.id)
+        .await
+        .expect("lookup")
+        .expect("queued");
+    let ClaimOutcome::Claimed { job } = store
+        .claim_job(ClaimJob {
+            job_id: job.id.clone(),
+            expected_revision: queued.revision,
+            node_id: "equivalence-a".into(),
+            boot_id: uuid::Uuid::new_v4().to_string(),
+            claim_id: uuid::Uuid::new_v4().to_string(),
+            kind: JobKind::AudioEquivalenceScan,
+            payload_version: 1,
+            now_ms: 1000,
+            dispatched_at_ms: 1000,
+        })
+        .await
+        .expect("claim")
+    else {
+        panic!("{backend}: not claimed");
+    };
+    let measured = equivalence_record(24_500);
+    assert!(store
+        .publish_audio_equivalence_job(job.token.expect("token"), &measured, 1003)
+        .await
+        .expect("published"));
+    assert!(!selected().await.contains(&near.id), "{backend}: once");
+    let stored = store
+        .get_file_probe_json(near.id)
+        .await
+        .expect("read")
+        .and_then(|json| AudioEquivalenceRecord::from_probe_json(&json));
+    assert_eq!(stored, Some(measured), "{backend}");
 }
 
 async fn equivalence_job_contract(store: &Arc<dyn Store>, backend: &str) {

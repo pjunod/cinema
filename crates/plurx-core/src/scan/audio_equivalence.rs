@@ -50,11 +50,14 @@ const MIN_SCORE: f64 = 0.85;
 /// below this; a narration, a re-recorded line or a dub over the same
 /// effects does not.
 const MAX_RESIDUAL_DB: f64 = -12.0;
-/// A block that misses either limit is forgiven only when both tracks stay
-/// below this level in it (-36 dBFS, full scale 1.0). Speech, a narration or
-/// a commentary is well above; a faint bed that an object mix and its
-/// channel mix place differently is below.
-const QUIET_DB: f64 = -36.0;
+/// A block that misses either limit is forgiven only when the loudest
+/// [`QUIET_STRETCH_MS`] of either track in it stays below this level (dBFS,
+/// full scale 1.0). It is a peak rather than the block's mean, so that one
+/// spoken word is not averaged away. The blocks this was measured on, a
+/// faint bed that an object mix and its channel mix carry differently, peak
+/// at -36.5; quiet dialogue peaks around -30 and above.
+const QUIET_DB: f64 = -35.0;
+const QUIET_STRETCH_MS: usize = 200;
 /// At most one block in this many may be forgiven.
 const BLOCKS_PER_MISS: u32 = 50;
 /// With any block forgiven, the residual energy of all blocks together must
@@ -140,8 +143,8 @@ pub struct BlockMisses {
     pub missed: u32,
     /// Blocks with signal on either side, the missed ones included.
     pub blocks: u32,
-    /// Level of the louder track in the loudest missed block, in tenths of
-    /// a dBFS.
+    /// Level of the loudest 200 ms of either track in any missed block, in
+    /// tenths of a dBFS.
     pub loudest_decibel_tenths: i32,
     /// Residual energy of all blocks together, in tenths of a dB.
     pub pooled_residual_decibel_tenths: i32,
@@ -169,6 +172,14 @@ pub struct PairVerdict {
     /// Absent when no block missed a limit, and in records before revision 3.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub misses: Option<BlockMisses>,
+}
+
+impl PairVerdict {
+    /// Whether this revision could judge a revision 2 pair otherwise: it was
+    /// different, at one steady lag. [`needs_measure_sql`] selects the same.
+    pub fn near_miss(&self) -> bool {
+        self.verdict == Verdict::Different && self.lag_spread_us <= MAX_LAG_SPREAD_US
+    }
 }
 
 /// The stored record.
@@ -250,6 +261,35 @@ impl AudioEquivalenceRecord {
             schema: SCHEMA,
             algorithm: ALGORITHM,
             reason: bounded(reason.into()),
+        }
+    }
+
+    /// The pairs an earlier measurement of this probe already judged by
+    /// revision 2 rules. A pass over the source again keeps them where it
+    /// has nothing better: revision 3 answers every pair but a
+    /// [`PairVerdict::near_miss`] the same way.
+    pub fn revision_two_pairs(document: Option<&str>) -> Vec<PairVerdict> {
+        match document.and_then(Self::from_probe_json) {
+            Some(Self::Measured {
+                algorithm: 2,
+                pairs,
+                ..
+            }) => pairs,
+            _ => Vec::new(),
+        }
+    }
+
+    /// The record of a pass that gave up: what was known before, or that the
+    /// source could not be read.
+    pub fn given_up(
+        ffmpeg: impl Into<String>,
+        known: Vec<PairVerdict>,
+        reason: impl Into<String>,
+    ) -> Self {
+        if known.is_empty() {
+            Self::unreadable(reason)
+        } else {
+            Self::measured(ffmpeg, known)
         }
     }
 
@@ -480,7 +520,8 @@ pub struct WindowMeasure {
 pub struct BlockTally {
     pub active: u32,
     pub missed: u32,
-    /// Mean-square level of the louder track in the loudest missed block.
+    /// Mean square of the loudest [`QUIET_STRETCH_MS`] of either track in
+    /// any missed block.
     pub loudest_miss: f64,
     pub energy: f64,
     pub residual_energy: f64,
@@ -710,8 +751,7 @@ pub fn measure_window(a: &[f32], b: &[f32]) -> WindowMeasure {
         let start = at.min(x.len() - block);
         let (x, y) = (&x[start..start + block], &y[start..start + block]);
         let level = |v: &[f64]| v.iter().map(|s| s * s).sum::<f64>() / v.len() as f64;
-        let louder = level(x).max(level(y));
-        if louder < VOICED_POWER {
+        if level(x) < VOICED_POWER && level(y) < VOICED_POWER {
             continue;
         }
         let cross: f64 = x.iter().zip(y).map(|(x, y)| x * y).sum();
@@ -731,7 +771,15 @@ pub fn measure_window(a: &[f32], b: &[f32]) -> WindowMeasure {
         blocks = blocks.add(BlockTally {
             active: 1,
             missed: u32::from(missed),
-            loudest_miss: if missed { louder } else { 0.0 },
+            loudest_miss: if missed {
+                let stretch = QUIET_STRETCH_MS * SAMPLE_RATE as usize / 1000;
+                x.chunks_exact(stretch)
+                    .chain(y.chunks_exact(stretch))
+                    .map(level)
+                    .fold(0.0, f64::max)
+            } else {
+                0.0
+            },
             energy: energy_a,
             residual_energy: residual,
         });
@@ -1079,8 +1127,8 @@ mod tests {
     }
 
     /// The Wild Robot: a TrueHD track and its E-AC-3 that agree everywhere
-    /// but in two faint blocks of 164. The same two blocks at speech level,
-    /// or one more faint miss than the limit, are another programme.
+    /// but in two faint blocks of 164. The same blocks at speech level, one
+    /// word in them, or a longer passage make another programme.
     #[test]
     fn a_few_quiet_blocks_that_differ_do_not_make_another_programme() {
         let rate = SAMPLE_RATE as usize;
@@ -1088,43 +1136,102 @@ mod tests {
         let other = programme(WINDOW_SECONDS as usize, 31);
         let plain = measure_window(&film, &film);
         // `count` whole blocks of the window at `gain`, with other content.
-        let edited = |count: usize, gain: f32| {
+        let edit = |count: usize, gain: f32| {
             let (mut a, mut b) = (film.clone(), film.clone());
             for at in rate * 4..rate * (4 + BLOCK_SECONDS * count) {
                 a[at] = film[at] * gain;
                 b[at] = other[at] * gain;
             }
-            measure_window(&a, &b)
+            (a, b)
         };
-        let verdict = |window: WindowMeasure| {
+        let verdict = |(a, b): (Vec<f32>, Vec<f32>)| {
             let mut windows = [plain; WINDOWS];
-            windows[0] = window;
+            windows[0] = measure_window(&a, &b);
             let (a, b) = identities();
             judge(a, b, &windows)
         };
-        let faint = verdict(edited(2, 0.15));
+        let faint = verdict(edit(2, 0.13));
         let misses = faint.misses.expect("two misses");
         assert_eq!(misses.missed, 2, "{faint:?}");
         assert!(misses.blocks > 150, "{faint:?}");
-        assert!(misses.loudest_decibel_tenths > -450, "audible: {faint:?}");
         assert!(faint.min_score_milli < 850, "the worst block is still told");
         assert_eq!(faint.verdict, Verdict::Equivalent, "{faint:?}");
-        assert_eq!(verdict(edited(2, 1.0)).verdict, Verdict::Different);
-        assert_eq!(
-            verdict(edited(5, 0.15)).verdict,
-            Verdict::Different,
-            "a longer passage"
-        );
-        // A line spoken in one track over a silent stretch of the other.
-        let (mut a, mut b) = (film.clone(), film.clone());
-        a[rate * 4..rate * 6].fill(0.0);
-        b[rate * 4..rate * 6].copy_from_slice(&other[rate * 4..rate * 6]);
-        assert_eq!(verdict(measure_window(&a, &b)).verdict, Verdict::Different);
+        assert_eq!(verdict(edit(2, 1.0)).verdict, Verdict::Different);
+        let longer = verdict(edit(5, 0.13));
+        assert_eq!(longer.misses.expect("misses").missed, 5, "{longer:?}");
+        assert_eq!(longer.verdict, Verdict::Different);
+        // One half-second word at -30 dBFS in one track. Its block averages
+        // no more than -36, which is why the loudest stretch is what counts.
+        let (a, mut b) = edit(1, 0.0);
+        for (at, sample) in b[rate * 4..rate * 4 + rate / 2].iter_mut().enumerate() {
+            *sample = 0.0447 * ((at as f32) * 0.9).sin();
+        }
+        let word = verdict((a, b));
+        let misses = word.misses.expect("one miss");
+        assert_eq!(misses.missed, 1, "{word:?}");
+        assert!((-310..=-290).contains(&misses.loudest_decibel_tenths));
+        assert_eq!(word.verdict, Verdict::Different, "{word:?}");
         // A window that did not decode is never forgiven.
         assert_eq!(
-            verdict(measure_window(&film, &[])).verdict,
+            verdict((film.clone(), Vec::new())).verdict,
             Verdict::Different
         );
+    }
+
+    #[test]
+    fn missed_blocks_are_forgiven_up_to_each_limit_and_no_further() {
+        let power = |db: f64| 10f64.powf(db / 10.0);
+        let tally = |missed: u32, active: u32, loudest: f64, pooled: f64| BlockTally {
+            active,
+            missed,
+            loudest_miss: power(loudest),
+            energy: 1.0,
+            residual_energy: power(pooled),
+        };
+        assert!(tally(3, 150, -35.1, -20.1).forgivable());
+        assert!(!tally(4, 199, -35.1, -20.1).forgivable(), "too many");
+        assert!(!tally(1, 49, -35.1, -20.1).forgivable(), "too many of few");
+        assert!(!tally(3, 150, -34.9, -20.1).forgivable(), "too loud");
+        assert!(!tally(3, 150, -35.1, -19.9).forgivable(), "too much in all");
+    }
+
+    #[test]
+    fn a_pass_that_gives_up_keeps_what_revision_two_knew() {
+        let (a, b) = identities();
+        let window = WindowMeasure {
+            voiced: true,
+            lag_us: 5_000,
+            score: 0.99,
+            residual_db: -20.0,
+            blocks: BlockTally::EMPTY,
+        };
+        let known = vec![judge(a, b, &[window; WINDOWS])];
+        let mut record = AudioEquivalenceRecord::measured("ffmpeg 9.1", known.clone());
+        let document = |record: &AudioEquivalenceRecord| {
+            serde_json::json!({ PROBE_FIELD: record }).to_string()
+        };
+        assert!(
+            AudioEquivalenceRecord::revision_two_pairs(Some(&document(&record))).is_empty(),
+            "a current record is not measured again"
+        );
+        if let AudioEquivalenceRecord::Measured {
+            schema, algorithm, ..
+        } = &mut record
+        {
+            (*schema, *algorithm) = (2, 2);
+        }
+        let kept = AudioEquivalenceRecord::revision_two_pairs(Some(&document(&record)));
+        assert_eq!(kept, known);
+        let given_up = AudioEquivalenceRecord::given_up("ffmpeg 9.2", kept, "no decoder");
+        assert_eq!(
+            deliverable_equivalences(Some(&document(&given_up)), &wild_robot()).len(),
+            1,
+            "the proof outlives a failed second reading"
+        );
+        assert!(matches!(
+            AudioEquivalenceRecord::given_up("ffmpeg 9.2", Vec::new(), "no decoder"),
+            AudioEquivalenceRecord::Unreadable { .. }
+        ));
     }
 
     #[test]

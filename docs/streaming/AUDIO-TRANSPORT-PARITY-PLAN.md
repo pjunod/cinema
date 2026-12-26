@@ -363,14 +363,16 @@ on, so a probe republish drops the record.
   - *Equivalent* needs at least 8 windows with signal, every block with
     NCC ≥ 0.85 and a gain-matched residual ≤ −12 dB, and every lag within
     1 ms of the median.
-  - Revision 3 forgives a block that misses those limits when both tracks
-    stay below −36 dBFS in it, at most one block in 50 is forgiven, and the
-    residual of all blocks together is ≤ −20 dB. An object mix can place a
-    faint bed differently from its channel mix; speech is far louder. A
-    record with missed blocks keeps their number, the level of the loudest
-    and the pooled residual, so the limits can be reviewed without reading
-    the sources again. The −36 dBFS limit rests on one measured title and
-    synthetic counterexamples.
+  - Revision 3 forgives a block that misses those limits when the loudest
+    200 ms of either track in it stays below −35 dBFS. At most one block in
+    50 is forgiven, and the residual of all blocks together must be
+    ≤ −20 dB. An object mix can carry a faint bed differently from its
+    channel mix. A dub, a narration or one ordinary spoken word is louder;
+    a changed whisper below the limit would be missed.
+  - A record with missed blocks keeps their number, their loudest 200 ms and
+    the pooled residual, so the limits can be reviewed without reading the
+    sources again. The −35 dBFS limit rests on one title, whose missed blocks
+    peak at −36.5 dBFS, and on synthetic counterexamples.
   - Too few windows with signal is *inconclusive*, which is terminal for
     the algorithm revision.
   - Anything else is *different*.
@@ -419,8 +421,10 @@ on, so a probe republish drops the record.
   - Revision 3 only forgives more than revision 2, so of the revision 2
     records just those with a *different* pair at one steady lag (within
     1 ms) are measured again: 15 of 295 records on 2026-12-23. The others
-    stay in force. A node on an older build ignores a revision 3 record and
-    encodes, as it does without one.
+    stay in force, as do the other pairs of a measured file and everything
+    known about it if the source can no longer be read. A node on an older
+    build ignores a revision 3 record, does not replace it, and encodes; so
+    would the whole cluster after a rollback.
   - A source that keeps failing is recorded as unreadable.
 - **Library evidence.** On 2026-12-23 one library held 98 *equivalent* and 43
   *different* pairs. The matching siblings were 6 ms earlier to 38.1 ms
