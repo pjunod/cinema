@@ -5,7 +5,7 @@
 //! non-API GET path.
 //!
 //! The app is not one file. `index.html` is a 97-line shell of markup and tags;
-//! the CSS and the JavaScript live in the one hundred thirteen files of [`WEB_ASSETS`],
+//! the CSS and the JavaScript live in the one hundred fourteen files of [`WEB_ASSETS`],
 //! which is also their load order. There is no bundler and no build step —
 //! `docs/clients/WEB-SHELL-LAYOUT.md` is the map, and adding a file means a row
 //! there, a row here, and a tag in the shell, or the tests below say so.
@@ -74,6 +74,7 @@ pub const WEB_ASSETS: &[(&str, WebAsset, &str)] = &[
     ("core/shared-decision.js",                WebAsset::BodyScript,  include_str!("../../../plurxd/src/web/core/shared-decision.js")),
     ("player/measurements.js",                 WebAsset::BodyScript,  include_str!("../../../plurxd/src/web/player/measurements.js")),
     ("player/frame-drop-recorder.js",           WebAsset::BodyScript,  include_str!("../../../plurxd/src/web/player/frame-drop-recorder.js")),
+    ("player/frame-drop-finding.js",            WebAsset::BodyScript,  include_str!("../../../plurxd/src/web/player/frame-drop-finding.js")),
     ("core/auth.js",                           WebAsset::BodyScript,  include_str!("../../../plurxd/src/web/core/auth.js")),
     ("core/keyboard-reach.js",                 WebAsset::BodyScript,  include_str!("../../../plurxd/src/web/core/keyboard-reach.js")),
     ("core/chrome.js",                         WebAsset::BodyScript,  include_str!("../../../plurxd/src/web/core/chrome.js")),

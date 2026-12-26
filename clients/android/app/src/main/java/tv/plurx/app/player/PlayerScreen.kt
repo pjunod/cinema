@@ -3163,6 +3163,9 @@ private fun playerPlaybackInfo(
         decoder = listOfNotNull(controller.selectedVideoDecoderName, videoFormat?.codecs ?: videoFormat?.sampleMimeType)
             .joinToString(" · ").ifEmpty { null },
         stalls = controller.playbackStallCount,
+        finding = if (controller.framesKeepDropping) {
+            FrameDropReading(lowerQualityOffered(qualityOptions(plan.ladder), player.videoSize.height))
+        } else null,
         observedRate = controller.observedBitsPerSecond?.let(::formatBitrate),
         streamRate = videoFormat?.bitrate?.takeIf { it != Format.NO_VALUE && it > 0 }?.toLong()?.let(::formatBitrate),
         startedIn = controller.lastTimeToFirstFrameMs?.let { String.format(Locale.US, "%.1f s", it / 1_000.0) },
