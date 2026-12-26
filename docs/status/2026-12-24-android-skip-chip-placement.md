@@ -1,0 +1,1 @@
+- **2026-12-24 · Android Skip Intro above the seek bar:** Claude session (effort E-C36BC11BB8), in review on `claude/skip-intro-placement`. The button was drawn under the controls; it now has its own row and stays 5 s after they hide. Layout-tested, not yet on a device. Next: review, lane, land.

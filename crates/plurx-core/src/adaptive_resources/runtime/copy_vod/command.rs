@@ -56,7 +56,7 @@ impl CopyPipeCommand {
         // deliberately admits the ordinary one-input audio/video copy only.
         let mut input = source.clone();
         input.path = PathBuf::from("/proc/self/fd/3");
-        let args = transcode::copy_pipe_args_with_audio_delivery(
+        let args = transcode::rolling_copy_pipe_args(
             &input,
             0.0,
             audio_index,

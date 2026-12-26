@@ -1,8 +1,0 @@
-# The phone library toolbar held a fifth of the screen however far the posters were scrolled.
-[[fixes]]
-id = "android.library-toolbar-scrolls-away"
-commits = ["898c28e34a64ebe66e6df625d62b5cfe63ec2fff"]
-source = "clients/android/app/src/main/java/tv/plurx/app/ui/LibraryToolbarCollapse.kt"
-source_anchor = "override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset"
-test = "clients/android/app/src/test/java/tv/plurx/app/ui/LibraryToolbarScreenTest.kt"
-test_anchor = "fun aPhoneToolbarLeavesWithThePostersAndReturnsOnTheWayBack()"

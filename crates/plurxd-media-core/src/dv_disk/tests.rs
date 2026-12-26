@@ -9,6 +9,36 @@ use super::recovery_guard_fixture::{
 };
 use super::*;
 
+/// The real node pools with a software budget of `threads`.
+pub(super) async fn test_capacity(threads: usize) -> crate::transcode::TranscodeManager {
+    let store: Arc<dyn plurx_core::store::Store> =
+        Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
+    store
+        .put_setting(
+            plurx_core::store::keys::SW_POOL_THREADS,
+            &threads.to_string(),
+        )
+        .await
+        .expect("software budget");
+    crate::transcode::TranscodeManager::new(
+        store,
+        std::env::temp_dir().join("plurx-dv-disk-capacity-unused"),
+        plurx_core::transcode::EncoderCaps::default(),
+        plurx_core::transcode::Pipeline::Cpu,
+    )
+}
+
+#[cfg(unix)]
+pub(super) fn tool_run<'a>(program: &'a str, args: &'a [OsString]) -> ToolRun<'a> {
+    ToolRun {
+        program,
+        args,
+        threads: 1,
+        media: None,
+        output: None,
+    }
+}
+
 struct BlockedHashReader;
 
 impl tokio::io::AsyncRead for BlockedHashReader {
@@ -37,6 +67,7 @@ async fn verify_existing(
     expected_bytes: i64,
 ) -> Result<VerifiedReplacement, String> {
     super::verify_existing(
+        &test_capacity(4).await,
         file,
         TEST_NODE_ID,
         &CancellationToken::new(),
@@ -51,7 +82,14 @@ async fn recover_published(
     expected_bytes: i64,
     loss: &CancellationToken,
 ) -> Result<PublicationOutcome, String> {
-    super::recover_published(file, TEST_NODE_ID, expected_bytes, loss).await
+    super::recover_published(
+        &test_capacity(4).await,
+        file,
+        TEST_NODE_ID,
+        expected_bytes,
+        loss,
+    )
+    .await
 }
 
 async fn cleanup_after_commit(file: &MediaFile) {
@@ -192,6 +230,7 @@ async fn real_fel_fit_is_written_and_read_back() {
         source_mtime: file.mtime,
         video_index: i64::from(video_index),
         probe_revision: 1,
+        fit_version: plurx_core::transcode::dv_refit::FIT_VERSION.into(),
         helper_identity: hex::encode(Sha256::digest(
             tokio::fs::read(&helper).await.expect("helper bytes"),
         )),
@@ -221,6 +260,7 @@ async fn real_fel_fit_is_written_and_read_back() {
     };
     let tools = DvDiskTools::new(ffmpeg, dovi, mkvmerge);
     let verified = build_and_verify(
+        &test_capacity(4).await,
         &tools,
         &file,
         TEST_NODE_ID,
@@ -271,6 +311,7 @@ fn probe(profile: i64, el: bool, duration_ms: i64, chapters: usize) -> ProbeResu
         },
         audio_streams: vec![AudioStream {
             stream_id: None,
+            sample_entry: None,
             commentary: false,
             descriptions: false,
             profile: None,
@@ -629,6 +670,7 @@ async fn verify_existing_persists_source_rebaseline_before_replacement_failure()
 
     for _ in 0..2 {
         let error = super::verify_existing(
+            &test_capacity(4).await,
             &file,
             successor,
             &CancellationToken::new(),
@@ -691,6 +733,7 @@ async fn descriptor_bound_probe_rejects_a_pathname_swap_that_changes_inode_facts
         "swapped pathname probe",
         &CancellationToken::new(),
         Duration::from_secs(5),
+        None,
     )
     .await
     .expect_err("pathname swap changed the held inode facts");
@@ -725,6 +768,7 @@ async fn descriptor_probe_deadline_kills_a_blocked_process() {
         "deadline probe",
         &CancellationToken::new(),
         Duration::from_millis(25),
+        None,
     )
     .await
     .expect_err("blocked probe deadline");
@@ -758,6 +802,7 @@ async fn descriptor_probe_cancellation_kills_a_blocked_process() {
         "cancelled probe",
         &loss,
         Duration::from_secs(5),
+        None,
     )
     .await
     .expect_err("blocked probe cancellation");
@@ -794,6 +839,7 @@ async fn descriptor_probe_output_is_bounded_while_the_process_runs() {
         // Only a hang guard: `yes` reaches the output cap in
         // milliseconds, and the cap, not this deadline, must stop it.
         OUTPUT_BOUND_TEST_DEADLINE,
+        None,
     )
     .await
     .expect_err("probe output bound");
@@ -1381,13 +1427,14 @@ async fn conversion_tool_output_is_bounded_while_the_process_is_running() {
     let tool = root.path().join("noisy-tool");
     crate::write_test_executable(&tool, "#!/bin/sh\nexec yes noisy-output\n", 0o700);
     let error = run_tool_with_timeout(
-        tool.to_str().expect("UTF-8 tool"),
-        &[],
+        &test_capacity(4).await,
+        &tool_run(tool.to_str().expect("UTF-8 tool"), &[]),
         &CancellationToken::new(),
         OUTPUT_BOUND_TEST_DEADLINE,
     )
     .await
     .expect_err("noisy tool must be stopped at the stream cap");
+    let error = error.to_string();
     assert!(error.contains("conversion tool stdout exceeded"), "{error}");
 }
 
@@ -1399,14 +1446,14 @@ async fn conversion_tool_deadline_kills_a_hung_process() {
     crate::write_test_executable(&tool, "#!/bin/sh\nexec sleep 60\n", 0o700);
     let started = tokio::time::Instant::now();
     let error = run_tool_with_timeout(
-        tool.to_str().expect("UTF-8 tool"),
-        &[],
+        &test_capacity(4).await,
+        &tool_run(tool.to_str().expect("UTF-8 tool"), &[]),
         &CancellationToken::new(),
         Duration::from_millis(30),
     )
     .await
     .expect_err("hung tool must exceed its deadline");
-    assert!(error.contains("execution deadline"));
+    assert!(error.to_string().contains("execution deadline"));
     // The tool would run for 60 s; returning well inside that is what
     // shows the deadline ended it. The bound is half the tool's life, not
     // a latency promise: a loaded runner took more than the 2 s this
@@ -1468,7 +1515,15 @@ async fn assert_bound_source_tool_survives_transient_swap(role: &'static str) {
     ];
     let loss = CancellationToken::new();
     let task = tokio::spawn(async move {
-        run_tool_with_bound_media(&program, &arguments, 0, &source, role, &loss).await
+        let run = ToolRun {
+            media: Some(BoundArgument {
+                index: 0,
+                media: &source,
+                role,
+            }),
+            ..tool_run(&program, &arguments)
+        };
+        run_tool(&test_capacity(4).await, &run, &loss).await
     });
 
     wait_for_test_path(&ready).await;
@@ -1487,7 +1542,7 @@ async fn assert_bound_source_tool_survives_transient_swap(role: &'static str) {
     let result = task.await.expect("tool task");
     if let Err(error) = result {
         assert!(
-            error.contains("inode facts changed"),
+            error.to_string().contains("inode facts changed"),
             "unexpected fail-closed result: {error}"
         );
     }

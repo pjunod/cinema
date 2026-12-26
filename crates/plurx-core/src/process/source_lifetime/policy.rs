@@ -1839,7 +1839,7 @@ mod tests {
             "fel",
             "1920",
             "1080",
-            "pq-bilinear-rgb48-v1",
+            "pq-ccm001-rgb48-v1",
             "--held-source-origin",
             "0/1",
         ];

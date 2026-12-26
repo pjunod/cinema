@@ -1,8 +1,0 @@
-# The document decision (POST) dropped the probe evidence the query form carried.
-[[fixes]]
-id = "android.document-decision-carries-probe-evidence"
-commits = ["2442366edf7cd45248d3b91145dacb8007f867fc"]
-source = "clients/android/app/src/main/java/tv/plurx/app/data/CapsPolicy.kt"
-source_anchor = "internal fun decisionDocumentQuery("
-test = "clients/android/app/src/test/java/tv/plurx/app/data/CapsPolicyTest.kt"
-test_anchor = "fun aDocumentDecisionCarriesTheProbeEvidenceInItsQuery()"

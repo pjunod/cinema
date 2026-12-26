@@ -60,6 +60,30 @@ async fn sharing_source_authority_seeks_exact_catalogue_keys() {
     }
 }
 
+#[tokio::test]
+async fn retiring_a_designation_finds_the_files_jobs_by_index() {
+    let directory = tempfile::tempdir().expect("designation plan fixture");
+    let path = directory.path().join("source.db");
+    let store = SqliteStore::open(&path).expect("file-backed Source Store");
+    setup(&store).await;
+    let connection = rusqlite::Connection::open(path).expect("plan connection");
+    let plan = connection
+        .prepare(&format!(
+            "EXPLAIN QUERY PLAN SELECT 1 FROM copy_source_owner_designations d WHERE {}",
+            designation_retirable("d")
+        ))
+        .expect("retirement predicate")
+        .query_map([], |row| row.get::<_, String>(3))
+        .expect("plan rows")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("plan details")
+        .join("\n");
+    assert!(
+        plan.contains("background_jobs_file_source (kind=? AND <expr>=?"),
+        "{plan}"
+    );
+}
+
 async fn setup(store: &SqliteStore) -> (Uuid, CredentialKey) {
     setup_with_media_id(store, 1).await
 }

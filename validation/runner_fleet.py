@@ -34,7 +34,6 @@ SCALER_LABEL_SETS = frozenset({("ci-nonvoter-archive-amd64",)})
 FORGEJO_ROLE_LABEL_SETS = frozenset({
     ("ci-nonvoter-release-amd64",),
     ("ci-nonvoter-heavy-amd64",),
-    ("ci-nonvoter-heavy-amd64", "ci-nonvoter-compile-amd64"),
     ("ci-nonvoter-compile-amd64",),
     ("ci-nonvoter-store",),
     ("incus", "ci-nonvoter-heavy-amd64"),
@@ -43,13 +42,6 @@ FORGEJO_ROLE_LABELS = frozenset({
     "ci-nonvoter-heavy-amd64", "ci-nonvoter-compile-amd64", "ci-nonvoter-store",
     "ci-nonvoter-release-amd64",
 })
-RUST_PARTITION_RUNS_ON = re.compile(
-    r"(?m)^ +runs-on: \$\{\{ fromJSON\(needs\.scope\.outputs\.execution_mode"
-    r" == 'official-image' && (?:needs\.scope\.outputs\.measure_coverage != 'true' && )?"
-    r"\(matrix\.partition == 'core' \|\| matrix\.partition == 'store'\)"
-    r" && '(\[[^'\n]*\])'"
-    r" \|\| '(\[[^'\n]*\])'\) \}\}$"
-)
 
 
 # The Rust unit archive job: the AWS archive pool or the compile pool, as a repository variable says.
@@ -90,7 +82,7 @@ def rostered_runners(roster: dict) -> tuple[tuple[str, frozenset[str]], ...]:
 
 
 def workflow_label_sets(block: str) -> list[tuple[str, ...]]:
-    """Read literal labels, matrix label arrays and the bounded Rust selector."""
+    """Read literal labels, matrix label arrays and the Rust unit archive selector."""
     direct = [
         tuple(part.strip().strip("\"'") for part in literal.split(","))
         for literal in re.findall(r"(?m)^ +runs-on: \[([^]]+)\]$", block)
@@ -100,8 +92,7 @@ def workflow_label_sets(block: str) -> list[tuple[str, ...]]:
         for literal in re.findall(r"(?m)^ +runs_on: '(\[[^']*\])'$", block)
     ]
     routed = [tuple(json.loads(literal))
-              for pattern in (RUST_PARTITION_RUNS_ON, ARCHIVE_RUNS_ON)
-              for branches in pattern.findall(block) for literal in branches]
+              for branches in ARCHIVE_RUNS_ON.findall(block) for literal in branches]
     return direct + matrix + routed
 
 
@@ -228,6 +219,46 @@ def declared_guest(job: WorkflowJob, overhead_mib: int) -> tuple[int, int]:
     return (math.ceil(limits.get("vcpus", 0)), memory + overhead_mib if memory >= MIN_DECLARED_MIB else 0)
 
 
+# The Cargo cache action refuses to start without this much free workspace disk
+# (`disk-gb`, scripts/ci-require-disk), 25 GB unless the step says otherwise.
+CARGO_CACHE_STEP = re.compile(
+    r"""^\s*(?:- )?uses:\s*(["']?)\./\.github/actions/cargo-cache\1\s*(?:#.*)?$""")
+CARGO_CACHE_MENTION = re.compile(r"actions/cargo-cache(?![\w-])")
+CARGO_CACHE_DISK = re.compile(r"""^\s*disk-gb:\s*(?:"([^"]*)"|'([^']*)'|([^\s#"'][^#]*?))\s*(?:#.*)?$""")
+CARGO_CACHE_DEFAULT_GB = 25
+# What a class guest's disk budget holds before the job's free-space check: the
+# 4 GiB VM root image, then on the scratch disk the unpacked job image (plurx-ci
+# is about 7 GB), the checkout and the filesystem's own reserve. A 40 GiB guest
+# measured 29 GB free at that check (run 9367); a 34 GiB one could not give the
+# 25 GB default room (run 9390).
+GUEST_DISK_RESERVE_GIB = 12
+
+
+def required_free_disk_gb(job: WorkflowJob) -> int | None | str:
+    """The free workspace disk a job's Cargo cache steps demand, in GB: None when it
+    uses no Cargo cache, or a reason string when a step or `disk-gb` is written in
+    a form this reader cannot parse."""
+    lines = [line for line in job.block.splitlines() if not line.lstrip().startswith("#")]
+    mentions = [line for line in lines if CARGO_CACHE_MENTION.search(line)]
+    if not mentions:
+        return None
+    for line in mentions:
+        if not CARGO_CACHE_STEP.match(line):
+            return f"its Cargo cache step {line.strip()!r} is not one plain `uses:` line"
+    needed, sized = 0, 0
+    for line in lines:
+        if "disk-gb" not in line:
+            continue
+        match = CARGO_CACHE_DISK.match(line)
+        if not match:
+            return f"its Cargo cache disk-gb {line.strip()!r} is not one plain `disk-gb:` line"
+        value = next(group for group in match.groups() if group is not None)
+        if not re.fullmatch(r"[1-9][0-9]{0,3}", value):
+            return f"its Cargo cache disk-gb {value!r} is not a whole number"
+        needed, sized = max(needed, int(value)), sized + 1
+    return needed if sized >= len(mentions) else max(needed, CARGO_CACHE_DEFAULT_GB)
+
+
 def class_ceiling_breaches(workflows: list[Workflow], roster: dict) -> list[str]:
     """Jobs whose declared container needs more than their label class's maximum.
 
@@ -236,7 +267,8 @@ def class_ceiling_breaches(workflows: list[Workflow], roster: dict) -> list[str]
     entry names the job, what it needs, the class maximum and the fixes. A job
     that names a class label in a `runs-on` this reader cannot resolve, or whose
     container it cannot read, is refused too: the check fails closed. Disk is
-    not judged: the cargo cache's `disk-gb` is free space it prefers, not a need.
+    judged too: the Cargo cache's `disk-gb` is free space the job refuses to start
+    without, and the guest's disk also holds the image (GUEST_DISK_RESERVE_GIB).
     """
     found = []
     fix = ("Shrink the container, move the job to a larger class, or raise this class's max_profile in "
@@ -259,6 +291,18 @@ def class_ceiling_breaches(workflows: list[Workflow], roster: dict) -> list[str]
                         found.append(f"{where} names label class `{label}` in a form this check cannot read. "
                                      f"Write `runs-on: {label}` (or `[{label}]`) so its container is checked.")
                     continue
+                disk = required_free_disk_gb(job)
+                if isinstance(disk, str):
+                    found.append(f"{where} runs on label class `{label}` but {disk}, so its disk cannot be "
+                                 f"checked against the class maximum.")
+                elif disk is not None and disk + GUEST_DISK_RESERVE_GIB > row["max_disk_gib"]:
+                    found.append(
+                        f"{where} runs on label class `{label}` and its Cargo cache demands {disk} GB free; with "
+                        f"the guest's {GUEST_DISK_RESERVE_GIB} GiB for the VM and job images and the checkout that needs a "
+                        f"{disk + GUEST_DISK_RESERVE_GIB} GiB disk, and the class maximum is {row['max_disk_gib']} "
+                        f"GiB. ci-fleet would start every attempt and the job would refuse to run. Lower its "
+                        f"disk-gb, move the job to a larger class, or raise this class's max_profile in the "
+                        f"ci-fleet controller config and then its [[label_classes]] row.")
                 if not job.has_container:
                     continue
                 reason = unreadable_container(job.container_options)

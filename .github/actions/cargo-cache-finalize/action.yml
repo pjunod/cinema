@@ -23,6 +23,12 @@ runs:
         CACHE_ROOT: ${{ inputs.cache-root }}
       run: |
         set -euo pipefail
+        # Seal the source times the setup action recorded, so the next job on
+        # this target may trust them (scripts/ci-source-times). Never fatal.
+        if [ -n "${CARGO_TARGET_DIR:-}" ]; then
+          "$GITHUB_WORKSPACE/scripts/ci-source-times" seal \
+            --root "$GITHUB_WORKSPACE" --target "$CARGO_TARGET_DIR" || true
+        fi
         "$GITHUB_WORKSPACE/scripts/ci-cargo-cache-refresh" \
           "$CACHE_ROOT" "$CACHE_LAST_USED"
         "$GITHUB_WORKSPACE/scripts/ci-cache-prune" \

@@ -10,6 +10,8 @@ internal class VideoDecoderEvidence {
 
     private var current: Claim? by mutableStateOf(null)
     val codecMimeType: String? get() = current?.codecMimeType
+    /** The decoder component in use, e.g. `c2.vendor.avc.decoder`. */
+    val name: String? get() = current?.name
 
     @Synchronized
     fun initialized(name: String, codecMimeType: String): Claim =

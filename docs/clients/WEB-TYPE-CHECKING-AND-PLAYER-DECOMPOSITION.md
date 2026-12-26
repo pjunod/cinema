@@ -527,7 +527,7 @@ exactly twice.
      `shell-globals.json` and `eslint-baseline.tsv` are therefore not
      written.
    - **No CI cache step.** `npm ci` of one 24 MB tarball comes from the
-     runner's `~/.npm` cache in about a second; the fast lane's web job runs
+     CI image's npm cache in about a second; the fast lane's web job runs
      `scripts/web-types` directly.
 2. **Baseline key granularity.** `path + code` is drift-proof but coarse:
    fixing one TS2339 and introducing another in the same file nets to

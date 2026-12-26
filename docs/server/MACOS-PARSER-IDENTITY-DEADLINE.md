@@ -1,13 +1,20 @@
 # macOS: cold parser compile exceeds the identity deadline
 
-**Status:** partly fixed (compile budget, parallel compilation, dev-profile compiler optimization); re-discovery open · **Backlog:** P28 · **Verified against:** v0.7.0 `9241ae064` · **Blocks:** the v0.7.1 GitHub release
+**Status:** partly fixed (compile budget, parallel compilation, dev-profile compiler optimization, late binding without a restart); cold-compile measurement open · **Backlog:** P28 · **Verified against:** v0.7.0 `9241ae064` · **Blocks:** the v0.7.1 GitHub release
+
+## Update 2026-12-22: late binding
+
+- macOS startup no longer waits for the compile, and the compile has no deadline of its own. File reads, hashing and the version check keep theirs. The one discovery publishes its result through `DecodeProbeBinding` (`crates/plurxd-media-core/src/state/system_info.rs`), so a slow compile no longer costs the node its identity until restart.
+- The binding is discovering, bound, or failed. The FFprobe image is part of the rendition keys a session is issued and later recovered by, so planning and playback starts wait for discovery to settle, within their own deadlines: a start can time out while a very slow compile is still running. Planning a session as if the identity were missing would give it keys that recovery could never reproduce once the identity bound.
+- `/healthz` and system info never wait. They report `discovering`, the bound digest, or why discovery failed.
+- A discovery that panics or is cancelled settles as failed, so nothing waits on it forever.
 
 ## Update 2026-12-20: development builds
 
 - The compile now has its own budget (`COLD_PARSER_COMPILE_DEADLINE`, 30 s, `crates/plurx-core/src/process/fixed_probe.rs`), and `plurx-core` enables wasmtime's `parallel-compilation`. The parser compiles with `cranelift_opt_level(None)` on two dedicated threads.
 - A `dev`-profile plurxd still missed that budget every time. Cranelift itself was unoptimized there, and the packaged parser took 43-49 s to compile on an M-series Mac; with the compiler crates optimized it took 3.2 s. A QA plurxd built that way logged `bound FFprobe exceeded its deadline` 30 s into startup. From then on it refused every candidate-bound encode (the iOS SDR-display request, `quality_auto` + `height`) with HTTP 500 `candidate_geometry_unavailable: no bound FFprobe identity`, while plain encodes fell back to catalog facts.
 - Fix: the workspace `Cargo.toml` optimizes the Cranelift/wasmtime runtime-compile crates in the dev profile, as it already does for `sha2`. `crates/plurx-core/tests/dev_profile_parser_compiler.rs` keeps that list in step with `Cargo.lock`. The deadline is unchanged.
-- Still open: an identity that misses its deadline stays `None` until restart, and a node without one still advertises normalized-geometry candidates that session create then refuses.
+- Late binding (above) removed the case where a slow compile left the identity `None` until restart. Discovery still runs once, so a read, hash or version check that misses its own deadline leaves the node without an identity until restart. A node without an identity now resolves normalized-geometry renditions from stored facts, in the catalog and at session create alike (`normalized_vod_plan_without_bound_probe_matches_the_catalog_plan`).
 
 ## Summary
 
@@ -50,7 +57,7 @@ On macOS, startup compiles the packaged source parser (`plurx-source-parser.wasm
 
 - **Recommended:** keep the deadline on the file reads and hashing only. Run the compile afterwards on a blocking thread with its own explicit budget, reported as a named startup phase. Also enable wasmtime's `parallel-compilation` feature.
 - **Not the fix:** a longer timeout or a retry loop. Either one just moves the cliff.
-- **Worth a separate look:** an identity that missed its deadline at startup should be able to come back without a restart.
+- **Done 2026-12-22 (late binding):** an identity that missed its deadline at startup should be able to come back without a restart.
 
 ## Progress and what's left
 

@@ -38,10 +38,14 @@ const SOURCE_HTTP_CHUNK: usize = 256 * 1024;
 // separate limit for connection tasks since idle sockets hold no body slots.
 const SOURCE_HTTP_CONNECTIONS: usize = 32;
 const SOURCE_HTTP_BACKLOG: u32 = 32;
+/// Send buffer of an input with bounded read-ahead. A loopback socket grows
+/// its own to several MiB, all of it read and charged before the child asks.
+const SOURCE_BOUNDED_SEND_BUFFER: usize = 256 * 1024;
 
 struct BoundedSourceListener {
     listener: TcpListener,
     sockets: Arc<Semaphore>,
+    bounded_read_ahead: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl BoundedSourceListener {
@@ -51,6 +55,7 @@ impl BoundedSourceListener {
         Ok(Self {
             listener: socket.listen(SOURCE_HTTP_BACKLOG)?,
             sockets: Arc::new(Semaphore::new(connection_limit)),
+            bounded_read_ahead: Arc::default(),
         })
     }
 }
@@ -67,6 +72,16 @@ impl Listener for BoundedSourceListener {
             .await
             .expect("Source socket semaphore is never closed");
         let (socket, peer) = Listener::accept(&mut self.listener).await;
+        if self
+            .bounded_read_ahead
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            if let Err(error) =
+                socket2::SockRef::from(&socket).set_send_buffer_size(SOURCE_BOUNDED_SEND_BUFFER)
+            {
+                tracing::warn!(%error, "source input send buffer stays unbounded");
+            }
+        }
         (
             AcceptedSourceSocket {
                 socket,
@@ -149,6 +164,20 @@ struct SourceResponseFrame {
 impl AsRef<[u8]> for SourceResponseFrame {
     fn as_ref(&self) -> &[u8] {
         &self.bytes
+    }
+}
+
+/// Reads one input's sealed ceiling after the input itself has moved into its
+/// child's custody. It cannot reset or extend the ceiling.
+pub(crate) struct SealedReadCeiling(Arc<std::sync::atomic::AtomicBool>);
+impl SealedReadCeiling {
+    /// Whether a read was refused because the ceiling was spent.
+    pub(crate) fn refused_read(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    #[cfg(test)]
+    pub(crate) fn fixture(refused: bool) -> Self {
+        Self(Arc::new(refused.into()))
     }
 }
 
@@ -328,6 +357,7 @@ pub(crate) trait SourcePublicationGuard: Send + Sync {
 pub struct SourceInput {
     observer_publication: Option<Box<dyn SourcePublicationGuard>>,
     url: String,
+    bounded_read_ahead: Arc<std::sync::atomic::AtomicBool>,
     broker: Arc<std::sync::Mutex<Option<plurx_core::process::source_lifetime::BrokerRegistration>>>,
     state: Arc<InputState>,
     close: tokio_util::sync::CancellationToken,
@@ -362,7 +392,7 @@ struct InputState {
     physical_read_failed: std::sync::atomic::AtomicBool,
     /// A read was refused because the input's sealed read ceiling was spent.
     /// The same reads of the same file spend it the same way.
-    read_ceiling_exhausted: std::sync::atomic::AtomicBool,
+    read_ceiling_exhausted: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(test)]
     read_gate: Option<Arc<tests::ReadGate>>,
 }
@@ -513,7 +543,7 @@ impl SourceInput {
             cache_hits: std::sync::atomic::AtomicU64::new(0),
             read_failed: std::sync::atomic::AtomicBool::new(false),
             physical_read_failed: std::sync::atomic::AtomicBool::new(false),
-            read_ceiling_exhausted: std::sync::atomic::AtomicBool::new(false),
+            read_ceiling_exhausted: Arc::default(),
             cached_bytes: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             read_gate: None,
@@ -582,7 +612,7 @@ impl SourceInput {
             cache_hits: std::sync::atomic::AtomicU64::new(0),
             read_failed: std::sync::atomic::AtomicBool::new(false),
             physical_read_failed: std::sync::atomic::AtomicBool::new(false),
-            read_ceiling_exhausted: std::sync::atomic::AtomicBool::new(false),
+            read_ceiling_exhausted: Arc::default(),
             cached_bytes: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             read_gate: None,
@@ -639,7 +669,7 @@ impl SourceInput {
             cache_hits: std::sync::atomic::AtomicU64::new(0),
             read_failed: std::sync::atomic::AtomicBool::new(false),
             physical_read_failed: std::sync::atomic::AtomicBool::new(false),
-            read_ceiling_exhausted: std::sync::atomic::AtomicBool::new(false),
+            read_ceiling_exhausted: Arc::default(),
             cached_bytes: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             read_gate: None,
@@ -650,6 +680,7 @@ impl SourceInput {
         let listener = BoundedSourceListener::bind(SOURCE_HTTP_CONNECTIONS)
             .map_err(|error| error.to_string())?;
         let address = listener.local_addr().map_err(|error| error.to_string())?;
+        let bounded_read_ahead = Arc::clone(&listener.bounded_read_ahead);
         let route = format!("/{}", uuid::Uuid::new_v4().simple());
         let url = format!("http://{address}{route}");
         let broker = Arc::new(std::sync::Mutex::new(Some(
@@ -707,6 +738,7 @@ impl SourceInput {
             observer_publication: None,
             url,
             broker,
+            bounded_read_ahead,
             state,
             close,
             server: std::sync::Mutex::new(Some(server)),
@@ -718,6 +750,13 @@ impl SourceInput {
     pub(crate) fn without_prefetch(self) -> Self {
         self.limit_to_transport_chunk();
         self
+    }
+
+    /// The object render's demuxer reads this source beside the producer,
+    /// so, as for a producer with two demuxers, no sequential window grows
+    /// past one transport chunk.
+    pub(crate) fn share_with_object_render(&self) {
+        self.limit_to_transport_chunk();
     }
 
     fn limit_to_transport_chunk(&self) {
@@ -784,7 +823,18 @@ impl SourceInput {
             .map_err(|_| "source seek bootstrap already sealed".to_owned())?;
         Ok(SourceSeekBootstrap(state))
     }
-    pub(crate) fn seal_read_ceiling(&self, bytes: u64) -> Result<(), String> {
+    /// Keep what is read ahead of the child small: one transport chunk per
+    /// window, and a bounded send buffer on each later connection. Every
+    /// issued byte is charged, so on an input with a small sealed ceiling the
+    /// megabytes a socket would buffer past a seek can spend it before the
+    /// child has its first packet. Set before passing the URL to a child.
+    pub(crate) fn bound_read_ahead(&self) {
+        self.limit_to_transport_chunk();
+        self.bounded_read_ahead
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn seal_read_ceiling(&self, bytes: u64) -> Result<SealedReadCeiling, String> {
         if bytes == 0 {
             return Err("source census byte ceiling is empty".into());
         }
@@ -807,7 +857,9 @@ impl SourceInput {
                 )
                 .map_err(|_| "source input ceiling already sealed".to_owned())?;
         }
-        Ok(())
+        Ok(SealedReadCeiling(Arc::clone(
+            &self.state.read_ceiling_exhausted,
+        )))
     }
 
     /// Qualification control only: the production read window is fixed.

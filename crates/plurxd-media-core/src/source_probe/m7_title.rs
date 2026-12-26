@@ -5,7 +5,7 @@ use crate::fragment_index_cluster::{open_source_playback_fence, SourceFence};
 use plurx_core::{
     process::bounded,
     store::dv_m7_attempts::{M7CandidateAnchor, M7CandidatePlan, M7CandidateScope},
-    transcode::dv_m7_receipt::M7SourceProbe,
+    transcode::dv_m7_receipt::{M7ReceiptError, M7SourceProbe},
 };
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
@@ -46,6 +46,24 @@ impl From<dv_title::TitleScanError> for EvaluationError {
             | dv_title::TitleScanError::Failed(message) => Self::Deferred(message),
         }
     }
+}
+
+/// For [`M7SourceProbe::from_probe_json`] refusals only, never for a receipt's
+/// own encode or decode. A stored probe document M7 cannot read (too large,
+/// not an object, not JSON) is a property of the title's generation: the same
+/// document refuses the same way on every attempt, so the title ends as
+/// unsupported. Each gate starts with a stable reason code.
+pub(super) fn source_probe_error(error: M7ReceiptError) -> EvaluationError {
+    let code = match &error {
+        M7ReceiptError::Size => "m7_source_probe_size",
+        M7ReceiptError::SourceProbe => "m7_source_probe_shape",
+        M7ReceiptError::Json(_) => "m7_source_probe_json",
+        M7ReceiptError::Binding
+        | M7ReceiptError::Statistics
+        | M7ReceiptError::Identity
+        | M7ReceiptError::Report(_) => return EvaluationError::Deferred(error.to_string()),
+    };
+    EvaluationError::Unsupported(format!("{code}: {error}"))
 }
 
 impl From<&str> for EvaluationError {
@@ -282,10 +300,10 @@ async fn historical(
     .map_err(|error| error.to_string())?
 }
 
-async fn held_title(context: &TitleContext<'_>) -> Result<HeldTitle, String> {
+async fn held_title(context: &TitleContext<'_>) -> Result<HeldTitle, EvaluationError> {
     let source = open_source_playback_fence(context.file, None).await?;
-    let probe = M7SourceProbe::from_probe_json(&context.demand.probe_json)
-        .map_err(|error| error.to_string())?;
+    let probe =
+        M7SourceProbe::from_probe_json(&context.demand.probe_json).map_err(source_probe_error)?;
     crate::analysis_progress::report_stage(
         context.progress,
         crate::analysis_progress::dv_title_stage::FINGERPRINTING,
@@ -379,6 +397,8 @@ async fn evaluate_title(
     };
     if !plurx_core::playback::file_can_convert_to_p81(context.file)
         || context.file.dolby_vision.profile != Some(7)
+        // The census and the reference both read one interleaved stream.
+        || plurx_core::playback::dolby_vision_layers_are_split(context.file)
     {
         return Ok(Evaluated::NotApplicable);
     }
@@ -549,7 +569,7 @@ async fn measure_new_title(
         ));
     }
     let source_probe =
-        M7SourceProbe::from_probe_json(&context.demand.probe_json).map_err(string)?;
+        M7SourceProbe::from_probe_json(&context.demand.probe_json).map_err(source_probe_error)?;
     let scope = candidate_scope(context, &title);
     // F+ demand expects complete title facts. Publishing only the aggregate
     // lets the existing fitter work while this title claim remains retryable.
@@ -772,6 +792,7 @@ async fn measure_new_title(
 
 fn candidate_error(error: PrepareError) -> EvaluationError {
     match error {
+        PrepareError::SourceProbe(error) => source_probe_error(error),
         PrepareError::RateInconclusive(RateStop::OutsideTargetBounds(_)) => {
             EvaluationError::Inconclusive(format!("NP1 rate policy v2: {error}"))
         }
@@ -830,7 +851,8 @@ async fn anchor_historical(
     let mut digest = [0; 32];
     hex::decode_to_slice(protocol, &mut digest).map_err(string)?;
     let plan = M7CandidatePlan::sealed_historical(digest);
-    let probe = M7SourceProbe::from_probe_json(&context.demand.probe_json).map_err(string)?;
+    let probe =
+        M7SourceProbe::from_probe_json(&context.demand.probe_json).map_err(source_probe_error)?;
     match context
         .fence
         .anchor_m7_candidate(&probe, &candidate_scope(context, title), plan)
@@ -1476,8 +1498,211 @@ fn string(error: impl std::fmt::Display) -> String {
     clippy::unwrap_used,
     reason = "positive fixture clocks and expected automatic rate plans"
 )]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    /// A stored FFprobe document as a disc remux with 70 subtitle tracks has
+    /// it: past the 64 KiB M7 source probe limit, on unremarkable streams.
+    pub(in crate::source_probe) fn subtitle_heavy_probe() -> String {
+        let mut streams = vec![serde_json::json!({
+            "index":0,"codec_name":"hevc","codec_type":"video","width":3840,"height":2160})];
+        streams.extend((1..=70).map(|index| {
+            serde_json::json!({
+                "index":index,"codec_name":"hdmv_pgs_subtitle",
+                "codec_long_name":"HDMV Presentation Graphic Stream subtitles",
+                "codec_type":"subtitle","codec_tag_string":"[0][0][0][0]","codec_tag":"0x0000",
+                "width":1920,"height":1080,"r_frame_rate":"0/0","avg_frame_rate":"0/0",
+                "time_base":"1/1000","start_pts":0,"start_time":"0.000000",
+                "duration_ts":7_200_000,"duration":"7200.000000",
+                "disposition":{"default":0,"dub":0,"original":0,"comment":0,"lyrics":0,
+                    "karaoke":0,"forced":0,"hearing_impaired":0,"visual_impaired":0,
+                    "clean_effects":0,"attached_pic":0,"timed_thumbnails":0,"non_diegetic":0,
+                    "captions":0,"descriptions":0,"metadata":0,"dependent":0,"still_image":0,
+                    "multilayer":0},
+                "tags":{"language":"eng","title":format!("Subtitle track {index}"),
+                    "BPS":"31022","DURATION":"02:00:00.000000000","NUMBER_OF_FRAMES":"2874",
+                    "NUMBER_OF_BYTES":"27920341",
+                    "_STATISTICS_WRITING_APP":"mkvmerge v80.0 ('Roundabout') 64-bit",
+                    "_STATISTICS_WRITING_DATE_UTC":"2026-01-01 00:00:00",
+                    "_STATISTICS_TAGS":"BPS DURATION NUMBER_OF_FRAMES NUMBER_OF_BYTES"}
+            })
+        }));
+        let document =
+            serde_json::json!({"streams":streams,"format":{"nb_streams":71}}).to_string();
+        assert!(document.len() > 64 * 1024, "{}", document.len());
+        document
+    }
+
+    struct NoRenditions;
+
+    #[async_trait::async_trait]
+    impl crate::source_probe::rendition::RenditionFactory for NoRenditions {
+        async fn create_rendition(
+            &self,
+            _: &Path,
+        ) -> Result<Box<dyn crate::source_probe::rendition::RenditionInit>, String> {
+            panic!("holding a title materializes nothing")
+        }
+    }
+
+    /// `held_title` on a real source file whose stored probe is `probe_json`;
+    /// with `source_missing`, the file is gone when the title is held.
+    async fn hold(probe_json: String, source_missing: bool) -> Result<HeldTitle, EvaluationError> {
+        use plurx_core::{
+            domain::{ItemKind, LibraryKind, NewItem, NewLibrary},
+            store::dv_title_jobs::TitleDemand,
+            transcode::{
+                dv_processing::{DvBackendIdentity, DvDigest},
+                EncoderCaps, Pipeline,
+            },
+        };
+        use std::sync::Arc;
+        use tokio_util::sync::CancellationToken;
+
+        let dir = crate::test_tempdir().unwrap();
+        let (store, _, active) = crate::background_jobs::tests::active().await;
+        let path = dir.path().join("title.mkv");
+        std::fs::write(&path, b"held title fixture").unwrap();
+        let metadata = std::fs::metadata(&path).unwrap();
+        let mtime = metadata
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let library = store
+            .create_library(&NewLibrary {
+                name: "held titles".into(),
+                kind: LibraryKind::Movies,
+                paths: vec![dir.path().into()],
+                anime: false,
+            })
+            .await
+            .unwrap();
+        let item = store
+            .insert_item(&NewItem {
+                library_id: library.id,
+                kind: ItemKind::Movie,
+                parent_id: None,
+                title: "held title".into(),
+                year: None,
+                season_number: None,
+                episode_number: None,
+            })
+            .await
+            .unwrap();
+        let size = metadata.len() as i64;
+        let id = store
+            .upsert_file(
+                item,
+                path.to_str().unwrap(),
+                size,
+                mtime,
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+        let file = store.get_file(id).await.unwrap().unwrap();
+        if source_missing {
+            std::fs::remove_file(&path).unwrap();
+        }
+        let demand = TitleDemand {
+            file_id: file.id,
+            probe_revision: 1,
+            source_size: file.size,
+            source_mtime: file.mtime,
+            probe_json,
+            queued_job_id: None,
+            active_job_id: None,
+            playback_requested: false,
+            playback_recipes: Vec::new(),
+            scanner_digest: None,
+            scanner_generation: 1,
+            aggregate_current: true,
+            fel_head_target: None,
+            fel_head_recipe: None,
+        };
+        let digest = |n: u8| DvDigest::new(format!("{n:064x}")).unwrap();
+        let tools = crate::dv_tools::ToolSet::lifecycle_fixture(
+            DvBackendIdentity::new(digest(1), digest(2), digest(3), digest(4), 1, digest(5))
+                .unwrap(),
+        );
+        let transcode = crate::transcode::TranscodeManager::new(
+            Arc::clone(&store),
+            dir.path().into(),
+            EncoderCaps::default(),
+            Pipeline::Cpu,
+        );
+        let admission = Arc::new(transcode.admit_dv_title(false).await.unwrap());
+        let fence = active.fence();
+        let (cancel, shutdown) = (CancellationToken::new(), CancellationToken::new());
+        let held = held_title(&TitleContext {
+            store: store.as_ref(),
+            transcode: &transcode,
+            runtime_cache: dir.path(),
+            experiment_dir: Some(dir.path()),
+            ffmpeg: "ffmpeg",
+            renditions: &NoRenditions,
+            file: &file,
+            demand: &demand,
+            tools: &tools,
+            admission: &admission,
+            fence: &fence,
+            cancel: &cancel,
+            shutdown: &shutdown,
+            progress: None,
+        })
+        .await;
+        active.finish().await;
+        held
+    }
+
+    /// Two remuxes with about 70 subtitle tracks yielded `m7_retry_pending`
+    /// every 30 seconds for two weeks: their stored probe never fits.
+    #[tokio::test]
+    async fn a_probe_past_the_m7_size_limit_ends_the_title_and_a_missing_source_defers() {
+        let refused = hold(subtitle_heavy_probe(), false).await.err().unwrap();
+        assert!(
+            matches!(&refused, EvaluationError::Unsupported(gate)
+                if gate.starts_with("m7_source_probe_size: ")),
+            "{refused}"
+        );
+        // The same source with an ordinary probe is held.
+        let held = hold(r#"{"streams":[]}"#.into(), false).await.unwrap();
+        assert_eq!(
+            held.content_sha256,
+            <[u8; 32]>::from(Sha256::digest(b"held title fixture"))
+        );
+        // An unreadable source says nothing about its probe: retry.
+        let absent = hold(subtitle_heavy_probe(), true).await.err().unwrap();
+        assert!(matches!(absent, EvaluationError::Deferred(_)), "{absent}");
+    }
+
+    #[test]
+    fn only_source_probe_refusals_among_receipt_errors_are_unsupported() {
+        for (document, code) in [
+            (subtitle_heavy_probe(), "m7_source_probe_size: "),
+            ("[]".into(), "m7_source_probe_shape: "),
+            ("{".into(), "m7_source_probe_json: "),
+        ] {
+            let error = M7SourceProbe::from_probe_json(&document).unwrap_err();
+            assert!(matches!(
+                candidate_error(PrepareError::SourceProbe(error)),
+                EvaluationError::Unsupported(gate) if gate.starts_with(code)
+            ));
+        }
+        for error in [
+            M7ReceiptError::Binding,
+            M7ReceiptError::Statistics,
+            M7ReceiptError::Identity,
+            M7ReceiptError::Report(std::io::Error::other("disk full")),
+        ] {
+            assert!(matches!(
+                source_probe_error(error),
+                EvaluationError::Deferred(_)
+            ));
+        }
+    }
 
     fn eclipse_mdcv() -> serde_json::Value {
         serde_json::json!({"side_data_type":"Mastering display metadata",

@@ -1,0 +1,13 @@
+{
+  "supported": true,
+  "people": [
+    {
+      "id": 4,
+      "username": "jo"
+    },
+    {
+      "id": 3,
+      "username": "sam"
+    }
+  ]
+}

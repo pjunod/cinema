@@ -33,7 +33,8 @@ def capture(work: Path, arguments: list[str]) -> int:
     objects = set()
     build_succeeded = False
     command = ["cargo", "test", "--message-format=json-render-diagnostics", *arguments[1:]]
-    with subprocess.Popen(command, env=env, stdout=subprocess.PIPE, text=True) as cargo:
+    # Cargo keeps inherited descriptors: validation.job_scratch's lock is one.
+    with subprocess.Popen(command, env=env, stdout=subprocess.PIPE, text=True, close_fds=False) as cargo:
         assert cargo.stdout is not None
         for line in cargo.stdout:
             try:

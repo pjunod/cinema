@@ -26,7 +26,13 @@ pub struct BoundDaemon {
 }
 impl BoundDaemon {
     pub fn connect(i: &InstallationV1) -> Result<Self> {
-        let before = supervisor::observe(i)?;
+        Self::connect_observed(i, supervisor::observe(i)?)
+    }
+    /// Bind the daemon that `before`, the caller's own fresh observation, names.
+    pub(crate) fn connect_observed(
+        i: &InstallationV1,
+        before: supervisor::Observation,
+    ) -> Result<Self> {
         let expected = before.process.ok_or_else(|| {
             Error::new(
                 ErrorCode::IdentityMismatch,

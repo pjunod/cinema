@@ -54,11 +54,33 @@ class AudioSinkPolicyTest {
         changed: Boolean = false,
         routeRetryUsed: Boolean = false,
         transcodeUsed: Boolean = false,
+        untunneled: Boolean = false,
     ): AudioSinkRecovery = audioSinkAction(
         failure = failure,
         outputDevicePresent = present,
         routeChangedSinceSnapshot = changed,
         sinkRetryUsed = routeRetryUsed,
         transcodeRescueAlreadyUsed = transcodeUsed,
+        untunneledRetryAvailable = untunneled,
     )
+
+    @Test
+    fun aTunnelledSinkFailureIsRetriedUntunnelledBeforeAnyTranscode() {
+        // The same media without tunnelling comes before replacing its sound.
+        assertEquals(AudioSinkRecovery.UntunneledRetry, action(AudioSinkFailure.InitFailed, untunneled = true))
+        // A write failure had no recovery at all; untunnelled playback is one.
+        assertEquals(AudioSinkRecovery.UntunneledRetry, action(AudioSinkFailure.WriteFailed, untunneled = true))
+        assertEquals(AudioSinkRecovery.Fail, action(AudioSinkFailure.WriteFailed))
+        // Even after the transcode rescue was spent on something else.
+        assertEquals(AudioSinkRecovery.UntunneledRetry,
+            action(AudioSinkFailure.InitFailed, transcodeUsed = true, untunneled = true))
+        // The retry turns tunnelling off, so the next failure takes the old ladder.
+        assertEquals(AudioSinkRecovery.TranscodeRescue, action(AudioSinkFailure.InitFailed))
+        // A missing output or a changed route still comes first, and offload is not tunnelling.
+        assertEquals(AudioSinkRecovery.FailDisconnected,
+            action(AudioSinkFailure.InitFailed, present = false, untunneled = true))
+        assertEquals(AudioSinkRecovery.ReSnapshotAndRetry,
+            action(AudioSinkFailure.InitFailed, changed = true, untunneled = true))
+        assertEquals(AudioSinkRecovery.TranscodeRescue, action(AudioSinkFailure.OffloadInitFailed, untunneled = true))
+    }
 }

@@ -4,13 +4,14 @@ import io
 import hashlib
 import json
 from pathlib import Path
+import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import urllib.request
 import zipfile
 
 from validation import native_receipts as native
-from validation.python_unit_receipts import ReceiptError
+from validation.python_unit_receipts import MAX_BYTES, ReceiptError
 
 
 class NativeReceiptTests(unittest.TestCase):
@@ -112,6 +113,7 @@ class NativeReceiptTests(unittest.TestCase):
     def test_origin_rejects_non_pr_runs_and_invalid_pr_numbers(self):
         artifact = {'id': 3, 'name': 'tv-navigation-10-1', 'run_id': 10, 'expired': False}
         for event, payload, reason in [
+            # Dispatched, but not as a ci.yml qualification.
             ('workflow_dispatch', {'inputs': {}, 'ref': 'effort/example'}, 'Origin run is not a pull request'),
             ('pull_request_target', {'number': 12}, 'Origin run is not a pull request'),
             ('pull_request', {}, 'Origin PR event lacks an integer pull request number'),
@@ -209,7 +211,9 @@ class NativeReceiptTests(unittest.TestCase):
         digest = hashlib.sha256(original).hexdigest()
         for family in native.FAMILY_SPECS:
             with self.subTest(family=family), patch.dict(native.BUILD_SPECS,
-                    {path: digest for path in native.FAMILY_SPECS[family]}):
+                    {path: digest for path in native.FAMILY_SPECS[family] if path != 'Makefile'}), \
+                    patch.object(native, 'FAMILY_SPECS', {
+                        family: [path for path in native.FAMILY_SPECS[family] if path != 'Makefile']}):
                 with patch.object(native.subprocess, 'check_output', return_value=original):
                     native.build_specs('origin', family)
                 for extension in [b'  - path: "../../extra/F.swift"\n',
@@ -510,7 +514,7 @@ class NativeCaseReceiptTests(unittest.TestCase):
         with patch.object(native, 'regular_inputs'), \
                 patch.object(native, 'FAMILY_SPECS', {'tv_navigation': ['Makefile']}), \
                 patch.object(native, 'CASE_MAKEFILE_TRANSITION', pair), \
-                patch.dict(native.BUILD_SPECS, {'Makefile': pair[1]}), \
+                patch.object(native, 'reviewed_build_spec', side_effect=lambda path, data: data == after), \
                 patch.object(native.subprocess, 'check_output', side_effect=show):
             versions = {'old': before, 'new': after}
             with patch.object(native, 'git', side_effect=trees):
@@ -576,6 +580,7 @@ class NativeCaseReceiptTests(unittest.TestCase):
                          {'TVLiveNavigationTests/testGuide77ChannelsKeepsNativeFocusVisibleAndResponsive'})
         self.assertNotIn((historical[0], guide[1]), transitions)
 
+    @patch.dict('os.environ', {'GITHUB_EVENT_NAME': 'pull_request'})  # ci.yml runs these tests too
     def test_local_resume_plan_requires_reauthenticated_original_records(self):
         plan = {'scope': {'pr': 1}, 'current_commit': 'current', 'current_run': 2,
                 'tv_cases': {'passes': {'Suite/testOne': {'forged': True}}, 'pending': []}}
@@ -588,6 +593,7 @@ class NativeCaseReceiptTests(unittest.TestCase):
                 native.main(['--verify-tv-plan'])
 
 
+    @patch.dict('os.environ', {'GITHUB_EVENT_NAME': 'pull_request'})  # ci.yml runs these tests too
     def test_resume_verifies_each_exact_origin_once_without_new_discovery(self):
         sources = {'Suite/testOne': {'artifact': 7}, 'Suite/testTwo': {'artifact': 7},
                    'Suite/testThree': {'artifact': 9}}
@@ -624,3 +630,373 @@ class NativeCaseReceiptTests(unittest.TestCase):
             native.planned_artifacts(API(), cases)
         with patch.object(API, 'get', side_effect=AssertionError('Empty plan needs no lookup')):
             self.assertEqual(native.planned_artifacts(API(), {'required_tests': [], 'passes': {}}), [])
+
+
+HEAD, BASE, MERGE, NOW = 'a' * 40, 'b' * 40, 'c' * 40, 'd' * 40
+
+
+class Forge:
+    """One dispatched ci.yml run of PR 12 and its Apple job."""
+    root, token = 'https://forge.invalid/api/v1/repos/o/r', 'x'
+
+    def __init__(self):
+        self.opener = self
+        self.inputs = {'promotion_pr': '12', 'promotion_head_sha': HEAD, 'promotion_base_sha': BASE}
+        self.event = {'ref': 'refs/heads/effort/example', 'workflow': '.forgejo/workflows/ci.yml',
+                      'repository': {'id': 1, 'full_name': 'o/r'}, 'inputs': self.inputs}
+        self.run = {'id': 10, 'repository': {'id': 1, 'full_name': 'o/r'}, 'event': '',
+                    'trigger_event': 'workflow_dispatch', 'workflow_id': 'ci.yml', 'commit_sha': HEAD}
+        self.pull = {'number': 12, 'merged': False, 'state': 'open', 'merge_commit_sha': None,
+                     'head': {'sha': HEAD, 'ref': 'effort/example', 'repo': {'id': 1}},
+                     'base': {'repo': {'id': 1}, 'ref': 'main'}}
+        self.job = {'id': 8, 'run_id': 10, 'repo_id': 1, 'attempt': 1, 'status': 'success',
+                    'name': native.CI_JOB, 'runs_on': native.RUNS_ON}
+        self.log = ('T1 [command]/usr/bin/git log -1 --format=%H\nT2 ' + HEAD + '\n'
+                    'Artifact tv-navigation-10-1 has been successfully uploaded!\n' + native.XCODE + '\n')
+
+    def get(self, path):
+        if '/pulls/' in path:
+            return copy.deepcopy(self.pull)
+        return {**copy.deepcopy(self.run), 'event_payload': json.dumps(self.event)}
+
+    def pages(self, path):
+        return [copy.deepcopy(self.job)]
+
+    def open(self, request, timeout):
+        assert request.full_url == self.root + '/actions/jobs/8/logs'
+        return io.BytesIO(self.log.encode())
+
+
+class QualificationReceiptTests(unittest.TestCase):
+    """The Apple job of a dispatched ci.yml run, as an origin and as a consumer."""
+    ARTIFACT = {'id': 3, 'name': 'tv-navigation-10-1', 'run_id': 10, 'expired': False}
+
+    def origin(self, forge, pr=12, history=((BASE, HEAD), (HEAD, NOW), (MERGE, NOW)), **options):
+        with patch.object(native, 'commit_available', return_value=True), \
+                patch.object(native, 'ancestor', side_effect=lambda old, new: (old, new) in history), \
+                patch.object(native, 'ci_producer') as reviewed, \
+                patch.object(native, 'producer', side_effect=AssertionError('fast lane producer')):
+            record = native.origin(forge, self.ARTIFACT, {'repository': 1, 'pr': pr}, NOW, 20, **options)
+            reviewed.assert_called_once_with(HEAD, NOW)
+            return record
+
+    def test_a_passed_qualification_is_an_origin_for_its_own_promotion(self):
+        record = self.origin(Forge())
+        self.assertEqual((record['workflow'], record['pr'], record['run'], record['commit']),
+                         ('ci.yml', 12, 10, HEAD))
+
+    def test_another_promotion_needs_its_exact_source_merged_into_this_history(self):
+        forge = Forge()
+        with self.assertRaisesRegex(ReceiptError, 'Cross-PR origin'):
+            self.origin(forge, pr=13)
+        forge.pull.update(merged=True, state='closed', merge_commit_sha=MERGE)
+        self.assertEqual(self.origin(forge, pr=13)['pr'], 12)
+        # The forge renames the head of a merged pull request whose branch is gone.
+        forge.pull['head']['ref'] = 'refs/pull/12/head'
+        self.assertEqual(self.origin(forge, pr=13)['pr'], 12)
+        with self.assertRaisesRegex(ReceiptError, 'merge is not an ancestor'):
+            self.origin(forge, pr=13, history=((BASE, HEAD), (HEAD, NOW)))
+        forge.pull['head']['sha'] = 'e' * 40
+        with self.assertRaisesRegex(ReceiptError, 'Cross-PR origin'):
+            self.origin(forge, pr=13)
+
+    def test_a_qualification_of_another_pr_head_base_or_branch_is_refused(self):
+        def change(name, edit, reason, **options):
+            forge = Forge()
+            edit(forge)
+            with self.subTest(name), self.assertRaisesRegex(ReceiptError, reason):
+                self.origin(forge, **options)
+
+        change('no promotion', lambda f: f.inputs.pop('promotion_pr'), 'names no promotion')
+        change('empty promotion', lambda f: f.inputs.update(promotion_pr=''), 'names no promotion')
+        change('another pull request', lambda f: f.inputs.update(promotion_pr='14'), 'not a same-repository')
+        change('another head', lambda f: f.inputs.update(promotion_head_sha='e' * 40), 'head differs')
+        change('another base', lambda f: f.inputs.update(promotion_base_sha='e' * 40), 'base is not in its source')
+        change('another branch', lambda f: f.event.update(ref='refs/heads/other'), 'another branch')
+        change('a tag', lambda f: f.event.update(ref='refs/tags/effort/example'), 'another branch')
+        change('open pull request with a merged-style ref',
+               lambda f: f.pull['head'].update(ref='refs/pull/12/head'), 'another branch')
+        change('a fork', lambda f: f.pull['head'].update(repo={'id': 2}), 'not a same-repository')
+        change('another target', lambda f: f.pull['base'].update(ref='release'), 'not a same-repository')
+        change('another repository', lambda f: f.event['repository'].update(id=2), 'repository/workflow mismatch')
+        change('another workflow file', lambda f: f.event.update(workflow='.forgejo/workflows/x.yml'),
+               'repository/workflow mismatch')
+        change('another workflow', lambda f: f.run.update(workflow_id='x.yml'), 'not a pull request')
+        change('outside this history', lambda f: None, 'not an ancestor', history=((BASE, HEAD),))
+
+    def test_only_the_qualification_job_that_passed_supplies_a_suite(self):
+        for edit in ({'status': 'failure'}, {'status': 'cancelled'}, {'attempt': 2}, {'runs_on': []},
+                     {'name': native.JOB}):
+            forge = Forge()
+            forge.job.update(edit)
+            with self.subTest(edit=edit), self.assertRaises(ReceiptError):
+                self.origin(forge)
+        forge = Forge()
+        forge.job['status'] = 'failure'
+        self.assertEqual(self.origin(forge, tv_cases=True)['job'], 8)
+        forge.job['status'] = 'cancelled'
+        with self.assertRaises(ReceiptError):
+            self.origin(forge, tv_cases=True)
+
+    def test_the_log_must_show_the_checkout_of_this_source(self):
+        for old, new in ((HEAD, 'e' * 40), ('git log -1 --format=%H', 'git status'),
+                         ('Build version 27B52', 'Build version 27A1'),
+                         ('tv-navigation-10-1 has', 'tv-navigation-11-1 has')):
+            forge = Forge()
+            forge.log = forge.log.replace(old, new)
+            with self.subTest(old=old), self.assertRaisesRegex(ReceiptError, 'checkout/toolchain/publication'):
+                self.origin(forge)
+
+    def test_a_passing_log_is_larger_than_the_api_client_reads(self):
+        forge = Forge()
+        forge.log += 'x' * (5 * 1024 * 1024)
+        self.assertGreater(len(forge.log), MAX_BYTES)
+        self.assertEqual(self.origin(forge)['job'], 8)
+        with patch.object(native, 'MAX_CI_LOG', len(forge.log) - 1), \
+                self.assertRaisesRegex(ReceiptError, 'exceeds bound'):
+            self.origin(forge)
+        with patch.object(forge, 'open', side_effect=TimeoutError('slow')), \
+                self.assertRaisesRegex(ReceiptError, 'log unavailable'):
+            self.origin(forge)
+
+    def test_only_reviewed_or_current_qualification_jobs_are_producers(self):
+        def workflow(body):
+            return f'jobs:\n  apple:\n    run: {body}\n  other:\n    run: x\n'
+        with patch.object(native, 'read_workflow', side_effect=[workflow('new'), workflow('new')]):
+            native.ci_producer('old', 'now')
+        with patch.object(native, 'read_workflow', side_effect=[workflow('unknown'), workflow('new')]), \
+                self.assertRaisesRegex(ReceiptError, 'Unknown qualification'):
+            native.ci_producer('old', 'now')
+        digest = hashlib.sha256(b'  apple:\n    run: reviewed\n').hexdigest()
+        with patch.object(native, 'read_workflow', side_effect=[workflow('reviewed'), workflow('new')]), \
+                patch.object(native, 'CI_JOB_SHA256', (digest,)):
+            native.ci_producer('old', 'now')
+
+    def test_a_schema_2_suite_must_have_run_every_journey_itself(self):
+        whole = {'schema': 2, 'status': 'passed', 'native_suite_complete': True,
+                 'selected_tests': ['S/a', 'S/b'], 'retained_passes': {}}
+        with patch.object(native, 'required_tests', return_value=['S/a', 'S/b']), \
+                patch.object(native, 'verify_tv_cases', return_value={'S/a', 'S/b'}) as cases:
+            native.verify_tv_suite(whole, 'log', HEAD)
+            for edit in ({'status': 'failed'}, {'native_suite_complete': False}, {'selected_tests': ['S/a']},
+                         {'selected_tests': [], 'retained_passes': {'S/a': {}, 'S/b': {}}},
+                         {'retained_passes': {'S/b': {}}}):
+                with self.subTest(edit=edit), self.assertRaises(ReceiptError):
+                    native.verify_tv_suite({**whole, **edit}, 'log', HEAD)
+            cases.return_value = {'S/a'}
+            with self.assertRaises(ReceiptError):
+                native.verify_tv_suite(whole, 'log', HEAD)
+
+    def test_a_run_that_retained_every_journey_supplies_none(self):
+        """Its receipt names no executed journey, and it has no transcript."""
+        receipt = {'schema': 2, 'source_sha': HEAD, 'source_dirty': False, 'source_tree_sha256': 'digest',
+                   'required_tests': ['S/a'], 'selected_tests': [], 'retained_passes': {'S/a': {}},
+                   'status': 'passed', 'xcode': native.XCODE, 'runtime': native.RUNTIME}
+        with patch.object(native, 'required_tests', return_value=['S/a']), \
+                patch.object(native, 'full_source_digest', return_value='digest'), \
+                self.assertRaisesRegex(ReceiptError, 'selection'):
+            native.verify_tv_cases(receipt, '', HEAD)
+        packed = io.BytesIO()
+        with zipfile.ZipFile(packed, 'w') as archive:
+            archive.writestr('receipt.json', json.dumps(receipt))
+        with patch.object(native, 'required_tests', return_value=['S/a']), \
+                patch.object(native, 'origin', return_value={'commit': HEAD, 'environment_contract': {}}), \
+                patch.object(native, 'case_input_compatibility', return_value=set()), \
+                patch.object(native, 'unchanged', return_value=True), \
+                patch.object(native, 'download', side_effect=lambda *_: io.BytesIO(packed.getvalue())):
+            self.assertEqual(native.adopt_tv_cases(None, {}, NOW, 20, [self.ARTIFACT])['pending'], ['S/a'])
+            self.assertEqual(native.adopt(None, {}, NOW, 20, [self.ARTIFACT]), {})
+
+    def test_journeys_are_collected_newest_first_until_none_is_missing(self):
+        artifacts = [{'id': rid, 'run_id': rid, 'name': f'tv-navigation-{rid}-1'} for rid in (4, 6, 5)]
+        ran = {6: {'S/a'}, 5: {'S/a', 'S/b'}, 4: {'S/b'}}
+        seen = []
+
+        def origin(api, artifact, *rest, **options):
+            seen.append(artifact['run_id'])
+            return {'commit': artifact['run_id'], 'run': artifact['run_id'], 'environment_contract': {}}
+        with patch.object(native, 'required_tests', return_value=['S/a', 'S/b']), \
+                patch.object(native, 'origin', side_effect=origin), \
+                patch.object(native, 'case_input_compatibility', return_value=set()), \
+                patch.object(native, 'download', side_effect=lambda *_: io.BytesIO()), \
+                patch.object(native, 'archive_member', return_value=b'{}'), \
+                patch.object(native, 'input_digest', return_value='inputs'), \
+                patch.object(native, 'verify_tv_cases', side_effect=lambda receipt, log, commit: ran[commit]):
+            cases = native.adopt_tv_cases(None, {}, NOW, 20, artifacts)
+            self.assertEqual({test: row['run'] for test, row in cases['passes'].items()}, {'S/a': 6, 'S/b': 5})
+            self.assertEqual((cases['pending'], seen), ([], [6, 5]))
+            partial = native.adopt_tv_cases(None, {}, NOW, 20, artifacts[1:2])
+            self.assertEqual((list(partial['passes']), partial['pending']), (['S/a'], ['S/b']))
+
+    def test_own_history_is_looked_up_by_name_beyond_the_newest_uploads(self):
+        calls, commits = [], {30: 'same', 29: 'changed', 28: 'foreign', 27: 'same', 99: 'same'}
+
+        class API:
+            def get(self, path, query=None):
+                calls.append((path, query))
+                if path == '/pulls/12':
+                    return {'head': {'ref': 'effort/example'}}
+                if path == '/actions/runs':
+                    rows = [30, 28, 99] if query['workflow_id'] == 'ci.yml' else [29, 27]
+                    return {'workflow_runs': [{'id': rid, 'commit_sha': commits[rid]} for rid in rows]}
+                name = query['name']
+                rid = int(name.rsplit('-', 2)[1])
+                return [{'id': rid * 10, 'name': name, 'run_id': rid, 'expired': rid == 30},
+                        {'id': 1, 'name': name, 'run_id': 1, 'expired': False}]
+        with patch.object(native, 'commit_available', return_value=True), \
+                patch.object(native, 'ancestor', side_effect=lambda commit, now: commit != 'foreign'), \
+                patch.object(native, 'reusable_families',
+                             side_effect=lambda commit, now: ['tv_navigation'] if commit == 'same' else []):
+            found = native.own_artifacts(API(), {'pr': 12}, NOW, 50)
+            self.assertEqual([row['id'] for row in found], [270])
+            self.assertEqual([query['ref'] for path, query in calls if path == '/actions/runs'],
+                             ['refs/heads/effort/example', 'refs/pull/12/head'])
+            self.assertEqual([query['name'] for path, query in calls if path == '/actions/artifacts'],
+                             ['tv-navigation-30-1', 'tv-navigation-27-1'])
+
+    def test_own_history_is_bounded_and_survives_a_failing_forge(self):
+        class API:
+            looked = 0
+            def get(self, path, query=None):
+                if path.startswith('/pulls/'):
+                    return {'head': {'ref': 'x'}}
+                if path == '/actions/runs':
+                    return {'workflow_runs': [{'id': rid, 'commit_sha': 'same'} for rid in range(1, 40)]}
+                self.looked += 1
+                if self.looked == self.fail:
+                    raise ReceiptError('unavailable')
+                rid = int(query['name'].rsplit('-', 2)[1])
+                return [{'id': rid, 'name': query['name'], 'run_id': rid, 'expired': False}] if rid < 30 else []
+        # Runs 39 to 30 never had an Apple job, so they do not use up the bound.
+        for fail, expected in ((0, native.MAX_OWN_RUNS), (13, 2)):
+            api = API()
+            api.fail = fail
+            with self.subTest(fail=fail), patch.object(native, 'commit_available', return_value=True), \
+                    patch.object(native, 'ancestor', return_value=True), \
+                    patch.object(native, 'reusable_families', return_value=['tv_navigation']):
+                self.assertEqual(len(native.own_artifacts(api, {'pr': 12}, NOW, 50)), expected)
+
+    def test_a_changed_input_makes_its_family_not_worth_a_lookup(self):
+        for path, families in (('README.md', ['tv_navigation', 'desktop_macos']),
+                               ('clients/apple/App/New.swift', ['desktop_macos']),
+                               ('clients/server-tray/macos/build', ['tv_navigation']),
+                               ('clients/apple/UITests/TVLiveNavigationTests.swift',
+                                ['tv_navigation', 'desktop_macos']),  # may be a reviewed transition
+                               ('Makefile', ['tv_navigation'])):
+            with self.subTest(path=path), patch.object(native, 'git', return_value=path + '\0'):
+                self.assertEqual(native.reusable_families('old', NOW), families)
+
+    def consume(self, arguments, **patches):
+        """Run main() as the qualification; return its report and step outputs."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            report, output = root / 'receipt.json', root / 'output'
+            output.write_text('')
+            if 'plan' in patches:
+                report.write_text(json.dumps(patches.pop('plan')))
+            with patch.dict('os.environ', {'GITHUB_EVENT_NAME': 'workflow_dispatch', 'GITHUB_RUN_ID': '20',
+                                           'GITHUB_OUTPUT': str(output)}), \
+                    patch.object(native, 'DEADLINE', None), \
+                    patch.object(native, 'REPORT', report), patch.object(native, 'git', return_value=NOW), \
+                    patch.object(native, 'required_tests', return_value=['S/a', 'S/b']), \
+                    patch.multiple(native, **patches):
+                native.main(arguments)
+            return json.loads(report.read_text()), output.read_text()
+
+    def test_a_qualification_without_usable_evidence_runs_everything(self):
+        everything = {'required_tests': ['S/a', 'S/b'], 'passes': {}, 'pending': ['S/a', 'S/b']}
+        for error in (ReceiptError('This run qualifies no promotion'), OSError('forge down'), KeyError('number'),
+                      RecursionError('nesting'), AssertionError('a bug')):
+            with self.subTest(error=error):
+                report, output = self.consume([], qualification_context=Mock(side_effect=error))
+                self.assertEqual((report['tv_cases'], report['adoptions']), (everything, {}))
+                self.assertEqual((report['current_commit'], report['current_run']), (NOW, 20))
+                self.assertEqual(output, 'tv_navigation=false\ndesktop_macos=false\n')
+        context = Mock(return_value=(None, {'pr': 12}, NOW, 20))
+        report, _ = self.consume([], qualification_context=context,
+                                 discover_artifacts=Mock(side_effect=ReceiptError('no history')))
+        self.assertEqual(report['tv_cases'], everything)
+
+    def test_a_qualification_plan_that_no_longer_holds_retains_nothing(self):
+        cases = {'required_tests': ['S/a', 'S/b'], 'passes': {'S/a': {'artifact': 3, 'test': 'S/a'}},
+                 'pending': ['S/b']}
+        plan = {'scope': {'pr': 12}, 'current_commit': NOW, 'current_run': 20, 'tv_cases': cases}
+        context = Mock(return_value=(None, {'pr': 12}, NOW, 20))
+        found = Mock(return_value=[])
+        report, output = self.consume(['--verify-tv-plan'], plan=plan, qualification_context=context,
+                                      planned_artifacts=found, adopt_tv_cases=Mock(return_value=cases))
+        self.assertEqual((report, output), (plan, ''))
+        for name, edit, patches in (
+                ('another run', {'current_run': 19}, {}), ('another scope', {'scope': {'pr': 13}}, {}),
+                ('moved promotion', {}, {'qualification_context': Mock(side_effect=ReceiptError('moved'))})):
+            with self.subTest(name):
+                report, output = self.consume(['--verify-tv-plan'], plan={**plan, **edit}, **{
+                    'qualification_context': context, 'planned_artifacts': found,
+                    'adopt_tv_cases': Mock(return_value=cases), **patches})
+                self.assertEqual((report['tv_cases']['passes'], report['tv_cases']['pending'], output),
+                                 ({}, ['S/a', 'S/b'], ''))
+
+    def test_a_pass_that_no_longer_authenticates_is_due_and_the_others_stay(self):
+        kept, lost = {'artifact': 3, 'test': 'S/a'}, {'artifact': 4, 'test': 'S/b'}
+        plan = {'scope': {'pr': 12}, 'current_commit': NOW, 'current_run': 20,
+                'adoptions': {'desktop_macos': {'run': 9}},
+                'tv_cases': {'required_tests': ['S/a', 'S/b'], 'passes': {'S/a': kept, 'S/b': lost}, 'pending': []}}
+        context = Mock(return_value=(None, {'pr': 12}, NOW, 20))
+        for second in ({}, {'S/b': {**lost, 'artifact': 5}}):  # gone, or not the planned one
+            actual = {'required_tests': ['S/a', 'S/b'], 'passes': {'S/a': kept, **second}, 'pending': []}
+            with self.subTest(second=second):
+                report, _ = self.consume(['--verify-tv-plan'], plan=plan, qualification_context=context,
+                                         planned_artifacts=Mock(), adopt_tv_cases=Mock(return_value=actual))
+                self.assertEqual((report['tv_cases']['passes'], report['tv_cases']['pending']),
+                                 ({'S/a': kept}, ['S/b']))
+                self.assertEqual(report['adoptions'], plan['adoptions'])
+        report, _ = self.consume(['--verify-tv-plan'], plan=plan,
+                                 qualification_context=Mock(side_effect=ReceiptError('moved')))
+        self.assertEqual((report['tv_cases']['passes'], report['adoptions']), ({}, plan['adoptions']))
+
+    def test_the_search_stops_at_its_time_limit(self):
+        with patch.object(native, 'DEADLINE', 0), patch.object(native, 'required_tests', return_value=['S/a']), \
+                patch.object(native, 'origin', side_effect=AssertionError('searched on')):
+            self.assertEqual(native.adopt(None, {}, NOW, 20, [self.ARTIFACT]), {})
+            self.assertEqual(native.adopt_tv_cases(None, {}, NOW, 20, [self.ARTIFACT])['pending'], ['S/a'])
+
+    def test_two_passes_over_an_origin_ask_the_forge_once(self):
+        api = Mock()
+        read = api.bytes
+        read.side_effect = [b'one', b'two']
+        native.remember_reads(api)
+        self.assertEqual([api.bytes('/a'), api.bytes('/a'), api.bytes('/a', {'page': 2})], [b'one', b'one', b'two'])
+
+    def test_the_current_qualification_is_bound_like_an_origin(self):
+        forge = Forge()
+        forge.run['id'] = 20
+        binding = {'schema': 1, 'repository': 'o/r', 'pull_request': 12, 'head_ref': 'effort/example',
+                   'base_ref': 'main', 'head_sha': HEAD, 'base_sha': BASE}
+        environment = {'GITHUB_SHA': HEAD, 'GITHUB_RUN_ID': '20', 'GITHUB_RUN_ATTEMPT': '1',
+                       'GITHUB_SERVER_URL': 'https://forge.invalid', 'GITHUB_API_URL': 'https://forge.invalid/api/v1',
+                       'GITHUB_REPOSITORY': 'o/r', 'GITHUB_TOKEN': 'x'}
+
+        def context(binding=binding, **changes):
+            with patch.dict('os.environ', {**environment, 'PROMOTION_BINDING': json.dumps(binding) if binding else '',
+                                           **changes}), \
+                    patch.object(native, 'git', side_effect=lambda *a: HEAD if a[0] == 'rev-parse' else ''), \
+                    patch.object(native, 'API', return_value=forge), \
+                    patch.object(native, 'commit_available', return_value=True), \
+                    patch.object(native, 'ancestor', return_value=True):
+                return native.qualification_context()
+        self.assertEqual(context(), (forge, {'repository': 1, 'pr': 12}, HEAD, 20))
+        for name, call in (
+                ('no promotion', lambda: context(binding=None)),
+                ('another head', lambda: context(binding={**binding, 'head_sha': NOW})),
+                ('another pull request', lambda: context(binding={**binding, 'pull_request': 13})),
+                ('another repository', lambda: context(binding={**binding, 'repository': 'o/x'})),
+                ('another checkout', lambda: context(GITHUB_SHA=NOW)),
+                ('a rerun', lambda: context(GITHUB_RUN_ATTEMPT='2')),
+                ('another forge', lambda: context(GITHUB_API_URL='https://else.invalid/api/v1'))):
+            with self.subTest(name), self.assertRaises(ReceiptError):
+                call()
+        for edit in ({'state': 'closed'}, {'head': {**forge.pull['head'], 'sha': NOW}}):
+            saved, forge.pull = forge.pull, {**forge.pull, **edit}
+            with self.subTest(edit=edit), self.assertRaises(ReceiptError):
+                context()
+            forge.pull = saved

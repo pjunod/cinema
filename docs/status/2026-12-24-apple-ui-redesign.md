@@ -1,0 +1,1 @@
+- **2026-12-24 · Apple UI redesign:** Claude (E-AC1F4D0E9B), in review on `claude/apple-ui-redesign`. Shared libraries rebuilt; Live TV picture sizes with the guide in the page; five-tab iPhone bar; Settings rows explain themselves. Simulators only. Next: merge, then physical devices. [Ledger](../clients/APPLE-UI-REDESIGN.md).

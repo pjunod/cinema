@@ -138,4 +138,26 @@ class PlaybackTargetDeadlineTest {
         assertNull(deadline.sample(viewerRetry, true, true, 36_000, successor))
         assertFalse("explicit Retry is a fresh viewer command", deadline.sample(viewerRetry, true, true, 44_000, successor)!!.terminal)
     }
+
+    @Test
+    fun aRestartedWaitDoesNotSpendTheOneRecovery() {
+        val intent = PlaybackIntent(initialQuality = PlaybackQuality.Auto)
+        val pending = intent.beginSeek(90_000, 1_200_000)
+        val deadline = PlaybackTargetDeadline()
+        deadline.sample(pending, true, true, 0)
+        val first = deadline.sample(pending, true, true, 8_000)!!
+        assertFalse(first.terminal)
+        // The caller opened something different (the same media untunnelled).
+        assertTrue(deadline.restartWait(first, 8_000))
+        assertNull(deadline.sample(pending, true, true, 15_000))
+        val second = deadline.sample(pending, true, true, 16_000)!!
+        assertFalse("the recovery is still there", second.terminal)
+        assertTrue(deadline.recover(second, 16_000))
+        val third = deadline.sample(pending, true, true, 24_000)!!
+        assertTrue(third.terminal)
+        // A terminal deadline can wait again, and is terminal again.
+        assertTrue(deadline.restartWait(third, 24_000))
+        assertFalse(deadline.restartWait(third, 24_000))
+        assertTrue(deadline.sample(pending, true, true, 32_000)!!.terminal)
+    }
 }

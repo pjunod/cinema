@@ -68,6 +68,10 @@ pub struct SourceFragmentClock {
 /// exactly [`crate::fmp4::hevc_sample_cbs_annex_b_len`] of the sample. Either
 /// equality is exact: a sample whose bytes are not inside its fragment, or
 /// that does not parse, matches only by the first.
+///
+/// A sample whose RPU was folded in from a metadata track
+/// (`fmp4::metadata_track`) holds one unit its clock packet never had, so it
+/// matches, as exactly, by either size without that unit.
 pub fn packet_size_frames_sample(
     packet_size: u64,
     sample: &crate::fmp4::Sample,
@@ -88,13 +92,31 @@ fn packet_size_frames_kept_sample(
     dropped: u32,
 ) -> bool {
     let dropped = u64::from(dropped);
-    packet_size == u64::from(sample.size) + dropped
-        || (video.codec == Some(crate::fmp4::VideoCodec::Hevc)
-            && bytes.is_some_and(|bytes| {
-                crate::fmp4::hevc_sample_cbs_annex_b_len(bytes, video.nal_length_size).is_ok_and(
-                    |len| u64::try_from(len).is_ok_and(|len| len + dropped == packet_size),
-                )
-            }))
+    let size = u64::from(sample.size) + dropped;
+    if video.joined_rpus {
+        // An RPU closes its picture, so Annex B gives it a three-byte start code.
+        let width = video.nal_length_size;
+        return bytes.is_some_and(|bytes| {
+            crate::fmp4::sole_rpu_len(bytes, width).is_some_and(|rpu| {
+                packet_size + rpu + u64::from(width) == size
+                    || crate::fmp4::hevc_sample_cbs_annex_b_len(bytes, width)
+                        .is_ok_and(|annex_b| packet_size + rpu + 3 == annex_b as u64 + dropped)
+            })
+        });
+    }
+    if packet_size == size {
+        return true;
+    }
+    if video.codec != Some(crate::fmp4::VideoCodec::Hevc) {
+        return false;
+    }
+    let Some(bytes) = bytes else {
+        return false;
+    };
+    let Ok(annex_b) = crate::fmp4::hevc_sample_cbs_annex_b_len(bytes, video.nal_length_size) else {
+        return false;
+    };
+    packet_size == annex_b as u64 + dropped
 }
 
 /// Associate every selected-video sample with its same-input clock packet.

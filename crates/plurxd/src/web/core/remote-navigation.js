@@ -1,6 +1,6 @@
 "use strict";
 // Semantic navigation only. This registry does not authenticate a sender.
-// registerScope({id,root,back,home,text,nextPage}) replaces the active scope.
+// registerScope({id,root,back,home,text,nextPage,info}) replaces the active scope.
 // registerAction({id,element,label,activate}) installs a typed app closure.
 // Registration is local trusted application code; no wire selectors/closures.
 const CinemaRemote=(()=>{

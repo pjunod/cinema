@@ -49,6 +49,8 @@ struct ReaderView: View {
     @Environment(\.dismiss) private var dismiss
     let context: ReaderContext
     @State private var errorMessage: String?
+    /// The web reader is loaded from, and talks to, one origin.
+    @State private var originHold: Session.OriginHold?
 
     var body: some View {
         ZStack {
@@ -68,12 +70,14 @@ struct ReaderView: View {
                     Text(errorMessage)
                 } actions: {
                     Button("Close") { dismiss() }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.accentProminent)
                 }
                 .padding(24)
                 .background(.ultraThinMaterial)
             }
         }
+        .onAppear { originHold = Session.shared.holdOrigin() }
+        .onDisappear { originHold = nil }
         .onChange(of: model.phase) { _, phase in
             if phase != .ready { dismiss() }
         }

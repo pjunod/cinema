@@ -52,7 +52,8 @@ The two edges that changed on 2026-09-02, and why:
 - **timeline → scrub → commit.** Previously Android's slider committed a
   1 %-of-film seek on every press and tvOS needed an invisible "engage"
   click before Left/Right meant anything (audit §1 M2). Now Left/Right on
-  the bar always *preview* (time label and fill move, nothing is fetched),
+  the bar always *preview* (time label and fill move; nothing about the
+  stream is fetched, only the picture for the bar when the server has one),
   Select commits, Back cancels. On transcode and remux a committed seek
   reopens the server session, so preview-then-commit is also the difference
   between one reopen per intention and one per keypress.
@@ -223,7 +224,7 @@ _Generated from [`tests/playback/player-input-contract.json`](../../tests/playba
 | `activate` | Press the focused control. |
 | `toggle_play` | Play/pause. Chrome reveals if hidden and the hide timer restarts. |
 | `skip` | Immediate relative seek of ±`steps.skip_seconds`. Chrome reveals if hidden. |
-| `preview` | Enter or continue `scrub`: move the pending position by the acceleration ladder; no seek, no network. |
+| `preview` | Enter or continue `scrub`: move the pending position by the acceleration ladder; no seek and no playback request. |
 | `commit` | Seek to the pending position; return to `timeline` with chrome visible. |
 | `cancel` | Discard the pending position; return to `timeline`. |
 | `cancel_then_focus_transport` | `cancel`, then `focus_transport`. |
@@ -643,6 +644,10 @@ Down, Home and End scroll the page and leave focus where it is. They are not
 contract inputs: like Home and End on the timeline, the web adapter answers
 them itself. The panel scrolls its own page because its header sits beside the
 scroller, where the browser's default would scroll the page behind the player.
+A paired phone or CEC remote reads the open panel with the same directions,
+wherever focus is, and Back closes it (TV-REMOTE-PROTOCOL.md §1). While a seek
+is pending or a failure prompt is up, those come first (§2.2) and the remote
+stays restricted.
 On televisions each group is one focus stop, every row stays reachable to
 VoiceOver and TalkBack, and pages never scroll (design §3). Phone rows stack; wider displays keep
 source and player measurements beside each other.
@@ -867,9 +872,10 @@ Session kinds: **D** Direct play: the file is sent as stored. **R** Direct strea
 - **Not a redesign of the chrome.** Same buttons, same icons, same themes.
   Only *where the bar sits*, *what a press does*, and *when the chrome
   hides* change.
-- **Not thumbnails, chapters or a time bubble on the bar.** The preview is
-  the time label and the fill. Add those later behind the same `preview`
-  outcome; the contract does not need to change.
+- **Not what the preview looks like.** The contract moves the pending
+  position; the picture and time over the bar are drawn from that position
+  by a separate loader ([SCRUB-PREVIEWS.md](../server/SCRUB-PREVIEWS.md)).
+  No outcome waits for a picture, and a missing one changes nothing here.
 - **Not the offline reader, the lightbox, or the connect dialog.** They
   have their own key maps; the audit lists their gaps (§3.3 items 9–10)
   and the plan's M5 picks them up after the players agree.

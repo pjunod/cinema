@@ -398,6 +398,11 @@ pub struct VodSettings {
 pub use crate::fragment_admission::OutputPreparation;
 pub use crate::playback_control::Terminal;
 
+/// What a shared session is listed as where its facts must not appear: a
+/// viewer from another server has no account here.
+pub const SHARED_VIEWER_NAME: &str = "Shared viewer";
+pub const SHARED_PLAYBACK_TITLE: &str = "Shared playback";
+
 /// The create answer plus the request facts an idempotent replay echoes.
 #[derive(Debug)]
 pub struct RecoveredVod {
@@ -1776,6 +1781,8 @@ mod generation;
 #[cfg(any(test, feature = "test-support"))]
 pub use generation::copy_video_pipeline;
 use generation::*;
+#[path = "vod/copied_audio.rs"]
+pub(crate) mod copied_audio;
 #[path = "vod/stream_format.rs"]
 mod stream_format;
 

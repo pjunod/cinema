@@ -87,6 +87,7 @@ pub(super) fn session(node_id: &str, directory: PathBuf, generation: i64) -> Arc
         signal_cache: tokio::sync::Mutex::new(None),
         transport: StdMutex::new(None),
         seat_reserved: AtomicBool::new(false),
+        start_counted: AtomicBool::new(false),
         consumer: StdMutex::new(None),
     })
 }

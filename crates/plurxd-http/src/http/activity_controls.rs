@@ -436,11 +436,11 @@ async fn stop_stream_here(state: &AppState, kind: StreamKind, id: &str) -> Resul
                     )),
                 }
             } else if id.starts_with("source-s-") {
-                match state.transcode.stop_source_processed_session(id).await {
+                match state.transcode.stop_source_session(id).await {
                     Ok(true) => Ok(stopped),
-                    Ok(false) => Err(ApiError::NotFound("Source processed session")),
+                    Ok(false) => Err(ApiError::NotFound("shared stream")),
                     Err(_) => Err(ApiError::ServiceUnavailable(
-                        "Source processed work is still settling; try again shortly.".to_owned(),
+                        "The shared stream is still closing; try again shortly.".to_owned(),
                     )),
                 }
             } else {

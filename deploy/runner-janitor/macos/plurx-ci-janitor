@@ -7,7 +7,7 @@
 # launchd instead of systemd, a process-tree idle check instead of a cgroup one.
 #
 # One difference matters and is not cosmetic. `systemctl stop` waits for a
-# running job -- the Linux installer raises TimeoutStopSec to 30 minutes for
+# running job -- the Linux installer raises TimeoutStopSec to 181 minutes for
 # exactly that -- and `launchctl bootout` does not: launchd sends SIGTERM and
 # SIGKILLs about twenty seconds later, which would kill a running Xcode build.
 # So on macOS the idle check is not a courtesy, it is the whole safety

@@ -390,6 +390,8 @@ async fn original_copy_task(
             work.limits,
             &work.source,
             work.video,
+            // `CopyPipeCommand` admits a start at zero and nothing else.
+            crate::transcode::rolling_copy_film_zero_seconds(&work.source, 0.0),
             work.parser,
         )
         .await;
@@ -456,6 +458,22 @@ impl OwnedPhysicalGraph {
                 finished: Arc::clone(&record.finished),
                 completion: Arc::clone(&record.completion),
             })
+        }
+    }
+
+    /// Observe whether the original root has exited, without reaping it. This
+    /// grants no root, pipe or job closure: the original wait still owns them.
+    #[cfg(target_os = "linux")]
+    pub(in crate::adaptive_resources) async fn peek_root_exit(
+        &self,
+        root: GraphRoot,
+    ) -> io::Result<Option<std::process::ExitStatus>> {
+        let custody = self.custody();
+        let mut members = custody.members.lock().await;
+        let member = root_member(custody, &mut members, root)?;
+        match member.exit_status {
+            Some(status) => Ok(Some(status)),
+            None => member.child.peek_exit(),
         }
     }
 

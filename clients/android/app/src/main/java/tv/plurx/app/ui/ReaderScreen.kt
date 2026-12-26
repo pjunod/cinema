@@ -87,6 +87,8 @@ fun ReaderScreen(itemId: Long, fileId: Long, onExit: () -> Unit) {
     // while the old origin is still loading, its WebView must never receive
     // the new server's bearer.
     val origin = remember { Session.origin }
+    // The web reader is loaded from, and talks to, that one origin.
+    HoldApiOrigin()
     val shell = remember(origin) { NativeReaderHandoff.shellUrl(origin) }
     var error by remember(shell) {
         mutableStateOf<String?>(shell?.let { null } ?: "The saved Cinema server address is invalid.")
@@ -131,7 +133,7 @@ fun ReaderScreen(itemId: Long, fileId: Long, onExit: () -> Unit) {
                             override fun onPageFinished(view: WebView, url: String) {
                                 if (started) return
                                 val token = Session.token
-                                val script = token?.takeIf { Session.origin == origin }
+                                val script = token?.takeIf { Session.origin == origin && Session.mayReceiveToken(origin) }
                                     ?.let { NativeReaderHandoff.startScript(it, itemId, fileId) }
                                 if (script == null || !url.startsWith(shell)) {
                                     onExit()

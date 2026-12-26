@@ -2352,7 +2352,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn stalled_snapshot_bodies_reject_same_class_admission_promptly() {
         let directory = generation_tempdir();
         let bytes = vec![0x5a; (RESPONSE_SMALL_MAX_MIB as usize + 1) * 1024 * 1024];
@@ -2379,13 +2379,17 @@ mod tests {
             .await
             .expect("hold medium response class");
 
+        // The clock is paused, and Tokio does not advance it while file work
+        // runs. Only a wait for admission can move it, however busy the machine.
+        let started = tokio::time::Instant::now();
         let observed = tokio::time::timeout(
-            std::time::Duration::from_millis(50),
+            std::time::Duration::from_secs(10),
             manifest.open_verified_object(directory.path(), "seg00000.ts"),
         )
         .await
-        .expect("admission result must be prompt");
+        .expect("admission must not wait for the held class");
         assert!(matches!(observed, Err(VerifiedObjectError::Capacity)));
+        assert_eq!(started.elapsed(), std::time::Duration::ZERO);
         drop(stalled_body);
     }
     fn test_receipt(qualification: Qualification) -> ProducerHealthReceipt {

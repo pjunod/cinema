@@ -387,7 +387,7 @@ fn descendant_of(pid: u32, generation: &str) -> Result<bool> {
     }
     Ok(false)
 }
-/// Hooks do NOT take the app lock. Root journal + live process ancestry is authority, never an environment variable.
+/// Hooks do NOT take the app lock while a controller installs packages. Root journal + live process ancestry is authority, never an environment variable.
 pub fn hook_check(i: &InstallationV1, package: &str, version: &str, phase: &str) -> Result<bool> {
     #[cfg(not(target_os = "linux"))]
     let _ = version;
@@ -405,9 +405,19 @@ pub fn hook_check(i: &InstallationV1, package: &str, version: &str, phase: &str)
     }
     let root = i.state_dir()?;
     let transactions = root.child("transactions", false)?;
-    let Some(j) = crate::transaction::read_active(&root, &transactions)? else {
+    let Some(mut j) = crate::transaction::read_active(&root, &transactions)? else {
         return Ok(false);
     };
+    // Such a journal installs nothing, so no controller above this hook holds
+    // the lock for it; a restart still in progress makes this Busy.
+    if crate::transaction::restores_unchanged(i, &j) {
+        let store = crate::transaction::TransactionStore::locked(i)?;
+        store.settle_unchanged(i, crate::supervisor::observe(i)?.process.is_some())?;
+        let Some(settled) = store.active()? else {
+            return Ok(false);
+        };
+        j = settled;
+    }
     if j.terminal() {
         return Ok(false);
     }

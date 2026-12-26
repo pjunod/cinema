@@ -706,8 +706,19 @@ mod tests {
             }
         }
 
+        /// Opens the journal once its lock is free. A child another test is
+        /// starting shares every open file until it execs, so a lock this
+        /// test just dropped can stay held for a moment.
         fn journal(&self) -> Journal {
-            Journal::open(&self.path, self.binding.source, self.binding.protocol).unwrap()
+            let started = std::time::Instant::now();
+            loop {
+                match Journal::open(&self.path, self.binding.source, self.binding.protocol) {
+                    Err(Error::Busy) if started.elapsed().as_secs() < 10 => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    opened => return opened.unwrap(),
+                }
+            }
         }
 
         fn intent(&self, slot: u8) -> Intent {

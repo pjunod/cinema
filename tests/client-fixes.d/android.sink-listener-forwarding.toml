@@ -1,8 +1,0 @@
-# A Kotlin `by` delegation dropped the eight sound-sink notices Media3 declares as Java default methods; the app never heard a track open.
-[[fixes]]
-id = "android.sink-listener-forwarding"
-commits = ["4ae7492c3fda6da41c2628b04011bf98d83fda73"]
-source = "clients/android/app/src/main/java/tv/plurx/app/player/PreparedFrameRenderersFactory.kt"
-source_anchor = "internal fun forwardingSinkListener(listener: AudioSink.Listener, released: () -> Unit): AudioSink.Listener ="
-test = "clients/android/app/src/test/java/tv/plurx/app/player/SinkListenerForwardingTest.kt"
-test_anchor = "fun everyNoticeOfTheSinkReachesTheListenerItWraps()"
