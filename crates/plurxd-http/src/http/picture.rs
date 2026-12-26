@@ -18,6 +18,7 @@ use plurx_core::playback::picture::{
 };
 use plurx_core::playback::{Decision, DeviceCaps};
 use plurx_core::store::background_jobs::{JobKind, JobState};
+use plurx_core::transcode::dv_fel_qualification::FelAnswer;
 
 use crate::state::AppState;
 
@@ -91,8 +92,9 @@ pub(crate) async fn picture_for_decision(
             }
         }
     };
-    // Full FEL's qualify stage reads this node's stored verdict, so a title
-    // already measured does not read as one the next play will measure.
+    // A Full FEL upgrade reads this node's stored verdict, the one its plays
+    // obey: a refused title is offered no upgrade, and a measured one does
+    // not read as one the next play will measure.
     let fel_verdict = match (&upgrade, probe_json) {
         (
             UpgradeOutlook::Admitted {
@@ -124,13 +126,13 @@ pub(crate) async fn picture_for_decision(
 }
 
 #[cfg(target_os = "linux")]
-async fn stored_fel_verdict(state: &AppState, file: &MediaFile, probe: &str) -> Option<bool> {
+async fn stored_fel_verdict(state: &AppState, file: &MediaFile, probe: &str) -> Option<FelAnswer> {
     state.transcode.native_fel_stored_verdict(file, probe).await
 }
 
 /// Hosts other than Linux never upgrade to Full FEL.
 #[cfg(not(target_os = "linux"))]
-async fn stored_fel_verdict(_: &AppState, _: &MediaFile, _: &str) -> Option<bool> {
+async fn stored_fel_verdict(_: &AppState, _: &MediaFile, _: &str) -> Option<FelAnswer> {
     None
 }
 

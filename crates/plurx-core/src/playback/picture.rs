@@ -9,6 +9,7 @@
 use serde::Serialize;
 
 use crate::scan::dv_title::TitleElKind;
+use crate::transcode::dv_fel_qualification::{FelAnswer, FelRefusal};
 use crate::transcode::dv_processing::DvDestination;
 
 /// The source picture, from the probe and the complete-title scan.
@@ -79,10 +80,10 @@ pub struct PictureFacts<'a> {
     pub delivered: DeliveredPicture,
     pub upgrade: UpgradeOutlook,
     pub title_scan: TitleScan,
-    /// This node's stored FEL verdict covering the title's native recipe:
-    /// `Some(admitted)` once measured, `None` while unmeasured. Only a Full
-    /// FEL upgrade reads it.
-    pub fel_verdict: Option<bool>,
+    /// What this node's plays will find stored about the title's full FEL at
+    /// its native recipe; `None` while unmeasured. Only a Full FEL upgrade
+    /// reads it.
+    pub fel_verdict: Option<FelAnswer>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -98,7 +99,8 @@ pub enum PictureState {
     Preparing,
     /// The enhancement's Playback setting is off.
     OffInSettings,
-    /// Nothing would be added: the row shows only the format.
+    /// Nothing would be added: the row shows only the format, and for a title
+    /// whose Full FEL is refused, why it stays there.
     None,
 }
 
@@ -201,10 +203,61 @@ fn stage(
     }
 }
 
+/// The qualify stage of a title whose verdict is stored.
+fn qualified_stage(answer: FelAnswer) -> PictureStage {
+    let detail = match answer {
+        FelAnswer::Admitted => "Measured",
+        FelAnswer::Refused(FelRefusal::NoFullLayer) => "This title has no full enhancement layer",
+        FelAnswer::Refused(FelRefusal::RendererRefused) => {
+            "This title's layer cannot be reconstructed"
+        }
+        FelAnswer::Refused(FelRefusal::TooDark) => "Too little of this title is lit to measure",
+        FelAnswer::Refused(FelRefusal::NoGain) => "Measured: adds less than re-encoding loses",
+    };
+    stage(
+        "qualify_fel",
+        "Qualify the FEL",
+        StageState::Done,
+        Some(detail.to_owned()),
+        None,
+    )
+}
+
+/// The row of a title whose Full FEL this node refused. Its ordinary plays
+/// here obey the stored verdict, whatever the title scan still has to do, so
+/// nothing is pending: no scan to wait for or Prepare, and no `ready` step.
+fn refused_fel_row(now: String, scan: &TitleScan, refusal: FelRefusal) -> PictureOutlook {
+    let why = match refusal {
+        FelRefusal::NoFullLayer => "this title has no full enhancement layer",
+        FelRefusal::RendererRefused => "this title's full FEL cannot be reconstructed",
+        FelRefusal::TooDark => "too little of this title is lit to measure full FEL",
+        FelRefusal::NoGain => "full FEL adds less than re-encoding loses",
+    };
+    let mut stages = Vec::new();
+    if *scan == TitleScan::Recorded {
+        stages.push(stage(
+            "title_scan",
+            "Title scan",
+            StageState::Done,
+            None,
+            None,
+        ));
+    }
+    stages.push(qualified_stage(FelAnswer::Refused(refusal)));
+    PictureOutlook {
+        next: Some(format!("Stays at {now}: {why}")),
+        now,
+        state: PictureState::None,
+        action: None,
+        setting: None,
+        stages,
+    }
+}
+
 fn stages_for(
     destination: DvDestination,
     scan: &TitleScan,
-    fel_verdict: Option<bool>,
+    fel_verdict: Option<FelAnswer>,
 ) -> Vec<PictureStage> {
     let (scan_state, scan_detail, job_id) = match scan {
         TitleScan::Recorded | TitleScan::NotApplicable => (StageState::Done, None, None),
@@ -229,20 +282,7 @@ fn stages_for(
         // one it runs on the first play after the scan, as the frozen play
         // plan decides the recipe. Prepare cannot do it ahead.
         stages.push(match fel_verdict {
-            Some(admitted) => stage(
-                "qualify_fel",
-                "Qualify the FEL",
-                StageState::Done,
-                Some(
-                    if admitted {
-                        "Measured"
-                    } else {
-                        "Measured: adds less than re-encoding loses"
-                    }
-                    .to_owned(),
-                ),
-                None,
-            ),
+            Some(answer) => qualified_stage(answer),
             None => stage(
                 "qualify_fel",
                 "Qualify the FEL",
@@ -305,6 +345,13 @@ pub fn picture_outlook(facts: &PictureFacts<'_>) -> PictureOutlook {
             destination,
             display_target_nits,
         } => {
+            // One delivery has one processed destination, so a refused Full
+            // FEL leaves no other upgrade to offer.
+            if let (DvDestination::Profile81, Some(FelAnswer::Refused(refusal))) =
+                (*destination, facts.fel_verdict)
+            {
+                return refused_fel_row(now, &facts.title_scan, refusal);
+            }
             let what = upgrade_label(*destination, *display_target_nits);
             // Every destination is better once the title scan has run: Profile
             // 8.1 must know the layer is full and qualify its recipe, and
@@ -408,30 +455,89 @@ mod tests {
         assert_eq!(row.stages[0].state, StageState::Todo);
     }
 
-    #[test]
-    fn a_stored_fel_verdict_reads_as_qualified_not_as_measured_on_the_next_play() {
-        let facts = |fel_verdict| PictureFacts {
+    fn full_fel(title_scan: TitleScan, fel_verdict: Option<FelAnswer>) -> PictureOutlook {
+        picture_outlook(&PictureFacts {
             source: p7_fel(Some(TitleElKind::Fel)),
             delivered: dv(8),
             upgrade: UpgradeOutlook::Admitted {
                 destination: DvDestination::Profile81,
                 display_target_nits: None,
             },
-            title_scan: TitleScan::Recorded,
+            title_scan,
             fel_verdict,
-        };
-        let unmeasured = picture_outlook(&facts(None));
-        assert_eq!(unmeasured.stages[1].id, "qualify_fel");
-        assert_eq!(unmeasured.stages[1].state, StageState::Current);
-        let measured = picture_outlook(&facts(Some(true)));
-        assert_eq!(measured.stages[1].state, StageState::Done);
-        assert_eq!(measured.stages[1].detail.as_deref(), Some("Measured"));
-        let refused = picture_outlook(&facts(Some(false)));
-        assert_eq!(refused.stages[1].state, StageState::Done);
-        assert_eq!(
-            refused.stages[1].detail.as_deref(),
-            Some("Measured: adds less than re-encoding loses")
-        );
+        })
+    }
+
+    #[test]
+    fn an_unmeasured_or_admitted_fel_title_still_promises_full_fel() {
+        for (verdict, state, detail) in [
+            (None, StageState::Current, "Measured during the first play"),
+            (Some(FelAnswer::Admitted), StageState::Done, "Measured"),
+        ] {
+            let row = full_fel(TitleScan::Recorded, verdict);
+            assert_eq!(row.state, PictureState::UpgradesInPlay);
+            assert_eq!(
+                row.next.as_deref(),
+                Some("Full FEL seconds after Play starts")
+            );
+            let ids: Vec<_> = row.stages.iter().map(|stage| stage.id).collect();
+            assert_eq!(ids, ["title_scan", "qualify_fel", "ready"]);
+            assert_eq!(row.stages[1].state, state);
+            assert_eq!(row.stages[1].detail.as_deref(), Some(detail));
+        }
+    }
+
+    #[test]
+    fn a_refused_fel_title_says_it_stays_and_why_with_nothing_pending() {
+        for (refusal, next, detail) in [
+            (
+                FelRefusal::NoGain,
+                "Stays at Dolby Vision 8.1: full FEL adds less than re-encoding loses",
+                "Measured: adds less than re-encoding loses",
+            ),
+            (
+                FelRefusal::NoFullLayer,
+                "Stays at Dolby Vision 8.1: this title has no full enhancement layer",
+                "This title has no full enhancement layer",
+            ),
+            (
+                FelRefusal::TooDark,
+                "Stays at Dolby Vision 8.1: too little of this title is lit to measure full FEL",
+                "Too little of this title is lit to measure",
+            ),
+            (
+                FelRefusal::RendererRefused,
+                "Stays at Dolby Vision 8.1: this title's full FEL cannot be reconstructed",
+                "This title's layer cannot be reconstructed",
+            ),
+        ] {
+            let row = full_fel(TitleScan::Recorded, Some(FelAnswer::Refused(refusal)));
+            assert_eq!(row.now, "Dolby Vision 8.1");
+            assert_eq!(row.next.as_deref(), Some(next));
+            assert_eq!(row.state, PictureState::None);
+            let ids: Vec<_> = row.stages.iter().map(|stage| stage.id).collect();
+            assert_eq!(ids, ["title_scan", "qualify_fel"]);
+            assert!(row
+                .stages
+                .iter()
+                .all(|stage| stage.state == StageState::Done));
+            assert_eq!(row.stages[1].detail.as_deref(), Some(detail));
+        }
+        // A scan the title is still due changes nothing: the verdict stands,
+        // so there is nothing to wait for or Prepare.
+        for scan in [
+            TitleScan::NotQueued,
+            TitleScan::Requested,
+            TitleScan::Pending {
+                job_id: "job-1".into(),
+                running: true,
+            },
+        ] {
+            let row = full_fel(scan, Some(FelAnswer::Refused(FelRefusal::NoGain)));
+            assert_eq!((row.state, row.action), (PictureState::None, None));
+            let ids: Vec<_> = row.stages.iter().map(|stage| stage.id).collect();
+            assert_eq!(ids, ["qualify_fel"]);
+        }
     }
 
     #[test]

@@ -48,6 +48,16 @@ test("the Picture row shows what plays now, what is next, and Prepare under it",
   assert.equal((html.match(/<li class="stg todo">/g)||[]).length,3);
 });
 
+test("a title whose FEL was refused says it stays, with no dot, no Prepare and no pending stage",()=>{
+  const html=ctx().pictureRowHtml("42",{now:"Dolby Vision 8.1",
+    next:"Stays at Dolby Vision 8.1: full FEL adds less than re-encoding loses",state:"none",stages:[
+      {id:"title_scan",label:"Title scan",state:"done"},
+      {id:"qualify_fel",label:"Qualify the FEL",state:"done",detail:"Measured: adds less than re-encoding loses"}]});
+  assert.match(html,/<span class="pic-next">Stays at Dolby Vision 8\.1: full FEL adds less than re-encoding loses<\/span>/);
+  assert.doesNotMatch(html,/pic-dot|pic-act|stg todo|stg current/);
+  assert.equal((html.match(/<li class="stg done">/g)||[]).length,2);
+});
+
 test("a stage that is a job links to it, and a plain row has no disclosure",()=>{
   const c=ctx();
   const preparing=c.pictureRowHtml("7",{now:"Dolby Vision 8.1",next:"Preparing Full FEL · title scan queued",

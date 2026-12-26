@@ -3654,6 +3654,93 @@ mod tests {
         ));
     }
 
+    /// The Picture row reads this answer and Play obeys the gate: both must
+    /// find the same stored verdict, or the row promises what Play declines.
+    #[tokio::test]
+    async fn the_picture_row_reads_the_verdict_the_play_gate_obeys() {
+        use crate::transcode::TranscodeManager;
+        let dir = crate::test_tempdir().expect("scratch");
+        let (state, file, document) = qualification_fixture(dir.path()).await;
+        let backend = state
+            .transcode
+            .fel_identity(&crate::dv_tools::fel_reconstruction_identity())
+            .await
+            .expect("backend");
+        let parsed: serde_json::Value = serde_json::from_str(&document).expect("probe");
+        let native = |backend: String| {
+            let clock = Clock::from_document(&parsed).expect("clock");
+            default_native_request(&file, &parsed, clock, backend).expect("native recipe")
+        };
+        let request = native(backend);
+        let with_verdict = |request: &q::FelRecipeRequest, served: f64, dropped: f64| {
+            let window = q::WindowScore {
+                start_ms: 1_000,
+                served_mean: served,
+                served_p99: served,
+                dropped_mean: dropped,
+                dropped_p99: dropped,
+                samples: 3,
+            };
+            let verdict = q::FelVerdict::from_windows(
+                request.identity.clone(),
+                file.size,
+                file.mtime,
+                1,
+                vec![window; q::WINDOWS],
+                &mut [served; 3],
+                &mut [dropped; 3],
+            )
+            .expect("verdict");
+            let mut probe = parsed.clone();
+            probe[q::VARIANTS_KEY] = serde_json::json!({ request.identity.clone():
+                q::FelRecipeVerdict { request: request.clone(), verdict, encoder: None } });
+            probe.to_string()
+        };
+        let read = |probe: String| {
+            let (state, file) = (&state, &file);
+            let gate =
+                TranscodeManager::fel_gate(true, q::verdict_for(Some(probe.as_str()), &request));
+            async move {
+                let row = state
+                    .transcode
+                    .native_fel_stored_verdict(file, &probe)
+                    .await;
+                (row, gate)
+            }
+        };
+        let (row, gate) = read(with_verdict(&request, 2.0, 1.0)).await;
+        assert_eq!(row, Some(q::FelAnswer::Refused(q::FelRefusal::NoGain)));
+        assert!(matches!(gate, crate::transcode::FelGate::Decline(_)));
+        let (row, gate) = read(with_verdict(&request, 1.0, 2.0)).await;
+        assert_eq!(row, Some(q::FelAnswer::Admitted));
+        assert!(matches!(gate, crate::transcode::FelGate::Serve));
+        // Unmeasured, and measured only by another encoder: still a promise.
+        for probe in [
+            document.clone(),
+            with_verdict(&native("e".repeat(64)), 2.0, 1.0),
+        ] {
+            let (row, gate) = read(probe).await;
+            assert_eq!(row, None);
+            assert!(matches!(gate, crate::transcode::FelGate::Measure));
+        }
+        // The scan's finding stands without a verdict, as it does for Play.
+        for el_kind in [
+            serde_json::json!({"state":"consistent","value":"mel"}),
+            serde_json::json!({"state":"inconsistent"}),
+        ] {
+            let mut probe = parsed.clone();
+            probe[plurx_core::scan::dv_title::PROBE_FIELD] =
+                serde_json::json!({ "complete": 1, "el_kind": el_kind });
+            assert_eq!(
+                state
+                    .transcode
+                    .native_fel_stored_verdict(&file, &probe.to_string())
+                    .await,
+                Some(q::FelAnswer::Refused(q::FelRefusal::NoFullLayer))
+            );
+        }
+    }
+
     /// File 5420, 2026-12-20: its reopen was queued under one reconstruction
     /// and claimed after a deploy to the next. Held to the queued recipe the
     /// turn ended with nothing stored or pending, and the title settled with

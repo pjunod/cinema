@@ -53,6 +53,13 @@ States: `enhanced` (what plays now is already the enhanced picture),
 is queued or running), `off_in_settings`, and `none` (the row shows only the
 format).
 
+A title whose stored FEL verdict is a refusal is `none` too: `next` says it
+stays at its format and why, and the stages end at the finished `qualify_fel`
+with no `ready`. So is a title whose scan found no full enhancement layer: it
+is never measured, so nothing is promised. The verdict is the answering server's own, for the title's
+native recipe. A play sent to a server with another encoder class, or at a
+lower resolution, is judged by its own verdict and is not described here.
+
 ### Prepare is a one-time analysis request
 
 JOB-SERVICE.md's *one-time analysis* class, not a playback dependency: the

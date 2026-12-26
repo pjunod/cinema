@@ -273,6 +273,29 @@ pub struct FelVerdict {
     pub refused: Option<String>,
 }
 
+/// What a title's stored evidence says about its full FEL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FelAnswer {
+    Admitted,
+    Refused(FelRefusal),
+}
+
+/// Why a title is refused: four different facts, and only the last is a
+/// measurement of the picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FelRefusal {
+    /// The complete-title scan found no full enhancement layer
+    /// (`title_scan_rules_out_fel`), so the title is never measured. No
+    /// verdict says this; the scan's record does.
+    NoFullLayer,
+    /// The FEL renderer refuses the title's Dolby Vision metadata.
+    RendererRefused,
+    /// Too few sample windows had picture to measure.
+    TooDark,
+    /// The enhancement layer adds less than re-encoding loses.
+    NoGain,
+}
+
 /// Admit reconstruction only if the served picture's mean Delta E ITP is at
 /// least `MIN_MEAN_GAIN` smaller than the EL-dropped picture's and its p99 is
 /// no worse than the EL-dropped p99 plus `P99_NOISE_TOLERANCE`.
@@ -362,6 +385,18 @@ impl FelVerdict {
         Self {
             refused: Some(reason.to_owned()),
             ..Self::unmeasurable(identity, source_size, source_mtime, measured_at_ms)
+        }
+    }
+
+    pub fn answer(&self) -> FelAnswer {
+        if self.admitted {
+            FelAnswer::Admitted
+        } else if self.refused.is_some() {
+            FelAnswer::Refused(FelRefusal::RendererRefused)
+        } else if self.windows.len() < MIN_WINDOWS {
+            FelAnswer::Refused(FelRefusal::TooDark)
+        } else {
+            FelAnswer::Refused(FelRefusal::NoGain)
         }
     }
 
@@ -896,6 +931,10 @@ mod tests {
             FelVerdict::renderer_refused(low.identity.clone(), 100, 1, 5, "fresh P7 FEL profile");
         assert!(covers(&refused, &low));
         assert!(covers(&refused, &high), "no rate changes the metadata");
+        assert_eq!(
+            refused.verdict.answer(),
+            FelAnswer::Refused(FelRefusal::RendererRefused)
+        );
         let text = refused.verdict.refusal();
         assert!(
             text.contains("refuses this title's Dolby Vision metadata (fresh P7 FEL profile)"),
@@ -1077,6 +1116,7 @@ mod tests {
             "{}",
             no.refusal()
         );
+        assert_eq!(no.answer(), FelAnswer::Refused(FelRefusal::NoGain));
     }
 
     #[test]
@@ -1125,7 +1165,7 @@ mod tests {
             &mut [3.0; 3],
         )
         .expect("verdict");
-        assert!(!few.admitted);
+        assert_eq!(few.answer(), FelAnswer::Refused(FelRefusal::TooDark));
         assert!(
             few.refusal().contains("too little of this title is lit"),
             "{}",
@@ -1141,10 +1181,11 @@ mod tests {
             &mut [3.0; 3],
         )
         .expect("verdict");
-        assert!(enough.admitted);
+        assert_eq!(enough.answer(), FelAnswer::Admitted);
         // No lit window at all is still a stored answer.
         let none = FelVerdict::unmeasurable("id".into(), 1, 2, 3);
-        assert!(!none.admitted && none.windows.is_empty());
+        assert!(none.windows.is_empty());
+        assert_eq!(none.answer(), FelAnswer::Refused(FelRefusal::TooDark));
         assert!(
             none.refusal().contains("0 of 8 sample windows"),
             "{}",
