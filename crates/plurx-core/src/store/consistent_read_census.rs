@@ -90,7 +90,9 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     // Title logos check their shape and marker: two more.
     // The queue maintenance indexes check their committed statements.
     // Reader turns check their two tables and two triggers: one more.
-    ("hiqlite.rs", 128),
+    // Device sign-ins check their shape and marker: two more.
+    // The nearby table of device sign-ins checks its committed shape: one more.
+    ("hiqlite.rs", 131),
     // Dispatch installation and lost-ack reconciliation share one catalog probe.
     ("hiqlite/dispatch_turns.rs", 1),
     // Two rating-cache reads and three person-owned list membership/page reads.
@@ -135,6 +137,10 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     // and the token scope each read committed authority; see the
     // `authority:` reasons at the sites.
     ("hiqlite_playback_handoffs.rs", 4),
+    // Device sign-in: the claim, decision and redemption verdicts and the
+    // device's own poll each read committed authority, and so does the request
+    // a picked number is checked against.
+    ("hiqlite_device_sign_ins.rs", 5),
     ("hiqlite_pretranscode.rs", 2),
     ("hiqlite_publication.rs", 7),
     ("hiqlite_reading.rs", 2),
@@ -564,6 +570,7 @@ const STORE_TRAIT_SOURCES: &[&str] = &[
     include_str!("offline_claim.rs"),
     include_str!("offline_expiry.rs"),
     include_str!("playback_handoffs.rs"),
+    include_str!("device_sign_ins.rs"),
     include_str!("remote.rs"),
     include_str!("sharing.rs"),
     include_str!("sharing_catalogue.rs"),
@@ -644,6 +651,8 @@ const NOT_A_STORE_METHOD: &[(&str, &str)] = &[
     ("offloaded_column_present", STARTUP),
     ("playback_device_caps_shape", STARTUP),
     ("playback_handoffs_schema_version", STARTUP),
+    ("device_sign_ins_schema_version", STARTUP),
+    ("device_sign_in_nearby_schema", STARTUP),
     ("playback_input_keys_shape", STARTUP),
     ("pointer_desired_revision_column_present", STARTUP),
     ("read_lineage_snapshot", STARTUP),

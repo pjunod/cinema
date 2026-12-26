@@ -1,0 +1,1 @@
+- **2026-12-25 · Start after a reboot renumbers the data disk:** Claude (E-2B93201A18). plurxd names its data filesystem by its own ID instead of the Linux device number. Next: land, then restore lab5's server. [Details](../performance/ADAPTIVE-RESOURCE-CUSTODY.md#backup-copies-and-moves).

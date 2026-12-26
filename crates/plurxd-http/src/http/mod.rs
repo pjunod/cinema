@@ -16,7 +16,7 @@ pub(crate) mod curation;
 mod enhancement_work;
 pub(crate) mod playback_devices;
 mod preparation;
-pub(crate) use auth::{LoginThrottle, PasswordCapacity};
+pub(crate) use auth::{LoginThrottle, PasswordCapacity, SignInCodeThrottle};
 mod browse;
 pub(crate) mod channel_subjects;
 pub(crate) mod chapter_thumbs;
@@ -29,6 +29,7 @@ pub(crate) mod desktop_control;
 pub use comingsoon::ComingSoonCache;
 pub(crate) mod delegation;
 mod developer;
+mod device_sign_ins;
 pub(crate) mod diagnostics;
 mod diagnostics_delivery;
 pub(crate) mod dto;
@@ -44,6 +45,7 @@ pub(crate) mod ai_subtitles;
 pub(crate) mod subtitle_translation;
 // Activity controls (activity redesign)
 pub(crate) mod activity_controls;
+mod activity_shared;
 mod binge;
 mod fix_match;
 pub(crate) mod hls;
@@ -418,6 +420,14 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/setup"
         | "/api/v1/auth/login"
         | "/api/v1/auth/logout"
+        // Signing in a new device from a signed-in one.
+        | "/api/v1/auth/device-sign-ins"
+        | "/api/v1/auth/device-sign-ins/claim"
+        | "/api/v1/auth/device-sign-ins/nearby"
+        | "/api/v1/auth/device-sign-ins/{id}/claim"
+        | "/api/v1/auth/device-sign-ins/{id}/poll"
+        | "/api/v1/auth/device-sign-ins/{id}/approve"
+        | "/api/v1/auth/device-sign-ins/{id}/deny"
         | "/api/v1/users"
         | "/api/v1/users/{id}"
         | "/api/v1/users/{id}/grants"
@@ -2019,6 +2029,32 @@ pub fn router(state: AppState) -> Router {
             post(auth::login).layer(DefaultBodyLimit::max(auth::MAX_LOGIN_BODY_BYTES)),
         )
         .route("/auth/logout", post(auth::logout))
+        .route(
+            "/auth/device-sign-ins",
+            post(device_sign_ins::start).layer(DefaultBodyLimit::max(auth::MAX_LOGIN_BODY_BYTES)),
+        )
+        .route(
+            "/auth/device-sign-ins/claim",
+            post(device_sign_ins::claim).layer(DefaultBodyLimit::max(auth::MAX_LOGIN_BODY_BYTES)),
+        )
+        .route("/auth/device-sign-ins/nearby", get(device_sign_ins::nearby))
+        .route(
+            "/auth/device-sign-ins/{id}/claim",
+            post(device_sign_ins::claim_nearby)
+                .layer(DefaultBodyLimit::max(auth::MAX_LOGIN_BODY_BYTES)),
+        )
+        .route(
+            "/auth/device-sign-ins/{id}/poll",
+            post(device_sign_ins::poll).layer(DefaultBodyLimit::max(auth::MAX_LOGIN_BODY_BYTES)),
+        )
+        .route(
+            "/auth/device-sign-ins/{id}/approve",
+            post(device_sign_ins::approve).layer(DefaultBodyLimit::max(auth::MAX_LOGIN_BODY_BYTES)),
+        )
+        .route(
+            "/auth/device-sign-ins/{id}/deny",
+            post(device_sign_ins::deny).layer(DefaultBodyLimit::max(auth::MAX_LOGIN_BODY_BYTES)),
+        )
         .route("/me/devices", get(users::list_my_devices))
         .route("/playback/devices", get(playback_devices::list))
         .route("/me/devices/{prefix}", delete(users::revoke_my_device))
@@ -2970,6 +3006,9 @@ fn maintenance_route_eligible(method: &Method, path: &str) -> bool {
         return true;
     }
     if method == Method::POST && matches!(path, "/api/v1/auth/login" | "/api/v1/auth/logout") {
+        return true;
+    }
+    if device_sign_ins::is_route(method, path) {
         return true;
     }
     if method == Method::POST && path == internal_auth_revocation::PATH {

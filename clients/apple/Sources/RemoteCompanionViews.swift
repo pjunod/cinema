@@ -1,5 +1,4 @@
 import SwiftUI
-import CoreImage.CIFilterBuiltins
 #if os(iOS)
 import VisionKit
 #endif
@@ -61,10 +60,7 @@ enum RemotePairingQR {
     }
     static func image(instance: String, challenge: CinemaRemoteChallenge) -> UIImage? {
         guard let payload = payload(instance: instance, challenge: challenge) else { return nil }
-        let filter = CIFilter.qrCodeGenerator()
-        filter.message = Data(payload.utf8)
-        guard let output = filter.outputImage, let image = CIContext().createCGImage(output, from: output.extent) else { return nil }
-        return UIImage(cgImage: image)
+        return QRCodeImage.make(payload)
     }
     static func parse(_ payload: String, instance: String, target: CinemaRemoteTarget) -> (UUID, String)? {
         guard payload.utf8.count <= 2_048, let url = URLComponents(string: payload), url.scheme == "cinema-remote", url.host == "pair", url.user == nil, url.password == nil else { return nil }
