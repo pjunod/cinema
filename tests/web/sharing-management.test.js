@@ -412,11 +412,13 @@ test("a scanned compact QR code restores the exact invitation text",async()=>{
  // Only a scan reads the compact form: pasted text and every request stay v1.
  const before=h.requests.length;h.m.edit("text",F.accepted[0].qr);await h.m.save();assert.equal(h.requests.length,before);assert.match(h.m.state().editor.error,/valid Cinema invitation/);
 });
-test("a large invitation shows its dense QR code at a scannable size",()=>{
+test("a large invitation shows its dense QR code at four whole pixels a module",()=>{
  const h=harness();
- for(const [length,dense] of [[600,false],[2800,true]]){
-  h.m.state().invitation={id,invitation:"cinema-connect-v1:"+"a".repeat(length),qrImage:"data:image/png;base64,cG5n"};
-  h.m.paint();assert.equal(/class="sharing-qr-image dense"/.test(h.element.innerHTML),dense);
+ h.c.document.createElement=()=>({style:{},getContext:()=>({fillRect(){}}),toDataURL:()=>"data:image/png;base64,cG5n"});
+ for(const [length,width] of [[600,null],[2777,181*4],[2953,185*4]]){
+  const prefix="cinema-connect-v1:",text=prefix+"a".repeat(length-prefix.length);h.m.state().invitation={id,invitation:text};
+  h.m.paint();const shown=/<img class="sharing-qr-image"(?: style="width:min\(100%,(\d+)px\)")? src=/.exec(h.element.innerHTML);
+  assert.ok(shown);assert.equal(shown[1]??null,width&&String(width));if(width)assert.equal(width,(h.m.qrMatrix(text).size+8)*4);
  }
 });
 test("an invitation too large for a QR code offers only its text",()=>{

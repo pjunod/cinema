@@ -413,7 +413,7 @@ class Controller internal constructor(
     private var compatibilityRemuxUsed = false
 
     /** One final H.264 compatibility transcode; failure after that is terminal. */
-    private var compatibilityTranscodeUsed = false
+    private var compatibilityTranscodeUsed = playbackIntent.originalRefused
     /**
      * The media epoch whose missing picture reached the rescue ladder, and the
      * failure raised for it. The epoch, not the player: a reopen keeps the
@@ -430,7 +430,11 @@ class Controller internal constructor(
     private var forceCompatibilityRemux = false
 
     /** Set by the rescue: this playback must re-encode, whatever the plan said. */
-    private var forceCompatibilityTranscode = false
+    private var forceCompatibilityTranscode = playbackIntent.originalRefused
+
+    /** Original is not offered for a title whose own bytes the device refused. */
+    internal var originalRefused: Boolean by mutableStateOf(playbackIntent.originalRefused)
+        private set
 
     /** Once a real frame rendered, a later fault is transport, not capability. */
     private var establishedPlayback = false
@@ -1418,7 +1422,8 @@ class Controller internal constructor(
      * wasteful.
      */
     /** Every catalogue this playback adopts passes [autoCandidatesFor]. */
-    private var autoCatalog: List<tv.plurx.app.data.QualityCandidate> = plan.qualityCandidates
+    private var autoCatalog: List<tv.plurx.app.data.QualityCandidate> =
+        autoCandidatesFor(plan.qualityCandidates, forceCompatibilityTranscode)
         set(value) { field = autoCandidatesFor(value, forceCompatibilityTranscode) }
     private var continuousAutoRequest = 0L
     private var continuousAutoEpoch = 0L
@@ -1733,6 +1738,9 @@ class Controller internal constructor(
                 sinkRetryUsed = true
                 // PlayerScreen's ordinary reload asks for a fresh Caps.snapshot
                 // and /decision before attaching its replacement controller.
+                // That decision is for the new output; a refusal recorded for
+                // the old one must not override it.
+                playbackIntent.clearOriginalRefused()
                 replan(realPosition(), "audio-route", playbackIntent.desiredQuality)
                 raiseRecoveryStep(refusal, "Checking the changed audio output.")
             }
@@ -1816,6 +1824,10 @@ class Controller internal constructor(
         val position = realPosition()
         compatibilityTranscodeUsed = true
         forceCompatibilityTranscode = true
+        playbackIntent.noteOriginalRefused()
+        originalRefused = true
+        // "Retry Original" would ask for the bytes just refused.
+        if (retainedQualityRequest == PlaybackQuality.Original) retainedQualityRequest = null
         // The standing Auto candidate names the bytes the device just refused.
         // Re-reading the catalogue drops the copy routes, and the withdrawn
         // candidate leaves the choice of an encoded route to the server.

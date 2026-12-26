@@ -105,7 +105,7 @@ struct MarqueePillRow: View {
     }
 }
 
-/// Direct Play (`ok`) · Direct Stream (`info`) · Transcode (`warn`, with its
+/// Direct Play (`ok`) · Direct Stream (`info`) · Transcode (`info`, with its
 /// reason), read from the label the player already computes.
 struct MarqueePlaybackMethod: Equatable {
     /// `pending`: the server has not said yet how it will deliver (a Live TV
@@ -141,7 +141,7 @@ struct MarqueePlaybackMethod: Equatable {
         case .directPlay: return "checkmark.circle.fill"
         case .directStream: return "arrow.triangle.2.circlepath"
         case .offline: return "arrow.down.circle.fill"
-        case .transcode: return "exclamationmark.triangle.fill"
+        case .transcode: return "info.circle.fill"
         case .pending: return "clock"
         }
     }
@@ -149,8 +149,7 @@ struct MarqueePlaybackMethod: Equatable {
     var role: StatusPalette.Role {
         switch kind {
         case .directPlay, .offline: return .ok
-        case .directStream, .pending: return .info
-        case .transcode: return .warn
+        case .directStream, .transcode, .pending: return .info
         }
     }
 }
