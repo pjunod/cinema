@@ -38,6 +38,7 @@ class ProbeTests(unittest.TestCase):
                        "monitors": {"eDP-1": {"desktop": True, "for_lease": False},
                                     "HDMI-A-1": {"desktop": True, "for_lease": False}}}
         self.sink = dict(LLDV_RGB)
+        self.output = "pass"  # dv-hdmi-output --check: the driver has 4:2:2
         self.options = "--drm-lease-fd\n--drm-vsif-metadata\n--drm-hdr-metadata\n"
         self.edid("HDMI-A-1")
 
@@ -60,6 +61,8 @@ class ProbeTests(unittest.TestCase):
         self.script("dv-sink-json", f"print({json.dumps(json.dumps(self.sink))})")
         self.script("dv-vsif", f"print({PAYLOAD!r})")
         self.script("dv-hdmi-reset", "pass")
+        if self.output is not None:
+            self.script("dv-hdmi-output", self.output)
         mpv = self.script("mpv", f"print({self.options!r})")
         return tv_route.probe(mpv, dict(os.environ), preferred,
                               which=lambda name: str(self.bin / name) if (self.bin / name).exists() else None,
@@ -74,6 +77,18 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(found.route.payload, PAYLOAD)
         self.assertTrue(found.route.reset.endswith("dv-hdmi-reset"))
 
+    def test_a_sink_that_takes_only_yuv422_is_a_route_through_the_output_tool(self):
+        self.sink.update(low_latency_444=False, low_latency_444_bits=0)
+        self.output = 'sys.exit(sys.argv[1:] != ["--check", "HDMI-A-1", "YCbCr422", "10"])'
+        found = self.probe()
+        self.assertIsNone(found.reason)
+        self.assertTrue(found.route.output.endswith("/dv-hdmi-output"))
+
+    def test_an_rgb_sink_needs_neither_the_output_tool_nor_the_driver_property(self):
+        for self.output in ("sys.exit(69)", None):
+            (self.bin / "dv-hdmi-output").unlink(missing_ok=True)
+            self.assertIsNone(self.probe().route.output)
+
     def test_each_missing_piece_has_its_own_reason(self):
         cases = [
             ("tools", lambda: (self.bin / "dv-vsif").unlink(), "not installed (dv-vsif)"),
@@ -84,7 +99,10 @@ class ProbeTests(unittest.TestCase):
             ("laptop only", lambda: self.status["monitors"].pop("HDMI-A-1"), "No external display"),
             ("dolby", lambda: self.sink.update(status=0), "does not advertise Dolby Vision"),
             ("tv-led", lambda: self.sink.update(low_latency=False), "only TV-led"),
-            ("4:2:2", lambda: self.sink.update(low_latency_444=False), "NVIDIA driver 621"),
+            ("4:2:2 driver", lambda: (self.sink.update(low_latency_444=False), setattr(self, "output", "sys.exit(69)")),
+             "a newer NVIDIA driver"),
+            ("4:2:2 tools", lambda: (self.sink.update(low_latency_444=False), setattr(self, "output", None)),
+             "newer display tools (dv-hdmi-output)"),
             ("peak", lambda: self.sink.update(max_nits=0), "no usable peak"),
         ]
         for name, breaks, reason in cases:
@@ -122,6 +140,16 @@ class ProbeTests(unittest.TestCase):
 
 
 class WrapTests(unittest.TestCase):
+    def test_a_yuv422_route_sets_the_output_before_mpv_and_nothing_else_differs(self):
+        desktop = ["/usr/bin/mpv", "--idle=yes", "--vo=gpu-next"]
+        rgb = tv_route.TvRoute("HDMI-A-1", 578.31, PAYLOAD, "/l", "/r")
+        yuv = tv_route.TvRoute("HDMI-A-1", 578.31, PAYLOAD, "/l", "/r", "/usr/bin/dv-hdmi-output")
+        plain, wrapped = tv_route.wrap(desktop, rgb), tv_route.wrap(desktop, yuv)
+        at = plain.index("--") + 1
+        self.assertEqual(wrapped[at:at + 5],
+                         ["/usr/bin/dv-hdmi-output", "{lease_fd}", "YCbCr422", "10", "/usr/bin/mpv"])
+        self.assertEqual(wrapped[:at] + wrapped[at + 4:], plain)
+
     def test_the_desktop_video_arguments_become_the_leased_ones(self):
         route = tv_route.TvRoute("HDMI-A-1", 1499.5, PAYLOAD, "/usr/bin/dv-hdmi-lease", "/usr/bin/dv-hdmi-reset")
         desktop = ["/usr/bin/mpv", "--idle=yes", "--force-window=yes", "--input-ipc-server=/run/s",
