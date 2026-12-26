@@ -100,6 +100,9 @@ final class AppModel: ObservableObject {
     @Published private(set) var topShelfRequest: TopShelfLink?
     #endif
     private var authenticationGeneration: UInt64 = 0
+    /// Changes with every sign-in and sign-out, so an owner outside this class
+    /// can tell that an answer belongs to a session that has ended.
+    var authenticationEpoch: UInt64 { authenticationGeneration }
     private var transientAuthentication = false
     #if DEBUG
     var testAcceptanceLaunch: PlaybackAcceptanceLaunch?
@@ -583,21 +586,7 @@ final class AppModel: ObservableObject {
                 LoginRequest(username: user.trimmingCharacters(in: .whitespaces), password: pass)
             )
             guard generation == authenticationGeneration else { return }
-            Session.shared.setCredentials(origin: origin, token: resp.token)
-            // A reason left over from the credential this one replaces
-            // belongs to no future sign-out.
-            _ = Session.shared.takeSessionExpiryNotice()
-            username = resp.user.username
-            userId = resp.user.id
-            settings.token = resp.token
-            settings.username = resp.user.username
-            settings.userId = resp.user.id
-            phase = .ready
-            discovery.stop()
-            // Now, not at connect: the ingress list is signed-in only.
-            await refreshClusterIngress()
-            guard generation == authenticationGeneration else { return }
-            await loadHome()
+            await finishSignIn(resp, generation: generation)
         } catch APIError.http(let code) where code == 401 || code == 403 {
             guard generation == authenticationGeneration else { return }
             authError = "Wrong username or password"
@@ -607,6 +596,41 @@ final class AppModel: ObservableObject {
                 ?? "Couldn't reach \(Session.shared.pinnedLabel(for: origin) ?? serverName ?? origin). Check Local Network access and the server."
         }
     }
+
+    /// Another device approved this one's request: the same answer a password
+    /// sign-in gets, so it is adopted the same way.
+    func completeDeviceSignIn(_ resp: LoginResponse) async {
+        let generation = beginAuthentication()
+        transientAuthentication = false
+        authError = nil
+        // A password sign-in still in flight is superseded; its own cleanup
+        // no longer owns `busy`.
+        busy = true
+        defer { if generation == authenticationGeneration { busy = false } }
+        await finishSignIn(resp, generation: generation)
+    }
+
+    /// Everything that follows the server answering with a token and its user.
+    private func finishSignIn(_ resp: LoginResponse, generation: UInt64) async {
+        Session.shared.setCredentials(origin: origin, token: resp.token)
+        // A reason left over from the credential this one replaces
+        // belongs to no future sign-out.
+        _ = Session.shared.takeSessionExpiryNotice()
+        username = resp.user.username
+        userId = resp.user.id
+        settings.token = resp.token
+        settings.username = resp.user.username
+        settings.userId = resp.user.id
+        phase = .ready
+        discovery.stop()
+        // Now, not at connect: the ingress list is signed-in only.
+        await refreshClusterIngress()
+        guard generation == authenticationGeneration else { return }
+        await loadHome()
+    }
+
+    /// The connected server's `instance_id`, which a sign-in QR code carries.
+    var serverInstanceID: String? { settings.instanceId }
 
     func loadHome() async {
         // `.refreshable` belongs to a view task that SwiftUI may cancel while

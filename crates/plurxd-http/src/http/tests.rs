@@ -15,6 +15,7 @@ use super::*;
 
 mod activity_routes;
 mod delegation;
+mod device_sign_ins;
 mod playback_devices;
 mod playback_handoffs;
 mod public_copy_wire;
@@ -1181,6 +1182,10 @@ async fn metrics_route_attribution_renders_fixed_labels_and_scoped_store_counts(
     );
     for (path, expected) in [
         ("/api/v1/auth/login", 0),
+        ("/api/v1/auth/device-sign-ins", 0),
+        ("/api/v1/auth/device-sign-ins/{id}/poll", 0),
+        ("/api/v1/auth/device-sign-ins/{id}/claim", 0),
+        ("/api/v1/auth/device-sign-ins/nearby", 0),
         ("/api/v1/home/previews", 1),
         ("/api/v1/libraries", 2),
         ("/api/v1/items/{id}", 3),
@@ -1777,6 +1782,11 @@ fn maintenance_route_matrix_keeps_admin_and_existing_sessions_but_blocks_new_wor
         (Method::POST, crate::sharing_handoff::PATH),
         (Method::POST, "/api/v1/auth/login"),
         (Method::POST, "/api/v1/auth/logout"),
+        (Method::POST, "/api/v1/auth/device-sign-ins"),
+        (Method::POST, "/api/v1/auth/device-sign-ins/claim"),
+        (Method::POST, "/api/v1/auth/device-sign-ins/request/poll"),
+        (Method::GET, "/api/v1/auth/device-sign-ins/nearby"),
+        (Method::POST, "/api/v1/auth/device-sign-ins/request/claim"),
         // Read beside /me so a client signed in to a node under
         // maintenance still lists only the sections that are on.
         (Method::GET, "/api/v1/features"),
@@ -19134,6 +19144,80 @@ async fn processed_hdr10_setting_routes_a_non_dv_client_over_hls() {
             progressive["delivery"].get("requires_hls").is_none(),
             "{progressive}"
         );
+    }
+}
+
+/// The route's own output, from the start and after a seek that lands on the
+/// first picture: the header names film zero and the first picture is there.
+#[tokio::test]
+async fn progressive_remux_serves_the_film_zero_it_names() {
+    use plurx_core::domain::{AudioStream, ProbeResult};
+
+    crate::transcode::require_ffmpeg();
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    let seeded = seed_content(&state).await;
+    let dir = crate::test_tempdir().expect("progressive route");
+    let source = dir.path().join("Film.mkv");
+    plurx_core::testfixtures::run(
+        std::process::Command::new(crate::ffmpeg::ffmpeg_bin())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=192x108:rate=25:duration=4")
+            .args(["-f", "lavfi", "-i", "sine=sample_rate=48000:duration=4"])
+            .args(["-c:v", "libx264", "-preset", "ultrafast"])
+            .args(["-pix_fmt", "yuv420p", "-g", "50", "-bf", "3"])
+            .args(["-c:a", "aac"])
+            .arg(&source),
+    );
+    let metadata = std::fs::metadata(&source).expect("film");
+    let modified = metadata.modified().expect("mtime");
+    let file = state
+        .store
+        .upsert_file(
+            seeded.movie,
+            &source.to_string_lossy(),
+            metadata.len() as i64,
+            modified
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("unix mtime")
+                .as_secs() as i64,
+            &ProbeResult {
+                duration_ms: Some(4_000),
+                container: Some("mkv".into()),
+                video_codec: Some("h264".into()),
+                width: Some(192),
+                height: Some(108),
+                bit_depth: Some(8),
+                audio_streams: vec![AudioStream {
+                    index: 0,
+                    codec: "aac".into(),
+                    channels: Some(1),
+                    default: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("seed film");
+    for start in ["0", "1"] {
+        let path = format!(
+            "/api/v1/files/{file}/stream.mp4?start={start}&audio=0&vcodec=h264&acodec=aac&container=mp4"
+        );
+        let response = app
+            .clone()
+            .oneshot(get(&path, Some(&admin)))
+            .await
+            .expect("progressive response");
+        assert_eq!(response.status(), StatusCode::OK, "start {start}");
+        assert_eq!(response.headers()["x-plurx-media-origin-ms"], "0");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("whole film");
+        let out = dir.path().join(format!("out-{start}.mp4"));
+        std::fs::write(&out, body).expect("served film");
+        let pictures = super::stream::tests::packet_times(&out, "v:0");
+        assert!(pictures[0].abs() < 0.001, "start {start}: {}", pictures[0]);
     }
 }
 

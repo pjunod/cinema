@@ -263,6 +263,9 @@ pub(crate) enum PreReservationRefusal {
     Draining,
     #[error("original continuous create cutoff elapsed before R admission")]
     ContinuousCutoff,
+    #[cfg(target_os = "linux")]
+    #[error("direct read domain is closing")]
+    DirectReadDomainClosing,
 }
 
 #[derive(Debug, thiserror::Error)]
