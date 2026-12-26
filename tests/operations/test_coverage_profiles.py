@@ -53,7 +53,7 @@ class StoreShardExportHomesCase(unittest.TestCase):
 
     def test_pinned_homes_follow_the_store_shard_build_image(self):
         root = Path(__file__).resolve().parents[2]
-        dockerfile = (root / "Dockerfile.store-shard").read_text(encoding="utf-8")
+        dockerfile = (root / "docker" / "Dockerfile.store-shard").read_text(encoding="utf-8")
         workflow = (root / ".forgejo/workflows/store-shards.yml").read_text(encoding="utf-8")
         # rust:<version> images set CARGO_HOME=/usr/local/cargo and
         # RUSTUP_HOME=/usr/local/rustup; a different build base must update

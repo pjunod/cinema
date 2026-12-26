@@ -917,6 +917,306 @@ async fn adopted_terminal_settlement_keeps_live_winner_and_replays_its_exact_clo
     .await;
 }
 
+/// After its owner is gone, lease maintenance ends an adopted route. The row
+/// then closes whether or not the End's terminal projection has completed, and
+/// even days later: retention keeps the route and lease that an attempt names.
+/// The schema's `lease_update` and `route_update` triggers refuse a takeover,
+/// so the route never has another owner.
+#[tokio::test]
+async fn an_adopted_attempt_closes_after_maintenance_ends_its_route() {
+    for_each_adaptive_backend(|store, backend| async move {
+        for key in [
+            plurx_core::store::keys::CLUSTER_MEDIA_POOL_ENABLED,
+            plurx_core::store::keys::CLUSTER_SESSION_TAKEOVER_ENABLED,
+        ] {
+            store.put_setting(key, "true").await.expect("takeover on");
+        }
+        for projected in [false, true] {
+            let fixture = AttemptFixture::new(store.as_ref()).await;
+            let adoption = ready_adoption(store.as_ref(), &fixture).await;
+            assert_adopt_publishes_once_worker_publishes(store.as_ref(), backend, &adoption).await;
+            let binding = &adoption.binding;
+            let route_id = &adoption.activation.incarnation_id;
+            let status = store
+                .adaptive_request_status(&binding.key, &binding.principal)
+                .await
+                .expect("adopted request read")
+                .expect("adopted request");
+            let row = status.attempts[0].clone();
+            // Everything here comes from the durable row, as it does when the
+            // original owner no longer exists.
+            let close = |now_ms: i64| AdoptedAttemptClose {
+                context: MutationContext {
+                    operation_id: Uuid::new_v4(),
+                    expected_request_sequence: status.sequence,
+                    expected_attempt_sequence: row.sequence,
+                    now_ms,
+                },
+                binding: status.binding.clone(),
+                key: row.key.clone(),
+                worker: row.worker.clone().expect("adopted worker"),
+                adoption_operation_id: row.last_operation_id,
+            };
+            let refused = AttemptMutation::Refused(AttemptRefusal::StaleBinding);
+
+            let expired = adoption.activation.lease_expires_at_ms + 1;
+            let takeover = store
+                .claim_media_session_takeover(&plurx_core::domain::MediaSessionTakeover {
+                    incarnation_id: route_id.clone(),
+                    expected_owner_node_id: row.key.worker_node_id.clone(),
+                    expected_owner_epoch: row.key.owner_epoch,
+                    next_owner_node_id: "another-worker".into(),
+                    now_ms: expired,
+                    lease_expires_at_ms: expired + 10_000,
+                })
+                .await;
+            // Every condition of the takeover itself holds. Only the trigger
+            // excludes the route, so the answer is its error, not `Ok(None)`.
+            let takeover = takeover.expect_err("an adopted route keeps its owner");
+            assert!(
+                takeover
+                    .to_string()
+                    .contains("adaptive resource writer fenced"),
+                "{backend}: {takeover}"
+            );
+            store
+                .maintain_media_sessions(expired)
+                .await
+                .expect("maintenance inside the recovery window");
+            let route = store
+                .media_session_route_by_incarnation(route_id)
+                .await
+                .expect("route read")
+                .expect("route");
+            assert_eq!(route.state, "active", "{backend}");
+            assert_eq!(route.owner_node_id, row.key.worker_node_id, "{backend}");
+            assert_eq!(route.owner_epoch, row.key.owner_epoch, "{backend}");
+            assert_eq!(
+                store
+                    .close_adopted_adaptive_attempt(&close(expired))
+                    .await
+                    .expect("expired but not ended"),
+                refused
+            );
+
+            let ended = expired + 60_000;
+            store
+                .maintain_media_sessions(ended)
+                .await
+                .expect("maintenance after the recovery window");
+            if projected {
+                store
+                    .complete_media_session_terminal_projection(
+                        route_id,
+                        &row.key.worker_node_id,
+                        row.key.owner_epoch,
+                        plurx_core::domain::MediaSessionProjectionCompletion::PredecessorAcknowledged,
+                        ended,
+                    )
+                    .await
+                    .expect("terminal projection")
+                    .expect("ended route");
+            }
+            let route = store
+                .media_session_route_by_incarnation(route_id)
+                .await
+                .expect("route read")
+                .expect("route");
+            assert_eq!(route.state, "ended", "{backend}");
+            assert_eq!(
+                route.publication_ready_at_ms,
+                if projected {
+                    0
+                } else {
+                    MEDIA_SESSION_PUBLICATION_BLOCKED
+                }
+            );
+            let mut other_route = close(ended);
+            other_route.key.route_incarnation_id = Uuid::new_v4();
+            let mut newer_owner = close(ended);
+            newer_owner.key.owner_epoch += 1;
+            for wrong in [other_route, newer_owner] {
+                assert!(
+                    !matches!(
+                        store.close_adopted_adaptive_attempt(&wrong).await,
+                        Ok(AttemptMutation::Applied(_) | AttemptMutation::Replay(_))
+                    ),
+                    "{backend}: only the adopted route under its own epoch"
+                );
+            }
+
+            // An ordinary route shows that both passes reach retention.
+            let mut ordinary = adoption.activation.clone();
+            ordinary.incarnation_id = Uuid::new_v4().to_string();
+            ordinary.session_id = Uuid::new_v4().to_string();
+            ordinary.request_id = None;
+            ordinary.now_ms = ended;
+            ordinary.lease_expires_at_ms = ended + 1;
+            ordinary.response_json =
+                serde_json::json!({"session_id": &ordinary.session_id}).to_string();
+            activate_ordinary(store.as_ref(), &ordinary).await;
+            let day = 24 * 60 * 60 * 1_000 + 1;
+            for pass in [ended + day, ended + 2 * day] {
+                store
+                    .maintain_media_sessions(pass)
+                    .await
+                    .expect("maintenance after retention");
+            }
+            assert!(
+                store
+                    .media_session_route_by_incarnation(&ordinary.incarnation_id)
+                    .await
+                    .expect("ordinary route read")
+                    .is_none(),
+                "{backend}: retention deleted the ordinary route"
+            );
+            assert_eq!(
+                store
+                    .media_session_route_by_incarnation(route_id)
+                    .await
+                    .expect("route read"),
+                Some(route),
+                "{backend}: retention kept the route that the attempt names"
+            );
+
+            // An ended route whose job lease is still live closes nothing yet.
+            // Maintenance settles that lease too.
+            let days_later = ended + 2 * day;
+            extend_ended_job_lease(store.as_ref(), &row.key, expired - 1, days_later + 1).await;
+            assert_eq!(
+                store
+                    .close_adopted_adaptive_attempt(&close(days_later))
+                    .await
+                    .expect("live job lease"),
+                refused
+            );
+            store
+                .maintain_media_sessions(days_later)
+                .await
+                .expect("maintenance of the job lease");
+            let closed = applied(
+                store
+                    .close_adopted_adaptive_attempt(&close(days_later))
+                    .await
+                    .expect("Close for the owner that is gone"),
+            );
+            assert_eq!(closed.attempts[0].phase, AttemptPhase::Closed);
+            assert_eq!(closed.disposition, RequestDisposition::Adopted);
+        }
+    })
+    .await;
+}
+
+/// The restarted worker reads the actual clock, and so does its maintenance.
+/// Its Close may use that clock or the End's, whichever is later.
+///
+/// A job lease that another node's faster clock settled after the End is not
+/// expired at that time yet. The Close waits until the worker's own clock has
+/// passed it, so clock difference only delays the row.
+#[tokio::test]
+async fn an_adopted_attempt_of_a_crashed_worker_closes_on_the_actual_clock() {
+    fn actual_ms() -> i64 {
+        let since = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after 1970");
+        i64::try_from(since.as_millis()).expect("clock in range")
+    }
+    for_each_adaptive_backend(|store, backend| async move {
+        // How far the maintaining node's clock is ahead of the worker's.
+        for ahead in [0, 600_000] {
+            let fixture = AttemptFixture::new(store.as_ref()).await;
+            let adoption = ready_adoption(store.as_ref(), &fixture).await;
+            assert_adopt_publishes_once_worker_publishes(store.as_ref(), backend, &adoption).await;
+            let binding = &adoption.binding;
+            let route_id = &adoption.activation.incarnation_id;
+            let status = store
+                .adaptive_request_status(&binding.key, &binding.principal)
+                .await
+                .expect("adopted request read")
+                .expect("adopted request");
+            let row = status.attempts[0].clone();
+            let close = |now_ms: i64| AdoptedAttemptClose {
+                context: MutationContext {
+                    operation_id: Uuid::new_v4(),
+                    expected_request_sequence: status.sequence,
+                    expected_attempt_sequence: row.sequence,
+                    now_ms,
+                },
+                binding: status.binding.clone(),
+                key: row.key.clone(),
+                worker: row.worker.clone().expect("adopted worker"),
+                adoption_operation_id: row.last_operation_id,
+            };
+            let refused = AttemptMutation::Refused(AttemptRefusal::StaleBinding);
+
+            store
+                .maintain_media_sessions(actual_ms() + ahead)
+                .await
+                .expect("maintenance ends the route");
+            let route = store
+                .media_session_route_by_incarnation(route_id)
+                .await
+                .expect("route read")
+                .expect("route");
+            assert_eq!(route.state, "ended", "{backend}");
+            let worker_ms = || actual_ms().max(row.updated_at_ms).max(route.updated_at_ms);
+
+            let lease_end = adoption.activation.lease_expires_at_ms;
+            let live_until = actual_ms() + 1_200_000;
+            extend_ended_job_lease(store.as_ref(), &row.key, lease_end, live_until).await;
+            assert_eq!(
+                store
+                    .close_adopted_adaptive_attempt(&close(worker_ms()))
+                    .await
+                    .expect("live job lease"),
+                refused,
+                "{backend}"
+            );
+            // Strictly later than the End, as the next run always is.
+            let settled = (actual_ms() + ahead).max(route.updated_at_ms + 1);
+            store
+                .maintain_media_sessions(settled)
+                .await
+                .expect("maintenance settles the job lease");
+            if ahead > 0 {
+                assert_eq!(
+                    store
+                        .close_adopted_adaptive_attempt(&close(worker_ms()))
+                        .await
+                        .expect("job lease settled in the worker's future"),
+                    refused,
+                    "{backend}"
+                );
+            }
+            let closed = applied(
+                store
+                    .close_adopted_adaptive_attempt(&close(worker_ms().max(settled)))
+                    .await
+                    .expect("Close once the worker's clock has passed the lease"),
+            );
+            assert_eq!(closed.attempts[0].phase, AttemptPhase::Closed, "{backend}");
+        }
+    })
+    .await;
+}
+
+async fn extend_ended_job_lease(store: &dyn Store, key: &AttemptKey, from: i64, until: i64) {
+    for revision in 1..=16 {
+        let lease = plurx_core::cluster::coordination::Lease {
+            resource: format!("session:{}", key.route_incarnation_id),
+            owner_node_id: key.worker_node_id.clone(),
+            fence: u64::try_from(key.owner_epoch).expect("epoch"),
+            revision,
+            expires_at_unix_ms: from,
+        };
+        let renewed = store.renew_lease(&lease, from - 1, until).await;
+        if renewed.expect("job lease renewal").is_some() {
+            return;
+        }
+    }
+    panic!("the ended route's job lease was not found");
+}
+
 #[cfg(feature = "hiqlite-contract-tests")]
 #[tokio::test]
 async fn adopted_terminal_cleanup_transition_is_atomic_and_lost_reply_replays() {
@@ -1044,6 +1344,77 @@ async fn ready_adoption_recipe(
             .expect("winner"),
     );
     adoption_from_won(prepared, won, recipe)
+}
+
+/// The steps by which a node closes what an earlier run of it had won but not
+/// adopted. Once adopted, only the route's own End leads to a Close.
+#[tokio::test]
+async fn an_unadopted_winner_can_be_fenced_and_closed_but_an_adopted_one_cannot() {
+    for_each_adaptive_backend(|store, _| async move {
+        for adopted in [false, true] {
+            let fixture = AttemptFixture::new(store.as_ref()).await;
+            let adoption = ready_adoption(store.as_ref(), &fixture).await;
+            if adopted {
+                assert!(matches!(
+                    store
+                        .adopt_adaptive_winner(&adoption)
+                        .await
+                        .expect("adoption"),
+                    AttemptAdoption::Applied(_)
+                ));
+            }
+            let status = || async {
+                store
+                    .adaptive_request_status(
+                        &fixture.claim.binding.key,
+                        &fixture.claim.binding.principal,
+                    )
+                    .await
+                    .expect("status")
+                    .expect("request")
+            };
+            let context = |status: &RequestStatus| MutationContext {
+                operation_id: Uuid::new_v4(),
+                expected_request_sequence: status.sequence,
+                expected_attempt_sequence: status.attempts[0].sequence,
+                now_ms: 10_005,
+            };
+            let before = status().await;
+            assert_eq!(before.attempts[0].phase, AttemptPhase::Winner);
+            let fenced = store
+                .fence_adaptive_attempt(&AttemptFence {
+                    context: context(&before),
+                    binding: fixture.claim.binding.clone(),
+                    key: fixture.claim.key.clone(),
+                    cancel_request: false,
+                })
+                .await
+                .expect("definite answer");
+            if adopted {
+                assert_eq!(fenced, AttemptMutation::Refused(AttemptRefusal::WinnerLost));
+                assert_eq!(status().await, before);
+                continue;
+            }
+            let fenced = applied(fenced);
+            assert_eq!(fenced.disposition, RequestDisposition::Open);
+            assert_eq!(fenced.attempts[0].phase, AttemptPhase::Cleanup);
+            let closed = applied(
+                store
+                    .close_adaptive_attempt(&AttemptClose {
+                        context: context(&fenced),
+                        binding: fixture.claim.binding.clone(),
+                        key: fixture.claim.key.clone(),
+                        worker_instance_id: fixture.claim.worker_instance_id,
+                        serving_generation: fixture.claim.serving_generation,
+                        cleanup_operation_id: fenced.attempts[0].last_operation_id,
+                    })
+                    .await
+                    .expect("close"),
+            );
+            assert_eq!(closed.attempts[0].phase, AttemptPhase::Closed);
+        }
+    })
+    .await;
 }
 
 /// A retried request carries every earlier attempt; select by exact key.

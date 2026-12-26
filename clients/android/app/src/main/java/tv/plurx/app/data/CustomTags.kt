@@ -66,9 +66,12 @@ sealed interface HomeSection {
     data class CustomRow(val id: Long, val row: HomeRow) : HomeSection
 }
 
-/** The built-ins the app draws, in the order it drew them before custom rows existed. */
+/**
+ * The built-ins the app draws, in the server's `BUILTIN_HOME` order.
+ * `binging` (the binge plans rail) draws nothing without a plan or invitation.
+ */
 val DEFAULT_HOME_BUILTINS = listOf(
-    "continue_watching", "next_up", "watchlist", "favorites", "recently_added", "libraries",
+    "continue_watching", "next_up", "binging", "watchlist", "favorites", "recently_added", "libraries",
 )
 
 /**

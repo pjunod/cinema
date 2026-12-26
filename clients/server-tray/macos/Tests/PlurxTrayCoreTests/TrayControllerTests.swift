@@ -456,6 +456,26 @@ final class TrayControllerTests: XCTestCase {
         XCTAssertEqual(entry(buildMenu(controller.snapshot), .start)?.enabled, false, "no Start over an unrecovered transaction")
     }
 
+    func testSupersededTransactionReleasesTheControls() async {
+        let gone = ControlFailure.controller(ControlErrorV1(
+            code: .unavailable, message: "requested transaction is not the current public progress snapshot", retryable: false))
+        control.on(.status, .success(status(.running, transaction: txn)), .success(status(.running, transaction: txn)),
+                   .failure(.timedOut(seconds: 5)), .success(status(.running)))
+        control.on(.updatesStatus(transaction: txn),
+                   .success(.update(UpdateResult(state: .recoveryRequired, version: nil, transactionId: txn, detail: nil))),
+                   .failure(gone))
+        await controller.refresh()
+        XCTAssertEqual(entry(buildMenu(controller.snapshot), .stop)?.enabled, false)
+        await controller.refresh()
+        XCTAssertEqual(controller.snapshot.activeTransaction, txn, "status still names it")
+        await controller.refresh()
+        XCTAssertEqual(controller.snapshot.activeTransaction, txn, "status could not be read")
+        await controller.refresh()
+        XCTAssertNil(controller.snapshot.activeTransaction)
+        XCTAssertEqual(entry(buildMenu(controller.snapshot), .stop)?.enabled, true)
+        XCTAssertEqual(environment.errors, [])
+    }
+
     func testPollingAnUnchangedFailureDoesNotRepresentTheWindow() async {
         control.on(.status, .success(status(.stopped, transaction: txn)))
         control.on(.updatesStatus(transaction: txn), .success(.update(UpdateResult(state: .recoveryRequired, version: "0.7.1", transactionId: txn, detail: nil))))

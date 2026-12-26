@@ -777,7 +777,9 @@ pub(crate) async fn readiness(
             subtitle_stored_sources(stored_sources_on, &state.runtime_cache_dir),
             subtitle_cluster_sources(&state, cluster_sources_on).await,
             subtitle_backfill(&state, subtitle_backfill_on).await,
+            subtitle_speech_engine(&state).await,
             chapter_thumbnails(&state).await,
+            scrub_previews(&state).await,
             dolby_vision_convert(convert_on),
             dolby_vision_hdr_processing(plurx_core::store::stored_switch(
                 settings.get(plurx_core::store::keys::DV_HDR_PROCESSING).map(String::as_str), false)),
@@ -1597,6 +1599,152 @@ async fn subtitle_cluster_sources(state: &AppState, enabled: bool) -> DeveloperE
     }
 }
 
+/// Which speech engines this node's package carries, what has been proved
+/// about each since boot, and so which one a job would run. No switch.
+async fn subtitle_speech_engine(state: &AppState) -> DeveloperEnableItem {
+    let report = crate::subtitle_models::speech_engine_report(
+        state.store.as_ref(),
+        &state.subtitle_models,
+        &state.node_id,
+    )
+    .await;
+    subtitle_speech_engine_item(report)
+}
+
+fn subtitle_speech_engine_item(
+    report: Result<crate::subtitle_models::SpeechReport, String>,
+) -> DeveloperEnableItem {
+    const CPU: (&str, &str) = ("speech_engine_cpu", "Portable CPU engine");
+    const GPU: (&str, &str) = ("speech_engine_gpu", "GPU engine");
+    let row = |(id, title): (&'static str, &'static str), status, evidence| DeveloperRequirement {
+        id,
+        title,
+        status,
+        evidence,
+    };
+    let requirements = match report {
+        Err(reason) => vec![row(
+            CPU,
+            RequirementStatus::Unavailable,
+            format!("The packaged speech engine could not be read: {reason}."),
+        )],
+        Ok(crate::subtitle_models::SpeechReport {
+            engines,
+            gpu_unavailable,
+            comparisons,
+            unproved,
+        }) => {
+            let gpu = engines.iter().find(|engine| engine.device != "cpu");
+            let time = |milliseconds: Option<u64>| {
+                milliseconds.map_or_else(|| "not measured".to_owned(), |ms| format!("{ms} ms"))
+            };
+            let decision = |cost: &crate::subtitle_models::SpeechCost| {
+                let verdict = if cost.gpu_runs {
+                    "GPU (it was faster)"
+                } else {
+                    match (cost.cpu_ms, cost.gpu_ms) {
+                        (None, None) => "CPU (neither engine is measured)",
+                        (None, Some(_)) => "CPU (the CPU engine is not measured)",
+                        (Some(_), None) => "CPU (the GPU engine is not measured)",
+                        (Some(cpu), Some(gpu)) if gpu < cpu => "CPU (the faster GPU engine failed)",
+                        _ => "CPU (the GPU engine was not faster)",
+                    }
+                };
+                format!(
+                    "CPU {} and GPU {}, so these run on the {verdict}",
+                    time(cost.cpu_ms),
+                    time(cost.gpu_ms)
+                )
+            };
+            let measured = comparisons
+                .iter()
+                .map(|comparison| {
+                    format!(
+                        "For {}, one window took {}; whole-file compute took {}",
+                        comparison.model,
+                        decision(&comparison.window),
+                        decision(&comparison.track)
+                    )
+                })
+                .chain(unproved.iter().map(|(model, reason)| {
+                    format!("The GPU proof for {model} is not done ({reason})")
+                }))
+                .collect::<Vec<_>>();
+            let mut rows = engines
+                .iter()
+                .map(|engine| {
+                    let is_gpu = engine.device != "cpu";
+                    let mut evidence = Vec::new();
+                    if engine.proved.is_empty() {
+                        evidence.push(format!(
+                            "The {} engine is packaged; no model has passed on it since this boot",
+                            engine.device
+                        ));
+                    } else {
+                        evidence.push(format!(
+                            "The {} engine passed since this boot for: {}",
+                            engine.device,
+                            engine.proved.join(", ")
+                        ));
+                    }
+                    if !engine.failed.is_empty() {
+                        evidence.push(format!(
+                            "It failed, so the CPU engine runs, for: {}. Verifying the model again retries it",
+                            engine.failed.join(", ")
+                        ));
+                    }
+                    if is_gpu {
+                        evidence.extend(measured.iter().cloned());
+                        if engine.proved.is_empty() {
+                            evidence.push("It is not in use".to_owned());
+                        }
+                    } else if gpu.is_some() {
+                        evidence.push(
+                            "Jobs run on it unless the GPU engine measured faster for the model"
+                                .to_owned(),
+                        );
+                    } else {
+                        evidence.push("Jobs run on it once a model has passed".to_owned());
+                    }
+                    let status = if !engine.failed.is_empty() {
+                        RequirementStatus::Unmet
+                    } else if engine.proved.is_empty() {
+                        RequirementStatus::Unobservable
+                    } else {
+                        RequirementStatus::Met
+                    };
+                    row(
+                        if is_gpu { GPU } else { CPU },
+                        status,
+                        format!("{}.", evidence.join(". ")),
+                    )
+                })
+                .collect::<Vec<_>>();
+            if gpu.is_none() {
+                rows.push(row(
+                    GPU,
+                    RequirementStatus::Unmet,
+                    match gpu_unavailable {
+                        Some(reason) => format!(
+                            "The packaged GPU speech engine cannot be used on this node ({reason}); the CPU engine runs."
+                        ),
+                        None => "This package carries no GPU speech engine for this platform; the CPU engine runs."
+                            .to_owned(),
+                    },
+                ));
+            }
+            rows
+        }
+    };
+    DeveloperEnableItem {
+        id: "subtitle_speech_engine",
+        title: "Speech recognition accelerator",
+        enabled: None,
+        setting: None,
+        requirements,
+    }
+}
+
 async fn subtitle_backfill(state: &AppState, enabled: bool) -> DeveloperEnableItem {
     let observed = state
         .subtitle_backfill_status()
@@ -2187,8 +2335,8 @@ fn dolby_vision_refit_items(
                 RequirementStatus::Unmet
             },
             evidence: format!(
-                "{} of {} Profile 7 FEL titles fitted for their current source ({} keep identity curves, {} refused by the helper). Fits run in the background while a switch is on.",
-                p.fitted, p.fel_titles, p.identity, p.refused
+                "{} of {} Profile 7 FEL titles fitted for their current source ({} keep identity curves, {} refused by the helper). {} more serve quick curves until their full fit. Fits run in the background while a switch is on.",
+                p.fitted, p.fel_titles, p.identity, p.refused, p.quick
             ),
         },
         Err(error) => DeveloperRequirement {
@@ -3237,6 +3385,78 @@ async fn chapter_thumbnails(state: &AppState) -> DeveloperEnableItem {
     }
 }
 
+/// Scrub previews: the pictures shown while a viewer drags the seek bar. Made
+/// by an idle sweep, so the rows say what it has made and what it is waiting
+/// for; none of them turns the switch.
+async fn scrub_previews(state: &AppState) -> DeveloperEnableItem {
+    let enabled = super::scrub_previews::enabled(&state.applied).await;
+    let counts = state.scrub_previews.snapshot();
+    let (complete, partial, bytes) = state.scrub_previews.footprint().await;
+    let tools = crate::still_picture::tools().await;
+    let missing = match (tools.zscale, tools.dolby) {
+        (true, true) => None,
+        (true, false) => Some("Dolby Vision Profile 5"),
+        (false, true) => Some("HDR10 and HLG"),
+        (false, false) => Some("HDR and Dolby Vision"),
+    };
+    let working = match counts.building {
+        Some((file, ready, total)) => {
+            format!("Working on file {file}: {ready} of {total} tiles are ready.")
+        }
+        None => "No set is being made now. Videos nobody opened wait until this server is idle."
+            .to_owned(),
+    };
+    let waiting = match counts.waiting {
+        None => "",
+        Some(crate::scrub_previews::Waiting::Node) => {
+            " Waiting: a viewer or another background job is using this server."
+        }
+        Some(crate::scrub_previews::Waiting::Source) => {
+            " Waiting: a media folder has no reader slot free, or a viewer needs it."
+        }
+    };
+    DeveloperEnableItem {
+        id: "scrub_previews",
+        title: "Make scrub previews for the seek bar",
+        enabled: Some(enabled),
+        setting: Some("scrub_previews"),
+        requirements: vec![
+            DeveloperRequirement {
+                id: "scrub_previews_colour",
+                title: "ffmpeg can show HDR in ordinary colours",
+                status: if missing.is_none() {
+                    RequirementStatus::Met
+                } else {
+                    RequirementStatus::Unmet
+                },
+                evidence: match missing {
+                    None => "ffmpeg has the HDR10, HLG and Dolby Vision tone maps.".to_owned(),
+                    Some(kind) => format!(
+                        "This ffmpeg cannot tone-map {kind}, so those files get no previews \
+                         and their seek bars show the time alone."
+                    ),
+                },
+            },
+            DeveloperRequirement {
+                id: "scrub_previews_work",
+                title: "What this server has made",
+                // Counters read from this process, so always answerable.
+                status: RequirementStatus::Met,
+                evidence: format!(
+                    "On disk: {complete} finished set(s) and {partial} unfinished, {}. They \
+                     may use a tenth of the playback cache. Since this process started: {} \
+                     set(s) finished, {} file(s) that could not be decoded, {} sheet(s) \
+                     served. {working}{waiting}",
+                    human_bytes(bytes),
+                    counts.sets_built,
+                    counts.sets_failed,
+                    counts.sheets_served,
+                ),
+            },
+        ],
+    }
+}
+
 fn human_bytes(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
     let mut value = bytes as f64;
@@ -4139,5 +4359,76 @@ mod tests {
         let (image, evidence) = status(&item, "applied_view_image");
         assert_eq!(image, super::RequirementStatus::Unmet);
         assert!(evidence.contains("or this node restarts"), "{evidence}");
+    }
+}
+
+#[cfg(test)]
+mod speech_engine_tests {
+    use super::*;
+    use crate::subtitle_models::SpeechEngineReport;
+
+    #[test]
+    fn the_report_says_which_engine_runs_and_why() {
+        let engine = |device, proved: &[&str], failed: &[&str]| SpeechEngineReport {
+            device,
+            proved: proved.iter().map(|model| (*model).to_owned()).collect(),
+            failed: failed.iter().map(|model| (*model).to_owned()).collect(),
+        };
+        let report = |engines, gpu_unavailable: Option<&str>| {
+            subtitle_speech_engine_item(Ok(crate::subtitle_models::SpeechReport {
+                engines,
+                gpu_unavailable: gpu_unavailable.map(str::to_owned),
+                comparisons: [("base.en", Some(300)), ("small", None)]
+                    .into_iter()
+                    .map(|(model, gpu_ms)| {
+                        let cost = |cpu: u64| crate::subtitle_models::SpeechCost {
+                            cpu_ms: Some(cpu),
+                            gpu_ms,
+                            gpu_runs: gpu_ms.is_some_and(|gpu| gpu < cpu),
+                        };
+                        crate::subtitle_models::SpeechComparison {
+                            model: model.into(),
+                            window: cost(900),
+                            track: cost(200),
+                        }
+                    })
+                    .collect(),
+                unproved: vec![("small".to_owned(), "hardware_session_unavailable")],
+            }))
+            .requirements
+            .into_iter()
+            .map(|row| (row.id, row.status as u8, row.evidence))
+            .collect::<Vec<_>>()
+        };
+        let rows = |engines| report(engines, None);
+        let refused = report(
+            vec![engine("cpu", &["base.en"], &[])],
+            Some("packaged_engine_changed"),
+        );
+        assert!(refused[1].2.contains("(packaged_engine_changed)"));
+        let both = rows(vec![
+            engine("cpu", &["base.en"], &[]),
+            engine("vulkan", &[], &["base.en"]),
+        ]);
+        assert_eq!(both[1].0, "speech_engine_gpu");
+        assert_eq!(both[1].1, RequirementStatus::Unmet as u8);
+        assert!(both[1].2.contains("CPU engine runs, for: base.en"));
+        assert!(both[1].2.contains("not in use"));
+        assert!(both[1].2.contains(
+            "For base.en, one window took CPU 900 ms and GPU 300 ms, so these run on the GPU"
+        ));
+        assert!(both[1].2.contains(
+            "whole-file compute took CPU 200 ms and GPU 300 ms, so these run on the CPU \
+             (the GPU engine was not faster)"
+        ));
+        assert!(both[1].2.contains("the GPU engine is not measured"));
+        assert!(both[1]
+            .2
+            .contains("proof for small is not done (hardware_session_unavailable)"));
+
+        let cpu_only = rows(vec![engine("cpu", &[], &[])]);
+        assert_eq!(cpu_only.len(), 2);
+        assert_eq!(cpu_only[0].1, RequirementStatus::Unobservable as u8);
+        assert!(cpu_only[1].2.contains("no GPU speech engine"));
     }
 }

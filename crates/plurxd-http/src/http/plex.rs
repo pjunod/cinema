@@ -81,39 +81,47 @@ fn xml(el: plex::Element) -> Response {
         .into_response()
 }
 
-fn plex_machine_identifier<'a>(
-    instance_id: &'a str,
-    node_id: &'a str,
-    cluster_advertisement: bool,
-) -> &'a str {
-    if cluster_advertisement {
-        node_id
-    } else {
-        instance_id
-    }
+/// The `machineIdentifier` this node presents, which is what its GDM record
+/// advertised: both ask `presented_identifier`. The switch is read per
+/// request, so it needs no restart.
+async fn machine_identifier(state: &AppState) -> Result<String, ApiError> {
+    let instance_id = state.store.instance_id().await?;
+    let present_nodes = state
+        .applied
+        .switch(plurx_core::store::keys::CLUSTER_PRESENT_NODES, false)
+        .await?;
+    let member_node_id = crate::discovery::member_node_id(
+        state
+            .cluster
+            .deployment_enabled(state.cluster_advertisement),
+        state.cluster.role().standing,
+        &state.node_id,
+    );
+    Ok(
+        plurx_compat_plex::gdm::presented_identifier(&instance_id, member_node_id, present_nodes)
+            .to_owned(),
+    )
 }
 
 /// GET /identity — unauthenticated identity probe.
 ///
-/// Clustered GDM exposes one Plex-compatible record per node, so this facade
-/// must echo the same node identifier that record advertised. The native API
-/// remains authoritative for the replicated logical `instance_id`.
+/// A cluster is one server here: every node answers with the cluster id,
+/// unless `cluster.present_nodes` shows each node as its own server. The native
+/// API remains authoritative for the replicated logical `instance_id`.
 pub async fn identity(State(state): State<AppState>) -> Result<Response, ApiError> {
-    let instance_id = state.store.instance_id().await?;
-    let id = plex_machine_identifier(&instance_id, &state.node_id, state.cluster_advertisement);
-    Ok(xml(plex::identity_container(id, version())))
+    let id = machine_identifier(&state).await?;
+    Ok(xml(plex::identity_container(&id, version())))
 }
 
 /// GET / for Plex clients — server capabilities.
 pub async fn root(State(state): State<AppState>) -> Result<Response, ApiError> {
-    let instance_id = state.store.instance_id().await?;
-    let id = plex_machine_identifier(&instance_id, &state.node_id, state.cluster_advertisement);
+    let id = machine_identifier(&state).await?;
     let name = state
         .store
         .get_setting(plurx_core::store::keys::SERVER_NAME)
         .await?
         .unwrap_or_else(|| state.server_name.clone());
-    Ok(xml(plex::root_container(id, &name, version())))
+    Ok(xml(plex::root_container(&id, &name, version())))
 }
 
 /// GET /library — the library root container clients load before sections.
@@ -381,6 +389,7 @@ pub async fn scrobble(
     if let Some(key) = q.key {
         if state.store.get_item(key).await?.is_some() {
             state.store.set_watched_tree(user.id, key, true).await?;
+            state.watched.wake();
         }
     }
     Ok(xml(plex::container(vec![])))
@@ -394,6 +403,7 @@ pub async fn unscrobble(
     if let Some(key) = q.key {
         if state.store.get_item(key).await?.is_some() {
             state.store.set_watched_tree(user.id, key, false).await?;
+            state.watched.wake();
         }
     }
     Ok(xml(plex::container(vec![])))
@@ -506,12 +516,145 @@ mod tests {
         assert_eq!(urldecode("a+b"), "a b");
     }
 
+    /// A deployed voter, over a real one-voter Raft store: `/identity` and `/`
+    /// name exactly what this node's GDM answers, whichever way the switch is
+    /// set, and following it issues no consistent settings read.
+    #[cfg(all(feature = "cluster", any(target_os = "linux", target_os = "macos")))]
     #[test]
-    fn plex_identity_is_logical_for_legacy_and_node_specific_for_a_cluster() {
-        assert_eq!(
-            plex_machine_identifier("logical", "node-b", false),
-            "logical"
-        );
-        assert_eq!(plex_machine_identifier("logical", "node-b", true), "node-b");
+    fn a_member_presents_the_same_identifier_over_gdm_and_http() {
+        crate::sharing_fixture_clock::run_plural_fixture("plex-member-identity", || async {
+            use crate::discovery;
+            use plurx_core::store::keys;
+            use std::time::Duration;
+
+            async fn machine_identifier_of(response: Response) -> String {
+                let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                    .await
+                    .expect("body");
+                let body = String::from_utf8(body.to_vec()).expect("utf8");
+                body.split_once("machineIdentifier=\"")
+                    .and_then(|(_, rest)| rest.split_once('"'))
+                    .unwrap_or_else(|| panic!("no machineIdentifier in {body}"))
+                    .0
+                    .to_owned()
+            }
+
+            let root = crate::test_tempdir().expect("member fixture");
+            let mut config = plurx_core::config::Config::default();
+            config.storage.data_dir = root.path().join("data");
+            std::fs::create_dir_all(&config.storage.data_dir).expect("data directory");
+            let raft = std::net::TcpListener::bind("127.0.0.1:0").expect("Raft port");
+            let api = std::net::TcpListener::bind("127.0.0.1:0").expect("API port");
+            config.cluster.raft_bind = raft.local_addr().expect("Raft address");
+            config.cluster.api_bind = api.local_addr().expect("API address");
+            config.cluster.advertise_host = "localhost".into();
+            config.cluster.listeners = plurx_core::config::ClusterListeners::owned(raft, api);
+            let selected = crate::sharing_fixture_clock::select_applied_singleton(&config)
+                .await
+                .expect("one real voter");
+            let mut state = AppState::from_selected_store_for_test(
+                &config,
+                &selected,
+                crate::create_dirs_for_config(&config).expect("state directories"),
+            );
+            // The node that founds a cluster keeps the id it had alone, which is
+            // the cluster's. Stand in for a node that joined.
+            state.node_id = "joined-node".into();
+            assert_eq!(
+                state.cluster.role().standing,
+                crate::cluster::Standing::Voter
+            );
+            let instance_id = state.store.instance_id().await.expect("instance id");
+            assert_ne!(instance_id, state.node_id);
+
+            let socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
+                .await
+                .expect("GDM socket");
+            let address = socket.local_addr().expect("GDM address");
+            let responder = discovery::Gdm {
+                identity: discovery::Identity {
+                    instance_id: instance_id.clone(),
+                    node_id: state.node_id.clone(),
+                    deployed: state
+                        .cluster
+                        .deployment_enabled(state.cluster_advertisement),
+                    store: state.store.clone(),
+                    cluster: state.cluster.clone(),
+                },
+                advertised: discovery::Advertised {
+                    name: "Member".into(),
+                    present_nodes: false,
+                },
+                http_port: 32400,
+                port: address.port(),
+            };
+            let standing = state.cluster.standing_watch();
+            let counts = plurx_core::store::HttpStoreOperationCounts::default();
+            let serving = plurx_core::store::scope_http_store_operations(counts.clone(), async {
+                discovery::gdm_run(&socket, responder, &standing).await
+            });
+            let client = tokio::net::UdpSocket::bind("127.0.0.1:0")
+                .await
+                .expect("client");
+            client.connect(address).await.expect("connect");
+            let resource_identifier = || async {
+                client
+                    .send(b"M-SEARCH * HTTP/1.0\r\n\r\n")
+                    .await
+                    .expect("search");
+                let mut buf = [0; 2048];
+                let read = client.recv(&mut buf).await.expect("a GDM reply");
+                String::from_utf8_lossy(&buf[..read])
+                    .lines()
+                    .find_map(|line| line.strip_prefix("Resource-Identifier: "))
+                    .expect("Resource-Identifier")
+                    .to_owned()
+            };
+            let checks = async {
+                for (switch, expected) in [
+                    (None, &instance_id),
+                    (Some("1"), &state.node_id),
+                    (Some("0"), &instance_id),
+                ] {
+                    if let Some(value) = switch {
+                        state
+                            .store
+                            .put_setting(keys::CLUSTER_PRESENT_NODES, value)
+                            .await
+                            .expect("switch");
+                    }
+                    while resource_identifier().await != *expected {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    let probe = identity(State(state.clone())).await.expect("/identity");
+                    let capabilities = super::root(State(state.clone())).await.expect("/");
+                    assert_eq!(machine_identifier_of(probe).await, *expected, "{switch:?}");
+                    assert_eq!(
+                        machine_identifier_of(capabilities).await,
+                        *expected,
+                        "{switch:?}"
+                    );
+                }
+            };
+            tokio::select! {
+                result = serving => panic!("the responder stopped: {result:?}"),
+                result = tokio::time::timeout(Duration::from_secs(60), checks) => {
+                    result.expect("GDM and the facade agree");
+                }
+            }
+            let reads = counts.method_snapshot();
+            assert!(
+                reads
+                    .iter()
+                    .any(|(method, _)| *method == "local_setting_hint"),
+                "the responder read this replica: {reads:?}"
+            );
+            assert!(
+                reads.iter().all(|(_, [_, authority, _])| *authority == 0),
+                "the responder made a consistent read: {reads:?}"
+            );
+            drop(state);
+            selected.shutdown().await.expect("fixture shutdown");
+        });
     }
 }

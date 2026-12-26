@@ -410,9 +410,9 @@ def mapped_rows() -> list[tuple[str, str, dict[str, str]]]:
     """Every pinned source row of the three packages: (package, file, row)."""
     rows = []
     for package in ("durable-jobs", "operation-progress"):
-        mapping = json.loads((ROOT / f"verification/{package}/mapping.json").read_text(encoding="utf-8"))
+        mapping = json.loads((ROOT / f"formal/{package}/mapping.json").read_text(encoding="utf-8"))
         rows += [(package, entry["source"], entry) for entry in mapping["source_mapping"]["tables"]]
-    correspondence = json.loads((ROOT / "verification/worker-refinement/correspondence.json").read_text(encoding="utf-8"))
+    correspondence = json.loads((ROOT / "formal/worker-refinement/correspondence.json").read_text(encoding="utf-8"))
     rows += [("worker-refinement", entry["source"]["file"], entry["source"]) for entry in correspondence["actions"]]
     rows += [("worker-refinement", entry["file"], entry) for entry in correspondence["dependencies"]]
     return rows
@@ -545,7 +545,7 @@ class ItemPinMappingTests(unittest.TestCase):
     def test_item_pins_reports_stale_pins_and_writes_only_on_request(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            mapping_path = root / "verification/operation-progress/mapping.json"
+            mapping_path = root / "formal/operation-progress/mapping.json"
             mapping_path.parent.mkdir(parents=True)
             (root / SOURCE).parent.mkdir(parents=True)
             (root / SOURCE).write_text(WRITER, encoding="utf-8")

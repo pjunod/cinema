@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Publish and pin the fast Rust gate's toolchain image (Dockerfile.rust-gate).
+"""Publish and pin the fast Rust gate's toolchain image (docker/Dockerfile.rust-gate).
 
-    scripts/rust-gate-image input            # sha256 of Dockerfile.rust-gate (the image's identity)
+    scripts/rust-gate-image input            # sha256 of docker/Dockerfile.rust-gate (the image's identity)
     scripts/rust-gate-image publish [--ref BRANCH]
                                              # dispatch rust-gate-image.yml on BRANCH (default: the
                                              # current branch, which must be pushed), wait, print digest
@@ -10,7 +10,7 @@
                                              # point every lane at that digest
     scripts/rust-gate-image check            # every lane pins the same well-formed digest
 
-Bumping the image is: edit Dockerfile.rust-gate, push the branch,
+Bumping the image is: edit docker/Dockerfile.rust-gate, push the branch,
 `scripts/rust-gate-image publish`, then `scripts/rust-gate-image pin <digest>`
 and commit. `publish` needs the git-ignored `scripts/ci-failures.fleet.json`
 (forge_url, repo, token_file), shaped like the committed
@@ -32,7 +32,7 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-DOCKERFILE = ROOT / "Dockerfile.rust-gate"
+DOCKERFILE = ROOT / "docker/Dockerfile.rust-gate"
 WORKFLOW = "rust-gate-image.yml"
 # Every workflow whose jobs run in the image. A lane missing from this list
 # keeps its old digest on a bump; `check` and tests/operations catch that.

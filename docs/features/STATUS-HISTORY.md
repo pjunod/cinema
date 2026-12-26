@@ -2,7 +2,7 @@
 
 **Status:** done · records moved verbatim from `STATUS.md` on 2026-09-24
 
-**Moved here from [STATUS.md](../../STATUS.md) on 2026-09-24**, verbatim, by
+**Moved here from [STATUS.md](../status/STATUS.md) on 2026-09-24**, verbatim, by
 [LEDGER-TEXT-CONTRACTS-AND-RELEASE-TAGS.md](../ci/LEDGER-TEXT-CONTRACTS-AND-RELEASE-TAGS.md)
 M6. Each section keeps its original heading under the date it was first
 recorded in `STATUS.md`; relative links are re-based to this folder and
@@ -376,3 +376,12 @@ Android versionCode 89.
 ## macOS source installation and the missing tray
 
 **Source correction built; PR review pending.** The first tray promotion packaged the companion for release archives but left `make install-macos` on the daemon-only path. Source installation now stages a complete native runtime and companion before migration; the explicit server-only path retains legacy prefix installs. [Desktop controls](../server/DESKTOP-CONTROL.md) explains installation, opening the app and separate login preferences. The focused controller/migration and installer regressions pass; independent PR review remains pending.
+
+## Desktop Compose host controls (moved from the status page on 2026-12-22)
+
+- **2026-10-19 · desktop Compose host controls:** native installer correction is
+  recorded in PR #1226. Linux Docker companion builds only the host tray,
+  pins the selected local deployment, and controls graceful lifecycle and
+  durable startup policy; source/published-image upgrades retain their existing
+  deployment paths. Focused fixture validation is recorded in its PR; real
+  desktop/engine acceptance and custom Pi ownership migration remain open.

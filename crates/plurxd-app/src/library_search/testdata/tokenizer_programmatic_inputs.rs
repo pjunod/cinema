@@ -1,6 +1,6 @@
 // K-08 M4's tokenizer corpus, the part a text fixture cannot carry. Included
 // with `include!` by `library_search::semantic::tests` and by the two-backend
-// harness in spikes/tokenizer-backends, so both encode the same inputs in the
+// harness in tests/workspaces/tokenizer-backends, so both encode the same inputs in the
 // same order after `tokenizer_corpus.txt`. The ids for all of them are
 // recorded in `tokenizer_corpus.ids`.
 

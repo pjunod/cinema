@@ -31,7 +31,7 @@ the client, and the one server answer that legitimately leaves the client
 unsure (§3.4) lasts under a second.
 
 Paul's rulings on the fix are in §7; the build is tracked in
-[STATUS.md](../../STATUS.md).
+[STATUS.md](../status/STATUS.md).
 
 ---
 

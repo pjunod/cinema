@@ -27,6 +27,7 @@ class UiReadinessFixtureCase(unittest.TestCase):
             'subtitle_cluster_sources': ['local_cache', 'free_space'],
             'subtitle_stored_sources': ['stored_source_local_cache', 'stored_source_free_space'],
             'chapter_thumbnails': ['chapter_thumbs_cache_space'],
+            'scrub_previews': ['scrub_previews_colour'],
         }
         items = [{'id': name, 'title': name, 'enabled': False, 'setting': name + '_enabled',
                   'requirements': [{'id': row, 'title': row, 'status': status, 'evidence': evidence}

@@ -196,9 +196,24 @@ async function liveTvRequest(path,method,timeout,authenticated=false,keepalive=f
   // browser aborts the only release that could confirm the durable marker, so
   // every ordinary reload while watching cost a 90-second safety wait for a
   // tuner the server had in fact already released.
-  const response=await fetch(API+path,{method,headers,body:body===null?undefined:JSON.stringify(body),cache:"no-store",keepalive,signal:AbortSignal.timeout(timeout)});
+  // Recorded through the same observer as api(): a channel that will not
+  // start must show in a diagnostic report as a refused Live TV request with
+  // the server's typed code, not be absent from it.
+  const started=performance.now(), route=diagnosticRouteFor(path), signal=AbortSignal.timeout(timeout), generation=AUTH_GENERATION;
+  // Like api(): an answer that settles after a sign-out belongs to no report.
+  const observe=(/** @type {number} */status,/** @type {unknown} */code)=>{if(generation===AUTH_GENERATION)observeDiagnosticResponse(route,method,status,started,code);};
+  let response;
+  try{
+    response=await fetch(API+path,{method,headers,body:body===null?undefined:JSON.stringify(body),cache:"no-store",keepalive,signal});
+  }catch(error){
+    if(generation===AUTH_GENERATION)observeDiagnosticRequest("network","error",{route,method,duration_ms:Math.round(performance.now()-started),
+      failure:signal.aborted?"timeout":"browser_network"});
+    throw error;
+  }
+  if(response.ok) observe(response.status,undefined);
   if(!response.ok){
     let payload={}; try{ payload=await response.json(); }catch(e){}
+    observe(response.status,payload&&payload.code);
     const error=new Error(payload.message||payload.error||"Live TV request failed");
     error.status=response.status; error.code=payload.code;
     // The two flat fields every typed Live TV refusal carries, plus the whole
@@ -1250,32 +1265,37 @@ function liveTvApplyOutcome(outcome,ctx={}){
   }
 }
 // Back and Escape close from any depth; arrows and Tab move through the
-// panel's controls and stay inside it (PLAYER-INPUT-CONTRACT.md §7).
+// panel's controls and stay inside it, and Up, Down and the page keys read a
+// page longer than the panel (PLAYER-INPUT-CONTRACT.md §7).
 function wireLiveTvStatsKeys(panel){
-  panel.addEventListener("keydown",event=>{
-    if(event.key==="Escape"||event.key==="BrowserBack"||event.key==="GoBack"){
-      event.preventDefault(); event.stopPropagation(); playbackInfoClose(PI_LIVE); return;
-    }
-    // A sheet keeps Tab inside; Tab walks out of the docked panel.
-    if(event.key==="Tab"){ piCycleTab(panel,event); event.stopPropagation(); return; }
-    const step=event.key==="ArrowDown"||event.key==="ArrowRight"?1:event.key==="ArrowUp"||event.key==="ArrowLeft"?-1:0;
-    if(step){
-      const items=piFocusables(panel);
-      if(items.length){
-        const at=items.indexOf(document.activeElement);
-        event.preventDefault();
-        items[at<0?(step>0?0:items.length-1):(at+step+items.length)%items.length].focus();
-      }
-    }
-    event.stopPropagation();
-  });
+  panel.addEventListener("keydown",event=>liveTvStatsKey(panel,event));
+}
+function liveTvStatsKey(panel,event){
+  if(event.ctrlKey||event.metaKey||event.altKey){ event.stopPropagation(); return; }
+  if(event.key==="Escape"||event.key==="BrowserBack"||event.key==="GoBack"){
+    event.preventDefault(); event.stopPropagation(); playbackInfoClose(PI_LIVE); return;
+  }
+  // A sheet keeps Tab inside; Tab walks out of the docked panel.
+  if(event.key==="Tab"){ piCycleTab(panel,event); event.stopPropagation(); return; }
+  const direction={ArrowLeft:"left",ArrowRight:"right",ArrowUp:"up",ArrowDown:"down"}[event.key];
+  if(direction?piMoveFocus(panel,direction):piPageKey(panel,event.key)) event.preventDefault();
+  event.stopPropagation();
 }
 function liveTvKeydown(event){
   // Keys inside the panel are its own. A sheet covers the controls and keeps
   // them; beside a docked panel the hotkeys and arrows work, and Escape
   // closes the panel before it leaves the picture.
   const stats=document.getElementById("live-tv-stats");
-  if(stats&&(stats.getAttribute("aria-modal")==="true"||stats.contains(/** @type {Node} */(event.target)))) return;
+  if(stats&&stats.contains(/** @type {Node} */(event.target))) return;
+  // A sheet is modal, so its keys are its own wherever focus is (contract §7),
+  // unless another dialog is open: that one is on top and keeps the keyboard.
+  if(stats&&stats.getAttribute("aria-modal")==="true"){
+    const typing=event.target&&/^(INPUT|TEXTAREA|SELECT)$/.test(event.target.tagName);
+    const covered=Array.from(document.querySelectorAll('dialog[open],[role="dialog"]'))
+      .some(node=>node!==stats&&node.checkVisibility({visibilityProperty:true}));
+    if(PI_LIVE.open&&!event.defaultPrevented&&!covered&&(!typing||event.key==="Escape")) liveTvStatsKey(stats,event);
+    return;
+  }
   if(stats&&event.key==="Escape"&&PI_LIVE.open){ event.preventDefault(); playbackInfoClose(PI_LIVE); return; }
   const state=liveTvInputState();
   if(state===null) return;

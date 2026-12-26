@@ -44,6 +44,7 @@ import tv.plurx.app.ui.components.NetworkImage
 import tv.plurx.app.ui.components.TvIconButton
 import tv.plurx.app.ui.components.formatTime
 import tv.plurx.app.ui.theme.VideoChrome
+import tv.plurx.app.ui.theme.Palette
 
 /*
  * Listening with the picture off (docs/clients/ANDROID-FOLDABLES.md, "Close
@@ -141,11 +142,11 @@ private fun ListenTransport(isPlaying: Boolean, onBack10: () -> Unit, onPlayPaus
         TvIconButton(onClick = onBack10, modifier = Modifier.size(48.dp)) {
             Icon(Icons.Filled.Replay10, contentDescription = "Back 10 seconds", tint = VideoChrome.text)
         }
-        TvIconButton(onClick = onPlayPause, modifier = Modifier.size(72.dp).clip(CircleShape).background(MaterialTheme.colorScheme.primary, CircleShape)) {
+        TvIconButton(onClick = onPlayPause, modifier = Modifier.size(72.dp).clip(CircleShape).background(Palette.accentFill, CircleShape)) {
             Icon(
                 if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
                 contentDescription = if (isPlaying) "Pause" else "Play",
-                tint = MaterialTheme.colorScheme.onPrimary,
+                tint = Palette.onAccent,
                 modifier = Modifier.size(40.dp),
             )
         }

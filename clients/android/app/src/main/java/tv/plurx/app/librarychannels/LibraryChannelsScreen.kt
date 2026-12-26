@@ -100,7 +100,8 @@ fun LibraryChannelsScreen(
     var focusedProgrammeId by rememberSaveable { mutableStateOf<String?>(null) }
     BackHandler(onBack = onBack)
 
-    LaunchedEffect(vm.origin) {
+    // A change of node is followed by the client, not by loading again.
+    LaunchedEffect(vm.identityOrigin) {
         controller.load(vm.origin)
         while (true) {
             delay(30_000)

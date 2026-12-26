@@ -49,7 +49,7 @@ fn private_noswap_tmpfs() -> PathBuf {
     root
 }
 
-fn native_delegation() -> PathBuf {
+fn native_delegation(variable: &str) -> PathBuf {
     // These calls query capabilities only. The real daemon still has to
     // prove delegation and enter its own original contained child.
     let uid = unsafe { libc::geteuid() };
@@ -69,7 +69,7 @@ fn native_delegation() -> PathBuf {
         clone3 == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL),
         "the native fixture requires an available clone3 syscall"
     );
-    let root = required_path("PLURX_TEST_FINITE_NATIVE_ROOT");
+    let root = required_path(variable);
     let controllers = std::fs::read_to_string(root.join("cgroup.subtree_control"))
         .expect("supply an isolated, writable cgroup v2 root");
     for controller in ["memory", "pids"] {
@@ -97,6 +97,16 @@ fn native_leaves(root: &Path) -> impl Iterator<Item = PathBuf> {
         .map(|entry| entry.expect("inspect cgroup entry"))
         .filter(|entry| entry.file_name().to_string_lossy().starts_with("plurx-"))
         .map(|entry| entry.path())
+}
+
+pub(super) fn unused_native_delegation(variable: &str) -> PathBuf {
+    let root = native_delegation(variable);
+    assert_eq!(
+        native_leaf_count(&root),
+        0,
+        "fixture delegation must be unused"
+    );
+    root
 }
 
 fn native_leaf_count(root: &Path) -> usize {
@@ -726,12 +736,7 @@ async fn run_singleton_trial_variant(variant: TrialVariant) {
     let _owned_fixture_slot = DELEGATION.lock().await;
     let ffmpeg = required_path("PLURX_FFMPEG");
     let ffprobe = required_path("PLURX_FFPROBE");
-    let delegated = native_delegation();
-    assert_eq!(
-        native_leaf_count(&delegated),
-        0,
-        "fixture delegation must be unused"
-    );
+    let delegated = unused_native_delegation("PLURX_TEST_FINITE_NATIVE_ROOT");
     let ram = tempfile::tempdir_in(private_noswap_tmpfs()).expect("isolated tmpfs fixture");
     let root = canonical_tempdir();
     let data = root.path().join("data");
@@ -832,7 +837,7 @@ async fn run_singleton_trial_variant(variant: TrialVariant) {
         base: &base,
         token,
     };
-    let file_id = scan_fixture(&client, &mut node, &base, token, &media, None).await;
+    let (file_id, _) = scan_fixture(&client, &mut node, &base, token, &media, None).await;
     if cross_voter {
         // Keep ordinary local placement after the other voters join.
         viewer

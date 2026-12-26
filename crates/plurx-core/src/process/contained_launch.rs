@@ -31,6 +31,7 @@ pub(crate) use finite_profile::{
     FIXED_PLANNER_INPUT_MAX_BYTES, FIXED_PLANNER_RECIPE_INPUT_MAX_BYTES,
 };
 pub(crate) use pipes::{install_native_stderr, install_native_stdout};
+pub use sandbox::{confine_writes, write_confinement_available};
 
 const MAX_ROOTS: usize = 16;
 // Ordinary two-input AVC/AAC VOD uses 88 argv entries plus the fixed
@@ -240,6 +241,8 @@ struct Custody {
 struct Root {
     pid: libc::pid_t,
     pidfd: Option<OwnedFd>,
+    /// This owner's wait returned the root. Its status can still be unknown.
+    reaped: bool,
     wait_status: Option<i32>,
 }
 
@@ -250,9 +253,18 @@ impl Root {
             .ok_or_else(|| io::Error::other("original pidfd unavailable"))
     }
 
+    /// An unrecognized status is an error on every call: the wait that returned
+    /// it cannot be repeated.
     fn try_wait(&mut self) -> io::Result<Option<i32>> {
-        if self.wait_status.is_some() {
-            return Ok(self.wait_status);
+        if !self.try_reap()? {
+            return Ok(None);
+        }
+        self.wait_status.map(Some).ok_or_else(unrecognized_status)
+    }
+
+    fn try_reap(&mut self) -> io::Result<bool> {
+        if self.reaped {
+            return Ok(true);
         }
         loop {
             let mut information = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
@@ -267,7 +279,7 @@ impl Root {
             if result == 0 {
                 let observed_pid = unsafe { information.si_pid() };
                 if observed_pid == 0 {
-                    return Ok(None);
+                    return Ok(false);
                 }
                 if observed_pid != self.pid {
                     return Err(io::Error::new(
@@ -275,10 +287,10 @@ impl Root {
                         "original pidfd returned inconsistent root identity",
                     ));
                 }
-                self.wait_status = Some(unix_wait_status(information.si_code, unsafe {
-                    information.si_status()
-                })?);
-                return Ok(self.wait_status);
+                self.reaped = true;
+                self.wait_status =
+                    unix_wait_status(information.si_code, unsafe { information.si_status() });
+                return Ok(true);
             }
             let error = io::Error::last_os_error();
             if error.kind() != io::ErrorKind::Interrupted {
@@ -288,7 +300,7 @@ impl Root {
     }
 
     fn request_kill(&self) -> io::Result<()> {
-        if self.wait_status.is_some() {
+        if self.reaped {
             return Ok(());
         }
         let result = unsafe {
@@ -312,16 +324,20 @@ impl Root {
     }
 }
 
-fn unix_wait_status(code: i32, status: i32) -> io::Result<i32> {
+fn unix_wait_status(code: i32, status: i32) -> Option<i32> {
     match code {
-        libc::CLD_EXITED if (0..=255).contains(&status) => Ok(status << 8),
-        libc::CLD_KILLED if (1..=64).contains(&status) => Ok(status),
-        libc::CLD_DUMPED if (1..=64).contains(&status) => Ok(status | 0x80),
-        _ => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "original pidfd returned no recognized terminal root status",
-        )),
+        libc::CLD_EXITED if (0..=255).contains(&status) => Some(status << 8),
+        libc::CLD_KILLED if (1..=64).contains(&status) => Some(status),
+        libc::CLD_DUMPED if (1..=64).contains(&status) => Some(status | 0x80),
+        _ => None,
     }
+}
+
+fn unrecognized_status() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "original pidfd returned no recognized terminal root status",
+    )
 }
 
 impl Custody {
@@ -331,7 +347,12 @@ impl Custody {
                 "original native control close is uncertain",
             ));
         }
-        if self.root.try_wait()?.is_none() || !self.domain.try_close_original()? {
+        // Closing needs the root gone, not its status, which try_wait reports.
+        if !self.root.try_reap()? {
+            return Ok(false);
+        }
+        self.domain.root_collected();
+        if !self.domain.try_close_original()? {
             return Ok(false);
         }
         if let Some(pidfd) = self.root.pidfd.take() {
@@ -587,25 +608,75 @@ impl OwnedContainedChild {
 
     #[cfg(test)]
     pub(super) fn try_native_extinction(&mut self) -> io::Result<Option<NativeDomainExtinction>> {
-        self.custody
-            .as_mut()
-            .map_or(Ok(None), |custody| custody.domain.try_extinction())
+        self.custody.as_mut().map_or(Ok(None), |custody| {
+            if custody.root.reaped {
+                custody.domain.root_collected();
+            }
+            custody.domain.try_extinction()
+        })
     }
 }
 
 /// Startup queries only. A zero-size NULL clone3 request cannot create a
 /// process. Unavailable or rejected syscalls leave the trusted route selected
 /// before any factory/domain ownership is acquired.
-pub(crate) fn finite_native_startup_available() -> bool {
-    if !cfg!(target_arch = "x86_64")
-        || unsafe { libc::geteuid() } == 0
-        || sandbox::available_abi() < sandbox::MIN_ABI
-    {
-        return false;
+pub(crate) fn finite_native_startup_available() -> io::Result<()> {
+    finite_native_startup_verdict(
+        cfg!(target_arch = "x86_64"),
+        unsafe { libc::geteuid() },
+        sandbox::available_abi,
+        || {
+            let status = unsafe {
+                libc::syscall(libc::SYS_clone3, std::ptr::null::<libc::c_void>(), 0usize)
+            };
+            if status == -1 {
+                io::Error::last_os_error().raw_os_error()
+            } else {
+                None
+            }
+        },
+    )
+}
+
+/// The rule behind [`finite_native_startup_available`]. Each probe runs only
+/// once every earlier requirement holds, so a refused host is not asked for
+/// syscalls it may forbid.
+/// The kernel answers EINVAL to the empty clone3 request when the syscall is
+/// usable; a container seccomp profile that blocks it answers ENOSYS.
+fn finite_native_startup_verdict(
+    x86_64: bool,
+    euid: libc::uid_t,
+    landlock_abi: impl FnOnce() -> libc::c_long,
+    clone3_errno: impl FnOnce() -> Option<i32>,
+) -> io::Result<()> {
+    if !x86_64 {
+        return Err(io::Error::other("native containment supports x86_64 only"));
     }
-    let status =
-        unsafe { libc::syscall(libc::SYS_clone3, std::ptr::null::<libc::c_void>(), 0usize) };
-    status == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL)
+    if euid == 0 {
+        return Err(io::Error::other(
+            "native containment requires a daemon that does not run as root",
+        ));
+    }
+    let landlock_abi = landlock_abi();
+    if landlock_abi < 0 {
+        return Err(io::Error::other(
+            "native containment requires Landlock, which is unavailable here",
+        ));
+    }
+    if landlock_abi < sandbox::MIN_ABI {
+        return Err(io::Error::other(format!(
+            "native containment requires Landlock ABI {}, this kernel offers {landlock_abi}",
+            sandbox::MIN_ABI
+        )));
+    }
+    match clone3_errno() {
+        Some(libc::EINVAL) => Ok(()),
+        Some(errno) => Err(io::Error::other(format!(
+            "clone3 is unavailable, a container seccomp profile may block it: {}",
+            io::Error::from_raw_os_error(errno)
+        ))),
+        None => Err(io::Error::other("clone3 accepted an empty request")),
+    }
 }
 
 pub(crate) fn prepare_reaper() -> io::Result<()> {
@@ -893,6 +964,7 @@ fn launch_prepared(
                     root: Root {
                         pid,
                         pidfd: Some(pidfd),
+                        reaped: false,
                         wait_status: None,
                     },
                     _slot: slot,
@@ -968,6 +1040,43 @@ mod tests {
     }
 
     #[test]
+    fn startup_refusal_names_the_missing_native_facility() {
+        let abi = sandbox::MIN_ABI;
+        let verdict = |x86_64, euid, abi, errno| {
+            finite_native_startup_verdict(x86_64, euid, || abi, || errno)
+        };
+        assert!(verdict(true, 1000, abi, Some(libc::EINVAL)).is_ok());
+        for (refused, named) in [
+            (verdict(false, 1000, abi, Some(libc::EINVAL)), "x86_64"),
+            (verdict(true, 0, abi, Some(libc::EINVAL)), "run as root"),
+            (
+                verdict(true, 1000, abi - 1, Some(libc::EINVAL)),
+                "Landlock ABI",
+            ),
+            (
+                verdict(true, 1000, -1, Some(libc::EINVAL)),
+                "Landlock, which is unavailable",
+            ),
+            // Docker's default seccomp profile.
+            (verdict(true, 1000, abi, Some(libc::ENOSYS)), "seccomp"),
+            (verdict(true, 1000, abi, None), "empty request"),
+        ] {
+            let message = refused.unwrap_err().to_string();
+            assert!(message.contains(named), "{message:?} should name {named:?}");
+        }
+    }
+
+    #[test]
+    fn a_refused_startup_runs_no_later_probe() {
+        let no_landlock = || -> libc::c_long { panic!("Landlock probed after a refusal") };
+        let no_clone3 = || -> Option<i32> { panic!("clone3 probed after a refusal") };
+        assert!(finite_native_startup_verdict(false, 1000, no_landlock, no_clone3).is_err());
+        assert!(finite_native_startup_verdict(true, 0, no_landlock, no_clone3).is_err());
+        let old = || sandbox::MIN_ABI - 1;
+        assert!(finite_native_startup_verdict(true, 1000, old, no_clone3).is_err());
+    }
+
+    #[test]
     fn sealed_launch_rejects_unbounded_argument_storage() {
         let mut launch = spec(&["contained-test"], &[]);
         launch
@@ -1002,7 +1111,23 @@ mod tests {
         assert_eq!(libc::WTERMSIG(killed), libc::SIGKILL);
         let dumped = unix_wait_status(libc::CLD_DUMPED, libc::SIGSEGV).unwrap();
         assert!(libc::WCOREDUMP(dumped));
-        assert!(unix_wait_status(libc::CLD_STOPPED, libc::SIGSTOP).is_err());
+        assert!(unix_wait_status(libc::CLD_STOPPED, libc::SIGSTOP).is_none());
+    }
+
+    #[test]
+    fn a_reaped_root_with_an_unrecognized_status_is_gone_but_never_reported_as_ended_well() {
+        let mut root = Root {
+            pid: 1,
+            pidfd: None,
+            reaped: true,
+            wait_status: None,
+        };
+        assert!(root.try_reap().unwrap());
+        for _ in 0..2 {
+            let error = root.try_wait().unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        }
+        root.request_kill().unwrap();
     }
 
     #[test]
@@ -1847,6 +1972,44 @@ mod tests {
             inode
         );
         assert!(child.try_native_extinction().unwrap().is_some());
+    }
+
+    #[test]
+    #[ignore = "requires explicit delegated cgroup2 root and clone3 as PID 1; an uncollected root keeps its status for its owner"]
+    fn strict_extinction_never_takes_the_status_of_an_uncollected_root() {
+        assert_eq!(std::process::id(), 1, "only PID 1 collects orphans");
+        let mut child = delegated_child("orphan", 64 * 1024 * 1024, 16);
+        let root = child.original_pidfd_copy().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // Look at the exited root without collecting it.
+        loop {
+            let mut information = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
+            let result = unsafe {
+                libc::waitid(
+                    libc::P_PIDFD,
+                    root.as_raw_fd() as libc::id_t,
+                    &mut information,
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            };
+            assert_eq!(result, 0, "{}", io::Error::last_os_error());
+            if unsafe { information.si_pid() } != 0 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "private root deadline");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(child.try_native_extinction().unwrap().is_none());
+        assert_eq!(
+            child.try_wait().unwrap(),
+            Some(0),
+            "the owner still gets the status of its own root"
+        );
+        child.request_kill().unwrap();
+        while child.try_native_extinction().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "adopted descendant deadline");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]

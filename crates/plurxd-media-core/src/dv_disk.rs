@@ -4,8 +4,16 @@
 //! proved as a complete replacement before the source pathname moves, and the
 //! scanner then sees an ordinary Profile 8 file on its next read.
 
+mod capacity;
 #[path = "dv_disk_refit.rs"]
 mod refit;
+
+use capacity::{
+    admit_probe, admit_tool, try_admit_probe, yield_to_demand, Interrupted, ToolAdmission,
+    DOVI_TOOL_THREADS, FFMPEG_COPY_THREADS, MAX_TOOL_RESTARTS, MKVMERGE_THREADS,
+    TITLE_SCANNER_THREADS,
+};
+pub use capacity::{ConversionError, DvDiskCapacity, ToolDemand};
 
 #[cfg(unix)]
 use std::ffi::CString;
@@ -225,17 +233,15 @@ async fn bounded_tool_probe(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let (mut child, _child_job) = crate::process_control::spawn_job_owned(
+    let mut child = plurx_core::process::spawn_job_reaped(
         &mut command,
         crate::process_control::ChildWork::background("Dolby Vision tool probe"),
     )?;
     let stdout = child
-        .stdout
-        .take()
+        .take_stdout()
         .ok_or_else(|| io::Error::other("tool probe stdout was not piped"))?;
     let stderr = child
-        .stderr
-        .take()
+        .take_stderr()
         .ok_or_else(|| io::Error::other("tool probe stderr was not piped"))?;
     let probe = async move {
         let (stdout, stderr, status) = tokio::try_join!(
@@ -551,13 +557,14 @@ pub struct RecoveryGuardTombstoneAttestation {
 }
 
 pub async fn build_and_verify(
+    capacity: &dyn DvDiskCapacity,
     tools: &DvDiskTools,
     file: &MediaFile,
     node_id: &str,
     loss: &CancellationToken,
     keep_original: bool,
     fitted: Option<(&plurx_core::store::dv_refit_jobs::RefitCurveTable, &Path)>,
-) -> Result<VerifiedReplacement, String> {
+) -> Result<VerifiedReplacement, ConversionError> {
     let paths = ConversionPaths::for_file(file)?;
     prepare_fresh_directory(&paths, file, node_id, loss).await?;
 
@@ -589,17 +596,24 @@ pub async fn build_and_verify(
     // HEVC extraction has no presentation clock of its own.
     if let Some((table, scanner)) = fitted {
         let scanner = scanner.to_str().ok_or("non-UTF8 DV title scanner path")?;
-        let summary = run_tool_with_bound_media(
-            scanner,
-            &[
-                OsString::new(),
-                table.title.video_index.to_string().into(),
-                "--rpu-timeline".into(),
-                paths.rpu_timeline.as_os_str().to_owned(),
-            ],
-            0,
-            &tool_source,
-            "source during F+ timeline scan",
+        let summary = run_tool(
+            capacity,
+            &ToolRun {
+                program: scanner,
+                args: &[
+                    OsString::new(),
+                    table.title.video_index.to_string().into(),
+                    "--rpu-timeline".into(),
+                    paths.rpu_timeline.as_os_str().to_owned(),
+                ],
+                threads: TITLE_SCANNER_THREADS,
+                media: Some(BoundArgument {
+                    index: 0,
+                    media: &tool_source,
+                    role: "source during F+ timeline scan",
+                }),
+                output: Some((&scratch.directory, &paths.rpu_timeline)),
+            },
             loss,
         )
         .await?;
@@ -616,58 +630,77 @@ pub async fn build_and_verify(
         }
     }
 
-    run_tool_with_bound_media(
-        &tools.ffmpeg,
-        &[
-            "-nostdin".into(),
-            "-v".into(),
-            "error".into(),
-            "-i".into(),
-            OsString::new(),
-            "-map".into(),
-            fitted
-                .map_or_else(
-                    || "0:v:0".to_owned(),
-                    |(table, _)| format!("0:{}", table.title.video_index),
-                )
-                .into(),
-            "-c:v".into(),
-            "copy".into(),
-            "-bsf:v".into(),
-            "hevc_mp4toannexb,filter_units=remove_types=63".into(),
-            "-f".into(),
-            "hevc".into(),
-            paths.raw.as_os_str().to_owned(),
-        ],
-        4,
-        &tool_source,
-        "source during ffmpeg extraction",
+    run_tool(
+        capacity,
+        &ToolRun {
+            program: &tools.ffmpeg,
+            args: &[
+                "-nostdin".into(),
+                "-v".into(),
+                "error".into(),
+                "-i".into(),
+                OsString::new(),
+                "-map".into(),
+                fitted
+                    .map_or_else(
+                        || "0:v:0".to_owned(),
+                        |(table, _)| format!("0:{}", table.title.video_index),
+                    )
+                    .into(),
+                "-c:v".into(),
+                "copy".into(),
+                "-bsf:v".into(),
+                "hevc_mp4toannexb,filter_units=remove_types=63".into(),
+                "-f".into(),
+                "hevc".into(),
+                paths.raw.as_os_str().to_owned(),
+            ],
+            threads: FFMPEG_COPY_THREADS,
+            media: Some(BoundArgument {
+                index: 4,
+                media: &tool_source,
+                role: "source during ffmpeg extraction",
+            }),
+            output: Some((&scratch.directory, &paths.raw)),
+        },
         loss,
     )
     .await?;
     require_nonempty(&paths.raw).await?;
 
     run_tool(
-        &tools.dovi_tool,
-        &[
-            "extract-rpu".into(),
-            "-i".into(),
-            paths.raw.as_os_str().to_owned(),
-            "-o".into(),
-            paths.rpu.as_os_str().to_owned(),
-        ],
+        capacity,
+        &ToolRun {
+            program: &tools.dovi_tool,
+            args: &[
+                "extract-rpu".into(),
+                "-i".into(),
+                paths.raw.as_os_str().to_owned(),
+                "-o".into(),
+                paths.rpu.as_os_str().to_owned(),
+            ],
+            threads: DOVI_TOOL_THREADS,
+            media: None,
+            output: Some((&scratch.directory, &paths.rpu)),
+        },
         loss,
     )
     .await?;
     require_nonempty(&paths.rpu).await?;
     let summary = run_tool(
-        &tools.dovi_tool,
-        &[
-            "info".into(),
-            "-i".into(),
-            paths.rpu.as_os_str().to_owned(),
-            "--summary".into(),
-        ],
+        capacity,
+        &ToolRun {
+            program: &tools.dovi_tool,
+            args: &[
+                "info".into(),
+                "-i".into(),
+                paths.rpu.as_os_str().to_owned(),
+                "--summary".into(),
+            ],
+            threads: DOVI_TOOL_THREADS,
+            media: None,
+            output: None,
+        },
         loss,
     )
     .await?;
@@ -688,33 +721,45 @@ pub async fn build_and_verify(
             return Err("conversion lease lost before F+ injection".into());
         }
         run_tool(
-            &tools.dovi_tool,
-            &[
-                "inject-rpu".into(),
-                "-i".into(),
-                paths.raw.as_os_str().to_owned(),
-                "--rpu-in".into(),
-                paths.fitted_rpu.as_os_str().to_owned(),
-                "-o".into(),
-                paths.converted.as_os_str().to_owned(),
-            ],
+            capacity,
+            &ToolRun {
+                program: &tools.dovi_tool,
+                args: &[
+                    "inject-rpu".into(),
+                    "-i".into(),
+                    paths.raw.as_os_str().to_owned(),
+                    "--rpu-in".into(),
+                    paths.fitted_rpu.as_os_str().to_owned(),
+                    "-o".into(),
+                    paths.converted.as_os_str().to_owned(),
+                ],
+                threads: DOVI_TOOL_THREADS,
+                media: None,
+                output: Some((&scratch.directory, &paths.converted)),
+            },
             loss,
         )
         .await?;
         Some(expected)
     } else {
         run_tool(
-            &tools.dovi_tool,
-            &[
-                "-m".into(),
-                "2".into(),
-                "convert".into(),
-                "--discard".into(),
-                "-i".into(),
-                paths.raw.as_os_str().to_owned(),
-                "-o".into(),
-                paths.converted.as_os_str().to_owned(),
-            ],
+            capacity,
+            &ToolRun {
+                program: &tools.dovi_tool,
+                args: &[
+                    "-m".into(),
+                    "2".into(),
+                    "convert".into(),
+                    "--discard".into(),
+                    "-i".into(),
+                    paths.raw.as_os_str().to_owned(),
+                    "-o".into(),
+                    paths.converted.as_os_str().to_owned(),
+                ],
+                threads: DOVI_TOOL_THREADS,
+                media: None,
+                output: Some((&scratch.directory, &paths.converted)),
+            },
             loss,
         )
         .await?;
@@ -723,18 +768,25 @@ pub async fn build_and_verify(
     };
     require_nonempty(&paths.converted).await?;
 
-    run_tool_with_bound_media(
-        &tools.mkvmerge,
-        &[
-            "-o".into(),
-            paths.replacement.as_os_str().to_owned(),
-            paths.converted.as_os_str().to_owned(),
-            "--no-video".into(),
-            OsString::new(),
-        ],
-        4,
-        &tool_source,
-        "source during mkvmerge remux",
+    run_tool(
+        capacity,
+        &ToolRun {
+            program: &tools.mkvmerge,
+            args: &[
+                "-o".into(),
+                paths.replacement.as_os_str().to_owned(),
+                paths.converted.as_os_str().to_owned(),
+                "--no-video".into(),
+                OsString::new(),
+            ],
+            threads: MKVMERGE_THREADS,
+            media: Some(BoundArgument {
+                index: 4,
+                media: &tool_source,
+                role: "source during mkvmerge remux",
+            }),
+            output: Some((&scratch.directory, &paths.replacement)),
+        },
         loss,
     )
     .await?;
@@ -747,39 +799,52 @@ pub async fn build_and_verify(
             "replacement during F+ readback",
         )
         .await?;
-        run_tool_with_bound_media(
-            &tools.ffmpeg,
-            &[
-                "-nostdin".into(),
-                "-v".into(),
-                "error".into(),
-                "-i".into(),
-                OsString::new(),
-                "-map".into(),
-                "0:v:0".into(),
-                "-c:v".into(),
-                "copy".into(),
-                "-bsf:v".into(),
-                "hevc_mp4toannexb".into(),
-                "-f".into(),
-                "hevc".into(),
-                paths.verify_video.as_os_str().to_owned(),
-            ],
-            4,
-            &candidate,
-            "replacement during F+ readback",
+        run_tool(
+            capacity,
+            &ToolRun {
+                program: &tools.ffmpeg,
+                args: &[
+                    "-nostdin".into(),
+                    "-v".into(),
+                    "error".into(),
+                    "-i".into(),
+                    OsString::new(),
+                    "-map".into(),
+                    "0:v:0".into(),
+                    "-c:v".into(),
+                    "copy".into(),
+                    "-bsf:v".into(),
+                    "hevc_mp4toannexb".into(),
+                    "-f".into(),
+                    "hevc".into(),
+                    paths.verify_video.as_os_str().to_owned(),
+                ],
+                threads: FFMPEG_COPY_THREADS,
+                media: Some(BoundArgument {
+                    index: 4,
+                    media: &candidate,
+                    role: "replacement during F+ readback",
+                }),
+                output: Some((&scratch.directory, &paths.verify_video)),
+            },
             loss,
         )
         .await?;
         run_tool(
-            &tools.dovi_tool,
-            &[
-                "extract-rpu".into(),
-                "-i".into(),
-                paths.verify_video.as_os_str().to_owned(),
-                "-o".into(),
-                paths.verify_rpu.as_os_str().to_owned(),
-            ],
+            capacity,
+            &ToolRun {
+                program: &tools.dovi_tool,
+                args: &[
+                    "extract-rpu".into(),
+                    "-i".into(),
+                    paths.verify_video.as_os_str().to_owned(),
+                    "-o".into(),
+                    paths.verify_rpu.as_os_str().to_owned(),
+                ],
+                threads: DOVI_TOOL_THREADS,
+                media: None,
+                output: Some((&scratch.directory, &paths.verify_rpu)),
+            },
             loss,
         )
         .await?;
@@ -812,12 +877,20 @@ pub async fn build_and_verify(
         "replacement before commit",
     )
     .await?;
-    let source_probe = probe_bound(&source, &file.path, "source before commit", loss).await?;
+    let source_probe = probe_bound(
+        &source,
+        &file.path,
+        "source before commit",
+        loss,
+        Some(admit_probe(capacity, "source before commit", loss).await?),
+    )
+    .await?;
     let replacement_probe = probe_bound(
         &replacement,
         &paths.replacement,
         "replacement before commit",
         loss,
+        Some(admit_probe(capacity, "replacement before commit", loss).await?),
     )
     .await?;
     verify_replacement(&source_probe, &replacement_probe)?;
@@ -835,7 +908,7 @@ pub async fn build_and_verify(
     scratch.owner.keep_original = Some(keep_original);
     scratch.owner.recovery_guard_id = (!keep_original).then(|| uuid::Uuid::new_v4().to_string());
     if loss.is_cancelled() {
-        return Err("conversion lease was lost before recording verified artifacts".to_owned());
+        return Err("conversion lease was lost before recording verified artifacts".into());
     }
     write_scratch_owner(&scratch.directory, &scratch.owner).await?;
     Ok(VerifiedReplacement {
@@ -853,6 +926,7 @@ fn verified_replacement_bytes(replacement: &BoundMedia) -> Result<i64, String> {
 }
 
 pub async fn verify_existing(
+    capacity: &dyn DvDiskCapacity,
     file: &MediaFile,
     node_id: &str,
     loss: &CancellationToken,
@@ -950,9 +1024,22 @@ pub async fn verify_existing(
             .rebaseline(node_id, replacement.local.clone());
         write_scratch_owner(&scratch.directory, &scratch.owner).await?;
     }
-    let source_probe = probe_bound(&original, &file.path, "original for recovery", loss).await?;
-    let replacement_probe =
-        probe_bound(&replacement, &file.path, "replacement for recovery", loss).await?;
+    let source_probe = probe_bound(
+        &original,
+        &file.path,
+        "original for recovery",
+        loss,
+        Some(admit_probe(capacity, "original for recovery", loss).await?),
+    )
+    .await?;
+    let replacement_probe = probe_bound(
+        &replacement,
+        &file.path,
+        "replacement for recovery",
+        loss,
+        Some(admit_probe(capacity, "replacement for recovery", loss).await?),
+    )
+    .await?;
     verify_replacement(&source_probe, &replacement_probe)?;
     let bytes_after = i64::try_from(replacement.content.size)
         .map_err(|_| "replacement is too large to record".to_owned())?;
@@ -1657,6 +1744,7 @@ async fn probe_bound(
     display_path: &Path,
     role: &str,
     loss: &CancellationToken,
+    admission: Option<Arc<ToolAdmission>>,
 ) -> Result<ProbeResult, String> {
     probe_bound_with(
         &plurxd_media::media_tools::ffprobe_bin(),
@@ -1665,6 +1753,7 @@ async fn probe_bound(
         role,
         loss,
         MEDIA_PROBE_TIMEOUT,
+        admission,
     )
     .await
 }
@@ -1677,6 +1766,7 @@ async fn probe_bound_with(
     role: &str,
     loss: &CancellationToken,
     timeout: Duration,
+    admission: Option<Arc<ToolAdmission>>,
 ) -> Result<ProbeResult, String> {
     require_held_unchanged(media, role).await?;
     // Keep clear of stdio and the low descriptors Command may use for its
@@ -1708,23 +1798,23 @@ async fn probe_bound_with(
     let manifest = descriptors
         .prepare(&mut command, crate::producer_spawn::ChildStdios::CAPTURED)
         .map_err(|error| format!("preparing ffprobe descriptors for {role}: {error}"))?;
-    let (mut child, _child_job) =
+    let mut child = spawn_admitted(admission, || {
         crate::producer_spawn::with_manifest(&manifest, &mut command, |command| {
-            crate::process_control::spawn_job_owned(
+            plurx_core::process::spawn_job_reaped(
                 command,
                 crate::process_control::ChildWork::background(
                     "Dolby Vision conversion source probe",
                 ),
             )
         })
-        .map_err(|error| format!("starting ffprobe for {role}: {error}"))?;
+    })
+    .await
+    .map_err(|error| format!("starting ffprobe for {role}: {error}"))?;
     let stdout = child
-        .stdout
-        .take()
+        .take_stdout()
         .ok_or_else(|| format!("ffprobe stdout was not piped for {role}"))?;
     let stderr = child
-        .stderr
-        .take()
+        .take_stderr()
         .ok_or_else(|| format!("ffprobe stderr was not piped for {role}"))?;
     let probe = async move {
         tokio::try_join!(
@@ -1770,6 +1860,7 @@ async fn probe_bound(
     display_path: &Path,
     role: &str,
     loss: &CancellationToken,
+    admission: Option<Arc<ToolAdmission>>,
 ) -> Result<ProbeResult, String> {
     require_held_unchanged(media, role).await?;
     let held = media
@@ -1797,18 +1888,19 @@ async fn probe_bound(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let (mut child, _child_job) = crate::process_control::spawn_job_owned(
-        &mut command,
-        crate::process_control::ChildWork::background("Dolby Vision conversion source probe"),
-    )
+    let mut child = spawn_admitted(admission, || {
+        plurx_core::process::spawn_job_reaped(
+            &mut command,
+            crate::process_control::ChildWork::background("Dolby Vision conversion source probe"),
+        )
+    })
+    .await
     .map_err(|error| format!("starting ffprobe for {role}: {error}"))?;
     let stdout = child
-        .stdout
-        .take()
+        .take_stdout()
         .ok_or_else(|| format!("ffprobe stdout was not piped for {role}"))?;
     let stderr = child
-        .stderr
-        .take()
+        .take_stderr()
         .ok_or_else(|| format!("ffprobe stderr was not piped for {role}"))?;
     let probe = async move {
         tokio::try_join!(
@@ -1848,6 +1940,7 @@ async fn probe_bound(
     _display_path: &Path,
     role: &str,
     _loss: &CancellationToken,
+    _admission: Option<Arc<ToolAdmission>>,
 ) -> Result<ProbeResult, String> {
     Err(format!(
         "descriptor-bound ffprobe is unsupported for {role}"
@@ -4876,6 +4969,7 @@ async fn prune_published_scratch(
 }
 
 async fn published_probe_and_metadata(
+    capacity: &dyn DvDiskCapacity,
     file: &MediaFile,
     context: &mut PublicationContext,
     loss: &CancellationToken,
@@ -4885,7 +4979,14 @@ async fn published_probe_and_metadata(
     let public = context
         .bind_replacement(&directory, &name, loss, "published replacement")
         .await?;
-    let probe = probe_bound(&public, &file.path, "published replacement", loss).await?;
+    let probe = probe_bound(
+        &public,
+        &file.path,
+        "published replacement",
+        loss,
+        try_admit_probe(capacity).await,
+    )
+    .await?;
     if probe.dolby_vision.profile != Some(8) || probe.dolby_vision.el_present != Some(false) {
         return Err(
             "published path does not contain the verified Profile 8 replacement".to_owned(),
@@ -4895,6 +4996,7 @@ async fn published_probe_and_metadata(
 }
 
 pub async fn publish_verified(
+    capacity: &dyn DvDiskCapacity,
     file: &MediaFile,
     node_id: &str,
     loss: &CancellationToken,
@@ -5055,13 +5157,13 @@ pub async fn publish_verified(
         context.rebaseline_replacement(public_local).await?;
     }
 
-    let (probe, durable_public) = match published_probe_and_metadata(file, &mut context, loss).await
-    {
-        Ok(published) => published,
-        Err(error) => {
-            return rollback_published(file, &mut context, loss, error).await;
-        }
-    };
+    let (probe, durable_public) =
+        match published_probe_and_metadata(capacity, file, &mut context, loss).await {
+            Ok(published) => published,
+            Err(error) => {
+                return rollback_published(file, &mut context, loss, error).await;
+            }
+        };
     durable_public
         .file
         .sync_all()
@@ -5106,6 +5208,7 @@ pub async fn publish_verified(
 }
 
 pub async fn recover_published(
+    capacity: &dyn DvDiskCapacity,
     file: &MediaFile,
     node_id: &str,
     expected_bytes: i64,
@@ -5183,12 +5286,13 @@ pub async fn recover_published(
         // be interpreted as a failed post-publication replacement.
         return Err("public pathname is not the manifest-bound published replacement".to_owned());
     }
-    let (probe, public) = match published_probe_and_metadata(file, &mut context, loss).await {
-        Ok(published) => published,
-        Err(error) => {
-            return rollback_published(file, &mut context, loss, error).await;
-        }
-    };
+    let (probe, public) =
+        match published_probe_and_metadata(capacity, file, &mut context, loss).await {
+            Ok(published) => published,
+            Err(error) => {
+                return rollback_published(file, &mut context, loss, error).await;
+            }
+        };
     let size =
         i64::try_from(public.content.size).map_err(|_| "replacement is too large".to_owned())?;
     if size != expected_bytes {
@@ -5228,6 +5332,7 @@ pub async fn recover_published(
             &file.path,
             "original for published recovery",
             loss,
+            try_admit_probe(capacity).await,
         )
         .await?;
         if let Err(error) = verify_replacement(&source_probe, &probe) {
@@ -5881,45 +5986,170 @@ async fn restore_interrupted_scratch_owner(
     sync_directory(&paths.directory).await
 }
 
-async fn run_tool(
-    program: &str,
-    args: &[OsString],
-    loss: &CancellationToken,
-) -> Result<String, String> {
-    run_tool_with_timeout(program, args, loss, TOOL_RUN_TIMEOUT).await
+/// Spawn a child that keeps `admission` until it is reaped.
+async fn spawn_admitted(
+    admission: Option<Arc<ToolAdmission>>,
+    start: impl FnOnce() -> io::Result<plurx_core::process::ReapedChild>,
+) -> io::Result<plurx_core::process::ReapedChild> {
+    match admission {
+        Some(admission) => {
+            plurx_core::process::bounded::with_original_work_keeper(admission, async { start() })
+                .await
+        }
+        None => start(),
+    }
 }
 
+/// Held media whose child-visible path replaces one placeholder argument.
+struct BoundArgument<'a> {
+    index: usize,
+    media: &'a BoundMedia,
+    role: &'a str,
+}
+
+/// One conversion tool, described so that it can be started over.
+struct ToolRun<'a> {
+    program: &'a str,
+    args: &'a [OsString],
+    /// CPU threads charged to the node while the tool runs.
+    threads: usize,
+    media: Option<BoundArgument<'a>>,
+    /// The scratch file the tool creates. An interrupted run leaves part of
+    /// one, which FFmpeg refuses to overwrite.
+    output: Option<(&'a SecureDirectory, &'a Path)>,
+}
+
+enum ToolExit {
+    Finished(String),
+    /// Ended for other work on this node, and reaped.
+    Interrupted(Interrupted),
+}
+
+async fn run_tool(
+    capacity: &dyn DvDiskCapacity,
+    run: &ToolRun<'_>,
+    loss: &CancellationToken,
+) -> Result<String, ConversionError> {
+    run_tool_with_timeout(capacity, run, loss, TOOL_RUN_TIMEOUT).await
+}
+
+/// Run one tool under its own admission, starting it over when it had to end
+/// for other work. `timeout` bounds each run's execution, not its waits.
 async fn run_tool_with_timeout(
-    program: &str,
-    args: &[OsString],
+    capacity: &dyn DvDiskCapacity,
+    run: &ToolRun<'_>,
     loss: &CancellationToken,
     timeout: Duration,
-) -> Result<String, String> {
-    let mut command = tokio::process::Command::new(program);
-    command.args(args);
-    run_tool_command_with_timeout(
-        program,
-        command,
-        loss,
-        timeout,
-        crate::producer_spawn::Descriptors::default(),
-    )
-    .await
+) -> Result<String, ConversionError> {
+    let program = run.program;
+    let mut restarts = 0;
+    loop {
+        let admission = admit_tool(capacity, program, run.threads, loss).await?;
+        if let Some((directory, path)) = run.output {
+            remove_partial_output(directory, path)
+                .await
+                .map_err(|error| {
+                    if restarts == 0 {
+                        ConversionError::Failed(error)
+                    } else {
+                        // This node ended the run that left it; the file is
+                        // not at fault.
+                        ConversionError::Deferred(error)
+                    }
+                })?;
+        }
+        match run_tool_once(capacity, run, admission, loss, timeout).await? {
+            ToolExit::Finished(output) => return Ok(output),
+            ToolExit::Interrupted(Interrupted::PauseExhausted) => {
+                return Err(ConversionError::Deferred(format!(
+                    "{program} was paused too long for other work on this node"
+                )));
+            }
+            ToolExit::Interrupted(Interrupted::Restart(reason)) => {
+                if restarts == MAX_TOOL_RESTARTS {
+                    return Err(ConversionError::Deferred(format!(
+                        "{program} was interrupted {} times, last for {reason}",
+                        restarts + 1
+                    )));
+                }
+                restarts += 1;
+                tracing::info!(
+                    program,
+                    reason,
+                    restarts,
+                    "Dolby Vision conversion tool ended for other work; it will start over"
+                );
+            }
+        }
+    }
+}
+
+async fn remove_partial_output(directory: &SecureDirectory, path: &Path) -> Result<(), String> {
+    let name = path_child_name(path, "conversion tool output")?;
+    if child_exists(directory, &name).await? {
+        let partial = child_identity(directory, &name).await?;
+        unlink_expected_child(directory, &name, &partial).await?;
+    }
+    Ok(())
+}
+
+async fn run_tool_once(
+    capacity: &dyn DvDiskCapacity,
+    run: &ToolRun<'_>,
+    admission: Arc<ToolAdmission>,
+    loss: &CancellationToken,
+    timeout: Duration,
+) -> Result<ToolExit, String> {
+    let Some(bound) = &run.media else {
+        let mut command = tokio::process::Command::new(run.program);
+        command.args(run.args);
+        return run_tool_command(
+            capacity,
+            run.program,
+            command,
+            admission,
+            loss,
+            timeout,
+            crate::producer_spawn::Descriptors::default(),
+        )
+        .await;
+    };
+    require_held_unchanged(bound.media, bound.role).await?;
+    let result = run_bound_tool(capacity, run, bound, admission, loss, timeout).await;
+    // Even a failed or cancelled tool is not allowed to hide a concurrent
+    // mutation of the exact source inode it consumed.
+    require_held_unchanged(bound.media, bound.role).await?;
+    result
+}
+
+fn bind_argument(
+    run: &ToolRun<'_>,
+    bound: &BoundArgument<'_>,
+    path: OsString,
+) -> Result<Vec<OsString>, String> {
+    let mut args = run.args.to_vec();
+    *args.get_mut(bound.index).ok_or_else(|| {
+        format!(
+            "{} has no descriptor-bound media argument for {}",
+            run.program, bound.role
+        )
+    })? = path;
+    Ok(args)
 }
 
 #[cfg(unix)]
-async fn run_tool_with_bound_media(
-    program: &str,
-    args: &[OsString],
-    media_argument: usize,
-    media: &BoundMedia,
-    role: &str,
+async fn run_bound_tool(
+    capacity: &dyn DvDiskCapacity,
+    run: &ToolRun<'_>,
+    bound: &BoundArgument<'_>,
+    admission: Arc<ToolAdmission>,
     loss: &CancellationToken,
-) -> Result<String, String> {
-    require_held_unchanged(media, role).await?;
+    timeout: Duration,
+) -> Result<ToolExit, String> {
+    let role = bound.role;
     let duplicated = unsafe {
         libc::fcntl(
-            media.file.as_raw_fd(),
+            bound.media.file.as_raw_fd(),
             libc::F_DUPFD_CLOEXEC,
             CHILD_MEDIA_FD_MIN,
         )
@@ -5943,41 +6173,40 @@ async fn run_tool_with_bound_media(
             io::Error::last_os_error()
         ));
     }
-    let mut child_args = args.to_vec();
-    let media_argument = child_args
-        .get_mut(media_argument)
-        .ok_or_else(|| format!("{program} has no descriptor-bound media argument for {role}"))?;
     #[cfg(target_os = "linux")]
     let inherited_path = format!("/proc/self/fd/{inherited_fd}");
     #[cfg(not(target_os = "linux"))]
     let inherited_path = format!("/dev/fd/{inherited_fd}");
-    *media_argument = inherited_path.into();
-
-    let mut command = tokio::process::Command::new(program);
-    command.args(&child_args);
+    let mut command = tokio::process::Command::new(run.program);
+    command.args(bind_argument(run, bound, inherited_path.into())?);
     let descriptors =
         crate::producer_spawn::Descriptors::from_mappings(&[(inherited_fd, inherited_fd)], None);
-    let result =
-        run_tool_command_with_timeout(program, command, loss, TOOL_RUN_TIMEOUT, descriptors).await;
-    // Even a failed or cancelled tool is not allowed to hide a concurrent
-    // mutation of the exact source inode it consumed.
-    let unchanged = require_held_unchanged(media, role).await;
+    let result = run_tool_command(
+        capacity,
+        run.program,
+        command,
+        admission,
+        loss,
+        timeout,
+        descriptors,
+    )
+    .await;
     drop(inherited);
-    unchanged?;
     result
 }
 
 #[cfg(windows)]
-async fn run_tool_with_bound_media(
-    program: &str,
-    args: &[OsString],
-    media_argument: usize,
-    media: &BoundMedia,
-    role: &str,
+async fn run_bound_tool(
+    capacity: &dyn DvDiskCapacity,
+    run: &ToolRun<'_>,
+    bound: &BoundArgument<'_>,
+    admission: Arc<ToolAdmission>,
     loss: &CancellationToken,
-) -> Result<String, String> {
-    require_held_unchanged(media, role).await?;
-    let held = media
+    timeout: Duration,
+) -> Result<ToolExit, String> {
+    let role = bound.role;
+    let held = bound
+        .media
         .file
         .try_clone()
         .await
@@ -5986,82 +6215,165 @@ async fn run_tool_with_bound_media(
         .await;
     let path = plurx_core::fs_secure::std_file_path(&held)
         .map_err(|error| format!("resolving held Windows media for {role}: {error}"))?;
-    let mut child_args = args.to_vec();
-    *child_args
-        .get_mut(media_argument)
-        .ok_or_else(|| format!("{program} has no bound media argument for {role}"))? =
-        path.into_os_string();
-    let mut command = tokio::process::Command::new(program);
-    command.args(child_args);
-    let result = run_tool_command_with_timeout(
-        program,
+    let mut command = tokio::process::Command::new(run.program);
+    command.args(bind_argument(run, bound, path.into_os_string())?);
+    run_tool_command(
+        capacity,
+        run.program,
         command,
+        admission,
         loss,
-        TOOL_RUN_TIMEOUT,
+        timeout,
         crate::producer_spawn::Descriptors::default(),
     )
-    .await;
-    require_held_unchanged(media, role).await?;
-    result
+    .await
 }
 
 #[cfg(not(any(unix, windows)))]
-async fn run_tool_with_bound_media(
-    _program: &str,
-    _args: &[OsString],
-    _media_argument: usize,
-    _media: &BoundMedia,
-    role: &str,
+async fn run_bound_tool(
+    _capacity: &dyn DvDiskCapacity,
+    _run: &ToolRun<'_>,
+    bound: &BoundArgument<'_>,
+    _admission: Arc<ToolAdmission>,
     _loss: &CancellationToken,
-) -> Result<String, String> {
+    _timeout: Duration,
+) -> Result<ToolExit, String> {
     Err(format!(
-        "descriptor-bound conversion tools are unsupported for {role}"
+        "descriptor-bound conversion tools are unsupported for {}",
+        bound.role
     ))
 }
 
-async fn run_tool_command_with_timeout(
+async fn run_tool_command(
+    capacity: &dyn DvDiskCapacity,
     program: &str,
     mut command: tokio::process::Command,
+    admission: Arc<ToolAdmission>,
     loss: &CancellationToken,
     timeout: Duration,
     descriptors: crate::producer_spawn::Descriptors,
-) -> Result<String, String> {
+) -> Result<ToolExit, String> {
+    enum Outcome {
+        Exited(io::Result<(Vec<u8>, Vec<u8>, std::process::ExitStatus)>),
+        Interrupted(Interrupted),
+        LeaseLost,
+    }
+
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    // A pause stops, and an early end kills, the tool and anything it started.
+    #[cfg(unix)]
+    command.process_group(0);
     let manifest = descriptors
         .prepare(&mut command, crate::producer_spawn::ChildStdios::CAPTURED)
         .map_err(|error| format!("preparing {program} descriptors: {error}"))?;
-    let (mut child, _child_job) =
+    #[cfg(target_os = "linux")]
+    let control =
+        plurx_core::process::bounded::SourcePauseController::new(capacity::MAX_CAPACITY_WAIT);
+    #[cfg(target_os = "linux")]
+    let enlisted = control
+        .enlist(loss)
+        .await
+        .map_err(|error| format!("starting {program}: {error}"))?;
+    let mut child = spawn_admitted(Some(Arc::clone(&admission)), || {
         crate::producer_spawn::with_manifest(&manifest, &mut command, |command| {
-            crate::process_control::spawn_job_owned(
+            plurx_core::process::spawn_job_reaped(
                 command,
                 crate::process_control::ChildWork::background("Dolby Vision conversion"),
             )
         })
-        .map_err(|error| format!("starting {program}: {error}"))?;
+    })
+    .await
+    .map_err(|error| format!("starting {program}: {error}"))?;
     let stdout = child
-        .stdout
-        .take()
+        .take_stdout()
         .ok_or_else(|| format!("{program} stdout was not piped"))?;
     let stderr = child
-        .stderr
-        .take()
+        .take_stderr()
         .ok_or_else(|| format!("{program} stderr was not piped"))?;
-    let execution = async move {
-        tokio::try_join!(
-            read_bounded_stream(stdout, MAX_TOOL_OUTPUT, "conversion tool stdout"),
-            read_bounded_stream(stderr, MAX_TOOL_OUTPUT, "conversion tool stderr"),
-            child.wait(),
-        )
+    #[cfg(target_os = "linux")]
+    let process_id = child
+        .id()
+        .ok_or_else(|| format!("{program} has no process id"))?;
+
+    let outcome = {
+        let execution = async {
+            tokio::try_join!(
+                read_bounded_stream(stdout, MAX_TOOL_OUTPUT, "conversion tool stdout"),
+                read_bounded_stream(stderr, MAX_TOOL_OUTPUT, "conversion tool stderr"),
+                child.wait(),
+            )
+        };
+        // Only execution counts against the deadline, not a verified pause.
+        #[cfg(target_os = "linux")]
+        let execution = enlisted.run_group(process_id, timeout, execution);
+        #[cfg(not(target_os = "linux"))]
+        let execution = async {
+            tokio::time::timeout(timeout, execution)
+                .await
+                .unwrap_or_else(|elapsed| Err(elapsed.into()))
+        };
+        #[cfg(target_os = "linux")]
+        let demand = yield_to_demand(capacity, program, &admission, &control);
+        #[cfg(not(target_os = "linux"))]
+        let demand = yield_to_demand(capacity);
+        tokio::select! {
+            biased;
+            () = loss.cancelled() => Outcome::LeaseLost,
+            result = execution => Outcome::Exited(result),
+            interrupted = demand => Outcome::Interrupted(interrupted),
+        }
     };
-    let (stdout, stderr, status) = tokio::select! {
-        output = tokio::time::timeout(timeout, execution) => output
-            .map_err(|_| format!("{program} exceeded its {timeout:?} execution deadline"))?
-            .map_err(|error| format!("running {program}: {error}"))?,
-        () = loss.cancelled() => return Err(format!("{program} cancelled after conversion lease loss")),
+    #[cfg(target_os = "linux")]
+    let outcome = match outcome {
+        Outcome::Exited(Err(error))
+            if error.kind() == io::ErrorKind::TimedOut && control.pause_budget_exhausted() =>
+        {
+            Outcome::Interrupted(Interrupted::PauseExhausted)
+        }
+        outcome => outcome,
+    };
+    // `child` reaps its leader wherever it is dropped, still holding the
+    // admission. The rest of its group is signalled here, while the unreaped
+    // leader still pins the group id.
+    #[cfg(unix)]
+    if let Some(group) = child.id().and_then(|id| i32::try_from(id).ok()) {
+        // SAFETY: the group was created for this child, which is not reaped.
+        unsafe { libc::kill(-group, libc::SIGKILL) };
+    }
+    let (stdout, stderr, status) = match outcome {
+        Outcome::Exited(Ok(output)) => output,
+        Outcome::Exited(Err(error)) if error.kind() == io::ErrorKind::TimedOut => {
+            return Err(format!(
+                "{program} exceeded its {timeout:?} execution deadline"
+            ));
+        }
+        Outcome::Exited(Err(error)) => return Err(format!("running {program}: {error}")),
+        Outcome::LeaseLost => {
+            return Err(format!("{program} cancelled after conversion lease loss"));
+        }
+        Outcome::Interrupted(interrupted) => {
+            // A successor may write the same output, so the exit must be
+            // proved first.
+            return tokio::select! {
+                biased;
+                () = loss.cancelled() => {
+                    Err(format!("{program} cancelled after conversion lease loss"))
+                }
+                reaped = async {
+                    match child.id() {
+                        Some(_) => child.kill().await,
+                        // Its exit was already collected.
+                        None => Ok(()),
+                    }
+                } => reaped
+                    .map(|()| ToolExit::Interrupted(interrupted))
+                    .map_err(|error| format!("ending {program}: {error}")),
+            };
+        }
     };
     let stdout = String::from_utf8_lossy(&stdout).into_owned();
     let stderr = String::from_utf8_lossy(&stderr).into_owned();
@@ -6078,11 +6390,11 @@ async fn run_tool_command_with_timeout(
                 .map_or_else(|| "a signal".to_owned(), |code| code.to_string())
         ));
     }
-    Ok(if stdout.trim().is_empty() {
+    Ok(ToolExit::Finished(if stdout.trim().is_empty() {
         stderr
     } else {
         stdout
-    })
+    }))
 }
 
 fn bounded_text(bytes: &[u8]) -> String {

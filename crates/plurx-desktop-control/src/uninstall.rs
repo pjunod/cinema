@@ -30,8 +30,16 @@ pub fn uninstall(i: &InstallationV1, record: &Path) -> Result<ControlResultV1> {
     }
     controller::require_owner(i)?;
     let home = home_for(i.owner_uid)?;
+    // A daemon running under an unfinished restart or upgrade needs that
+    // journal settled before it can be stopped through its own.
+    if supervisor::observe(i)?.process.is_some() {
+        crate::native::settle_unfinished(i)?;
+    }
     let store = TransactionStore::locked(i)?;
     stop(i, &store)?;
+    // Launchd may respawn the job until bootout. Holding the launch lock
+    // proves no daemon is alive and refuses any start until removal ends.
+    let _launch = crate::launch_lock::acquire_for_installation(i)?;
     let mut removed = Vec::new();
     let mut kept = Vec::new();
 
@@ -231,11 +239,11 @@ fn remove_tree(path: &PathBuf, owner: u32) -> Result<bool> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    fn installation(scratch: &Path) -> InstallationV1 {
+    pub(crate) fn installation(scratch: &Path) -> InstallationV1 {
         let uid = crate::installation::native_uid();
         let data = scratch.join("data");
         let runtime = data.join("runtime");

@@ -76,6 +76,7 @@ fn source() -> RefitSource {
         video_index: 0,
         probe_revision: 3,
         helper_identity: "a".repeat(64),
+        fit_version: crate::transcode::dv_refit::FIT_VERSION.into(),
     }
 }
 

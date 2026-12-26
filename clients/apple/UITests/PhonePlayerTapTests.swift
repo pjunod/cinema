@@ -7,6 +7,102 @@ import XCTest
 /// and player against the loopback fixture; no product test hooks.
 @MainActor
 final class PhonePlayerTapTests: XCTestCase {
+    /// Touch and hold is a different system menu from the Apple TV one: its
+    /// presentation can still be on screen when the chosen action runs.
+    func testHoldMenuMarksWatchedAndPlays() throws {
+        continueAfterFailure = false
+        let server = try TVNavigationServer(playableTitles: true)
+        let origin = try server.start()
+        defer { server.stop() }
+        XCUIDevice.shared.orientation = .portrait
+        let app = XCUIApplication()
+        app.launch()
+        defer { app.terminate() }
+        signIn(app, origin: origin)
+        let movie = reachPlayableMovie(app)
+
+        movie.press(forDuration: 1.2)
+        let watched = app.buttons["Mark as watched"]
+        XCTAssertTrue(watched.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(app.buttons["Details"].exists && app.buttons["Add to Watchlist"].exists, app.debugDescription)
+        keepScreenshot(app, "phone-hold-menu")
+        watched.tap()
+        let saved = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            server.requestCount("POST /api/v1/items/1/scrobble") == 1
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [saved], timeout: 10), .completed)
+        let reachable = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == true AND hittable == true"), object: movie)
+        XCTAssertEqual(XCTWaiter.wait(for: [reachable], timeout: 10), .completed, app.debugDescription)
+
+        movie.press(forDuration: 1.2)
+        XCTAssertTrue(app.buttons["Mark as unwatched"].waitForExistence(timeout: 10), app.debugDescription)
+        app.buttons["Play"].firstMatch.tap()
+        XCTAssertTrue(app.buttons["player-play-pause"].waitForExistence(timeout: 20), app.debugDescription)
+    }
+
+    /// The guide and the recordings are pages of Live TV, not panels over it:
+    /// the picture stays on show through all three, at the size chosen, and
+    /// one tuner session carries through to full screen and its guide.
+    func testLiveTvKeepsThePictureAcrossOnNowGuideAndRecordings() throws {
+        continueAfterFailure = false
+        let server = try TVNavigationServer()
+        let origin = try server.start()
+        defer { server.stop() }
+        let app = XCUIApplication()
+        app.launch()
+        defer { app.terminate() }
+        signIn(app, origin: origin)
+        // The system's offer to save the fixture password can arrive late.
+        let notNow = app.buttons["Not Now"]
+        if notNow.waitForExistence(timeout: 8) { notNow.tap() }
+        XCTAssertTrue(app.staticTexts["cinema"].waitForExistence(timeout: 20), app.debugDescription)
+        let live = app.viewerTab("Live TV")
+        XCTAssertTrue(live.waitForExistence(timeout: 20), app.debugDescription)
+        // Live TV reopens on the view it was left on; start from On now.
+        let onNow = app.buttons["live-view-on-now"]
+        for _ in 0..<3 where !(onNow.exists && onNow.isHittable) {
+            live.tap()
+            _ = onNow.waitForExistence(timeout: 8)
+        }
+        XCTAssertTrue(onNow.isHittable, app.debugDescription)
+        onNow.tap()
+        let channel = app.buttons["live-tv-channel-12.1"]
+        XCTAssertTrue(channel.waitForExistence(timeout: 10) && channel.isHittable, app.debugDescription)
+        channel.tap()
+
+        let full = app.buttons.matching(NSPredicate(format: "label == %@", "Full screen")).firstMatch
+        XCTAssertTrue(full.waitForExistence(timeout: 25), "The picture and its size control appear\n\(app.debugDescription)")
+        keepScreenshot(app, "live-on-now")
+        for size in ["Small picture", "Large picture"] {
+            app.buttons[size].firstMatch.tap()
+            XCTAssertTrue(app.buttons[size].firstMatch.isSelected, "\(size) is chosen in place")
+            keepScreenshot(app, "live-on-now-" + size.replacingOccurrences(of: " ", with: "-").lowercased())
+        }
+
+        app.buttons["live-view-guide"].tap()
+        XCTAssertTrue(app.scrollViews["live-guide-grid"].waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(full.exists, "The picture stays above the guide")
+        XCTAssertFalse(app.buttons["Close"].exists, "The guide is a page, not a panel to close")
+        keepScreenshot(app, "live-guide")
+
+        app.buttons["live-view-recordings"].tap()
+        XCTAssertTrue(app.buttons["live-view-recordings"].isSelected, app.debugDescription)
+        XCTAssertFalse(app.scrollViews["live-guide-grid"].exists, app.debugDescription)
+        XCTAssertTrue(full.exists, "The picture stays above the recordings")
+        keepScreenshot(app, "live-recordings")
+
+        full.tap()
+        let exit = app.buttons["Exit full screen"]
+        XCTAssertTrue(exit.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(app.buttons["Stream information"].exists, "Full screen offers stream information")
+        keepScreenshot(app, "live-full-screen")
+        app.buttons["Guide"].firstMatch.tap()
+        XCTAssertTrue(app.buttons["Close"].waitForExistence(timeout: 5), app.debugDescription)
+        keepScreenshot(app, "live-full-screen-guide")
+        XCTAssertEqual(server.requestCount("POST /api/v1/live-tv/channels/news/sessions"), 1,
+                       "Changing page, size or going full screen never retunes")
+    }
+
     func testOpeningPlaybackInfoKeepsThePlayerResponsive() throws {
         continueAfterFailure = false
         let server = try TVNavigationServer(playableTitles: true)
@@ -19,21 +115,7 @@ final class PhonePlayerTapTests: XCTestCase {
         defer { app.terminate() }
         signIn(app, origin: origin)
 
-        let libraries = app.viewerTab("Libraries")
-        XCTAssertTrue(libraries.waitForExistence(timeout: 20), app.debugDescription)
-        let notNow = app.buttons["Not Now"]
-        if notNow.waitForExistence(timeout: 3) { notNow.tap() }
-        // Fixture item 1 carries the playable file. A tab tap can land while
-        // the system's save-password sheet is still leaving, so retry it.
-        let movie = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "A Movie 0,")).firstMatch
-        // Home can list the same title off-screen, so wait for a row that
-        // takes a tap, in Libraries.
-        for _ in 0..<3 where !(movie.exists && movie.isHittable) {
-            libraries.tap()
-            let reachable = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == true AND hittable == true"), object: movie)
-            _ = XCTWaiter.wait(for: [reachable], timeout: 8)
-        }
-        XCTAssertTrue(movie.isHittable, app.debugDescription)
+        let movie = reachPlayableMovie(app)
         movie.tap()
         let play = app.buttons.matching(NSPredicate(format: "label ENDSWITH %@", "Play")).firstMatch
         XCTAssertTrue(play.waitForExistence(timeout: 15), app.debugDescription)
@@ -97,6 +179,25 @@ final class PhonePlayerTapTests: XCTestCase {
         add(attachment)
     }
 
+    private func reachPlayableMovie(_ app: XCUIApplication) -> XCUIElement {
+        let libraries = app.viewerTab("Libraries")
+        XCTAssertTrue(libraries.waitForExistence(timeout: 20), app.debugDescription)
+        let notNow = app.buttons["Not Now"]
+        if notNow.waitForExistence(timeout: 3) { notNow.tap() }
+        // Fixture item 1 carries the playable file. A tab tap can land while
+        // the system's save-password sheet is still leaving, so retry it.
+        let movie = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "A Movie 0,")).firstMatch
+        // Home can list the same title off-screen, so wait for a row that
+        // takes a tap, in Libraries.
+        for _ in 0..<3 where !(movie.exists && movie.isHittable) {
+            libraries.tap()
+            let reachable = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == true AND hittable == true"), object: movie)
+            _ = XCTWaiter.wait(for: [reachable], timeout: 8)
+        }
+        XCTAssertTrue(movie.isHittable, app.debugDescription)
+        return movie
+    }
+
     private func signIn(_ app: XCUIApplication, origin: String) {
         let manual = app.buttons["Add server manually"]
         let changeServer = app.buttons["Use a different server"]
@@ -111,7 +212,13 @@ final class PhonePlayerTapTests: XCTestCase {
             if changeServer.exists {
                 changeServer.tap()
             } else {
-                app.viewerTab("Settings").tap()
+                // On a phone Settings is behind the gear on Home and Libraries.
+                let gear = app.buttons["phone-gear"]
+                if gear.waitForExistence(timeout: 5) { gear.tap() }
+                let entry = gear.exists ? app.buttons["Settings"] : app.viewerTab("Settings")
+                let ready = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in entry.exists && entry.isHittable }, object: nil)
+                XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 10), .completed, app.debugDescription)
+                entry.tap()
                 let change = app.buttons["Change server"]
                 for _ in 0..<12 where !(change.exists && change.isHittable) { app.swipeUp() }
                 change.tap()

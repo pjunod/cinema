@@ -114,8 +114,9 @@ pub struct FiniteNativePlan {
 }
 
 impl NodeResourceRuntime {
-    /// Immutable startup discovery only: no factory, domain, reservation or
-    /// reaper is created. An override names an existing delegated OS location.
+    /// Startup discovery only: no factory, domain, reservation or reaper is
+    /// created. The empty leaves of earlier daemons are removed. An override
+    /// names an existing delegated OS location.
     pub fn configure_finite_native_root(
         &mut self,
         override_path: Option<PathBuf>,
@@ -147,22 +148,23 @@ impl NodeResourceRuntime {
             }
             Some(PathBuf::from("/sys/fs/cgroup").join(relative.trim_start_matches('/')))
         });
+        let candidate_path = candidate.clone();
         let inspected = candidate
-            .filter(|_| crate::process::contained_launch::finite_native_startup_available())
-            .ok_or_else(|| std::io::Error::other("native Linux delegation unavailable"))
+            .ok_or_else(|| std::io::Error::other("the daemon has no usable cgroup v2 membership"))
             .and_then(|path| {
-                let (identity, limits) = NativeDomainRoot::probe_finite_startup(&path)
-                    .inspect_err(|error| {
-                        if leaf_limits.is_none() {
-                            tracing::info!(
-                                path = %path.display(),
-                                %error,
-                                "no delegated native root; finite producers run uncontained"
-                            );
-                        }
-                    })?;
+                crate::process::contained_launch::finite_native_startup_available()?;
+                let (identity, limits) = NativeDomainRoot::probe_finite_startup(&path)?;
                 if let Some(leaf) = leaf_limits {
                     NativeDomainRoot::verify_finite_leaf_limits(limits, leaf)?;
+                }
+                match NativeDomainRoot::remove_ended_leaves(&path) {
+                    Ok(0) => {}
+                    Ok(leaves) => {
+                        tracing::info!(leaves, "removed the empty native cgroups of earlier daemons");
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "could not look for native cgroups of earlier daemons");
+                    }
                 }
                 Ok(FiniteNativeRoot {
                     path,
@@ -175,7 +177,11 @@ impl NodeResourceRuntime {
         match inspected {
             Ok(root) => self.native_root = Some(root),
             Err(error) if leaf_limits.is_some() => return Err(error),
-            Err(_) => {}
+            Err(error) => tracing::info!(
+                path = ?candidate_path,
+                %error,
+                "no delegated native root; finite producers run uncontained"
+            ),
         }
         Ok(())
     }

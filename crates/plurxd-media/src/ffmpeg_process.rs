@@ -235,6 +235,23 @@ pub async fn read_packet_probe_pipe(
     Ok(bytes)
 }
 
+/// [`read_packet_probe_pipe`] without retention: every chunk goes to `fold`.
+pub async fn fold_packet_probe_pipe(
+    mut input: impl AsyncRead + Unpin,
+    mut fold: plurx_core::process::bounded::StdoutFold,
+) -> Result<(), HeldPacketProbeError> {
+    let mut chunk = [0_u8; 8 * 1024];
+    loop {
+        let read = input.read(&mut chunk).await.map_err(|error| {
+            HeldPacketProbeError::Process(format!("reading packet probe output: {error}"))
+        })?;
+        if read == 0 {
+            return Ok(());
+        }
+        fold(&chunk[..read]);
+    }
+}
+
 pub fn held_probe_outcome(
     label: &'static str,
     outcome: BoundedCommandOutcome,

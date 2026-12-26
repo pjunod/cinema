@@ -2858,6 +2858,73 @@ async fn a_waiting_viewer_attaches_and_renews_its_demand_on_the_title_scan() {
         )
         .expect("unchanged terminal");
     assert_eq!(terminal, 1, "read-only live discovery never reopens demand");
+    // The recipe can be measured, and so stop being wanted, after an attach
+    // has read the title and before it writes. The scan and the waiter that
+    // justifies it are one commit: neither may land without the other.
+    struct MeasuredAfterRead<'a> {
+        store: &'a SqliteStore,
+        db: &'a std::sync::Mutex<rusqlite::Connection>,
+        calls: std::sync::atomic::AtomicUsize,
+        file: i64,
+        identity: &'a str,
+    }
+    #[async_trait::async_trait]
+    impl QueueSql for MeasuredAfterRead<'_> {
+        async fn queue_transaction(
+            &self,
+            statements: Vec<(String, String)>,
+        ) -> Result<(), crate::error::StoreError> {
+            self.store.queue_transaction(statements).await
+        }
+        async fn queue_sql(
+            &self,
+            sql: String,
+            request: String,
+            mutation: bool,
+            authoritative: bool,
+        ) -> Result<Vec<String>, crate::error::StoreError> {
+            let rows = self
+                .store
+                .queue_sql(sql, request, mutation, authoritative)
+                .await?;
+            if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                assert_eq!(rows.len(), 1, "the title was attachable when read");
+                self.db.lock().expect("fixture").execute(
+                    "UPDATE files SET probe_json=json_remove(probe_json,'$.plurx_dv_fel_requests_v3.'||?1) WHERE id=?2",
+                    rusqlite::params![self.identity, self.file],
+                ).expect("recipe measured");
+            }
+            Ok(rows)
+        }
+    }
+    let race_db = std::sync::Mutex::new(
+        rusqlite::Connection::open(dir.path().join("jobs.db")).expect("race connection"),
+    );
+    let racing = MeasuredAfterRead {
+        store: &store,
+        db: &race_db,
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        file,
+        identity: &recipe.identity,
+    };
+    assert!(
+        !super::dv_title_jobs::attach_viewer(&racing, viewer(60_000, 1_000))
+            .await
+            .expect("the recipe is no longer wanted")
+    );
+    let left: (i64, i64) = db
+        .query_row(
+            "SELECT (SELECT count(*) FROM background_jobs WHERE kind='dv_title_scan'),
+              (SELECT count(*) FROM background_job_waiters)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("nothing admitted");
+    assert_eq!(left, (0, 0), "no scan is queued without its viewer");
+    assert!(store
+        .request_dv_fel_variant(file, &recipe)
+        .await
+        .expect("recipe wanted again"));
     // Draining declines new background work, never a waiting viewer: the
     // viewer's attach queues the title scan even while dv work drains.
     let scans: i64 = db

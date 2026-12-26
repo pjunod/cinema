@@ -341,6 +341,8 @@ function episodeRow(ep){
   const epw=ep.watch, epdur=itemDurMs(ep);
   if(epw && !epw.watched && epw.position_ms>3000 && epdur) bits.push(`<span class="epleft">${esc(fmtDur(Math.max(0,epdur-epw.position_ms))+" left")}</span>`);
   if(ep.watch&&ep.watch.watched) bits.push('<span class="epwatched">✓ Watched</span>');
+  // Filled by paintBingeStrip from the show's binge read, matched by number.
+  bits.push(bingeBadgeSlot(ep));
   return `<div class="eprow" data-remote-item="${itemId}" onclick="location.hash='#/item/${itemId}'">
     ${epThumb(ep)}
     <div style="min-width:0">
@@ -423,6 +425,14 @@ function itemPageModel(id,d,libs){
   } else if(it.kind==='season'){
     const y=it.year||airYear(it.air_date); if(y) years={from:y,to:y};
   } else if(it.year){ years={from:it.year,to:it.year}; }
+  // A season also knows the days it aired: its first and last episodes' air
+  // dates. Null when no episode has one, and the page falls back to the year.
+  let aired=null;
+  if(it.kind==='season'){
+    const ds=children.filter(c=>c.kind==='episode')
+      .map(c=>/^\d{4}-\d{2}-\d{2}/.exec(c.air_date||"")).filter(Boolean).map(m=>m[0]).sort();
+    if(ds.length) aired={from:ds[0], to:ds[ds.length-1]};
+  }
   // What this page IS, so a body builder switches on a name instead of
   // re-deriving the same cascade of length checks. `folder` covers both the
   // empty folder and the mirrored one, distinguished by children.length.
@@ -454,7 +464,7 @@ function itemPageModel(id,d,libs){
   // exactly as a Number; rounding here made reader links target another item.
   return {kind:"item", id:String(id), item:it, files, ancestors, children,
     editions:d.editions||[], lib,
-    best, multi, runtime, resume, years, shape, reading:d.reading||null,
+    best, multi, runtime, resume, years, aired, shape, reading:d.reading||null,
     // The one file a Play button should reach for, and the label for the
     // children grid — both were computed identically in two bodies.
     playable, playStart,
@@ -745,6 +755,7 @@ async function viewItem(id,isCurrent=()=>true){
   pollDvFileActions(DV_FILE_PAGE_FILES,generation,true);
   paintItemAnnotations(id,generation);
   paintItemTags(id,generation);
+  paintBingeStrip(id,generation);
   restoreScroll();
   // One-click play from an episode list lands here and starts immediately.
   if(AUTOPLAY===String(id)){
@@ -780,7 +791,7 @@ function classicItemBody(p){
   const best=p.best, multi=p.multi, runtime=p.runtime;
   const chips=[];
   if(it.recorded_at){ chips.push(`<span>${esc(fmtDate(it.recorded_at))}</span>`); }
-  if(p.years){ const y=p.years; chips.push(`<span>${y.from}${y.to>y.from?'–'+y.to:''}</span>`); }
+  { const span=itemSpanText(p); if(span) chips.push(`<span>${esc(span)}</span>`); }
   if(runtime) chips.push(`<span>${fmtDur(runtime)}</span>`);
   if(it.kind) chips.push(`<span>${esc(itemKindLabel(it))}</span>`);
   // A container has no watch flag of its own, so say what it's made of:
@@ -855,7 +866,7 @@ function classicItemBody(p){
   } else if(p.shape==="episodes"){
     // Season: episodes as a list.
     const acts=watchControls(it);
-    body+=`${acts?`<div class="actions">${acts}</div>`:''}${offloadContainerActions(it)}
+    body+=`${bingeStripSlot(it)}${acts?`<div class="actions">${acts}</div>`:''}${offloadContainerActions(it)}
       <h2 class="section" style="margin:18px 0 0">${d.children.length} episode${d.children.length>1?'s':''}</h2>
       <div class="eplist">${d.children.map(episodeRow).join("")}</div>`;
   } else if(p.shape==="children"){
@@ -864,7 +875,7 @@ function classicItemBody(p){
     const label = it.kind==='folder'? 'Contents'
                 : p.childLabel==='Seasons'? 'Seasons' : 'Episodes';
     const acts=watchControls(it);
-    body+=`${acts?`<div class="actions">${acts}</div>`:''}${offloadContainerActions(it)}
+    body+=`${bingeStripSlot(it)}${acts?`<div class="actions">${acts}</div>`:''}${offloadContainerActions(it)}
       <h2 class="section" style="margin:18px 0 12px">${label}</h2>${grid(d.children)}`;
   } else if(p.shape==="folder"){
     body+=`<div class="empty">This folder is empty.</div>`;
@@ -875,7 +886,7 @@ function classicItemBody(p){
   return `<div class="hero">${bg}
     <div class="dwrap">
       <div class="poster">${artHtml(it)}</div>
-      <div class="dhead">${crumbs}<h1>${esc(it.title)}${editable?` <button class="ghost sm" title="Edit details" aria-label="Edit details" onclick='openEdit(${esc(JSON.stringify(it))})'>✎ Edit</button>`:''}${artBtn}${p.canFixMatch?fixMatchButton(p):""}</h1>${bookByline(it)}
+      <div class="dhead">${crumbs}<h1>${itemTitleHtml(it)}${editable?` <button class="ghost sm" title="Edit details" aria-label="Edit details" onclick='openEdit(${esc(JSON.stringify(it))})'>✎ Edit</button>`:''}${artBtn}${p.canFixMatch?fixMatchButton(p):""}</h1>${bookByline(it)}
         <div class="chips">${chips.join("")}</div>
         ${ratingsSlot(it)}
         ${(it.tags&&it.tags.length)?`<div class="chips">${it.tags.map(t=>`<span>${esc(t)}</span>`).join("")}</div>`:''}

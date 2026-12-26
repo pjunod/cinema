@@ -7,6 +7,7 @@
 pub mod auth_state;
 pub mod background_jobs;
 pub mod backup;
+pub mod binge;
 pub mod hls_route_hooks;
 pub mod job_manager;
 pub mod library_search;
@@ -31,9 +32,9 @@ pub(crate) use plurxd_cluster::cluster;
 pub(crate) use plurxd_media_core::{
     analysis_progress, background_work, cachekeep, chapter_markers, copy_analysis, copyseg,
     dv_disk, dv_refit_serving, dv_tools, ffmpeg, fragindex, fragment_index_cluster,
-    hdr10plus_copy_serving, hevc_census, media_sessions, playback_cache, process_control,
-    producer_spawn, source_custody, source_input, source_probe, subtitle_ride_along,
-    subtitle_source, subtitles, telemetry, transcode, vodserve,
+    hdr10plus_copy_serving, hevc_census, media_sessions, peer_attestation, playback_cache,
+    process_control, producer_spawn, source_custody, source_input, source_probe,
+    subtitle_ride_along, subtitle_source, subtitles, telemetry, transcode, vodserve,
 };
 
 #[cfg(test)]

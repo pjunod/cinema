@@ -1657,7 +1657,11 @@ async fn settle_preparation_control(
     let status = context.status.as_ref();
     let executor = preparation_executor_for_context(&context);
     let now = tokio::time::Instant::now();
-    let deadline = now + PREPARATION_SETTLEMENT_RETRY_BUDGET;
+    let deadline = now
+        + state.hls_route_hooks.get().preparation_settlement_budget(
+            &route.incarnation_id,
+            PREPARATION_SETTLEMENT_RETRY_BUDGET,
+        );
     state
         .hls_route_hooks
         .get()
@@ -1970,6 +1974,27 @@ async fn settle_preparation_control(
                 {
                     Ok(aborted) => {
                         if aborted {
+                            // A client that failed or aborted its successor
+                            // reports its own reason. Every other abort is
+                            // this server's, of a successor the client may
+                            // never have been offered.
+                            let client_ended =
+                                request.acknowledgement.as_ref().is_some_and(|ack| {
+                                    matches!(
+                                    ack.state,
+                                    crate::playback_control::AcknowledgementState::Failed
+                                        | crate::playback_control::AcknowledgementState::Aborted
+                                )
+                                });
+                            if let Some(active) = active_preparation
+                                .as_ref()
+                                .filter(|active| active.processed_upgrade && !client_ended)
+                            {
+                                super::processed_upgrade::report_withdrawn_successor(
+                                    &active.preparation.expected_predecessor_incarnation_id,
+                                    "prepared successor aborted",
+                                );
+                            }
                             if let Some(active) = active_preparation.as_ref() {
                                 retire_prepared_worker(
                                     state,
@@ -3451,7 +3476,7 @@ pub(crate) fn control_error(
         .into_response();
     response
         .extensions_mut()
-        .insert(crate::http::error::ApiErrorCode(code));
+        .insert(crate::http::error::ApiErrorCode::new(code));
     response
 }
 

@@ -1,4 +1,4 @@
-use super::NativeDomainLimits;
+use super::{names_leaf, orphans, NativeDomainLimits};
 use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io;
@@ -15,6 +15,7 @@ const MEMBERSHIP_READ_LIMIT: usize = 4096;
 const MOUNTINFO_READ_LIMIT: usize = 131072;
 const PROCS_READ_LIMIT: usize = 65536;
 const CONTROL_FILES: usize = 11;
+const LEAF_PREFIX: &str = "plurx-";
 
 fn refuse(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
@@ -303,6 +304,8 @@ pub struct NativeDomainRoot {
     namespace: File,
     namespace_identity: ObjectIdentity,
     parent_limits: Option<NativeDomainLimits>,
+    /// Length of the cgroup2 mount point, which begins every path below it.
+    mount_point: usize,
 }
 
 impl NativeDomainRoot {
@@ -354,6 +357,58 @@ impl NativeDomainRoot {
         closed.and(observed)
     }
 
+    /// Startup only, under the installation lock and before this daemon's
+    /// first launch: remove the empty leaves of earlier daemons, which a crash
+    /// leaves behind. The kernel refuses to remove a cgroup with a process or a
+    /// child in it, and nothing here ends one.
+    ///
+    /// The lock covers one installation. A second one with the same delegated
+    /// root could lose the leaf that it is about to launch into.
+    pub(crate) fn remove_ended_leaves(path: &Path) -> io::Result<usize> {
+        let root = PinnedDirectory::open(path)?;
+        let removed = (|| {
+            root.verify()?;
+            // Hold the slots, so that this process creates no leaf meanwhile.
+            let slots = factory_slots();
+            if slots
+                .iter()
+                .flatten()
+                .any(|slot| slot.root == root.identity)
+            {
+                return Ok(0);
+            }
+            let mut removed = 0;
+            let listing = format!("/proc/self/fd/{}", root.directory.as_raw_fd());
+            for entry in std::fs::read_dir(listing)? {
+                let name = entry?.file_name();
+                let ours = name
+                    .to_str()
+                    .and_then(|name| name.strip_prefix(LEAF_PREFIX))
+                    .is_some_and(|id| uuid::Uuid::try_parse(id).is_ok());
+                if !ours {
+                    continue;
+                }
+                let name = CString::new(name.as_bytes()).map_err(|_| refuse("NUL in leaf name"))?;
+                if unsafe {
+                    libc::unlinkat(
+                        root.directory.as_raw_fd(),
+                        name.as_ptr(),
+                        libc::AT_REMOVEDIR,
+                    )
+                } == 0
+                {
+                    removed += 1;
+                } else {
+                    let error = io::Error::last_os_error();
+                    tracing::warn!(leaf = ?name, %error, "a native cgroup of an earlier daemon stays");
+                }
+            }
+            Ok(removed)
+        })();
+        let closed = root.close();
+        closed.and(removed)
+    }
+
     pub(crate) fn open_finite(
         explicit_root: &Path,
         expected_identity: NativeDomainIdentity,
@@ -375,25 +430,27 @@ impl NativeDomainRoot {
         root.verify()?;
         let namespace = File::open("/proc/self/ns/cgroup")?;
         let namespace_identity = object(&namespace)?;
-        if let Some((expected_identity, expected_limits)) = finite {
+        let mount_point = if let Some((expected_identity, expected_limits)) = finite {
             if NativeDomainIdentity::observed(root.identity, namespace_identity)
                 != expected_identity
             {
                 return Err(refuse("startup delegated native root identity changed"));
             }
-            validate_finite_delegation(explicit_root, &root.directory)?;
+            let mount_point = validate_finite_delegation(explicit_root, &root.directory)?;
             if read_finite_limits(&root.directory)? != expected_limits {
                 return Err(refuse("startup delegated native limits changed"));
             }
+            mount_point
         } else {
-            validate_namespace_hierarchy(explicit_root, &root.directory, false)?;
-        }
+            validate_namespace_hierarchy(explicit_root, &root.directory, false)?
+        };
         validate_controllers(&root.directory)?;
         Ok(Self {
             root,
             namespace,
             namespace_identity,
             parent_limits: finite.map(|(_, limits)| limits),
+            mount_point,
         })
     }
 
@@ -462,8 +519,8 @@ impl NativeDomainRoot {
             }
         }
         require_exact_memory_pages(limits.memory_bytes())?;
-        let name =
-            CString::new(format!("plurx-{}", uuid::Uuid::new_v4())).expect("UUID has no NUL");
+        let name = CString::new(format!("{LEAF_PREFIX}{}", uuid::Uuid::new_v4()))
+            .expect("UUID has no NUL");
         // Reserve all duplications before creating a kernel object.
         let root = self.root.duplicate()?;
         let namespace = self.namespace.try_clone()?;
@@ -473,6 +530,7 @@ impl NativeDomainRoot {
                 root,
                 namespace,
                 namespace_identity: self.namespace_identity,
+                mount_point: self.mount_point,
                 parent,
                 name,
                 directory: None,
@@ -588,7 +646,7 @@ impl NativeDomainRoot {
     }
 }
 
-fn validate_finite_delegation(path: &Path, directory: &File) -> io::Result<()> {
+fn validate_finite_delegation(path: &Path, directory: &File) -> io::Result<usize> {
     // An effective write check also refuses a read-only mount. Directory
     // creation and cgroup migration remain separate kernel operations.
     require_effective_access(directory, libc::W_OK | libc::X_OK)?;
@@ -753,6 +811,7 @@ struct CreatedDirectory {
     root: PinnedDirectory,
     namespace: File,
     namespace_identity: ObjectIdentity,
+    mount_point: usize,
     parent: File,
     name: CString,
     directory: Option<File>,
@@ -802,8 +861,10 @@ impl CreatedDirectory {
             files,
             namespace: self.namespace,
             namespace_identity: self.namespace_identity,
+            mount_point: self.mount_point,
             limits,
             state: EntryState::Ready,
+            root_collected: false,
         }
     }
 }
@@ -1179,11 +1240,12 @@ fn setup_failure(source: io::Error, mut lease: FactoryLease) -> NativeDomainCrea
     }
 }
 
+/// Returns the length of the mount point of the cgroup2 mount `path` is on.
 fn validate_namespace_hierarchy(
     path: &Path,
     directory: &File,
     require_migration_write: bool,
-) -> io::Result<()> {
+) -> io::Result<usize> {
     // clone3 checks the calling thread's source cgroup. A daemon's
     // thread-group leader alone cannot identify that migration ancestor.
     let membership = read_original(
@@ -1281,7 +1343,7 @@ fn validate_namespace_hierarchy(
             let closed = held.close();
             closed.and(checked)?;
         }
-        return Ok(());
+        return Ok(mount_point.len());
     }
     Err(refuse("no matching cgroup2 namespace mount"))
 }
@@ -1391,8 +1453,10 @@ struct NativeDomainCore {
     files: Controls,
     namespace: File,
     namespace_identity: ObjectIdentity,
+    mount_point: usize,
     limits: NativeDomainLimits,
     state: EntryState,
+    root_collected: bool,
 }
 
 /// A sealed domain has no kernel tasks. Residual charged memory can remain;
@@ -1527,13 +1591,42 @@ impl NativeDomainCore {
         self.empty().map(|_| ())
     }
 
+    /// Whether orphans of this leaf were collected, so that another look at it
+    /// may now find it empty. Entry is sealed and its one root has already been
+    /// collected by that root's owner, so every child of the daemon still in
+    /// this leaf was adopted and has no owner. Until then the root alone keeps
+    /// the leaf occupied, and collecting could take its status.
+    fn collect_orphans(&self) -> bool {
+        if !self.root_collected {
+            return false;
+        }
+        let mut directory = [0; MAX_CGROUP_PATH_BYTES];
+        let collected =
+            descriptor_path(&self.directory.directory, &mut directory).and_then(|directory| {
+                orphans::collect_as_init(|pid| {
+                    // Another process's record that cannot be read must not
+                    // end the look at the rest.
+                    orphans::membership(pid)
+                        .and_then(|file| read_original(file, MEMBERSHIP_READ_LIMIT))
+                        .is_ok_and(|named| names_leaf(&named, directory, self.mount_point))
+                })
+            });
+        // A failure proves nothing about the leaf: it stays occupied and is
+        // looked at again, exactly as if no orphan had been there.
+        collected.unwrap_or_else(|error| {
+            tracing::debug!(target: "plurx_core::adaptive_resources", %error,
+                "orphans of a native domain were not collected");
+            0
+        }) > 0
+    }
+
     pub fn try_extinction(&mut self) -> io::Result<Option<NativeDomainExtinction>> {
         if self.state != EntryState::Sealed {
             return Err(refuse("native entry must be sealed before extinction"));
         }
         self.verify()?;
         self.files.verify_limits(self.limits)?;
-        if !self.empty()? {
+        if !self.empty()? && !(self.collect_orphans() && self.empty()?) {
             return Ok(None);
         }
         Ok(Some(NativeDomainExtinction {
@@ -1702,6 +1795,13 @@ impl OwnedNativeDomain {
     }
     pub(in crate::process) fn seal_entry(&mut self) {
         self.core_mut().seal_entry();
+    }
+    /// Only the owner of this domain's one root calls this, after its own wait
+    /// returned that root's status.
+    pub(in crate::process) fn root_collected(&mut self) {
+        if let Some(core) = self.core.as_mut() {
+            core.root_collected = true;
+        }
     }
     pub fn request_termination(&mut self) -> io::Result<()> {
         let result = self
@@ -1872,6 +1972,7 @@ mod tests {
             parent: root.directory.try_clone().unwrap(),
             root,
             namespace_identity: object(&namespace).unwrap(),
+            mount_point: 0,
             namespace,
             name: CString::new(format!("uncreated-fixture-{}", uuid::Uuid::new_v4())).unwrap(),
             directory: None,
@@ -2193,6 +2294,48 @@ mod tests {
         assert_eq!(proof.identity(), domain.identity());
         domain.remove_extinct(proof).unwrap();
         assert!(domain.try_extinction().is_err());
+    }
+
+    #[test]
+    #[ignore = "needs a delegated cgroup; run by make container-restart-check"]
+    fn a_start_removes_only_the_empty_leaves_of_earlier_daemons() {
+        let _serial = FACTORY_TEST_LOCK.lock().unwrap();
+        let path =
+            std::env::var_os("PLURX_TEST_CGROUP_ROOT").expect("explicit delegated root required");
+        let path = Path::new(&path);
+        let leaf = || path.join(format!("{LEAF_PREFIX}{}", uuid::Uuid::new_v4()));
+        let (empty, parent, populated) = (leaf(), leaf(), leaf());
+        let foreign = path.join(format!("{LEAF_PREFIX}operator"));
+        for directory in [&empty, &parent, &populated, &foreign] {
+            std::fs::create_dir(directory).unwrap();
+        }
+        std::fs::create_dir(parent.join("child")).unwrap();
+        let mut process = std::process::Command::new("sleep")
+            .arg("600")
+            .spawn()
+            .unwrap();
+        std::fs::write(populated.join("cgroup.procs"), process.id().to_string()).unwrap();
+
+        // A leaf that this process still owns says that it is not starting.
+        let root = NativeDomainRoot::open(path).unwrap();
+        let domain = root
+            .create_domain(NativeDomainLimits::new(64 * 1024 * 1024, 8).unwrap())
+            .unwrap();
+        assert_eq!(NativeDomainRoot::remove_ended_leaves(path).unwrap(), 0);
+        assert!(empty.exists());
+        drop(domain);
+
+        let removed = NativeDomainRoot::remove_ended_leaves(path);
+        let alive = process.try_wait().unwrap().is_none();
+        let left = [&empty, &parent, &populated, &foreign].map(|directory| directory.exists());
+        process.kill().unwrap();
+        process.wait().unwrap();
+        for directory in [&parent.join("child"), &parent, &populated, &foreign] {
+            let _ = std::fs::remove_dir(directory);
+        }
+        assert_eq!(removed.unwrap(), 1);
+        assert!(alive, "nothing ends a process");
+        assert_eq!(left, [false, true, true, true]);
     }
 
     #[test]

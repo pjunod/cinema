@@ -34,14 +34,18 @@ struct Adopted {
 
 pub struct Runtime {
     sources: RwLock<VecDeque<Arc<runtime::VerifiedSource>>>,
-    paused: std::sync::Mutex<VecDeque<runtime::PausedVerification>>,
     promotions: std::sync::Mutex<promotion::Promotions>,
-    /// Promoted provisional assets an earlier boot attested that this boot
-    /// joined with its own complete digest: the held revision and identity,
-    /// and the asset's revision key. Kept per file, so a re-held source of
-    /// the same object still vouches for them.
+    /// Digest-holding assets this boot joined: a promoted provisional asset
+    /// an earlier boot attested, joined with this boot's complete digest or
+    /// as an unconfirmed binding, or a full-digest asset joined unconfirmed.
+    /// Each records the held revision and identity and the asset's key, and
+    /// is kept per file, so a re-held source of the same object still vouches.
     adopted: std::sync::Mutex<VecDeque<Adopted>>,
     reads: Arc<read_attestation::ReadAttestations>,
+    /// GPU engines that failed an attempt since boot, by engine digest and
+    /// model. The retried job runs on the CPU engine until the model is
+    /// verified again, or until the CPU engine reproduces the failure.
+    failed_accelerators: std::sync::Mutex<FailedAccelerators>,
     pub wake: Notify,
     /// Time to first cue of this boot's viewer work, audio and text.
     pub ttfc: ttfc::Ttfc,
@@ -52,6 +56,38 @@ pub struct Runtime {
     turn: std::sync::atomic::AtomicUsize,
     maintenance_at: std::sync::atomic::AtomicI64,
 }
+const ACCELERATOR_PREFIX: &str = "accelerator_";
+
+/// For each demoted GPU engine and model: the job and failure code that would
+/// clear it if the CPU engine reproduced them, when the failure could have
+/// been the content's.
+type FailedAccelerators = std::collections::BTreeMap<(String, String), Option<(String, String)>>;
+
+/// Mark what a recognizer stage returned: on a GPU engine, anything that went
+/// wrong there short of an interruption is the accelerator's failure, its
+/// unusable output included. The same codes from decoding or publication are
+/// not marked, and do not take the engine out of use.
+pub(crate) fn recognizer_stage_error(
+    device: artifacts::RecognizerDevice,
+    error: StoreError,
+) -> StoreError {
+    match &error {
+        StoreError::Task(reason)
+            if device != artifacts::RecognizerDevice::Cpu
+                && matches!(
+                    reason.as_str(),
+                    "inference_failed"
+                        | "inference_timeout"
+                        | "output_invalid"
+                        | "output_too_large"
+                ) =>
+        {
+            StoreError::Task(format!("{ACCELERATOR_PREFIX}{reason}"))
+        }
+        _ => error,
+    }
+}
+
 impl Runtime {
     pub fn try_borrow_read_preparation_slot(&self) -> Option<ReadPreparationSlot> {
         self.reads.try_borrow_slot()
@@ -60,10 +96,10 @@ impl Runtime {
     pub(crate) fn new() -> Self {
         Self {
             sources: RwLock::new(VecDeque::new()),
-            paused: std::sync::Mutex::new(VecDeque::new()),
             promotions: std::sync::Mutex::new(promotion::Promotions::default()),
             adopted: std::sync::Mutex::new(VecDeque::new()),
             reads: read_attestation::ReadAttestations::new(),
+            failed_accelerators: std::sync::Mutex::default(),
             operation_cursor: RwLock::new(None),
             candidate_cursor: RwLock::new(None),
             turn: std::sync::atomic::AtomicUsize::new(0),
@@ -73,54 +109,97 @@ impl Runtime {
             cue_leases: cue_lease::CueLeases::default(),
         }
     }
-    fn paused(&self) -> std::sync::MutexGuard<'_, VecDeque<runtime::PausedVerification>> {
-        self.paused
+    fn failed_accelerators(&self) -> std::sync::MutexGuard<'_, FailedAccelerators> {
+        self.failed_accelerators
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
-    /// Keeps an interrupted source verification so the next attempt for the
-    /// same revision resumes its held prefix instead of rehashing from zero.
-    pub(crate) fn park_verification(&self, paused: runtime::PausedVerification) {
-        let mut entries = self.paused();
-        if let Some(index) = entries
-            .iter()
-            .position(|entry| entry.revision().file_id == paused.revision().file_id)
-        {
-            // Concurrent attempts for one file each park their own prefix; a
-            // shorter one never displaces the longer verified prefix.
-            if entries[index].revision() == paused.revision()
-                && entries[index].hashed_bytes() >= paused.hashed_bytes()
-            {
-                return;
-            }
-            entries.remove(index);
-        }
-        entries.push_back(paused);
-        while entries.len() > 8 {
-            entries.pop_front();
-        }
+    pub(crate) fn accelerator_failed(&self, engine_sha256: &str, model_id: &str) -> bool {
+        self.failed_accelerators()
+            .contains_key(&(engine_sha256.to_owned(), model_id.to_owned()))
     }
-    /// Takes the parked verification for exactly this revision. A parked
-    /// prefix for another revision of the file is stale and is dropped.
-    pub(crate) fn resume_verification(
+    pub(crate) fn record_accelerator_failure(&self, engine_sha256: &str, model_id: &str) {
+        self.failed_accelerators()
+            .insert((engine_sha256.to_owned(), model_id.to_owned()), None);
+    }
+    pub(crate) fn clear_accelerator_failure(&self, engine_sha256: &str, model_id: &str) {
+        self.failed_accelerators()
+            .remove(&(engine_sha256.to_owned(), model_id.to_owned()));
+    }
+    /// The error of job `job_id`'s attempt on `engine`. A failure a GPU
+    /// engine's recognizer stage marked ([`recognizer_stage_error`]) takes the
+    /// engine out of use for the model; the job is retried, not failed. When
+    /// the retry on the CPU engine returns the same code, the content caused
+    /// it and the engine is back in use.
+    pub(crate) fn attempt_error(
         &self,
-        revision: &plurx_core::store::subtitle_translation::SourceRevision,
-    ) -> Option<runtime::PausedVerification> {
-        let mut entries = self.paused();
-        let index = entries
-            .iter()
-            .position(|entry| entry.revision().file_id == revision.file_id)?;
-        let entry = entries.remove(index)?;
-        (entry.revision() == revision).then_some(entry)
+        engine: &crate::subtitle_models::artifacts::Engine,
+        model_id: &str,
+        job_id: &str,
+        error: StoreError,
+    ) -> StoreError {
+        if engine.device == crate::subtitle_models::artifacts::RecognizerDevice::Cpu {
+            self.cpu_attempt_error(model_id, job_id, &error);
+            return error;
+        }
+        self.gpu_attempt_error(
+            &engine.binary_sha256,
+            engine.device.name(),
+            model_id,
+            job_id,
+            error,
+        )
+    }
+    fn cpu_attempt_error(&self, model_id: &str, job_id: &str, error: &StoreError) {
+        let StoreError::Task(reason) = error else {
+            return;
+        };
+        self.failed_accelerators().retain(|(_, model), content| {
+            model != model_id
+                || !content
+                    .as_ref()
+                    .is_some_and(|(job, code)| job == job_id && code == reason)
+        });
+    }
+    fn gpu_attempt_error(
+        &self,
+        engine_sha256: &str,
+        device: &str,
+        model_id: &str,
+        job_id: &str,
+        error: StoreError,
+    ) -> StoreError {
+        let StoreError::Task(reason) = &error else {
+            return error;
+        };
+        let Some(code) = reason.strip_prefix(ACCELERATOR_PREFIX) else {
+            return error;
+        };
+        tracing::warn!(
+            device,
+            model = model_id,
+            reason = %reason,
+            "GPU speech engine failed; retrying on the CPU engine"
+        );
+        let key = (engine_sha256.to_owned(), model_id.to_owned());
+        if matches!(code, "output_invalid" | "output_too_large") {
+            // A crash or timeout already recorded stays the engine's.
+            self.failed_accelerators()
+                .entry(key)
+                .or_insert_with(|| Some((job_id.to_owned(), code.to_owned())));
+        } else {
+            self.failed_accelerators().insert(key, None);
+        }
+        error
     }
     fn adopted(&self) -> std::sync::MutexGuard<'_, VecDeque<Adopted>> {
         self.adopted
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
-    /// Record that `source` joined the promoted provisional asset keyed by
-    /// `key`: the store accepted its complete digest as that asset's
-    /// promoted digest.
+    /// Record that `source` joined the digest-holding asset keyed by `key`:
+    /// the store accepted this boot's binding to it, with the complete digest
+    /// this boot hashed or as an unconfirmed binding awaiting its re-proof.
     pub(crate) fn adopt(&self, source: &runtime::VerifiedSource, key: &str) {
         let mut adopted = self.adopted();
         adopted.retain(|known| known.key != key);
@@ -133,9 +212,14 @@ impl Runtime {
             adopted.pop_front();
         }
     }
+    /// Forget the asset keyed by `key`: its re-proof found another digest,
+    /// so this boot's held object no longer vouches for it.
+    pub(crate) fn unadopt(&self, key: &str) {
+        self.adopted().retain(|known| known.key != key);
+    }
     /// Whether the held `source` proves an asset keyed by `key` under
     /// `proof`: on its own, or as the same held object that joined that
-    /// promoted provisional asset.
+    /// digest-holding asset.
     pub(crate) fn vouches(
         &self,
         source: &runtime::VerifiedSource,
@@ -143,12 +227,11 @@ impl Runtime {
         key: &str,
     ) -> bool {
         source.vouches(proof, key)
-            || (proof == SourceProofKind::Local
-                && self.adopted().iter().any(|known| {
-                    known.key == key
-                        && known.revision == *source.revision()
-                        && known.identity == source.identity()
-                }))
+            || self.adopted().iter().any(|known| {
+                known.key == key
+                    && known.revision == *source.revision()
+                    && known.identity == source.identity()
+            })
     }
     /// How many read attestations this process has started or cached.
     #[cfg(any(test, feature = "test-support"))]
@@ -200,8 +283,8 @@ impl Runtime {
 /// The node and boot that attest a held source and own its bindings.
 #[derive(Clone, Copy)]
 pub(crate) struct WorkerBoot<'a> {
-    node_id: &'a str,
-    boot_id: &'a str,
+    pub(crate) node_id: &'a str,
+    pub(crate) boot_id: &'a str,
 }
 
 /// One speech profile's readiness on this node, from the one model receipt.
@@ -268,7 +351,7 @@ pub struct LocalWorker<'a> {
 }
 
 impl<'a> LocalWorker<'a> {
-    fn boot(&self) -> WorkerBoot<'_> {
+    pub(crate) fn boot(&self) -> WorkerBoot<'_> {
         WorkerBoot {
             node_id: self.node_id,
             boot_id: &self.models.boot_id,
@@ -324,11 +407,12 @@ pub async fn observe_worker(worker: &LocalWorker<'_>) -> Result<Vec<Value>, ApiE
         return Ok(observations);
     }
     let now = crate::clock::clock_ms();
-    let engine = artifacts::inspect_engine().await;
+    let engines = artifacts::inspect_engines().await;
+    let mut accelerated_in_use = false;
     let mut models = std::collections::BTreeMap::new();
-    let receipts = tokio::time::timeout(
+    let proofs = tokio::time::timeout(
         std::time::Duration::from_secs(2),
-        worker.store.subtitle_model_receipts(worker.node_id),
+        crate::subtitle_models::selection::Proofs::load(worker.store.as_ref(), worker.node_id),
     )
     .await
     .map_err(|_| ApiError::ServiceUnavailable("Worker readiness unavailable".into()))??;
@@ -346,31 +430,49 @@ pub async fn observe_worker(worker: &LocalWorker<'_>) -> Result<Vec<Value>, ApiE
                 artifacts::model_identity(&worker.models.root, &spec).await,
             );
         }
+        let model = if profile::uses_vad(&selected) && vad.is_err() {
+            &vad
+        } else {
+            &models[&spec.sha256]
+        };
+        let engine = engines.as_ref().map(|engines| {
+            let chosen = model.as_ref().map_or(&engines.cpu, |identity| {
+                proofs.choose(
+                    &worker.models.translation,
+                    worker.boot(),
+                    &spec,
+                    engines,
+                    *identity,
+                    crate::subtitle_models::selection::Work::Window,
+                )
+            });
+            accelerated_in_use |= chosen.device != artifacts::RecognizerDevice::Cpu;
+            chosen
+        });
         capabilities.push(profile_capability(
             &selected,
             &spec,
             engine
-                .as_ref()
                 .map(crate::subtitle_models::EngineIdentity::of)
                 .map_err(String::as_str),
-            if profile::uses_vad(&selected) && vad.is_err() {
-                &vad
-            } else {
-                &models[&spec.sha256]
-            },
-            &receipts,
+            model,
+            &proofs.receipts,
             failures.contains(&spec.id),
             worker.boot(),
         )?);
     }
     let (cpu_budget, cpu_used, capacity_available) =
         worker.transcode.speech_capacity_observation().await;
+    let engine = engines.as_ref().map(|engines| match &engines.accelerated {
+        Some(engine) if accelerated_in_use => engine,
+        _ => &engines.cpu,
+    });
     let eligible = worker
         .authority
         .may_execute_job(JobKind::SubtitleTranslationRange)
         .await;
     Ok(vec![
-        json!({"node_id":worker.node_id,"label":worker.server_name,"current":true,"eligible":eligible,"observed_at_ms":now,"expires_at_ms":now+30000,"engine":engine.as_ref().ok().map(|e|json!({"adapter_contract":e.adapter_contract,"binary_sha256":e.binary_sha256,"platform":e.platform})),"capacity":{"cpu_threads_required":2,"cpu_threads_budget":cpu_budget,"cpu_threads_used":cpu_used,"available":capacity_available,"reason":if capacity_available{None}else{Some("waiting_for_playback_capacity")}},"capabilities":capabilities}),
+        json!({"node_id":worker.node_id,"label":worker.server_name,"current":true,"eligible":eligible,"observed_at_ms":now,"expires_at_ms":now+30000,"engine":engine.ok().map(|e|json!({"adapter_contract":e.adapter_contract,"binary_sha256":e.binary_sha256,"platform":e.platform})),"capacity":{"cpu_threads_required":2,"cpu_threads_budget":cpu_budget,"cpu_threads_used":cpu_used,"available":capacity_available,"reason":if capacity_available{None}else{Some("waiting_for_playback_capacity")}},"capabilities":capabilities}),
     ])
 }
 
@@ -955,5 +1057,84 @@ mod duration_tests {
         );
         assert_eq!(probe_duration_ms(&json!({"tags":{"title":"x"}})), None);
         assert_eq!(probe_duration_ms(&json!({"duration":"N/A"})), None);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod accelerator_tests {
+    use super::*;
+
+    #[test]
+    fn a_gpu_failure_retries_on_the_cpu_and_other_errors_do_not() {
+        let runtime = Runtime::new();
+        let task = |reason: &str| StoreError::Task(reason.into());
+        let renamed = |error: StoreError| match error {
+            StoreError::Task(reason) => reason,
+            other => other.to_string(),
+        };
+        assert!(!runtime.accelerator_failed("gpu", "base.en"));
+        use artifacts::RecognizerDevice::{Cpu, Metal};
+        let attempt = |error| runtime.gpu_attempt_error("gpu", "metal", "base.en", "job", error);
+        for other in ["decode_failed", "worker_interrupted", "source_changed"] {
+            assert_eq!(
+                renamed(attempt(recognizer_stage_error(Metal, task(other)))),
+                other
+            );
+        }
+        // The same code from decoding or publication is not the engine's.
+        assert_eq!(renamed(attempt(task("output_invalid"))), "output_invalid");
+        // Nothing the CPU engine returns is renamed.
+        assert_eq!(
+            renamed(recognizer_stage_error(Cpu, task("output_invalid"))),
+            "output_invalid"
+        );
+        assert!(!runtime.accelerator_failed("gpu", "base.en"));
+        for code in [
+            "inference_failed",
+            "inference_timeout",
+            "output_invalid",
+            "output_too_large",
+        ] {
+            runtime.clear_accelerator_failure("gpu", "base.en");
+            assert_eq!(
+                renamed(attempt(recognizer_stage_error(Metal, task(code)))),
+                format!("accelerator_{code}")
+            );
+            assert!(runtime.accelerator_failed("gpu", "base.en"), "{code}");
+        }
+        assert!(!runtime.accelerator_failed("gpu", "small.en"));
+        runtime.clear_accelerator_failure("gpu", "base.en");
+        assert!(!runtime.accelerator_failed("gpu", "base.en"));
+    }
+
+    #[test]
+    fn a_failure_the_cpu_engine_reproduces_was_the_content() {
+        use artifacts::RecognizerDevice::Metal;
+        let runtime = Runtime::new();
+        let task = |reason: &str| StoreError::Task(reason.into());
+        let gpu = |job: &str, code: &str| {
+            let error = recognizer_stage_error(Metal, task(code));
+            drop(runtime.gpu_attempt_error("gpu", "metal", "base.en", job, error));
+        };
+        let failed = || runtime.accelerator_failed("gpu", "base.en");
+        for code in ["output_invalid", "output_too_large"] {
+            gpu("job", code);
+            // Another job's failure, or a different one, proves nothing.
+            runtime.cpu_attempt_error("base.en", "other", &task(code));
+            runtime.cpu_attempt_error("base.en", "job", &task("inference_failed"));
+            assert!(failed(), "{code}");
+            runtime.cpu_attempt_error("base.en", "job", &task(code));
+            assert!(!failed(), "{code}");
+        }
+        // A crash, a backend that would not start and a timeout stay the
+        // accelerator's, whatever the CPU engine then does.
+        for code in ["inference_failed", "inference_timeout"] {
+            gpu("job", code);
+            gpu("job", "output_invalid");
+            runtime.cpu_attempt_error("base.en", "job", &task(code));
+            runtime.cpu_attempt_error("base.en", "job", &task("output_invalid"));
+            assert!(failed(), "{code}");
+            runtime.clear_accelerator_failure("gpu", "base.en");
+        }
     }
 }

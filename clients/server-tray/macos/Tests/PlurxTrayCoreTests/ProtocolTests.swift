@@ -106,6 +106,14 @@ final class ProtocolTests: XCTestCase {
 }
 
 final class CommandTests: XCTestCase {
+    /// The controller follows a server that is slow to start for ten minutes
+    /// after the stop; giving up sooner would report a failed restart that
+    /// then succeeds.
+    func testRestartIsAllowedTheControllersStartingWait() {
+        XCTAssertGreaterThanOrEqual(ControlCommand.restart.timeoutSeconds,
+                                    ControlCommand.stop.timeoutSeconds + 630)
+    }
+
     func testContractArgumentArrays() throws {
         XCTAssertEqual(try ControlCommand.status.arguments(), ["status"])
         XCTAssertEqual(try ControlCommand.start.arguments(), ["start"])

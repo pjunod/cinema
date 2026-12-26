@@ -1965,7 +1965,7 @@ mod tests {
         assert!(!verdict.passed, "the old graph must not earn Metal parity");
         let reason = verdict.rejected.expect("a correctness reason");
         assert!(
-            reason.starts_with("neutral PQ check failed: the whole frame differs"),
+            reason.starts_with("neutral PQ check failed: midtones"),
             "{reason}"
         );
     }
@@ -2012,7 +2012,7 @@ mod tests {
 
     /// Metal claims the CPU chain's Hable, so a few levels' difference that
     /// would be a fine picture from another operator is a broken claim here:
-    /// the former 203-nit reference white fails its whole-frame contract.
+    /// the former 203-nit reference white fails it.
     #[tokio::test]
     async fn neutral_reference_white_mismatch_prevents_metal_qualification() {
         let dir = neutral_workdir();
@@ -2028,7 +2028,7 @@ mod tests {
         .await;
         let why = result.expect_err("the old 203-nit white must not pass");
         assert!(why.starts_with("neutral PQ check failed:"), "{why}");
-        assert!(why.contains("Metal's qualified limit 2"), "{why}");
+        assert!(why.contains("claims the CPU chain's curve"), "{why}");
     }
 
     /// Every tone-map graph takes the neutral check, not only Metal: the
@@ -2193,6 +2193,26 @@ mod tests {
             corrected.max_delta(&reference)
         );
         let neutral = dir.path().join("hdr10-neutral-1179-v1.mkv");
+        let neutral_out = dir.path().join("neutral-measured.mp4");
+        let mut measured = Vec::new();
+        for pipeline in [Pipeline::Cpu, Pipeline::VtToneMapMetal] {
+            measured.push(
+                neutral_clip(
+                    &tools,
+                    &neutral,
+                    &neutral_out,
+                    pipeline,
+                    Encoder::VideoToolbox,
+                )
+                .await
+                .expect("neutral render"),
+            );
+        }
+        eprintln!(
+            "Metal neutral measurement: {}",
+            neutral::judge(Pipeline::VtToneMapMetal, &measured[1], &measured[0])
+                .expect("the corrected graph passes every rule")
+        );
         // Matroska can omit container transfer/primaries even though decoded
         // HEVC frames carry the authored VUI and content-light metadata.
         let proof = tools.ffprobe([

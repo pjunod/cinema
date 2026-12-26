@@ -1850,8 +1850,8 @@ PLURX_SHARING_FIXTURE_IP=100.127.88.2 cargo test --locked -p plurxd --test shari
 
 Sharing sends a container's egress through its own node, so this test cannot
 pass inside one. On Linux, `scripts/sharing-restart-native` runs the test
-binary as an ordinary user with the fixture address in a private network
-namespace. The measured qualification uses it through the
+binary unprivileged on the host, mapped to root in a private user and network
+namespace that holds the fixture address. The measured qualification uses it through the
 `sharing-restart-native.yml` VM workflow: dispatch that workflow on `main` at
 the commit being qualified. The Rust coverage report fails until a successful
 run exists at exactly that commit.
@@ -5384,8 +5384,10 @@ The owner (`transcode/source_direct.rs`) is a `SourceViewerInner` with a
 settlement tail of `run_source_owner` became `finish_source_owner`, used by
 both. It activates and publishes its route like the VOD owner. Its 10 s tick
 renews the lease and retires the session after 300 s with no open body and no
-byte open (the VOD idle bound). Status renews the lease but never counts as
-activity.
+byte open (the VOD idle bound), counted from the later of the last byte open
+and the end of the last byte body. Status renews the lease but never counts as
+activity, and neither does a connection kept open after a body: settlement
+waits for that connection to close, idleness does not.
 
 The fence is the file. `open_source_playback_fence` opens without following
 links, requires a regular file with the scanner's size and mtime, and pins the

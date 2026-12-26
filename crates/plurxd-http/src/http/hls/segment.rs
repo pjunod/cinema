@@ -747,8 +747,7 @@ async fn resolved_vod_segment_response(
 }
 
 /// Serve one VOD segment (or the init) with the immutable-cache headers the
-/// plan's §2.1 URIs deserve. Range and conditional requests are honoured; the
-/// Apple High-tier init rewrite is applied exactly as on the live path.
+/// plan's §2.1 URIs deserve. Range and conditional requests are honoured.
 #[cfg(test)]
 pub(super) async fn vod_segment_response(
     state: &AppState,
@@ -848,14 +847,12 @@ async fn vod_segment_response_before(
                 .await?;
                 return Ok(response);
             }
-            // A transformed initialization response has a distinct validator.
-            // Delay its 416 until after the representation is known.
+            // The buffered init answers its own 416 once it has been read.
             Err(()) => None,
         };
-    // Small objects — the init above all — are answered from memory so the
-    // Apple rewrite can run; segments stream.
+    // The init is small and answered whole from memory; segments stream.
     if buffered_init {
-        let mut init = match ready
+        let init = match ready
             .file
             .read_all_bounded(INIT_INSPECTION_LIMIT_BYTES, publication_deadline)
             .await
@@ -893,22 +890,7 @@ async fn vod_segment_response_before(
                 ready.len
             )));
         }
-        let mut transformed = false;
-        if let Some(file) = state.transcode.vod_file_for_owner(&owner) {
-            if normalize_high_tier_hevc_init(&file, &mut init) {
-                transformed = true;
-                tracing::info!(
-                    target: "plurxd::http::hls",
-                    session = %crate::transcode::session_log_id(session),
-                    "translated the HEVC High-tier initialization record for Apple HLS"
-                );
-            }
-        }
-        let etag = if transformed {
-            format!("\"{}-apple-high-tier-v1\"", ready.etag)
-        } else {
-            artifact_etag
-        };
+        let etag = artifact_etag;
         if etag_matches(headers.if_none_match.as_deref(), &etag) {
             let response = (
                 StatusCode::NOT_MODIFIED,
@@ -1221,7 +1203,6 @@ async fn segment_local_answer(
     request_deadline: Instant,
     split_child: Option<&crate::vodserve::ChildMediaRequest>,
 ) -> Result<Response, ApiError> {
-    const APPLE_INIT_REWRITE_LIMIT_BYTES: u64 = INIT_INSPECTION_LIMIT_BYTES;
     let media_kind = |range| match (
         split_child.map(|child| child.role.as_str()),
         segment_publication_kind(seg, range),
@@ -1452,7 +1433,7 @@ async fn segment_local_answer(
         };
     if split_child.is_none()
         && crate::transcode::is_init_object(seg)
-        && opened.len <= APPLE_INIT_REWRITE_LIMIT_BYTES
+        && opened.len <= INIT_INSPECTION_LIMIT_BYTES
     {
         let publication_deadline = response_publication_deadline_before(request_deadline);
         let mut delivery = opened.delivery;
@@ -1461,7 +1442,7 @@ async fn segment_local_answer(
             tokio::time::Instant::from_std(publication_deadline),
             opened
                 .file
-                .read_all_bounded(APPLE_INIT_REWRITE_LIMIT_BYTES, publication_deadline),
+                .read_all_bounded(INIT_INSPECTION_LIMIT_BYTES, publication_deadline),
         )
         .await
         {
@@ -1514,7 +1495,7 @@ async fn segment_local_answer(
             .await?;
             return Err(ApiError::Internal(error.to_string()));
         }
-        if let Ok((context, file, _)) = session_file(state, session, publication_deadline).await {
+        if let Ok((context, _, _)) = session_file(state, session, publication_deadline).await {
             // The admitted rolling-copy parser performs the same Dolby Vision
             // removal before publishing its journaled init. A finite payload
             // remains in its charged allocation here; legacy local output
@@ -1527,13 +1508,6 @@ async fn segment_local_answer(
                         "removed a Dolby Vision record the playlist does not advertise"
                     );
                 }
-            }
-            if normalize_high_tier_hevc_init(&file, &mut init) {
-                tracing::info!(
-                    target: "plurxd::http::hls",
-                    session = %crate::transcode::session_log_id(session),
-                    "translated the HEVC High-tier initialization record for Apple HLS"
-                );
             }
         }
         let complete_init = init.into_bytes();
@@ -1589,13 +1563,13 @@ async fn segment_local_answer(
         delivery.finish();
         return Ok(bound_admitted_media_body(response));
     }
-    if crate::transcode::is_init_object(seg) && opened.len > APPLE_INIT_REWRITE_LIMIT_BYTES {
+    if crate::transcode::is_init_object(seg) && opened.len > INIT_INSPECTION_LIMIT_BYTES {
         tracing::warn!(
             target: "plurxd::http::hls",
             session = %crate::transcode::session_log_id(session),
             init_bytes = opened.len,
-            limit_bytes = APPLE_INIT_REWRITE_LIMIT_BYTES,
-            "skipped Apple HEVC tier normalization because init.mp4 exceeds the inspection bound"
+            limit_bytes = INIT_INSPECTION_LIMIT_BYTES,
+            "skipped the Dolby Vision record check because init.mp4 exceeds the inspection bound"
         );
     }
     let (status, start, end) = requested_range

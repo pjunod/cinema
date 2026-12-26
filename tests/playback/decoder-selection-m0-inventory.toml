@@ -234,7 +234,7 @@ obligation = "keep startup pacing measurement outside decoder qualification"
 id = "process.media_origin_probe"
 kind = "support_process"
 source = "crates/plurxd-media-core/src/transcode.rs"
-anchor = "pub async fn probe_media_origin("
+anchor = "pub(crate) async fn probe_media_origin("
 obligation = "keep FFprobe timeline evidence distinct from decoded-video health"
 
 [[surfaces]]
@@ -262,14 +262,14 @@ obligation = "bind FFprobe input to the held source descriptor and independent s
 id = "process.dv_disk_unbound_conversion"
 kind = "offline_process"
 source = "crates/plurxd-media-core/src/dv_disk.rs"
-anchor = "async fn run_tool_with_timeout("
+anchor = "let Some(bound) = &run.media else {"
 obligation = "inventory the unbound conversion child without confusing its output with qualified transcode health"
 
 [[surfaces]]
 id = "process.dv_disk_bound_conversion"
 kind = "offline_process"
 source = "crates/plurxd-media-core/src/dv_disk.rs"
-anchor = "#[cfg(unix)]\nasync fn run_tool_with_bound_media("
+anchor = "#[cfg(unix)]\nasync fn run_bound_tool("
 obligation = "retain descriptor-bound conversion identity, timeout, and post-run source verification"
 
 # Renderer constraints that the future candidate validator must consume.

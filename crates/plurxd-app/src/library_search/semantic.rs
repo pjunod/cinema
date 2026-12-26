@@ -603,7 +603,7 @@ mod tests {
         }
     }
 
-    // Shared with the two-backend harness in spikes/tokenizer-backends.
+    // Shared with the two-backend harness in tests/workspaces/tokenizer-backends.
     include!("testdata/tokenizer_programmatic_inputs.rs");
 
     fn corpus() -> Vec<String> {
@@ -632,7 +632,7 @@ mod tests {
     /// an id for any input. As a regression pin, the fixture corpus still
     /// encodes on `onig` to exactly the ids recorded in
     /// `testdata/tokenizer_corpus.ids`. The comparison itself is
-    /// `make tokenizer-backends` (spikes/tokenizer-backends): it builds
+    /// `make tokenizer-backends` (tests/workspaces/tokenizer-backends): it builds
     /// tokenizers alone once per backend, encodes this same corpus with each
     /// build, checks both against the same recorded ids and `cmp`s the two
     /// outputs.

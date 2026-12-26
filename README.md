@@ -63,6 +63,7 @@ dark, or system appearance. Themes run from noirr to a proper green-on-black Ter
 | **Home videos and photos** | Your own folders, capture dates, and a full-screen viewer |
 | **Skip intro and credits** | One press, or automatic if you prefer |
 | **Audio and subtitles** | Pick tracks before you press Play, with forced and SDH flags shown |
+| **[Captions on your device](docs/features/DEVICE-CAPTIONS.md)** | When a title has no track, an iPhone, iPad or Apple TV on version 26, or an Android 14 device with an on-device recognizer, can caption the spoken language itself (not yet tried on hardware) |
 | **Trakt and Plex-compatible apps** | Optional history sync and a bounded Plex-compatible API |
 | **Operations** | Live activity, logs, readiness checks, and Prometheus metrics |
 | **One server application** | Linux, macOS, or Windows x64, with no external database |
@@ -156,10 +157,19 @@ qualification rules. If your checkout has no compiler, use the
 | [crates/plurx-core](crates/plurx-core) | Domain model, storage, scanner, metadata, and playback decisions |
 | [crates/plurxd](crates/plurxd) | HTTP server, playback orchestration, and embedded web UI |
 | [crates/plurx-compat-plex](crates/plurx-compat-plex) | Plex API compatibility and discovery |
-| [clients](clients) | Native Apple and Android applications |
-| [tests](tests) | Operations, browser, playback, and integration contracts |
-| [deploy](deploy) | Container and native deployment recipes |
-| [docs](docs/README.md) | Reference documentation, plans, and qualification records |
+| [clients](clients) | Native Apple, Android, desktop and Linux player applications |
+| [tests](tests) | Operations, browser, playback, and integration contracts; [tests/workspaces](tests/workspaces/README.md) holds the separate Cargo workspaces run as checks |
+| [deploy](deploy) | Container and native deployment recipes, and the example `plurx.example.toml` |
+| [docker](docker) | The secondary images (media runtime, Raspberry Pi, Rust gate, store shards); the main `Dockerfile` stays at the root |
+| [docs](docs/README.md) | Reference documentation, plans, and qualification records; [docs/status](docs/status/README.md) is what each effort is doing now |
+| [validation](validation) | The CI and landing tooling: change scope, the functionality-point catalog, receipts, qualification and `scripts/land` support ([VALIDATION.md](docs/VALIDATION.md)) |
+| [formal](formal/README.md) | TLA+ models of the job-queue and worker protocols, pinned to the Rust they abstract |
+| [scripts](scripts) | Command-line entry points (`scripts/land`, `scripts/paperwork`, `scripts/ripwire`, …) |
+| [tools](tools) | Dolby Vision processing and quality helpers, and web type checking |
+| [vendor](vendor) | Patched third-party crates, each with its `PLURX-PATCH.md` |
+| [fuzz](fuzz) | cargo-fuzz targets for the parsers |
+| [benchmarks](benchmarks) | Benchmark schemas and recorded evidence |
+| [licenses](licenses) | License texts that [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) cites |
 
 </details>
 

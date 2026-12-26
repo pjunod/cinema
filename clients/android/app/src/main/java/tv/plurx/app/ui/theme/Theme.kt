@@ -32,6 +32,12 @@ data class ViewerColors(
     val warning: Color,
     val bad: Color,
     /**
+     * Informational status: Direct Stream, Transcode and changed values. Every
+     * palette names its own blue; the accent can be red or amber and would
+     * read as a fault.
+     */
+    val info: Color,
+    /**
      * The accent as a fill (Material `primary`) and the ink drawn on it.
      * [accent] stays the accent used as text, an outline or a progress mark.
      * Every palette but Marquee keeps one accent for both, with white ink,
@@ -40,9 +46,25 @@ data class ViewerColors(
      */
     val accentFill: Color = accent,
     val onAccent: Color = Color.White,
-    /** Informational status (Marquee's Direct Stream badge); older palettes never show it. */
-    val info: Color = accent,
-)
+) {
+    /**
+     * Marquee holds every text pair at 4.5:1 (contract §2). Shared screens ask
+     * this before fading text or washing a badge in its own colour, so the
+     * stronger treatment never reaches another palette.
+     */
+    val isMarquee: Boolean get() = this == MarqueeDark || this == MarqueeLight
+
+    /**
+     * Material writes text and outlined buttons in `primary` as well as filling
+     * with it. Marquee's light gold is too pale to be text, so there it is the
+     * accent-text colour; TvButton asks for the gold fill by name.
+     */
+    val materialPrimary: Color get() = if (this == MarqueeLight) accent else accentFill
+    val onMaterialPrimary: Color get() = if (this == MarqueeLight) Color.White else onAccent
+
+    /** Ink on a solid [accentFill] badge or button: white, except on Marquee's gold. */
+    val accentBadgeInk: Color get() = if (isMarquee) onAccent else Color.White
+}
 
 private val ClassicDark = ViewerColors(
     background = Color(0xFF0E0F13), surface = Color(0xFF171922),
@@ -50,6 +72,7 @@ private val ClassicDark = ViewerColors(
     text = Color(0xFFE8EAF0), muted = Color(0xFF9AA2B4),
     accent = Color(0xFF6EA8FE), accentSecondary = Color(0xFF8B7CF6),
     good = Color(0xFF4ADE80), warning = Color(0xFFFBBF24), bad = Color(0xFFF87171),
+    info = Color(0xFF6EA8FE),
 )
 
 private val ClassicLight = ViewerColors(
@@ -58,6 +81,7 @@ private val ClassicLight = ViewerColors(
     text = Color(0xFF1A1D24), muted = Color(0xFF5B6472),
     accent = Color(0xFF2F6FE0), accentSecondary = Color(0xFF6D5BD0),
     good = Color(0xFF1A9D5A), warning = Color(0xFFB45309), bad = Color(0xFFD64550),
+    info = Color(0xFF2F6FE0),
 )
 
 private val TerminalDark = ViewerColors(
@@ -66,6 +90,7 @@ private val TerminalDark = ViewerColors(
     text = Color(0xFFC9E8C0), muted = Color(0xFF7A9670),
     accent = Color(0xFF3FE170), accentSecondary = Color(0xFF2AA858),
     good = Color(0xFF3FE170), warning = Color(0xFFD9C25A), bad = Color(0xFFFF7066),
+    info = Color(0xFF6CA8F0),
 )
 
 private val TerminalLight = ViewerColors(
@@ -74,6 +99,7 @@ private val TerminalLight = ViewerColors(
     text = Color(0xFF073642), muted = Color(0xFF657B83),
     accent = Color(0xFF6E7F00), accentSecondary = Color(0xFF268BD2),
     good = Color(0xFF859900), warning = Color(0xFFB58900), bad = Color(0xFFDC322F),
+    info = Color(0xFF1D5FBF),
 )
 
 private val NoirrDark = ViewerColors(
@@ -82,6 +108,7 @@ private val NoirrDark = ViewerColors(
     text = Color(0xFFEDEDEF), muted = Color(0xFF9A9AA3),
     accent = Color(0xFFE5484D), accentSecondary = Color(0xFF8E1C22),
     good = Color(0xFF5FB582), warning = Color(0xFFD9A05B), bad = Color(0xFFFF7A66),
+    info = Color(0xFF6CA8F0),
 )
 
 private val NoirrLight = ViewerColors(
@@ -90,6 +117,7 @@ private val NoirrLight = ViewerColors(
     text = Color(0xFF1A1A1E), muted = Color(0xFF5D5C63),
     accent = Color(0xFFC2343A), accentSecondary = Color(0xFF8E1C22),
     good = Color(0xFF35855C), warning = Color(0xFFA3742B), bad = Color(0xFFC96442),
+    info = Color(0xFF1D5FBF),
 )
 
 private val MeridianDark = ViewerColors(
@@ -98,6 +126,7 @@ private val MeridianDark = ViewerColors(
     text = Color(0xFFF5F5F6), muted = Color(0xFFAAAAB2),
     accent = Color(0xFFE5A00D), accentSecondary = Color(0xFFE5A00D),
     good = Color(0xFF52B788), warning = Color(0xFFF2C14E), bad = Color(0xFFEE7168),
+    info = Color(0xFF6CA8F0),
     onAccent = Color(0xFF171205),
 )
 private val MeridianLight = ViewerColors(
@@ -106,6 +135,7 @@ private val MeridianLight = ViewerColors(
     text = Color(0xFF202024), muted = Color(0xFF606068),
     accent = Color(0xFF805600), accentSecondary = Color(0xFF805600),
     good = Color(0xFF246B49), warning = Color(0xFF805600), bad = Color(0xFFBD332D),
+    info = Color(0xFF1D5FBF),
 )
 
 /*
@@ -199,7 +229,7 @@ fun PlurxTheme(
     val colors = viewerColors(theme, dark)
     val scheme = if (dark) {
         darkColorScheme(
-            primary = colors.accentFill, onPrimary = colors.onAccent,
+            primary = colors.materialPrimary, onPrimary = colors.onMaterialPrimary,
             secondary = colors.accentSecondary, secondaryContainer = colors.text, onSecondaryContainer = colors.background, background = colors.background,
             onBackground = colors.text, surface = colors.surface, onSurface = colors.text,
             surfaceVariant = colors.surfaceHigh, onSurfaceVariant = colors.muted,
@@ -207,7 +237,7 @@ fun PlurxTheme(
         )
     } else {
         lightColorScheme(
-            primary = colors.accentFill, onPrimary = colors.onAccent,
+            primary = colors.materialPrimary, onPrimary = colors.onMaterialPrimary,
             secondary = colors.accentSecondary, secondaryContainer = colors.text, onSecondaryContainer = colors.background, background = colors.background,
             onBackground = colors.text, surface = colors.surface, onSurface = colors.text,
             surfaceVariant = colors.surfaceHigh, onSurfaceVariant = colors.muted,

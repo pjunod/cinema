@@ -6,7 +6,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** The library's controls are one pinned toolbar row, and a TV lands on the first poster. */
+/** The library's controls are one toolbar row outside the titles, and a TV lands on the first poster. */
 class LibraryToolbarTest {
     private val screen: String = listOf(
         File("app/src/main/java/tv/plurx/app/ui/LibraryScreen.kt"),
@@ -32,11 +32,10 @@ class LibraryToolbarTest {
     }
 
     @Test fun televisionArrivalMovesFromBackToTheFirstPosterOnce() {
-        assertTrue(libraryArrivalFocusOnPoster(television = true, rows = false, arrivalDone = false, backFocused = true, hasTitles = true))
-        assertFalse(libraryArrivalFocusOnPoster(television = true, rows = false, arrivalDone = true, backFocused = true, hasTitles = true))
-        assertFalse(libraryArrivalFocusOnPoster(television = true, rows = false, arrivalDone = false, backFocused = false, hasTitles = true))
-        assertFalse(libraryArrivalFocusOnPoster(television = true, rows = false, arrivalDone = false, backFocused = true, hasTitles = false))
-        assertFalse(libraryArrivalFocusOnPoster(television = true, rows = true, arrivalDone = false, backFocused = true, hasTitles = true))
-        assertFalse(libraryArrivalFocusOnPoster(television = false, rows = false, arrivalDone = false, backFocused = true, hasTitles = true))
+        assertTrue(libraryArrivalFocusOnPoster(television = true, arrivalDone = false, backFocused = true, hasTitles = true))
+        assertFalse(libraryArrivalFocusOnPoster(television = true, arrivalDone = true, backFocused = true, hasTitles = true))
+        assertFalse(libraryArrivalFocusOnPoster(television = true, arrivalDone = false, backFocused = false, hasTitles = true))
+        assertFalse(libraryArrivalFocusOnPoster(television = true, arrivalDone = false, backFocused = true, hasTitles = false))
+        assertFalse(libraryArrivalFocusOnPoster(television = false, arrivalDone = false, backFocused = true, hasTitles = true))
     }
 }

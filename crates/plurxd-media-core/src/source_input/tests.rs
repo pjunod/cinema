@@ -207,7 +207,7 @@ async fn input_with_observer(
         cache_hits: AtomicU64::new(0),
         read_failed: std::sync::atomic::AtomicBool::new(false),
         physical_read_failed: std::sync::atomic::AtomicBool::new(false),
-        read_ceiling_exhausted: std::sync::atomic::AtomicBool::new(false),
+        read_ceiling_exhausted: Arc::default(),
         cached_bytes: std::sync::atomic::AtomicUsize::new(0),
         read_gate,
     });
@@ -320,7 +320,7 @@ async fn companion_read_window_tracks_selected_purpose_at_physical_read() {
         cache_hits: AtomicU64::new(0),
         read_failed: std::sync::atomic::AtomicBool::new(false),
         physical_read_failed: std::sync::atomic::AtomicBool::new(false),
-        read_ceiling_exhausted: std::sync::atomic::AtomicBool::new(false),
+        read_ceiling_exhausted: Arc::default(),
         cached_bytes: std::sync::atomic::AtomicUsize::new(0),
         read_gate: Some(Arc::clone(&gate)),
     });
@@ -816,7 +816,7 @@ async fn processed_input_close_waits_for_actual_registered_child_reap() {
 async fn census_input_ceiling_is_immutable_and_cannot_borrow_a_later_inputs_budget() {
     let bytes = vec![7u8; 1024 * 1024];
     let (census, _file, _budget) = input(&bytes, SOURCE_WINDOW_MAX, None).await;
-    census
+    let ceiling = census
         .seal_read_ceiling(SOURCE_HTTP_CHUNK as u64)
         .expect("seal operation");
     assert!(
@@ -829,6 +829,7 @@ async fn census_input_ceiling_is_immutable_and_cannot_borrow_a_later_inputs_budg
     assert_eq!(first.len(), SOURCE_HTTP_CHUNK);
     assert_eq!(census.observation().source_bytes, SOURCE_HTTP_CHUNK as u64);
     assert!(!census.source_read_ceiling_exhausted());
+    assert!(!ceiling.refused_read());
     assert!(
         read_source(&census.state, SOURCE_HTTP_CHUNK as u64, bytes.len() as u64)
             .await
@@ -837,6 +838,7 @@ async fn census_input_ceiling_is_immutable_and_cannot_borrow_a_later_inputs_budg
     // The census tells a spent ceiling (the same reads spend it again) from
     // a read the moment stopped.
     assert!(census.source_read_ceiling_exhausted());
+    assert!(ceiling.refused_read());
     assert!(!census.source_physical_read_failed());
     let (primary, _primary_file, _primary_budget) = input(&bytes, SOURCE_WINDOW_MAX, None).await;
     assert_ne!(primary.url(), census.url());
@@ -856,6 +858,83 @@ async fn census_input_ceiling_is_immutable_and_cannot_borrow_a_later_inputs_budg
     assert!(!primary.source_read_ceiling_exhausted());
     census.close_and_wait().await.expect("join census input");
     primary.close_and_wait().await.expect("join primary input");
+}
+
+/// Without this a loopback socket grows its send buffer to megabytes, which
+/// small windows alone then fill (1 of 150 heads still failed).
+#[tokio::test]
+async fn bounded_read_ahead_bounds_the_send_buffer_of_later_connections() {
+    fn send_buffer(socket: &TcpStream) -> usize {
+        socket2::SockRef::from(socket)
+            .send_buffer_size()
+            .expect("send buffer size")
+    }
+
+    let mut listener = BoundedSourceListener::bind(2).expect("Source listener");
+    let address = listener.local_addr().expect("Source address");
+    let _first = TcpStream::connect(address).await.expect("first peer");
+    let (unbounded, _) = listener.accept().await;
+    listener.bounded_read_ahead.store(true, Ordering::SeqCst);
+    let _second = TcpStream::connect(address).await.expect("second peer");
+    let (bounded, _) = listener.accept().await;
+
+    // Linux reports twice what was asked, for its own bookkeeping.
+    assert!(send_buffer(&bounded.socket) <= 2 * SOURCE_BOUNDED_SEND_BUFFER);
+    assert_ne!(send_buffer(&bounded.socket), send_buffer(&unbounded.socket));
+}
+
+/// Shared-library file 2606 (2026-12-22): ffmpeg reads the front of an MP4,
+/// then seeks. What the socket had taken past that point was charged too, and
+/// at random spent the head census's ceiling before the first packet.
+#[tokio::test]
+async fn bounded_read_ahead_charges_little_that_a_stalled_child_never_reads() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let bytes = vec![7u8; 24 * 1024 * 1024];
+    let (census, _file, _budget) = input(&bytes, SOURCE_WINDOW_MAX, None).await;
+    let ceiling = census
+        .seal_read_ceiling(16 * 1024 * 1024)
+        .expect("seal operation");
+    census.bound_read_ahead();
+    let url = reqwest::Url::parse(census.url()).expect("Source URL");
+    // The child's own receive buffer is the kernel's to size, so hold it
+    // still: this measures the server's half.
+    let socket = TcpSocket::new_v4().expect("child socket");
+    socket
+        .set_recv_buffer_size(256 * 1024)
+        .expect("child receive buffer");
+    let address = url.authority().parse().expect("Source address");
+    let mut child = socket.connect(address).await.expect("child connection");
+    child
+        .write_all(
+            format!(
+                "GET {} HTTP/1.1\r\nHost: {}\r\n\r\n",
+                url.path(),
+                url.authority()
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("child request");
+    let mut head = vec![0u8; 64 * 1024];
+    child.read_exact(&mut head).await.expect("first bytes");
+
+    let mut charged = 0;
+    let mut quiet = 0;
+    while quiet < 10 {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let now = census.observation().source_bytes;
+        quiet = if now == charged { quiet + 1 } else { 0 };
+        charged = now;
+    }
+    assert!(charged >= SOURCE_HTTP_CHUNK as u64);
+    assert!(
+        charged <= 2 * 1024 * 1024,
+        "{charged} bytes charged for a child that read 64 KiB"
+    );
+    assert!(!ceiling.refused_read());
+    drop(child);
+    census.close_and_wait().await.expect("join census input");
 }
 
 #[tokio::test]

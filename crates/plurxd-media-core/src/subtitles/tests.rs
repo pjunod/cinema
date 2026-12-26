@@ -1240,6 +1240,36 @@ async fn a_cue_indexed_track_is_extracted_without_demuxing_the_source() {
     );
 }
 
+/// The subset is staged in the sidecar's own cache directory. It used the
+/// system temporary directory, which the shipped unit makes read-only, so
+/// every indexed track fell back to demuxing the whole source there.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_cue_indexed_track_needs_no_system_temp_directory() {
+    if !ffmpeg_and_ffprobe_present().await {
+        eprintln!("skipping: ffmpeg/ffprobe not installed");
+        return;
+    }
+    let Some(root) = crate::without_system_temp(
+        "subtitles::tests::a_cue_indexed_track_needs_no_system_temp_directory",
+    ) else {
+        return;
+    };
+    let indexed = cue_indexed_file(&root, 9_103, Default::default());
+    let whole = root.join("whole.vtt");
+    extract_vtt(&whole, &indexed, 0, TEST_WORK)
+        .await
+        .expect("cue-indexed extraction");
+    let window = root.join("window.vtt");
+    extract_vtt_window(&window, &indexed, 0, 0, 60)
+        .await
+        .expect("cue-indexed window");
+    assert_eq!(
+        vtt_routes_for_test(indexed.id),
+        ["cue-index", "cue-index-window"]
+    );
+}
+
 /// A window costs the reads for its own cues wherever it sits in the file;
 /// the demuxed window read the container up to the span's end.
 #[tokio::test]
@@ -1562,7 +1592,15 @@ async fn waiters_share_one_thread_that_outlives_them_until_the_step_ends() {
         admissions.software_in_use() == 0
     })
     .await;
-    assert!(valid_sidecar(&cached, MAX_SIDECAR_BYTES).await);
+    // The thread comes back when the child step ends; the detached flight
+    // validates and renames the sidecar into place after that.
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !valid_sidecar(&cached, MAX_SIDECAR_BYTES).await {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the detached flight publishes its sidecar");
     assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 

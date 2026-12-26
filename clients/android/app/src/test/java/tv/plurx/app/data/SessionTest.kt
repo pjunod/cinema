@@ -37,8 +37,8 @@ class SessionTest {
 
     /**
      * A candidate becomes a request authority the moment it is used, and this
-     * app's media data source attaches the account bearer to every request on
-     * every host. Anything that is not plainly one of this cluster's origins
+     * app's media data source attaches the account bearer to a node once it has
+     * answered as this cluster. Anything that is not plainly one of this cluster's origins
      * has to be refused here, before it can be concatenated with a path.
      */
     @Test
@@ -89,7 +89,7 @@ class SessionTest {
 
     /**
      * An `https` household must not be moved onto an `http` sibling: the
-     * bearer travels with every media request, so a downgraded candidate puts
+     * bearer travels with media requests to the cluster's nodes, so a downgraded candidate puts
      * the account credential on the wire in cleartext.
      */
     @Test

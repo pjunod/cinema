@@ -391,24 +391,23 @@ struct ThumbnailRequest<'a> {
     expected: Option<&'a [String]>,
 }
 
-async fn generate_thumb_with(
-    store: Option<&PublicationStore<'_>>,
-    ffmpeg: &OsStr,
-    request: ThumbnailRequest<'_>,
-) -> Option<String> {
-    let ThumbnailRequest {
-        artwork_dir,
-        item_id,
-        media,
-        kind,
-        duration_ms,
-        expected,
-    } = request;
+/// One frame needs one thread: more decoded no faster and took two to four
+/// times the memory, and the scan claims a single thread (`plurxd-admission`,
+/// `LIBRARY_SCAN_THREADS`). `-threads` goes before `-i`, for the decoder.
+fn thumb_args(media: &Path, kind: ItemKind, duration_ms: Option<i64>) -> Vec<std::ffi::OsString> {
     use std::ffi::OsString;
-    let mut args: Vec<OsString> = ["-nostdin", "-v", "error"]
-        .into_iter()
-        .map(OsString::from)
-        .collect();
+    let mut args: Vec<OsString> = [
+        "-nostdin",
+        "-v",
+        "error",
+        "-filter_threads",
+        "1",
+        "-threads",
+        "1",
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect();
     if kind == ItemKind::Video {
         args.extend([
             OsString::from("-ss"),
@@ -431,6 +430,23 @@ async fn generate_thumb_with(
         .into_iter()
         .map(OsString::from),
     );
+    args
+}
+
+async fn generate_thumb_with(
+    store: Option<&PublicationStore<'_>>,
+    ffmpeg: &OsStr,
+    request: ThumbnailRequest<'_>,
+) -> Option<String> {
+    let ThumbnailRequest {
+        artwork_dir,
+        item_id,
+        media,
+        kind,
+        duration_ms,
+        expected,
+    } = request;
+    let args = thumb_args(media, kind, duration_ms);
     let output = match crate::process::bounded::output(
         ffmpeg,
         &args,
@@ -788,6 +804,20 @@ mod tests {
         // Unknown duration → 5 s.
         assert!((seek_seconds(None) - 5.0).abs() < f64::EPSILON);
         assert!((seek_seconds(Some(0)) - 5.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn a_thumbnail_decodes_and_scales_on_the_one_thread_its_scan_claims() {
+        for kind in [ItemKind::Video, ItemKind::Photo] {
+            let args = thumb_args(Path::new("in"), kind, None);
+            let input = args.iter().position(|arg| arg == "-i").expect("an input");
+            for bound in ["-threads", "-filter_threads"] {
+                assert!(
+                    args[..input].windows(2).any(|pair| pair == [bound, "1"]),
+                    "{bound} is missing before the input: {args:?}"
+                );
+            }
+        }
     }
 
     #[cfg(unix)]

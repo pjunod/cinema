@@ -426,7 +426,7 @@ sweep is not running; nothing else can hold capacity that long.
 | `tests/operations/test_source_dispatch_turns.py` | Seed leases; add the node cap |
 | `plurxd/src/http/tests.rs` settings round-trip; `tests/web/settings-sections.test.js:1091,2674`; `tests/web/activity-node-names.test.js` | New field, panel and grouping |
 | `http/applied_settings_inventory.rs` | Expect no change (the read is in SQL, the DTO read is already pinned); if a count moves, classify it |
-| `verification/{durable-jobs,operation-progress}/mapping.json`, `validation/points.toml`, `docs/server/README.md` | Repoint custody entries; add this doc to the index |
+| `formal/{durable-jobs,operation-progress}/mapping.json`, `validation/points.toml`, `docs/server/README.md` | Repoint custody entries; add this doc to the index |
 
 ## 8. New tests — each fails on the old code
 

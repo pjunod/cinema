@@ -1,0 +1,1 @@
+- **2026-12-24 · Android Libraries tab as cards:** Claude session (effort E-C36BC11BB8), in review on `claude/libraries-tab-redesign`. Each library is a card with size, new-this-week and artwork; television adds a Latest shelf. Layout-tested, not yet on a device. Next: lane, land.

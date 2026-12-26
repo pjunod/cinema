@@ -145,8 +145,9 @@ pub enum TranslationQuery {
         after: Option<String>,
     },
     /// Worker-only: the unpromoted provisional assets this node and boot
-    /// still hold a current-epoch binding for, which it may promote. Viewer-
-    /// demanded assets come first.
+    /// still hold a current-epoch binding for, which it may promote, and its
+    /// unconfirmed bindings of digest-holding assets, which it re-proves.
+    /// Viewer-demanded assets come first.
     Promotable {
         node_id: String,
         boot_id: String,
@@ -218,9 +219,16 @@ fn digest(value: &str) -> bool {
 fn bad() -> StoreError {
     StoreError::Task("invalid translation read".into())
 }
-/// [`TranslationQuery::Promotable`]: the unpromoted provisional assets this
-/// node and boot bind in the current epoch that a promotion would accept now
-/// (the same guards as the promotion's own statement), demanded first.
+/// [`TranslationQuery::Promotable`]: what this node and boot's background
+/// hash lane still has to prove, demanded first.
+///
+/// - The unpromoted provisional assets it binds in the current epoch that a
+///   promotion would accept now (the same guards as the promotion's own
+///   statement); `expected_sha256` is null.
+/// - Its unconfirmed bindings of the operation's digest-holding asset: the
+///   current epoch's, and a 'published' one of any epoch, whose unproved
+///   cores keep the asset out of every durable product. `expected_sha256` is
+///   the digest the asset records, which the re-proof must reproduce.
 ///
 /// The plan drives from this node and boot's bindings: `CROSS JOIN` keeps
 /// SQLite's join order, so it scans only `subtitle_translation_source_bindings`
@@ -232,18 +240,23 @@ fn bad() -> StoreError {
 pub fn promotable_sql() -> String {
     let demanded = r#"EXISTS(SELECT 1 FROM subtitle_translation_demands d WHERE d.operation_id=op.id
  AND d.operation_epoch=op.operation_epoch AND d.released=0 AND d.expires_at_ms>json_extract($1,'$.now_ms'))"#;
+    let recorded = content_sha256!("a");
     format!(
-        r#"SELECT json_object('asset_id',a.id,'operation_id',op.id,'operation_epoch',op.operation_epoch,'file_id',a.file_id,'source',json(a.source_json),'source_sha256',a.source_sha256,'local_identity',b.local_identity,'demanded',json(CASE WHEN {demanded} THEN 'true' ELSE 'false' END)) AS result_json
+        r#"SELECT json_object('asset_id',a.id,'operation_id',op.id,'operation_epoch',op.operation_epoch,'file_id',a.file_id,'source',json(a.source_json),'source_sha256',a.source_sha256,'local_identity',b.local_identity,'expected_sha256',CASE WHEN b.unconfirmed IS NULL THEN NULL ELSE {recorded} END,'demanded',json(CASE WHEN {demanded} THEN 'true' ELSE 'false' END)) AS result_json
  FROM subtitle_translation_source_bindings b
- CROSS JOIN subtitle_translation_operations op ON op.id=b.operation_id AND op.operation_epoch=b.operation_epoch
+ CROSS JOIN subtitle_translation_operations op ON op.id=b.operation_id
  CROSS JOIN subtitle_translation_assets a ON a.id=op.asset_id AND a.operation_id=op.id AND a.source_sha256=b.source_sha256
  CROSS JOIN files f ON f.id=a.file_id
- WHERE b.node_id=json_extract($1,'$.node_id') AND b.boot_id=json_extract($1,'$.boot_id') AND b.source_proof_kind='local'
- AND a.source_proof_kind='local' AND a.promoted_sha256 IS NULL AND a.retired_at_ms IS NULL
+ WHERE b.node_id=json_extract($1,'$.node_id') AND b.boot_id=json_extract($1,'$.boot_id')
+ AND ((b.unconfirmed IS NULL AND op.operation_epoch=b.operation_epoch AND b.source_proof_kind='local'
+   AND a.source_proof_kind='local' AND a.promoted_sha256 IS NULL)
+  OR (b.unconfirmed IS NOT NULL AND b.source_proof_kind=a.source_proof_kind AND {recorded} IS NOT NULL
+   AND (op.operation_epoch=b.operation_epoch OR b.unconfirmed='published')))
+ AND a.retired_at_ms IS NULL
  AND op.stopped=0 AND op.state NOT IN ('failed','stopped') AND op.view_revision<9223372036854775807
  AND f.size=json_extract(a.source_json,'$.source_size') AND f.mtime=json_extract(a.source_json,'$.source_mtime') AND f.probe_json IS NOT NULL
  AND NOT EXISTS(SELECT 1 FROM settings WHERE key='internal.cluster_job_owner_removed.'||json_extract($1,'$.node_id'))
- ORDER BY {demanded} DESC,a.id LIMIT 128"#
+ ORDER BY {demanded} DESC,a.id,op.operation_epoch=b.operation_epoch DESC LIMIT 128"#
     )
 }
 pub(super) async fn read<T: QueueSql>(
@@ -318,7 +331,7 @@ pub(super) async fn read<T: QueueSql>(
             body["asset_id"] = asset_id.into();
             body["node_id"] = node_id.into();
             format!(
-                r#"SELECT json_object('operation_id',op.id,'operation_epoch',op.operation_epoch,'source',json(a.source_json),'source_sha256',a.source_sha256,'source_proof_kind',b.source_proof_kind,'promoted_sha256',a.promoted_sha256,'local_identity',b.local_identity,'boot_id',b.boot_id,'verified_at_ms',b.verified_at_ms,'preparation_job_id',op.preparation_job_id,'preparation_ready',json(CASE WHEN EXISTS(SELECT 1 FROM background_jobs p JOIN background_job_attempts attempt ON attempt.job_id=p.id AND attempt.fence=p.fence WHERE p.id=op.preparation_job_id AND p.state='succeeded' AND p.result_ref=a.id AND attempt.owner_node_id=b.node_id AND attempt.owner_boot_id=b.boot_id) THEN 'true' ELSE 'false' END)) AS result_json FROM subtitle_translation_assets a JOIN subtitle_translation_operations op ON op.id=a.operation_id JOIN subtitle_translation_source_bindings b ON b.operation_id=op.id AND b.operation_epoch=op.operation_epoch AND b.source_sha256=a.source_sha256 AND b.source_proof_kind=a.source_proof_kind WHERE {LIVE_ASSET} AND b.node_id=json_extract($1,'$.node_id')"#
+                r#"SELECT json_object('operation_id',op.id,'operation_epoch',op.operation_epoch,'source',json(a.source_json),'source_sha256',a.source_sha256,'source_proof_kind',b.source_proof_kind,'promoted_sha256',a.promoted_sha256,'local_identity',b.local_identity,'boot_id',b.boot_id,'unconfirmed',b.unconfirmed,'verified_at_ms',b.verified_at_ms,'preparation_job_id',op.preparation_job_id,'preparation_ready',json(CASE WHEN EXISTS(SELECT 1 FROM background_jobs p JOIN background_job_attempts attempt ON attempt.job_id=p.id AND attempt.fence=p.fence WHERE p.id=op.preparation_job_id AND p.state='succeeded' AND p.result_ref=a.id AND attempt.owner_node_id=b.node_id AND attempt.owner_boot_id=b.boot_id) THEN 'true' ELSE 'false' END)) AS result_json FROM subtitle_translation_assets a JOIN subtitle_translation_operations op ON op.id=a.operation_id JOIN subtitle_translation_source_bindings b ON b.operation_id=op.id AND b.operation_epoch=op.operation_epoch AND b.source_sha256=a.source_sha256 AND b.source_proof_kind=a.source_proof_kind WHERE {LIVE_ASSET} AND b.node_id=json_extract($1,'$.node_id')"#
             )
         }
         TranslationQuery::Segments {

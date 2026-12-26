@@ -2903,6 +2903,28 @@ test("VOD readiness requires exact indexed files together and reads each item on
   ]})), /4=missing.*8=missing/);
 });
 
+test("VOD readiness asks for each copied audio stream until its start is VOD", async () => {
+  const calls = [];
+  let refusals = 2;
+  const request = async (route, { method, body }) => {
+    calls.push(method === "POST" ? `${route} audio=${body.audio}` : `${method} ${route}`);
+    if (method === "DELETE") return null;
+    assert.equal(body.copy, true);
+    return { session_id: `s${calls.length}`, vod: body.audio !== 0 || refusals-- <= 0 };
+  };
+  const wait = async (check) => { while (!await check()); };
+  await lab.requireCopiedAudio([
+    { id: 7, audio_streams: [{ index: 0, codec: "aac" }, { index: 1, codec: "dts" }, { index: 2, codec: "ac3" }] },
+    { id: 8 },
+  ], request, wait);
+  assert.deepEqual(calls, [
+    "/files/7/hls/sessions audio=0", "DELETE /hls/s1",
+    "/files/7/hls/sessions audio=0", "DELETE /hls/s3",
+    "/files/7/hls/sessions audio=0", "DELETE /hls/s5",
+    "/files/7/hls/sessions audio=2", "DELETE /hls/s7",
+  ]);
+});
+
 test("actual Auto pressure uses the profile's own links, never rates derived from the costs", () => {
   const qualification = require("../../scripts/continuous-quality-qualification");
   const catalog = [{route: "encode", height: 720, peak_bps: 6128000},

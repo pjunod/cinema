@@ -176,6 +176,54 @@ async fn this_boot_bound(
     }))
 }
 
+/// Whether this boot's binding of the preparation's current epoch is a
+/// confirmed one for the held object `held` under `key`: the store keeps an
+/// unconfirmed bind onto that binding confirmed.
+async fn confirmed_here(
+    worker: &super::LocalWorker<'_>,
+    source: &JobPayload,
+    key: &str,
+    held: &runtime::VerifiedSource,
+) -> Result<bool, StoreError> {
+    let JobPayload::SubtitleTranslationPrepare {
+        operation_id,
+        operation_epoch,
+        ..
+    } = source
+    else {
+        return Ok(false);
+    };
+    let op = read(
+        worker.store.as_ref(),
+        TranslationQuery::Operation {
+            operation_id: operation_id.clone(),
+        },
+    )
+    .await?;
+    let Some(asset) = op.first().and_then(|op| op["asset_id"].as_str()) else {
+        return Ok(false);
+    };
+    let identity = artifacts::identity_key(held.identity());
+    let boot = worker.boot();
+    Ok(read(
+        worker.store.as_ref(),
+        TranslationQuery::SourceBinding {
+            asset_id: asset.into(),
+            node_id: boot.node_id.to_owned(),
+        },
+    )
+    .await?
+    .iter()
+    .any(|b| {
+        b["operation_id"] == operation_id.as_str()
+            && number(&b["operation_epoch"]) == Some(*operation_epoch)
+            && b["boot_id"] == boot.boot_id
+            && b["source_sha256"] == key
+            && b["local_identity"] == identity.as_str()
+            && b["unconfirmed"].is_null()
+    }))
+}
+
 /// Whether this node's current boot holds the source binding the store
 /// requires before it accepts this operation's published cues.
 async fn bound_this_boot(
@@ -654,22 +702,32 @@ pub(super) enum PrepareProof {
     /// The operation's provisional asset, which an earlier boot promoted:
     /// its revision key, joined with the complete digest this boot hashed.
     Promoted { key: String },
+    /// The operation's asset already records a complete digest that this
+    /// boot has not hashed: this boot's attestation binds unconfirmed under
+    /// the asset's own `key` and `kind`, and the background re-proof of
+    /// `digest` confirms the binding or retires the asset.
+    Unconfirmed {
+        key: String,
+        kind: SourceProofKind,
+        digest: String,
+    },
     /// The operation's provisional asset was attested for another object of
     /// this node and has been discarded; its operation re-proves in a new epoch.
     Discarded,
 }
 
-/// Prove the preparation's source. A new operation, or one on an unpromoted
-/// provisional asset, binds a node-local attestation in milliseconds. An
-/// operation whose asset already holds a complete digest keeps proving that
-/// digest with a full hash before it binds.
+/// Prove the preparation's source without reading its content. A new
+/// operation, or one on an unpromoted provisional asset, binds a node-local
+/// attestation in milliseconds. An operation whose asset already holds a
+/// complete digest binds the same attestation unconfirmed, unless this boot
+/// already hashed the held object; the digest is re-proved in the background
+/// on the node's promotion hash lane, which holds no heavy permit.
 pub(super) async fn prepare_source(
     worker: &super::LocalWorker<'_>,
     file: &plurx_core::domain::MediaFile,
     revision: &SourceRevision,
     operation_id: &str,
     fence: &JobFence,
-    admission: &crate::fragment_admission::FragmentAdmission,
     cancel: &CancellationToken,
 ) -> Result<(Arc<runtime::VerifiedSource>, PrepareProof), StoreError> {
     let store = worker.store.as_ref();
@@ -687,25 +745,20 @@ pub(super) async fn prepare_source(
         serde_json::from_value::<SourceProofKind>(op["source_proof_kind"].clone()).ok()
     });
     let key = op["content_revision"].as_str();
-    let promoted = op["content_sha256"].as_str().is_some();
-    let needs_content = match kind {
-        Some(SourceProofKind::Sha256) => true,
-        Some(SourceProofKind::Local) => promoted,
-        None => false,
-    };
+    // The complete digest the operation's asset records: its key for a
+    // full-digest asset, the promoted digest of a provisional one.
+    let recorded = asset.and(op["content_sha256"].as_str());
+    let promoted = kind == Some(SourceProofKind::Local) && recorded.is_some();
     let translation = &worker.models.translation;
     let held = match translation.cached(file).await {
-        Some(held) if !needs_content || held.content_sha256().is_some() => held,
-        _ => {
-            let proved = Arc::new(if needs_content {
-                runtime::verify_source(worker.execution(), file, revision, fence, admission, cancel)
-                    .await?
-            } else {
+        Some(held) => held,
+        None => {
+            let attested = Arc::new(
                 runtime::attest_local_source(worker.execution(), file, revision, fence, cancel)
-                    .await?
-            });
-            translation.remember(proved.clone()).await;
-            proved
+                    .await?,
+            );
+            translation.remember(attested.clone()).await;
+            attested
         }
     };
     // This boot bound the operation's provisional asset to another held
@@ -721,17 +774,23 @@ pub(super) async fn prepare_source(
         }
         _ => false,
     };
-    let proof = match (kind, key, asset) {
+    let hashed = held.content_sha256().is_some();
+    let proof = match (kind, key, recorded, asset) {
+        (Some(kind), Some(key), Some(digest), _) if !hashed => PrepareProof::Unconfirmed {
+            key: key.to_owned(),
+            kind,
+            digest: digest.to_owned(),
+        },
         (Some(SourceProofKind::Sha256), ..) => PrepareProof::Content,
-        (Some(SourceProofKind::Local), Some(key), _) if promoted => PrepareProof::Promoted {
+        (Some(SourceProofKind::Local), Some(key), _, _) if promoted => PrepareProof::Promoted {
             key: key.to_owned(),
         },
-        (Some(SourceProofKind::Local), _, Some(asset)) if replaced_here => {
+        (Some(SourceProofKind::Local), _, _, Some(asset)) if replaced_here => {
             discard_provisional(store, worker.boot(), asset).await?;
             PrepareProof::Discarded
         }
         (Some(SourceProofKind::Local), ..) => PrepareProof::Local,
-        _ if held.content_sha256().is_some() => PrepareProof::Content,
+        _ if hashed => PrepareProof::Content,
         _ => PrepareProof::Local,
     };
     Ok((held, proof))
@@ -756,14 +815,17 @@ pub(super) async fn discard_provisional(
         .await
 }
 
-/// Queue background promotion of the provisional asset this preparation
-/// just bound under this boot's local key.
+/// Queue the background hash of the asset this preparation just bound under
+/// `key`: the promotion of a provisional asset keyed by this boot's local
+/// key (`expected` absent), or the re-proof of the digest a digest-holding
+/// asset records (`expected`).
 async fn enqueue_promotion(
     worker: &super::LocalWorker<'_>,
     file: &plurx_core::domain::MediaFile,
     operation_id: &str,
     key: &str,
     held: &Arc<runtime::VerifiedSource>,
+    expected: Option<String>,
 ) -> Result<(), StoreError> {
     let Some(op) = read(
         worker.store.as_ref(),
@@ -777,7 +839,7 @@ async fn enqueue_promotion(
     };
     if let (Some(asset_id), Some(epoch)) = (op["asset_id"].as_str(), number(&op["operation_epoch"]))
     {
-        if op["content_revision"] == key && op["content_sha256"].is_null() {
+        if op["content_revision"] == key && op["content_sha256"].as_str() == expected.as_deref() {
             super::promotion::enqueue(
                 &worker.models.translation,
                 super::promotion::Promotion {
@@ -785,6 +847,7 @@ async fn enqueue_promotion(
                     operation_id: operation_id.into(),
                     operation_epoch: epoch,
                     revision_key: key.into(),
+                    expected,
                     file: file.clone(),
                     source: held.clone(),
                 },
@@ -851,16 +914,8 @@ pub(super) async fn execute(
             }
         }
         JobPayload::SubtitleTranslationPrepare { operation_id, .. } => {
-            let (held, proof) = prepare_source(
-                worker,
-                &file,
-                &revision,
-                operation_id,
-                fence,
-                admission,
-                cancel,
-            )
-            .await?;
+            let (held, proof) =
+                prepare_source(worker, &file, &revision, operation_id, fence, cancel).await?;
             (held, Some(proof))
         }
         _ => return Ok(false),
@@ -904,7 +959,7 @@ pub(super) async fn execute(
                     &held,
                     runtime::LanguageProbe {
                         audio_index,
-                        threads: admission.cpu_threads(),
+                        admission,
                         use_vad: profile::uses_vad(selected),
                         playhead_ms,
                     },
@@ -938,6 +993,7 @@ pub(super) async fn execute(
                 PrepareProof::Promoted { key } => {
                     (key.clone(), SourceProofKind::Local, Some(content()?))
                 }
+                PrepareProof::Unconfirmed { key, kind, .. } => (key.clone(), *kind, None),
                 PrepareProof::Discarded => return Ok(false),
             };
             let bound = fence
@@ -948,13 +1004,33 @@ pub(super) async fn execute(
                     content_sha256,
                     artifacts::identity_key(held.identity()),
                     resolved_language,
+                    matches!(proof, PrepareProof::Unconfirmed { .. }),
                 )
                 .await?;
             if bound {
                 match proof {
                     PrepareProof::Promoted { key } => worker.models.translation.adopt(&held, &key),
                     PrepareProof::Local => {
-                        enqueue_promotion(worker, &file, operation_id, &key, &held).await?
+                        enqueue_promotion(worker, &file, operation_id, &key, &held, None).await?
+                    }
+                    PrepareProof::Unconfirmed { key, digest, .. } => {
+                        // Ranges run at once under the asset's key; the
+                        // re-proof confirms the binding or retires the asset.
+                        worker.models.translation.adopt(&held, &key);
+                        // A fresh attestation of an object this boot already
+                        // proved (its cached proof missed the fence open's
+                        // deadline) stays confirmed: no second full hash.
+                        if !confirmed_here(worker, source, &key, &held).await? {
+                            enqueue_promotion(
+                                worker,
+                                &file,
+                                operation_id,
+                                &key,
+                                &held,
+                                Some(digest),
+                            )
+                            .await?
+                        }
                     }
                     PrepareProof::Content | PrepareProof::Discarded => {}
                 }
@@ -980,7 +1056,7 @@ pub(super) async fn execute(
             {
                 return Err(StoreError::Task("source_unverified".into()));
             }
-            let engine = artifacts::inspect_engine()
+            let engines = artifacts::inspect_engines()
                 .await
                 .map_err(StoreError::Task)?;
             let spec = profile::model_spec_for(selected)?;
@@ -1011,18 +1087,53 @@ pub(super) async fn execute(
             {
                 return Err(StoreError::Task("artifact_changed".into()));
             }
+            let proofs = crate::subtitle_models::selection::Proofs::load(
+                worker.store.as_ref(),
+                worker.node_id,
+            )
+            .await?;
+            let chosen = proofs.choose(
+                &worker.models.translation,
+                worker.boot(),
+                &spec,
+                &engines,
+                model.identity,
+                crate::subtitle_models::selection::Work::Window,
+            );
+            let engine = crate::subtitle_models::selection::admitted(
+                worker.transcode,
+                admission,
+                &engines,
+                chosen,
+            )
+            .await;
+            let job_id = fence
+                .snapshot()
+                .await
+                .map(|token| token.job_id)
+                .unwrap_or_default();
             let segment = runtime::translate_range(
                 worker.execution(),
                 &file,
                 &held,
                 recipe,
-                &engine,
+                engine,
                 &model,
                 fence,
                 admission,
                 cancel,
             )
-            .await?;
+            .await
+            .map_err(|error| {
+                if cancel.is_cancelled() {
+                    error
+                } else {
+                    worker
+                        .models
+                        .translation
+                        .attempt_error(engine, &spec.id, &job_id, error)
+                }
+            })?;
             if cancel.is_cancelled() {
                 return Err(StoreError::Task("demand_expired".into()));
             }
@@ -1200,6 +1311,14 @@ pub async fn worker_pass(
                         )
                         .await?
                         .and_then(|v| v.block);
+                    if block.is_some() {
+                        crate::background_jobs::want_reader(
+                            state.worker.store.as_ref(),
+                            state.worker.node_id,
+                            std::slice::from_ref(&candidate.id),
+                        )
+                        .await;
+                    }
                     consider_finish(&mut finish, candidate, block);
                 }
             }
@@ -1717,6 +1836,14 @@ async fn run_admitted(
                             .into(),
                         ),
                         checkpoint: None,
+                        not_before_ms: crate::clock::clock_ms() + 1000,
+                    })
+                    .await;
+            } else if message.contains("accelerator_") {
+                // The next claim of this job runs on the CPU engine.
+                let _ = fence
+                    .settle(JobSettlement::Retry {
+                        error_code: safe_reason(&message).into(),
                         not_before_ms: crate::clock::clock_ms() + 1000,
                     })
                     .await;

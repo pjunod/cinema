@@ -92,6 +92,15 @@ can remove an AU's timestamps, remove them from the EL packet only, lose an
 EL picture inside the decoder, lose the EL token, or seek and have the EL
 decoder return its old pictures after the flush.
 
+The helper's single-track input supplies both split packets with the same
+source access unit's timestamp. The `el_without_time` and
+`el_coded_order_differs_without_el_time` scenarios therefore apply to separate
+input streams. On the authored single-track Profile 7 cases, the helper
+refused different layer reorderings with typed exit 4
+(`unmatched or ambiguous BL/EL PTS/duration`) on both software and VAAPI.
+The case where EL begins before its first random-access picture instead
+failed on decoder send with exit 1.
+
 ## The methods
 
 | Method | What it is |

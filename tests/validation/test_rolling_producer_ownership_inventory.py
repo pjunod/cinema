@@ -658,7 +658,9 @@ class RollingProducerOwnershipInventoryTest(unittest.TestCase):
         )
         self.assertEqual(len(pattern.findall(rust_structural_source(restricted))), 1)
 
-        startup = source.split("pub(crate) fn finite_native_startup_available() -> bool {", 1)[1]
+        startup = source.split(
+            "pub(crate) fn finite_native_startup_available() -> io::Result<()> {", 1
+        )[1]
         startup = startup.split("\n}\n", 1)[0]
         self.assertIn(
             "libc::syscall(libc::SYS_clone3, std::ptr::null::<libc::c_void>(), 0usize)",

@@ -139,14 +139,16 @@ A selected missing CVVDP RGB16 packing case requires its pinned NumPy 2.2.6
 wheel on CPython 3.12 on Linux x86_64. Preparation verifies the official wheel and
 complete package closure, stages it under `target/validation/python-deps`, and
 checks the actual import before any selected test body. Only the operations
-process receives that NumPy namespace; no global install, image change or model
-runtime is involved. The execution markers and qualification artifact retain
+process receives that NumPy namespace; no global install or model runtime is
+involved. The CI image carries the wheel as a file, so a VM runner needs no
+download; without that file it comes from the official URL. The execution markers and qualification artifact retain
 the actual interpreter/package identity. An unavailable dependency fails
 preparation instead of crediting a skip. Default unenrolled execution is unchanged.
 
 The source-gate provider uses unchanged `rust_units.Keys` with one closed
 metadata projection: only the scope step's API-token env plumbing is removed.
-Original compile/test recipe bytes must match their reviewed digest. Actual
+Original compile/test recipe bytes must match their
+[reviewed pins](RECIPE-PINS.md). Actual
 workflow hashes and projected recipe hashes are both retained in the completion
 witness. Standard Rust selector/cache keys and ordinary branch behavior are
 unchanged; no projected key is published as a standard crate receipt.
@@ -180,12 +182,12 @@ The stage is six jobs (names are part of receipt authentication):
    shard for a small change, about 15 for the whole suite; §8 says why shards are
    this small).
 3. **`Rust units shard i`** (matrix from the plan, each in a fresh one-job
-   CI Fleet Firecracker VM of 2 vCPU and 6 GiB on the non-voter slots the
+   CI Fleet Firecracker VM of 3 vCPU and 5 GiB on the non-voter slots the
    `ci-fleet-plurx-shards-v1` policy lists, the same `plurx-ci` image in a
-   container of 2 CPUs and 4 GiB without swap, which a first step checks;
+   container of 3 CPUs and 3 GiB without swap, which a first step checks;
    sized from measured shard VMs, see the workflow).
    Runs `cargo-nextest nextest run --archive-file …
-   --partition slice:i/N --profile ci --test-threads 2` with the plan's
+   --partition slice:i/N --profile ci --test-threads 3` with the plan's
    filtersets. Shard 1 also runs `make vodencode-restart-check`'s two ignored
    real-FFmpeg restart tests serially. The shard reads a fresh nextest JUnit
    report for each invocation and checks that its case outcomes, totals and
@@ -197,10 +199,11 @@ The stage is six jobs (names are part of receipt authentication):
    in two shards or one outside the plan is an integrity failure), publishes
    one receipt per crate, and lists failures.
 5. **`Rust units: merge-base check of failures`** runs only when something
-   failed. It checks the merge-base out in place (head's tools kept aside),
-   runs exactly the failing tests there, and classifies each: **fails at the
-   merge-base too → pre-existing on main**; passes there, is skipped there,
-   or does not exist there → **new**. This classification is diagnostic only.
+   failed. One job, so one CPU budget (a shard has 3 CPUs, it has 4), runs
+   exactly those tests at the head, from the shards' archive, then at the
+   merge-base. **Fails at the merge-base → pre-existing on main**; **passes
+   at both → environment-sensitive**: still red, and it still needs a pass
+   on a shard; anything else → **new**. Diagnostic.
 6. **`Rust unit verdict`** is the stage's single result. Every due case needs
    an authenticated same-key historical PASS or a PASS from the current run.
    A baseline failure cannot substitute for that positive evidence. Missing,
@@ -231,8 +234,8 @@ adjustments follow from that, both in files that are key inputs:
   spawn them; a test keeps the filter equal to that set.
 
 A test that only passed because a process-local lock serialized it against
-another would also surface here; the merge-base check reports it as new or
-pre-existing like any other failure.
+another would also surface here; the merge-base check classifies it like any
+other failure.
 
 ## 2. Run the same selection locally — one command
 
@@ -248,48 +251,10 @@ Local runs do not read or write receipts. Install nextest with
 
 ## 3. How a crate's content key is computed
 
-`Keys.key(crate)` is SHA-256 over `rust-units-key-v1`, the crate name, and the
-sorted `mode blob path` lines of its input set, all read from git objects of
-one commit (no checkout). The input set
-([`rust-unit-inputs.toml`](../../validation/rust-unit-inputs.toml) explains it
-in place) is:
-
-1. every tracked file outside `crates/` that no `exempt` glob matches — so
-   `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `clippy.toml`,
-   `vendor/**` and anything new at the top level re-key **every** crate;
-2. every workspace member manifest (Cargo unifies features across the whole
-   workspace archive build), plus the `harness`: this workflow (which pins the CI image digest and the
-   nextest release), `compile.yml` (§4a), `.config/nextest.toml`, the FFmpeg,
-   native-deps and Cargo cache actions, the scripts the build runs,
-   `validation/rust_units.py` and the inputs file itself;
-3. the directories of the crate and of every workspace crate in its closure:
-   its normal, build and dev dependencies, then their normal and build
-   dependencies (a dependency's dev-dependencies are not part of your test
-   binary), plus external path dependencies;
-4. every tracked path a closure crate names through `../` in a string literal
-   (`include_str!`, `include!`, `concat!(env!("CARGO_MANIFEST_DIR"), "/../..")`,
-   `Path::join("../../scripts/mkpgs")`), resolved against the file's and the
-   manifest's directory — this is how `plurxd` picks up `scripts/mkpgs`,
-   `docs/CLIENTS.md` and the `tests/playback` fixtures although those trees are
-   exempt;
-5. the declared `reads` of the crate's own `[[dynamic]]` sites: a test that
-   finds the workspace at run time (`CARGO_MANIFEST_DIR` then `.parent()`/
-   `.ancestors()`/`.pop()`) can read anything, so each such site is declared
-   with what it reads and which tests read it. These key only the declaring
-   crate (no other crate links its tests), and when they are the only inputs
-   that changed, only those named tests are due — the rest of the crate's
-   inputs are unchanged. `tests/validation/test_rust_units.py` fails when a
-   site appears, moves function, or disappears without the declaration
-   changing; the archive job fails when a named test does not exist.
-
-Consequences worth knowing: a change under `crates/plurxd/src` also makes
-plurx-core's three census tests due (they read plurxd's sources), and any
-crate's `src` change makes plurxd's seam census test due, but not the rest of
-either crate; a `plurxd/build.rs` change re-keys plurxd and nothing else; `git describe`
-(embedded by plurxd's build script) is deliberately not an input — it is the
-commit's identity, not its content. Exempting a tree is a claim that no Rust
-test reads it except as items 4 and 5 find; keep that list to documentation,
-clients, CI configuration and non-Rust test suites.
+[Rust unit test inputs and reuse](RUST-UNIT-KEYS.md) describes how the selector
+hashes each crate's dependencies and test inputs. It also covers the two cases
+where an unrelated test can retain a pass after a manifest edit or a change
+to files read by source-scanning tests.
 
 ## 4. Receipts — how a pass is reused, and when it is not
 
@@ -300,7 +265,11 @@ evidence, the crate's full test listing digest, and the passed and failed
 test ids (`<binary-id> <test name>`). The name is content-addressed, so
 `select` finds every earlier result for exactly these inputs with one
 `GET /actions/artifacts?name=…` per due crate, whatever branch, PR or session
-produced it.
+produced it. While earlier first parents differ only in dynamic reads, the
+selector also queries their keys for non-reader passes from lane runs
+([rules](RUST-UNIT-KEYS.md)). Both lookups use the
+same authentication checks. Updating the selector itself changes a harness
+input, so the first run after rollout cannot reuse earlier selector results.
 
 A receipt is adopted only when all of these hold (`Authenticator`):
 the run exists in this repository and its commit is the receipt's commit; the
@@ -474,7 +443,9 @@ from the executor VMs through DynamoDB. The executor image, the executor role
 and the `plurx-fanout-ci` key (Forgejo secrets `AWS_FANOUT_CI_KEY_ID` and
 `AWS_FANOUT_CI_SECRET`, given only to that step) join the trusted base.
 `validation/fanout/**` is a harness input, so a change to the fan-out code or
-image re-keys every crate. The AWS side (bucket, table, executor VPC and
+image re-keys every crate. The pinned CI image may move while the fan-out is off;
+a launch then refuses the older AMI until `bake` has run and its record is
+committed. The AWS side (bucket, table, executor VPC and
 template, roles, the CI user and a guard that ends any fan-out VM older than
 two hours) is `validation/fanout/stack.yaml`.
 
@@ -489,13 +460,13 @@ reclaimed VMs replaced without a lost batch.
 
 ## 6. Known constraints carried over
 
-- Environment: the `plurx-ci@sha256:6a989b4d…` image (Jellyfin FFmpeg 8, Rust
+- Environment: the pinned `plurx-ci` image (Jellyfin FFmpeg 8, Rust
   1.97.1), the same as ci.yml's full Rust lane, not the fast Rust gate's Ubuntu
   24.04 / FFmpeg 6. A change of image is a change of every key.
 - `hiqlite-store`: kept by building the whole unit workspace (§1).
   `plurx-cluster-check`, `cluster-integration-tests` and `hiqlite-contract-tests`
   stay in their ci.yml lanes.
-- Memory: two test threads per shard inside the shard VM's 4 GiB container; the
+- Memory: three test threads per shard inside the shard VM's 3 GiB container; the
   `unit-memory-*` labels remain reserved for coverage.
 - Pre-existing failures: the merge-base check diagnoses their origin; it never
   authorizes promotion. Every failing case remains due until a valid positive

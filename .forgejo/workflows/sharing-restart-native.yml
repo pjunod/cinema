@@ -52,7 +52,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          command -v cc ip unshare
+          for tool in cc ip unshare curl xz; do command -v "$tool"; done
           printf 'int main(void) { return 0; }\n' | cc -x c -o "$HOME/cc-probe" -
           # The launcher makes the same private network the test will use.
           scripts/sharing-restart-native "$HOME/cc-probe"

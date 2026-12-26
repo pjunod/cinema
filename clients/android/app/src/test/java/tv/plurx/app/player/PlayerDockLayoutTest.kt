@@ -17,6 +17,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
@@ -80,6 +81,8 @@ class PlayerDockLayoutTest {
         val touchpad: Boolean = false,
         /** A seek pending at this position: the preview card over the picture. */
         val scrubMs: Long? = null,
+        /** The server has made the file's preview tiles. */
+        val tiles: Boolean = false,
         /** Untouched long enough for the dock to go dark. */
         val dimmed: Boolean = false,
     )
@@ -120,7 +123,13 @@ class PlayerDockLayoutTest {
             assertWordsWhole(case.name)
             return
         }
-        if (case.scrubMs != null) assertTrue("${case.name} has no preview", compose.onAllNodesWithTag(ScrubPreviewTag).fetchSemanticsNodes().isNotEmpty())
+        if (case.scrubMs != null) {
+            val tag = if (stage is PlayerStage.Tabletop) ScrubPreviewTag else ScrubTipTag
+            assertEquals("${case.name} previews", 1, compose.onAllNodesWithTag(tag).fetchSemanticsNodes().size)
+            assertEquals("${case.name} tiles", case.tiles, compose.onAllNodesWithTag(ScrubTileTag, useUnmergedTree = true).fetchSemanticsNodes().any { it.layoutInfo.isPlaced })
+            // The tip lies over the picture and the words above the bar, for as long as a finger is down.
+            if (stage !is PlayerStage.Tabletop) return
+        }
         assertNothingOverlaps(case.name)
         assertWordsWhole(case.name)
         assertRoomAboveTheTimes(case.name)
@@ -241,6 +250,9 @@ class PlayerDockLayoutTest {
         stage = playerStage(window.width, window.height, case.fold, case.aspect, television = false, pictureInPicture = false, audioOnly = false, companionShown = case.companionShown)
             .withTouchpad(case.touchpad)
         val stage = stage
+        val scope = androidx.compose.runtime.rememberCoroutineScope()
+        val previews = androidx.compose.runtime.remember { if (case.tiles) ScrubPreviews(DrawnTiles, scope).also { it.refresh() } else null }
+        ConsiderScrub(previews, case.scrubMs)
         val dimmer = androidx.compose.runtime.remember { DockDimmer() }.also { lastDimmer = it }
         val context = playerContextLine("Mar 18, 2016", "1h 2m")
         val overview = "British comedian Jimmy Carr unleashes his deadpan delivery and wickedly funny one-liners to a sold-out audience at the UK's Hammersmith Apollo."
@@ -261,7 +273,7 @@ class PlayerDockLayoutTest {
                         title = if (case.episode) "Low Water" else "Jimmy Carr: Funny Business",
                         subtitle = if (case.episode) "S1 E4" else null,
                         releaseDate = "Mar 18, 2016", runtimeLabel = "1h 2m", overview = overview,
-                        positionMs = 121_000, durationMs = 3_726_000, pendingMs = case.scrubMs, isPlaying = true, requestInitialFocus = false,
+                        positionMs = 121_000, durationMs = 3_726_000, pendingMs = case.scrubMs, previews = previews, isPlaying = true, requestInitialFocus = false,
                         touchpad = DockTouchpad(case.touchpad, {}, WindowBrightness(null), {}) { ScrubChapter("The Pilot Boat", null).takeIf { case.episode } },
                         mediaFacts = listOf(MediaFact(MediaFactKind.Resolution, "2160P"), MediaFact(MediaFactKind.DynamicRange, "Dolby Vision"), MediaFact(MediaFactKind.Audio, "DD 5.1")),
                         onNextEpisode = if (case.episode && !stage.hasCompanion) ({}) else null,
@@ -300,6 +312,7 @@ class PlayerDockLayoutTest {
         check(Case("fold-tabletop-touchpad-large-text", table(426.dp), touchpad = true, fontScale = 2f, reasons = longReason))
         check(Case("fold-tabletop-touchpad-scrub", table(426.dp), episode = true, touchpad = true, scrubMs = 311_000))
         check(Case("fold-tabletop-scrub", table(426.dp), scrubMs = 87_000))
+        check(Case("fold-tabletop-scrub-tiles", table(426.dp), scrubMs = 87_000, tiles = true))
         check(Case("fold-tabletop-dark", table(426.dp), dimmed = true))
         check(Case("fold-tabletop-dark-touchpad", table(426.dp), touchpad = true, dimmed = true, fontScale = 2f))
     }
@@ -369,5 +382,42 @@ class PlayerDockLayoutTest {
     fun phoneOnItsSide() {
         check(Case("phone-landscape-marquee"))
         check(Case("phone-landscape-standard", marquee = false))
+        check(Case("phone-landscape-scrub", scrubMs = 1_811_000, tiles = true))
+        check(Case("phone-landscape-scrub-start", scrubMs = 0, tiles = true))
+        check(Case("phone-landscape-scrub-end", marquee = false, scrubMs = 3_720_000, tiles = true))
+        check(Case("phone-landscape-scrub-time-only", scrubMs = 1_811_000))
+    }
+
+    @Test
+    @Config(qualifiers = "w412dp-h915dp-port-xxhdpi")
+    fun phoneUpright() {
+        check(Case("phone-portrait-scrub", scrubMs = 1_811_000, tiles = true))
+        check(Case("phone-portrait-scrub-end", marquee = false, scrubMs = 3_720_000, tiles = true))
+    }
+
+    @Test
+    @Config(qualifiers = "w960dp-h540dp-land-television-xhdpi")
+    fun television() {
+        check(Case("television-scrub", scrubMs = 1_811_000, tiles = true))
+        check(Case("television-scrub-standard", marquee = false, scrubMs = 3_720_000, tiles = true))
+    }
+}
+
+/** A finished set whose every tile is its own colour with its number on it. */
+private object DrawnTiles : ScrubSource {
+    override suspend fun manifest() = ScrubManifest("00112233aabbccdd", 10_000, 320, 180, 5, 5, 373, 373)
+
+    override suspend fun sheet(generation: String, index: Int): androidx.compose.ui.graphics.ImageBitmap {
+        val sheet = Bitmap.createBitmap(1600, 900, Bitmap.Config.ARGB_8888)
+        val canvas = android.graphics.Canvas(sheet)
+        val ink = android.graphics.Paint().apply { color = android.graphics.Color.WHITE; textSize = 90f }
+        repeat(25) { cell ->
+            val x = cell % 5 * 320f
+            val y = cell / 5 * 180f
+            val ground = android.graphics.Paint().apply { color = android.graphics.Color.HSVToColor(floatArrayOf(cell * 14f, 0.7f, 0.6f)) }
+            canvas.drawRect(x, y, x + 320f, y + 180f, ground)
+            canvas.drawText("${index * 25 + cell}", x + 80f, y + 120f, ink)
+        }
+        return sheet.asImageBitmap()
     }
 }

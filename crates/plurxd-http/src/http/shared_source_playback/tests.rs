@@ -77,6 +77,182 @@ pub(super) async fn actual_resource_request(
     let _ = driver.await;
     axum::response::Response::from_parts(parts, axum::body::Body::from(bytes))
 }
+/// Production 2026-12-21 (3 Body Problem S1E1 and the film Air): a
+/// receiver plays a whole share over a few keep-alive connections, and each
+/// finished response kept its place among the 64 open ones until its
+/// connection closed. Forty seconds in, every Status and segment was refused
+/// and the play died. A finished response is no open transfer: the connection
+/// carries any number of them, and one owner per connection is all settlement
+/// still waits for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_finished_responses_leave_a_keep_alive_connection_usable() {
+    use std::time::{Duration, Instant};
+    for h2 in [false, true] {
+        let mut fixture = real_source_start_fixture_with(SourceFixtureMode::RangeCopy, None).await;
+        fixture.keep_fixture_membership_stable().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let address = listener.local_addr().expect("address");
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(crate::serve_http(
+            listener,
+            super::super::sharing::peer_router((*fixture.state).clone()),
+            async move {
+                let _ = stopped.await;
+            },
+            crate::HTTP_TIMEOUTS,
+        ));
+        let sessions = format!(
+            "http://{address}/sharing/v1/items/{}/files/{}/sessions",
+            fixture.reference.item_id.as_str(),
+            fixture.reference.file_id.as_str()
+        );
+        // The Start's own connection closes, so what follows is one connection.
+        let response = actual_resource_request(
+            address,
+            true,
+            &sessions,
+            fixture.headers.clone(),
+            fixture.request.clone(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK, "range Start");
+        let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+            .await
+            .expect("Start envelope");
+        let decoded = super::super::decode_source_start_response(&bytes, &fixture.reference)
+            .expect("strict Source envelope");
+        let mut recipe: Value = serde_json::from_slice(&fixture.request).expect("recipe");
+        let request = recipe["session"]["request_id"]
+            .as_str()
+            .expect("request")
+            .to_owned();
+        recipe["incarnation_id"] = json!(decoded.incarnation_id());
+        recipe["session_id"] = json!(decoded.response().session_id);
+        recipe["control_epoch"] = json!(
+            decoded
+                .response()
+                .control
+                .as_ref()
+                .expect("control")
+                .control_epoch
+        );
+        let body = serde_json::to_vec(&recipe).expect("status body");
+        let entry = fixture
+            .state
+            .source_http_starts
+            .entries
+            .lock()
+            .expect("registry")
+            .first()
+            .cloned()
+            .expect("actual entry");
+        let actor = entry
+            .wait(Instant::now() + Duration::from_secs(1))
+            .await
+            .expect("actual actor")
+            .actor
+            .clone();
+        let settled_to = |bodies: usize, writers: usize| {
+            let actor = actor.clone();
+            async move {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while (
+                        actor.source_body_count_for_test(),
+                        actor.source_writer_count_for_test(),
+                    ) != (bodies, writers)
+                    {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "h2={h2}: wanted {bodies} bodies and {writers} writers, have {} and {}",
+                        actor.source_body_count_for_test(),
+                        actor.source_writer_count_for_test()
+                    )
+                });
+            }
+        };
+        settled_to(0, 0).await;
+
+        // One raw connection: a pooled client could reconnect and hide the
+        // refusal, so a closed connection fails the send here instead.
+        let socket = hyper_util::rt::TokioIo::new(
+            tokio::net::TcpStream::connect(address)
+                .await
+                .expect("keep-alive socket"),
+        );
+        let (mut h1_sender, mut h2_sender) = (None, None);
+        let driver = if h2 {
+            let (sender, driver) =
+                hyper::client::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+                    .handshake::<_, axum::body::Body>(socket)
+                    .await
+                    .expect("H2 handshake");
+            h2_sender = Some(sender);
+            tokio::spawn(async move { drop(driver.await) })
+        } else {
+            let (sender, driver) =
+                hyper::client::conn::http1::handshake::<_, axum::body::Body>(socket)
+                    .await
+                    .expect("H1 handshake");
+            h1_sender = Some(sender);
+            tokio::spawn(async move { drop(driver.await) })
+        };
+        // Past both former bounds: 32 monitors on a connection, 64 open bodies.
+        for round in 0..80 {
+            let mut status = axum::http::Request::builder()
+                .method("POST")
+                .uri(format!("{sessions}/{request}/status"))
+                .body(axum::body::Body::from(body.clone()))
+                .expect("Status request");
+            *status.headers_mut() = fixture.headers.clone();
+            let response = if let Some(sender) = h2_sender.as_mut() {
+                sender.ready().await.expect("the H2 connection is open");
+                sender.send_request(status).await
+            } else {
+                let sender = h1_sender.as_mut().expect("H1 sender");
+                sender.ready().await.expect("the H1 connection is open");
+                status.headers_mut().insert(
+                    axum::http::header::HOST,
+                    address.to_string().parse().expect("host"),
+                );
+                sender.send_request(status).await
+            }
+            .unwrap_or_else(|error| panic!("h2={h2} response {round}: {error}"));
+            assert_eq!(response.status(), StatusCode::OK, "h2={h2} Status {round}");
+            axum::body::to_bytes(axum::body::Body::new(response.into_body()), 4 * 1024 * 1024)
+                .await
+                .expect("whole Status");
+        }
+        settled_to(0, 1).await;
+        assert_eq!(actor.settlement_status(), None, "the session is live");
+
+        // The connection still has an owner: retiring the Source closes it,
+        // and settles only after it has closed.
+        let retire = tokio::spawn({
+            let actor = actor.clone();
+            async move { actor.retire_for_test().await }
+        });
+        tokio::time::timeout(Duration::from_secs(20), retire)
+            .await
+            .expect("retirement closes the idle keep-alive connection")
+            .expect("retire task")
+            .expect("settled retirement");
+        assert_eq!(actor.source_writer_count_for_test(), 0);
+        tokio::time::timeout(Duration::from_secs(5), driver)
+            .await
+            .expect("retirement closed the client's connection")
+            .expect("client driver");
+        drop((h1_sender, h2_sender));
+        stop.send(()).expect("stop");
+        server.await.expect("server task").expect("server shutdown");
+        fixture.shutdown().await;
+    }
+}
 /// Planning may wait on actual filesystem/Store work longer than the five-
 /// second member-proof lifetime. This ages the old placement of that proof,
 /// not the intent or the actual singleton's continuously running heartbeat.
@@ -1199,8 +1375,35 @@ async fn sharing_source_http_native_encoded_h1_h2_vtt_and_held_body_end() {
     ))
     .await;
 }
+/// Whether this machine's FFmpeg can burn text at all. Linux never asks, so CI
+/// cannot skip the test. A Mac burn names Fontconfig through `font_provider`,
+/// which only the packaged FFmpeg's `subtitles` filter has: Homebrew's builds
+/// lack the option or the whole filter, and the server rightly refuses them.
+async fn ffmpeg_can_burn_text() -> bool {
+    if !cfg!(target_os = "macos") {
+        return true;
+    }
+    let help = tokio::process::Command::new(crate::ffmpeg::ffmpeg_bin())
+        .args(["-hide_banner", "-h", "filter=subtitles"])
+        .output()
+        .await
+        .expect("query the FFmpeg subtitles filter");
+    // A build without the filter still exits 0; anything else is a broken one.
+    assert!(help.status.success(), "FFmpeg could not describe a filter");
+    String::from_utf8_lossy(&help.stdout).contains("font_provider")
+}
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sharing_source_http_burned_text_h1_h2_and_confirmed_end() {
+    if !ffmpeg_can_burn_text().await {
+        eprintln!(
+            "skipping sharing_source_http_burned_text_h1_h2_and_confirmed_end: `{}` cannot \
+             burn text on macOS; use the packaged build (PLURX_FFMPEG, PLURX_FFPROBE) with its \
+             own fc-list and fc-conflist first in PATH, FONTCONFIG_FILE naming its \
+             fontconfig/fonts.conf and FONTCONFIG_PATH naming its fontconfig directory",
+            crate::ffmpeg::ffmpeg_bin()
+        );
+        return;
+    }
     Box::pin(actual_source_resource_delivery(SourceFixtureMode::BurnText)).await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2096,7 +2299,7 @@ impl LiveSourceSession {
     }
 }
 
-async fn live_source_owner(fixture: &RealSourceStartFixture) -> super::SourceStartOwned {
+pub(super) async fn live_source_owner(fixture: &RealSourceStartFixture) -> super::SourceStartOwned {
     let entry = fixture
         .state
         .source_http_starts
@@ -2406,6 +2609,17 @@ async fn sharing_source_direct_status_retries_what_passes_and_retires_over_what_
         .assert_live(&fixture, "Status once the ledger reads")
         .await;
 
+    // Two others watch the file, and either may see it replaced before the
+    // next Status does. The owner's renewal tick ends the session, and Status
+    // is then a retry until it settles. An answered Status, until its
+    // connection has closed, cuts every connection of the session.
+    let _ticks = owned.actor.hold_direct_ticks_for_test().await;
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        owned.actor.responses_closed_for_test(),
+    )
+    .await
+    .expect("every answered Status lets go of the session");
     // A file replaced under the session: its identity no longer matches.
     let path = owned.actor.source_path_for_test();
     let modified = std::fs::metadata(&path)

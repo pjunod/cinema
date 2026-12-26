@@ -147,7 +147,7 @@ def main() -> None:
     parser.add_argument(
         "--registry-evidence",
         type=Path,
-        default=Path("spikes/hiqlite-m0/Cargo.lock"),
+        default=Path("tests/workspaces/hiqlite-m0/Cargo.lock"),
     )
     parser.add_argument(
         "--additional-lock",

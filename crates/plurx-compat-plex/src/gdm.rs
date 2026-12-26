@@ -17,6 +17,27 @@ pub struct Advertisement<'a> {
     /// Stable identity of this cluster node. Absent keeps the legacy
     /// single-node wire response byte-for-byte unchanged.
     pub node_id: Option<&'a str>,
+    /// The `cluster.present_nodes` switch.
+    pub present_nodes: bool,
+}
+
+/// The identifier this node presents on the Plex-family surfaces: GDM's
+/// `Resource-Identifier` and the facade's `machineIdentifier`, which must
+/// agree or a client cannot match the server it found to the one it reached.
+///
+/// The server a person signs in to is the cluster; a node is an address and a
+/// label inside it. So the answer is the cluster id, unless this node is a
+/// cluster member (`member_node_id` is present only then) and the operator
+/// chose to show individual nodes.
+pub fn presented_identifier<'a>(
+    instance_id: &'a str,
+    member_node_id: Option<&'a str>,
+    present_nodes: bool,
+) -> &'a str {
+    match member_node_id {
+        Some(node_id) if present_nodes => node_id,
+        _ => instance_id,
+    }
 }
 
 /// Does this datagram look like a GDM server search?
@@ -33,6 +54,7 @@ pub fn response(machine_identifier: &str, name: &str, version: &str, port: u16) 
             instance_id: machine_identifier,
             name,
             node_id: None,
+            present_nodes: false,
         },
         version,
         port,
@@ -41,12 +63,18 @@ pub fn response(machine_identifier: &str, name: &str, version: &str, port: u16) 
 
 /// Build a response for one node under a logical server identity.
 pub fn response_for(advertisement: &Advertisement<'_>, version: &str, port: u16) -> Vec<u8> {
-    // Plex clients deduplicate GDM records on Resource-Identifier. A cluster
-    // must therefore advertise the node id there and return the same value
-    // from its Plex `/identity` facade; putting the node id only in a custom
-    // header collapses all voters into one unusable record. Plurx-aware clients
-    // retain the replicated server grouping through Logical-Identifier.
-    let resource_id = advertisement.node_id.unwrap_or(advertisement.instance_id);
+    // Plex clients deduplicate GDM records on Resource-Identifier. Every voter
+    // presents the cluster id there, so a client that hears all of them shows
+    // one row: the cluster is the server a person signs in to, and any voter
+    // that answered can serve it. `cluster.present_nodes` puts the node id
+    // there instead, which restores one row per node. The Plex `/identity`
+    // facade takes its answer from the same function. Both ids always travel
+    // in the extra headers, which Plex clients ignore and ours can read.
+    let resource_id = presented_identifier(
+        advertisement.instance_id,
+        advertisement.node_id,
+        advertisement.present_nodes,
+    );
     let cluster = advertisement.node_id.map_or_else(String::new, |node_id| {
         format!(
             "Logical-Identifier: {}\r\nNode-Identifier: {node_id}\r\n",
@@ -90,21 +118,43 @@ mod tests {
     }
 
     #[test]
-    fn clustered_response_is_distinct_and_keeps_logical_identity() {
-        let response = response_for(
-            &Advertisement {
-                instance_id: "logical",
-                name: "Living Room",
-                node_id: Some("node-b"),
-            },
-            "0.2.0",
-            32400,
-        );
-        let text = String::from_utf8(response).expect("utf8");
-        assert!(text.contains("Resource-Identifier: node-b\r\n"));
-        assert!(text.contains("Logical-Identifier: logical\r\n"));
-        assert!(text.contains("Node-Identifier: node-b\r\n"));
-        assert!(text.contains("Name: Living Room\r\n"));
+    fn only_a_member_with_the_switch_on_presents_its_node_id() {
+        for (member_node_id, present_nodes, expected) in [
+            (None, false, "logical"),
+            (None, true, "logical"),
+            (Some("node-b"), false, "logical"),
+            (Some("node-b"), true, "node-b"),
+        ] {
+            assert_eq!(
+                presented_identifier("logical", member_node_id, present_nodes),
+                expected,
+                "{member_node_id:?} present_nodes={present_nodes}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_member_response_follows_the_switch_and_always_names_both_ids() {
+        for (present_nodes, resource) in [(false, "logical"), (true, "node-b")] {
+            let response = response_for(
+                &Advertisement {
+                    instance_id: "logical",
+                    name: "Living Room",
+                    node_id: Some("node-b"),
+                    present_nodes,
+                },
+                "0.2.0",
+                32400,
+            );
+            let text = String::from_utf8(response).expect("utf8");
+            assert!(
+                text.contains(&format!("Resource-Identifier: {resource}\r\n")),
+                "{text}"
+            );
+            assert!(text.contains("Logical-Identifier: logical\r\n"));
+            assert!(text.contains("Node-Identifier: node-b\r\n"));
+            assert!(text.contains("Name: Living Room\r\n"));
+        }
     }
 
     #[test]

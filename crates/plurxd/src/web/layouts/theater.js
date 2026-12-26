@@ -98,7 +98,7 @@ function theaterChrome(active, inner){
     ? `<button class="ghost sm getappbtn" onclick="showInstall()" title="Install the ${APP_NAME} app">Get app</button>` : "";
   mountLayoutFrame(`
    <div class="layout-frame" data-layout-shell><header class="th-top">
-     <a href="#/" class="logo">${APP_NAME}</a>
+     <a href="#/" class="logo">${APP_NAME}</a>${nodeLabelHtml()}
      <nav class="th-nav" aria-label="Main">${theaterNavHtml(active)}</nav>
      <span class="spacer"></span>
      <button class="dvr-global" id="dvr-global" onclick="location.hash='#/activity'" aria-label="Recording status"></button>
@@ -347,13 +347,10 @@ function theaterItemBody(p){
   const crumbs=pageHead(trail);
 
   // The kicker: kind above the title, the way a cinema detail page labels
-  // itself, with the year range beside it. `p.years` is the MODEL's range —
-  // gathered from the seasons' air dates plus the item's own — and is not
-  // recomputed here. That single field is 12 lines of duplicated cascade in
-  // classicItemBody and catalogItemBody, and it is the headline example in the
-  // G3 record of the abstraction failing one layer down.
-  const yrs = p.years ? `${p.years.from}${p.years.to>p.years.from?'–'+p.years.to:''}` : '';
-  const kick=[esc(itemKindLabel(it)), yrs].filter(Boolean).join(' · ');
+  // itself, with the item's span beside it: a season's air dates, otherwise
+  // the MODEL's year range. Every layout formats it with itemSpanText.
+  const yrs = itemSpanText(p);
+  const kick=[esc(itemKindLabel(it)), esc(yrs)].filter(Boolean).join(' · ');
 
   const chips=[];
   if(it.recorded_at) chips.push(`<span>${esc(fmtDate(it.recorded_at))}</span>`);
@@ -420,12 +417,12 @@ function theaterItemBody(p){
     }).join("");
   } else if(p.shape==="episodes"){
     const a=watchControls(it);
-    acts=(a?`<div class="actions">${a}</div>`:'')+offloadContainerActions(it);
+    acts=bingeStripSlot(it)+(a?`<div class="actions">${a}</div>`:'')+offloadContainerActions(it);
     rest=`<h2 class="section">${p.children.length} episode${p.children.length>1?'s':''}</h2>
       <div class="eplist">${p.children.map(episodeRow).join("")}</div>`;
   } else if(p.shape==="children"){
     const a=watchControls(it);
-    acts=(a?`<div class="actions">${a}</div>`:'')+offloadContainerActions(it);
+    acts=bingeStripSlot(it)+(a?`<div class="actions">${a}</div>`:'')+offloadContainerActions(it);
     // `p.childLabel` straight, with no folder re-test on top of it: the model
     // already answers 'Contents' for a folder, 'Seasons' for a show and
     // 'Episodes' otherwise. classic and catalog both wrap it in a ternary that
@@ -447,7 +444,7 @@ function theaterItemBody(p){
       <div class="th-dposter">${artHtml(it)}</div>
       <div class="th-fg">${crumbs}
         ${kick?`<div class="th-kick">${kick}</div>`:''}
-        <h1>${esc(it.title)}${editBtn}${artBtn}${p.canFixMatch?fixMatchButton(p,"th-admin"):""}</h1>${bookByline(it)}
+        <h1>${itemTitleHtml(it)}${editBtn}${artBtn}${p.canFixMatch?fixMatchButton(p,"th-admin"):""}</h1>${bookByline(it)}
         ${chips.length?`<div class="chips">${chips.join("")}</div>`:''}
         ${ratingsSlot(it)}
         ${(it.tags&&it.tags.length)?`<div class="chips th-tags">${it.tags.map(t=>`<span>${esc(t)}</span>`).join("")}</div>`:''}

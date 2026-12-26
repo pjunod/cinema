@@ -64,7 +64,7 @@ class WorkerControlCiTests(unittest.TestCase):
             "rust-toolchain.toml",
             "scripts/check-worker-control",
             "validation/worker_control_resume.py",
-            "verification/worker-control/toolchain.json",
+            "formal/worker-control/toolchain.json",
             WORKFLOW,
         ):
             with self.subTest(path=path):
@@ -86,7 +86,7 @@ class WorkerControlCiTests(unittest.TestCase):
         header = self.proof.split("    steps:\n", 1)[0]
         self.assertIn("    container:\n", header)
         self.assertIn("/noirr/plurx-ci@sha256:"
-                      "6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d", header)
+                      "0bceeb18293884dc3dd0fb4a8b1516d8083f69bdde97f7ad779c81d2945b34bc", header)
         self.assertIn("        password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}\n", header)
         self.assertIn("        shell: bash\n", header)
         self.assertNotIn("dtolnay/rust-toolchain", self.proof)
@@ -138,7 +138,7 @@ class WorkerControlCiTests(unittest.TestCase):
         ))
         run = cache.split("        run: |\n", 1)[1]
         run = "\n".join(line.removeprefix("          ") for line in run.splitlines())
-        manifest_path = ROOT / "verification/worker-control/toolchain.json"
+        manifest_path = ROOT / "formal/worker-control/toolchain.json"
         manifest = json.loads(manifest_path.read_text())
         archive = manifest["platforms"]["Linux-x86_64"]["archive"]
         version = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
@@ -147,8 +147,8 @@ class WorkerControlCiTests(unittest.TestCase):
         token = "offline-contract-token"
         variants = {
             "valid": run,
-            "wrong-manifest": run.replace("verification/worker-control/toolchain.json",
-                                          "verification/durable-jobs/toolchain.json"),
+            "wrong-manifest": run.replace("formal/worker-control/toolchain.json",
+                                          "formal/durable-jobs/toolchain.json"),
             "wrong-tool": run.replace(archive, "tla2tools-1.7.4.jar"),
             "redirect": run.replace("curl -q ", "curl -q --location "),
             "auth-retained": run.replace("unset PLURX_WORKER_CACHE_TOKEN", ":"),
@@ -185,8 +185,8 @@ Path(option('--output')).write_bytes(b'offline pinned archive fixture')
                 with self.subTest(variant=name):
                     case = fixture / name
                     case.mkdir()
-                    for relative in ("verification/worker-control/toolchain.json",
-                                     "verification/durable-jobs/toolchain.json"):
+                    for relative in ("formal/worker-control/toolchain.json",
+                                     "formal/durable-jobs/toolchain.json"):
                         target = case / relative
                         target.parent.mkdir(parents=True, exist_ok=True)
                         target.write_bytes((ROOT / relative).read_bytes())
@@ -227,7 +227,9 @@ Path(option('--output')).write_bytes(b'offline pinned archive fixture')
             lines.append(line.removeprefix("          "))
         values = dict(PAPERWORK_RESULT="success", SCOPE_RESULT="success", STRUCTURE_RESULT="success",
                       PREFLIGHT_RESULT="success", RUST_UNITS_REQUIRED="true", RUST_UNITS_RESULT="success",
+                      RUST_REQUIRED="false", RUST_REUSE_RESULT="skipped", RUST_REUSED="",
                       RUST_RESULT="skipped", WEB_RESULT="skipped", APPLE_RESULT="skipped",
+                      APPLE_REQUIRED="false", DESKTOP_MACOS_REQUIRED="false",
                       ANDROID_RESULT="skipped", **outputs)
         environment = {key: value for key, value in os.environ.items()
                        if key not in {"WORKER_CONTROL_REQUIRED", "WORKER_CONTROL_RESULT"}}
@@ -304,7 +306,7 @@ class WorkerControlSelectionTests(unittest.TestCase):
 
     def test_an_input_change_selects_the_proof(self) -> None:
         for path in ("crates/plurx-worker-control/src/lib.rs", "Cargo.lock",
-                     ".forgejo/workflows/main-fast-lane.yml", "verification/worker-control/new.json"):
+                     ".forgejo/workflows/main-fast-lane.yml", "formal/worker-control/new.json"):
             with self.subTest(path=path):
                 self.write(path, f"changed {path}\n")
                 head = self.commit()

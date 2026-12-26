@@ -65,7 +65,10 @@ class TVNavigationTestCase: XCTestCase {
 
     func connectManually(origin: String, in app: XCUIApplication) {
         let manual = app.buttons["Add server manually"]
-        reachForSetup(manual, in: app, limit: 8)
+        // Every server advertised on the runner's network has a row above
+        // this button, so the walk is as long as that list, not a fixed one.
+        let discovered = app.buttons.matching(NSPredicate(format: "label ENDSWITH %@", ", Cinema server")).count
+        reachForSetup(manual, in: app, limit: discovered + 8)
         assertFocus(manual, in: app, context: "Manual fixture server setup")
         remote.press(.select)
         let address = app.textFields.firstMatch
@@ -160,6 +163,13 @@ class TVNavigationTestCase: XCTestCase {
         }, object: nil)
         XCTAssertEqual(XCTWaiter.wait(for: [closed], timeout: 5), .completed,
                        "Back must close the system keyboard: \(app.debugDescription)")
+    }
+
+    func waitUntil(_ context: String, app: XCUIApplication, timeout: TimeInterval,
+                           condition: @escaping () -> Bool) {
+        let expectation = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in condition() }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [expectation], timeout: timeout), .completed,
+                       "\(context): \(app.debugDescription)")
     }
 
     /// Bounded setup steering only; never used to prove the measured journey.

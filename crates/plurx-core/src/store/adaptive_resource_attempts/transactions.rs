@@ -9,6 +9,7 @@ use super::{
     schema::{self, quote, Layout},
     *,
 };
+use crate::store::sharing::{self, Statement, Value};
 
 mod adoption;
 mod staged_adoption;
@@ -188,6 +189,52 @@ macro_rules! impl_attempt_store {
 }
 pub(crate) use impl_attempt_store;
 
+/// One attempt transaction, in order.
+///
+/// Most of its statements are small and carry their values as quoted text.
+/// A write to `media_sessions` must not: it compiles every trigger on that
+/// table, about 1.6 MB of program, inside each node's serial apply. Its text
+/// has to stay the same for the compiled statement to be found again, so its
+/// values travel beside it.
+#[derive(Clone, Default)]
+pub(crate) struct Statements(Vec<Statement>);
+
+impl Statements {
+    pub(super) fn push(&mut self, sql: String) {
+        debug_assert!(
+            !sql.starts_with("UPDATE media_sessions"),
+            "bind a session write's values: {sql}"
+        );
+        self.0.push((sql, Vec::new()));
+    }
+    /// `$N` takes the Nth value and may repeat.
+    pub(super) fn push_bound(&mut self, sql: &str, values: Vec<Value>) -> Result<(), StoreError> {
+        self.0.push(sharing::ordered(sql, values)?);
+        Ok(())
+    }
+}
+impl Extend<String> for Statements {
+    fn extend<I: IntoIterator<Item = String>>(&mut self, statements: I) {
+        for sql in statements {
+            self.push(sql);
+        }
+    }
+}
+impl From<Vec<String>> for Statements {
+    fn from(statements: Vec<String>) -> Self {
+        let mut all = Self::default();
+        all.extend(statements);
+        all
+    }
+}
+impl IntoIterator for Statements {
+    type Item = Statement;
+    type IntoIter = std::vec::IntoIter<Statement>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
+    }
+}
+
 /// Implemented in the two leased session backend files, using with_conn and
 /// SessionClient's certified layout dispatch respectively. Never a second DB.
 #[async_trait]
@@ -197,7 +244,7 @@ pub(crate) trait Backend: Send + Sync {
     }
     async fn attempt_layout(&self) -> Result<Layout, StoreError>;
     async fn attempt_read(&self, sql: String) -> Result<Vec<String>, StoreError>;
-    async fn attempt_transaction(&self, statements: Vec<String>) -> Result<(), StoreError>;
+    async fn attempt_transaction(&self, statements: Statements) -> Result<(), StoreError>;
     async fn attempt_activate(
         &self,
         plan: &AdoptionPlan,
@@ -555,11 +602,11 @@ impl Operation<'_> {
         }
         encode(&claim)
     }
-    fn open(&self, layout: Layout, outage: schema::OutageFence) -> Result<Vec<String>, StoreError> {
+    fn open(&self, layout: Layout, outage: schema::OutageFence) -> Result<Statements, StoreError> {
         let claim = quote(&self.claim()?);
-        Ok(vec![schema::assertion(&schema::ready_guard_for(layout, outage)),schema::assertion(&format!("NOT EXISTS(SELECT 1 FROM media_resource_operations WHERE operation_id={}) AND NOT EXISTS(SELECT 1 FROM media_resource_close_operations WHERE operation_id={})",quote(&self.context.operation_id.to_string()),quote(&self.context.operation_id.to_string()))),format!("UPDATE media_resource_schema SET mutation_claim={claim} WHERE singleton=1 AND revision<9223372036854775807 AND mutation_claim IS NULL"),schema::assertion(&format!("EXISTS(SELECT 1 FROM media_resource_schema WHERE singleton=1 AND mutation_claim={claim})"))])
+        Ok(vec![schema::assertion(&schema::ready_guard_for(layout, outage)),schema::assertion(&format!("NOT EXISTS(SELECT 1 FROM media_resource_operations WHERE operation_id={}) AND NOT EXISTS(SELECT 1 FROM media_resource_close_operations WHERE operation_id={})",quote(&self.context.operation_id.to_string()),quote(&self.context.operation_id.to_string()))),format!("UPDATE media_resource_schema SET mutation_claim={claim} WHERE singleton=1 AND revision<9223372036854775807 AND mutation_claim IS NULL"),schema::assertion(&format!("EXISTS(SELECT 1 FROM media_resource_schema WHERE singleton=1 AND mutation_claim={claim})"))].into())
     }
-    fn finish(&self, statements: &mut Vec<String>) -> Result<(), StoreError> {
+    fn finish(&self, statements: &mut Statements) -> Result<(), StoreError> {
         // SQL no-ops cannot mint history: both projections must advance.
         statements.push(schema::assertion(&format!("EXISTS(SELECT 1 FROM media_resource_requests r WHERE {} AND r.sequence={} AND r.last_operation_id={} AND r.last_payload_digest={}) AND EXISTS(SELECT 1 FROM media_resource_attempts a WHERE a.attempt_id={} AND a.key_json={} AND a.sequence={} AND a.last_operation_id={} AND a.last_payload_digest={})", request_predicate(self.binding,"r"),self.context.expected_request_sequence+1,quote(&self.context.operation_id.to_string()),quote(&self.payload),quote(&self.key.attempt_id.to_string()),quote(&encode(self.key)?),self.context.expected_attempt_sequence+1,quote(&self.context.operation_id.to_string()),quote(&self.payload))));
         let history = if self.durable_action() == "close" {
@@ -705,7 +752,7 @@ fn playback_context(binding: &RequestBinding, layout: Layout) -> impl Iterator<I
 async fn execute<B: Backend>(
     store: &B,
     operation: &Operation<'_>,
-    mut statements: Vec<String>,
+    mut statements: Statements,
 ) -> Result<AttemptMutation, StoreError> {
     operation.finish(&mut statements)?;
     store.attempt_transaction(statements).await?;
@@ -811,7 +858,53 @@ pub(crate) async fn claim<B: Backend>(
     statements.push(format!("INSERT INTO media_sessions(incarnation_id,session_id,user_id,playback_id,request_fingerprint,owner_node_id,owner_epoch,lease_expires_at_ms,state,recipe_json,response_json,publication_ready_at_ms,updated_at_ms,recovery_epoch{columns}) VALUES({},{},{user},{},{},{},{},{},'starting','{{}}','{{}}',{},{},{}{values})",quote(&key.route_incarnation_id.to_string()),quote(&key.session_id.to_string()),quote(&binding.playback_id),quote(&binding.request_fingerprint),quote(&key.worker_node_id),key.owner_epoch,binding.original_deadline_ms,crate::domain::MEDIA_SESSION_PUBLICATION_BLOCKED,input.context.now_ms,quote(&binding.recovery_epoch.to_string())));
     statements.push(format!("INSERT INTO job_leases(resource,owner_node_id,fence,revision,expires_at_ms,updated_at_ms) VALUES({},{},{},1,{},{})",quote(&format!("session:{}",key.route_incarnation_id)),quote(&key.worker_node_id),key.owner_epoch,binding.original_deadline_ms,input.context.now_ms));
     statements.push(schema::assertion(&format!("EXISTS(SELECT 1 FROM media_sessions s JOIN job_leases l ON l.resource='session:'||s.incarnation_id WHERE s.incarnation_id={} AND s.session_id={} AND s.state='starting' AND s.owner_node_id={} AND s.owner_epoch={} AND s.publication_ready_at_ms={} AND s.lease_expires_at_ms={} AND l.owner_node_id=s.owner_node_id AND l.fence=s.owner_epoch AND l.expires_at_ms=s.lease_expires_at_ms)",quote(&key.route_incarnation_id.to_string()),quote(&key.session_id.to_string()),quote(&key.worker_node_id),key.owner_epoch,crate::domain::MEDIA_SESSION_PUBLICATION_BLOCKED,binding.original_deadline_ms)));
-    execute(store, &operation, statements).await
+    match execute(store, &operation, statements).await {
+        Err(error) => fenced_worker_refusal(store, &operation, error).await,
+        result => result,
+    }
+}
+
+/// Whether SQLite answered that one of this transaction's own assertions
+/// failed, so this copy of it changed nothing. An earlier copy of the same
+/// operation may still have committed. SQLite versions differ in how they
+/// print the constraint.
+pub fn assertion_failed(error: &StoreError) -> bool {
+    matches!(error, StoreError::Database(message)
+        if message.contains("CHECK constraint failed: passed=1")
+            || message.contains("CHECK constraint failed: passed = 1"))
+}
+
+/// Name a Claim that the worker's durable outage fence refused.
+///
+/// Only a failed assertion proves that this transaction rolled back. A
+/// transport error leaves its outcome unknown: the submitted Claim may still
+/// reach the log, so it stays an error and the origin replays or holds it.
+/// After an assertion the fence is read first and this operation's receipt
+/// second, because an earlier copy of the same Claim may have committed
+/// before the fence. Any other failure keeps its original error.
+async fn fenced_worker_refusal<B: Backend>(
+    store: &B,
+    operation: &Operation<'_>,
+    error: StoreError,
+) -> Result<AttemptMutation, StoreError> {
+    if store.attempt_outage_fence() != schema::OutageFence::Replicated || !assertion_failed(&error)
+    {
+        return Err(error);
+    }
+    let fenced = store
+        .attempt_read(format!(
+            "SELECT json_quote(NOT({})) AS payload",
+            schema::worker_unfenced_guard(&operation.key.worker_node_id)
+        ))
+        .await;
+    if !matches!(fenced.as_deref(), Ok([value]) if value == "1") {
+        return Err(error);
+    }
+    match replay(store, operation).await {
+        Ok(None) => Ok(AttemptMutation::Refused(AttemptRefusal::WorkerFenced)),
+        Ok(Some(committed)) => Ok(committed),
+        Err(_) => Err(error),
+    }
 }
 
 pub(crate) async fn prepared<B: Backend>(
@@ -1152,7 +1245,10 @@ pub(crate) async fn close<B: Backend>(
     let route = quote(&key.route_incarnation_id.to_string());
     let lease = quote(&format!("session:{}", key.route_incarnation_id));
     statements.push(schema::assertion(&format!("EXISTS(SELECT 1 FROM media_sessions s JOIN job_leases l ON l.resource={lease} WHERE s.incarnation_id={route} AND s.session_id={} AND s.user_id={} AND s.playback_id={} AND s.request_fingerprint={} AND s.recovery_epoch={} AND s.owner_node_id={} AND s.owner_epoch={} AND s.state='starting' AND s.publication_ready_at_ms={} AND s.updated_at_ms<={now} AND l.owner_node_id=s.owner_node_id AND l.fence=s.owner_epoch AND l.revision<9223372036854775807 AND l.updated_at_ms<={now})",quote(&key.session_id.to_string()),binding.principal.local_user_id().ok_or_else(invalid)?,quote(&binding.playback_id),quote(&binding.request_fingerprint),quote(&binding.recovery_epoch.to_string()),quote(&key.worker_node_id),key.owner_epoch,crate::domain::MEDIA_SESSION_PUBLICATION_BLOCKED)));
-    statements.push(format!("UPDATE media_sessions SET state='ended',lease_expires_at_ms=min(lease_expires_at_ms,{now}),updated_at_ms={now} WHERE incarnation_id={route} AND state='starting'"));
+    statements.push_bound(
+        "UPDATE media_sessions SET state='ended',lease_expires_at_ms=min(lease_expires_at_ms,$1),updated_at_ms=$1 WHERE incarnation_id=$2 AND state='starting'",
+        vec![now.into(), key.route_incarnation_id.into()],
+    )?;
     statements.push(format!("UPDATE job_leases SET expires_at_ms=min(expires_at_ms,{now}),revision=revision+1,updated_at_ms={now} WHERE resource={lease} AND owner_node_id={} AND fence={}",quote(&key.worker_node_id),key.owner_epoch));
     statements.push(advance_attempt(&operation, ",phase='closed'"));
     statements.push(advance_request(&operation, ""));
@@ -1228,7 +1324,9 @@ pub(crate) async fn close_adopted<B: Backend>(
     let playback = quote(&binding.playback_id);
     let request_fingerprint = quote(&binding.request_fingerprint);
     let recovery_epoch = quote(&binding.recovery_epoch.to_string());
-    let ended = format!("EXISTS(SELECT 1 FROM media_sessions s JOIN job_leases l ON l.resource={lease} WHERE s.incarnation_id={route} AND s.session_id={session} AND {route_owner}={owner} AND s.user_id={user} AND s.playback_id={playback} AND s.request_fingerprint={request_fingerprint} AND s.recovery_epoch={recovery_epoch} AND s.owner_node_id={node} AND s.owner_epoch={owner_epoch} AND s.state='ended' AND s.publication_ready_at_ms={} AND s.lease_expires_at_ms<={now} AND s.updated_at_ms<={now} AND l.owner_node_id={node} AND l.fence={owner_epoch} AND l.expires_at_ms<={now}) AND NOT EXISTS(SELECT 1 FROM media_playback_pointers WHERE current_incarnation_id={route})",crate::domain::MEDIA_SESSION_PUBLICATION_BLOCKED);
+    // `ended` is final. An End blocks publication, and completing its terminal
+    // projection later clears that again, so publication proves nothing here.
+    let ended = format!("EXISTS(SELECT 1 FROM media_sessions s JOIN job_leases l ON l.resource={lease} WHERE s.incarnation_id={route} AND s.session_id={session} AND {route_owner}={owner} AND s.user_id={user} AND s.playback_id={playback} AND s.request_fingerprint={request_fingerprint} AND s.recovery_epoch={recovery_epoch} AND s.owner_node_id={node} AND s.owner_epoch={owner_epoch} AND s.state='ended' AND s.lease_expires_at_ms<={now} AND s.updated_at_ms<={now} AND l.owner_node_id={node} AND l.fence={owner_epoch} AND l.expires_at_ms<={now}) AND NOT EXISTS(SELECT 1 FROM media_playback_pointers WHERE current_incarnation_id={route})");
     let rows = store
         .attempt_read(format!(
             "SELECT CASE WHEN ({}) THEN json_quote(({ended})) ELSE 'unavailable' END AS payload",

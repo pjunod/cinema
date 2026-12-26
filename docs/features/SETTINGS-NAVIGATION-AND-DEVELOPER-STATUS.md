@@ -169,16 +169,29 @@ below are history. Per-item rulings and the Fable review are in
 | Playback → Advanced server delivery | Reordered VOD frames |
 | Sharing | Cinema shared libraries switch |
 | Remotes & devices (new tab, also the non-admin device page) | Companion remotes · Background invitations · this device's CEC, receiver and companion preferences |
+| Cluster | Show individual nodes, in Cluster settings · Public address, its own card (both 2026-12-24) |
 | Integrations | Jellyfin client compatibility |
 | System | HTTPS · Playback restart recovery (read-only, collapsed) |
 | Always on, switch removed | Adaptive Auto quality · Fit Auto to display · Network priors · Rolling output retention · Content-aware encoding |
 | Removed | CODECS on SDR master playlists (feature and code deleted) · advisory-only cards: Indexing while serving, Applied view, Create plan, Processed DV upgrade, Diagnostic ZIP reports |
+
+**Decision, 2026-12-24 (autonomous, pending the owner's check).** Both Cluster
+items moved as the last slice of the
+[agreed design](../cluster/CLUSTER-IDENTITY-PRESENTATION.md#4-slices). Their two
+acceptance checks are **open, not run**: a real Plex-family client choosing the
+server with Show individual nodes off and on; one sign-in at a real public
+address surviving the stop of the node that served it.
 
 Old `#/settings/developer/<anchor>` links redirect to the new section
 (`DEVELOPER_MOVED` in `web/pages/settings-panels.js`). The Apple and Android
 Developer screens are gone; their items moved the same way.
 
 ## Developer lifecycle — every card graduates
+
+2026-12-22: the Apple and Android apps have a Developer heading again, holding
+one advisory
+entry with no switch, [On-device captions](DEVICE-CAPTIONS.md). It leaves once
+the feature is measured on devices.
 
 Paul's rule, 2026-09-28: *"If it's a fully active option, then there's no
 reason to have it in the dev tab. If it's still not fully active or tested or
@@ -317,7 +330,8 @@ needed and no stored choice moved.
 
 *Cluster settings* is a new section below the Cluster health board. It is
 drawn only on a clustered server, as the switches it holds mean nothing on a
-single node. The PGS overlay and quality switching sit in Playback's main
+single node. Public address works without a cluster, so its card and Show
+individual nodes, which stops its redirect, are drawn there too. The PGS overlay and quality switching sit in Playback's main
 section, not inside Advanced server delivery: they are viewer-visible
 choices, not delivery tuning.
 

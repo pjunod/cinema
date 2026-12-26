@@ -223,8 +223,8 @@ fn bootstrap_package_with_origin(
     }
     Ok(installed)
 }
-/// An install or upgrade finishes whatever transaction the last one left
-/// open instead of refusing to begin. Returns whether a superseded upgrade
+/// An install, upgrade or uninstall finishes whatever transaction the last
+/// operation left open instead of refusing to begin. Returns whether a superseded upgrade
 /// was still meant to leave the daemon running, which this bootstrap honours.
 ///
 /// A transaction stuck at `Restoring` has already promoted its closure; only
@@ -232,9 +232,10 @@ fn bootstrap_package_with_origin(
 /// start that superseded daemon just so this bootstrap can stop it again, and
 /// a candidate that never becomes ready would block every later install.
 /// Verifying the promotion and committing it hands startup to this bootstrap.
+/// A restart stuck there changed no files, so its identity check suffices.
 /// Every other natively recoverable phase runs the same recovery as
 /// `plurx-recovery --transaction`. Anything else still needs a person.
-fn settle_unfinished(old: &InstallationV1) -> Result<bool> {
+pub(crate) fn settle_unfinished(old: &InstallationV1) -> Result<bool> {
     settle_unfinished_in(
         old,
         home_for(old.owner_uid).map(|home| home.join("Applications")),
@@ -257,19 +258,27 @@ fn settle_unfinished_in(
         crate::transaction::ensure_resolved(old, Some(&j))?;
     }
     if j.phase == Phase::Restoring {
+        let unchanged = crate::transaction::restores_unchanged(old, &j);
         let apps = apps?;
-        verify_promoted_installation_at(old, &store, &j, &apps.join("Plurx Server.app"))?;
+        if !unchanged {
+            verify_promoted_installation_at(old, &store, &j, &apps.join("Plurx Server.app"))?;
+        }
         if launching()? {
             return Err(Error::new(
                 ErrorCode::Busy,
                 "the previous candidate is still launching; retry the install",
             ));
         }
+        if unchanged {
+            // The bootstrap carries the start intent itself.
+            store.settle_unchanged(old, true)?;
+            return Ok(crate::transaction::wants_running(&j));
+        }
         // An older journal with no recorded start request carries no intent.
         let wanted_running = restore_running(&store, &j)?.unwrap_or(false);
         j.transition(Phase::Committed)?;
         j.start_permit_expires = None;
-        let handover = "promoted closure verified; a later install took over its daemon start";
+        let handover = "installed files verified; a later operation took over its daemon start";
         j.detail = Some(match j.detail.take() {
             Some(failure) => format!("{failure}; {handover}"),
             None => handover.into(),
@@ -1943,6 +1952,49 @@ mod restoration_tests {
         assert!(
             !settle_unfinished_in(&i, Ok(scratch.clone()), || Ok(false)).expect("nothing left"),
             "a settled installation has nothing to finish"
+        );
+
+        // A restart whose daemon outlasted the readiness wait changed no
+        // files; it must not block every later install and uninstall.
+        let store = TransactionStore::locked(&i).expect("store");
+        let restart = uuid::Uuid::new_v4().to_string();
+        j.transaction_id = restart.clone();
+        j.operation = crate::protocol::Operation::Restart;
+        j.old_version = i.current_version.clone();
+        j.target_version = None;
+        j.initial_running = true;
+        j.phase = Phase::Restoring;
+        store
+            .transactions
+            .child(&restart, true)
+            .expect("restart transaction")
+            .write_json("installation-before.json", &i)
+            .expect("retained identity");
+        store.save(&j).expect("stuck restart");
+        store
+            .root
+            .write_json(
+                "active.json",
+                &serde_json::json!({"schema_version": 1, "transaction_id": restart}),
+            )
+            .expect("active restart");
+        drop(store);
+        assert!(crate::transaction::native_recoverable(&i, &j));
+        let mut replaced = i.clone();
+        replaced.current_commit = "b".repeat(40);
+        settle_unfinished_in(&replaced, Ok(scratch.clone()), || Ok(false))
+            .expect_err("files replaced since the restart need a person");
+        assert!(
+            settle_unfinished_in(&i, Ok(scratch.clone()), || Ok(false)).expect("settled restart"),
+            "the restarted daemon was meant to run"
+        );
+        assert_eq!(
+            TransactionStore::locked(&i)
+                .expect("store")
+                .load(&restart)
+                .expect("restart journal")
+                .phase,
+            Phase::Committed
         );
         std::fs::remove_dir_all(scratch).expect("cleanup");
     }

@@ -198,9 +198,35 @@ claim. A bounded source packet scan proves copy for supported 48 kHz AAC-LC,
 AC-3 and E-AC-3. The proof reads at most 64 MiB of packet census output
 per track in two seconds and retains up to 64 MiB of packet evidence for
 the whole group. The AAC path handles tracks outside the proven copy
-envelope. The plans cut on the nearest audio packet boundary to each
+envelope, with one exception for a fresh start: when muxed delivery would
+copy the selected soundtrack and the split cannot prove that copy, the
+split is refused and the muxed copy serves the title. A title with several
+soundtracks whose selected source is AAC with at most two channels stays
+split, because its AAC encode keeps the codec and layout and the viewer
+keeps in-place switching. The plans cut on the nearest audio packet boundary to each
 video boundary. The legacy continuous encoder
 keeps its fixed AAC grid.
+
+The split preference does not cost a client audio the split cannot carry.
+Indexed split serves only AVC video and has no DTS rendition. A
+split-capable client therefore keeps the qualified muxed copy of the soundtrack selected at create: TrueHD or DTS
+on HEVC titles, DTS on AVC ones, on both the prepared and the rolling muxed
+copy. A title started on another soundtrack is still split, and switching to
+DTS inside that session plays an encoded rendition. A client that admits the prepared TrueHD
+rendition offers both for an AVC title: the owner issues the split when that
+rendition is ready. Until then it queues the preparation and serves the muxed
+TrueHD copy, so that play has no in-place soundtrack switching.
+
+A Dolby Vision source delivered as its HDR10 base layer keeps its split only
+where a picture upgrade can follow, because the in-place upgrade rides on the
+rolling split ([audio plan](AUDIO-TRANSPORT-PARITY-PLAN.md) 3.1). That needs
+Dolby Vision HDR processing switched on, a source the processing supports,
+and a client that plays its output (`hvc1` in fMP4 over HLS) and reports its
+audio output route. These are the upgrade's own admission rules, asked before the audio carrier is chosen.
+Anywhere else the muxed copy serves the soundtrack as above. The choice is
+made at create; changing the setting applies to the next start. An explicit
+`split_audio=false`, which the Linux player sends for a title with one
+soundtrack, still takes the muxed copy.
 
 The owner opens the entire child group privately. It verifies each child
 init, reserves AAC capacity and checks the master before attaching a

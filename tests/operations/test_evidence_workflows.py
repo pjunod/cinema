@@ -212,7 +212,7 @@ class EvidenceWorkflowCase(unittest.TestCase):
             self.assertEqual(command[-5:], [selector, "--", "--exact", "--ignored", "--test-threads=1"])
 
     def test_runtime_sweeps_do_not_trigger_on_prs_or_main_pushes(self) -> None:
-        for name in ("ci", "effort-ci", "lint", "cluster-store-backstop",
+        for name in ("ci", "effort-ci", "lint",
                      "release-readiness", "validation-nightly"):
             workflow = self.read(f".forgejo/workflows/{name}.yml")
             triggers = workflow.split("on:\n", 1)[1].split("\njobs:", 1)[0]
@@ -283,14 +283,10 @@ class EvidenceWorkflowCase(unittest.TestCase):
             "`pull_request` `labeled` with `fast-lane`",
             "remove the label before",
         )
-        # `swarm/` and AGENTS.md carry none of these today, and they are in
-        # scope precisely so they still carry none tomorrow: the fleet reads
-        # its role prompts, not this repository's docs, and the harness plan
-        # records two separate occasions when a process change reached docs/
-        # and never reached swarm/.
+        # AGENTS.md carries none of these today, and it is in scope precisely
+        # so it still carries none tomorrow.
         candidates = [
             *ROOT.glob("docs/**/*.md"),
-            *ROOT.glob("swarm/*.txt"),
             ROOT / "AGENTS.md",
         ]
         offenders = []
@@ -547,7 +543,9 @@ class EvidenceWorkflowCase(unittest.TestCase):
         hidden = apple_policy.split("case .hidden:", 1)[1].split("case .transport:", 1)[0]
         self.assertIn("case .left, .right, .up, .down, .select, .tapSurface: .reveal", hidden)
         self.assertNotIn("controller.skip", hidden)
-        self.assertIn("skipped Apple HEVC tier normalization", hls)
+        # High-tier titles keep their own init and a real master.
+        self.assertNotIn("tier normalization", hls)
+        self.assertNotIn("should_serve_high_tier_media_playlist", hls)
 
     def test_prepared_switches_preserve_authority_and_real_frame_evidence(self) -> None:
         apple = self.read("clients/apple/Sources/PlayerController.swift")

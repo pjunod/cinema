@@ -62,6 +62,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.foundation.lazy.LazyListLayoutInfo
+import androidx.compose.foundation.lazy.grid.LazyGridLayoutInfo
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.selected
@@ -87,11 +90,21 @@ import tv.plurx.app.remote.*
 
 /**
  * Whether a television moves focus from Back to the first poster now: once,
- * in the grid, when there is a poster, and only while the viewer is still on
- * Back where arrival put them.
+ * when there is a poster, and only while the viewer is still on Back where
+ * arrival put them.
  */
-internal fun libraryArrivalFocusOnPoster(television: Boolean, rows: Boolean, arrivalDone: Boolean, backFocused: Boolean, hasTitles: Boolean): Boolean =
-    television && !rows && !arrivalDone && backFocused && hasTitles
+internal fun libraryArrivalFocusOnPoster(television: Boolean, arrivalDone: Boolean, backFocused: Boolean, hasTitles: Boolean): Boolean =
+    television && !arrivalDone && backFocused && hasTitles
+
+private fun LazyListLayoutInfo.roomBelow(): Float {
+    val last = visibleItemsInfo.lastOrNull()?.takeIf { it.index == totalItemsCount - 1 } ?: return Float.POSITIVE_INFINITY
+    return (last.offset + last.size + afterContentPadding - viewportEndOffset).toFloat()
+}
+
+private fun LazyGridLayoutInfo.roomBelow(): Float {
+    val last = visibleItemsInfo.lastOrNull()?.takeIf { it.index == totalItemsCount - 1 } ?: return Float.POSITIVE_INFINITY
+    return (last.offset.y + last.size.height + afterContentPadding - viewportEndOffset).toFloat()
+}
 
 internal enum class WatchFilter(val label: String) {
     Everything("Everything"), Unwatched("Unwatched"), InProgress("In progress"), Watched("Watched")
@@ -194,18 +207,18 @@ internal fun LibraryScreen(
     // before then let that reinforce pull focus back to Back.
     var backSettled by remember { mutableStateOf(false) }
     RequestInitialFocus(backFocus, onFocusRequested = { backSettled = true })
-    // Back is only the stop focus waits on while titles load. Once the grid
-    // has a poster, a television starts on it (UI design reference §3, focus
-    // rule 1: "the first item of the first row"), unless the viewer has
-    // already moved off Back. Rows keep Back: their first card belongs to the
-    // shared MediaRow, which owns its own focus memory.
+    // Back is only the stop focus waits on while titles load. Once there is a
+    // poster, a television starts on it (UI design reference §3, focus rule 1:
+    // "the first item of the first row"), unless the viewer has already moved
+    // off Back. In Rows that is the first row, which hands focus to its card.
     val television = formFactor == FormFactor.Television
     val firstPosterFocus = remember { FocusRequester() }
+    val firstRowFocus = remember { FocusRequester() }
     var backFocused by remember { mutableStateOf(false) }
     var arrivalDone by rememberSaveable(libraryIds) { mutableStateOf(false) }
     RequestInitialFocus(
-        firstPosterFocus,
-        enabled = libraryArrivalFocusOnPoster(television, rows, arrivalDone, backFocused && backSettled, shown.isNotEmpty()),
+        if (rows) firstRowFocus else firstPosterFocus,
+        enabled = libraryArrivalFocusOnPoster(television, arrivalDone, backFocused && backSettled, if (rows) groups.isNotEmpty() else shown.isNotEmpty()),
         reinforce = false,
         onFocusRequested = { arrivalDone = true },
     )
@@ -213,6 +226,17 @@ internal fun LibraryScreen(
     val searchFocus = remember { FocusRequester() }
     RequestInitialFocus(searchFocus, enabled = searching, reinforce = false)
     val compact = formFactor == FormFactor.Compact
+    // Only a phone gives the toolbar's height back to the posters: a remote
+    // has to reach the toolbar with Up from anywhere in the list. One instance
+    // for the screen: it knows whether focus is inside, which a View switch
+    // made from the toolbar does not change.
+    val scrollsAway = toolbarScrollsAway()
+    val rowsNow by rememberUpdatedState(rows)
+    val collapse = remember {
+        LibraryToolbarCollapse { if (rowsNow) rowsState.layoutInfo.roomBelow() else gridState.layoutInfo.roomBelow() }
+    }
+    // Other titles start under a whole toolbar: a short result could not scroll it back.
+    LaunchedEffect(rows, filter) { collapse.show() }
 
     val choices: @Composable () -> Unit = {
         ChoicePicker(
@@ -255,9 +279,9 @@ internal fun LibraryScreen(
     }
 
     // One toolbar — Back, title and count, search, then the choices as chips
-    // in a row that scrolls sideways — pinned above the titles. It used to be
-    // a fixed stack of a title row, three full-width pickers, a search field
-    // and a second picker row: most of a television screen before the first
+    // in a row that scrolls sideways — above the titles, not among them. It
+    // used to be a fixed stack of a title row, three full-width pickers, a
+    // search field and a second picker row: most of a television screen before the first
     // poster (UI design reference §4 Library). It is one instance whatever
     // the titles below are doing, so the focused chip or search field
     // survives a sort, a search with no matches and the first page arriving.
@@ -273,8 +297,10 @@ internal fun LibraryScreen(
         Modifier
             .fillMaxSize()
             .windowInsetsPadding(safeDisplayInsets().only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
-            .navigationBarsPadding(),
+            .navigationBarsPadding()
+            .then(if (scrollsAway) Modifier.nestedScroll(collapse) else Modifier),
     ) {
+        CollapsingLibraryToolbar(collapse, hold = !scrollsAway || searching || shown.isEmpty() || load.error != null) {
         Column(Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(
                 Modifier.fillMaxWidth().padding(start = side - 12.dp, end = side),
@@ -286,7 +312,11 @@ internal fun LibraryScreen(
                     modifier = Modifier
                         .remoteAction("library:back", "Back") { onBack(); RemoteOutcome.Applied }
                         .focusRequester(backFocus)
-                        .onFocusChanged { backFocused = it.isFocused },
+                        .onFocusChanged {
+                            // Leaving Back ends the arrival: coming back to it later is the viewer's choice.
+                            if (backFocused && backSettled && !it.isFocused) arrivalDone = true
+                            backFocused = it.isFocused
+                        },
                 ) {
                     Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                 }
@@ -333,6 +363,7 @@ internal fun LibraryScreen(
             }
             LibraryLoadError(load.error, Modifier.padding(horizontal = side), retry)
         }
+        }
         when {
             load.loadedCount == 0 && !load.complete && load.error == null -> LoadingBox()
             load.error != null && load.decided.isEmpty() -> {
@@ -347,10 +378,12 @@ internal fun LibraryScreen(
             }
             rows -> LazyColumn(state = rowsState, contentPadding = PaddingValues(bottom = 32.dp)) {
                 rowItems(groups, key = { it.key }) { group ->
+                    val first = group.key == groups.firstOrNull()?.key
                     MediaRow(
                         title = "${group.label} · ${group.items.size}${if (load.complete) "" else " loaded"}",
                         remoteKey = "library-group:" + group.key,
                         items = group.items, posterWidth = rowWidth, landscape = landscape,
+                        arrivalFocusRequester = if (first) firstRowFocus else null,
                         onViewAll = { expandedGroup = group.key }, onOpen = { onOpenItem(it.id) },
                     )
                 }

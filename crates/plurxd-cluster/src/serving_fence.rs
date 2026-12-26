@@ -2874,16 +2874,24 @@ mod tests {
 mod desktop_shutdown_tests {
     use super::*;
 
-    #[tokio::test]
+    /// Far enough ahead that a runner stall cannot reach it on the wall clock.
+    /// The two expiry tests pause Tokio's clock and step over it.
+    const PREPARATION: Duration = Duration::from_secs(60 * 60);
+
+    fn preparation_deadline() -> u64 {
+        unix_ms() + PREPARATION.as_secs() * 1000
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn desktop_commit_is_nonexpiring_and_cancellation_cannot_reopen_it() {
         let fence = ServingFence::local();
         let token = fence
-            .begin_desktop_preparation_until(unix_ms() + 100)
+            .begin_desktop_preparation_until(preparation_deadline())
             .await
             .expect("desktop fence fixture admission");
         assert!(fence.commit_desktop_shutdown(token, 0).await);
         // The original bounded preparation is now owned by daemon shutdown.
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        tokio::time::advance(PREPARATION * 2).await;
         fence.cancel_planned_outage_preparation(token, 0).await;
         let cancellation = fence.retain_restart_cancellation();
         fence
@@ -2897,7 +2905,7 @@ mod desktop_shutdown_tests {
         assert!(fence.authority().try_restart_admission().await.is_none());
         assert_eq!(fence.current_planned_outage().await, Some(token));
         assert!(fence
-            .begin_restart_preparation_until(unix_ms() + 1000)
+            .begin_restart_preparation_until(preparation_deadline())
             .await
             .is_none());
     }
@@ -2986,18 +2994,18 @@ mod desktop_shutdown_tests {
         assert!(fence.commit_desktop_shutdown(token, 0).await);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn abandoned_preparation_expires_but_delayed_commit_never_succeeds() {
         let fence = ServingFence::local();
         let token = fence
-            .begin_desktop_preparation_until(unix_ms() + 30)
+            .begin_desktop_preparation_until(preparation_deadline())
             .await
             .expect("desktop fence fixture admission");
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        tokio::time::advance(PREPARATION * 2).await;
         assert!(!fence.commit_desktop_shutdown(token, 0).await);
         assert!(fence.try_restart_admission().await.is_some());
         let successor = fence
-            .begin_desktop_preparation_until(unix_ms() + 1000)
+            .begin_desktop_preparation_until(preparation_deadline())
             .await
             .expect("desktop fence fixture admission");
         fence.cancel_planned_outage_preparation(token, 0).await;

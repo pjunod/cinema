@@ -752,6 +752,21 @@ internal class PlaybackTargetDeadline(private val timeoutMs: Long = 8_000) {
         return true
     }
 
+    /**
+     * Starts the wait again without spending the one recovery. For a caller
+     * that answers the deadline by opening something different (the same
+     * media without tunnelling) and bounds that itself. A deadline that was
+     * already terminal stays terminal the next time it fires.
+     */
+    fun restartWait(event: Event, nowMs: Long, expectedOwner: Long? = null): Boolean {
+        if (expectedOwner != null && expectedOwner != owner) return false
+        if (generation != event.sequence || !fired) return false
+        fired = false
+        elapsedActiveMs = 0
+        observedAtMs = nowMs
+        return true
+    }
+
     fun nextSampleDelayMs(nowMs: Long): Long {
         if (generation == null || !wasActive || fired) return 1_000
         val elapsedSinceSample = (nowMs - observedAtMs).coerceAtLeast(0)

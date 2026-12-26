@@ -117,22 +117,47 @@ which Tailscale disconnects. The API key is sealed in one node's data
 directory (`sharing-network/authorization.json`) and never leaves it: the API
 key is a full user credential, so it is not replicated or sent to other nodes.
 
-*Hand-off (`sharing_handoff.rs`).* A node without the key asks the other
-committed members over the signed internal peer route
+*Hand-off (`sharing_handoff.rs`).* A node without the key asks the server
+designated to keep it over the signed internal peer route
 `POST /internal/cluster/sharing/node/key` (exact-request member
 authentication; every answer from the hand-off logic, refusals included, is
-signed, and only a request that fails peer authentication gets a bare 401). The
-route is open on learners and on nodes in maintenance, since the holder may be
-either. A malformed request is refused 400 before anything else, a node that
-does not hold the key answers 404, and each member may make each kind of
-request at most once per 20 s (429 `sharing_handoff_rate_limited`). The holder
-acts for the **requesting member's own device only**:
+signed, and only a request that fails peer authentication gets a bare 401).
+Before any server is designated, `join`, `keep` and `remove` go to the members
+in turn until one answers. The route is open on learners and on nodes in
+maintenance, since either may be asked. A malformed request is refused 400
+before anything else, and a node that does not hold the key answers 404 to
+everything but `node` (and `status`, which the designated node answers even
+when its key is unusable). Each member may make each kind of request at most
+once per interval (429 `sharing_handoff_rate_limited`): 20 s for `join`, `keep`
+and `remove`, 2 s for `issue`, `discard` and `accept`, and no limit for `status`,
+`node` and `accept_key`.
 
-| `op` | Holder does |
-|---|---|
-| `join` | Deletes the member's earlier recorded device, if any, then mints one single-use, 10-minute, preauthorized auth key and returns it sealed to the member |
-| `keep` | Disables key expiry for the member's device |
-| `remove` | Deletes the member's device; an already removed device counts as removed |
+| `op` | Who answers | What it does |
+|---|---|---|
+| `join` | Key holder | Deletes the member's earlier recorded device, if any, then mints one single-use, 10-minute, preauthorized auth key and returns it sealed to the member |
+| `keep` | Key holder | Records the member's device and disables its key expiry |
+| `remove` | Key holder | Deletes the member's device; an already removed device counts as removed |
+| `issue` | Key holder | Creates an invitation's device shares and returns the combined invitation sealed to the member. The member sends a stand-in secret, never the real one |
+| `status` | Designated server | Returns the account status that every member's page shows |
+| `discard` | Key holder | Removes one stranded share record |
+| `accept_key` | Key holder | Returns a one-time public key for the member's next `accept`, valid for 60 s |
+| `accept` | Key holder | Accepts another Cinema's device shares, when the key's user owns the member's Tailscale device, and returns one outcome per share |
+| `node` | Every member | Reports its own name, Tailscale setup and device, and whether it holds a key; no sign-in link |
+
+`join`, `keep` and `remove` act only for the **requesting member's own device**.
+`issue` acts for the server, restricted to this server's own open invitation
+with endpoints from its published addresses. `discard` is restricted to a
+stranded record: one awaiting cleanup that a fresh device listing shows the key
+cannot finish.
+
+`accept` names the asking member's own Tailscale device. Tailscale gives an
+accepted share to the key's user alone, so the holder reads the key's owner
+from Tailscale (`tailnet/-/keys/{id}`, then `users/{id}`) and accepts nothing
+unless that login owns the named, untagged, non-external device in its own
+listing. Whoever reads a link on a cleartext peer link could accept it instead,
+so the member first asks for a one-time X25519 key (`accept_key`) and seals the
+links to it. A holder from before these operations answers 400, and the member
+shows the links.
 
 The join key is sealed because the peer link may be cleartext on a trusted
 network: the member sends a one-time X25519 public key, the holder answers with
@@ -156,10 +181,12 @@ the name, Tailscale would give the new device a suffixed name
 device would never be deleted. So before minting, the holder deletes the
 member's earlier device, by the exact ID it recorded.
 
-The holder records which member owns which device
-(`sharing-network/member-devices.json`) on `keep`. With the share cleanup loop
-(every 30 s) it deletes the device of a recorded member that has been missing
-from the committed roster for ten minutes. It never acts on a roster it could
+The holder records which member owns which device in the replicated setting
+`sharing.network.device.<node id>`, so a later holder can act on it too. An
+earlier release's `sharing-network/member-devices.json` is moved into the store
+once. With the share cleanup loop (every 30 s) the holder deletes the device of
+a recorded member that has been missing from the committed roster for ten
+minutes. It never acts on a roster it could
 not read, nor on an empty one: a holder outside any cluster (standalone,
 removed, or recovering) cannot tell who left. The records lock is never held
 across a Tailscale call, so a pass cannot hold up members' requests. Only with no holder in the cluster (no key saved, or the holder
@@ -168,6 +195,40 @@ key's Tailscale user); it then keeps Tailscale's default key expiry until the
 holder can act for it. All of the cluster's devices must belong to the key's user and tailnet,
 which `select_devices` requires; a mismatch fails closed with
 `sharing_network_device_mismatch`. Recipients accept one share per serving node.
+
+### Cluster-wide account link (2026-12-23)
+
+The account link belongs to the cluster, while the sealed key stays on one node.
+
+- **Designation.** The replicated setting `sharing.network.holder` names the node
+  that keeps the key. Saving a key on another node moves the designation there,
+  and a node that is no longer designated discards its saved key. A key that
+  Tailscale refuses can still hold an empty designation; a working key saved on
+  another server takes it over. A designated server missing from the roster for
+  ten minutes loses the designation.
+- **Signed internal route.** A member asks the designated node for `status` (the
+  account answer every member reports) and `issue` (the provider work for an
+  external invitation, its sensitive result sealed to the member). Each member
+  also answers a `node` report describing its own device and setup state, which
+  Settings lists per server. The API key itself is never sent. When the
+  designated server does not answer a request that needs it, the refusal is
+  `sharing_network_holder_unreachable` (503), distinct from a missing or refused
+  key.
+- **Job records.** Share cleanup work is kept in the replicated settings
+  `sharing.network.job.<invitation>`, each with the `tailnet` it was made under
+  and its `origin_node`, and no key material. The node that keeps the key works
+  them.
+- **When a share is finished.** A share is finished when its device is absent
+  from a complete device listing of the same tailnet. **Assumption about the
+  provider, not something measured:** Tailscale removes a device's shares
+  together with the device, and the listing is complete for the key's user.
+- **Stranded records.** Settings lists a record that Cinema cannot finish for an
+  administrator to discard, which removes Cinema's record only. There are three
+  reasons: `other_account` (made under a tailnet other than the linked
+  account's, or an unknown one), `unknown_outcome` (Cinema asked Tailscale to
+  share a device and never learned whether it happened, so the share must be
+  checked in the admin console) and `unreadable` (a stored record Cinema cannot
+  read; any share it tracked must be checked by hand).
 
 **Key scopes and expiry.**
 
@@ -216,9 +277,12 @@ plurxd runs in a container. A native install never starts its own node.
 1. The new image ignores `sharing-host/request.json`; with no fresh request the
    worker reports the stale generation and changes nothing further.
 2. `listener_profile = "docker_bridge"` and `require_host_egress_guard` remain
-   parseable so old node configs start, but own-node mode supersedes them;
-   Settings → Sharing shows "A legacy host sharing component is installed" with
-   the uninstall command.
+   parseable so old node configs start, but own-node mode supersedes them.
+   Settings → Sharing shows "Old host helper" with the uninstall command when
+   the installer's guard setting or the worker's `report.json` is present. A
+   bridge profile written by hand is not a helper: it needs no uninstall and is
+   not reported. Its egress is superseded, but its `bind` still applies and must
+   be `0.0.0.0:32444` or `127.0.0.1:32444` for the own node to forward to it.
 3. `scripts/uninstall-sharing-host` (one-time, run by the administrator,
    because root installed it): stop and remove the unit, registration and
    installed agent; remove the host Serve rule only if its ownership record and
@@ -240,8 +304,10 @@ plurxd runs in a container. A native install never starts its own node.
    stops the worker from doing anything for the new image, so they had no
    remaining use. Only the uninstaller remains.
 
-lab6 never completed the install (the Compose-input refusal), so it needs only the
-new image.
+lab6 never completed the install (the Compose-input refusal), so it needed only the
+new image. Checked 2026-12-21 on `c71a514517`: sharing is ready on its own node,
+and the uninstaller found nothing to remove. It has a hand-written bridge profile,
+which that build still reported as an old helper.
 
 ## 7. Implementation slices
 

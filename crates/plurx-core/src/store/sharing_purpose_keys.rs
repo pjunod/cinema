@@ -871,15 +871,11 @@ async fn install_purpose_keys<T: Backend + SharingStore + ?Sized>(
             return Err(invalid());
         }
         let columns=store.sharing_read("SELECT json_array(name,type,\"notnull\",pk) AS payload FROM pragma_table_info('item_identity_watermark') ORDER BY cid",vec![]).await?;
-        // SQLite's INTEGER PRIMARY KEY rowid alias reports notnull=0
-        // unless declared explicitly, and still cannot store a NULL identity.
-        let singleton = if local {
-            "[\"singleton\",\"INTEGER\",0,1]"
-        } else {
-            "[\"singleton\",\"INTEGER\",1,1]"
-        };
+        // `singleton INTEGER PRIMARY KEY` is a rowid alias. SQLite reports
+        // notnull=0 for one that does not spell out NOT NULL, in a STRICT
+        // table too, and it still cannot store NULL.
         let expected = [
-            singleton,
+            "[\"singleton\",\"INTEGER\",0,1]",
             "[\"high_water\",\"INTEGER\",1,0]",
             "[\"importing\",\"INTEGER\",1,0]",
         ];

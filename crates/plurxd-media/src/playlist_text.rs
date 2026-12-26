@@ -696,6 +696,9 @@ pub fn format_vtt_timestamp(seconds: f64) -> String {
 /// `MPEGTS` minus that clock (hls.js `initPTS`), so the map is written in the
 /// video's clock. A session whose output starts at zero passes 0; a growing
 /// Source copy keeps the source's clock, so its zero is its landing.
+///
+/// Cue times count from the playlist's start, and `LOCAL` is the segment's
+/// own start on that clock.
 pub fn slice_webvtt(
     bytes: &[u8],
     offset_seconds: f64,
@@ -733,24 +736,18 @@ pub fn slice_webvtt(
         } else {
             format!(" {settings}")
         };
-        // A cue that outlives this segment keeps its AUTHORED end time. It
-        // used to be clipped to the segment boundary and re-emitted, clipped
-        // again, into the next one — so a line of dialogue spanning a 6 s
-        // boundary was torn in half and flickered at the seam, and its
-        // authored duration was destroyed in both halves. The cue is now
-        // emitted whole in every segment window it intersects; a player that
-        // sees the same cue twice reconciles it by identity, and worst case
-        // draws the same text over the same interval twice, which is
-        // invisible. Only the leading edge is still clamped, and only because
-        // it has to be: cue times in this scheme are segment-local and WebVTT
-        // has no way to spell a negative one. (Carrying session-absolute cue
-        // times with X-TIMESTAMP-MAP anchored at 0 would remove that last
-        // clamp — it is a change to a wire shape the device has already
-        // validated, so it belongs on the §5.4 ladder, not here.)
+        // Every segment the cue touches carries the whole cue, and every copy
+        // must be the SAME cue: same start, same end, same text. AVPlayer
+        // draws copies that differ as separate captions, so a start clamped
+        // to each segment's edge stacked one more line of the same text at
+        // every boundary the cue crossed. Cue times are therefore on the
+        // playlist's clock, and the header's `LOCAL` says where this segment
+        // sits on it. Only a cue already running when the playlist begins is
+        // clamped, to zero, which is the same clamp in every copy.
         lines[line_index] = format!(
             "{} --> {}{}",
-            format_vtt_timestamp(start.max(segment_start) - segment_start),
-            format_vtt_timestamp(end - segment_start),
+            format_vtt_timestamp(start),
+            format_vtt_timestamp(end),
             settings
         );
         shifted.push(lines.join("\n"));
@@ -759,16 +756,18 @@ pub fn slice_webvtt(
         .first_mut()
         .filter(|header| header.starts_with("WEBVTT"))
     {
-        let timestamp = mpegts_zero
-            .wrapping_add((segment_start.max(0.0) * 90_000.0).round() as u64)
-            % (1_u64 << 33);
+        // Both halves of the map come from one rounded millisecond, so the
+        // copies of a cue land on exactly the same media time.
+        let local_ms = (segment_start.max(0.0) * 1000.0).round() as u64;
+        let timestamp = mpegts_zero.wrapping_add(local_ms * 90) % (1_u64 << 33);
         let mut lines: Vec<String> = header
             .lines()
             .filter(|line| !line.starts_with("X-TIMESTAMP-MAP="))
             .map(str::to_owned)
             .collect();
         lines.push(format!(
-            "X-TIMESTAMP-MAP=MPEGTS:{timestamp},LOCAL:00:00:00.000"
+            "X-TIMESTAMP-MAP=MPEGTS:{timestamp},LOCAL:{}",
+            format_vtt_timestamp(segment_start)
         ));
         *header = lines.join("\n");
     }
@@ -863,21 +862,20 @@ mod signed_source_native_projection_tests {
             .expect("seeked native slice");
         let text = std::str::from_utf8(&bytes).expect("UTF-8 WebVTT slice");
         assert!(
-            text.contains("X-TIMESTAMP-MAP=MPEGTS:622500,LOCAL:00:00:00.000"),
+            text.contains("X-TIMESTAMP-MAP=MPEGTS:622500,LOCAL:00:00:06.000"),
             "{text}"
         );
-        assert!(text.contains("00:00:00.083 --> 00:00:01.083"), "{text}");
+        assert!(text.contains("00:00:06.083 --> 00:00:07.083"), "{text}");
     }
-    /// Local sessions and the full-film Source pass a zero clock, and get
-    /// exactly the bytes the slicer wrote before the clock existed: the map
-    /// is the segment's playlist start in 90 kHz ticks (here 6 s).
+    /// Local sessions and the full-film Source pass a zero clock: the map is
+    /// the segment's playlist start (here 6 s), in 90 kHz ticks and as `LOCAL`.
     #[test]
-    fn a_zero_clock_slice_is_byte_identical_to_the_playlist_time_map() {
+    fn a_zero_clock_slice_maps_the_playlist_time() {
         let track = b"WEBVTT\n\n00:00:07.000 --> 00:00:08.000\nlater\n";
         assert_eq!(
             super::slice_webvtt(track, 0.0, 6.0, 12.0, 0),
-            b"WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:540000,LOCAL:00:00:00.000\n\n\
-              00:00:01.000 --> 00:00:02.000\nlater\n\n"
+            b"WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:540000,LOCAL:00:00:06.000\n\n\
+              00:00:07.000 --> 00:00:08.000\nlater\n\n"
                 .to_vec()
         );
         assert_eq!(
@@ -886,5 +884,43 @@ mod signed_source_native_projection_tests {
               00:00:05.500 --> 00:00:06.500\nlater\n\n"
                 .to_vec()
         );
+    }
+    /// A generated caption held for 7 s crosses several 2 s segments. AVPlayer
+    /// drew one line per copy while each copy started at its own segment's
+    /// edge, so the copies must be the same cue at the same media time, even
+    /// where a segment does not start on a whole millisecond.
+    #[test]
+    fn every_copy_of_a_long_cue_is_the_same_cue() {
+        let track = b"WEBVTT\n\n00:00:08.370 --> 00:00:15.440\nheld\n";
+        let edges = [8.0, 10.010_01, 12.012_346, 14.014_7, 16.0];
+        for mpegts_zero in [0, 82_500] {
+            let copies: Vec<(String, u64)> = edges
+                .windows(2)
+                .map(|edge| {
+                    let bytes = super::slice_webvtt(track, 0.0, edge[0], edge[1], mpegts_zero);
+                    let text = String::from_utf8(bytes).expect("UTF-8 WebVTT slice");
+                    let (header, cue) = text.split_once("\n\n").expect("header and cue");
+                    let map = header
+                        .lines()
+                        .find_map(|line| line.strip_prefix("X-TIMESTAMP-MAP=MPEGTS:"))
+                        .expect("time map");
+                    let (ticks, local) = map.split_once(",LOCAL:").expect("both clocks");
+                    let local = super::parse_vtt_timestamp(local).expect("local time");
+                    let ticks = ticks.parse::<u64>().expect("ticks");
+                    // Where the player puts playlist time zero.
+                    (cue.to_owned(), ticks - (local * 1000.0).round() as u64 * 90)
+                })
+                .collect();
+            assert_eq!(copies.len(), 4);
+            for copy in copies {
+                assert_eq!(
+                    copy,
+                    (
+                        "00:00:08.370 --> 00:00:15.440\nheld\n\n".to_owned(),
+                        mpegts_zero
+                    )
+                );
+            }
+        }
     }
 }

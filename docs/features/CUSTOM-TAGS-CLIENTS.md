@@ -27,7 +27,8 @@ parallel** with the requests Home already makes; never serialize it behind them.
 ```
 
 - `layout` lists only **visible** entries, in the reader's order. Built-in keys are
-  `continue_watching`, `next_up`, `watchlist`, `favorites`, `recently_added`,
+  `continue_watching`, `next_up`, `binging` (the binge plans rail, from
+  `GET /api/v1/binge`), `watchlist`, `favorites`, `recently_added`,
   `coming_soon`, `libraries` (the per-library preview rows). A client draws each
   built-in it already has, in this order, and **leaves out** any built-in that is
   not in the list (the reader hid it). Ignore a key the client does not know.

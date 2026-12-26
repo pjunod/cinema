@@ -591,9 +591,8 @@ OpenCL alone.
 *Amended 2026-12-19.* The 24-level gate only proves a graph runs; every GPU
 graph now also takes the neutral check of
 [TONE-MAP-NEUTRAL-GATE.md](TONE-MAP-NEUTRAL-GATE.md). A graph that claims the
-CPU chain's Hable curve must match it within 2 levels per panel; Metal keeps
-its qualified whole-frame 2-level rule until the per-panel rules are measured
-on a Mac. OpenCL and CUDA have not been measured against that check on
+CPU chain's Hable curve must match it within 2 levels per panel; Metal
+does (M5 Max, 2026-12-21). OpenCL and CUDA have not been measured against that check on
 hardware.
 
 ## 4. Guardrails (non-goals)

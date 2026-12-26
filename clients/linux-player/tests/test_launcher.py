@@ -22,6 +22,9 @@ from plurx_player.audio_route import Route
 from plurx_player import playback as playback_module
 from plurx_player.trust import TrustStore, zenity_confirm
 
+REPO = os.path.join(os.path.dirname(__file__), "..", "..", "..")
+SURFACE_CONTRACT = os.path.join(REPO, "tests", "playback", "playback-surface-contract.json")
+
 
 def bearer(request):
     return request["headers"].get("Authorization")
@@ -561,9 +564,9 @@ class CreateNotYet(LauncherCase):
         self.assertEqual(spent.reason, "ladder_spent")
         self.assertEqual(playback_module.CreateLadder(0.0).remaining_ms(75.0), 0)
 
+    @unittest.skipUnless(os.path.exists(SURFACE_CONTRACT), "needs the plurx source tree")
     def test_the_ladder_matches_the_contract_and_the_other_clients(self):
-        root = os.path.join(os.path.dirname(__file__), "..", "..", "..")
-        with open(os.path.join(root, "tests", "playback", "playback-surface-contract.json"), encoding="utf-8") as f:
+        with open(SURFACE_CONTRACT, encoding="utf-8") as f:
             contract = json.load(f)
         rows = []
 
@@ -580,7 +583,7 @@ class CreateNotYet(LauncherCase):
         walk(contract)
         self.assertEqual(len(rows), 1)
         self.assertEqual(playback_module.CREATE_NOT_YET_CODES, frozenset(rows[0]["codes"]))
-        with open(os.path.join(root, "crates", "plurxd", "src", "web", "playback-policy.js"), encoding="utf-8") as f:
+        with open(os.path.join(REPO, "crates", "plurxd", "src", "web", "playback-policy.js"), encoding="utf-8") as f:
             web = f.read()
         # Only inside the frozen CREATE_RETRY object.
         block = re.search(r"CREATE_RETRY = Object\.freeze\(\{(.*?)\n  \}\);", web, re.S)

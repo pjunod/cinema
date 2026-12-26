@@ -268,6 +268,8 @@ class Run:
 
     def main(self):
         plan = rust_units.read_json(self.args.plan)
+        # First: an AMI baked from another image stops here, before anything is uploaded.
+        ami = self.fanout.image()
         rust_units.require(plan.get("executor") == "fanout" and plan["shards"] == 1,
                            "the plan is not a fan-out plan")
         tests, serial = planned(plan)
@@ -289,7 +291,7 @@ class Run:
             run=self.args.run, archive_key=archive_key, archive_sha256=digest, listing_key=listing_key,
             threads=4, deadline=VM_DEADLINE_MINUTES, workspace=compile_workspace(listing, Path.cwd()))
         types = driver.EXEC_TYPES.split(",")
-        version = self.fanout.launch_version(driver.EXEC_TEMPLATE, self.fanout.image(), script, types[0])
+        version = self.fanout.launch_version(driver.EXEC_TEMPLATE, ami, script, types[0])
         self.fanout.cleanups.append(lambda: self.client.ec2("DeleteLaunchTemplateVersions", {
             "LaunchTemplateName": driver.EXEC_TEMPLATE, "LaunchTemplateVersion.1": version}))
         self.fanout.cleanups.append(lambda: self.end_vms())

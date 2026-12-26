@@ -99,10 +99,14 @@ DOCS_ONLY_PATHS = (
 
 # Markdown under a shipped source tree is still a release-path change. Client
 # build counters and crate packaging rules own those trees independently of a
-# file's extension, so the documentation lane must never hide them.
+# file's extension, so the documentation lane must never hide them. The brand
+# tokens and exported icons live under docs/ but are build inputs too: the
+# tray app copies the icons.
 SHIPPED_SOURCE_PATHS = (
     "clients/**",
     "crates/**",
+    "docs/brand/export/**",
+    "docs/brand/tokens.css",
 )
 
 # The pull-request lane is the iteration loop, so client suites run only when
@@ -154,12 +158,17 @@ ANDROID_JVM_PATHS = (
 # the embedded web sources and the tooling that drives or grades the sweep —
 # the `web.experience` point's compiled surface, minus prose.
 WEB_LAYOUT_PATHS = (
-    "brand/tokens.css",
+    "docs/brand/tokens.css",
     "crates/plurxd-http/src/http/web.rs",
     "crates/plurxd/src/web/**",
     "scripts/contrast-*",
     "scripts/control-reporter-browser-check",
     "scripts/js-check",
+    # `vod_web` runs on this same selection. The lab is its check, and loads
+    # the frame clock on every start.
+    "scripts/playback-frame-clock.js",
+    "scripts/playback-lab",
+    "scripts/playwright-node",
     "scripts/themes-proposed.json",
     "scripts/web-jsconfig",
     "scripts/web-types",
@@ -201,7 +210,6 @@ RUST_EXEMPT_PATHS = (
     "clients/**",
     ".ignore",
     "AGENTS.md",
-    "swarm/*.txt",
     "scripts/paperwork",
     "scripts/pre-push",
     "scripts/outline",
@@ -236,6 +244,8 @@ HELPER_TREES = (
 )
 
 RUST_GATE_ONLY_TOOLING = (
+    # The gate's macOS type-check step.
+    "scripts/check-macos-cross",
     # `make standalone-graph-check`, a prerequisite of fast-rust-gate.
     "scripts/check-standalone-graph",
     # Wraps cargo in unit-core and cluster-wal-check (`override CARGO := ...`).
@@ -276,7 +286,7 @@ RELEASE_BUILD_PATHS = (
     "crates/plurxd/build_support/**",
     "crates/plurxd-version/build_support/**",
     "Dockerfile",
-    "Dockerfile.media-runtime",
+    "docker/Dockerfile.media-runtime",
     "scripts/media-runtime",
     ".forgejo/workflows/media-runtime.yml",
     # The image compiles the DV helper bundle from these application sources
@@ -295,7 +305,6 @@ RELEASE_BUILD_PATHS = (
     # Copied into the runtime-assets stage that package-smoke builds.
     "scripts/build-static-ffprobe",
     "scripts/ci-buildkit-prune",
-    "scripts/ci-execution-mode",
     "scripts/release-package-candidate",
     "tests/operations/test_release_publication.py",
     "validation/release_artifact.py",
@@ -311,7 +320,7 @@ CONTAINER_PATHS = (
     "Cargo.lock",
     "Cargo.toml",
     "Dockerfile",
-    "Dockerfile.media-runtime",
+    "docker/Dockerfile.media-runtime",
     "scripts/media-runtime",
     ".forgejo/workflows/media-runtime.yml",
     # The image compiles the DV helper bundle from these application sources
@@ -323,7 +332,6 @@ CONTAINER_PATHS = (
     "vendor/bitvec_helpers/**",
     "crates/plurx-core/tests/fixtures/dv-synthetic/**",
     "deploy/**",
-    "plurx.example.toml",
     "rust-toolchain.toml",
     "scripts/container-smoke",
     "scripts/container-restore-smoke",

@@ -111,6 +111,14 @@ pub(super) struct Rendition {
     /// it ([`super::generation::LandingProbe`]). The held source cannot change
     /// under the rendition, so neither can this.
     pub(super) landing_origin: tokio::sync::OnceCell<crate::m7_copy::LandingPacket>,
+    /// The clock its copied audio is verified and placed on, once the first
+    /// generation that needs it has opened the evidence and measured the
+    /// origin ([`super::copied_audio::copied_audio_clock`]).
+    pub(super) copied_audio: tokio::sync::OnceCell<plurx_core::fmp4::CopiedAudioClock>,
+    /// The copied-audio evidence this rendition was admitted with, held open
+    /// so a generation never finds it evicted.
+    pub(super) copied_audio_evidence:
+        std::sync::OnceLock<Arc<plurx_core::fmp4::CopiedAudioEvidence>>,
     /// The capacity hold this rendition is under, if any, retained across the
     /// producer that was terminated for it.
     ///

@@ -305,14 +305,14 @@ declines to run anywhere else.
 An app whose entire function is "connect to a server you host" is testable only
 if the tester has a server. Apple's reviewers will not stand one up, and
 [Guideline 2.1](https://developer.apple.com/app-store/review/guidelines/#performance)
-lets them reject anything they can't exercise. This is the single most common
-rejection for self-hosted clients, and it is not a code problem.
+lets them reject anything they can't exercise. This is the most common
+rejection for self-hosted clients, not a code problem.
 
 Three ways out, in increasing order of effort:
 
 **Internal TestFlight only.** Testers you add by Apple ID under your own
-account (up to 100) get builds with **no review at all**. They have their own
-Cinema server or access to yours, so the problem evaporates. If the audience is
+account (up to 100) get builds with **no review at all**. They use their
+own Cinema server or yours. If the audience is
 you, family, and a handful of friends, stop reading at §2 — this is the whole
 answer, and it costs one $99/yr membership.
 
@@ -325,23 +325,22 @@ listing copy and privacy disclosures matter too (§3).
 
 ### What a demo server has to be
 
+[`deploy/review-demo`](../deploy/review-demo/README.md) builds one that meets this
+table, with Terraform. `destroy` removes it.
+
 | Requirement | Why |
 |---|---|
 | Reachable from the public internet, over **HTTPS with a real certificate** | A reviewer on a corporate network can't reach `10.42.1.10`, and a self-signed cert reads as "broken app" |
-| A dedicated **demo account**, non-admin, password in the App Review notes | Never hand out an admin login; a reviewer poking Settings → Libraries on your real server is a bad day |
-| Seeded with content you have the **right to distribute** | This is the part people get wrong |
-| Up for the whole review window, and again for every resubmission | Reviews get reassigned; a server that was up on Tuesday and down on Thursday reads as a broken app |
+| A dedicated **demo account**, non-admin, password in the App Review notes | Never hand out an admin login |
+| Seeded with content you have the **right to distribute** | See below |
+| Up for the whole review window, and again for every resubmission | Reviews get reassigned, and a server that is down reads as a broken app |
 
-**On the content:** point the demo server at films that are legally yours to
-show a stranger — the Blender open movies (*Big Buck Bunny*, *Sintel*, *Tears
-of Steel*, *Cosmos Laundromat*) are the standard choice, CC-BY, and they're
-real H.264/HEVC files with proper metadata so the library actually looks like a
-library. Add a couple of large MKVs if you want the reviewer to see the
-transcode path work. Do **not** point a reviewer at your own library: Cinema is
-a player for media you already have, which is fine, but a reviewer browsing a
-wall of scene releases is an invitation to a
+**On the content:** use films that are legally yours to show a stranger. The
+Blender open movies (*Big Buck Bunny*, *Sintel*, *Tears of Steel*, *Cosmos
+Laundromat*) are CC-BY and the standard choice. Do **not** point a reviewer at
+your own library: a wall of scene releases invites a
 [5.2](https://developer.apple.com/app-store/review/guidelines/#intellectual-property)
-intellectual-property rejection that no appeal will fix.
+intellectual-property rejection.
 
 **How to read a rejection here:** "we were unable to sign in" or "the app
 displayed no content" is a 2.1, not a judgement on the app. The usual fix is
@@ -444,16 +443,18 @@ the demo server (§1) starts mattering.
 Everything in §2 stays true; a public submission adds paperwork. Each of these
 blocks the "Submit for Review" button:
 
-**Privacy nutrition label** (App Store Connect → App Privacy). Cinema collects
-nothing — no analytics, no crash reporting, no third-party SDKs — so this is
-"Data Not Collected" all the way down. Answer it honestly and it takes two
-minutes; the label is separate from, and must agree with, the privacy manifest
-in the binary (§4).
+**Privacy nutrition label** (App Store Connect → App Privacy). Do not choose
+"Data Not Collected". The label is separate from the privacy manifest in the
+binary (§4) and must agree with it. The manifest declares customer support,
+performance data, other diagnostic data, product interaction and user ID. Each
+is linked to the user, used for app functionality, and not used for tracking.
 
-**Privacy policy URL** — required even when you collect nothing. A static page
-saying "Cinema sends data to the server you configure and nowhere else" is a
-valid privacy policy. A **support URL** is required too; a GitHub issues page
-counts.
+**Privacy policy URL** — required, and TestFlight's Test Information page asks
+for one too. The published policy is
+<https://pjunod.github.io/noirr-cinema-privacy/>. Keep it in step with the app:
+besides the server you choose, artwork, push notifications and diagnostic
+reports can go to other hosts that server names. A **support URL** is required
+too; a GitHub issues page counts.
 
 **Age rating** — answer the questionnaire for the app's *own* content, not for
 what a user might load into their server. Cinema ships no content.
@@ -479,7 +480,7 @@ name is **Cinema**. The repository, product target, bundle identifier, URL
 scheme, service discovery type, and compatibility paths remain `plurx` until a
 separate migration can preserve existing installs. App Store Connect still
 requires availability and legal clearance before the name is reserved; the
-visual decision in [brand/BRAND.md](../brand/BRAND.md) is not clearance.
+visual decision in [docs/brand/BRAND.md](brand/BRAND.md) is not clearance.
 
 ## 4. The store-facing keys in the repo, and what each one buys
 
@@ -494,7 +495,7 @@ target had nowhere to get an icon from.
 | `NSBonjourServices` (`_plurx._tcp`) | both targets, `project.yml` | Lets the app browse for plurx and trigger the permission prompt before sign-in | Automatic discovery fails and the first login request can race the prompt |
 | `NSAppTransportSecurity` → `NSAllowsArbitraryLoads` | both targets | Plain-HTTP connections to any host | Every `http://` server fails |
 | `ITSAppUsesNonExemptEncryption: false` | both targets | Skips the export-compliance questionnaire on every upload | A manual questionnaire per build, and a build stuck in "Missing Compliance" until you answer it |
-| `Resources/PrivacyInfo.xcprivacy` | both targets | Declares no tracking, no collection, and `UserDefaults` under reason `CA92.1` | App Store Connect **rejects the upload by email** for a missing required-reason declaration |
+| `Resources/PrivacyInfo.xcprivacy` | both targets | Declares no tracking, the collected data types listed in §3, and reasons for `UserDefaults` (`CA92.1`), file timestamps (`C617.1`) and system boot time (`35F9.1`) | App Store Connect **rejects the upload by email** for a missing required-reason declaration |
 | `Resources/tvOS.xcassets/tvOS.brandassets` | tvOS target | Layered app icon (400×240, 1280×768) + Top Shelf (1920×720, 2320×720) | The tvOS archive cannot be uploaded at all |
 
 **On the ATS exception.** `NSAllowsLocalNetworking` is the narrow, no-questions
@@ -654,7 +655,8 @@ same rule as Apple's build number and from the same script
 ### 5.3 The Play paperwork
 
 **Data safety form** — Play's equivalent of the nutrition label, and it is
-audited harder. Same honest answer: no collection, no sharing. **Content
+audited harder. Do not answer "no data collected": check what the Android app
+sends against the Apple label (§3) and the privacy policy first. **Content
 rating** questionnaire, **privacy policy URL** (required), and a **target
 audience** declaration.
 
@@ -668,7 +670,7 @@ explicitly enabled, or the app simply won't appear on TV devices.
 Ordered by what blocks a submission soonest.
 
 - [ ] **Demo server** stood up: HTTPS, CC-licensed library, `review` account
-      (§1)
+      (§1; the stack is in `deploy/review-demo`)
 - [ ] `PLURX_DEVELOPMENT_TEAM` supplied by private release configuration,
       bundle ID registered, app record created
       (§2.1)

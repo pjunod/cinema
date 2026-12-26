@@ -34,16 +34,16 @@ class FakeAPI:
 
 class NativeRestartCase(unittest.TestCase):
     def test_a_passed_main_run_at_the_qualified_commit_is_accepted(self):
-        self.assertEqual(native_restart.successful_run(FakeAPI(), 1, HEAD), 7)
+        self.assertEqual(native_restart.matching_run(FakeAPI(), 1, HEAD), 7)
 
     def test_any_other_run_is_refused(self):
         for change in ({"commit_sha": "b" * 40}, {"status": "failure"}, {"prettyref": "topic"},
                        {"trigger_event": "push"}, {"workflow_id": "ci.yml"}, {"repository": {"id": 2}}):
             with self.subTest(run=change):
-                self.assertIsNone(native_restart.successful_run(FakeAPI({**RUN, **change}), 1, HEAD))
+                self.assertIsNone(native_restart.matching_run(FakeAPI({**RUN, **change}), 1, HEAD))
         for jobs in ([], [{**JOB, "status": "skipped"}], [{**JOB, "name": "other"}], [JOB, copy.copy(JOB)]):
             with self.subTest(jobs=jobs):
-                self.assertIsNone(native_restart.successful_run(FakeAPI(jobs=jobs), 1, HEAD))
+                self.assertIsNone(native_restart.matching_run(FakeAPI(jobs=jobs), 1, HEAD))
 
     def test_a_missing_run_fails_the_report_and_says_what_to_dispatch(self):
         env = {"GITHUB_SHA": HEAD, "GITHUB_REF": "refs/heads/main", "GITHUB_API_URL": "http://forge.invalid/api/v1",
@@ -51,6 +51,20 @@ class NativeRestartCase(unittest.TestCase):
         with mock.patch.object(native_restart.receipts, "API", return_value=FakeAPI(jobs=[])):
             with self.assertRaisesRegex(ReceiptError, "Dispatch it on main"):
                 native_restart.require(env)
+
+    def test_enrollment_accepts_a_run_under_way_and_the_report_does_not(self):
+        env = {"GITHUB_SHA": HEAD, "GITHUB_REF": "refs/heads/main", "GITHUB_API_URL": "http://forge.invalid/api/v1",
+               "GITHUB_REPOSITORY": "noirr/plurx", "GITHUB_TOKEN": "fixture"}
+        for status in ("waiting", "blocked", "running", "failure", "cancelled"):
+            api = FakeAPI({**RUN, "status": status}, [{**JOB, "status": status}])
+            with self.subTest(status=status), mock.patch.object(native_restart.receipts, "API", return_value=api):
+                if status in native_restart.PENDING:
+                    self.assertEqual(native_restart.require(env, enrolling=True), 7)
+                else:
+                    with self.assertRaisesRegex(ReceiptError, "passed or running"):
+                        native_restart.require(env, enrolling=True)
+                with self.assertRaisesRegex(ReceiptError, "No passed"):
+                    native_restart.require(env)
 
     def test_an_unmerged_head_is_refused_without_asking_for_an_impossible_run(self):
         with self.assertRaisesRegex(ReceiptError, "only on main"):

@@ -187,7 +187,7 @@ class MediaRuntimeTests(unittest.TestCase):
         self.assertNotIn("\n  push:", workflow)
         self.assertNotIn("\n  pull_request:", workflow)
         self.assertIn('"release-arm64"', workflow)
-        self.assertIn("file: Dockerfile.media-runtime", workflow)
+        self.assertIn("file: docker/Dockerfile.media-runtime", workflow)
         self.assertIn("scripts/media-runtime pin", workflow)
         self.assertIn("needs: platform", workflow)
         self.assertIn("media-runtime-candidate", workflow)
@@ -215,7 +215,7 @@ class MediaRuntimeTests(unittest.TestCase):
         self.assertIn("Audited-amd64: %s", workflow)
         # The standalone exporter, the final builder and the DV build
         # dependencies all use the maintenance recipe.
-        self.assertEqual(workflow.count("file: Dockerfile.media-runtime"), 3)
+        self.assertEqual(workflow.count("file: docker/Dockerfile.media-runtime"), 3)
 
     def test_maintenance_workflow_publishes_dependencies_and_qualifies_the_application_bundle(self):
         workflow = (ROOT / ".forgejo/workflows/media-runtime.yml").read_text()

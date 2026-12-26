@@ -92,7 +92,7 @@ HARNESS = runpy.run_path(str(ROOT / "scripts/ui-baseline"), run_name="live_tv_ha
 DEVICE_PORT = 80             # discover.json, lineup.json, status.json
 TUNER_PORT = 5004            # the stream, per pinned_url in crates/plurxd-media-core/src/live_tv.rs
 LISTED_SEGMENTS = 24         # MAX_LISTED_SEGMENTS
-START_EXCHANGE_ATTEMPT = 20  # http/live_tv.rs
+START_EXCHANGE_ATTEMPT = 20  # plurxd-media-core/src/live_tv.rs
 PUBLIC_START_DEADLINE = 35   # http/live_tv.rs; do not substitute the owner timeout
 STARTUP_BUDGET = PUBLIC_START_DEADLINE
 MAX_CONFIGURABLE_SESSIONS = 4  # LiveTvConfig::validate rejects outside 1..=4

@@ -40,7 +40,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 
 STATUS_PAGES = (
-    "STATUS.md",
+    "docs/status/STATUS.md",
     "docs/STATUS.html",
     "docs/playback-control/PLAYBACK-CONTROL-STATUS.md",
     # Where STATUS.md's older sections now live (LEDGER-TEXT-CONTRACTS-AND-
@@ -168,10 +168,12 @@ class StatusPullRequestClaimCase(unittest.TestCase):
         )
 
         stale: list[str] = []
-        # status.d/ holds each effort's entry; STATUS.md is folded from it after
-        # merge (scripts/fold), so the entries are read where they are written.
+        # docs/status/ holds each effort's entry; STATUS.md beside them is folded
+        # from them after merge (scripts/fold), so the entries are read where
+        # they are written.
         fragments = tuple(
-            str(path.relative_to(ROOT)) for path in sorted((ROOT / "status.d").glob("*.md"))
+            str(path.relative_to(ROOT)) for path in sorted((ROOT / "docs/status").glob("*.md"))
+            if path.name != "STATUS.md"
         )
         for page in (*STATUS_PAGES, *fragments):
             path = ROOT / page

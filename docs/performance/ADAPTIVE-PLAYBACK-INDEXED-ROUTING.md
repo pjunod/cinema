@@ -1,6 +1,6 @@
 # Indexed AVC copy routing
 
-**Status:** built · routing source and its unit tests; a node that has routed must not roll back below the [rollback floor](../RELEASING.md#rollback-floor) · **Written:** 2026-12-18.
+**Status:** built · routing source and its unit tests; inert in every shipped deployment, which sets up [no contained producer root](#where-it-can-run); a node that has routed must not roll back below the [rollback floor](../RELEASING.md#rollback-floor) · **Written:** 2026-12-18.
 
 Which copy builds the one-entry indexed AVC finite producer serves, and what
 every other copy build keeps. The delivery checklist this belongs to is the
@@ -68,6 +68,27 @@ its loader closure are captured without an encoding
 (`EncodedExecutable::capture`, `EncodedEngine::capture`), the source fence
 proves the frozen version still names the live object, and the admission
 epoch, capacity and occupancy are read.
+
+## Where it can run
+
+Indexed builds, like every contained finite producer, need a delegated native
+cgroup root (`has_finite_native_root`). No shipped deployment provides one, so
+there every request keeps the legacy copy:
+
+- **Docker / Compose:** Docker's default seccomp profile answers `ENOSYS` to
+  `clone3`, and the container's `/sys/fs/cgroup` is read-only. Observed on a
+  production learner on 2026-12-21; the voters run the same Compose file.
+- **systemd:** `deploy/plurxd.service` delegates no cgroup subtree.
+
+A usable root is a cgroup separate from the daemon's own, named by
+`PLURX_NATIVE_CGROUP_ROOT`, with the memory and pids controllers enabled for
+its children and finite `memory.max` and `pids.max`. An operator can opt a
+Compose deployment in with the
+[container native root kit](ADAPTIVE-PLAYBACK-CONTAINER-ROOT.md), which is
+unproven on real hardware; that turns this route on. A default for any
+supported deployment is open work of the adaptive playback programme, not of
+this route. The daemon logs one startup line, `no delegated native root;
+finite producers run uncontained`, with the reason it has none.
 
 ## What an indexed build holds
 

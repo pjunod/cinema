@@ -15,3 +15,12 @@
 # the environment from silently undoing it; the plurx-core test
 # `sqlite_is_built_without_global_memory_statistics` fails a build without it.
 LIBSQLITE3_FLAGS = { value = "-DSQLITE_DEFAULT_MEMSTATUS=0", force = true }
+
+# Debug-build test threads need 8 MiB: on the 2 MiB default a daemon-crate
+# test overflows its stack, which aborts the whole test binary and loses the
+# results of every test after it. CI's workflows set the same value; this gives
+# it to a `cargo test` typed by hand. It is a default, not `force`: the archive
+# builds set a larger one for rustc, and theirs has to win. The daemon states
+# its own worker stack (DAEMON_WORKER_STACK_BYTES), so this never hides a
+# future too large for production.
+RUST_MIN_STACK = "8388608"

@@ -617,7 +617,7 @@ printf '%s\n' "$cc" "$cxx" "$pkg_config"
         self.assertTrue(calls[0].startswith("docker build --target runtime --platform linux/amd64 "), calls)
         self.assertNotIn("--build-context", calls[0])
         root = Path(__file__).resolve().parents[2]
-        docker = (root / "Dockerfile.media-runtime").read_text()
+        docker = (root / "docker/Dockerfile.media-runtime").read_text()
         assert "--mount=from=linux-dolby-package" in docker
         assert "--step install-shipping" in docker
 
@@ -640,7 +640,7 @@ printf '%s\n' "$cc" "$cxx" "$pkg_config"
 
     def test_docker_install_tools_are_temporary_and_build_identity_arguments_survive(self):
         root = Path(__file__).resolve().parents[2]
-        docker = (root / "Dockerfile.media-runtime").read_text()
+        docker = (root / "docker/Dockerfile.media-runtime").read_text()
         installer = docker.split("FROM runtime-assets AS linux-dolby-install", 1)[1].split("FROM runtime-assets AS runtime-assets-dolby-amd64", 1)[0]
         final = docker.split("FROM runtime-assets AS runtime-assets-dolby-amd64", 1)[1].split("\nFROM ", 1)[0]
         assert installer.index("USER root") < installer.index("--step install-shipping")
@@ -902,7 +902,7 @@ printf '%s\n' "$cc" "$cxx" "$pkg_config"
                 module.validate_shipping_package(package)
 
     def test_only_dolby_shipping_targets_retire_the_competing_debian_media_sdk(self):
-        docker = (Path(__file__).resolve().parents[2] / "Dockerfile.media-runtime").read_text()
+        docker = (Path(__file__).resolve().parents[2] / "docker/Dockerfile.media-runtime").read_text()
         incumbent = docker.split("FROM runtime-assets AS runtime-assets-dolby-amd64", 1)[0]
         self.assertNotIn("apt-get purge -y libmfx1", incumbent)
         for marker in ["FROM runtime-assets AS runtime-assets-dolby-amd64"]:
@@ -927,7 +927,7 @@ printf '%s\n' "$cc" "$cxx" "$pkg_config"
         assert pipeline.index('helper.generate(') < pipeline.index('for step in ["configure", "compile", "install"]')
         assert pipeline.index('validate_parser_union(') < pipeline.index('shutil.copy2(retained_binary')
         assert pipeline.index('assemble(') < pipeline.index('return verify_closure(')
-        docker = (root / "Dockerfile.media-runtime").read_text()
+        docker = (root / "docker/Dockerfile.media-runtime").read_text()
         stage = docker.split('FROM runtime-assets AS linux-dolby-package-build', 1)[1].split('FROM runtime-assets AS linux-dolby-install', 1)[0]
         assert 'test "$TARGETARCH" = amd64' in stage
         assert '--step pipeline' in stage
