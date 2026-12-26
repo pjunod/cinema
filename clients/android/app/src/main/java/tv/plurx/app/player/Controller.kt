@@ -157,6 +157,8 @@ class Controller internal constructor(
     retainedSubtitle: SubtitleChoice? = null,
     private val progressiveCaptionIntent: ProgressiveCaptionIntent = ProgressiveCaptionIntent(),
     subtitleTextIntent: SubtitleTextTranslationIntent = SubtitleTextTranslationIntent(),
+    /** Captions recognized on this device; the screen owns it across controllers. */
+    private val deviceCaptions: DeviceCaptionSession? = null,
     private val refreshStoredPlan: suspend (Controller, AISubtitlePlayback, String?, Long?) -> Unit,
     private val replan: (Long, String, PlaybackQuality) -> Unit,
 ) {
@@ -265,7 +267,8 @@ class Controller internal constructor(
      * The three rows the info panel shows, computed on demand. A closed panel
      * costs nothing, and the panel cannot change what it is reading.
      */
-    internal val preparedSwitchReading: PreparedSwitchReading get() = preparedSwitch.reading()
+    internal val preparedSwitchReading: PreparedSwitchReading?
+        get() = preparedSwitch.reading(monotonicNowMs())
 
     /**
      * The analytics listener each pipeline gets, tagged with that pipeline's
@@ -944,10 +947,11 @@ class Controller internal constructor(
     // Playback info can outlive a route switch that changes no codec claim.
     private val audioTrackOutputs = AudioTrackOutputs<ExoPlayer>()
     private var activeRouteSummary by mutableStateOf(tv.plurx.app.data.deviceAudioSummary(Caps.audioOutputRoute(context)))
-    val currentDeviceAudio: String? get() = listOfNotNull(
-        audioTrackOutputs.summary(player, activeRouteSummary),
-        "tunnelling off: it could not start this sound on this device".takeIf { tunnelingWithheldOn === player },
-    ).joinToString(" · ").ifEmpty { null }
+    val currentDeviceAudio: String? get() = audioTrackOutputs.summary(player, activeRouteSummary)
+
+    /** What this app decided about that output; the device did not report it. */
+    val currentDeviceAudioNote: String?
+        get() = "Tunnelling off: it could not start this sound on this device".takeIf { tunnelingWithheldOn === player }
 
     /** Tunnelled playback that cannot start falls back to ordinary playback ([TunnelingRecovery]). */
     private val tunneling = TunnelingRecovery(
@@ -1360,6 +1364,9 @@ class Controller internal constructor(
     private var surfaceEvidenceSampledAtMs: Long? = null
     private var surfaceIntentSequence: Long? = null
 
+    /** Where the ledger counts its fault times from: the start of this player. */
+    internal val surfaceEpochMs = monotonicNowMs()
+
     /** Last 16 faults, for the ledger's SURFACE section. */
     internal val surfaceHistory: List<SurfaceLedgerRow> get() = surfaceOwner.history
 
@@ -1374,6 +1381,8 @@ class Controller internal constructor(
         get() = firstFrame.timeToFirstFrameMs
     val presentedFirstFrame: Boolean
         get() = firstFrame.presented
+    val startingElapsedMs: Long?
+        get() = firstFrame.startingElapsedMs(monotonicNowMs())
 
     /**
      * This player's passive control reporting. Nothing about playback depends
@@ -1532,7 +1541,63 @@ class Controller internal constructor(
         captionSelectionRevision = { progressiveCaptionIntent.selectionRevision },
         authorized = { Session.playbackAuthorization().generation == diagnosticAuthorizationGeneration },
     )
+    /** The soundtrack on-device captions would transcribe, rebound to this controller. */
+    internal fun configureDeviceCaptions() {
+        val session = deviceCaptions ?: return
+        val track = plan.audio.firstOrNull { it.index == selectedAudio }
+            ?: plan.audio.firstOrNull { it.default } ?: plan.audio.firstOrNull()
+        if (track == null || !deviceCaptionsEligible(true, fileContext.reference != null)) {
+            session.retire()
+            return
+        }
+        session.configure(DeviceCaptionSession.Source(
+            fileId = plan.fileId, audioIndex = track.index,
+            language = DeviceCaptionLanguage.normalized(track.language),
+            durationMs = { plan.durationMs.takeIf { it > 0 } ?: knownDurationMs() ?: 0L },
+            sample = {
+                DeviceCaptionSession.Sample(positionForPlaybackIntent(), player.playbackParameters.speed,
+                    // Direct play is the file's own bytes, so no correction is in them.
+                    if (directTransport) 0L else audioOffsetMs)
+            },
+            current = {
+                playbackControlBootstrapFence.isActive() &&
+                    Session.playbackAuthorization().generation == diagnosticAuthorizationGeneration
+            },
+            backend = LiveDeviceCaptionBackend(context) { vm.api() },
+            notify = ::raiseDegradedNotice,
+        ))
+    }
+
+    /** Whether the menu offers captioning on this device. */
+    internal val offersDeviceCaptions: Boolean
+        get() {
+            val session = deviceCaptions ?: return false
+            return offersDeviceCaptions(
+                selected = session.selected, hasSource = session.source != null, support = session.support,
+                serverCaptions = progressiveCaptions.selected != null || progressiveCaptions.aiSelected,
+                storedAiTrack = progressiveCaptions.aiOptions?.existing_index != null,
+                tracks = plan.subtitles, deliveredRange = deliveredRange,
+                spoken = session.language, preferred = vm.subLang,
+            )
+        }
+
+    /** The viewer's own choice: turn the current subtitle off, then caption here. */
+    internal fun startDeviceCaptions(language: String?, onSubtitleChanged: (SubtitleChoice) -> Unit) {
+        val session = deviceCaptions ?: return
+        if (!playbackControlBootstrapFence.isActive()) return
+        if (selectedSubtitle != null || progressiveCaptions.selected != null || progressiveCaptions.aiSelected) {
+            if (!switchSubtitle(null)) return
+            onSubtitleChanged(SubtitleChoice(null))
+        }
+        session.start(language)
+    }
+
+    internal val deviceCaptionsSelected: Boolean get() = deviceCaptions?.selected == true
+
+    internal fun showCaptionNotice(message: String) = raiseDegradedNotice(message)
+
     internal fun reloadTranslatedCaption() {
+        deviceCaptions?.deselect()
         progressiveCaptions.off()
         replan(positionForPlaybackIntent(), "subtitle-text-translation", playbackIntent.desiredQuality)
     }
@@ -1991,8 +2056,10 @@ class Controller internal constructor(
             establishedPlayback = true
             openingDestinationMs = null
             openStallTracker.reset()
-            // A seek's first frame is unmeasured and must not read as not started.
-            firstFrame.rendered(playbackTelemetry.firstFrame(monotonicNowMs())?.elapsedMs)
+            // The telemetry times each attempt; the panel times the opening.
+            val renderedAtMs = monotonicNowMs()
+            playbackTelemetry.firstFrame(renderedAtMs)
+            firstFrame.rendered(renderedAtMs)
             // The client's own presentation proof: an actual frame on the
             // surface, on the generation that is attached, foreground, with
             // playback requested (contract §3.4).
@@ -2308,6 +2375,8 @@ class Controller internal constructor(
         if (displayModeStartRequested) return
         displayModeStartRequested = true
         openingDestinationMs = position
+        // The wait starts here; a display-mode match is part of it.
+        firstFrame.opened(observedAtMs)
         val matcher = displayModeMatcher
         val owner = displayModeOwner
         if (matcher == null || owner == null) {
@@ -2426,6 +2495,7 @@ class Controller internal constructor(
         // route change). Only the untunnelled retry's own attempt may go on to
         // prove that tunnelling was the fault.
         tunneling.reopened(untunneledRetry = reason == UNTUNNELED_RETRY)
+        firstFrame.attempt(observedAtMs, seekPending = playbackIntent.pendingSeek != null)
         return playbackTelemetry.begin(reason, observedAtMs, playbackIntent.pendingSeek?.sequence)
             .also { latestAttempt = it }
     }
@@ -2462,6 +2532,7 @@ class Controller internal constructor(
             playbackControl.clearVerdict()
             val pending = begin()
             progressiveCaptions.viewerSeek()
+            deviceCaptions?.seek(pending.targetMs)
             sampleTargetPresentationDeadline()
             val publicationEpoch = mediaMutationEpoch
             seekJob?.cancel()
@@ -2803,7 +2874,7 @@ class Controller internal constructor(
         )
         // M3. The switch's own measurements, for the developer screen, which
         // is not inside a playback session and so cannot ask this controller.
-        PreparedReplacementAdvisory.recordSwitch(preparedSwitch.reading())
+        preparedSwitch.reading(monotonicNowMs())?.let(PreparedReplacementAdvisory::recordSwitch)
         playbackTelemetry.report(
             event = "quality_switch",
             level = if (via == "prepared") "info" else "warn",
@@ -3066,6 +3137,7 @@ class Controller internal constructor(
         playbackControl.clearVerdict()
         progressiveCaptions.off()
         selectedAudio = index
+        configureDeviceCaptions()
         refreshAutoCatalogForViewerRecipe()
         val pending = playbackIntent.beginSeek(position, position)
         val recipe = currentRecipe()
@@ -3121,6 +3193,7 @@ class Controller internal constructor(
         stallGuard.invalidateForUserAction()
         playbackControl.clearVerdict()
         if (clearProgressive) progressiveCaptions.off()
+        deviceCaptions?.deselect()
         selectedSubtitle = index
         subtitleDelivery = route.delivery
         refreshAutoCatalogForViewerRecipe()
@@ -8428,6 +8501,10 @@ internal fun TrackMenu(
     progressiveCaptions: ProgressiveCaptions,
     onAISubtitles: (String, String?) -> Unit,
     onDismiss: () -> Unit,
+    deviceCaptions: DeviceCaptionSession? = null,
+    offersDeviceCaptions: Boolean = false,
+    /** Toggle, or start in the chosen language. True when the menu has nothing more to ask. */
+    onDeviceCaptions: (String?) -> Boolean = { true },
 ) {
     LaunchedEffect(progressiveCaptions) { progressiveCaptions.loadAIOptions() }
     var choosingSpokenLanguage by remember { mutableStateOf(false) }
@@ -8473,6 +8550,7 @@ internal fun TrackMenu(
                             modifier = initialFocusModifier(enabled),
                         ) {
                             progressiveCaptions.off()
+                            deviceCaptions?.deselect()
                             player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
                                 .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, i))
                                 .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
@@ -8500,7 +8578,7 @@ internal fun TrackMenu(
                 TrackRow(
                     label = "Off",
                     selected = progressiveCaptions.selected == null && !progressiveCaptions.aiSelected &&
-                        selectedServerSubtitle == null && (serverOwnsSubtitles || !tracks.isTypeSelected(C.TRACK_TYPE_TEXT)),
+                        deviceCaptions?.selected != true && selectedServerSubtitle == null && (serverOwnsSubtitles || !tracks.isTypeSelected(C.TRACK_TYPE_TEXT)),
                     enabled = true,
                     modifier = initialFocusModifier(enabled = true),
                 ) {
@@ -8533,6 +8611,7 @@ internal fun TrackMenu(
                                 modifier = initialFocusModifier(enabled),
                             ) {
                                 progressiveCaptions.off()
+                                deviceCaptions?.deselect()
                                 player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
                                     .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, i))
                                     .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
@@ -8567,6 +8646,22 @@ internal fun TrackMenu(
                     }
                     TrackRow("Earlier by 250 ms", false, true) { progressiveCaptions.setOffset(progressiveCaptions.offsetMs - 250) }
                     TrackRow("Later by 250 ms", false, true) { progressiveCaptions.setOffset(progressiveCaptions.offsetMs + 250) }
+                }
+            }
+
+            if (deviceCaptions != null && offersDeviceCaptions) {
+                val running = deviceCaptions.selected
+                TrackRow(if (running) "Stop device captions" else "Caption on this device", running, true) {
+                    if (onDeviceCaptions(null)) onDismiss()
+                }
+                Text(deviceCaptionDetail(deviceCaptions.support, deviceCaptions.language),
+                    color = Muted, style = MaterialTheme.typography.bodySmall)
+                if (deviceCaptions.choosingLanguage) {
+                    deviceCaptions.languages.forEach { language ->
+                        TrackRow("Spoken language: ${languageName(language) ?: language}", false, true) {
+                            if (onDeviceCaptions(language)) onDismiss()
+                        }
+                    }
                 }
             }
 
@@ -8676,6 +8771,13 @@ internal fun serverSubtitleLabel(track: SubTrack): String =
     // subtitle should carry the burn-in warning.
     if (track.isPgsOverlay) "Overlay" else if (!track.isNativeHls) "Burn-in" else null,
 ).distinct().joinToString(" · ").ifBlank { "Subtitle" }
+
+private fun deviceCaptionDetail(support: DeviceSpeechSupport?, language: String?): String = when {
+    support is DeviceSpeechSupport.Unavailable -> support.reason
+    support is DeviceSpeechSupport.Downloadable -> "Downloads a language model first"
+    support == null && language == null -> "Choose the spoken language"
+    else -> "Spoken language \u00B7 this device"
+}
 
 internal fun languageName(code: String?): String? {
     if (code.isNullOrBlank() || code == "und") return null
@@ -8962,8 +9064,11 @@ internal class SharedPlayerController(private val context: android.content.Conte
             }
         }
     }
+    private var originHold: tv.plurx.app.data.Session.OriginHold? = null
     private fun observeAuthorization() {
         if (authorizationObserver == null) authorizationObserver = tv.plurx.app.data.Session.observeAuthorizationChanges { beginStop() }.id
+        // The plan, its B control channel and its progress name one origin.
+        if (originHold == null) originHold = tv.plurx.app.data.Session.holdOrigin()
     }
     fun start(plan: tv.plurx.app.data.SharedPlaybackPlan) {
         if (stopped || owner.currentPlan != null || authorizationObserver != null) return
@@ -9003,6 +9108,7 @@ internal class SharedPlayerController(private val context: android.content.Conte
         stopped = true
         sharedCaptions.release()
         authorizationObserver?.let { tv.plurx.app.data.Session.removeAuthorizationObserver(it) }; authorizationObserver = null
+        originHold?.close(); originHold = null
         return owner.beginStop(watched)
     }
     suspend fun stop(watched: Boolean = false) { beginStop(watched).join() }

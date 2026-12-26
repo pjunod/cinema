@@ -14,6 +14,8 @@ failures.
 
 | File | Answers | |
 |---|---|---|
+| [CLUSTER-IDENTITY-PRESENTATION.md](CLUSTER-IDENTITY-PRESENTATION.md) | How a cluster presents one server to clients and the web UI, with nodes shown by a reversible switch; the behaviour per surface, what each slice built and what is not proven. | built |
+| [CLUSTER-IDENTITY-OPERATIONS.md](CLUSTER-IDENTITY-OPERATIONS.md) | How to show a cluster as one server or as its nodes, what each client sees in each position, what the apps do when a node stops, how to give the web app one public address and recover from a wrong one, and what follows a rename. | built |
 | [STANDALONE-SQLITE-PORT.md](STANDALONE-SQLITE-PORT.md) | How standalone becomes native SQLite with no Raft through a Local facade backend, and the slice and file-ownership plan. | built |
 | [CLUSTER-TIMING-BOUNDED-FIXES.md](CLUSTER-TIMING-BOUNDED-FIXES.md) | How delayed activation consumes one lease and optional reconciliation cannot starve renewal. | built |
 | [VOTER-TIMING-OBSERVATION-BUILD.md](VOTER-TIMING-OBSERVATION-BUILD.md) | Passive voter timing instrumentation, bounded collection and limits. | open |
@@ -28,6 +30,7 @@ failures.
 | [CLUSTER-FACADE-SLICE-6-BUILD.md](CLUSTER-FACADE-SLICE-6-BUILD.md) | How sharing, Source and receiver custody retain fresh typed witnesses through the facade. | built |
 | [CLUSTER-FACADE-SLICE-5-BUILD.md](CLUSTER-FACADE-SLICE-5-BUILD.md) | How typed peer-call ownership and stamped owner lookup replace raw transports and the Live TV TTL. | built |
 | [ROSTER-APPLIED-MARK-BUILD.md](ROSTER-APPLIED-MARK-BUILD.md) | How bounded table revisions make directory cache invalidation selective. | built |
+| [CLIENT-INGRESS-ORIGINS.md](CLIENT-INGRESS-ORIGINS.md) | Which nodes and origins apps are given for failover, how `cluster.client_url` and the generated certificate fit, and the upgrade order. | built |
 | [LEARNER-DISCOVERY-BUILD.md](LEARNER-DISCOVERY-BUILD.md) | How Bonjour, GDM and the host companion hide learners and observe promotion without restart. | built |
 | [SHARING-AUTHORITY-A6-BUILD.md](SHARING-AUTHORITY-A6-BUILD.md) | How shared-library monitors stop proving their own authority: classified observations, one outage policy through `SessionGrace`, a cached advisory member floor, then change-driven re-observation (audit A6). | built |
 | [ASYNC-STORE-REFINEMENT-STATUS.md](ASYNC-STORE-REFINEMENT-STATUS.md) | Why the exhaustive async driver/Store refinement proof is parked, the state it reached, where the work is preserved and what restarting it needs. | open |

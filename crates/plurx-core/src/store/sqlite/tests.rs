@@ -899,8 +899,22 @@ async fn v6_rebuild_preserves_everything() {
     // v165 indexes waiters by consumer for consumer-addressed settlement.
     // v166 records each Dolby Vision title's Level 5 active-area outcome.
     // v167 lets AI subtitles bind a digest-holding asset unconfirmed.
+    // v168 indexes the queue maintenance pass by what is due.
+    // v169 decides Curator watch signals in the watch write (binge phase 1).
+    // v170 adds the replicated binge-plan tables (binge phase 2).
+    // v171 installs watch-signal object set version 2 (binge consent).
+    // v172 records queued plan joins (binge object set version 2).
+    // v173 keeps started plans until Curator names them (binge object set
+    // version 3).
+    // v174 sends holders only for regular episodes (watch-signal object set
+    // version 3).
+    // v175 drops repeats of a failed forced analysis at its next run.
+    // v176 keeps requests to sign in a new device from a signed-in one.
+    // v177 records which of them nearby signed-in devices are offered.
+    // v178 adds the speech engine receipts beside the model receipts.
+    // v179 records turns at a full disk's readers.
     assert_eq!(
-        version, 167,
+        version, 179,
         "a new migration must be a deliberate bump, not a surprise — \
              the list is append-only and every entry is one somebody shipped"
     );
@@ -3530,6 +3544,586 @@ fn v92_offline_audio_snapshot_upgrade_preserves_legacy_package() {
         conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
             .expect("upgraded version"),
         SQLITE_SCHEMA_VERSION
+    );
+}
+
+/// One show with one episode (TMDB id set) and one user, with "Send watch
+/// state to Curator" on: the smallest library a watch signal can name.
+async fn watch_signal_fixture() -> (Arc<SqliteStore>, i64, i64) {
+    use crate::domain::{ItemKind, LibraryKind, MetadataPatch, NewItem, NewLibrary};
+    use crate::store::{LibraryStore, MediaStore, UserStore};
+
+    let store = Arc::new(SqliteStore::open_in_memory().expect("open"));
+    let user = store
+        .create_user("viewer", "hash", false)
+        .await
+        .expect("user");
+    let library = store
+        .create_library(&NewLibrary {
+            name: "Shows".into(),
+            kind: LibraryKind::Shows,
+            paths: vec![],
+            anime: false,
+        })
+        .await
+        .expect("library");
+    let item = |kind, parent_id, title: &str, season, episode| NewItem {
+        library_id: library.id,
+        kind,
+        parent_id,
+        title: title.to_owned(),
+        year: None,
+        season_number: season,
+        episode_number: episode,
+    };
+    let show = store
+        .insert_item(&item(ItemKind::Show, None, "Harbor Lights", None, None))
+        .await
+        .expect("show");
+    store
+        .apply_metadata(
+            show,
+            &MetadataPatch {
+                tmdb_id: Some(95_396),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("show ids");
+    let season = store
+        .insert_item(&item(ItemKind::Season, Some(show), "S1", Some(1), None))
+        .await
+        .expect("season");
+    let episode = store
+        .insert_item(&item(
+            ItemKind::Episode,
+            Some(season),
+            "Pilot",
+            Some(1),
+            Some(1),
+        ))
+        .await
+        .expect("episode");
+    store
+        .put_setting(keys::MONARR_WATCHED_SYNC, "1")
+        .await
+        .expect("consent");
+    (store, user.id, episode)
+}
+
+async fn pending_seqs(store: &SqliteStore) -> Vec<i64> {
+    store
+        .with_conn(|conn| {
+            Ok(conn
+                .prepare("SELECT seq FROM watched_outbox WHERE status = 'pending' ORDER BY id")?
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<i64>>>()?)
+        })
+        .await
+        .expect("pending seqs")
+}
+
+/// Restoring or importing an older backup rewinds `watched_seq`. The next
+/// event still takes a `seq` above anything issued since, because the clock
+/// floor (`updated_at` in milliseconds) is past every number handed out
+/// before the backup's newer events; Curator would otherwise answer
+/// `applied:false` and the event would be lost.
+#[tokio::test]
+async fn watch_signal_seq_survives_a_rewound_counter() {
+    use crate::store::WatchStore;
+
+    let (store, user, episode) = watch_signal_fixture().await;
+    let then = store
+        .with_conn(|conn| Ok(conn.query_row("SELECT unixepoch() - 600", [], |r| r.get(0))?))
+        .await
+        .expect("clock");
+    store
+        .put_progress_at(user, episode, 99_000, Some(100_000), Some(then))
+        .await
+        .expect("dated finish");
+    // A jump straight to the end is `started` then `watched`.
+    let issued = pending_seqs(&store).await;
+    assert_eq!(
+        issued,
+        vec![then * 1000, then * 1000 + 1],
+        "the first seq is the clock floor, the next one steps"
+    );
+
+    // The restore: the counter and the queue as they were before the event.
+    store
+        .with_conn(|conn| {
+            conn.execute_batch("DELETE FROM watched_outbox; DELETE FROM watched_seq;")?;
+            Ok(())
+        })
+        .await
+        .expect("restore an older backup");
+    store
+        .set_watched_tree(user, episode, false)
+        .await
+        .expect("unmark after restore");
+    store
+        .set_watched_tree(user, episode, true)
+        .await
+        .expect("mark again");
+    let after = pending_seqs(&store).await;
+    assert_eq!(after.len(), 2, "{after:?}");
+    assert!(after[0] > issued[1], "{after:?} after {issued:?}");
+    assert!(after[1] > after[0], "{after:?}");
+}
+
+/// `refs` with each user's live wire id (allocated if missing), as
+/// `merge_holder_refs` takes them.
+async fn wired(
+    store: &SqliteStore,
+    refs: &[crate::store::binge::BingeHolderRef],
+) -> Vec<crate::store::binge::WiredHolderRef> {
+    use crate::store::{JellyfinEntityKind, JellyfinIdentityStore};
+    let mut out = Vec::new();
+    for holder in refs {
+        let wire_id = store
+            .jellyfin_entity_ids(JellyfinEntityKind::User, &[holder.user_id])
+            .await
+            .expect("wire id")
+            .pop()
+            .expect("allocated")
+            .wire_id
+            .to_string();
+        out.push(crate::store::binge::WiredHolderRef {
+            holder: holder.clone(),
+            wire_id,
+        });
+    }
+    out
+}
+
+/// Make `user` an active member of plan 41 on the fixture's show, or a
+/// requested one with a holder ref.
+async fn plan_41(store: &SqliteStore, user: i64, active: bool) {
+    use crate::store::binge::{BingeEpisode, BingeHolderRef, BingePlanShow};
+    use crate::store::BingeStore;
+
+    let from = BingeEpisode {
+        season: 1,
+        episode: 1,
+    };
+    store
+        .replace_plan_shows(
+            &[BingePlanShow {
+                plan_id: 41,
+                tmdb: Some(95_396),
+                imdb: None,
+                requested_by: None,
+            }],
+            10,
+        )
+        .await
+        .expect("plan");
+    if active {
+        store
+            .binge_member_activate(41, user, from, 20)
+            .await
+            .expect("active");
+    } else {
+        store
+            .binge_member_request(41, user, from, 20)
+            .await
+            .expect("requested");
+        store
+            .merge_holder_refs(
+                &wired(
+                    store,
+                    &[BingeHolderRef {
+                        plan_id: 41,
+                        user_id: user,
+                        holder_ref: "h_viewer".into(),
+                    }],
+                )
+                .await,
+                0,
+            )
+            .await
+            .expect("holder ref");
+    }
+}
+
+/// A playback beat in the middle of a watch-through decides nothing, so the
+/// triggers' `WHEN` keeps their body from running: the beat changes its one
+/// row and nothing else (no marker step, no second write of the row). The
+/// version-2 plan rules live in the body, so a plan member's beat is just as
+/// cheap.
+#[tokio::test]
+async fn a_mid_watch_beat_does_not_run_the_signal_body() {
+    use crate::store::WatchStore;
+
+    let (store, user, episode) = watch_signal_fixture().await;
+    plan_41(&store, user, true).await;
+    for position in [1_000, 10_000] {
+        store
+            .put_progress(user, episode, position, Some(100_000))
+            .await
+            .expect("start");
+    }
+    assert_eq!(pending_seqs(&store).await.len(), 1, "started");
+    let changes = store
+        .with_conn(move |conn| {
+            let before = conn.total_changes();
+            conn.execute(
+                "UPDATE watch_state SET position_ms = 50000, signal_source = 'playback'
+                  WHERE user_id = ?1 AND item_id = ?2",
+                params![user, episode],
+            )?;
+            Ok(conn.total_changes() - before)
+        })
+        .await
+        .expect("mid beat");
+    assert_eq!(
+        changes, 1,
+        "the trigger body ran for a beat that decides nothing"
+    );
+    assert_eq!(
+        pending_seqs(&store).await.len(),
+        1,
+        "nothing new was queued"
+    );
+}
+
+/// A `holder` row names its plan, is sent as anonymous, and has no `seq`
+/// (nothing on the wire ties it to the person); its time is recorded for the
+/// 24-hour refresh. Once the person is active, their rows are named, carry
+/// the plan, and are sent as the member's own consent with the setting off.
+#[tokio::test]
+async fn plan_show_rows_carry_their_plan_and_their_consent() {
+    use crate::store::WatchStore;
+
+    let (store, user, episode) = watch_signal_fixture().await;
+    store
+        .put_setting(keys::MONARR_WATCHED_SYNC, "0")
+        .await
+        .expect("setting off");
+    plan_41(&store, user, false).await;
+    store
+        .put_progress(user, episode, 60_000, Some(100_000))
+        .await
+        .expect("started");
+    type Row = (
+        String,
+        String,
+        i64,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+    );
+    let rows = |store: Arc<SqliteStore>| async move {
+        store
+            .with_conn(|conn| {
+                Ok(conn
+                    .prepare(
+                        "SELECT event, consent, plan_show, plan_ref, seq, user_ref, anon_user \
+                         FROM watched_outbox ORDER BY id",
+                    )?
+                    .query_map([], |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                            row.get(6)?,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<Row>>>()?)
+            })
+            .await
+            .expect("outbox rows")
+    };
+    assert_eq!(
+        rows(Arc::clone(&store)).await,
+        vec![(
+            "holder".to_owned(),
+            "anonymous".to_owned(),
+            1,
+            Some(41),
+            None,
+            None,
+            Some(user)
+        )]
+    );
+    let sent: (i64, i64, i64) = store
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT plan_id, user_id, item_id FROM binge_holder_sent",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?)
+        })
+        .await
+        .expect("holder sent");
+    assert_eq!(sent, (41, user, episode));
+
+    plan_41(&store, user, true).await;
+    store
+        .set_watched_tree(user, episode, true)
+        .await
+        .expect("mark");
+    let rows = rows(Arc::clone(&store)).await;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(
+        (&rows[1].0[..], &rows[1].1[..], rows[1].2, rows[1].3),
+        ("watched", "member", 1, Some(41))
+    );
+    assert!(rows[1].4.is_some(), "a named row has a seq");
+}
+
+/// Two mirror rows for one show: an active member of the higher plan is a
+/// member, and the row names that plan; anyone else is held under the lowest.
+#[tokio::test]
+async fn two_plans_on_one_show_name_the_plan_the_watcher_is_in() {
+    use crate::store::binge::{BingeEpisode, BingeHolderRef, BingePlanShow};
+    use crate::store::{BingeStore, UserStore, WatchStore};
+
+    type Row = (String, String, i64, Option<i64>, Option<i64>);
+    let (store, member, episode) = watch_signal_fixture().await;
+    store
+        .put_setting(keys::MONARR_WATCHED_SYNC, "0")
+        .await
+        .expect("setting off");
+    let other = store
+        .create_user("other", "hash", false)
+        .await
+        .expect("other")
+        .id;
+    let plan = |plan_id| BingePlanShow {
+        plan_id,
+        tmdb: Some(95_396),
+        imdb: None,
+        requested_by: None,
+    };
+    store
+        .replace_plan_shows(&[plan(41), plan(44)], 10)
+        .await
+        .expect("plans");
+    let from = BingeEpisode {
+        season: 1,
+        episode: 1,
+    };
+    store
+        .binge_member_activate(44, member, from, 20)
+        .await
+        .expect("member of 44");
+    store
+        .merge_holder_refs(
+            &wired(
+                store.as_ref(),
+                &[BingeHolderRef {
+                    plan_id: 41,
+                    user_id: other,
+                    holder_ref: "h_other".into(),
+                }],
+            )
+            .await,
+            0,
+        )
+        .await
+        .expect("holder ref");
+    for user in [member, other] {
+        store
+            .put_progress(user, episode, 60_000, Some(100_000))
+            .await
+            .expect("started");
+    }
+    let rows = store
+        .with_conn(|conn| {
+            Ok(conn
+                .prepare(
+                    "SELECT event, consent, plan_ref, user_ref, anon_user \
+                     FROM watched_outbox ORDER BY id",
+                )?
+                .query_map([], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<Row>>>()?)
+        })
+        .await
+        .expect("rows");
+    assert_eq!(
+        rows,
+        vec![
+            ("started".into(), "member".into(), 44, Some(member), None),
+            ("holder".into(), "anonymous".into(), 41, None, Some(other)),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn expired_join_outcomes_and_reused_user_ids_do_not_invent_consent() {
+    use crate::store::{JellyfinEntityKind, JellyfinIdentityStore, UserStore};
+
+    // Detached leaves carry the sequence only in their wire payload.
+    async fn leave_users(store: &SqliteStore) -> Vec<String> {
+        store
+            .with_conn(|conn| {
+                let mut query = conn.prepare(
+                    "SELECT json_extract(payload,'$.user') FROM watched_outbox
+                 WHERE event='binge_leave' AND status='pending' ORDER BY id",
+                )?;
+                let users = query
+                    .query_map([], |row| row.get(0))?
+                    .collect::<rusqlite::Result<Vec<String>>>()?;
+                Ok(users)
+            })
+            .await
+            .expect("pending leaves")
+    }
+
+    for (status, expire) in [("failed", true), ("ok", true), ("ok", false)] {
+        let (store, user, _) = watch_signal_fixture().await;
+        plan_41(&store, user, false).await;
+        store
+            .jellyfin_entity_ids(JellyfinEntityKind::User, &[user])
+            .await
+            .expect("wire");
+        store
+            .with_conn(move |conn| {
+                conn.execute(
+                    "INSERT INTO watched_outbox(payload,event,plan_ref,user_ref,created_at)
+                 VALUES ('{}','binge_join',41,?1,30)",
+                    [user],
+                )?;
+                conn.execute(
+                    "UPDATE watched_outbox SET status=?1,updated_at=31 WHERE event='binge_join'",
+                    [status],
+                )?;
+                if expire {
+                    conn.execute("INSERT INTO watched_outbox(payload) VALUES ('{}')", [])?;
+                    conn.execute(
+                        "UPDATE watched_outbox SET status='ok',updated_at=3000000
+                              WHERE id=last_insert_rowid()",
+                        [],
+                    )?;
+                    assert_eq!(
+                        conn.query_row(
+                            "SELECT COUNT(*) FROM watched_outbox WHERE event='binge_join'",
+                            [],
+                            |r| r.get::<_, i64>(0)
+                        )?,
+                        0
+                    );
+                }
+                Ok(())
+            })
+            .await
+            .expect("settle join");
+        assert!(store.delete_user(user).await.expect("delete"));
+        let expected = if status == "ok" {
+            vec!["viewer"]
+        } else {
+            vec![]
+        };
+        assert_eq!(leave_users(&store).await, expected);
+        let next = store
+            .create_user("replacement", "hash", false)
+            .await
+            .expect("replacement")
+            .id;
+        assert_eq!(user, next);
+        plan_41(&store, next, false).await;
+        store
+            .jellyfin_entity_ids(JellyfinEntityKind::User, &[next])
+            .await
+            .expect("new wire");
+        store
+            .with_conn(move |conn| {
+                conn.execute(
+                    "INSERT INTO watched_outbox(payload,event,plan_ref,user_ref,created_at)
+                          VALUES ('{}','binge_join',41,?1,30)",
+                    [next],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("unclaimed join");
+        assert!(store.delete_user(next).await.expect("delete replacement"));
+        assert_eq!(leave_users(&store).await, expected);
+    }
+}
+
+/// Deleting a user deletes their queued events and counters, and a settled
+/// row is purged 30 days after it settled by the settle of a later row.
+#[tokio::test]
+async fn watch_signal_rows_go_with_their_user_and_age_out() {
+    use crate::store::{UserStore, WatchStore, WatchedOutboxStore};
+
+    let (store, user, episode) = watch_signal_fixture().await;
+    store
+        .set_watched_tree(user, episode, true)
+        .await
+        .expect("mark");
+    store
+        .set_watched_tree(user, episode, false)
+        .await
+        .expect("unmark");
+    let mut due = store.due_watched(10).await.expect("claim");
+    assert_eq!(due.len(), 1, "head of line: one row per show");
+    let mut settled = due.pop().expect("head");
+    settled.status = "ok".into();
+    settled.attempts = 1;
+    store.settle_watched(&settled).await.expect("settle head");
+    // Age the settled row past 30 days, then settle another one.
+    store
+        .with_conn(move |conn| {
+            conn.execute(
+                "UPDATE watched_outbox SET updated_at = updated_at - 2592001 WHERE id = ?1",
+                params![settled.id],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("age");
+    let mut next = store
+        .due_watched(10)
+        .await
+        .expect("claim next")
+        .pop()
+        .expect("next");
+    next.status = "failed".into();
+    next.attempts = 1;
+    store.settle_watched(&next).await.expect("settle next");
+    assert_eq!(
+        store.watched_outbox_counts().await.expect("counts"),
+        (0, 0, 1),
+        "the aged delivered row was purged, the fresh failure kept"
+    );
+
+    store
+        .set_watched_tree(user, episode, true)
+        .await
+        .expect("mark again");
+    assert_eq!(pending_seqs(&store).await.len(), 1);
+    assert!(store.delete_user(user).await.expect("delete"));
+    let left = store
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT (SELECT count(*) FROM watched_outbox WHERE status = 'pending')
+                      + (SELECT count(*) FROM watched_seq)",
+                [],
+                |row| row.get::<_, i64>(0),
+            )?)
+        })
+        .await
+        .expect("left");
+    assert_eq!(left, 0, "a deleted user's queue and counters stay behind");
+    assert_eq!(
+        store.watched_outbox_counts().await.expect("counts"),
+        (0, 0, 1),
+        "settled history is not the user's queue"
     );
 }
 

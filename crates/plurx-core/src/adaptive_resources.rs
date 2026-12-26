@@ -401,6 +401,27 @@ struct State {
     next_support_generation: u64,
 }
 
+/// Keeps a test's real capacity sample as fresh as when it was measured, so a
+/// stalled host cannot age it before the reservation the test makes from it.
+/// Dropping it returns the ledger to the real clock. Hold it across that
+/// reservation only: a newer sample would be later than the held clock.
+/// Holds do not nest: whichever drops first releases the clock for all.
+#[cfg(any(test, all(feature = "fixtures", target_os = "linux")))]
+#[must_use = "the ledger returns to the real clock when this drops"]
+pub struct HeldCapacitySample {
+    ledger: ResourceLedger,
+}
+
+#[cfg(any(test, all(feature = "fixtures", target_os = "linux")))]
+impl Drop for HeldCapacitySample {
+    fn drop(&mut self) {
+        // A poisoned ledger already refuses everything; do not panic in drop.
+        if let Ok(mut state) = self.ledger.inner.lock() {
+            state.pinned_evidence_clock = None;
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ResourceLedger {
     id: u64,
@@ -1348,10 +1369,26 @@ impl ResourceLedger {
         Ok(state.epoch)
     }
 
+    /// When the capacity sample a reservation made now would be judged by was
+    /// taken.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn capacity_evidence(&self) -> Option<std::time::Instant> {
+        self.inner.lock().ok()?.capacity_observed_at
+    }
+
+    /// Whether a sample taken at `observed_at` is now too old to reserve on.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn capacity_evidence_expired(&self, observed_at: std::time::Instant) -> bool {
+        self.inner
+            .lock()
+            .is_ok_and(|state| state.evidence_age(observed_at) > finalization_support::FRESH_FOR)
+    }
+
     /// Hold this ledger's evidence clock at `now`. A fixture's observation then
     /// ages only when the test moves the clock, never while a loaded host has
-    /// the test descheduled. A runtime that refreshes real capacity must not be
-    /// pinned: its samples would be later than the clock.
+    /// the test descheduled. A runtime that refreshes real capacity must not
+    /// stay pinned: its next sample would be later than the clock. Such a test
+    /// uses `hold_sampled_capacity` around its own reservation instead.
     #[cfg(any(test, all(feature = "fixtures", target_os = "linux")))]
     fn pin_evidence_clock(&self, now: std::time::Instant) {
         self.inner.lock().expect("state").pinned_evidence_clock = Some(now);
@@ -1365,6 +1402,17 @@ impl ResourceLedger {
         let now = std::time::Instant::now();
         self.pin_evidence_clock(now);
         self.observe_capacity(cap, now)
+    }
+
+    /// Hold the evidence clock at the time of the ledger's own latest sample
+    /// until the returned guard drops.
+    #[cfg(any(test, all(feature = "fixtures", target_os = "linux")))]
+    fn hold_sampled_capacity(&self) -> HeldCapacitySample {
+        let mut state = self.inner.lock().expect("state");
+        state.pinned_evidence_clock = state.capacity_observed_at;
+        HeldCapacitySample {
+            ledger: self.clone(),
+        }
     }
 
     /// Ledger-only demotion of a joined rolling copy to its extinct-copy

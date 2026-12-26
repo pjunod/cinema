@@ -753,7 +753,23 @@ pub async fn item_detail(
     } else {
         Vec::new()
     };
+    // Decoration only: the page has a text title without it, so a read that
+    // fails (a learner whose voters have not installed the table yet) is not
+    // the page's failure.
+    let logo = if matches!(item.kind, ItemKind::Movie | ItemKind::Show) {
+        state
+            .catalogue
+            .title_logo(id)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(item_id = id, %error, "title logo read failed");
+                None
+            })
+    } else {
+        None
+    };
     let item_dto = ItemDto::from(item)
+        .with_logo(logo)
         .with_watch(watch.get(&id).copied())
         .with_rollup(rollup)
         .with_offloaded_leaves(offloaded_leaves.get(&id).copied());
@@ -1702,6 +1718,18 @@ mod tests {
                 .expect("fixture scanner mtime");
         }
         page.state.detail_availability = crate::availability::AvailabilityCache::new();
+        // The page waits 250 ms for its stats and reads `unknown` for the
+        // rest, so on a busy host the clock would decide this half. Wait for
+        // the cache to hold every part's stat; the page then reads those.
+        let paths: Vec<_> = page.files.iter().map(|file| file.path.clone()).collect();
+        let stated = page
+            .state
+            .detail_availability
+            .observe_many_within(&paths, std::time::Duration::from_secs(60))
+            .await;
+        assert!(stated
+            .iter()
+            .all(|part| part.state == crate::availability::Availability::Available));
         let counts = HttpStoreOperationCounts::default();
         let body = scope_http_store_operations(counts.clone(), detail(&page)).await;
         let files = body["files"].as_array().expect("parts");

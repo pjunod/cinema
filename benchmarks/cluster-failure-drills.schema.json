@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://plurx.tv/schemas/cluster-failure-drills-v1.json",
+  "$id": "https://plurx.tv/schemas/cluster-failure-drills-v2.json",
   "title": "plurx cluster failure-drill semantic evidence",
   "type": "object",
   "additionalProperties": false,
@@ -19,7 +19,7 @@
     "accepted_budgets"
   ],
   "properties": {
-    "schema_version": { "const": 1 },
+    "schema_version": { "const": 2 },
     "evidence_scope": { "const": "semantic_ci" },
     "build_sha": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
     "started_at_unix_ms": { "type": "integer", "minimum": 0 },
@@ -85,6 +85,7 @@
         "write_operations",
         "request_attempts",
         "request_errors",
+        "unknown_outcome_replays",
         "raw_write_latency_millis",
         "recovery_millis",
         "writes_preserved"
@@ -95,8 +96,9 @@
         "failed_node": { "type": "integer", "minimum": 1 },
         "replacement_leader": { "type": "integer", "minimum": 1 },
         "write_operations": { "const": 64 },
-        "request_attempts": { "const": 64 },
+        "request_attempts": { "enum": [64, 65] },
         "request_errors": { "const": 0 },
+        "unknown_outcome_replays": { "enum": [0, 1] },
         "raw_write_latency_millis": {
           "type": "array",
           "minItems": 64,
