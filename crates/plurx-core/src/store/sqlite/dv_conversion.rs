@@ -1895,6 +1895,9 @@ mod tests {
             // v178 adds the empty speech engine receipt tables; the
             // source-tail rewind drops them first.
             "CREATE TABLE subtitle_engine_receipts",
+            // v179 adds the reader turn tables and their charge triggers. The
+            // shared history sweep v3 rewind drops them before those three.
+            "CREATE TABLE reader_turn_wants",
         ];
 
         assert!(

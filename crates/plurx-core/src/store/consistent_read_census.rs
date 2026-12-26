@@ -90,9 +90,10 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     // Fresh index files (E-D92D1C5E0C) check their shape and marker: two more.
     // Title logos check their shape and marker: two more.
     // The queue maintenance indexes check their committed statements.
+    // Reader turns check their two tables and two triggers: one more.
     // Device sign-ins check their shape and marker: two more.
     // The nearby table of device sign-ins checks its committed shape: one more.
-    ("hiqlite.rs", 132),
+    ("hiqlite.rs", 133),
     // Dispatch installation and lost-ack reconciliation share one catalog probe.
     ("hiqlite/dispatch_turns.rs", 1),
     // Two rating-cache reads and three person-owned list membership/page reads.
@@ -633,6 +634,7 @@ const NOT_A_STORE_METHOD: &[(&str, &str)] = &[
     ("subtitle_translation_index_count", STARTUP),
     ("has_waiter_consumer_index", STARTUP),
     ("has_maintenance_indexes", STARTUP),
+    ("reader_turn_schema", STARTUP),
     ("delegation_schema_version", STARTUP),
     ("drain_deadline_column_present", STARTUP),
     ("dv_active_area_schema", STARTUP),

@@ -1961,6 +1961,13 @@ impl TranscodeManager {
         self.admit_source_work_with_heavy(1, heavy).await
     }
 
+    /// Whether [`Self::admit_split_truehd`] would answer right now, evaluated
+    /// without taking anything.
+    #[cfg(unix)]
+    pub(crate) fn soundtrack_may_start(&self) -> bool {
+        !self.viewer_text_recent() && self.fragment_worker_may_start()
+    }
+
     /// A watched text translation asked for a slice within the last minute.
     #[cfg(unix)]
     fn viewer_text_recent(&self) -> bool {

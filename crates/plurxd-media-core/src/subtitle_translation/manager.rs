@@ -1311,6 +1311,14 @@ pub async fn worker_pass(
                         )
                         .await?
                         .and_then(|v| v.block);
+                    if block.is_some() {
+                        crate::background_jobs::want_reader(
+                            state.worker.store.as_ref(),
+                            state.worker.node_id,
+                            std::slice::from_ref(&candidate.id),
+                        )
+                        .await;
+                    }
                     consider_finish(&mut finish, candidate, block);
                 }
             }
