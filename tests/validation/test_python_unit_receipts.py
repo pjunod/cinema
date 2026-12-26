@@ -473,6 +473,24 @@ class Case(unittest.TestCase):
             "operations": [Fake("ops", events)]}), 1)
         self.assertNotIn("validation:skip", state["passes"])
 
+    def test_only_a_skip_reviewed_for_the_ci_image_is_not_a_failure(self):
+        """An effort run failed with 2616 tests run, none failed and one reviewed skip."""
+        self.assertIn("operations:test_dv_two_track_reader.TwoTrackReader.test_transport_stream",
+                      receipts.reviewed_skips())
+        with patch.object(receipts, "reviewed_skips", return_value={"operations:meant"}):
+            for validation, operations, expected in (
+                    ("pass", "skip", 0),   # reviewed
+                    ("skip", "skip", 1),   # the validation skip of the same name is not
+                    ("fail", "skip", 1)):  # a reviewed skip hides no failure
+                with self.subTest(validation=validation):
+                    state, events = journal(), []
+                    suites = {"validation": [Fake("meant", events, validation)],
+                              "operations": [Fake("meant", events, operations)]}
+                    self.assertEqual(self.execute(state, suites), expected)
+                    # Never a pass, so the next run tries it again.
+                    self.assertNotIn("operations:meant", state["passes"])
+                    self.assertTrue(state["complete"])
+
     def test_isolation_corruption_and_incomplete_refuse(self):
         state = journal()
         state["complete"] = True

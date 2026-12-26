@@ -209,6 +209,9 @@ Python-Unit-Receipt: {"repository":1,"pr":123,"suite":"validation","sha256":"<64
 - `pending` counts the tests that actually execute.
 - `run N: journal not adopted — <reason>; its tests run again` is
   informational, not a failure.
+- `reviewed skip: <id>` is a skip that `tests/ci-image-skips.toml` lists with its
+  reason. It passes the effort lane and is never recorded as a pass.
+  `skipped without review` fails the run.
 - `Unit applicability changed: <id>` names a source-invalidated ID with its
   old and current fingerprints.
 

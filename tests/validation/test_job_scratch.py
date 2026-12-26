@@ -170,13 +170,18 @@ class JobScratchCase(unittest.TestCase):
         stuck.mkdir()
         (stuck / 'file').touch()
         (directory / 'tmp/database').touch()
-        stuck.chmod(0o500)
-        self.addCleanup(lambda: stuck.exists() and stuck.chmod(0o700))
-        if os.getuid() == 0:
-            self.skipTest('root deletes it anyway')
-        self.assertEqual(self.sweep(self.second), [])
+        unlink = os.unlink
+
+        # Refused by the call, not by a mode: CI runs as root, which no mode stops.
+        def refuse(path, *arguments, **options):
+            if Path(path).name == 'file':
+                raise PermissionError(path)
+            unlink(path, *arguments, **options)
+
+        with mock.patch.object(os, 'unlink', refuse):
+            self.assertEqual(self.sweep(self.second), [])
+        self.assertTrue((stuck / 'file').exists())
         self.assertFalse((directory / 'tmp/database').exists())
-        stuck.chmod(0o700)
         self.assertEqual(self.sweep(self.second), [directory])
 
     def test_a_workspace_that_vanishes_mid_scan_does_not_fail_the_job(self):

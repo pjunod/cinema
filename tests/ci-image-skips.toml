@@ -3,6 +3,8 @@
 # freshly published image) fails on any skip that is not listed here, and on
 # any entry whose test did not skip. A skip for a missing tool is never
 # listed: the tool goes into the `ci` stage of Dockerfile instead.
+# The effort lane's Python job (validation/python_unit_receipts.py) fails on any
+# other skip too, and on the NumPy control's, which it stages NumPy to run.
 #
 # [[skip]]
 # suite = "tests/operations"            # or "tests/validation"

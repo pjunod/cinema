@@ -21,6 +21,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 import urllib.parse
 import urllib.request
@@ -32,6 +33,7 @@ MAX_BYTES = 4 * 1024 * 1024
 MAX_TESTS = 20000
 MAX_PAGES = 20
 SUITES = {"validation": "tests/validation", "operations": "tests/operations"}
+REVIEWED_SKIPS = Path(__file__).resolve().parents[1] / "tests/ci-image-skips.toml"
 JOB_PREFIX = "Python unit receipts"
 MAX_TEST_SOURCE = 1024 * 1024
 MAX_SOURCE_CACHE_BYTES = 32 * 1024 * 1024
@@ -788,6 +790,14 @@ def discover(suite_name):
     return tests
 
 
+def reviewed_skips():
+    """The `suite:test` skips the CI image is meant to produce, each with a
+    reviewed reason. scripts/ci-image-probe fails an entry that does not skip."""
+    names = {source: name for name, source in SUITES.items()}
+    rows = tomllib.loads(REVIEWED_SKIPS.read_text(encoding="utf-8")).get("skip", [])
+    return {names[row["suite"]] + ":" + row["test"] for row in rows}
+
+
 class RecordingResult(unittest.TextTestResult):
     def __init__(self, *args, journal, path, suite, known_ids, success_checks=None, **kwargs):
         super().__init__(*args, **kwargs)
@@ -856,9 +866,14 @@ def execute(journal, path, suites=None):
             # A positive body is persisted immediately, including in a run
             # that later fails. Recheck the dependency before writing it.
             operations_success_checks[isolated_case.id()] = lambda: dependencies.verify_staged(runtime)
+    # Production only stages NumPy to run its control, so there a skip fails.
+    allowed_skips = reviewed_skips()
+    if isolated_case is not None:
+        allowed_skips.discard("operations:" + isolated_case.id())
     failed = False
     for suite_name in SUITES:
         tests = inventories[suite_name]
+        skipped = set()
         require(tests, "Empty unit suite")
         ids = [test.id() for test in tests]
         require(len(ids) == len(set(ids)), "Duplicate discovered test IDs")
@@ -872,8 +887,18 @@ def execute(journal, path, suites=None):
                                 known_ids=set(ids),
                                 success_checks=operations_success_checks if suite_name == "operations" else None))
             result = runner.run(unittest.TestSuite(pending))
-            failed |= not result.wasSuccessful() or bool(result.skipped) or bool(result.expectedFailures)
-        require(all(suite_name + ":" + test_id in journal["passes"] for test_id in ids)
+            # A skip is never journaled as a pass, so the next run tries it again.
+            for test, reason in result.skipped:
+                test_key = suite_name + ":" + test.id()
+                if test_key in allowed_skips:
+                    skipped.add(test_key)
+                    print(f"reviewed skip: {test_key} ({reason})")
+                else:
+                    failed = True
+                    print(f"skipped without review, so this run fails: {test_key} ({reason})")
+            failed |= not result.wasSuccessful() or bool(result.expectedFailures)
+        require(all(suite_name + ":" + test_id in journal["passes"]
+                    or suite_name + ":" + test_id in skipped for test_id in ids)
                 or failed, "Unknown unit outcome")
     journal["complete"] = True
     atomic_json(path, journal)
