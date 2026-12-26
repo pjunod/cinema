@@ -248,6 +248,10 @@ jobs:
           mode=source-gate
           if [ "$OFFICIAL_IMAGE" = true ]; then
             mode=official-image
+            if [ -n "$WORKSPACE_RUST_EVIDENCE" ]; then
+              echo '::error::An official image runs every Rust test itself; workspace_rust_evidence needs a promotion.' >&2
+              exit 1
+            fi
           elif [ -z "$PREDECESSOR_RUN" ] && [ -n "$PROMOTION_BINDING" ]; then
             binding_schema="$(python3 -c 'import json, os; print(json.loads(os.environ["PROMOTION_BINDING"])["schema"])')"
             if [ "$binding_schema" = 1 ]; then

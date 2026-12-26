@@ -830,8 +830,10 @@ def authenticate(api, descriptor, binding, candidate, *, current_run=None):
                      and run['prettyref'] == record['branch'] and inputs['promotion_head_sha'] == prior
                      and str(record['pr']) == str(inputs['promotion_pr']),
                      'Historical Rust promotion identity differs')
-    # Only a whole Rust job can seed a continuation. A partitioned promotion
-    # run has suffixed legs and is refused here; a failed leg means a fresh run.
+    # Only a Rust job that ran the workspace tests itself can seed a
+    # continuation. An older partitioned run has suffixed legs and is refused
+    # here. Beside the unit fan-out the job has this name but never logs the
+    # workspace test command, so `workspace_targets` refuses it.
     jobs = [j for j in api.pages(f'/actions/runs/{run_id}/jobs')
             if j['name'] == 'Rust unit and SQLite contracts']
     receipts.require(len(jobs) == 1 and jobs[0]['id'] == job_id and jobs[0]['run_id'] == run_id

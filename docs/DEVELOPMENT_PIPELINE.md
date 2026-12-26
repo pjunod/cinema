@@ -64,7 +64,7 @@
 > When a full official Forgejo run on `main` is already planned, set
 > `measure_coverage=true` and `coverage_main_sha` to its exact commit.
 > This uses the complete instrumented Rust report as the release evidence
-> for that run's workspace tests. The ordinary partition runs stay off.
+> for that run's workspace tests. The ordinary Rust unit fan-out stays off.
 > After it succeeds, dispatch [coverage.yml](../.forgejo/workflows/coverage.yml)
 > on `main` with that run's Forgejo API ID as `main_run_id`. This publishes
 > the landed commit's coverage with a `main` label and its short commit ID.

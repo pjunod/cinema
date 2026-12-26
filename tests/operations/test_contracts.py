@@ -3969,7 +3969,15 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("WORKSPACE_RUST_EVIDENCE: ${{ inputs.workspace_rust_evidence }}", scope)
         for output in ("rust_fanout", "rust_fanout_base"):
             self.assertIn(f"      {output}: ${{{{ steps.rust_fanout.outputs.{output} }}}}\n", jobs["scope"])
-        lines = textwrap.dedent(scope.split("run: |\n", 1)[1]).splitlines()
+        script = textwrap.dedent(scope.split("run: |\n", 1)[1])
+        with tempfile.TemporaryDirectory() as directory:
+            refused = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env={
+                "PATH": os.environ["PATH"], "GITHUB_OUTPUT": str(Path(directory) / "output"), "GITHUB_SHA": "a" * 40,
+                "OFFICIAL_IMAGE": "true", "MEASURE_COVERAGE": "false", "WORKSPACE_RUST_EVIDENCE": "{}",
+                "PROMOTION_BASE_SHA": "", "PROMOTION_BINDING": "", "PREDECESSOR_RUN": ""})
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("workspace_rust_evidence needs a promotion", refused.stderr)
+        lines = script.splitlines()
         start = next(i for i, line in enumerate(lines) if line.startswith('if [ "$MEASURE_COVERAGE" != true ]'))
         selection = "\n".join(lines[start:])
         for mode, coverage, evidence, expected in (

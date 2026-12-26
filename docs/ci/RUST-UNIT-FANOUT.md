@@ -159,6 +159,7 @@ unchanged; no projected key is published as a standard crate receipt.
 |---|---|
 | Every ready main-bound PR | `main-fast-lane.yml` calls `rust-units.yml` once the structural gate passes; `Main promotion gate` requires its result. Drafts run none of it. |
 | `workflow_dispatch` of `rust-units.yml` on any branch | The same stage against `base` (default `origin/main`). Its receipts count for later PR runs. |
+| `workflow_dispatch` of `ci.yml` for an official image or a full promotion | The same stage with `scope: workspace` and `adopt: false`: every unit crate, whole ([RUST-UNIT-WORKSPACE-RECEIPT.md](RUST-UNIT-WORKSPACE-RECEIPT.md)). |
 | Docs-only or client-only PR | The content selector still runs: Rust tests may read those files. It builds nothing when every content key is unchanged. |
 
 The stage is six jobs (names are part of receipt authentication):

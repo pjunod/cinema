@@ -46,7 +46,9 @@ Adopted passes and adopted listings are authenticated again with the same
 `Authenticator` that `adopt` uses. They are refused under
 `--require-no-adoption`, and also when the receipt says its run did not
 adopt. In both cases the publishing job and every shard must also be on their
-first attempt, so a failure cannot be rerun away unseen.
+first attempt, so a failure cannot be rerun away unseen. The cost: when a
+runner is lost in the middle of a promotion or an official image run, that run
+cannot be repaired by rerunning the job. Dispatch a new one.
 
 A workspace-scope run never uses the AWS fan-out, whatever `RUST_UNITS_FANOUT`
 says: its controller accepts a pass from any attempt of a batch, and its log
