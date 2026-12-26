@@ -24,6 +24,9 @@ use std::{
     time::Duration,
 };
 use tokio_util::sync::CancellationToken;
+/// An attempt's end. `reason` is kept as it was given, so the node log can
+/// name the check that refused; [`attempt_reason`] reduces it to the bounded
+/// code the job is settled with.
 fn failure(reason: &str) -> StoreError {
     StoreError::Task(reason.into())
 }
@@ -74,7 +77,7 @@ async fn infer(
     let mut prior = 0;
     loop {
         tokio::select! {
-            result=&mut inference=>{let output=result.map_err(|why|failure(safe_reason(&why)))?;phase(fence,SubtitlePhase::Validating,offset+total,overall).await?;return Ok(output);},
+            result=&mut inference=>{let output=result.map_err(|why|failure(&why))?;phase(fence,SubtitlePhase::Validating,offset+total,overall).await?;return Ok(output);},
             ()=&mut capacity=>{cancel.cancel();let _=inference.await;return Err(failure("waiting_for_playback_capacity"));},
             ()=tokio::time::sleep(Duration::from_millis(500))=>{let done=progress.load(Ordering::Acquire).min(total);if done!=prior{if let Err(error)=phase(fence,SubtitlePhase::Translating,offset+done,overall).await { cancel.cancel(); let _=inference.await; return Err(error); }prior=done;}}
         }
@@ -134,7 +137,7 @@ async fn execute(
                 ModelAction::Verify => artifacts::inspect(&state.local.models.root, cancel).await,
                 _ => return Err(failure("model_unverified")),
             }
-            .map_err(|why| failure(safe_reason(&why)))?;
+            .map_err(|why| failure(&why))?;
             if bundle.bundle_digest != *model_sha256 {
                 return Err(failure("model_changed"));
             }
@@ -150,24 +153,24 @@ async fn execute(
             let bundle = Arc::new(bundle);
             let before = super::engine_identity()
                 .await
-                .map_err(|why| failure(safe_reason(&why)))?;
+                .map_err(|why| failure(&why))?;
             phase(fence, SubtitlePhase::Verifying, 0, 3).await?;
             let keepalive: Arc<dyn Send + Sync> = admission.clone();
             let verification = engine::self_test(bundle.clone(), cancel.clone(), keepalive);
             tokio::pin!(verification);
             tokio::select! {
-                result=&mut verification=>result.map_err(|why|failure(safe_reason(&why)))?,
+                result=&mut verification=>result.map_err(|why|failure(&why))?,
                 ()=crate::subtitle_transcription::watch_speech_capacity(state.local.transcode,&admission)=>{cancel.cancel();let _=verification.await;return Err(failure("waiting_for_playback_capacity"));}
             }
             phase(fence, SubtitlePhase::Validating, 3, 3).await?;
             interrupted(cancel)?;
             let named = artifacts::inspect(&state.local.models.root, cancel)
                 .await
-                .map_err(|why| failure(safe_reason(&why)))?;
+                .map_err(|why| failure(&why))?;
             if named.identity() != bundle.identity()
                 || super::engine_identity()
                     .await
-                    .map_err(|why| failure(safe_reason(&why)))?
+                    .map_err(|why| failure(&why))?
                     != before
             {
                 return Err(failure("model_changed"));
@@ -251,13 +254,13 @@ async fn execute(
                 input_sha256,
             )
             .await
-            .map_err(|why| failure(safe_reason(&why)))?;
+            .map_err(|why| failure(&why))?;
             let cues = text::parse(&input).map_err(|_| failure("subtitle_invalid"))?;
             current_source(state, &file, &held).await?;
             let bundle = Arc::new(
                 artifacts::inspect(&state.local.models.root, cancel)
                     .await
-                    .map_err(|why| failure(safe_reason(&why)))?,
+                    .map_err(|why| failure(&why))?,
             );
             if bundle.bundle_digest != *model_sha256 {
                 return Err(failure("model_changed"));
@@ -265,7 +268,7 @@ async fn execute(
             let bundle_identity = bundle.identity();
             let engine = super::engine_identity()
                 .await
-                .map_err(|why| failure(safe_reason(&why)))?;
+                .map_err(|why| failure(&why))?;
             if engine.0 != *engine_sha256 {
                 return Err(failure("engine_changed"));
             }
@@ -394,15 +397,15 @@ async fn execute(
                 input_sha256,
             )
             .await
-            .map_err(|why| failure(safe_reason(&why)))?;
+            .map_err(|why| failure(&why))?;
             if artifacts::inspect(&state.local.models.root, cancel)
                 .await
-                .map_err(|why| failure(safe_reason(&why)))?
+                .map_err(|why| failure(&why))?
                 .identity()
                 != bundle_identity
                 || super::engine_identity()
                     .await
-                    .map_err(|why| failure(safe_reason(&why)))?
+                    .map_err(|why| failure(&why))?
                     != engine
             {
                 return Err(failure("model_changed"));
@@ -638,11 +641,22 @@ pub async fn worker_pass(
                     .await;
             }
             Err(error) => {
+                let reason = attempt_reason(&error);
                 let settlement = unfinished_settlement(
-                    safe_reason(&error.to_string()),
+                    reason,
                     cancel.is_cancelled(),
+                    (&candidate.id, job.failed_attempts),
                     crate::clock::clock_ms(),
                 );
+                // The settled code is one of a fixed set; the error itself
+                // is the only record of which check refused or what the
+                // store said, so keep it in the node log.
+                if matches!(
+                    settlement,
+                    JobSettlement::Fail { .. } | JobSettlement::Retry { .. }
+                ) {
+                    tracing::warn!(job_id = %candidate.id, reason, %error, "subtitle text work failed");
+                }
                 let _ = fence.settle(settlement).await;
             }
         }
@@ -651,14 +665,22 @@ pub async fn worker_pass(
     }
     Ok(false)
 }
-/// How an attempt that ended with `reason` settles. An interrupted attempt,
-/// or one waiting for playback capacity, goes back to the queue. A model
-/// operation names the worker boot it was made for, so after a restart the
-/// operation of the boot that ended is stopped, not failed (`worker_changed`):
-/// nothing went wrong with the model, and the restarted worker's
-/// self-install pass, or an administrator's Install or Verify, makes the
-/// operation again for the new boot. Anything else is a failure.
-fn unfinished_settlement(reason: &'static str, interrupted: bool, now_ms: i64) -> JobSettlement {
+/// How an attempt of job `id` that ended with `reason` settles. An
+/// interrupted attempt, or one waiting for playback capacity, goes back to
+/// the queue. A model operation names the worker boot it was made for, so
+/// after a restart the operation of the boot that ended is stopped, not
+/// failed (`worker_changed`): nothing went wrong with the model, and the
+/// restarted worker's self-install pass, or an administrator's Install or
+/// Verify, makes the operation again for the new boot. A cause that another
+/// attempt may not meet ([`passes_with_time`]) is charged and tried again
+/// after the back-off for the `failed` attempts so far, until the job's
+/// attempt limit fails it. Anything else is a failure at once.
+fn unfinished_settlement(
+    reason: &'static str,
+    interrupted: bool,
+    (id, failed): (&str, i64),
+    now_ms: i64,
+) -> JobSettlement {
     if interrupted || reason == "waiting_for_playback_capacity" {
         JobSettlement::Yield {
             error_code: Some(reason.into()),
@@ -669,10 +691,38 @@ fn unfinished_settlement(reason: &'static str, interrupted: bool, now_ms: i64) -
         JobSettlement::Stop {
             error_code: reason.into(),
         }
+    } else if passes_with_time(reason) {
+        JobSettlement::Retry {
+            error_code: reason.into(),
+            not_before_ms: now_ms
+                .saturating_add(crate::background_jobs::retry_delay_ms(id, failed)),
+        }
     } else {
         JobSettlement::Fail {
             error_code: reason.into(),
         }
+    }
+}
+
+/// Whether `reason` is a cause the same attempt may not meet again: the
+/// model download or the network under it, the model store held by another
+/// installer or not to be had, and a store read or write that failed. A
+/// bundle that does not verify, an engine that refuses and a full disk are
+/// answers; they fail at once.
+fn passes_with_time(reason: &str) -> bool {
+    matches!(
+        reason,
+        "model_download_failed" | "model_store_unavailable" | "store_unavailable"
+    )
+}
+
+/// The bounded code an attempt that ended in `error` is settled with. A
+/// reason this module or the model store gave is reduced by
+/// [`safe_reason`]; any other error is the store's own.
+fn attempt_reason(error: &StoreError) -> &'static str {
+    match error {
+        StoreError::Task(reason) => safe_reason(reason),
+        _ => "store_unavailable",
     }
 }
 
@@ -695,18 +745,48 @@ pub(crate) fn safe_reason(message: &str) -> &'static str {
         "text_self_test_failed",
         "text_inference_timeout",
         "text_input_too_long",
+        "text_engine_failed",
         "slice_publication_refused",
         "model_changed",
         "engine_changed",
         "engine_unavailable",
         "inference_timeout",
         "output_invalid",
+        // The codes `model_store_reason` and `attempt_reason` give, so a
+        // settled code reads back as itself.
+        "model_download_failed",
+        "model_store_unavailable",
+        "model_verification_failed",
+        "insufficient_disk",
+        "store_unavailable",
     ] {
         if message.contains(reason) {
             return reason;
         }
     }
-    "text_translation_failed"
+    model_store_reason(message).unwrap_or("text_translation_failed")
+}
+
+/// The cause behind a reason of the model store or the packaged engine
+/// (`subtitle_models::artifacts`), which names the exact step: one bounded
+/// code for each cause an administrator can act on. A reason of no such
+/// family has none.
+fn model_store_reason(message: &str) -> Option<&'static str> {
+    let code = message.rsplit(": ").next().unwrap_or(message);
+    let family = |prefixes: &[&str]| prefixes.iter().any(|prefix| code.starts_with(prefix));
+    if family(&["model_download_", "model_redirect_"]) {
+        Some("model_download_failed")
+    } else if family(&["model_store_", "model_install_store_", "model_temporary_"]) {
+        Some("model_store_unavailable")
+    } else if family(&["model_disk_"]) {
+        Some("insufficient_disk")
+    } else if family(&["artifact_digest_", "artifact_length_"]) || code == "artifact_changed" {
+        Some("model_verification_failed")
+    } else if family(&["packaged_engine_", "managed_engine_", "engine_"]) {
+        Some("engine_unavailable")
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -719,12 +799,13 @@ mod tests {
     /// real model failure still fails, and an interruption still yields.
     #[test]
     fn an_operation_of_an_ended_worker_boot_is_stopped_not_failed() {
-        let ended = unfinished_settlement(safe_reason("worker_changed"), false, 1_000);
+        let job = ("job", 0);
+        let ended = unfinished_settlement(safe_reason("worker_changed"), false, job, 1_000);
         assert!(
             matches!(&ended, JobSettlement::Stop { error_code } if error_code == "worker_changed"),
             "{ended:?}"
         );
-        let failed = unfinished_settlement(safe_reason("model_changed"), false, 1_000);
+        let failed = unfinished_settlement(safe_reason("model_changed"), false, job, 1_000);
         assert!(
             matches!(&failed, JobSettlement::Fail { error_code } if error_code == "model_changed"),
             "{failed:?}"
@@ -734,13 +815,94 @@ mod tests {
             ("worker_interrupted", true),
             ("waiting_for_playback_capacity", false),
         ] {
-            let yielded = unfinished_settlement(reason, interrupted, 1_000);
+            let yielded = unfinished_settlement(reason, interrupted, job, 1_000);
             assert!(
                 matches!(&yielded, JobSettlement::Yield { error_code: Some(code), not_before_ms: 2_000, .. }
                     if code == reason),
                 "{reason}: {yielded:?}"
             );
         }
+    }
+
+    /// A failed model operation keeps its cause. What the model store or the
+    /// engine said is reduced to one code per cause, and a store error is
+    /// the store's, where all of them used to be `text_translation_failed`.
+    /// A download or a busy store is charged and tried again after the
+    /// back-off (5 s, 30 s, 2 min, then 10 min), so the job's attempts are
+    /// spent on causes that can pass; a bundle that does not verify, an
+    /// engine that refuses and a full disk fail at once.
+    #[test]
+    fn a_failed_model_operation_keeps_its_cause_and_only_a_passing_one_is_retried() {
+        let task = |reason: &str| attempt_reason(&failure(reason));
+        for (said, code, retried) in [
+            ("model_download_http_failure", "model_download_failed", true),
+            ("model_download_interrupted", "model_download_failed", true),
+            ("model_redirect_refused", "model_download_failed", true),
+            (
+                "model_install_store_busy_or_unavailable",
+                "model_store_unavailable",
+                true,
+            ),
+            (
+                "model_temporary_unavailable",
+                "model_store_unavailable",
+                true,
+            ),
+            (
+                "artifact_digest_mismatch",
+                "model_verification_failed",
+                false,
+            ),
+            (
+                "artifact_length_mismatch",
+                "model_verification_failed",
+                false,
+            ),
+            ("model_disk_full", "insufficient_disk", false),
+            ("packaged_engine_unqualified", "engine_unavailable", false),
+            ("text_engine_failed", "text_engine_failed", false),
+            ("model_self_test_failed", "model_self_test_failed", false),
+            ("model_changed", "model_changed", false),
+            ("something_unforeseen", "text_translation_failed", false),
+        ] {
+            assert_eq!(task(said), code, "{said}");
+            assert_eq!(
+                safe_reason(code),
+                code,
+                "a settled code reads back as itself"
+            );
+            let settled = unfinished_settlement(code, false, ("job", 0), 1_000);
+            let matched = if retried {
+                matches!(&settled, JobSettlement::Retry { error_code, .. } if error_code == code)
+            } else {
+                matches!(&settled, JobSettlement::Fail { error_code } if error_code == code)
+            };
+            assert!(matched, "{said}: {settled:?}");
+        }
+        // The store's own error is not a reason of the work.
+        let store = attempt_reason(&StoreError::Database("database is locked".into()));
+        assert_eq!(store, "store_unavailable");
+        let mut waits = Vec::new();
+        for failed in 0..4 {
+            let JobSettlement::Retry { not_before_ms, .. } =
+                unfinished_settlement(store, false, ("job", failed), 1_000)
+            else {
+                panic!("a store error is tried again");
+            };
+            waits.push((not_before_ms - 1_000) / 1_000);
+        }
+        for (wait, floor) in waits.iter().zip([5, 30, 120, 600]) {
+            assert!(
+                (floor..floor + floor / 5 + 1).contains(wait),
+                "{waits:?}: {wait} s is not the {floor} s step"
+            );
+        }
+        // An interrupted attempt is handed back whatever it was doing.
+        let interrupted = unfinished_settlement("model_download_failed", true, ("job", 0), 1_000);
+        assert!(
+            matches!(interrupted, JobSettlement::Yield { .. }),
+            "{interrupted:?}"
+        );
     }
 
     /// A speech attempt on a GPU engine counts against the node's hardware
