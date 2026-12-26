@@ -133,7 +133,7 @@ regenerable thumbnail cache would be waste:
 | Class | Examples | Storage | Loss tolerance |
 |---|---|---|---|
 | **Replicated-durable** | Users, auth tokens, settings, library metadata, watch state, playlists, playback sessions, node membership/health | Raft → SQLite through `Store` | None once acked |
-| **Node-local, regenerable** | Transcode segment cache, image cache, thumbnails/trickplay | Local disk (optionally shared) | Free to lose |
+| **Node-local, regenerable** | Transcode segment cache, image cache, chapter thumbnails, scrub previews | Local disk (optionally shared) | Free to lose |
 | **Operator-owned** | The media files themselves | Shared storage | Read-only by default; only an admin-enabled library may opt into the Dolby Vision replacement contract |
 
 The earlier replicated KV/cache tier was designed and not built. The shipped
@@ -602,7 +602,7 @@ playback claim per stream. Design record:
 | Discovery | mDNS `_plurx._tcp` + Plex GDM responder | LAN only |
 | Passwords / tokens | Argon2id (at rest) · SHA-256 (token lookup) | §5 |
 | Observability | `tracing` + Prometheus exporter | REQ-OPS-1 |
-| Web app | embedded static app, `` `WEB_ASSETS` = 107 `` files, no bundler or framework | [shell layout](clients/WEB-SHELL-LAYOUT.md), [source table](../crates/plurxd-http/src/http/web.rs) |
+| Web app | embedded static app, `` `WEB_ASSETS` = 112 `` files, no bundler or framework | [shell layout](clients/WEB-SHELL-LAYOUT.md), [source table](../crates/plurxd-http/src/http/web.rs) |
 | Avoided | sled (stalled), rocksdb (C++ dep), external DBs, ffmpeg linking | — |
 
 The web app is a deliberate non-choice: a hand-written shell loads the checked

@@ -571,6 +571,9 @@ final class AppleClientTests: XCTestCase {
     func testClusterMediaFailoverUsesEachValidatedNodeWithoutMovingAccountOrigin() {
         let session = Session()
         session.setCredentials(origin: "http://primary.local:32400", token: "bearer")
+        session.configureCluster(id: "cluster-a")
+        // The account token goes only to a node that proved the cluster id.
+        XCTAssertTrue(session.recordProof("https://node-c.local", instanceId: "cluster-a", clusterId: "cluster-a"))
         session.configureNodeOrigins(
             [
                 "http://primary.local:32400",
@@ -641,6 +644,10 @@ final class AppleClientTests: XCTestCase {
     func testAnHTTPSSessionRefusesToFailOverToACleartextNode() {
         let session = Session()
         session.setCredentials(origin: "https://primary.local", token: "bearer")
+        session.configureCluster(id: "cluster-a")
+        for node in ["http://node-b.local:32400", "https://node-c.local"] {
+            XCTAssertTrue(session.recordProof(node, instanceId: "cluster-a", clusterId: "cluster-a"))
+        }
         session.configureNodeOrigins(
             ["http://node-b.local:32400", "https://node-c.local"],
             primary: session.credentials.origin
@@ -5113,8 +5120,9 @@ final class AppleClientTests: XCTestCase {
         // The reveal surface is full-screen, focusable and carries the
         // remote adapter. Drawn beside the retry buttons it consumed every
         // direction, and `failed × up/down` is `ignore` — only Menu escaped.
+        // Nor under the Up next card, whose buttons it would cover.
         let source = try playerViewSource()
-        XCTAssertTrue(source.contains("if !controlsVisible && !controller.isPlaybackBlocked {"))
+        XCTAssertTrue(source.contains("if !controlsVisible && !controller.isPlaybackBlocked && upNext == nil {"))
     }
 
     func testATapThatMissesThePanelClosesIt() throws {
@@ -8260,7 +8268,7 @@ final class AppleClientTests: XCTestCase {
     }
 
     func testAuthorizationHeaderUsesTheCurrentSessionToken() throws {
-        Session.shared.setCredentials(origin: Session.shared.credentials.origin, token: "bearer-token")
+        Session.shared.setCredentials(origin: "https://media.example.test", token: "bearer-token")
         var request = URLRequest(url: try XCTUnwrap(URL(string: "https://media.example.test/api/v1/me")))
 
         Session.shared.authorize(&request)
@@ -8761,14 +8769,16 @@ final class AppleClientTests: XCTestCase {
             model: model, itemId: 1, fileId: 1, startMs: 60_000, durationMs: 600_000, title: "Title",
             initialCapabilities: Caps.snapshot(displayPeak: .nits600)
         )
-        let firstDeadline = ContinuousClock.now + .seconds(3)
+        // Activating the audio session has blocked the main thread for 3.7 s on
+        // a busy CI simulator, so these waits only bound a hang.
+        let firstDeadline = ContinuousClock.now + .seconds(30)
         while !controller.isPlaybackBlocked, ContinuousClock.now < firstDeadline {
             try await Task.sleep(for: .milliseconds(10))
         }
         XCTAssertTrue(controller.isPlaybackBlocked)
         XCTAssertNil(controller.decision)
         controller.retryAfterPlaybackFailure()
-        let retryDeadline = ContinuousClock.now + .seconds(3)
+        let retryDeadline = ContinuousClock.now + .seconds(30)
         while controller.decision == nil, ContinuousClock.now < retryDeadline {
             try await Task.sleep(for: .milliseconds(10))
         }
@@ -8783,7 +8793,7 @@ final class AppleClientTests: XCTestCase {
 
         let finalProgress = expectation(forNotification: DecisionCaptureHTTP.progressReported, object: nil)
         controller.stop()
-        await fulfillment(of: [finalProgress], timeout: 3)
+        await fulfillment(of: [finalProgress], timeout: 30)
     }
 
     /// One `playbackDecision` through a stubbed transport; returns the caps it
@@ -8821,7 +8831,7 @@ final class AppleClientTests: XCTestCase {
 
     func testAudioSinkClaimFollowsTheRouteAndNeverClaimsPassthrough() throws {
         let hdmi = AVAudioSession.Port.HDMI.rawValue
-        let receiver = Caps.audioSinks(route: AudioRouteFacts(outputChannels: 8, port: hdmi))
+        let receiver = Caps.audioSinks(route: AudioRouteFacts(outputChannels: 8, port: hdmi), tvOS: false)
         let byCodec = Dictionary(uniqueKeysWithValues: receiver.map { ($0.codec, $0) })
         XCTAssertEqual(byCodec["aac"]?.maxChannels, 8)
         XCTAssertEqual(byCodec["eac3"]?.maxChannels, 8)
@@ -8831,7 +8841,9 @@ final class AppleClientTests: XCTestCase {
         XCTAssertTrue(byCodec["eac3"]?.sampleRatesHz.contains(48_000) == true)
         // AVPlayer decodes AC-3/E-AC-3 itself and sends LPCM or Dolby MAT, so
         // even a multichannel HDMI receiver is never a passthrough claim.
-        let ceilings = ["ac3": 6, "mp3": 2]
+        XCTAssertEqual(byCodec["flac"]?.maxChannels, 8)
+        XCTAssertEqual(byCodec["flac"]?.sampleRatesHz.contains(48_000), true)
+        let ceilings = ["ac3": 6, "flac": 8, "mp3": 2]
         for sink in receiver {
             XCTAssertEqual(sink.evidence,
                            AudioSinkEvidence(decode: true, offload: false, passthrough: false,
@@ -8841,6 +8853,32 @@ final class AppleClientTests: XCTestCase {
             XCTAssertEqual(sink.passthrough, sink.evidence?.passthrough, sink.codec)
         }
 
+        // Only the tvOS build, whose AVPlayer has the device receipt, declares
+        // the server's lossless FLAC re-encode tested, and only at the two
+        // layouts the receipt covers; no other codec declares one.
+        let tv = Caps.audioSinks(route: AudioRouteFacts(outputChannels: 8, port: hdmi), tvOS: true)
+        XCTAssertEqual(tv.filter { $0.evidence?.losslessEncodeLayouts != nil }.map(\.codec), ["flac"])
+        XCTAssertEqual(tv.first { $0.codec == "flac" }?.evidence?.losslessEncodeLayouts, ["5.1(side)", "7.1"])
+        let encoder = JSONEncoder(); encoder.keyEncodingStrategy = .convertToSnakeCase
+        let wire = try XCTUnwrap(JSONSerialization.jsonObject(
+            with: encoder.encode(tv.first { $0.codec == "flac" }!)) as? [String: Any])
+        XCTAssertEqual((wire["evidence"] as? [String: Any])?["lossless_encode_layouts"] as? [String], ["5.1(side)", "7.1"])
+
+        // Only tvOS declares the object render, on its own 7.1.4 PCM sink,
+        // which follows the route past FLAC's 8 channels up to 16.
+        XCTAssertEqual(tv.filter { $0.evidence?.objectRenderLayouts != nil }.map(\.codec), ["pcm_s24le"])
+        XCTAssertNil(receiver.first { $0.codec == "pcm_s24le" })
+        let heights = Caps.audioSinks(route: AudioRouteFacts(outputChannels: 32, port: hdmi), tvOS: true)
+        let pcm = try XCTUnwrap(heights.first { $0.codec == "pcm_s24le" })
+        XCTAssertEqual(pcm.maxChannels, 16)
+        XCTAssertEqual(pcm.sampleRatesHz, [48_000])
+        XCTAssertEqual(pcm.evidence, AudioSinkEvidence(
+            decode: true, offload: false, passthrough: false, objects: false,
+            decodeMaxChannels: 16, objectRenderLayouts: ["7.1.4"]))
+        XCTAssertEqual(tv.first { $0.codec == "pcm_s24le" }?.maxChannels, 8)
+        let pcmWire = try XCTUnwrap(JSONSerialization.jsonObject(with: encoder.encode(pcm)) as? [String: Any])
+        XCTAssertEqual((pcmWire["evidence"] as? [String: Any])?["object_render_layouts"] as? [String], ["7.1.4"])
+
         // Objects ride E-AC-3 only, and only when the route reports spatial
         // rendering.
         let spatial = Caps.audioSinks(route: AudioRouteFacts(outputChannels: 8, port: hdmi, spatial: true))
@@ -8849,7 +8887,7 @@ final class AppleClientTests: XCTestCase {
         // Headphones, AirPlay and a phone speaker; an unreadable route floors
         // at stereo, never a guessed surround claim.
         for channels in [2, 1, 0] {
-            let route = Caps.audioSinks(route: AudioRouteFacts(outputChannels: channels))
+            let route = Caps.audioSinks(route: AudioRouteFacts(outputChannels: channels), tvOS: false)
             for sink in route {
                 XCTAssertEqual(sink.evidence?.decodeMaxChannels, ceilings[sink.codec], sink.codec)
             }
@@ -8878,14 +8916,22 @@ final class AppleClientTests: XCTestCase {
         )
         XCTAssertEqual(json["audio_sink_version"] as? Int, 2)
         let sinks = try XCTUnwrap(json["audio_sinks"] as? [[String: Any]])
-        XCTAssertEqual(sinks.map { $0["codec"] as? String }, ["aac", "ac3", "eac3", "alac", "mp3"])
+        XCTAssertEqual(sinks.map { $0["codec"] as? String },
+                       ["aac", "ac3", "eac3", "alac", "flac", "mp3"] + (Caps.isTVOS ? ["pcm_s24le"] : []))
         XCTAssertEqual(sinks.first?["max_channels"] as? Int, 6)
         XCTAssertNotNil(sinks.first?["sample_rates_hz"] as? [Int])
         for sink in sinks {
             let codec = try XCTUnwrap(sink["codec"] as? String)
             var fields = try XCTUnwrap(sink["evidence"] as? [String: Any], codec)
-            let ceiling = ["ac3": 6, "mp3": 2][codec]
+            let ceiling = ["ac3": 6, "flac": 8, "mp3": 2, "pcm_s24le": 16][codec]
             XCTAssertEqual(fields.removeValue(forKey: "decode_max_channels") as? Int, ceiling, codec)
+            // The tvOS build's FLAC receipt layouts (caps.rs requires a
+            // decoded flac or alac sink for them); nothing else declares one.
+            XCTAssertEqual(fields.removeValue(forKey: "lossless_encode_layouts") as? [String],
+                           codec == "flac" && Caps.isTVOS ? ["5.1(side)", "7.1"] : nil, codec)
+            // caps.rs requires a decoded pcm_s24le sink of 12+ channels.
+            XCTAssertEqual(fields.removeValue(forKey: "object_render_layouts") as? [String],
+                           codec == "pcm_s24le" ? ["7.1.4"] : nil, codec)
             let evidence = try XCTUnwrap(fields as? [String: Bool], codec)
             XCTAssertEqual(Set(evidence.keys), ["decode", "offload", "passthrough", "objects"], codec)
             XCTAssertTrue(evidence["decode"] == true || evidence["offload"] == true
@@ -10136,27 +10182,32 @@ final class AppleClientTests: XCTestCase {
         XCTAssertTrue(visible.playbackInfo)
     }
 
-    func testNaturalPlaybackEndDismissesUnlessOnlineAutoplayCanLookForNext() {
+    func testAnEpisodeEndingInPictureInPictureWithAutoplayPlaysTheNextOneThere() {
+        XCTAssertEqual(PlayerView.upNextArrival(pictureInPicture: true, autoplay: true, playable: true), .playNow,
+                       "nobody can see the card in PiP: autoplay goes straight on, as before the card")
+        XCTAssertEqual(PlayerView.upNextArrival(pictureInPicture: true, autoplay: false, playable: true), .showCard,
+                       "autoplay off: the card waits for the person's return")
+        XCTAssertEqual(PlayerView.upNextArrival(pictureInPicture: true, autoplay: true, playable: false), .showCard,
+                       "nothing playable yet: the card says why on return")
+        XCTAssertEqual(PlayerView.upNextArrival(pictureInPicture: false, autoplay: true, playable: true), .showCard,
+                       "on screen the card counts down itself")
+    }
+
+    func testNaturalPlaybackEndLooksForUpNextUnlessOffline() {
         XCTAssertNil(PlayerView.naturalEndAction(
             finished: false,
-            autoplay: false,
             offline: false
         ))
+        // Autoplay off still raises the Up next card; it only holds the
+        // countdown, so the lookup no longer depends on it.
         XCTAssertEqual(PlayerView.naturalEndAction(
             finished: true,
-            autoplay: false,
-            offline: false
-        ), .dismiss)
-        XCTAssertEqual(PlayerView.naturalEndAction(
-            finished: true,
-            autoplay: true,
-            offline: true
-        ), .dismiss)
-        XCTAssertEqual(PlayerView.naturalEndAction(
-            finished: true,
-            autoplay: true,
             offline: false
         ), .findNext)
+        XCTAssertEqual(PlayerView.naturalEndAction(
+            finished: true,
+            offline: true
+        ), .dismiss)
         XCTAssertNil(PlayerView.audiobookNaturalEndAction(
             finished: false,
             alreadyFinding: false
@@ -12891,6 +12942,39 @@ final class AppleClientTests: XCTestCase {
 
         surface.applyPGSOverlay(nil, to: nil)
         XCTAssertEqual(surface.pgsOverlayNodeCount, 0)
+    }
+
+    /// A cue that finished playing must show again when the viewer seeks back
+    /// into it, so its visibility animation outlives its own interval.
+    @MainActor
+    func testPGSOverlayCueStaysScheduledAfterItsIntervalForASeekBack() throws {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 2, height: 2), format: format).image { context in
+            UIColor.white.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 2, height: 2))
+        }
+        let object = PGSOverlayObject(image: "overlay", x: 0, y: 0, width: 2, height: 2)
+        let cue = PGSOverlayCue(id: "c1", startMs: 10_000, endMs: 12_000,
+                                canvasWidth: 1920, canvasHeight: 1080, objects: [object])
+        let window = PGSOverlayWindow(
+            revision: 1, generation: String(repeating: "a", count: 64), baseMs: 9_000,
+            sourceRange: 9_000..<20_000,
+            cues: [PGSOverlayRenderableCue(cue: cue, objects: [
+                PGSOverlayRenderableObject(object: object, image: try XCTUnwrap(image.cgImage))
+            ])]
+        )
+        let item = AVPlayerItem(url: URL(string: "https://example.invalid/seek.mp4")!)
+        let surface = PlayerSurfaceView(frame: CGRect(x: 0, y: 0, width: 1920, height: 1080))
+        surface.applyPGSOverlay(window, to: item)
+        let synchronized = try XCTUnwrap(surface.layer.sublayers?.compactMap { $0 as? AVSynchronizedLayer }.first)
+        let node = try XCTUnwrap(synchronized.sublayers?.first)
+        let visibility = try XCTUnwrap(node.animation(forKey: "pgs-visibility"))
+        XCTAssertFalse(visibility.isRemovedOnCompletion)
+        XCTAssertEqual(visibility.fillMode, .removed)
+        XCTAssertEqual(visibility.beginTime - AVCoreAnimationBeginTimeAtZero, 1, accuracy: 0.0001)
+        XCTAssertEqual(visibility.duration, 2, accuracy: 0.0001)
+        XCTAssertEqual(node.opacity, 0)
     }
 
     // MARK: - Detail-screen track facts and pre-play selection (#288)

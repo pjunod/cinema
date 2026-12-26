@@ -16,6 +16,10 @@ enum GrowingPlaylistPreparation {
         // share the original budget, and a cyclic/malformed master cannot
         // create an unbounded preparation walk.
         let deadline = ProcessInfo.processInfo.systemUptime + 60
+        // The last step of a start the server can still refuse, so it records
+        // itself: the create alone would read as a start that worked.
+        let signedIn = Session.shared.playbackAuthorization.generation
+        let generation = Session.origin(of: url).map(Session.shared.isSameServer) == true ? signedIn : nil
         var pending = [url]
         var visited = Set<URL>()
         while !pending.isEmpty {
@@ -29,7 +33,12 @@ enum GrowingPlaylistPreparation {
             var request = URLRequest(url: next, cachePolicy: .reloadIgnoringLocalCacheData,
                                      timeoutInterval: remaining)
             request.setValue("application/vnd.apple.mpegurl", forHTTPHeaderField: "Accept")
-            let (data, response) = try await (transport ?? session).data(for: request)
+            let observed = DiagnosticRequest(request, generation: generation)
+            let data: Data
+            let response: URLResponse
+            do { (data, response) = try await (transport ?? session).data(for: request) }
+            catch { observed.unanswered(error); throw error }
+            observed.answered((response as? HTTPURLResponse)?.statusCode ?? 0, body: data)
             try Task.checkCancellation()
             guard let response = response as? HTTPURLResponse else { throw PlaybackPreparationError.failed }
             guard response.statusCode == 200 else { throw APIError.http(response.statusCode) }

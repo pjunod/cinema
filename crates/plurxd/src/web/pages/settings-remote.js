@@ -23,7 +23,8 @@ function cinemaRemoteLocalCards(){
     <a class="ghost" href="#/remote">Open phone remote</a>
     ${setCardFoot("saveCinemaCompanion")}`)+
     setCard(`${cardHead("Screens and grants","Manage this signed-in account's registered screens and approved phones.")}
-    <div id="cinema-remote-management" role="status">Loading this account's screens…</div><button class="ghost" onclick="cinemaRemoteLoadManagement()">Refresh</button>`);
+    <div id="cinema-remote-management" role="status">Loading this account's screens…</div><button class="ghost" onclick="cinemaRemoteLoadManagement()">Refresh</button>`)+
+    (typeof deviceSignInNearbyCard==="function"?deviceSignInNearbyCard():"");
 }
 function saveCinemaRemotePreference(button,kind){
   const identity=cinemaRemoteIdentity();if(!identity)return;

@@ -1004,8 +1004,8 @@ def main_land(argv: list[str] | None = None) -> int:
                         help='explicit authenticated ci.yml ordinary-PR source gate; never a status alias')
     parser.add_argument("--qualification-run", type=int, metavar="RUN",
                         help="the ci.yml effort qualification run whose effort-qualification-<pr> receipt "
-                             "binds this effort/ or integration/*-into-main head and current main; "
-                             "required for such a head")
+                             "binds this effort/ or integration/*-into-main head and a base current main "
+                             "contains; required for such a head")
     parser.add_argument("--dry-run", action="store_true",
                         help="make every check and print the landing message; merge nothing")
     parser.add_argument("--forge-url", default=os.environ.get("FORGEJO_URL"),

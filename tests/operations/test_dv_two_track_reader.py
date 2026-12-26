@@ -120,27 +120,30 @@ class TwoTrackReader(unittest.TestCase):
                             "-fno-sanitize-recover=undefined", str(READER / f"{name}.c"), *flags,
                             "-o", str(cls.work / name)], check=True, timeout=60)
 
-        def encode(layer):
+        def encode(layer, shape=None):
+            name, shape = ("paired" if shape else layer), shape or layer
             plane = SIZE * SIZE
             raw = b"".join(struct.pack("<H", LUMA[layer](n)) * plane
                            + struct.pack("<H", 512) * (plane // 2) for n in range(PICTURES))
             subprocess.run([FFMPEG, "-nostdin", "-v", "error", "-f", "rawvideo", "-pix_fmt",
                             "yuv420p10le", "-s", f"{SIZE}x{SIZE}", "-r", str(RATE), "-i", "pipe:0",
                             "-c:v", "libx265", "-threads", "1", "-force_key_frames",
-                            ",".join(map(str, KEYS[layer])), "-x265-params",
-                            f"{X265}:bframes={B_FRAMES[layer]}", str(cls.work / f"{layer}.mkv")],
+                            ",".join(map(str, KEYS[shape])), "-x265-params",
+                            f"{X265}:bframes={B_FRAMES[shape]}", str(cls.work / f"{name}.mkv")],
                            input=raw, check=True, timeout=60)
 
         with ThreadPoolExecutor() as pool:
-            jobs = [pool.submit(compile_tool, name) for name in ("read_pairs", "mux_two_track")]
+            jobs = [pool.submit(compile_tool, name) for name in ("read_pairs", "mux_two_track", "join_pairs")]
             jobs += [pool.submit(encode, layer) for layer in KEYS]
+            # The enhancement pictures in the base's own coded order, as films have them.
+            jobs.append(pool.submit(encode, "el", "bl"))
             for job in jobs:
                 job.result()
 
-    def source(self, name, *options):
+    def source(self, name, *options, enhancement="el"):
         path = self.work / name
         subprocess.run([str(self.work / "mux_two_track"), str(self.work / "bl.mkv"),
-                        str(self.work / "el.mkv"), str(RPUS), str(path), *options],
+                        str(self.work / f"{enhancement}.mkv"), str(RPUS), str(path), *options],
                        check=True, timeout=30)
         return path
 
@@ -194,6 +197,37 @@ class TwoTrackReader(unittest.TestCase):
         self.assertEqual(pairs, linear[36:])
         self.assertEqual((summary["bl_start"], summary["el_start"]), (2000, 3000))
         self.assertLess(summary["bl_pos"], summary["el_pos"])
+
+    def test_a_seeked_matroska_copy_keeps_the_metadata_before_the_enhancement_keyframe(self):
+        # What `copy_video_args` adds for a separate enhancement track.
+        source = self.staggered()
+
+        def cut(at, *options):
+            path = self.work / f"cut-{at}-{len(options)}.mkv"
+            subprocess.run([FFMPEG, "-nostdin", "-v", "quiet", "-y", "-noaccurate_seek", "-ss",
+                            str(at), "-copyts", "-i", str(source), "-map", "0:0", "-map", "0:1",
+                            "-c", "copy", "-bsf:v:1", "filter_units=pass_types=62", *options,
+                            str(path)], check=True, timeout=30)
+            found = subprocess.run(["ffprobe", "-v", "error", "-of", "json", "-show_data_hash",
+                                    "md5", "-show_entries", "packet=stream_index,pts,data_hash",
+                                    str(path)], capture_output=True, text=True, check=True)
+            tracks = ({}, {})
+            for packet in json.loads(found.stdout)["packets"]:
+                tracks[packet["stream_index"]][packet["pts"]] = packet["data_hash"]
+            return tracks
+
+        _, every = cut(0)
+        self.assertEqual(len(every), PICTURES)
+        targets = [.5, 1.1, 1.3, 1.9, 2.1, 2.9, 3.1, 3.9]
+        with ThreadPoolExecutor(4) as pool:
+            kept = list(pool.map(lambda at: cut(at, "-copyinkf:v:1"), targets))
+        for at, (pictures, metadata) in zip(targets, kept):
+            self.assertTrue(pictures, at)
+            self.assertEqual({time: metadata.get(time) for time in pictures},
+                             {time: every[time] for time in pictures}, at)
+        # Without the option FFmpeg drops the first pictures' metadata.
+        pictures, metadata = cut(2.1)
+        self.assertTrue(set(pictures) - set(metadata))
 
     def test_enhancement_track_without_cues(self):
         """Cues that list only the base leave no index to the enhancement's
@@ -325,6 +359,38 @@ class TwoTrackReader(unittest.TestCase):
                 pairs, _ = self.read(source, *operations)
                 for n, got in zip(targets, pairs):
                     self.assertEqual(got, linear[n:])
+
+    def join(self, source, base, enhancement, *seek):
+        """Joined to single-track access units, then split and decoded again."""
+        return subprocess.run([str(self.work / "join_pairs"), str(source), str(base),
+                               str(enhancement), *map(str, seek)],
+                              capture_output=True, text=True, timeout=60)
+
+    def test_joined_access_units_hold_both_layers_of_one_picture(self):
+        for name, layers, *options in (("joined.mkv", (0, 1)),
+                                       ("joined-el-first.mkv", (1, 0), "order=el"),
+                                       ("joined.mp4", (0, 1), "rate=12")):
+            source = self.source(name, *options, enhancement="paired")
+            # Keyframes are at 0, 1 and 2 s.
+            for seek, first in (((), 0), ((0.5,), 0), ((1.5,), 12), ((2,), 24), ((3.9,), 24)):
+                with self.subTest(name, seek=seek):
+                    done = self.join(source, *layers, *seek)
+                    self.assertEqual((done.returncode, done.stderr), (0, ""))
+                    rows = [json.loads(line) for line in done.stdout.splitlines()]
+                    self.assertEqual([self.check_identity(row) for row in rows],
+                                     list(range(first, PICTURES)))
+
+    def test_tracks_that_do_not_correspond_are_not_joined(self):
+        for name, enhancement, options, seek, reason in (
+                ("other-order.mkv", "el", (), (), "layers decode in different orders"),
+                ("other-start.mkv", "el", (), (1,), "both layers must start at one random-access picture"),
+                ("lost.mkv", "paired", ("el_drop=31",), (), "base picture without an enhancement"),
+                ("late.mkv", "paired", ("el_first=3",), (), None)):
+            with self.subTest(name):
+                done = self.join(self.source(name, *options, enhancement=enhancement), 0, 1, *seek)
+                self.assertEqual(done.returncode, 4, done.stderr)
+                if reason:
+                    self.assertEqual(done.stderr.strip(), reason)
 
     def test_association_is_refused_unless_unambiguous(self):
         self.refused(self.staggered("undeclared.mkv", "config=0"), "all", ASSOCIATION,

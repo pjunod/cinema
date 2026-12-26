@@ -354,6 +354,9 @@ pub enum RefitPublication {
     /// The attempt no longer owns the title (cancelled, superseded, lease
     /// lost): nothing was written and nothing is left to settle.
     Fenced,
+    /// The title already has a table this one never replaces. The attempt
+    /// still owns its job, to settle.
+    Outranked,
     /// The rows fail their own check (a non-finite number, a table over the
     /// one-write bound, rows that disagree with their digest): the same rows
     /// fail again, so the attempt fails.
@@ -434,6 +437,19 @@ impl Drop for BackgroundControllerPayload {
     }
 }
 
+/// Tell the Store that this node could run `jobs` but for taken readers, so
+/// their group gets its turn (`plurx_core::store::reader_turns`). Pass only
+/// jobs this node can execute. A want is a hint: failing to record one costs
+/// a pass, not the work.
+pub async fn want_reader(store: &dyn Store, node_id: &str, jobs: &[String]) {
+    let Ok(now_ms) = unix_ms() else {
+        return;
+    };
+    if let Err(error) = store.want_reader_for_jobs(jobs, node_id, now_ms).await {
+        tracing::debug!(target: "plurxd::background_jobs", %error, "reader want not recorded");
+    }
+}
+
 /// A failed RPC is not a failed claim. Resolve the same identity while the
 /// caller continues holding its local permit; do not try another candidate
 /// merely because the first acknowledgement disappeared.
@@ -449,6 +465,7 @@ pub async fn claim_with_resolution(
     request: ClaimJob,
 ) -> Result<Option<(BackgroundJob, Instant)>, StoreError> {
     let kind = request.kind;
+    let node_id = request.node_id.clone();
     let issued = Instant::now();
     let queue_age = request
         .now_ms
@@ -456,6 +473,15 @@ pub async fn claim_with_resolution(
         .max(0) as u64;
     let mut path = None;
     let result = claim_with_resolution_inner(store, request, &mut path).await;
+    // Library work has turns of its own.
+    use plurx_core::store::background_jobs::JobKind;
+    if matches!(result, Ok(None))
+        && !matches!(kind, JobKind::LibraryScan | JobKind::MetadataRefresh)
+    {
+        // The caller holds this node's capacity for the job, so a refusal
+        // for want of a reader is the only thing in its way.
+        want_reader(store, &node_id, std::slice::from_ref(&candidate.id)).await;
+    }
     if let Some(ClaimPath::Skipped(block)) = path {
         metrics::claim_skipped(kind, block);
         return result;
@@ -1788,6 +1814,7 @@ impl JobFence {
         &self,
         source: plurx_core::store::background_jobs::JobPayload,
         mut receipt: plurx_core::store::background_jobs_transcription::SubtitleModelReceipt,
+        mut engines: Vec<plurx_core::store::background_jobs_transcription::SubtitleEngineReceipt>,
     ) -> Result<bool, StoreError> {
         let mut state = self.0.state.lock().await;
         if !self.0.authority.may_execute_job(self.0.kind).await || !self.may_publish() {
@@ -1797,15 +1824,20 @@ impl JobFence {
             return Ok(false);
         };
         let now_ms = unix_ms()?;
-        receipt.node_id = token.node_id.clone();
-        receipt.boot_id = token.boot_id.clone();
-        receipt.job_id = token.job_id.clone();
-        receipt.fence = token.fence;
-        receipt.verified_at_ms = now_ms;
+        for receipt in std::iter::once(&mut receipt)
+            .chain(engines.iter_mut().map(|engine| &mut engine.receipt))
+        {
+            receipt.node_id = token.node_id.clone();
+            receipt.boot_id = token.boot_id.clone();
+            receipt.job_id = token.job_id.clone();
+            receipt.fence = token.fence;
+            receipt.verified_at_ms = now_ms;
+        }
         let mut request = plurx_core::store::background_jobs_transcription::PublishSubtitleModel {
             token,
             source,
             receipt,
+            engines,
             now_ms,
         };
         let result = match self.0.store.publish_subtitle_model(request.clone()).await {
@@ -2260,6 +2292,10 @@ impl JobFence {
                     state.token = None;
                     return Ok(RefitPublication::Published);
                 }
+                Ok(JobPublishOutcome::ArtifactConflict) => {
+                    metrics::event(self.0.kind, Event::FencedPublication);
+                    return Ok(RefitPublication::Outranked);
+                }
                 Ok(_) => {
                     metrics::event(self.0.kind, Event::FencedPublication);
                     return Ok(RefitPublication::Fenced);
@@ -2628,7 +2664,8 @@ const COPY_PREPARATION_THREADS: usize = crate::fragment_admission::UNBOUNDED_MAI
 /// stays charged the whole budget. The same claim covers artifact hydrates.
 const FRAGMENT_JOB_THREADS: usize = crate::fragment_admission::UNBOUNDED_MAINTENANCE_THREADS;
 /// A library scan probes one file at a time with single-threaded ffprobe
-/// children (plurx-core `scan::probe_with_outcome`).
+/// children (plurx-core `scan::probe_with_outcome`) and grabs thumbnails with
+/// single-threaded ffmpeg ones (`metadata::local`).
 const LIBRARY_SCAN_THREADS: usize = 1;
 
 /// Physical capacity stays with the worker. Durable jobs hold the original
@@ -2726,6 +2763,37 @@ impl PreparationLanes {
     }
 }
 
+/// The most one output preparation may occupy on a node now: the lesser of its
+/// physical scratch and what its caches still admit. The claim and Activity's
+/// `output_capacity` waiting reason both start from this.
+#[must_use]
+pub fn output_preparation_room(scratch_bytes: i64, output_capacity: i64) -> i64 {
+    scratch_bytes.min(output_capacity)
+}
+
+/// Whether a reservation of `scratch_bytes` fits `room`. The one rule a claim
+/// skips an output preparation by, and the one Activity explains it with.
+#[must_use]
+pub fn output_preparation_fits(scratch_bytes: i64, room: i64) -> bool {
+    scratch_bytes <= room
+}
+
+/// The node an output preparation runs on and the bytes it reserves there;
+/// `None` for every other kind of job.
+#[must_use]
+pub fn output_reservation(
+    payload: &plurx_core::store::background_jobs::JobPayload,
+) -> Option<(&str, i64)> {
+    use plurx_core::store::background_jobs::JobPayload;
+    match payload {
+        JobPayload::CopyOutputPrepare { scratch_bytes, .. }
+        | JobPayload::EncodedOutputPrepare { scratch_bytes, .. } => {
+            Some((payload.target_node_id()?, *scratch_bytes))
+        }
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)] // one claim's complete admission inputs
 pub async fn claim_pretranscode<A: BackgroundAdmission>(
     store: Arc<dyn Store>,
@@ -2743,6 +2811,7 @@ pub async fn claim_pretranscode<A: BackgroundAdmission>(
     // retained registry. Physical scratch bounds both.
     let mut speculative_capabilities = capabilities.clone();
     speculative_capabilities.scratch_bytes = capabilities.scratch_bytes.min(speculative_capacity);
+    let output_room = output_preparation_room(capabilities.scratch_bytes, output_capacity);
     use plurx_core::store::background_jobs::{
         CandidateQuery, JobKind, JobPayload, MAX_ACTIVE_JOBS, MAX_PAGE_SIZE,
     };
@@ -2809,7 +2878,7 @@ pub async fn claim_pretranscode<A: BackgroundAdmission>(
                 // publishes into, not by the pre-transcode cache budget.
                 if !kinds.contains(&JobKind::EncodedOutputPrepare)
                     || intent.target_node_id != node
-                    || *scratch_bytes > capabilities.scratch_bytes.min(output_capacity)
+                    || !output_preparation_fits(*scratch_bytes, output_room)
                 {
                     continue;
                 }
@@ -2862,7 +2931,7 @@ pub async fn claim_pretranscode<A: BackgroundAdmission>(
             {
                 if !kinds.contains(&JobKind::CopyOutputPrepare)
                     || intent.target_node_id != node
-                    || *scratch_bytes > capabilities.scratch_bytes.min(output_capacity)
+                    || !output_preparation_fits(*scratch_bytes, output_room)
                 {
                     continue;
                 }
@@ -3171,7 +3240,41 @@ pub async fn claim_fragment(
             break;
         }
     }
+    if eligible_kinds.contains(&JobKind::FragmentIndexBuild) {
+        want_fragment_reader(store.as_ref(), node, excluded, worker).await?;
+    }
     Ok(None)
+}
+
+/// The listing above leaves out what no reader is free for. For each full
+/// disk, ask for a reader when a queued build there is one this node can make.
+async fn want_fragment_reader(
+    store: &dyn Store,
+    node: &str,
+    excluded: &[String],
+    worker: &impl FragmentCompatibility,
+) -> Result<(), StoreError> {
+    use plurx_core::store::background_jobs::{JobKind, JobPayload};
+    let waits = store
+        .jobs_waiting_for_reader(JobKind::FragmentIndexBuild, node, unix_ms()?)
+        .await?;
+    let mut asked = std::collections::BTreeMap::new();
+    for wait in waits {
+        if asked.contains_key(&wait.key) {
+            continue;
+        }
+        let Ok(payload) = wait.job.supported_payload() else {
+            continue;
+        };
+        if matches!(&payload, JobPayload::FragmentIndexBuild { cache_key, .. } if !excluded.contains(cache_key))
+            && fragment_candidate_compatible(store, &payload, worker).await?
+        {
+            asked.insert(wait.key, wait.job.id);
+        }
+    }
+    let jobs = asked.into_values().collect::<Vec<_>>();
+    want_reader(store, node, &jobs).await;
+    Ok(())
 }
 
 /// The queued builds of a fragment's other copy identities: same file, same
@@ -3919,6 +4022,36 @@ pub async fn claim_subtitle(
         if cursor.is_none() {
             break;
         }
+    }
+    // The listing leaves out what no reader is free for. A viewer's own
+    // request is live demand and needs no turn.
+    if request_filter.is_none() {
+        let mut asked = std::collections::BTreeMap::new();
+        for wait in store
+            .jobs_waiting_for_reader(JobKind::SubtitleExtract, node, unix_ms()?)
+            .await?
+        {
+            let Ok(JobPayload::SubtitleExtract {
+                file_id,
+                track: None,
+                pipeline_digest: expected,
+                ..
+            }) = wait.job.supported_payload()
+            else {
+                continue;
+            };
+            if expected != pipeline_digest || asked.contains_key(&wait.key) {
+                continue;
+            }
+            let Some(file) = store.get_file(file_id).await? else {
+                continue;
+            };
+            if tokio::fs::File::open(&file.path).await.is_ok() {
+                asked.insert(wait.key, wait.job.id);
+            }
+        }
+        let jobs = asked.into_values().collect::<Vec<_>>();
+        want_reader(store.as_ref(), node, &jobs).await;
     }
     Ok(None)
 }

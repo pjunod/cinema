@@ -471,34 +471,6 @@ pub(super) fn dolby_vision_codec_from_init(init: &[u8], sample_entry: &str) -> O
     Some(format!("{sample_entry}.{profile:02}.{level:02}"))
 }
 
-/// Whether an Apple HDR master should collapse to its media rendition.
-///
-/// This is deliberately narrower than "HDR": Main-tier HDR/Dolby Vision and
-/// every session with native text renditions keep the authored multivariant
-/// playlist. The workaround applies only to the High-tier codec declaration
-/// AVPlayer rejects and only when removing the wrapper loses no rendition.
-pub(super) fn should_serve_high_tier_media_playlist(
-    file: &MediaFile,
-    context: &crate::transcode::HlsContext,
-) -> bool {
-    let has_native_subtitles = file
-        .subtitle_streams
-        .iter()
-        .any(|track| is_native_text_subtitle(&track.codec));
-    if file.hdr.is_none() || has_native_subtitles {
-        return false;
-    }
-    let video = context.codecs.split(',').next().unwrap_or_default();
-    let mut fields = video.split('.');
-    let sample_entry = fields.next().unwrap_or_default();
-    matches!(sample_entry, "hvc1" | "hev1" | "dvh1" | "dvhe")
-        && fields.any(|field| {
-            field.strip_prefix('H').is_some_and(|level| {
-                !level.is_empty() && level.bytes().all(|byte| byte.is_ascii_digit())
-            })
-        })
-}
-
 /// Does this codec advertisement name Dolby Vision?
 ///
 /// `dvh1`/`dvhe` are the Dolby Vision sample-entry spellings; a preserved
@@ -566,49 +538,6 @@ pub(super) fn strip_unadvertised_dolby_vision(
         }
         _ => false,
     }
-}
-
-/// Clear the HEVC High-tier declaration AVPlayer rejects for otherwise
-/// hardware-decodable HDR copy sessions.
-///
-/// Tier changes decoder throughput limits, not the coded picture or decoder
-/// tools. Relabeling only the generated initialization record lets the bytes
-/// reach VideoToolbox instead of failing AVPlayer's HLS preparation step. This
-/// is deliberately limited to the same HDR/no-native-rendition sessions whose
-/// master is collapsed above.
-pub(super) fn normalize_high_tier_hevc_init(file: &MediaFile, init: &mut [u8]) -> bool {
-    if file.hdr.is_none()
-        || file
-            .subtitle_streams
-            .iter()
-            .any(|track| is_native_text_subtitle(&track.codec))
-    {
-        return false;
-    }
-    let Some(type_at) = init.windows(4).position(|window| window == b"hvcC") else {
-        return false;
-    };
-    let Some(box_start) = type_at.checked_sub(4) else {
-        return false;
-    };
-    let Some(size_bytes) = init.get(box_start..type_at) else {
-        return false;
-    };
-    let Ok(size_bytes) = size_bytes.try_into() else {
-        return false;
-    };
-    let box_size = u32::from_be_bytes(size_bytes) as usize;
-    let Some(box_end) = box_start.checked_add(box_size) else {
-        return false;
-    };
-    let Some(payload) = init.get_mut(type_at + 4..box_end) else {
-        return false;
-    };
-    if box_size < 21 || payload.len() < 13 || payload[0] != 1 || payload[1] & 0x20 == 0 {
-        return false;
-    }
-    payload[1] &= !0x20;
-    true
 }
 
 #[cfg(test)]
@@ -722,6 +651,7 @@ mod finite_hevc_init_tests {
             file_id: file.id,
             start_seconds: 0.0,
             media_origin_seconds: 0.0,
+            film_zero_seconds: 0,
             codecs: crate::transcode::transcoded_hls_codecs_for_plan_for_test(&plan),
             codec_facts: Some(codec_facts),
             supplemental_codecs: None,

@@ -17,8 +17,8 @@ PREFIX = 'Paperwork-Continuation: '
 RULE_MODULES = ('test_docs_index', 'test_infra_names', 'test_api_doc_routes',
                 'test_apple_build_claims', 'test_mobile_build_claims', 'test_status_page_shape',
                 'test_status_pr_claims', 'test_doc_status_audit', 'test_web_test_inventory',
-                'test_script_syntax', 'test_media_pool_wire', 'test_cluster_facade_ratchet',
-                'test_doc_size_budget')
+                'test_diagnostics_codes', 'test_script_syntax', 'test_media_pool_wire',
+                'test_cluster_facade_ratchet', 'test_doc_size_budget')
 COMPARISON_METHODS = {
     'test_cluster_facade_ratchet.ClusterFacadeRatchetTest.test_the_census_never_loosens_against_the_merge_base',
     'test_media_pool_wire.TreeTests.test_head_wire_is_compatible_with_the_base',

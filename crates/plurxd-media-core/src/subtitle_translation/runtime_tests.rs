@@ -432,6 +432,7 @@ fn synthetic_engine(f: &Fixture, script: &str) -> (Engine, ManagedModel) {
         _ => panic!("synthetic engine fixture requires a supported execution host"),
     };
     let engine = Engine {
+        device: RecognizerDevice::Cpu,
         handle,
         path,
         binary_sha256: hex::encode(Sha256::digest(script.as_bytes())),
@@ -454,7 +455,7 @@ fn synthetic_engine(f: &Fixture, script: &str) -> (Engine, ManagedModel) {
     (engine, model)
 }
 fn recognizer(vtt: &str) -> String {
-    format!("#!/bin/sh\nset -eu\nout=\nwhile [ $# -gt 0 ]; do\n if [ \"$1\" = --output-file ]; then out=$2; shift 2; else shift; fi\ndone\nprintf '%s' '{vtt}' > \"$out.vtt\"\n")
+    format!("#!/bin/sh\nset -eu\nout=\nwhile [ $# -gt 0 ]; do\n if [ \"$1\" = --output-file ]; then out=$2; shift 2; else shift; fi\ndone\nif [ \"$out\" = - ]; then printf '%s' '{vtt}'; else printf '%s' '{vtt}' > \"$out.vtt\"; fi\n")
 }
 fn decoded(signal: bool) -> DecodedPcm {
     let mut file = tempfile::tempfile().expect("owned PCM");
@@ -689,6 +690,7 @@ async fn infer_window_preserves_literals_skips_silence_and_refuses_bad_output_or
         None,
         false,
         scratch.path(),
+        f.root.path(),
         &f.fence(),
         &CancellationToken::new(),
     )
@@ -711,6 +713,7 @@ async fn infer_window_preserves_literals_skips_silence_and_refuses_bad_output_or
         None,
         false,
         scratch.path(),
+        f.root.path(),
         &f.fence(),
         &CancellationToken::new()
     )
@@ -735,6 +738,7 @@ async fn infer_window_preserves_literals_skips_silence_and_refuses_bad_output_or
             None,
             false,
             scratch.path(),
+            f.root.path(),
             &f.fence(),
             &CancellationToken::new(),
         )
@@ -761,12 +765,205 @@ async fn infer_window_preserves_literals_skips_silence_and_refuses_bad_output_or
             None,
             false,
             scratch.path(),
+            f.root.path(),
             &f.fence(),
             &CancellationToken::new(),
         )
         .await,
         "output_invalid",
     );
+    f.finish().await;
+}
+
+/// Every multilingual model is proved on the window path, with voice activity
+/// detection or without. Its timed run has to report compute time on each
+/// engine, or whole-track work could never be given to the GPU.
+#[tokio::test]
+async fn a_timed_window_run_of_every_multilingual_model_reports_compute_time() {
+    use crate::subtitle_models::selection::{capture_recognizer, timed};
+    use plurxd_media::subtitle_models::{self_test_for, SelfTest};
+    let mut f = fixture(false).await;
+    let vtt = "WEBVTT\n\n00:00:00.000 --> 00:00:00.500\nSynthetic recognized speech\n\n";
+    let vad_path = f.root.path().canonicalize().expect("root").join("vad.bin");
+    std::fs::write(&vad_path, b"vad").expect("vad bytes");
+    let handle = std::fs::File::open(&vad_path).expect("held vad");
+    let vad_model = ManagedModel {
+        identity: local_file_identity(&handle).expect("vad identity"),
+        handle,
+        path: vad_path,
+        sha256: hex::encode(Sha256::digest(b"vad")),
+    };
+    let mut covered = 0;
+    for spec in &crate::subtitle_models::catalog().models {
+        if self_test_for(spec) != SelfTest::GermanToEnglish {
+            continue;
+        }
+        covered += 1;
+        let vad = super::super::profile::model_specs()
+            .iter()
+            .any(|model| model.id == spec.id);
+        let metal = if vad {
+            ("metal-m5max-vad", 277)
+        } else {
+            ("metal-m5max", 168)
+        };
+        for (device, (capture, compute_ms)) in [
+            (RecognizerDevice::Cpu, ("cpu-avx2", 7960)),
+            (RecognizerDevice::Metal, metal),
+            (RecognizerDevice::Vulkan, ("vulkan-uhd630-warm-30s", 12226)),
+        ] {
+            let (mut engine, model) = synthetic_engine(&f, &capture_recognizer(capture, vtt));
+            engine.device = device;
+            let scratch = crate::subtitle_transcription::private_attempt(
+                &f.root.path().canonicalize().expect("root"),
+            )
+            .expect("private scratch");
+            let (result, timing) = timed(infer_window(
+                &decoded(true),
+                window(),
+                &"a".repeat(64),
+                0,
+                "de",
+                SpeechTask::TranslateToEnglish,
+                2,
+                &engine,
+                &model,
+                vad.then_some(&vad_model),
+                false,
+                scratch.path(),
+                f.root.path(),
+                &f.fence(),
+                &CancellationToken::new(),
+            ))
+            .await;
+            result.expect("recognized");
+            assert_eq!(
+                timing.compute_ms,
+                Some(compute_ms),
+                "{} {device:?}",
+                spec.id
+            );
+        }
+    }
+    assert!(covered > 0);
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn infer_window_runs_a_gpu_engine_on_its_device_and_requires_the_backend_log() {
+    let mut f = fixture(false).await;
+    let vtt = "WEBVTT\n\n00:00:00.000 --> 00:00:00.500\nSynthetic recognized speech\n\n";
+    let arguments = f
+        .root
+        .path()
+        .canonicalize()
+        .expect("root")
+        .join("arguments");
+    let record = format!("printf '%s\\n' \"$@\" > '{}'\n", arguments.display());
+    // A real run's diagnostics (M5 Max, 2026-12-22, head ae1cfab1e0).
+    let log = concat!(
+        "/bin/cat '",
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/subtitle-engine/metal-m5max.stderr",
+        "' >&2\n"
+    );
+    for (device, log, proven) in [
+        (RecognizerDevice::Cpu, "", true),
+        (RecognizerDevice::Metal, "", false),
+        (RecognizerDevice::Metal, log, true),
+    ] {
+        let script = recognizer(vtt).replacen("set -eu\n", &format!("set -eu\n{record}{log}"), 1);
+        let (mut engine, model) = synthetic_engine(&f, &script);
+        engine.device = device;
+        let scratch = crate::subtitle_transcription::private_attempt(
+            &f.root.path().canonicalize().expect("root"),
+        )
+        .expect("private scratch");
+        let result = infer_window(
+            &decoded(true),
+            window(),
+            &"a".repeat(64),
+            0,
+            "de",
+            SpeechTask::TranslateToEnglish,
+            2,
+            &engine,
+            &model,
+            None,
+            false,
+            scratch.path(),
+            f.root.path(),
+            &f.fence(),
+            &CancellationToken::new(),
+        )
+        .await;
+        if proven {
+            assert_eq!(result.expect("recognized on the declared device").len(), 1);
+        } else {
+            // Only a GPU engine can be unproved, and that failure is its own.
+            reason(result, "accelerator_inference_failed");
+        }
+        let observed = std::fs::read_to_string(&arguments).expect("recorded arguments");
+        for flag in ["--no-gpu", "--no-prints"] {
+            assert_eq!(
+                observed.lines().any(|line| line == flag),
+                device == RecognizerDevice::Cpu,
+                "{flag} {device:?}"
+            );
+        }
+    }
+    f.finish().await;
+}
+
+/// Captions past the bound are `output_too_large` on every engine, so the CPU
+/// retry of a GPU engine's oversize window reproduces its code.
+#[tokio::test]
+async fn an_oversize_window_is_output_too_large_on_every_engine() {
+    let mut f = fixture(false).await;
+    let big = f.root.path().canonicalize().expect("root").join("big.vtt");
+    // Cut at the bound, this is still a caption file.
+    let cue = "00:00:00.000 --> 00:00:00.500\nSynthetic recognized speech\n\n";
+    std::fs::write(&big, format!("WEBVTT\n\n{}", cue.repeat(5_000))).expect("oversize");
+    let script = format!(
+        "#!/bin/sh\nset -eu\nout=\nwhile [ $# -gt 0 ]; do\n if [ \"$1\" = --output-file ]; then out=$2; shift 2; else shift; fi\ndone\n/bin/cat '{log}' >&2\nif [ \"$out\" = - ]; then /bin/cat '{big}'; else /bin/cat '{big}' > \"$out.vtt\" || true; fi\n",
+        log = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/subtitle-engine/metal-m5max.stderr"
+        ),
+        big = big.display()
+    );
+    for (device, expected) in [
+        (RecognizerDevice::Metal, "accelerator_output_too_large"),
+        (RecognizerDevice::Cpu, "output_too_large"),
+    ] {
+        let (mut engine, model) = synthetic_engine(&f, &script);
+        engine.device = device;
+        let scratch = crate::subtitle_transcription::private_attempt(
+            &f.root.path().canonicalize().expect("root"),
+        )
+        .expect("private scratch");
+        reason(
+            infer_window(
+                &decoded(true),
+                window(),
+                &"a".repeat(64),
+                0,
+                "de",
+                SpeechTask::TranslateToEnglish,
+                2,
+                &engine,
+                &model,
+                None,
+                false,
+                scratch.path(),
+                f.root.path(),
+                &f.fence(),
+                &CancellationToken::new(),
+            )
+            .await,
+            expected,
+        );
+    }
     f.finish().await;
 }
 

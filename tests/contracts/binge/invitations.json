@@ -1,0 +1,21 @@
+{
+  "supported": true,
+  "received": [
+    {
+      "id": "inv-3",
+      "show": 102,
+      "inviter": 3,
+      "plan_id": 43,
+      "created_at": 1765500000
+    }
+  ],
+  "sent": [
+    {
+      "id": "inv-9",
+      "show": 100,
+      "invitee": 4,
+      "plan_id": 41,
+      "created_at": 1765500000
+    }
+  ]
+}

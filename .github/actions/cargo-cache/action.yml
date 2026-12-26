@@ -223,6 +223,16 @@ runs:
         # lane on the disk start cold.
         # Whatever else the disk holds (tool installs, filesystem overhead) is
         # charged too, so a pruned disk always has the cold lane's room free.
+        compiler_cache_max_gb=10
+        # A full debug tree of one lane.
+        lane_target_gb=21
+        compiler_cache_reserved=false
+        size_kib() {
+          local value
+          value=$(du -sk "$1" 2>/dev/null | awk 'NR == 1 { print $1 }') || value=0
+          [[ "$value" =~ ^[0-9]+$ ]] || value=0
+          echo "$value"
+        }
         if [ "${RUNNER_NAME:-}" = ci-fleet-firecracker ]; then
           read -r disk_total_kib disk_used_kib < <(df -Pk "$RUNNER_TOOL_CACHE" | awk 'NR == 2 { print $2, $3 }')
           cargo_roots_kib=$(du -sk -- "$(dirname -- "$cache_root")" 2>/dev/null | awk '{ print $1 }')
@@ -234,10 +244,44 @@ runs:
               CACHE_BUDGET_GB=$disk_budget_gb
               echo "Cargo cache budget: ${CACHE_BUDGET_GB} GiB of the $(( disk_total_kib / 1048576 )) GiB CI Fleet cache disk (${other_gb} GiB other content)"
             fi
+            # The lanes that visit a disk fill its budget with their targets,
+            # and sccache was sized from what they left: nothing. A disk whose
+            # budget holds two full lane targets and this Cargo home beside a
+            # full sccache sets sccache's room aside instead: this job prunes
+            # lane targets, oldest first, only as far as sccache needs to
+            # reach its bound. Lanes that fit beside it are all kept. A
+            # smaller disk, and a runner root shared with another executor's
+            # uid (which the pruner counts against this budget a second
+            # time), keep the rule below.
+            if [ "$durable_cache" = true ] && [ "${COMPILER_CACHE:-false}" = true ]; then
+              own_root=$(dirname -- "$cache_root")
+              shared_root=false
+              for sibling in "${own_root%-uid*}"-uid*; do
+                [ -e "$sibling" ] && [ "$sibling" != "$own_root" ] || continue
+                shared_root=true
+              done
+              cargo_home_gb=$(( ($(size_kib "$cargo_home") + 1048575) / 1048576 ))
+              # What the lanes hold, so the room they leave can be read from
+              # the log: the host never opens this disk.
+              lane_sizes=
+              for lane_target in "$cache_root"/*/target; do
+                [ -d "$lane_target" ] && [ ! -L "$lane_target" ] || continue
+                lane_sizes+=" $(basename -- "$(dirname -- "$lane_target")") $(( $(size_kib "$lane_target") / 1024 )) MiB,"
+              done
+              echo "Cargo cache contents:${lane_sizes} Cargo home ${cargo_home_gb} GiB"
+              if [ "$shared_root" = false ] &&
+                  (( CACHE_BUDGET_GB >= 2 * lane_target_gb + compiler_cache_max_gb + cargo_home_gb )); then
+                reserve_kib=$(( compiler_cache_max_gb * 1048576 - $(size_kib "$cache_root/sccache") ))
+                (( reserve_kib > 0 )) || reserve_kib=0
+                prune_budget_gb=$(( CACHE_BUDGET_GB - (reserve_kib + 1048575) / 1048576 ))
+                compiler_cache_reserved=true
+                echo "Cargo compiler cache: room set aside on this disk; everything else is held to ${prune_budget_gb} GiB"
+              fi
+            fi
           fi
         fi
         "$GITHUB_WORKSPACE/scripts/ci-cache-prune" \
-          "$cache_root" "$CACHE_BUDGET_GB"
+          "$cache_root" "${prune_budget_gb:-$CACHE_BUDGET_GB}"
         # A separate tool-cache disk can be smaller than the job's workspace.
         # Keep Cargo downloads there, but put linker output on the workspace
         # when the persistent target cannot satisfy the job's disk requirement.
@@ -273,7 +317,10 @@ runs:
         #   disk:   free space less the pruner's floor, and less this job's
         #           own requirement when its target stays on this disk --
         # and at most 10 GiB. sccache evicts by itself within that size.
-        compiler_cache_max_gb=10
+        # A disk that set the room aside above is sized from the budget and
+        # the floor alone. Its budget already leaves this job's requirement
+        # free, and a lane target that grows past the budget costs the oldest
+        # lane targets at this job's closing prune, never sccache.
         if [ "$durable_cache" = true ] && [ "${COMPILER_CACHE:-false}" = true ]; then
           compiler_cache_dir="$cache_root/sccache"
           [ ! -L "$compiler_cache_dir" ] || {
@@ -281,12 +328,6 @@ runs:
             exit 1
           }
           mkdir -p -- "$compiler_cache_dir"
-          size_kib() {
-            local value
-            value=$(du -sk "$1" 2>/dev/null | awk 'NR == 1 { print $1 }') || value=0
-            [[ "$value" =~ ^[0-9]+$ ]] || value=0
-            echo "$value"
-          }
           gib_kib=$((1024 * 1024))
           compiler_used_kib=$(size_kib "$compiler_cache_dir")
           runner_root=$(dirname -- "$cache_root")
@@ -304,9 +345,10 @@ runs:
           done
           lane_reserve_kib=0
           if [ "$target_persistent" = true ]; then
-            lane_reserve_kib=$(( 21 * gib_kib - $(size_kib "$target_dir") ))
+            lane_reserve_kib=$(( lane_target_gb * gib_kib - $(size_kib "$target_dir") ))
             (( lane_reserve_kib > 0 )) || lane_reserve_kib=0
           fi
+          [ "$compiler_cache_reserved" = false ] || lane_reserve_kib=0
           by_budget_kib=$(( CACHE_BUDGET_GB * gib_kib - other_kib - lane_reserve_kib ))
           read -r disk_total_kib disk_free_kib < <(df -Pk "$compiler_cache_dir" | awk 'NR == 2 { print $2, $4 }')
           [[ "$disk_total_kib" =~ ^[0-9]+$ && "$disk_free_kib" =~ ^[0-9]+$ ]] || {
@@ -329,16 +371,21 @@ runs:
           fi
           by_disk_kib=$(( disk_free_kib + compiler_used_kib - floor_kib ))
           if [ "$target_persistent" = true ]; then
-            by_disk_kib=$(( by_disk_kib - required_disk_gb * gib_kib ))
+            [ "$compiler_cache_reserved" = true ] ||
+              by_disk_kib=$(( by_disk_kib - required_disk_gb * gib_kib ))
           fi
           compiler_cache_gb=$compiler_cache_max_gb
           (( compiler_cache_gb <= by_budget_kib / gib_kib )) || compiler_cache_gb=$(( by_budget_kib / gib_kib ))
           (( compiler_cache_gb <= by_disk_kib / gib_kib )) || compiler_cache_gb=$(( by_disk_kib / gib_kib ))
+          # A job with a persistent cache says what it got and on how large a
+          # disk, so builds on disks of different sizes can be told apart.
+          disk_gb_now=$(( disk_total_kib / gib_kib ))
           if (( compiler_cache_gb >= 1 )); then
             echo "compiler_cache_dir=$compiler_cache_dir" >> "$GITHUB_OUTPUT"
             echo "compiler_cache_gb=$compiler_cache_gb" >> "$GITHUB_OUTPUT"
+            echo "Cargo compiler cache: up to ${compiler_cache_gb} GiB, $(( compiler_used_kib / 1024 )) MiB kept from earlier jobs, on a ${disk_gb_now} GiB disk"
           else
-            echo "Cargo compiler cache: none (the runner cache budget or disk has no room)"
+            echo "Cargo compiler cache: none (the runner cache budget or disk has no room) on a ${disk_gb_now} GiB disk"
           fi
         fi
         {
@@ -351,6 +398,42 @@ runs:
         echo "cache_root=$cache_root" >> "$GITHUB_OUTPUT"
         echo "budget_gb=$CACHE_BUDGET_GB" >> "$GITHUB_OUTPUT"
         echo "last_used=$last_used" >> "$GITHUB_OUTPUT"
+
+    # Cargo judges a workspace or vendored crate by file times alone, and a
+    # fresh checkout makes every file new, so a populated target used to save
+    # only the registry crates: every plurx crate was rebuilt in every job.
+    # scripts/ci-source-times gives a file whose content this target has
+    # already seen the time it had then. It never fails the job; the finalizer
+    # seals what it recorded.
+    - name: Give unchanged sources the times this target last saw
+      if: steps.configure.outputs.local == 'true'
+      shell: bash
+      env:
+        TARGET_DIR: ${{ steps.configure.outputs.target_dir }}
+      run: |
+        "$GITHUB_WORKSPACE/scripts/ci-source-times" restore \
+          --root "$GITHUB_WORKSPACE" --target "$TARGET_DIR" || true
+
+    # plurxd-version stamps the commit into the daemon and watches `.git` to
+    # stay current, so its build script re-ran in every job, and Cargo then
+    # rebuilt plurxd-app, plurxd-http and plurxd whatever the commit changed.
+    # The lanes below only lint or run unit tests: they ship nothing, and no
+    # test needs the commit it was built from. They build unstamped (see
+    # `unstamped` in crates/plurxd-version/build.rs). A lane named here must
+    # not set PLURX_BUILD_REF, PLURX_BUILD_SHA or SOURCE_DATE_EPOCH: the build
+    # script refuses the combination. Lanes that package, publish or run the
+    # daemon as a product are deliberately absent and keep the real stamp.
+    - name: Leave lint and unit-test builds unstamped
+      shell: bash
+      env:
+        CACHE_LANE: ${{ inputs.lane }}
+      run: |
+        case "$CACHE_LANE" in
+          main-fast-rust|rust-gate|rust-compile|rust-units|effort-rust)
+            echo "PLURX_BUILD_UNSTAMPED=1" >> "$GITHUB_ENV"
+            echo "Build stamp: none (lint and unit-test lane)"
+            ;;
+        esac
 
     - name: Restore the hosted Cargo cache
       if: steps.configure.outputs.local != 'true'

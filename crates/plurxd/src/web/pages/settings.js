@@ -136,13 +136,15 @@ const SETTINGS_MANIFEST={
 };
 // The configured mode, not the current peer count or a failed status read,
 // determines whether cluster controls apply. /server is loaded before routing.
+// Without a cluster the section holds only the public address and the switch
+// that stops its redirect, both from /settings.
 function settingsClusterEnabled(d=SETTINGS_DATA){
   return SERVER?.cluster_enabled??
     !(d?.cluster?.unavailable&&d.cluster.code==="membership_unavailable");
 }
 function settingsManifest(tab){
   return tab==="cluster"&&!settingsClusterEnabled()
-    ?{required:[],secondary:[]}:SETTINGS_MANIFEST[tab];
+    ?{required:[],secondary:["settings"]}:SETTINGS_MANIFEST[tab];
 }
 function cacheSettings(value){
   SETTINGS=value; SETTINGS_DATA.settings=value; SETTINGS_LOADED.add("settings");
@@ -235,9 +237,9 @@ function patchSettingsSecondary(tab,key,value){
   }
 
   if(tab==="cluster"&&key==="settings"){
-    // The settings list and the Backup card need the saved settings; the rest
-    // of the page does not, so it never waits for them. Fill only their
-    // mounts — and never over an unsaved edit: a same-section reload (Refresh)
+    // The settings list, Public address and the Backup card need the saved
+    // settings; the rest of the page does not, so it never waits for them.
+    // Fill only their mounts — and never over an unsaved edit: a same-section reload (Refresh)
     // carries a dirty card across as the live node, and the cached settings
     // arriving behind it must not redraw it from the saved values.
     const fill=(id,html)=>{
@@ -245,6 +247,8 @@ function patchSettingsSecondary(tab,key,value){
       if(mount&&!(mount.dataset.state==="ready"&&mount.classList.contains("dirty"))) mount.outerHTML=html;
     };
     fill("cluster-settings",clusterSettingsSection(SETTINGS_DATA));
+    fill("public-url-card",publicUrlCard(SETTINGS_DATA.settings));
+    refreshPublicUrlState(SETTINGS_DATA.settings);
     fill("cluster-backup",clusterBackupCard(SETTINGS_DATA.settings,SETTINGS_DATA.developerReadiness||DEVELOPER_READINESS));
     // A link from Analysis names a card in here; the page painted before
     // the card existed, so land on it now.
@@ -288,6 +292,8 @@ function patchSettingsSecondaryError(tab,key,error){
   if(tab==="cluster"&&key==="settings"){
     const settings=document.getElementById("cluster-settings");
     if(settings) settings.outerHTML=clusterSettingsUnavailable(message);
+    const address=document.getElementById("public-url-card");
+    if(address) address.outerHTML=clusterSettingsUnavailable(message,"public-url-card","Public address settings");
     const backup=document.getElementById("cluster-backup");
     if(backup) backup.outerHTML=clusterSettingsUnavailable(message,"cluster-backup","Backup settings");
   }
@@ -358,7 +364,7 @@ async function viewSettings(generation=++PAGE_RENDER_GENERATION,reset=true){
   if(SETTINGS_SHOWN_TAB!==tab) forgetJoinToken();
   if(SETTINGS_SHOWN_TAB!==tab&&typeof forgetAccessTokenSecret==="function")forgetAccessTokenSecret();
   if(SETTINGS_SHOWN_TAB!==tab&&typeof sharingRetire==="function")sharingRetire();
-  if(reset||SETTINGS_SHOWN_TAB!==tab){ CLUSTER_OPEN_NODES=[]; CLUSTER_OPEN_FEATURES=[]; }
+  if(reset||SETTINGS_SHOWN_TAB!==tab){ CLUSTER_OPEN_NODES=[]; CLUSTER_OPEN_FEATURES=[]; CLUSTER_ROW_OPEN={}; }
   SETTINGS_SHOWN_TAB=tab; LIB_DRAWER=null; USER_DRAWER=null; DEVICE_DRAWER=null;
   try{ localStorage.setItem("plurx_settings_tab",tab); }catch(e){}
   layoutChrome("settings",settingsShell(tab));

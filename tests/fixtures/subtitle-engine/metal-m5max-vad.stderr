@@ -1,0 +1,130 @@
+whisper_init_from_file_with_params_no_state: loading model from '/dev/fd/5'
+whisper_init_with_params_no_state: use gpu    = 1
+whisper_init_with_params_no_state: flash attn = 1
+whisper_init_with_params_no_state: gpu_device = 0
+whisper_init_with_params_no_state: dtw        = 0
+ggml_metal_device_init: testing tensor API for f16 support
+ggml_metal_library_compile_pipeline: compiling pipeline: base = 'dummy_kernel', name = 'dummy_kernel'
+ggml_metal_library_compile_pipeline: loaded dummy_kernel                                  0x10341ea90 | th_max = 1024 | th_width =   32
+ggml_metal_device_init: testing tensor API for bfloat support
+ggml_metal_library_compile_pipeline: compiling pipeline: base = 'dummy_kernel', name = 'dummy_kernel'
+ggml_metal_library_compile_pipeline: loaded dummy_kernel                                  0x10341ef50 | th_max = 1024 | th_width =   32
+ggml_metal_library_init: using embedded metal library
+ggml_metal_library_init: loaded in 0.009 sec
+ggml_metal_rsets_init: creating a residency set collection (keep_alive = 180 s)
+ggml_metal_device_init: GPU name:   MTL0 (Apple M5 Max)
+ggml_metal_device_init: GPU family: MTLGPUFamilyApple10  (1010)
+ggml_metal_device_init: GPU family: MTLGPUFamilyCommon3 (3003)
+ggml_metal_device_init: GPU family: MTLGPUFamilyMetal4  (5002)
+ggml_metal_device_init: simdgroup reduction   = true
+ggml_metal_device_init: simdgroup matrix mul. = true
+ggml_metal_device_init: has unified memory    = true
+ggml_metal_device_init: has bfloat            = true
+ggml_metal_device_init: has tensor            = true
+ggml_metal_device_init: use residency sets    = true
+ggml_metal_device_init: use shared buffers    = true
+ggml_metal_device_init: recommendedMaxWorkingSetSize  = 115448.73 MB
+whisper_init_with_params_no_state: devices    = 2
+whisper_init_with_params_no_state: backends   = 2
+whisper_model_load: loading model
+whisper_model_load: n_vocab       = 51865
+whisper_model_load: n_audio_ctx   = 1500
+whisper_model_load: n_audio_state = 768
+whisper_model_load: n_audio_head  = 12
+whisper_model_load: n_audio_layer = 12
+whisper_model_load: n_text_ctx    = 448
+whisper_model_load: n_text_state  = 768
+whisper_model_load: n_text_head   = 12
+whisper_model_load: n_text_layer  = 12
+whisper_model_load: n_mels        = 80
+whisper_model_load: ftype         = 1
+whisper_model_load: qntvr         = 0
+whisper_model_load: type          = 3 (small)
+whisper_model_load: adding 1608 extra tokens
+whisper_model_load: n_langs       = 99
+whisper_model_load:         MTL0 total size =   487.01 MB
+whisper_model_load: model size    =  487.01 MB
+whisper_backend_init_gpu: device 0: MTL0 (type: 1)
+whisper_backend_init_gpu: found GPU device 0: MTL0 (type: 1, cnt: 0)
+whisper_backend_init_gpu: using MTL0 backend
+ggml_metal_init: allocating
+ggml_metal_init: found device: Apple M5 Max
+ggml_metal_init: picking default device: Apple M5 Max
+ggml_metal_init: use fusion         = true
+ggml_metal_init: use concurrency    = true
+ggml_metal_init: use graph optimize = true
+whisper_init_state: kv self size  =   18.87 MB
+whisper_init_state: kv cross size =   56.62 MB
+whisper_init_state: kv pad  size  =    4.72 MB
+whisper_init_state: compute buffer (conv)   =   23.38 MB
+whisper_init_state: compute buffer (encode) =   39.45 MB
+whisper_init_state: compute buffer (cross)  =   79.93 MB
+whisper_init_state: compute buffer (decode) =   98.21 MB
+read_audio_data: reading audio data from '/dev/fd/3' ...
+read_audio_data: trying to decode with miniaudio
+
+system_info: n_threads = 2 / 18 | WHISPER : COREML = 0 | OPENVINO = 0 | MTL : EMBED_LIBRARY = 1 | CPU : NEON = 1 | ARM_FMA = 1 | REPACK = 1 | 
+
+main: processing '/dev/fd/3' (176000 samples, 11.0 sec), 2 threads, 1 processors, 5 beams + best of 5, lang = en, task = transcribe, timestamps = 1 ...
+
+whisper_full: VAD is enabled, processing speech segments only
+whisper_vad: VAD is enabled, processing speech segments only
+whisper_vad_init_from_file_with_params: loading VAD model from '/dev/fd/9'
+whisper_vad_init_with_params: model type: silero-16k
+whisper_vad_init_with_params: model version: 5.1.2
+whisper_vad_init_with_params: n_encoder_layers = 4
+whisper_vad_init_with_params: encoder_in_channels[0] = 129
+whisper_vad_init_with_params: encoder_in_channels[1] = 128
+whisper_vad_init_with_params: encoder_in_channels[2] = 64
+whisper_vad_init_with_params: encoder_in_channels[3] = 64
+whisper_vad_init_with_params: encoder_out_channels[0] = 128
+whisper_vad_init_with_params: encoder_out_channels[1] = 64
+whisper_vad_init_with_params: encoder_out_channels[2] = 64
+whisper_vad_init_with_params: encoder_out_channels[3] = 128
+whisper_vad_init_with_params: lstm_input_size = 128
+whisper_vad_init_with_params: lstm_hidden_size = 128
+whisper_vad_init_with_params: final_conv_in = 128
+whisper_vad_init_with_params: final_conv_out = 1
+whisper_vad_init_with_params:          CPU total size =     0.88 MB
+whisper_vad_init_with_params: model size    =    0.88 MB
+whisper_backend_init_gpu: no GPU found
+whisper_vad_init_context: compute buffer (VAD)   =    1.60 MB
+whisper_vad_segments_from_samples: detecting speech timestamps in 176000 samples
+whisper_vad_detect_speech_no_reset: detecting speech in 176000 samples
+whisper_vad_detect_speech_no_reset: n_chunks: 344
+whisper_vad_detect_speech_no_reset: props size: 344
+whisper_vad_detect_speech_no_reset: chunk_len: 384 < n_window: 512
+whisper_vad_detect_speech_no_reset: vad time = 62.57 ms processing 176000 samples
+whisper_vad_segments_from_probs: detecting speech timestamps using 344 probabilities
+whisper_vad_segments_from_probs: Merged 0 adjacent segments, now have 5 segments
+whisper_vad_segments_from_probs: Final speech segments after filtering: 5
+whisper_vad_segments_from_probs: VAD segment 0: start = 0.29, end = 2.21 (duration: 1.92)
+whisper_vad_segments_from_probs: VAD segment 1: start = 3.30, end = 3.77 (duration: 0.47)
+whisper_vad_segments_from_probs: VAD segment 2: start = 4.00, end = 4.35 (duration: 0.35)
+whisper_vad_segments_from_probs: VAD segment 3: start = 5.38, end = 7.65 (duration: 2.27)
+whisper_vad_segments_from_probs: VAD segment 4: start = 8.16, end = 10.59 (duration: 2.43)
+whisper_vad: detected 5 speech segments
+whisper_vad: Including segment 0: 0.29 - 2.31 (duration: 2.02)
+whisper_vad: Including segment 1: 3.30 - 3.87 (duration: 0.57)
+whisper_vad: Including segment 2: 4.00 - 4.45 (duration: 0.45)
+whisper_vad: Including segment 3: 5.38 - 7.75 (duration: 2.37)
+whisper_vad: Including segment 4: 8.16 - 10.59 (duration: 2.43)
+whisper_vad: total duration of speech segments: 7.84 seconds
+whisper_vad: vad_segment_info: orig_start: 0.29, orig_end: 2.21, vad_start: 0.00, vad_end: 1.92
+whisper_vad: vad_segment_info: orig_start: 3.30, orig_end: 3.77, vad_start: 2.12, vad_end: 2.59
+whisper_vad: vad_segment_info: orig_start: 4.00, orig_end: 4.35, vad_start: 2.79, vad_end: 3.14
+whisper_vad: vad_segment_info: orig_start: 5.38, orig_end: 7.65, vad_start: 3.34, vad_end: 5.61
+whisper_vad: vad_segment_info: orig_start: 8.16, orig_end: 10.59, vad_start: 5.81, vad_end: 8.24
+whisper_vad: Created time mapping table with 14 points
+whisper_vad: Reduced audio from 176000 to 131840 samples (25.1% reduction)
+
+whisper_print_timings:     load time =   191.31 ms
+whisper_print_timings:     fallbacks =   0 p /   0 h
+whisper_print_timings:      mel time =     5.03 ms
+whisper_print_timings:   sample time =    33.59 ms /   139 runs (     0.24 ms per run)
+whisper_print_timings:   encode time =    34.10 ms /     1 runs (    34.10 ms per run)
+whisper_print_timings:   decode time =     4.71 ms /     2 runs (     2.36 ms per run)
+whisper_print_timings:   batchd time =   112.92 ms /   135 runs (     0.84 ms per run)
+whisper_print_timings:   prompt time =     0.00 ms /     1 runs (     0.00 ms per run)
+whisper_print_timings:    total time =   467.74 ms
+ggml_metal_free: deallocating

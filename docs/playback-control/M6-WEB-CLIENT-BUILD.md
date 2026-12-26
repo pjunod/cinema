@@ -163,7 +163,7 @@ pure functions mirroring the other two clients, so all three stay comparable:
 function sessionMediaOriginMs(hls) { … }   // vod → 0; else media_origin_ms,
                                             // else start_seconds * 1000; clamp ≥ 0
 // Film time from a player's local time.
-function realMediaPositionMs(localMs, baseMs, isVod) { … }
+function realMediaPositionMs(localMs, baseMs) { … }
 ```
 
 Name them after Android's (`MediaOrigin.kt`) rather than inventing a third

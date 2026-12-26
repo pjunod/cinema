@@ -72,6 +72,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.min
 import kotlinx.coroutines.CancellationException
@@ -513,14 +514,22 @@ private val CardWidth = 288.dp
 /**
  * Over the picture while a seek is pending: the target time, how far it is
  * from where the film is, and the target chapter's title and still when the
- * file has chapters. Without a still (no chapters, a 404, still loading) the
- * card is the same size with the words alone.
+ * file has chapters. The picture is the target's own tile where the server has
+ * made one, else its chapter's still. Without either (no chapters, a 404,
+ * still loading) the card is the same size with the words alone.
  */
 @Composable
-internal fun ScrubPreviewCard(targetMs: Long, fromMs: Long, chapter: ScrubChapter?, modifier: Modifier = Modifier) {
+internal fun ScrubPreviewCard(
+    targetMs: Long,
+    fromMs: Long,
+    chapter: ScrubChapter?,
+    modifier: Modifier = Modifier,
+    previews: ScrubPreviews? = null,
+) {
     val chrome = VideoChrome
     BoxWithConstraints(modifier, contentAlignment = Alignment.Center) {
-        val painter = chapter?.thumbUrl?.let { url ->
+        val tile = scrubTile(previews, targetMs, DpSize(128.dp, 72.dp))
+        val painter = chapter?.thumbUrl?.takeIf { tile == null }?.let { url ->
             coil.compose.rememberAsyncImagePainter(
                 coil.request.ImageRequest.Builder(LocalContext.current).data(url).size(320, 180).build(),
             )
@@ -536,12 +545,13 @@ internal fun ScrubPreviewCard(targetMs: Long, fromMs: Long, chapter: ScrubChapte
             horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            tile?.let { Box(Modifier.size(128.dp, 72.dp).clip(RoundedCornerShape(8.dp)), contentAlignment = Alignment.Center) { it() } }
             still?.let {
                 Image(it, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.size(128.dp, 72.dp).clip(RoundedCornerShape(8.dp)))
             }
             Column(
                 Modifier.weight(1f),
-                horizontalAlignment = if (still != null) Alignment.Start else Alignment.CenterHorizontally,
+                horizontalAlignment = if (still != null || tile != null) Alignment.Start else Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 Text(formatTime(targetMs), color = chrome.text, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, maxLines = 1)

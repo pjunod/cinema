@@ -352,14 +352,35 @@ pub struct SubtitleModelReceipt {
     pub fence: i64,
     pub verified_at_ms: i64,
 }
+/// One engine's proof of a model, kept beside the model receipt: which engine
+/// passed, and the cold wall time of its proof window where it was measured.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubtitleEngineReceipt {
+    pub receipt: SubtitleModelReceipt,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_ms: Option<u64>,
+    /// The part of `window_ms` spent computing rather than starting up, as
+    /// the engine's own timing lines report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute_ms: Option<u64>,
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PublishSubtitleModel {
     pub token: JobToken,
     pub source: JobPayload,
+    /// The portable CPU engine's receipt, which settles the job.
     pub receipt: SubtitleModelReceipt,
+    /// Engine proofs written in the same fenced transaction, at most two.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub engines: Vec<SubtitleEngineReceipt>,
     pub now_ms: i64,
 }
+
+/// Engine receipts kept per node and model: the two engines a package carries,
+/// across the current and the previous engine build.
+const MODEL_ENGINE_RECEIPTS: usize = 4;
 
 // Observations must not increment the job revision: the owned renewal token
 // remains exact. A stale claim/renewal cannot write into its successor.
@@ -438,31 +459,45 @@ pub(super) async fn publish_model<T: QueueSql>(
             "legacy translation model action cannot publish".into(),
         ));
     }
-    let receipt = &input.receipt;
-    if input.now_ms < 0
-        || receipt.node_id != *target_node_id
-        || receipt.node_id != input.token.node_id
-        || receipt.boot_id != input.token.boot_id
-        || receipt.job_id != input.token.job_id
-        || receipt.fence != input.token.fence
-        || receipt.model_id != *model_id
-        || receipt.model_sha256 != *model_sha256
-        || receipt.adapter_contract != *adapter_contract
-        || receipt.verified_at_ms < 0
-        || receipt.verified_at_ms > input.now_ms
-        || !super::background_jobs::digest(&receipt.engine_sha256)
-        || receipt.model_file_identity.is_empty()
-        || receipt.model_file_identity.len() > 1024
-        || receipt.engine_file_identity.is_empty()
-        || receipt.engine_file_identity.len() > 1024
+    if input.engines.len() > 2 {
+        return Err(StoreError::Task("too many engine receipts".into()));
+    }
+    for receipt in
+        std::iter::once(&input.receipt).chain(input.engines.iter().map(|engine| &engine.receipt))
     {
-        return Err(StoreError::Task("model receipt identity mismatch".into()));
+        if input.now_ms < 0
+            || receipt.node_id != *target_node_id
+            || receipt.node_id != input.token.node_id
+            || receipt.boot_id != input.token.boot_id
+            || receipt.job_id != input.token.job_id
+            || receipt.fence != input.token.fence
+            || receipt.model_id != *model_id
+            || receipt.model_sha256 != *model_sha256
+            || receipt.adapter_contract != *adapter_contract
+            || receipt.verified_at_ms < 0
+            || receipt.verified_at_ms > input.now_ms
+            || !super::background_jobs::digest(&receipt.engine_sha256)
+            || receipt.model_file_identity.is_empty()
+            || receipt.model_file_identity.len() > 1024
+            || receipt.engine_file_identity.is_empty()
+            || receipt.engine_file_identity.len() > 1024
+        {
+            return Err(StoreError::Task("model receipt identity mismatch".into()));
+        }
     }
     let body = encode(
         &serde_json::to_value(&input).map_err(|error| StoreError::Task(error.to_string()))?,
     )?;
     let owns=format!("{SUBTITLE_OWNS} AND job.kind IN ('subtitle_model_operation','subtitle_text_model_operation') AND job.payload_json=json(json_extract($1,'$.source')) AND (job.kind!='subtitle_text_model_operation' OR json_extract($1,'$.source.admin_user_id')=0 OR EXISTS(SELECT 1 FROM users WHERE id=json_extract($1,'$.source.admin_user_id') AND is_admin=1))");
+    let engine_row = |index: usize| {
+        format!("INSERT INTO subtitle_engine_receipts(node_id,model_id,engine_sha256,receipt_json) SELECT json_extract($1,'$.engines[{index}].receipt.node_id'),json_extract($1,'$.engines[{index}].receipt.model_id'),json_extract($1,'$.engines[{index}].receipt.engine_sha256'),json(json_extract($1,'$.engines[{index}]')) WHERE json_type($1,'$.engines[{index}]')='object' AND EXISTS(SELECT 1 FROM background_jobs job WHERE {owns}) ON CONFLICT(node_id,model_id,engine_sha256) DO UPDATE SET receipt_json=excluded.receipt_json")
+    };
     store.queue_transaction(vec![
+      (engine_row(0),body.clone()),
+      (engine_row(1),body.clone()),
+      // Superseded engine builds would accumulate. Keep the newest few per
+      // model, and never one this publication wrote.
+      (format!("DELETE FROM subtitle_engine_receipts WHERE node_id=json_extract($1,'$.receipt.node_id') AND model_id=json_extract($1,'$.receipt.model_id') AND engine_sha256 NOT IN (COALESCE(json_extract($1,'$.engines[0].receipt.engine_sha256'),''),COALESCE(json_extract($1,'$.engines[1].receipt.engine_sha256'),'')) AND engine_sha256 NOT IN (SELECT engine_sha256 FROM subtitle_engine_receipts WHERE node_id=json_extract($1,'$.receipt.node_id') AND model_id=json_extract($1,'$.receipt.model_id') ORDER BY json_extract(receipt_json,'$.receipt.verified_at_ms') DESC,engine_sha256 LIMIT {MODEL_ENGINE_RECEIPTS}) AND EXISTS(SELECT 1 FROM background_jobs job WHERE {owns})"),body.clone()),
       (format!("INSERT INTO subtitle_model_receipts(node_id,model_id,receipt_json) SELECT json_extract($1,'$.receipt.node_id'),json_extract($1,'$.receipt.model_id'),json(json_extract($1,'$.receipt')) WHERE EXISTS(SELECT 1 FROM background_jobs job WHERE {owns}) ON CONFLICT(node_id,model_id) DO UPDATE SET receipt_json=excluded.receipt_json"),body.clone()),
       (format!("UPDATE background_jobs AS job SET state='succeeded',result_ref=json_extract($1,'$.receipt.model_sha256'),owner_node_id=NULL,owner_boot_id=NULL,claim_id=NULL,lease_expires_ms=NULL,revision=revision+1,updated_at_ms=json_extract($1,'$.now_ms') WHERE {owns}"),body.clone()),
       ("UPDATE background_job_waiters SET state=CASE WHEN deadline_ms<=json_extract($1,'$.now_ms') THEN 'cancelled' ELSE 'succeeded' END,result_ref=json_extract($1,'$.receipt.model_sha256'),updated_at_ms=json_extract($1,'$.now_ms') WHERE job_id=json_extract($1,'$.token.job_id') AND state='pending' AND EXISTS(SELECT 1 FROM background_jobs job WHERE job.id=background_job_waiters.job_id AND job.state='succeeded' AND job.result_ref=json_extract($1,'$.receipt.model_sha256'))".into(),body.clone())
@@ -479,6 +514,18 @@ pub(super) async fn model_receipts<T: QueueSql>(
         return Err(StoreError::Task("invalid receipt node".into()));
     }
     store.queue_sql("SELECT receipt_json AS result_json FROM subtitle_model_receipts WHERE node_id=json_extract($1,'$.node_id') ORDER BY model_id LIMIT 16".into(),encode(&serde_json::json!({"node_id":node_id}))?,false,true).await?.iter().map(|row|decode(row)).collect()
+}
+
+pub(super) async fn engine_receipts<T: QueueSql>(
+    store: &T,
+    node_id: &str,
+) -> Result<Vec<SubtitleEngineReceipt>, StoreError> {
+    if !super::background_jobs::identifier(node_id) {
+        return Err(StoreError::Task("invalid receipt node".into()));
+    }
+    // Newest first within a model; the bound covers every catalog model
+    // holding its full set.
+    store.queue_sql(format!("SELECT receipt_json AS result_json FROM subtitle_engine_receipts WHERE node_id=json_extract($1,'$.node_id') ORDER BY model_id,json_extract(receipt_json,'$.receipt.verified_at_ms') DESC,engine_sha256 LIMIT {}", 16 * MODEL_ENGINE_RECEIPTS),encode(&serde_json::json!({"node_id":node_id}))?,false,true).await?.iter().map(|row|decode(row)).collect()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

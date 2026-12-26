@@ -563,12 +563,6 @@
     if(replication.health==="degraded") return {tone:"warn",label:"Degraded"};
     return {tone:"good",label:replication.clustered?"In sync":"One node"};
   }
-  function clusterHealthPill(env,tone,label){
-    const {esc}=env;
-    const colour=tone==="good"?"color:var(--good);border-color:var(--good)"
-      :tone==="warn"?"color:var(--warn);border-color:var(--warn)":"";
-    return `<span class="pill" style="${colour}">${esc(label)}</span>`;
-  }
   // The WAL says one of three things: it was never observed, it is proven
   // unavailable, or it answered — and an answer that is `open` with a live error
   // or unflushed entries is a fault, which is exactly the predicate the node
@@ -645,8 +639,30 @@
       ["Database size",status&&snap.available&&known(snap.db_bytes)?esc(fmtBytes(snap.db_bytes)||"0 B"):"unknown",true],
       ["Read capacity",capacity?`<span title="${esc(capacity.detail)}">${esc(capacity.headline)}</span>`:"unknown",false],
       ["Protocol",status?`${num(status.protocol_min)}–${num(status.protocol_max)}`:"unknown",true],
+      ["Voters",cluster.capacity?`${num(cluster.capacity.voting_nodes)} · quorum ${num(cluster.capacity.voting_quorum)} · tolerates ${num(cluster.capacity.voting_failure_tolerance)}`:"unknown",true],
       ["Reading age",clusterReadingAge(env,cluster,ops),false,"cldb-reading-age"],
     ];
+  }
+
+  // The one-line reading over the Raft and storage details. `fault` names a
+  // standing fault, which opens them. Entries logged but not yet durable colour
+  // the reading as they do the WAL cell, but they come and go with every write,
+  // so they never open anything.
+  function clusterDatabaseStorage(cluster,ops){
+    const status=clusterDatabaseStatus(cluster,ops);
+    if(!status) return {tone:"",label:"Not observed",fault:""};
+    const wal=status.wal&&status.wal.snapshot, snap=status.snapshot||{};
+    const walFault=!wal?"wal-unavailable":wal.last_error?"wal-error":wal.state!=="open"?"wal-closed":!wal.lock_owned?"wal-lock":"";
+    const healthy=clusterWalHealthy(wal), built=snap.build_ok_count;
+    // Counted since the process started, so a past error is said on the line
+    // but does not hold the details open for the life of the process.
+    const errors=snap.available?(Number(snap.build_error_count)||0)+(Number(snap.install_error_count)||0):0;
+    return {
+      tone:!healthy||!snap.available?"bad":errors?"warn":"",
+      label:`${!wal?"WAL unavailable":healthy?"WAL healthy":walFault?"WAL needs attention":"WAL catching up"} · ${
+        !snap.available?"snapshots unavailable":built===null||built===undefined?"snapshots unknown":`${built} snapshot${built===1?"":"s"}`}${errors?` · ${errors} snapshot error${errors===1?"":"s"}`:""}`,
+      fault:[walFault,snap.available?"":"snapshots-unavailable"].filter(Boolean).join(" "),
+    };
   }
 
   // ---- the page's summary readings -------------------------------------------
@@ -1086,6 +1102,10 @@
     const {lifecycle,recovery}=clusterLifecycle(cluster);
     const blocked=why=>`<span style="color:var(--warn)">Blocked</span> — ${why}`;
     const rows=[];
+    // What a row is reporting, by finding: the page opens a row that has one,
+    // and a row the operator closed stays closed until this changes.
+    const signature=findings=>findings.map(f=>`${f.code}@${f.node_id||""}`).sort().join(" ");
+    const restartLine="One voter at a time, keeping a majority.";
     const verdict=ops&&!ops.unavailable&&ops.verdict;
     // Every finding the server reported, blockers and warnings alike: a
     // warning on a safe verdict is still something to read before restarting.
@@ -1094,27 +1114,31 @@
       f.node_id?` on ${esc(clusterHost(cluster,f.node_id))}`:""}: ${esc(f.message)}${
       f.code==="cluster_feature_refusing"?` <button type="button" class="cllink" onclick='revealClusterFeature(${esc(JSON.stringify(refusingIds.get(f)||""))})'>Show in Cluster features</button>`:""}</li>`).join("")}</ul>`:"";
     const prepare=ready=>`<button class="ghost sm" ${ready?`onclick='prepareLocalRestart(this,${esc(JSON.stringify(cluster.local_node_id))})'`:"disabled"}>Prepare</button>`;
-    if(!ops) rows.push({id:"restart",title:"Rolling restart",text:"Collecting the direct rollout verdict…",action:prepare(false)});
-    else if(!verdict) rows.push({id:"restart",title:"Rolling restart",
+    if(!ops) rows.push({id:"restart",title:"Rolling restart",line:restartLine,state:"Collecting…",tone:"",signature:"",text:"Collecting the direct rollout verdict…",action:prepare(false)});
+    else if(!verdict) rows.push({id:"restart",title:"Rolling restart",line:restartLine,state:"Blocked · status unavailable",tone:"warn",signature:"unavailable",
       text:blocked("the direct status could not be collected, and a heartbeat is not a substitute for it."),action:prepare(false)});
     else if(verdict.safe_to_restart_one){
       const named=Boolean(verdict.candidate_node_id);
       const candidate=esc(clusterHost(cluster,verdict.candidate_node_id));
       const here=named&&verdict.candidate_node_id===cluster.local_node_id;
-      rows.push({id:"restart",title:"Rolling restart",
+      const warnings=verdict.warnings||[];
+      rows.push({id:"restart",title:"Rolling restart",line:restartLine,tone:warnings.length?"warn":"good",signature:signature(warnings),
+        state:`Safe to restart ${named?clusterHost(cluster,verdict.candidate_node_id):"one voter"}${warnings.length?` · ${warnings.length} warning${warnings.length===1?"":"s"}`:""}`,
         text:`The observed voters preserve majority after one restart.${named?` Prepare only <b>${candidate}</b> and re-check before touching another node.`:""}`+
           findingList(verdict.warnings||[]),
         action:here||!named?prepare(here):`<span class="clwhy">Open ${candidate} to prepare it</span>`});
     }else if(clusterWaitingForDrain(verdict)){
       const details=clusterDrainDetails(env,ops);
-      rows.push({id:"restart",title:"Rolling restart",
+      rows.push({id:"restart",title:"Rolling restart",line:restartLine,state:"Blocked · waiting for a drain",tone:"warn",
+        signature:signature([...(verdict.blockers||[]),...(verdict.warnings||[])]),
         text:blocked("Waiting for a non-leader voter to drain.")+
           (details?`<ul class="clopsblockers">${details}</ul>`:"")+
           ' <a href="#/activity">View running work in Activity</a>'+findingList(verdict.warnings||[]),
         action:prepare(false)});
     }else{
       // The verdict's own sentences, then every finding it reported.
-      rows.push({id:"restart",title:"Rolling restart",
+      rows.push({id:"restart",title:"Rolling restart",line:restartLine,state:"Blocked · do not restart a voter",tone:"warn",
+        signature:signature([...(verdict.blockers||[]),...(verdict.warnings||[])])||"blocked",
         text:blocked("Do not restart another voter.")+
           " At least one direct safety condition is missing or unhealthy. Keep the available voters running until every blocker below clears."+
           findingList([...(verdict.blockers||[]),...(verdict.warnings||[])]),
@@ -1126,7 +1150,8 @@
       const why=!recovery.quorum_available?"A voter majority cannot be proved, and an election cannot bypass quorum."
         :lifecycle?`A membership change is in flight on ${esc(lifecycle.hostname||lifecycle.node_id)}.`
         :"No reachable, fully caught-up follower is available to campaign.";
-      rows.push({id:"election",title:"Leader election",
+      rows.push({id:"election",title:"Leader election",line:"Asks a caught-up follower to campaign; writes pause briefly.",signature:"",
+        tone:ready?"":"warn",state:ready?"Ready":!recovery.quorum_available?"Blocked · no voter majority":lifecycle?"Blocked · membership change":"Blocked · no caught-up follower",
         text:ready?"Asks a caught-up follower to campaign. Raft still chooses the winner; writes pause briefly.":blocked(why),
         action:`<button class="ghost sm" ${ready?"":"disabled"} onclick="openElectionDialog()">Force election…</button>`});
     }
@@ -1155,13 +1180,13 @@
     {id:"replica_reads",name:"Local catalogue reads",what:"Browsing served from this node’s replica",success:"local",verb:"reads"},
     {id:"clock_guard",name:"Clock guard",what:"Refuses cross-node grants on clock doubt",success:null,verb:null},
     {id:"job_distribution",name:"Background job distribution",what:"Analysis and pretranscode on any worker",success:"done",verb:"done"},
-    {id:"livetv_ownership",name:"Live TV ownership",what:"One node owns each tuner stream",success:"owned",verb:"streams"},
+    {id:"livetv_workers",name:"Live TV channel workers",what:"Any node may run a tuner stream",success:"started",verb:"started"},
     {id:"activity_aggregation",name:"Activity aggregation",what:"This page and Activity gather every node",success:"reported",verb:"reported"},
   ];
   const FEATURE_REASONS={
     admission_refused:"Admission refused",worker_failed:"Worker failed",clock_skipped:"Clock skipped",
     grant_refused:"Grant refused",taken_over:"Taken over",leader_fallback:"Leader fallback",
-    local:"Local",no_tuner:"No tuner",
+    local:"Local",
   };
   function clusterFeatureDefinition(id){
     return FEATURE_REGISTRY.find(row=>row.id===id)
@@ -1196,13 +1221,11 @@
     const state=cell&&cell.state||"not_reporting";
     const known=FEATURE_STATES[state];
     const view=known?Object.assign({},known):{label:clusterOperationReason(state),tone:"off"};
-    const outcomes=(cell&&cell.outcomes)||{};
     if(featureId==="clock_guard"&&(state==="working"||state==="idle")) return {label:"Healthy",tone:"good"};
     if(featureId==="activity_aggregation"&&state==="working") view.label="Reporting";
-    if(featureId==="livetv_ownership"){
-      if(state==="not_applicable") view.label="No tuner";
-      else if(state==="working") view.label=`Owner of ${Number(outcomes.owned||0)}`;
-    }
+    // The tuner streams the node holds now, not a count of past starts.
+    if(featureId==="livetv_workers"&&state==="working"&&Number(cell&&cell.active)>0)
+      view.label=`Streaming ${Number(cell.active)}`;
     return view;
   }
   function clusterFeatureCount(n){
@@ -1224,8 +1247,8 @@
   // Activity aggregation reads as the age of its last report instead.
   function clusterFeatureCounts(featureId,cell,generatedUnix){
     if(!cell||cell.state==="not_reporting") return "—";
-    // A feature that does not apply here (no tuner, or a SQLite deployment
-    // with no replica) has nothing to count.
+    // A feature that does not apply here (a SQLite deployment with no
+    // replica) has nothing to count.
     if(cell.state==="not_applicable") return "—";
     if(featureId==="activity_aggregation"&&cell.last_success_unix&&generatedUnix)
       return clusterOperationAge(Math.max(0,generatedUnix-cell.last_success_unix)*1000);
@@ -1583,11 +1606,11 @@
     clusterDatabaseStatus,
     clusterCapacityText,
     clusterDatabaseHealth,
-    clusterHealthPill,
     clusterSampleAge,
     clusterDatabaseWal,
     clusterReadingAge,
     clusterDatabaseRows,
+    clusterDatabaseStorage,
     clusterHost,
     clusterFeaturesNamed,
     clusterAnswered,

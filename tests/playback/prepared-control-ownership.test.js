@@ -463,7 +463,8 @@ test("page hide sends one authenticated keepalive for the viewer, including a la
       readAfterRequest: () => ({ index: "" }), forgetReadAfter() {}, observeDiagnosticRequest() {},
       fetch: async (url, options) => { requests.push({ url, ...options }); return { ok: true, status: 204 }; },
     });
-    for (const [file, name] of [["core/api.js", "startupRemainingHeaders"], ["core/api.js", "api"],
+    for (const [file, name] of [["core/api.js", "startupRemainingHeaders"], ["core/api.js", "diagnosticRouteFor"],
+      ["core/api.js", "observeDiagnosticResponse"], ["core/api.js", "api"],
       ["player/stats.js", "closePlayer"], ["player/transport.js", "closeVodForPageHide"]])
       vm.runInContext(source(file, name), c);
     const release = c.api, operation = { id: "caption-op", route: "audio", state: "working" };
