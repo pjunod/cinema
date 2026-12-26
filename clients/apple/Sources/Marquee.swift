@@ -621,18 +621,24 @@ struct MarqueeTVShelf: View {
 
 /*
  Focus map — Marquee tvOS item detail
+   Show / Season                                               ← breadcrumb links, on a season or episode (focus section)
    [ Play/Resume ]* [ Start over ] [ Watchlist ] [ More ]     ← actions row (focus section)
    [ Audio · Subtitles · Version  › ]                          ← selection line (one control, when there is a choice)
    cost notice for the chosen tracks, then the synopsis        ← read-only, first viewport
    Episodes / Other editions row                               ← Down from the selection line (or the actions)
    [ Info: media facts, file, ratings ]                        ← one focusable reading block (focus section)
    [ Picture prepare / view job ] [ Tags… ]                    ← present only when the item has them
+   A title with no playable file (a show, a season) has no media facts: Info
+   then holds only its ratings, and Tags… follows as usual.
  • * Default focus: Play / Resume (the movie or the next episode). Claimed once on
    first arrival; returning from the player keeps the viewer's place.
  • Down from any action lands on the selection line; Down again on the first
    episode (the row scrolls fully into view); Down again on the Info block, which
    scrolls fully into view; Up reverses each step. Nothing below the fold is
    unreachable: every region under it has a focusable element.
+ • Up from the actions lands on the breadcrumb when there is one, then the top
+   bar. Select on a link opens that show or season. The links join the
+   focus order only once focus has landed, so arrival is always on Play.
  • Left / Right walk the actions; each row is its own focus section so a move
    never jumps diagonally across rows.
  • Select on the selection line opens the existing pre-play picker; Back closes
@@ -646,6 +652,11 @@ struct MarqueeTVShelf: View {
    content; only the content keeps to the safe area.
  */
 struct MarqueeTVDetailLayout<Background: View, Actions: View, Selection: View, Notice: View, Rows: View, Info: View>: View {
+    /// The show and season above this item, as links. Drawn in place of `eyebrow`.
+    var ancestors: [Item] = []
+    /// False until the page has placed its first focus. The links are the first
+    /// focusable thing on the page, so they would take focus while Play loads.
+    var ancestorsTakeFocus = true
     let eyebrow: String?
     let title: String
     /// The title's artwork logo, shown in place of `title` once it is ready.
@@ -679,7 +690,10 @@ struct MarqueeTVDetailLayout<Background: View, Actions: View, Selection: View, N
                         .padding(.leading, -MarqueeTVMetrics.safeArea.leading)
                         .padding(.trailing, -MarqueeTVMetrics.safeArea.trailing)
                 }
-            rows
+            // The shared rows inset themselves by `screenHPad`; this page already
+            // sits inside the safe area, so take that back to keep one left edge.
+            Group { rows }
+                .padding(.horizontal, -screenHPad)
             info
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -687,7 +701,15 @@ struct MarqueeTVDetailLayout<Background: View, Actions: View, Selection: View, N
 
     private var header: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if let eyebrow, !eyebrow.isEmpty {
+            if !ancestors.isEmpty {
+                DetailBreadcrumb(ancestors: ancestors)
+                    .disabled(!ancestorsTakeFocus)
+                    // The first link's text, not its focus pill, meets the title's edge.
+                    .padding(.leading, -DetailBreadcrumbMetrics.horizontalPadding)
+                    .padding(.bottom, 8)
+                    .focusSection()
+                    .marqueeProbe("detail:breadcrumb")
+            } else if let eyebrow, !eyebrow.isEmpty {
                 Text(eyebrow)
                     .font(.system(size: MarqueeTVMetrics.secondary, weight: .semibold))
                     .foregroundStyle(Palette.muted)
@@ -727,7 +749,9 @@ struct MarqueeTVDetailLayout<Background: View, Actions: View, Selection: View, N
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(progress.label)
             }
-            HStack(spacing: 20) { actions }
+            // Top, not centre: a series' Play carries a caption under it, and the
+            // buttons themselves must still line up.
+            HStack(alignment: .top, spacing: 20) { actions }
                 .padding(.top, 28)
                 .focusSection()
             HStack { selection; Spacer(minLength: 0) }

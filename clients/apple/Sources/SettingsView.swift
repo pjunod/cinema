@@ -80,12 +80,50 @@ struct SettingsRowLabel: View {
                     #else
                     .font(.footnote)
                     #endif
-                    .foregroundStyle(Palette.muted)
+                    .settingsSecondary(Palette.muted)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
 }
+
+private extension View {
+    /// A row's quieter text: its help line and its value.
+    @ViewBuilder func settingsSecondary(_ color: Color) -> some View {
+        #if os(tvOS)
+        modifier(TVSettingsSecondaryText(color: color))
+        #else
+        foregroundStyle(color)
+        #endif
+    }
+}
+
+#if os(tvOS)
+/// tvOS fills a focused row with white, where the quiet grey cannot be read.
+/// Marquee puts dark ink on every focused control (contract §5).
+struct TVSettingsSecondaryText: ViewModifier {
+    let color: Color
+    @Environment(\.isFocused) private var isFocused
+    @Environment(\.marqueeTV) private var marqueeTV
+
+    static func color(_ base: Color, focused: Bool, marquee: Bool) -> Color {
+        marquee && focused ? MarqueeTVFocus.ink : base
+    }
+
+    func body(content: Content) -> some View {
+        content.foregroundStyle(Self.color(color, focused: isFocused, marquee: marqueeTV))
+    }
+}
+#endif
+
+#if os(iOS)
+private extension View {
+    /// A menu picker already on screen keeps the tint it was first drawn with.
+    /// The accent is one object per theme, so this redraws the picker for a
+    /// new theme and for nothing else. `row` keeps the rows' ids apart.
+    func redrawnForTheme(_ row: String) -> some View { id([AnyHashable(row), AnyHashable(Palette.tint)]) }
+}
+#endif
 
 struct SettingsPicker<Selection: Hashable & Sendable, Content: View>: View {
     private let title: String
@@ -115,6 +153,7 @@ struct SettingsPicker<Selection: Hashable & Sendable, Content: View>: View {
         #else
         Picker(selection: selection) { content } label: { SettingsRowLabel(title: title, help: help) }
             .accessibilityIdentifier(identifier)
+            .redrawnForTheme(title)
         #endif
     }
 }
@@ -164,7 +203,7 @@ struct SettingsMenu<Selection: Hashable & Sendable, Content: View>: View, Equata
             HStack {
                 SettingsRowLabel(title: title, help: help, identifier: identifier + "-title")
                 Spacer(minLength: 24)
-                Text(value).foregroundStyle(valueColor)
+                Text(value).settingsSecondary(valueColor)
             }
             .frame(maxWidth: .infinity)
         }
@@ -413,6 +452,7 @@ struct SettingsView: View {
                         Text(quality.label).tag(quality)
                     }
                 }
+                .redrawnForTheme("Download quality")
                 Picker("Download over", selection: Binding(
                     get: { model.offlineNetwork },
                     set: { model.setOfflineNetwork($0) }
@@ -421,6 +461,7 @@ struct SettingsView: View {
                         Text(policy.label).tag(policy)
                     }
                 }
+                .redrawnForTheme("Download over")
             } header: {
                 Text("Downloads")
             } footer: {
@@ -607,7 +648,7 @@ struct SettingsView: View {
         #if os(iOS)
         .navigationTitle("Settings")
         #endif
-        .tint(Palette.accent)
+        .tint(Palette.tint)
         .background(Palette.bg)
         .alert("Clear pending local reports and sign out?", isPresented: $diagnosticSignOutConfirmation) {
             Button("Clear local reports and sign out", role: .destructive) { model.logout() }

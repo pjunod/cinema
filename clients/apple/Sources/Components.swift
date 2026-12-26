@@ -775,6 +775,9 @@ struct MediaRow: View {
     var onPlayEpisode: ((Item) -> Void)?
     /// An episode's binge badge, matched by number from the show's plan.
     var episodeBadge: ((Item) -> BingeBadge?)? = nil
+    #if os(tvOS)
+    @Environment(\.marqueeTV) private var marqueeTV
+    #endif
 
     var body: some View {
         if !items.isEmpty || destination != nil {
@@ -782,7 +785,7 @@ struct MediaRow: View {
                 HStack(alignment: .firstTextBaseline) {
                     Text(title)
                         #if os(tvOS)
-                        .font(.system(size: 30, weight: .semibold))
+                        .font(.system(size: marqueeTV ? MarqueeTVMetrics.section : 30, weight: .semibold))
                         #else
                         .font(.headline.weight(.semibold))
                         #endif

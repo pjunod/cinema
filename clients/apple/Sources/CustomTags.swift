@@ -200,7 +200,7 @@ struct ItemTagsSection: View {
             .buttonStyle(TVReadableButtonStyle(prominent: false, compact: true))
             #else
             .buttonStyle(.bordered)
-            .tint(Palette.accent)
+            .tint(Palette.tint)
             #endif
             .accessibilityIdentifier("item-tags-button")
         }

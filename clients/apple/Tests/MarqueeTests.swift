@@ -42,6 +42,109 @@ final class MarqueeTests: XCTestCase {
         XCTAssertEqual(back.theme, .noirr)
     }
 
+    /// Marquee's Home has no hero, so the title a hero would hold stays on the
+    /// shelf. It was dropped, and the latest thing watched was nowhere on Home.
+    func testMarqueeHomeKeepsTheLatestTitleInContinueWatching() {
+        let items = [1, 2, 3].map { Item(id: $0, kind: "movie", title: "Film \($0)") }
+        XCTAssertEqual(HomeLayoutPolicy.continueWatchingShelfItems(items, layout: .marquee).map(\.id), [1, 2, 3])
+        let besideAHero = HomeLayoutPolicy.usesFeaturedHero ? [2, 3] : [1, 2, 3]
+        XCTAssertEqual(HomeLayoutPolicy.continueWatchingShelfItems(items, layout: .standard).map(\.id), besideAHero)
+        XCTAssertEqual(HomeLayoutPolicy.continueWatchingShelfItems(items, layout: .meridian).map(\.id), besideAHero)
+    }
+
+    #if os(tvOS)
+    /// Finding: a focused settings row's help and value were pale grey on white.
+    func testAFocusedSettingsRowUsesDarkInkUnderMarqueeOnly() {
+        let quiet = Color.gray
+        XCTAssertEqual(TVSettingsSecondaryText.color(quiet, focused: true, marquee: true), MarqueeTVFocus.ink)
+        XCTAssertEqual(TVSettingsSecondaryText.color(quiet, focused: false, marquee: true), quiet)
+        XCTAssertEqual(TVSettingsSecondaryText.color(quiet, focused: true, marquee: false), quiet)
+    }
+    #endif
+
+    /// A control compares its old tint with the new one. A tint that followed
+    /// the stored theme made the two equal, and the old accent stayed on screen.
+    func testATintTakenBeforeAThemeChangeKeepsItsOwnTheme() {
+        let dark = UITraitCollection(userInterfaceStyle: .dark)
+        func resolved(_ color: Color) -> UIColor { UIColor(color).resolvedColor(with: dark) }
+        let before = withTheme(.noirr) { Palette.tint }
+        let noirr = withTheme(.noirr) { resolved(before) }
+        withTheme(.marquee) {
+            XCTAssertEqual(resolved(before), noirr, "The old tint must still read as the old theme")
+            XCTAssertNotEqual(resolved(Palette.tint), resolved(before), "The new tint must differ from the old one")
+            XCTAssertEqual(resolved(Palette.tint), resolved(Palette.accent), "A tint is the accent")
+        }
+    }
+
+    /// Home's cards are not evaluated again for a new theme, so the colours they
+    /// already hold must follow it.
+    func testAColourAlreadyOnScreenFollowsANewTheme() {
+        let dark = UITraitCollection(userInterfaceStyle: .dark)
+        func resolved(_ color: Color) -> UIColor { UIColor(color).resolvedColor(with: dark) }
+        let held = withTheme(.noirr) { (Palette.accent, Palette.muted) }
+        withTheme(.marquee) {
+            XCTAssertEqual(resolved(held.0), resolved(Palette.accent))
+            XCTAssertEqual(resolved(held.1), resolved(Palette.muted))
+        }
+    }
+
+    private final class ShownTheme: ObservableObject { @Published var theme = ViewerTheme.classic }
+
+    /// Without inputs, like a progress bar: nothing but its
+    /// colour can cause it to be drawn again.
+    private struct HeldBar: View {
+        var body: some View { Rectangle().fill(Palette.accent).ignoresSafeArea() }
+    }
+
+    private struct ThemedRoot: View {
+        @ObservedObject var shown: ShownTheme
+        var body: some View { HeldBar().environment(\.viewerTheme, shown.theme) }
+    }
+
+    private func barAfterThemeChange() throws -> (before: [UInt8], after: [UInt8]) {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 200, height: 200)
+        window.windowLevel = .alert + 1
+        let shown = ShownTheme()
+        let controller = UIHostingController(rootView: ThemedRoot(shown: shown))
+        controller.overrideUserInterfaceStyle = .dark
+        window.rootViewController = controller
+        defer { window.isHidden = true }
+        func centre() throws -> [UInt8] {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+            let image = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in
+                window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+            }
+            let source = try XCTUnwrap(image.cgImage)
+            var pixel = [UInt8](repeating: 0, count: 4)
+            try pixel.withUnsafeMutableBytes { bytes in
+                let context = try XCTUnwrap(CGContext(data: bytes.baseAddress, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                    space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+                context.draw(source, in: CGRect(x: -source.width / 2, y: -source.height / 2, width: source.width, height: source.height))
+            }
+            return pixel
+        }
+        let before = try withTheme(.classic) {
+            window.makeKeyAndVisible()
+            return try centre()
+        }
+        let after = try withTheme(.terminal) {
+            shown.theme = .terminal
+            return try centre()
+        }
+        return (before, after)
+    }
+
+    /// Finding: after a theme change, Home's progress bars and the Search glass
+    /// kept the old colours until something else redrew them.
+    func testAShapeAlreadyDrawnIsDrawnAgainForANewTheme() throws {
+        let bar = try barAfterThemeChange()
+        XCTAssertGreaterThan(bar.before[2], 200, "Classic's accent is blue")
+        XCTAssertGreaterThan(bar.after[1], 200, "Terminal's accent is green")
+        XCTAssertLessThan(bar.after[2], 150, "The bar kept Classic's blue")
+    }
+
     func testUnknownStoredIdsFallBack() throws {
         let (store, defaults, name) = try makeStore()
         defer { defaults.removePersistentDomain(forName: name) }
@@ -240,7 +343,8 @@ final class MarqueeTests: XCTestCase {
         return Color(red: mix(16), green: mix(8), blue: mix(0))
     }
 
-    private func withTheme(_ theme: ViewerTheme, _ body: () -> Void) {
+    @discardableResult
+    private func withTheme<T>(_ theme: ViewerTheme, _ body: () throws -> T) rethrows -> T {
         let key = "plurx.theme"
         let previous = UserDefaults.standard.string(forKey: key)
         UserDefaults.standard.set(theme.rawValue, forKey: key)
@@ -248,7 +352,7 @@ final class MarqueeTests: XCTestCase {
             if let previous { UserDefaults.standard.set(previous, forKey: key) }
             else { UserDefaults.standard.removeObject(forKey: key) }
         }
-        body()
+        return try body()
     }
 
     /// The palette passing on its own is not enough: shared screens also fade

@@ -90,7 +90,8 @@ struct PlurxApp: App {
                 .onAppear { ScreenCapture.shared.start() }
                 .preferredColorScheme(model.appearance.preferredColorScheme)
                 .fontDesign(model.theme.fontDesign)
-                .tint(Palette.accent)
+                .environment(\.viewerTheme, model.theme)
+                .tint(Palette.tint)
         }
     }
 }

@@ -285,6 +285,7 @@ internal fun DetailContent(
             lists = annotations != null && (item.kind == "movie" || item.kind == "show"),
             binge = bingeKeys,
             bingeIsStrip = binge?.context?.kind != "episode",
+            back = !(marquee && formFactor == FormFactor.Television),
         ),
         choices = buildList {
             if (item.isPlayableVideo && detail.files.size > 1 && best != null) add("choice:Version")
@@ -618,7 +619,8 @@ internal fun DetailContent(
  * binge strip above the actions; Marquee (flat or split at a hinge) and the
  * half-folded page draw it below them, with the header's extras, so callers
  * pass [marquee] true for either. An episode page's binge key is Skip, the
- * last action.
+ * last action. Marquee draws no Back control on a television, where the
+ * remote's own Back does it, so callers pass [back] false there.
  */
 internal fun detailActionKeys(
     marquee: Boolean,
@@ -627,8 +629,9 @@ internal fun detailActionKeys(
     lists: Boolean,
     binge: List<String>,
     bingeIsStrip: Boolean,
+    back: Boolean = true,
 ): List<String> = buildList {
-    add("detail:back")
+    if (back) add("detail:back")
     if (bingeIsStrip && !marquee) addAll(binge)
     if (play) add("detail:play")
     if (startOver) add("detail:start-over")

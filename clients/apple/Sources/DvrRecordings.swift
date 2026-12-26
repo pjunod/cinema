@@ -716,7 +716,7 @@ struct DvrRecordingsPanel: View {
             }
             .pickerStyle(.menu)
             .frame(minHeight: 44)
-            .tint(Palette.accent)
+            .tint(Palette.tint)
             .accessibilityLabel("Recording view")
             #endif
             if let summary { Text(summary).font(LiveTvType.tertiary).foregroundStyle(Palette.muted) }

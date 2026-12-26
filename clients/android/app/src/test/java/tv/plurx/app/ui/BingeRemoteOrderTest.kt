@@ -79,6 +79,13 @@ class BingeRemoteOrderTest {
         )
     }
 
+    @Test fun aPageThatDrawsNoBackControlOffersTheRemoteNoBackStop() {
+        assertEquals(
+            listOf("detail:play", "detail:watchlist", "detail:favorite"),
+            detailActionKeys(marquee = true, play = true, startOver = false, lists = true, binge = emptyList(), bingeIsStrip = true, back = false),
+        )
+    }
+
     @Test fun anEpisodePageOffersSkipNotTheStrip() {
         val member = fixture("show-member-active")
         val episode = BingeShowState(BingePageContext(100, "Severance", "episode", 1111, 1, 9), member)
