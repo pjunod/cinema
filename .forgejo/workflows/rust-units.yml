@@ -20,7 +20,8 @@ name: Rust units
 #             Every required case still needs a positive same-key pass.
 # gate     -> the one result the caller reads.
 #
-# scope=workspace makes every unit crate due, whole, and the run then publishes
+# scope=workspace makes every unit crate due, whole, and the run then publishes,
+# unless a test failed,
 # rust-units-workspace-<run>: every unit crate's proof at the head, which
 # `rust_units verify-workspace` checks (docs/ci/RUST-UNIT-FANOUT.md §4b).
 # adopt=false adopts no earlier pass: every due test runs in this run.
