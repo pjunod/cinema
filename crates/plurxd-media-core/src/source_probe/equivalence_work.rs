@@ -233,6 +233,9 @@ pub(super) async fn start(
         .await;
         return Ok(None);
     }
+    let known = AudioEquivalenceRecord::revision_two_pairs(
+        state.store.get_file_probe_json(file.id).await?.as_deref(),
+    );
     let Some((job, deadline)) = claim_with_resolution(
         state.store.as_ref(),
         &job,
@@ -271,6 +274,7 @@ pub(super) async fn start(
             file,
             source,
             ffmpeg,
+            known,
         },
         Arc::new(admission),
         cancel.clone(),
@@ -330,6 +334,20 @@ struct Measure {
     file: MediaFile,
     source: SourceFence,
     ffmpeg: std::path::PathBuf,
+    /// Verdicts of an earlier revision that still hold.
+    known: Vec<PairVerdict>,
+}
+
+impl Measure {
+    fn known(&self, a: &TrackIdentity, b: &TrackIdentity) -> Option<&PairVerdict> {
+        self.known.iter().find(|pair| (&pair.a, &pair.b) == (a, b))
+    }
+
+    fn decoder(&self) -> String {
+        crate::ffmpeg::engine_path_version(&self.ffmpeg)
+            .map(|version| format!("ffmpeg {version}"))
+            .unwrap_or_else(|_| "ffmpeg".into())
+    }
 }
 
 async fn run(
@@ -377,10 +395,14 @@ async fn run(
             })
         }
         Err(error) if job.failed_attempts + 1 >= job.attempt_limit => {
-            Ok(AudioEquivalenceRecord::unreadable(format!(
-                "{} measurements did not finish; last: {error}",
-                job.failed_attempts + 1
-            )))
+            Ok(AudioEquivalenceRecord::given_up(
+                input.decoder(),
+                input.known.clone(),
+                format!(
+                    "{} measurements did not finish; last: {error}",
+                    job.failed_attempts + 1
+                ),
+            ))
         }
         Err(error) => {
             tracing::debug!(file_id=file.id,%error,"audio equivalence measurement deferred");
@@ -423,9 +445,7 @@ async fn measure(
     cancel: &CancellationToken,
 ) -> Result<AudioEquivalenceRecord, TitleScanError> {
     let file = &input.file;
-    let ffmpeg = crate::ffmpeg::engine_path_version(&input.ffmpeg)
-        .map(|version| format!("ffmpeg {version}"))
-        .unwrap_or_else(|_| "ffmpeg".into());
+    let ffmpeg = input.decoder();
     let identity = |index: i64| {
         file.audio_streams
             .iter()
@@ -451,8 +471,14 @@ async fn measure(
     // Each pair is decoded on its own, so a track the decoder cannot take
     // (no centre after all, a damaged stream) costs only its own pairs.
     let mut verdicts: Vec<PairVerdict> = Vec::with_capacity(pairs.len());
-    let mut refused = Vec::new();
+    let (mut refused, mut read) = (Vec::new(), 0);
     for (a, b) in pairs {
+        let known = input.known(&a, &b);
+        if let Some(settled) = known.filter(|pair| !pair.near_miss()) {
+            verdicts.push(settled.clone());
+            continue;
+        }
+        read += 1;
         let mut windows: Vec<WindowMeasure> = Vec::with_capacity(starts.len());
         for start in &starts {
             if cancel.is_cancelled() {
@@ -472,13 +498,16 @@ async fn measure(
                 Err(error) => return Err(error),
             }
         }
-        // A pair the decoder refused is recorded with no windows:
-        // inconclusive, never equivalent.
-        verdicts.push(equivalence::judge(a, b, &windows));
+        // A pair the decoder refused keeps its earlier verdict, or is
+        // recorded with no windows: inconclusive, never equivalent.
+        verdicts.push(match known.filter(|_| windows.is_empty()) {
+            Some(known) => known.clone(),
+            None => equivalence::judge(a, b, &windows),
+        });
     }
-    if !refused.is_empty() && refused.len() == verdicts.len() {
-        // Every pair refused: retried like any failed read, and recorded as
-        // unreadable once the attempts are spent.
+    if !refused.is_empty() && refused.len() == read {
+        // Every pair read was refused: retried like any failed read, and recorded as
+        // unreadable, or as known before, once the attempts are spent.
         return Err(TitleScanError::Failed(refused.swap_remove(0)));
     }
     if !input.source.unchanged().await || input.source.reopen(file).await.is_err() {
