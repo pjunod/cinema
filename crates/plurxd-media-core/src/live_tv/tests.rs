@@ -34,6 +34,7 @@ fn source_probe_work_pairs_each_class_with_its_budget() {
         super::SourceProbeWork {
             class: crate::process_control::ChildClass::Realtime,
             budget: Duration::from_secs(2),
+            cache_admission: true,
         }
     );
     assert_eq!(
@@ -41,6 +42,7 @@ fn source_probe_work_pairs_each_class_with_its_budget() {
         super::SourceProbeWork {
             class: crate::process_control::ChildClass::Background,
             budget: super::READINESS_PROBE_TIME,
+            cache_admission: false,
         }
     );
 }
@@ -7856,13 +7858,22 @@ async fn a_persisted_guide_survives_a_restart_at_its_real_age() {
         GuideFreshness::Stale,
         "an hour-old copy is served, and says so"
     );
-    assert_eq!(served.age_seconds, age.as_secs(), "the real age, not zero");
+    // The age is measured on the wall clock, which the paused runtime does not
+    // hold still: it may pass a second between the rewrite and the adoption.
+    let oldest = (unix_seconds() - fetched_at).unsigned_abs();
+    assert!(
+        (age.as_secs()..=oldest).contains(&served.age_seconds),
+        "the real age, not zero: {} is outside {}..={oldest}",
+        served.age_seconds,
+        age.as_secs()
+    );
     assert_eq!(served.fetched_at, Some(fetched_at));
     assert_eq!(served.channels.len(), 2);
 
     // It expires at the stale window measured from the fetch, not from the
     // adoption: five more hours, not six.
-    tokio::time::advance(guide::GUIDE_STALE_TTL - age - Duration::from_secs(1)).await;
+    let adopted_age = Duration::from_secs(served.age_seconds);
+    tokio::time::advance(guide::GUIDE_STALE_TTL - adopted_age - Duration::from_secs(1)).await;
     assert_eq!(
         restarted.read(&config, whole_window()).await.freshness,
         GuideFreshness::Stale,
@@ -9089,4 +9100,87 @@ async fn a_lagging_view_does_not_close_a_held_transport() {
     );
     dvr.abort();
     let _ = dvr.await;
+}
+
+/// The shipped unit makes the system temporary directory read-only. The boot
+/// caption probe used it, so on every such install its task panicked and no
+/// Live TV session advertised closed captions. It now proves its graphs under
+/// the Live TV scratch root, whatever that path contains (macOS keeps the data
+/// directory under `Application Support`), and leaves nothing there.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_caption_probe_proves_its_graphs_without_a_system_temp_directory() {
+    plurx_core::testfixtures::require_ffmpeg();
+    let Some(root) = crate::without_system_temp(
+        "live_tv::tests::the_caption_probe_proves_its_graphs_without_a_system_temp_directory",
+    ) else {
+        return;
+    };
+    let data = root.join("Application Support, [it's] a:b");
+    let system = SystemInfo {
+        ffmpeg: plurx_core::testfixtures::ffmpeg(),
+        ffprobe: plurx_core::testfixtures::ffprobe(),
+        ..SystemInfo::default()
+    };
+    let manager = test_manager_with_system(&data, system);
+    // Field and frame deinterlacing at 720 and 1080 lines, and the 720p graph
+    // without a deinterlacer, in each of the two packagings.
+    let graphs = caption_probe::available_graphs(&manager.system);
+    assert_eq!(graphs.len(), 10, "{graphs:?}");
+    // One graph per fixture and packaging: where the probe writes does not
+    // depend on the other eight, and all ten are minutes on a busy runner.
+    let graphs: Vec<_> = graphs
+        .into_iter()
+        .filter(|graph| {
+            matches!(
+                (graph.packaging, graph.deinterlace, graph.output_height),
+                (
+                    LivePackaging::Mpegts,
+                    Some(LiveDeinterlaceOutput::Frame),
+                    720
+                ) | (LivePackaging::Fmp4, None, 720)
+            )
+        })
+        .collect();
+    assert_eq!(graphs.len(), 2, "{graphs:?}");
+    // At boot the playback cache may refuse every byte: it has no ceiling or
+    // inventory yet. The probe never retries, so it must not depend on one.
+    let store: Arc<dyn Store> =
+        Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
+    let budget = crate::playback_cache::authority_budget_fixture(store, vec![data.clone()]);
+    budget.configure_for_test(0);
+    assert!(
+        crate::playback_cache::reserve(&manager.scratch_root.join("probe"), 1)
+            .await
+            .is_err(),
+        "the fixture cache refuses the scratch root"
+    );
+    let proofs = manager
+        .probe_caption_graphs(graphs)
+        .await
+        .expect("caption graph probe");
+    assert_eq!(proofs.len(), 2, "{proofs:?}");
+    assert_eq!(
+        std::fs::read_dir(&manager.scratch_root)
+            .expect("live TV scratch root")
+            .count(),
+        0,
+        "the probe leaves no scratch behind"
+    );
+}
+
+/// Scratch the probe cannot create is an error its caller logs, not a panic.
+#[tokio::test]
+async fn the_caption_probe_reports_scratch_it_cannot_create() {
+    let root = crate::test_tempdir().expect("temp root");
+    let manager = test_manager(root.path());
+    std::fs::write(&manager.scratch_root, b"not a directory").expect("blocked scratch root");
+    let error = manager
+        .probe_caption_graphs(caption_probe::available_graphs(&manager.system))
+        .await
+        .expect_err("a file cannot hold probe scratch");
+    assert!(
+        error.starts_with("cannot create live-TV probe scratch: "),
+        "{error}"
+    );
 }

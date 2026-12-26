@@ -1777,7 +1777,9 @@ pub struct CandidateCatalogContext {
 
 impl CandidateCatalogContext {
     /// Recover the exact discovery scope without treating a transformed
-    /// transport or decoder-only snapshot as the original client claim.
+    /// transport or decoder-only snapshot as the original client claim. The
+    /// query keeps a muxed source copy its request offered: an issued split
+    /// or an encode then drops that authority from the request alone.
     pub fn validated_catalog_query(
         &self,
         request: &SessionRequest,
@@ -1810,7 +1812,8 @@ impl CandidateCatalogContext {
             && query.audio_offset_ms == request.audio_offset_ms
             && query.subtitle_burn == request.subtitle_burn
             && query.presentation == request.presentation
-            && query.audio_claim == request.audio_claim
+            && (query.audio_claim == request.audio_claim
+                || query.offered_muxed_copy_beyond(request))
             && serde_json::to_value(&query.caps).ok()? == serde_json::to_value(&self.caps).ok()?)
         .then_some(query)
     }
@@ -5244,9 +5247,11 @@ impl MediaSessionCoordinator {
     }
 
     /// Shared receiver bytes retain the existing authenticated streaming driver.
+    /// `incarnation` is the assignment that registers the connection.
     pub async fn receiver_forward_stream(
         &self,
         owner_node_id: &str,
+        incarnation: uuid::Uuid,
         body: Vec<u8>,
         deadline: tokio::time::Instant,
     ) -> Result<reqwest::Response, PeerTransportError> {
@@ -5255,6 +5260,7 @@ impl MediaSessionCoordinator {
         }
         let base = self.peer_base(owner_node_id, deadline).await?;
         self.transport
+            .for_custody(incarnation)
             .request_stream(
                 owner_node_id,
                 &base,
@@ -5268,9 +5274,11 @@ impl MediaSessionCoordinator {
     }
 
     /// Only the named receiver control/custody operations use signed replies.
+    /// `custody` names the assignment when the owner registers the connection.
     pub async fn receiver_forward_bounded(
         &self,
         owner_node_id: &str,
+        custody: Option<uuid::Uuid>,
         path: &'static str,
         body: Vec<u8>,
         deadline: tokio::time::Instant,
@@ -5286,7 +5294,7 @@ impl MediaSessionCoordinator {
             return Err(PeerTransportError::InvalidResponse);
         }
         let base = self.peer_base(owner_node_id, deadline).await?;
-        self.transport
+        self.transport_for(custody)
             .request(
                 owner_node_id,
                 &base,
@@ -5301,9 +5309,11 @@ impl MediaSessionCoordinator {
     }
 
     /// Source body relay: keep byte backpressure and accepted-writer custody.
+    /// `incarnation` is the assignment that registers the connection.
     pub async fn source_forward_stream(
         &self,
         owner_node_id: &str,
+        incarnation: uuid::Uuid,
         body: Vec<u8>,
         deadline: tokio::time::Instant,
     ) -> Result<reqwest::Response, PeerTransportError> {
@@ -5312,6 +5322,7 @@ impl MediaSessionCoordinator {
         }
         let base = self.peer_base(owner_node_id, deadline).await?;
         self.transport
+            .for_custody(incarnation)
             .request_stream(
                 owner_node_id,
                 &base,
@@ -5325,9 +5336,11 @@ impl MediaSessionCoordinator {
     }
 
     /// Bounded Source control and custody answers authenticate status/body too.
+    /// `custody` names the assignment when the owner registers the connection.
     pub async fn source_forward_bounded(
         &self,
         owner_node_id: &str,
+        custody: Option<uuid::Uuid>,
         path: &'static str,
         body: Vec<u8>,
         deadline: tokio::time::Instant,
@@ -5362,7 +5375,7 @@ impl MediaSessionCoordinator {
                 )
                 .await;
         }
-        self.transport
+        self.transport_for(custody)
             .request(
                 owner_node_id,
                 &base,
@@ -5374,6 +5387,13 @@ impl MediaSessionCoordinator {
                 auth,
             )
             .await
+    }
+
+    fn transport_for(&self, custody: Option<uuid::Uuid>) -> PeerTransport {
+        custody.map_or_else(
+            || self.transport.clone(),
+            |incarnation| self.transport.for_custody(incarnation),
+        )
     }
 
     pub async fn start_remote(

@@ -309,6 +309,8 @@ final class SharedArtworkImageState: ObservableObject {
 struct SharedArtworkImage: View {
     let subject: SharedArtworkSubject?
     var backdrop = false
+    /// A backdrop fits its frame unless the frame is a card that must be filled.
+    var fill = false
     @StateObject private var state = SharedArtworkImageState()
     private var identity: String {
         let descriptor = try? subject?.descriptor(backdrop: backdrop)
@@ -316,8 +318,8 @@ struct SharedArtworkImage: View {
     }
     var body: some View {
         Group {
-            if let image = state.image { Image(uiImage: image).resizable().aspectRatio(contentMode: backdrop ? .fit : .fill) }
-            else { Image(systemName: backdrop ? "photo" : "film").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity) }
+            if let image = state.image { Image(uiImage: image).resizable().aspectRatio(contentMode: backdrop && !fill ? .fit : .fill) }
+            else { Image(systemName: backdrop ? "photo" : "film").foregroundStyle(Palette.muted).frame(maxWidth: .infinity, maxHeight: .infinity) }
         }
         .clipped().accessibilityHidden(true)
         .task(id: identity) { await state.load(subject, backdrop: backdrop) }

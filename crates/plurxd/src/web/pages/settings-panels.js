@@ -64,7 +64,7 @@ let SETTINGS_SHOWN_TAB=null;
 // the live DOM node, so an unsaved edit, the Save it enabled, an open readiness
 // disclosure and focus all survive; the card's own Save replaces it from the
 // server's answer, and a fresh visit to the section draws it anew.
-const SETTINGS_KEPT_MOUNTS={integrations:["cinema-api-tokens"],subtitles:["subtitle-preferences","ai-subtitle-settings"],cluster:["cluster-settings","cluster-backup","cluster-log"],analysis:["subbackfillcard"]};
+const SETTINGS_KEPT_MOUNTS={integrations:["cinema-api-tokens"],subtitles:["subtitle-preferences","ai-subtitle-settings"],cluster:["cluster-settings","public-url-card","cluster-backup","cluster-log"],analysis:["subbackfillcard"]};
 let SETTINGS_PENDING_KEEP=null;
 function captureSettingsMounts(tab){
   const nodes=(SETTINGS_KEPT_MOUNTS[tab]||[]).map(id=>document.getElementById(id))

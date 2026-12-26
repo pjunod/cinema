@@ -385,7 +385,16 @@ class RustGateTests(unittest.TestCase):
         target = makefile.split("\nfast-rust-gate:", 1)[1].split("\n\n", 1)[0]
         self.assertEqual(target.count("clippy --workspace"), 1)
         self.assertIn("clippy --locked -p plurxd --all-targets -- -D warnings", target)
-        self.assertIn("clippy --workspace --locked --all-targets --features plurxd/cluster -- -D warnings", target)
+        # Nothing else on a PR compiles the tests behind this feature, so
+        # without it they stop building unnoticed. It includes cluster.
+        self.assertIn(
+            "clippy --workspace --locked --all-targets --features plurxd/cluster-integration-tests -- -D warnings",
+            target,
+        )
+        features = (ROOT / "crates/plurxd/Cargo.toml").read_text(encoding="utf-8")
+        enabled = features.split("\ncluster-integration-tests = [", 1)[1].split("]", 1)[0]
+        self.assertIn('"cluster"', enabled)
+        self.assertIn('"plurxd-media-core/cluster-integration-tests"', enabled)
         self.assertIn("standalone-graph-check", target)
         self.assertNotIn("cargo check", target)
         self.assertNotIn("effort-rust-check", target)

@@ -5033,9 +5033,10 @@ async function main() {
     assert.equal(h.origin({ vod: false, media_origin_ms: 1.5, start_seconds: 60 }), 60_000,
       "a non-integer origin is not an origin; the older field answers");
     assert.equal(h.origin(null), 0);
-    assert.equal(h.film(10_000, 900_000, false), 910_000, "film time is origin plus local time");
-    assert.equal(h.film(10_000, 900_000, true), 10_000, "a VOD session's local time IS film time");
-    assert.equal(h.film(Number.NaN, 900_000, false), 0);
+    assert.equal(h.film(10_000, 900_000), 910_000, "film time is origin plus local time");
+    assert.equal(h.film(10_083, -83), 10_000, "a retained film keeps its picture lead");
+    assert.equal(h.film(20, -83), 0, "the lead itself is not before the film");
+    assert.equal(h.film(Number.NaN, 900_000), 0);
     assert.equal(h.local(910_000, 900_000), 10_000, "and the inverse puts the successor there");
     assert.equal(h.local(10_000, 900_000), 0, "a successor never starts before its own zero");
   }
@@ -5221,7 +5222,7 @@ async function main() {
       destroy() { this.destroyed = true; } };
     const predecessorHealth = { id: "incumbent", server_ready_seconds: 9 };
     const p = h.set(preparedPlayer({ hls: incumbent, sessionId: "incumbent",
-      probeUrl: "/incumbent/probe", offset: 12, wantsPlayback: false,
+      probeUrl: "/incumbent/probe", offset: -0.083, wantsPlayback: false,
       health: predecessorHealth, healthObservedAt: 25, presentationAdvancedAt: 30 }));
     h.live.muted = true;
     h.live.volume = 0.4;
@@ -5243,7 +5244,7 @@ async function main() {
     assert.equal(p.hls, incumbent, "timeout restores the predecessor as authoritative");
     assert.equal(p.sessionId, "incumbent");
     assert.equal(p.probeUrl, "/incumbent/probe");
-    assert.equal(p.offset, 12);
+    assert.equal(p.offset, -0.083);
     assert.equal(p.health, predecessorHealth, "rollback restores predecessor server telemetry");
     assert.equal(p.healthObservedAt, 25, "rollback restores predecessor sample ownership");
     assert.equal(p.presentationAdvancedAt, 30, "rollback restores predecessor presentation age");

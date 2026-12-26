@@ -470,14 +470,15 @@ impl JobManager {
     }
 
     /// One bounded artwork-retry batch under a held `provider:artwork` lease.
-    /// `_guard` keeps [`JobManager::retrying_artwork`] set until it ends.
+    /// `guard` keeps [`JobManager::retrying_artwork`] set until it ends. Title
+    /// logos follow, once the lease and the run are both finished.
     pub(super) async fn run_artwork_retry(
         self: Arc<Self>,
         lease: ActiveJobLease,
-        _guard: ArtworkRetryGuard,
+        guard: ArtworkRetryGuard,
         run: JobRun,
     ) {
-        let _running = self.mark_running(MaintenanceJob::ArtworkRetry);
+        let running = self.mark_running(MaintenanceJob::ArtworkRetry);
         let lost = lease.loss_token();
         let publisher = lease.publisher(self.store.as_ref());
         self.stamp(keys::JOB_LAST_ARTWORK_RETRY, &publisher).await;
@@ -516,6 +517,8 @@ impl JobManager {
             .await;
         drop(publisher);
         let _ = lease.release().await;
+        drop((running, guard));
+        self.title_logo_pass().await;
     }
 
     /// Sweep this node's playback cache: crash leftovers first, then the

@@ -203,6 +203,7 @@ function vodPageHideHarness(){
       return new Promise(()=>{});
     }});
   h.context.window.addEventListener=(event,fn)=>events.set(event,fn);
+  h.context.document.getElementById("player").addEventListener=noop;
   for(const name of ["playbackTransportEvents","prunePlaybackPlayInvocations","cancelPlaybackPlayInvocation",
     "pausePlaybackInternally","rememberPlaybackTransportIntent",
     "resetPlaybackTransportEvents","resetMediaSource","destroyHlsInstance","teardownHls","retirePlaybackPredecessor"])

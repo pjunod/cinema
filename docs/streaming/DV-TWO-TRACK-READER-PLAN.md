@@ -88,7 +88,10 @@ Dolby Vision records are described in
   other Profile 7 copy.
 - **Seeks.** FFmpeg's MP4 demuxer moves the enhancement track to the keyframe
   before the one the picture starts at. The reader drops that lead-in and gives
-  every track the times it has without the enhancement track.
+  every track the times it has without the enhancement track. In other
+  containers a seek can land between two enhancement keyframes. The copy keeps
+  the packets before the next one (`-copyinkf`), because an RPU needs no
+  keyframe, and the reader drops any that come before the picture.
 - **FEL rendering** (`--enhancement-track`, `layer_join.h`). The helper reads
   both tracks through one demuxer and joins their access units by time before
   the split it has always used.
@@ -100,6 +103,8 @@ Limits:
   the first video track.
 - Starting part-way into a two-track film uses the ordinary converting copy.
   The immediate FEL start is only offered from the beginning.
+- A seek in a transport stream whose layers have keyframes at different times
+  can still lose the first picture's RPU, and the copy then ends.
 - Transport streams convert, but the helper's FFmpeg has no transport stream
   demuxer, so they get no FEL rendering.
 - Permanent disk conversion, generated HDR10+ and the FEL refit read both

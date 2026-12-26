@@ -83,6 +83,7 @@ and `--body` inputs keep their existing precedence; no fields are truncated.
 | `docs/status/STATUS.md`, as folded from the entries beside it, stays short and indexes what moved out | `test_status_page_shape` | retire the oldest `docs/status/` entries per [status/README.md](../status/README.md) |
 | No status page calls a merged PR open | `test_status_pr_claims` | update the quoted prose |
 | Doc `**Status:**` headers make possible claims | `test_doc_status_audit` | correct the header |
+| Every client carries the current diagnostic code list | `test_diagnostics_codes` | run `scripts/diagnostics-codes --embed` |
 | Every Node web test is in a lane | `test_web_test_inventory` | add the file to `make web-unit-check` |
 | Every `scripts/` Python file parses | `test_script_syntax` | fix the syntax error |
 | The cluster-facade census only tightens: no higher `CEILING` or pin, no new (file, class) pin, no wider `EXEMPT` (in a crate the base counted) or `NOT_CLUSTER`, no shorter name list, no daemon crate the base counted left uncounted; an unresolvable base fails under CI | `test_cluster_facade_ratchet` (HEAD against the merge base, and the merge with main's tip against the tip) | ask `state.cluster` instead ([CLUSTER-FACADE-BUILD.md](../cluster/CLUSTER-FACADE-BUILD.md)) |

@@ -186,6 +186,8 @@ struct BingeStatus: Decodable, Equatable {
     var waitingFor: [Int?]? = nil
     var requestedBy: BingeRequestedBy? = nil
     var approver: String? = nil
+    /// Why the owner declined, sent only to the person who asked.
+    var declinedReason: String? = nil
     var lookahead: Int? = nil
     var keepAfter: Int? = nil
     var pauseDays: Int? = nil
@@ -298,6 +300,8 @@ enum BingeCopy {
         "state.complete": "Finished · everyone has watched the last episode",
         "state.ended": "This binge has ended",
         "state.declined": "{approver} declined this binge",
+        "state.declined_unnamed": "This binge was declined",
+        "state.declined_reason": "Reason: {reason}",
         "waiting.space": "Waiting for space",
         "waiting.floor": "Waiting for space on the server",
         "waiting.approval": "Waiting for approval",
@@ -509,6 +513,9 @@ func bingeRole(_ status: BingeStatus?, _ viewer: BingeViewer) -> BingeRole {
     // A start the person withdrew, or a plan they are leaving, is pending:
     // nothing else may be offered until Curator has taken it back.
     if !(local.leaving ?? []).isEmpty || (local.starting ?? []).contains(where: { $0.leaving == true }) { return .leaving }
+    // Declined: the poller may not have cleared the membership or the accepted
+    // start yet. A start still on its way is a newer request.
+    if status.state == .declined, !(local.starting ?? []).contains(where: { $0.accepted != true }) { return .noPlan }
     if !(local.joined ?? []).isEmpty { return .member }
     if !(local.asked ?? []).isEmpty { return .asked }
     // A start that is not yet a membership: unanswered, or accepted by
@@ -568,7 +575,8 @@ func bingePersonName(_ id: Int?, people: [BingePerson]) -> String {
     id.flatMap { id in people.first { $0.id == id }?.username } ?? "Someone"
 }
 
-/// The plan's state line and waiting line for the strip and the Home rail.
+/// The plan's state line and waiting line for the strip and the Home rail. A
+/// declined plan waits for nothing; its second line is the owner's reason.
 func bingeStatusLine(_ status: BingeStatus?, people: [BingePerson] = []) -> (state: String?, waiting: String?) {
     guard let status, !status.isOff else { return (nil, nil) }
     let approver = status.approver ?? "the approver"
@@ -580,11 +588,14 @@ func bingeStatusLine(_ status: BingeStatus?, people: [BingePerson] = []) -> (sta
     case .dormant?: state = BingeCopy.text(status.open == true ? "state.open" : "state.dormant")
     case .complete?: state = BingeCopy.text("state.complete")
     case .ended?: state = BingeCopy.text("state.ended")
-    case .declined?: state = BingeCopy.text("state.declined", ["approver": approver])
+    case .declined?:
+        state = (status.approver ?? "").isEmpty ? BingeCopy.text("state.declined_unnamed") : BingeCopy.text("state.declined", ["approver": approver])
     default: state = nil
     }
     var waiting: String?
-    if status.waiting == .group {
+    if status.state == .declined {
+        if let reason = status.declinedReason, !reason.isEmpty { waiting = BingeCopy.text("state.declined_reason", ["reason": reason]) }
+    } else if status.waiting == .group {
         let who = bingeNameText(bingeNames(status, status.waitingFor ?? [], people: people))
         waiting = who.map { BingeCopy.text("waiting.group", ["names": $0]) } ?? BingeCopy.text("waiting.group_unknown")
     } else if let value = status.waiting, value != .unknown, BingeCopy.has("waiting.\(value.rawValue)") {
@@ -695,7 +706,46 @@ struct BingeUpNextFacts: Equatable {
     var itemId: Int? = nil
     var playable: Bool
     var offloaded = false
+    /// Only the plan knows it: there is no item to skip yet.
+    var missing = false
 }
+
+/// The episode that comes after `after` in the plan and is not in the library
+/// yet, so the Up next card can name it: the library learns of an episode only
+/// once its file is scanned. Nil when the library's own next is the answer.
+///
+/// `library` is the library's next episode, or nil at its end. When there is
+/// one, only an active member is told of an episode before it, and only of one
+/// the plan is getting now: anything else would hold up an episode that can
+/// play. One Curator already has on disk is never named, since a file holding
+/// two episodes is one item here, except `landing`: the missing episode the
+/// card already shows, whose file is on disk and about to be scanned. Episodes
+/// a member has watched or skipped (before their own next) are passed over.
+func bingeUpNextMissing(_ status: BingeStatus?, _ viewer: BingeViewer, after: BingeEpisodeRef?,
+                        library: BingeEpisodeRef?, landing: BingeEpisodeRef? = nil) -> BingeEpisodeRef? {
+    guard let status, !status.isOff, let after, after.season > 0 else { return nil }
+    if let library, library.season <= 0 { return nil }
+    let active = bingeCanSkip(status, viewer)
+    if library != nil, !active { return nil }
+    let mine = bingeRole(status, viewer) == .member ? status.ownMember(viewer) : nil
+    if active, let mine, mine.next == nil { return nil } // nothing left for them
+    let own = mine?.next
+    func before(_ a: BingeEpisodeRef, _ b: BingeEpisodeRef) -> Bool { (a.season, a.episode) < (b.season, b.episode) }
+    return (status.episodes ?? [])
+        .filter { entry in
+            let ref = BingeEpisodeRef(season: entry.season, episode: entry.episode)
+            guard entry.season > 0, before(after, ref) else { return false }
+            if let own, before(ref, own) { return false }
+            if let library, !before(ref, library) { return false }
+            if bingeOnDisk(entry) { return ref == landing }
+            return library == nil || [.downloading, .searching, .waitingSpace].contains(entry.state)
+        }
+        .map { BingeEpisodeRef(season: $0.season, episode: $0.episode) }
+        .min(by: before)
+}
+
+/// Whether Curator has the episode's file.
+func bingeOnDisk(_ entry: BingeEpisodeEntry?) -> Bool { entry?.state == .ready || entry?.state == .kept }
 
 struct BingeUpNextView: Equatable {
     enum State: String { case ready, almost, unavailable, group }
@@ -713,7 +763,7 @@ struct BingeUpNextView: Equatable {
 /// says, and with no read the card is drawn from the library alone.
 func bingeUpNextState(_ status: BingeStatus?, _ next: BingeUpNextFacts, _ viewer: BingeViewer, people: [BingePerson] = []) -> BingeUpNextView {
     let usable = status.flatMap { $0.isOff ? nil : $0 }
-    let canSkip = usable != nil && next.season > 0 && bingeCanSkip(usable, viewer)
+    let canSkip = usable != nil && next.season > 0 && !next.missing && bingeCanSkip(usable, viewer)
     if next.playable {
         return BingeUpNextView(state: .ready, line: BingeCopy.text("upnext.kicker"), reason: nil, pct: nil, canSkip: false)
     }

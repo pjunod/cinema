@@ -120,6 +120,7 @@ import tv.plurx.app.ui.theme.Bg
 import tv.plurx.app.ui.theme.Muted
 import tv.plurx.app.ui.theme.OnBg
 import tv.plurx.app.ui.theme.Outline
+import tv.plurx.app.ui.theme.Palette
 import tv.plurx.app.ui.theme.SurfaceHi
 import tv.plurx.app.data.offline.OfflineBooks
 import tv.plurx.app.data.offline.OfflineDownloads
@@ -390,7 +391,7 @@ internal fun DetailContent(
                     Row(horizontalArrangement = Arrangement.spacedBy(18.dp), verticalAlignment = Alignment.Top) {
                         NetworkImage(imageUrl(item.poster ?: item.backdrop), Modifier.width(if (formFactor == FormFactor.Television) 160.dp else 82.dp).aspectRatio(2f / 3f).clip(MaterialTheme.shapes.medium))
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text(item.title, style = MaterialTheme.typography.headlineMedium)
+                            DetailTitle(item, titleLogoSize(formFactor)) { Text(item.title, style = MaterialTheme.typography.headlineMedium) }
                             Text(metaLine(item, best?.duration_ms ?: durationMs), color = Muted, style = MaterialTheme.typography.bodySmall)
                             best?.let { file ->
                                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1527,7 +1528,7 @@ private fun EpisodeRow(item: Item, side: androidx.compose.ui.unit.Dp, starting: 
         Box(Modifier.width(if (compact) 96.dp else 142.dp).aspectRatio(16f / 9f).clip(MaterialTheme.shapes.medium).background(SurfaceHi)) {
             NetworkImage(imageUrl(item.backdrop ?: item.poster), Modifier.fillMaxSize())
             if (item.watch?.watched == true && !compact) {
-                Text("✓", color = Color.White, modifier = Modifier.align(Alignment.TopEnd).padding(6.dp).background(Accent).padding(4.dp))
+                Text("✓", color = Palette.accentBadgeInk, modifier = Modifier.align(Alignment.TopEnd).padding(6.dp).background(Palette.accentFill).padding(4.dp))
             }
             progress?.let { fraction ->
                 // Thin and at the foot of the still, as on Continue Watching.

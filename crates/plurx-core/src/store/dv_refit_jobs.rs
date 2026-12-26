@@ -550,7 +550,7 @@ pub(super) async fn demands<T: QueueSql>(
     };
     let quick_job = format!(
         "FROM background_jobs j
-  WHERE j.kind='dv_refit' AND j.state='queued' AND json_extract(j.payload_json,'$.file_id')=f.id
+  WHERE j.kind='dv_refit' AND j.state='queued' AND json_extract(j.payload_json,'$.file_id')=+f.id
   AND json_extract(j.payload_json,'$.fit_version')='{}'",
         crate::transcode::dv_refit_quick::QUICK_FIT_VERSION
     );
@@ -570,7 +570,7 @@ SELECT json_object('file_id',f.id,'recent_at',ranked.recent_at,'source_size',f.s
  'terminal',json((SELECT json_group_array(json_object('identity',o.identity,'video_index',o.video_index))
   FROM background_dv_refit_outcomes o WHERE {outcome})),
  'queued',json((SELECT json_object('job_id',j.id,'identity',j.dedupe_key) FROM background_jobs j
-  WHERE j.kind='dv_refit' AND j.state='queued' AND json_extract(j.payload_json,'$.file_id')=f.id
+  WHERE j.kind='dv_refit' AND j.state='queued' AND json_extract(j.payload_json,'$.file_id')=+f.id
   ORDER BY json_extract(j.payload_json,'$.fit_version')=json_extract($1,'$.fit') DESC,j.created_at_ms,j.id LIMIT 1)),
  'queued_quick',json((SELECT json_object('job_id',j.id,'identity',j.dedupe_key,'target_node_id',j.target_node_id) {quick_job}
   ORDER BY j.created_at_ms,j.id LIMIT 1)),
@@ -585,7 +585,7 @@ WHERE {position} AND {fel}
  AND (NOT {outranked} OR EXISTS(SELECT 1 {quick_job}))
  AND NOT EXISTS(SELECT 1 FROM background_dv_refit_outcomes o WHERE {outcome} AND o.probe_revision=d.revision)
  AND NOT EXISTS(SELECT 1 FROM background_jobs j WHERE j.kind='dv_refit' AND j.state IN ('running','cancelling')
-  AND json_extract(j.payload_json,'$.file_id')=f.id)
+  AND json_extract(j.payload_json,'$.file_id')=+f.id)
 ORDER BY {order} LIMIT json_extract($1,'$.limit')
 "#,
         title = same("t"),

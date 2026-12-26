@@ -1,6 +1,10 @@
 //! Long-form source audio proof. Only a completed job can authorize a cache read.
 //! The worker owns all original reads. The request owns only its verified hashes.
-use super::{soundtrack_receipt, truehd_artifact::root};
+use super::{
+    packet_peers::{self, witness},
+    soundtrack_receipt,
+    truehd_artifact::root,
+};
 use crate::{
     background_jobs::JobFence, playback_cache, source_input::SourceInput,
     transcode::TranscodeManager,
@@ -72,13 +76,6 @@ fn key(file: &MediaFile, version: &str, contract: &str) -> io::Result<String> {
         contract,
     ))?)))
 }
-fn witness(key: &str, bytes: &[u8]) -> String {
-    let mut hash = Sha256::new();
-    hash.update(key.as_bytes());
-    hash.update(bytes);
-    hex::encode(hash.finalize())
-}
-
 fn unpack(bytes: &[u8]) -> Option<SourceAudioPacketEvidence> {
     let (clock, body) = bytes.split_at_checked(4)?;
     if body.is_empty() || !body.len().is_multiple_of(36) || bytes.len() > LIMIT as usize {
@@ -99,6 +96,16 @@ fn unpack(bytes: &[u8]) -> Option<SourceAudioPacketEvidence> {
     })
 }
 async fn read(runtime: &Path, key: &str, result: &str) -> io::Result<SourceAudioPacketEvidence> {
+    read_verified(runtime, key, result, |_, bytes| unpack(&bytes)).await
+}
+/// A completed proof's bytes in this node's cache, once they match their
+/// witness, as `take` wants them.
+async fn read_verified<T: Send + 'static>(
+    runtime: &Path,
+    key: &str,
+    result: &str,
+    take: fn(String, Vec<u8>) -> Option<T>,
+) -> io::Result<T> {
     let digest = result
         .strip_prefix(&format!("pkt1:{key}:"))
         .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -115,10 +122,16 @@ async fn read(runtime: &Path, key: &str, result: &str) -> io::Result<SourceAudio
         if witness(&key, &bytes) != digest {
             return Err(invalid());
         }
-        unpack(&bytes).ok_or_else(invalid)
+        take(digest, bytes).ok_or_else(invalid)
     })
     .await
     .map_err(io::Error::other)?
+}
+/// The proof this node can hand another member for `demand`.
+pub(super) async fn stored(runtime: &Path, demand: &str) -> Option<(String, Vec<u8>)> {
+    let result = soundtrack_receipt::read(runtime, demand).await?;
+    let pair = |digest, bytes| Some((digest, bytes));
+    read_verified(runtime, demand, &result, pair).await.ok()
 }
 
 /// Censuses this process proved while starting a playback. A start that
@@ -277,6 +290,20 @@ where
             Some(Status::Pending) | None => {}
         }
     }
+    // Asked before the probe, not beside it: a probe that has started is never
+    // abandoned for a peer's answer. A miss costs one round trip, a silent
+    // peer at most this share of the window.
+    let share = (window / 4).min(Duration::from_secs(2));
+    let asked = peer_proof(
+        manager,
+        file,
+        version,
+        &request,
+        advisory_share(deadline, share),
+    );
+    if let Some(found) = asked.await {
+        return Some(found);
+    }
     let submit = || async {
         // A finished probe never waits longer than this for the durable write.
         let limit = deadline.min(tokio::time::Instant::now() + Duration::from_secs(3));
@@ -323,6 +350,25 @@ where
         Err(_) => None,
     }
 }
+/// A proof another member already made of the same file.
+async fn peer_proof(
+    manager: &TranscodeManager,
+    file: &MediaFile,
+    version: &str,
+    request: &Contract,
+    deadline: tokio::time::Instant,
+) -> Option<SourceAudioPacketEvidence> {
+    // Without the scanner's identity the key could not match a finished one.
+    if request.scanner.is_empty() {
+        return None;
+    }
+    let (calls, directory) = manager.cluster_peers()?;
+    let (_, node) = manager.cache_location()?;
+    let demand = key(file, version, &serde_json::to_string(request).ok()?).ok()?;
+    let limit = LIMIT as usize;
+    packet_peers::fetch(calls, directory, node, &demand, limit, deadline, unpack).await
+}
+
 /// How long a failed preparation stays settled before a playback may queue
 /// it again. A source that cannot be read inside the worker's wall limit
 /// would fail the same way, so it waits a day rather than rereading the

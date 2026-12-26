@@ -67,8 +67,9 @@ const LIVE_ENGINES_TTL: std::time::Duration = std::time::Duration::from_secs(90)
 /// The engines live workers ran at the last inventory read, or `None` when
 /// there has been none recently. Feeds the enqueue caps
 /// (`enqueue_analysis_request_with`, `enqueue_or_promote_subtitle_source_with`),
-/// which treat `None` as "count every active row". Carries no membership:
-/// the caps' stranded rule needs only the digests.
+/// which treat `None` as "count every active row", and the rule for which
+/// failures can run again, which compares a request with what its own target
+/// reports. Carries no membership, so a node missing here is unknown, not gone.
 pub fn live_engines_snapshot() -> Option<std::sync::Arc<LiveAnalysisEngines>> {
     let guard = LIVE_ENGINES.read().ok()?;
     let (at, live) = guard.as_ref()?;
@@ -88,7 +89,8 @@ fn publish_live_engines(engines: &BTreeMap<String, String>) {
 /// Every live worker's fragment-index engine digest by node: this node's,
 /// when its engine is current, and each voter peer whose activity snapshot
 /// reported one inside the last 30 seconds. A node absent here retires
-/// nothing: an unreported or stale worker is not evidence of a new engine.
+/// nothing, neither its failures nor its queued requests: an unreported or
+/// stale worker is not evidence of a new engine.
 pub async fn engines_in(ctx: ReconcileContext<'_>) -> Result<BTreeMap<String, String>, ApiError> {
     let engines = read_engines(ctx).await?;
     publish_live_engines(&engines);

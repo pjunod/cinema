@@ -52,6 +52,13 @@ durable obligations for Source and B playback:
    holds that principal's pending reservation, including after physical close;
    it neither blocks unrelated principals nor admits a later ordinal until
    reconciled. No registry mutex is held across the network exchange.
+6. Keep the ingress's own connections to the owner apart. The owner registers
+   the internal connection of every forwarded operation except End and cleanup
+   Status, and retirement closes it with the others. An idle HTTP/1.1
+   connection closes without notice, so a request the ingress has just written
+   to it is lost. Each assignment's registered operations therefore use their
+   own connections (`PeerHttpClient::custody_lane`). All other peer calls use
+   the shared pool, which never holds a registered connection (2026-12-24).
 
 Status/control responses also need ownership if their accepted writes carry
 the session binding. The existing actor/retirement owners and change signals

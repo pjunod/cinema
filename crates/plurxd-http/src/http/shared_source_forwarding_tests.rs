@@ -57,6 +57,106 @@ impl Drop for FixtureServer {
         self.task.abort();
     }
 }
+/// What each accepted connection of the owner has carried from a peer.
+#[derive(Clone, Default)]
+struct OwnerConnections(Arc<std::sync::Mutex<Vec<OwnerConnection>>>);
+struct OwnerConnection {
+    key: std::sync::Weak<dyn Send + Sync>,
+    calls: std::collections::BTreeSet<PeerCall>,
+}
+/// `assignment`: the playback assignment this call registers its connection
+/// with, if any.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct PeerCall {
+    path: String,
+    assignment: Option<String>,
+}
+impl PeerCall {
+    fn read(path: &str, body: &[u8]) -> Self {
+        let relayed = [
+            super::forwarding::CONTROL_PATH,
+            super::forwarding::FORWARD_PATH,
+        ];
+        let assignment = relayed.contains(&path).then(|| {
+            let wire: Value = serde_json::from_slice(body).expect("forwarded envelope");
+            // Absent for an End and a cleanup Status, which register nothing.
+            wire["ingress"]["registration_sequence"].as_u64()?;
+            let incarnation = wire["authority"]["incarnation_id"].as_str();
+            Some(incarnation.expect("forwarded assignment").to_owned())
+        });
+        Self {
+            path: path.to_owned(),
+            assignment: assignment.flatten(),
+        }
+    }
+}
+impl OwnerConnections {
+    fn observe(&self, router: axum::Router) -> axum::Router {
+        let served = self.clone();
+        router.layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let served = served.clone();
+                async move {
+                    if !request.uri().path().starts_with("/internal/") {
+                        return next.run(request).await;
+                    }
+                    let (parts, body) = request.into_parts();
+                    let body = axum::body::to_bytes(body, 2 * 1024 * 1024)
+                        .await
+                        .expect("bounded peer request");
+                    let key = parts
+                        .extensions
+                        .get::<crate::SharingConnectionCancellation>()
+                        .expect("accepted connection")
+                        .ownership_key();
+                    served.record(key, PeerCall::read(parts.uri.path(), &body));
+                    next.run(axum::extract::Request::from_parts(parts, body.into()))
+                        .await
+                }
+            },
+        ))
+    }
+    fn record(&self, key: std::sync::Weak<dyn Send + Sync>, call: PeerCall) {
+        let mut connections = self.0.lock().expect("owner connections");
+        // A held Weak keeps its allocation, so a key is never reused.
+        if let Some(connection) = connections
+            .iter_mut()
+            .find(|connection| std::sync::Weak::ptr_eq(&connection.key, &key))
+        {
+            connection.calls.insert(call);
+        } else {
+            connections.push(OwnerConnection {
+                key,
+                calls: [call].into(),
+            });
+        }
+    }
+    /// The owner closes every connection registered with an assignment when
+    /// that assignment retires, and any other request sharing the connection
+    /// can be lost to that close. Returns the calls that registered one.
+    fn assert_registered_ones_are_separate(&self) -> std::collections::BTreeSet<PeerCall> {
+        let connections = self.0.lock().expect("owner connections");
+        let mut registering = std::collections::BTreeSet::new();
+        for connection in connections.iter() {
+            let assignments: std::collections::BTreeSet<_> = connection
+                .calls
+                .iter()
+                .map(|call| &call.assignment)
+                .collect();
+            if assignments.iter().all(|assignment| assignment.is_none()) {
+                continue;
+            }
+            assert_eq!(
+                assignments.len(),
+                1,
+                "a connection the owner closes also carried other calls: {:?}",
+                connection.calls
+            );
+            registering.extend(connection.calls.iter().cloned());
+        }
+        registering
+    }
+}
 struct ClientDriver(tokio::task::JoinHandle<Result<(), hyper::Error>>);
 impl Drop for ClientDriver {
     fn drop(&mut self) {
@@ -291,6 +391,22 @@ async fn a_forwarded_refusal_names_its_stage_only_through_a_capable_owner() {
     .await
     .expect("finite real-member forwarded refusal fixture");
 }
+async fn viewer_connection(
+    ingress: std::net::SocketAddr,
+) -> (
+    hyper::client::conn::http2::SendRequest<axum::body::Body>,
+    ClientDriver,
+) {
+    let socket = tokio::net::TcpStream::connect(ingress)
+        .await
+        .expect("actual outer H2 socket");
+    let (sender, driver) =
+        hyper::client::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+            .handshake::<_, axum::body::Body>(hyper_util::rt::TokioIo::new(socket))
+            .await
+            .expect("actual H2 handshake");
+    (sender, ClientDriver(tokio::spawn(driver)))
+}
 /// `fresh`: a new Start (its own request id), rather than the fixture's.
 async fn affirmed_forwarded_start(
     sender: &mut hyper::client::conn::http2::SendRequest<axum::body::Body>,
@@ -378,6 +494,8 @@ async fn actual_nonowner_forwarding(
     let worker_router = super::super::router((*worker.state).clone())
         .reset_fallback()
         .merge(super::super::sharing::peer_router((*worker.state).clone()));
+    let owner_connections = OwnerConnections::default();
+    let worker_router = owner_connections.observe(worker_router);
     let mut worker_server = FixtureServer::spawn(
         Arc::clone(
             worker
@@ -547,15 +665,7 @@ async fn actual_nonowner_forwarding(
                     .with_state(ingress.clone()),
             ),
     );
-    let socket = tokio::net::TcpStream::connect(ingress_address)
-        .await
-        .expect("actual outer H2 socket");
-    let (mut sender, driver) =
-        hyper::client::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
-            .handshake::<_, axum::body::Body>(hyper_util::rt::TokioIo::new(socket))
-            .await
-            .expect("actual H2 handshake");
-    let mut driver = ClientDriver(tokio::spawn(driver));
+    let (mut sender, mut driver) = viewer_connection(ingress_address).await;
     let path = format!(
         "http://{ingress_address}/sharing/v1/items/{}/files/{}/sessions",
         worker.reference.item_id.as_str(),
@@ -597,11 +707,22 @@ async fn actual_nonowner_forwarding(
             .await
             .expect("stale capability row");
         ingress_sees_owner_capability(&ingress, &owner, false).await;
+        // Settling the refused Start closes every connection registered with
+        // it, the viewer's own included. That is the custody contract, so the
+        // viewer sends its next Start on a new connection.
+        tokio::time::timeout(Duration::from_secs(30), &mut driver.0)
+            .await
+            .expect("the refused Start's viewer connection closes")
+            .expect("viewer connection task")
+            .expect("a graceful close");
+        let (mut sender, driver) = viewer_connection(ingress_address).await;
         // A new Start, refused the same way, so only the capability differs.
         let (again, unnamed) = affirmed_forwarded_start(&mut sender, &path, &worker, true).await;
         assert_eq!(again, status, "{unnamed}");
         assert_eq!(unnamed["code"], named["code"], "{unnamed}");
         assert!(unnamed.get("stage").is_none(), "{unnamed}");
+        let starts = owner_connections.assert_registered_ones_are_separate();
+        assert_eq!(starts.len(), 2, "both Starts registered: {starts:?}");
         drop(sender);
         drop(driver);
         ingress_server.finish().await;
@@ -1155,6 +1276,16 @@ async fn actual_nonowner_forwarding(
     assert_eq!(receipt["incarnation_id"], json!(incarnation));
     assert_eq!(receipt["reference"], json!(worker.reference));
     assert_eq!(receipt["settled"], json!(true));
+    let registering = owner_connections.assert_registered_ones_are_separate();
+    for path in [
+        super::forwarding::CONTROL_PATH,
+        super::forwarding::FORWARD_PATH,
+    ] {
+        assert!(
+            registering.iter().any(|call| call.path == path),
+            "{path} registered no connection: {registering:?}"
+        );
+    }
     ingress_server.finish().await;
     worker_server.finish().await;
     selected

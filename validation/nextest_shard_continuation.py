@@ -30,7 +30,7 @@ from validation import rust_units as units
 POLICY = 'workspace-nextest-shards-v1'
 COMPATIBILITY = 'linux-x64-nextest-0.9.151-isolated-two-8m-v1'
 NEXTEST_SHA256 = '1d4ce302b820c41f4b89c5fb9bce45f0f0c94882c1cf08fc360caf08be6e7df4'
-IMAGE_DIGEST = '6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d'
+IMAGE_DIGEST = '0bceeb18293884dc3dd0fb4a8b1516d8083f69bdde97f7ad779c81d2945b34bc'
 FFMPEG_VERSION = '8.1.3-Jellyfin'
 TEST_INPUTS = {
     'crates/plurxd-http/src/http/applied_route_inventory.rs',

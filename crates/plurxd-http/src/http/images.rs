@@ -16,7 +16,6 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures_util::{stream, StreamExt};
 use plurx_core::cluster::membership_types::ArtworkPeerAuth;
-use plurx_core::domain::Item;
 use plurx_core::error::StoreError;
 use plurx_core::store::ArtworkInventoryItem;
 #[cfg(test)]
@@ -1101,6 +1100,11 @@ fn derivative_command(
     if matches!(extension, "jpg" | "jpeg") {
         command.args(["-q:v", "3"]);
     }
+    if codec == "png" {
+        // Scaling a palette PNG in its own format drops the transparent entry
+        // and paints a see-through title logo onto a solid box.
+        command.args(["-pix_fmt", "rgba"]);
+    }
     command.args(["-f", "image2pipe", "-vcodec", codec, "pipe:1"]);
     crate::producer_spawn::configure_ffmpeg_runtime(&mut command, runtime_cache);
     command
@@ -1766,6 +1770,36 @@ async fn fetch_peer_artwork_checked(
     auth: &ArtworkPeerAuth,
     expected: Option<(&str, i64)>,
 ) -> Option<Vec<u8>> {
+    fetch_peer_artwork_answers(client, peers, filename, auth, expected)
+        .await
+        .bytes
+}
+
+/// How one peer answered a request for artwork.
+enum PeerAnswer {
+    Bytes(Vec<u8>),
+    /// It answered, and what it sent is not the artwork asked for.
+    Without,
+    /// No answer: the request or its body failed in transport.
+    Silent,
+}
+
+/// What a race over the peers found: the artwork, or the peers (by base URL)
+/// that gave no answer at all, including those the race deadline cut off. A
+/// peer that answered without the artwork is not among them.
+#[derive(Debug, Default)]
+struct PeerArtwork {
+    bytes: Option<Vec<u8>>,
+    silent: Vec<String>,
+}
+
+async fn fetch_peer_artwork_answers(
+    client: &reqwest::Client,
+    peers: &[String],
+    filename: &str,
+    auth: &ArtworkPeerAuth,
+    expected: Option<(&str, i64)>,
+) -> PeerArtwork {
     // Build an owned synchronous request list before constructing any future.
     // Returning an async block from a borrowed iterator adapter makes the
     // composed handler lifetime-specific even when the block clones its input.
@@ -1776,6 +1810,10 @@ async fn fetch_peer_artwork_checked(
             None => tracing::warn!(peer, "ignoring invalid artwork peer URL"),
         }
     }
+    let mut waiting = requests
+        .iter()
+        .map(|(peer, _)| peer.clone())
+        .collect::<Vec<_>>();
     let requests = requests.into_iter().map(|(peer, url)| {
         let client = client.clone();
         let auth = auth.clone();
@@ -1791,17 +1829,17 @@ async fn fetch_peer_artwork_checked(
                 .await
             {
                 Ok(response) if response.status().is_success() => response,
-                Ok(_) => return None,
+                Ok(_) => return (peer, PeerAnswer::Without),
                 Err(error) => {
                     tracing::debug!(peer, %error, "artwork peer request failed");
-                    return None;
+                    return (peer, PeerAnswer::Silent);
                 }
             };
             if response
                 .content_length()
                 .is_some_and(|length| length > MAX_ARTWORK_BYTES)
             {
-                return None;
+                return (peer, PeerAnswer::Without);
             }
             let is_image = response
                 .headers()
@@ -1809,27 +1847,27 @@ async fn fetch_peer_artwork_checked(
                 .and_then(|value| value.to_str().ok())
                 .is_some_and(|value| value.to_ascii_lowercase().starts_with("image/"));
             if !is_image {
-                return None;
+                return (peer, PeerAnswer::Without);
             }
 
             let mut body = response.bytes_stream();
             let mut bytes = Vec::new();
             let mut digest = Sha256::new();
-            let mut failed = false;
             while let Some(chunk) = body.next().await {
                 match chunk {
                     Ok(chunk) if bytes.len() as u64 + chunk.len() as u64 <= MAX_ARTWORK_BYTES => {
                         digest.update(&chunk);
                         bytes.extend_from_slice(&chunk);
                     }
-                    _ => {
-                        failed = true;
-                        break;
+                    Ok(_) => return (peer, PeerAnswer::Without),
+                    Err(error) => {
+                        tracing::debug!(peer, %error, "artwork peer body failed");
+                        return (peer, PeerAnswer::Silent);
                     }
                 }
             }
-            if failed || bytes.is_empty() {
-                return None;
+            if bytes.is_empty() {
+                return (peer, PeerAnswer::Without);
             }
             let digest: [u8; 32] = digest.finalize().into();
             let matches = match expected {
@@ -1838,21 +1876,40 @@ async fn fetch_peer_artwork_checked(
                 }
                 None => artwork_digest_matches_name(&filename, digest),
             };
-            matches.then_some(bytes)
+            let answer = if matches {
+                PeerAnswer::Bytes(bytes)
+            } else {
+                PeerAnswer::Without
+            };
+            (peer, answer)
         }
     });
-    tokio::time::timeout(PEER_RACE_DEADLINE, async {
-        let mut requests = stream::iter(requests).buffer_unordered(PEER_RACE_CONCURRENCY);
-        while let Some(bytes) = requests.next().await {
-            if bytes.is_some() {
-                return bytes;
+    let deadline = tokio::time::Instant::now() + PEER_RACE_DEADLINE;
+    let mut requests = stream::iter(requests).buffer_unordered(PEER_RACE_CONCURRENCY);
+    let mut found = PeerArtwork::default();
+    loop {
+        match tokio::time::timeout_at(deadline, requests.next()).await {
+            Ok(Some((_, PeerAnswer::Bytes(bytes)))) => {
+                return PeerArtwork {
+                    bytes: Some(bytes),
+                    silent: Vec::new(),
+                };
+            }
+            Ok(Some((peer, answer))) => {
+                waiting.retain(|other| *other != peer);
+                if matches!(answer, PeerAnswer::Silent) {
+                    found.silent.push(peer);
+                }
+            }
+            Ok(None) => break,
+            // The deadline cut the rest off before they answered.
+            Err(_) => {
+                found.silent.append(&mut waiting);
+                break;
             }
         }
-        None
-    })
-    .await
-    .ok()
-    .flatten()
+    }
+    found
 }
 
 fn peer_auth_from_headers(headers: &HeaderMap) -> Option<ArtworkPeerAuth> {
@@ -1897,37 +1954,31 @@ async fn install_artwork(
 struct ArtworkReference {
     item_id: i64,
     filename: String,
+    /// A title logo, which has its own way back when every copy is gone.
+    title_logo: bool,
 }
 
-trait ArtworkPaths {
-    fn into_artwork_paths(self) -> (i64, Option<String>, Option<String>);
-}
-
-impl ArtworkPaths for Item {
-    fn into_artwork_paths(self) -> (i64, Option<String>, Option<String>) {
-        (self.id, self.poster_path, self.backdrop_path)
-    }
-}
-
-impl ArtworkPaths for ArtworkInventoryItem {
-    fn into_artwork_paths(self) -> (i64, Option<String>, Option<String>) {
-        (self.id, self.poster_path, self.backdrop_path)
-    }
-}
-
-fn artwork_references<T: ArtworkPaths>(items: Vec<T>) -> Vec<ArtworkReference> {
-    let mut references = BTreeMap::<String, i64>::new();
+fn artwork_references(items: Vec<ArtworkInventoryItem>) -> Vec<ArtworkReference> {
+    let mut references = BTreeMap::<String, (i64, bool)>::new();
     for item in items {
-        let (item_id, poster_path, backdrop_path) = item.into_artwork_paths();
-        for filename in [poster_path, backdrop_path].into_iter().flatten() {
+        for (filename, title_logo) in [
+            (item.poster_path, false),
+            (item.backdrop_path, false),
+            (item.logo_path, true),
+        ] {
+            let Some(filename) = filename else { continue };
             if safe_artwork_name(&filename).is_ok() {
-                references.entry(filename).or_insert(item_id);
+                references.entry(filename).or_insert((item.id, title_logo));
             }
         }
     }
     references
         .into_iter()
-        .map(|(filename, item_id)| ArtworkReference { item_id, filename })
+        .map(|(filename, (item_id, title_logo))| ArtworkReference {
+            item_id,
+            filename,
+            title_logo,
+        })
         .collect()
 }
 
@@ -2023,7 +2074,7 @@ fn managed_artwork_filename(filename: &str) -> bool {
     if item_id <= 0 {
         return false;
     }
-    if matches!(kind, "poster" | "backdrop") {
+    if matches!(kind, "poster" | "backdrop" | "logo") {
         return true;
     }
     kind.strip_prefix("poster-").is_some_and(|digest| {
@@ -2127,7 +2178,8 @@ fn supported_artwork_extension(extension: &str) -> bool {
 
 fn managed_artwork_stem(stem: &str) -> Option<&str> {
     let (item_id, kind) = stem.split_once('-')?;
-    (item_id.parse::<i64>().ok()? > 0 && matches!(kind, "poster" | "backdrop")).then_some(kind)
+    (item_id.parse::<i64>().ok()? > 0 && matches!(kind, "poster" | "backdrop" | "logo"))
+        .then_some(kind)
 }
 
 /// Classify the two immutable artwork formats Plurx publishes. Keeping this
@@ -2616,6 +2668,27 @@ enum ArtworkReconciliation {
     Full,
 }
 
+/// Whether the artwork directory holds any file. An unmounted one is usually
+/// still there, only empty, and says nothing about what has been lost.
+async fn artwork_directory_in_use(state: &AppState) -> bool {
+    let Ok(mut entries) = tokio::fs::read_dir(&state.artwork_dir).await else {
+        return false;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        if entry.file_type().await.is_ok_and(|kind| kind.is_file()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Drop a logo whose file is gone, so the title logo pass asks for it again.
+async fn forget_lost_logo(state: &AppState, item_id: i64, filename: &str) {
+    if let Err(error) = state.store.forget_title_logo(item_id, filename).await {
+        tracing::warn!(item_id, %error, "cannot forget a lost title logo");
+    }
+}
+
 /// Reconcile every filename named by replicated item rows onto this node.
 /// Peer copies are preferred; source/provider repair is a bounded fallback for
 /// the case where the last node holding a file disappeared before convergence,
@@ -2628,7 +2701,8 @@ async fn materialize_once(
     orphan_walker: &mut ArtworkOrphanWalker,
 ) -> Result<MaterializeReport, StoreError> {
     let orphans_removed = sweep_content_orphans(state, orphan_walker).await;
-    if !state.cluster.role().is_clustered() {
+    let clustered = state.cluster.role().is_clustered();
+    if !clustered && !artwork_directory_in_use(state).await {
         return Ok(MaterializeReport {
             orphans_removed,
             ..Default::default()
@@ -2643,7 +2717,12 @@ async fn materialize_once(
     } else {
         *item_cursor = items.last().map_or(0, |item| item.id);
     }
-    let references = artwork_references(items);
+    let mut references = artwork_references(items);
+    if !clustered {
+        // No peer to copy from, and the artwork sweep repairs a lost poster or
+        // backdrop from the item row. A logo it can only ask for again.
+        references.retain(|reference| reference.title_logo);
+    }
     let mut report = MaterializeReport {
         references: references.len(),
         orphans_removed,
@@ -2674,6 +2753,20 @@ async fn materialize_once(
     report.missing = missing.len();
     let now = Instant::now();
     retain_recent_artwork_repairs(repair_after, now);
+    if !clustered {
+        for reference in missing {
+            // A file that is there but cannot be read just now is not lost.
+            let path = state.artwork_dir.join(&reference.filename);
+            let gone = tokio::fs::symlink_metadata(&path)
+                .await
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+            if !gone {
+                continue;
+            }
+            forget_lost_logo(state, reference.item_id, &reference.filename).await;
+        }
+        return Ok(report);
+    }
     if missing.is_empty() {
         return Ok(report);
     }
@@ -2714,12 +2807,16 @@ async fn materialize_once(
     let mut unresolved_by_item = BTreeMap::<i64, Vec<String>>::new();
     let mut deferred_items = BTreeSet::new();
     let mut observed_items = BTreeSet::new();
+    let mut unresolved_logos = BTreeSet::new();
     while let Some((reference, outcome)) = pulls.next().await {
         observed_items.insert(reference.item_id);
         match outcome {
             ArtworkPullOutcome::Copied => report.copied += 1,
             ArtworkPullOutcome::Missing => {
                 report.unresolved += 1;
+                if reference.title_logo {
+                    unresolved_logos.insert(reference.filename.clone());
+                }
                 unresolved_by_item
                     .entry(reference.item_id)
                     .or_default()
@@ -2752,6 +2849,19 @@ async fn materialize_once(
     }
 
     for (item_id, filenames) in repair_items.into_iter().take(SOURCE_REPAIRS_PER_PASS) {
+        // A logo no node holds is forgotten, and the title logo pass asks TMDB
+        // for it again like any title it has not asked about. Only the item's
+        // poster and backdrop need the source repair below.
+        let (logos, filenames): (Vec<_>, Vec<_>) = filenames
+            .into_iter()
+            .partition(|filename| unresolved_logos.contains(filename));
+        for filename in logos {
+            forget_lost_logo(state, item_id, &filename).await;
+        }
+        if filenames.is_empty() {
+            repair_after.remove(&item_id);
+            continue;
+        }
         let local_deadline = tokio::time::Instant::now() + SOURCE_REPAIR_LEASE;
         match tokio::time::timeout_at(
             local_deadline,

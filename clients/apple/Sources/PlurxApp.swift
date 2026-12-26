@@ -112,10 +112,15 @@ struct RootView: View {
     @EnvironmentObject private var invitations: InvitationClientModel
     @AppStorage("plurx.cinemaRemote") private var remoteEnabled = false
     @Environment(\.scenePhase) private var scenePhase
+    #if os(tvOS)
+    @State private var homeIdentity = UUID()
+    #endif
     #if os(iOS)
     @State private var invitationRecoveryPresented = false
     @State private var pendingInvitationHandoff: InvitationTapHandoff?
     @State private var invitationForegroundPresented = false
+    @StateObject private var nearbySignIn = DeviceSignInNearbyController()
+    @AppStorage(DeviceSignInNearbyController.enabledKey) private var nearbySignInOffers = true
     @ObservedObject private var downloads = OfflineDownloadManager.shared
     @ObservedObject private var bookDownloads = OfflineBookManager.shared
     #endif
@@ -183,10 +188,10 @@ struct RootView: View {
                         .accessibilityIdentifier("acceptance-origin-mismatch")
                     }
                 } else {
-                    HomeView()
+                    home
                 }
                 #else
-                HomeView()
+                home
                 #endif
             }
         }
@@ -213,6 +218,15 @@ struct RootView: View {
                 DiagnosticReportModel.shared.suspend()
             } else { DiagnosticRecorder.shared.record("lifecycle", "state", ["state": .text("foreground")]) }
         }
+        #if os(tvOS)
+        .onOpenURL { model.openTopShelf($0) }
+        .task(id: TopShelfOpening(request: model.topShelfRequest, ready: model.phase == .ready)) {
+            await openTopShelfRequest()
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background { model.refreshTopShelf() }
+        }
+        #endif
         .diagnosticReportHost()
         .task(id: "\(model.phase)|\(model.diagnosticNamespace)|\(Session.shared.playbackAuthorization.generation)") {
             await DiagnosticReportModel.shared.configure(model: model)
@@ -234,11 +248,18 @@ struct RootView: View {
         .overlay(alignment: .bottom) {
             VStack {
                 if invitations.pendingTapNotice != nil {
-                    Button("Review screen invitation") { invitationRecoveryPresented = true }.buttonStyle(.borderedProminent)
+                    Button("Review screen invitation") { invitationRecoveryPresented = true }.buttonStyle(.accentProminent)
                 }
                 if !invitationForegroundPresented { RemoteSuggestionCard() }
+                if model.phase == .ready, nearbySignInOffers { DeviceSignInNearbyCard(controller: nearbySignIn)
+                    // Clear of the phone's floating tab bar, which this overlay draws over.
+                    .padding(.bottom, UIDevice.current.userInterfaceIdiom == .phone ? 72 : 0) }
             }.padding()
         }
+        .task(id: "\(model.phase)|\(model.authenticationEpoch)|\(scenePhase == .active)|\(nearbySignInOffers)") {
+            await nearbySignIn.run(model: model, active: scenePhase == .active)
+        }
+        .sheet(item: $nearbySignIn.claim) { DeviceSignInApprovalView(prompted: $0) }
         .sheet(isPresented: $invitationRecoveryPresented, onDismiss: finishInvitationHandoff) { InvitationTapRecoveryView() }
         .onReceive(NotificationCenter.default.publisher(for: .plurxInvitationForeground)) { _ in invitationForegroundPresented = true }
         .task(id: invitationForegroundPresented) {
@@ -273,6 +294,44 @@ struct RootView: View {
         }
         #endif
     }
+
+    @ViewBuilder private var home: some View {
+        #if os(tvOS)
+        HomeView().id(homeIdentity)
+        #else
+        HomeView()
+        #endif
+    }
+
+    #if os(tvOS)
+    private struct TopShelfOpening: Equatable {
+        let request: TopShelfLink?
+        let ready: Bool
+    }
+
+    /// Open the title chosen on the home screen. A cover left open would hide
+    /// the title and refuse its player, and a page already showing that title
+    /// would not notice being asked to play, so either way Home starts afresh.
+    private func openTopShelfRequest() async {
+        guard let request = model.topShelfRequest, model.phase == .ready else { return }
+        model.titleActionError = nil
+        if DiagnosticReportModel.shared.presented { DiagnosticReportModel.shared.close() }
+        if remoteNavigation.presentsAnything() || remoteNavigation.paths[.home] == [.item(request.itemId)] {
+            // Playback halts at once; telling a slow server must not hold the title.
+            Task { await LiveTvPlayerController.shared.stop() }
+            Task { await LibraryChannelPlayerController.shared.stop() }
+            remoteNavigation.resetIdentity()
+            homeIdentity = UUID()
+            for _ in 0..<30 {
+                try? await Task.sleep(for: .milliseconds(100))
+                guard !Task.isCancelled else { return }
+                if !remoteNavigation.presentsAnything() { break }
+            }
+        }
+        guard let link = model.takeTopShelfRequest() else { return }
+        remoteNavigation.openFromHomeScreen(itemID: link.itemId, plays: link.plays)
+    }
+    #endif
 
     private var remoteLifecycleKey: String {
         "\(model.phase)|\(model.origin)|\(model.userId ?? 0)|\(scenePhase)|\(remoteEnabled)|\(invitations.authorizationGeneration)"

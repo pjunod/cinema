@@ -7,6 +7,15 @@ extension XCUIApplication {
     func viewerTab(_ title: String) -> XCUIElement {
         let meridian = buttons["viewer-tab-" + title]
         if meridian.exists { return meridian }
-        return tabBars.buttons.matching(NSPredicate(format: "label == %@ OR label BEGINSWITH %@", title, title + " · ")).firstMatch
+        let named = NSPredicate(format: "label == %@ OR label BEGINSWITH %@", title, title + " · ")
+        let bar = tabBars.buttons.matching(named).firstMatch
+        #if os(iOS)
+        // An iPad's tabs float at the top and are not inside a tab bar element.
+        if !bar.exists {
+            let floating = buttons.matching(named).firstMatch
+            if floating.exists { return floating }
+        }
+        #endif
+        return bar
     }
 }

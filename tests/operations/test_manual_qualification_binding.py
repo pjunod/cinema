@@ -7,11 +7,13 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
 
+from validation import history
 from validation import qualification as q
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -142,6 +144,7 @@ class ManualQualificationBindingCase(unittest.TestCase):
                 return dict(commit=dict(id=head))
             with patch.object(q, "api_document", side_effect=fetch), \
                  patch.object(q, "git_object", return_value=head), \
+                 patch.object(q, "_ensure_task_history_tips"), \
                  patch.object(q, "is_ancestor", side_effect=lambda _, older, newer: (older, newer) in history):
                 return q._resolve_manual_binding_and_pull(environment(ref), ROOT, **options)[0]
         contained = {(base, later), (base, head)}
@@ -170,7 +173,6 @@ class ManualQualificationBindingCase(unittest.TestCase):
              patch.object(q, "git_object", side_effect=[head, "c" * 40]), redirect_stdout(io.StringIO()):
             self.assertEqual(q.main(["--output", str(Path(temporary) / "receipt.json")]), 0)
         self.assertEqual(live.call_args.kwargs, {"main_may_move": True})
-        from validation import history
         with patch.object(q, "_resolve_manual_binding_and_pull", return_value=(start, {})) as live:
             self.assertEqual(q.resolve_manual_binding(env, ROOT, main_may_move=True), start)
         self.assertEqual(live.call_args.kwargs, {"main_may_move": True})
@@ -179,7 +181,122 @@ class ManualQualificationBindingCase(unittest.TestCase):
         with patch.object(q, "_resolve_manual_binding_and_pull", return_value=(start, {})) as live:
             q.bind_manual_scope(env, ROOT)
         self.assertEqual(live.call_args.kwargs, {})
-        del history
+
+    def test_a_live_main_tip_missing_from_the_checkout_is_fetched_before_it_is_judged(self):
+        # Run 20748, 2026-12-25: main moved a second after preflight's checkout,
+        # so the live tip was no local object and a contained base was refused.
+        host_config = dict(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull)
+        with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, host_config):
+            forge, checkout = Path(temporary, "forge"), Path(temporary, "checkout")
+
+            def git(repository, *args, content=None):
+                return subprocess.run(["git", *args], cwd=repository, input=content, text=True,
+                                      capture_output=True, check=True).stdout.strip()
+
+            forge.mkdir()
+            git(forge, "init", "-q")
+            tree = git(forge, "mktree", content="")
+
+            def commit(name, *parents):
+                return git(forge, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
+                           "commit-tree", tree, *(flag for parent in parents for flag in ("-p", parent)),
+                           "-m", name)
+
+            root = commit("root")
+            base = commit("qualified main", root)
+            head = commit("promotion", base)
+            tips = dict(contained=commit("later landing", base), replaced=commit("main without the base", root))
+            real_run, fetches = subprocess.run, []
+
+            def resolve(tip, forge_answer, call, ref="effort/queue"):
+                """Run `call` in a fresh checkout that was made before main moved to `tip`."""
+                shutil.rmtree(checkout, ignore_errors=True)
+                checkout.mkdir()
+                git(checkout, "init", "-q")
+                git(checkout, "fetch", "-q", str(forge), head)
+                git(checkout, "update-ref", "HEAD", head)
+                fetches.clear()
+
+                def run(argv, **options):
+                    if "fetch" not in argv:
+                        return real_run(argv, **options)
+                    fetches.append(argv)
+                    if isinstance(forge_answer, Exception):
+                        raise forge_answer
+                    if forge_answer == "refused":
+                        return subprocess.CompletedProcess(argv, 128)
+                    return real_run(["git", "fetch", "-q", str(forge), argv[-1]],
+                                    cwd=options["cwd"], capture_output=True)
+
+                pr = dict(number=42, state="open", merged=False,
+                          head=dict(ref=ref, sha=head, repo=dict(full_name="noirr/plurx")),
+                          base=dict(ref="main", sha=tip, repo=dict(full_name="noirr/plurx")))
+                documents = {"/pulls/42": pr, "/branches/main": dict(commit=dict(id=tip))}
+                binding = dict(schema=1, repository="noirr/plurx", pull_request=42, head_ref=ref,
+                               base_ref="main", head_sha=head, base_sha=base)
+                environment = dict(
+                    os.environ, GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REPOSITORY="noirr/plurx",
+                    GITHUB_SHA=head, GITHUB_REF="refs/heads/" + ref, GITHUB_RUN_ID="900", GITHUB_RUN_ATTEMPT="1",
+                    GITHUB_SERVER_URL="https://forge.example", GITHUB_TOKEN="test-only",
+                    GITHUB_WORKFLOW_REF="noirr/plurx/.forgejo/workflows/ci.yml@refs/heads/" + ref,
+                    PLURX_PROMOTION_PR="42", PLURX_PROMOTION_HEAD_SHA=head, PLURX_PROMOTION_BASE_SHA=base,
+                    PLURX_PROMOTION_BINDING=json.dumps(binding),
+                    PLURX_QUALIFICATION_RESULTS=json.dumps({name: "success" for name in q.REQUIRED_JOBS}))
+                for name in ("PLURX_HISTORY_CONTEXT", "PLURX_RETAINED_UNITS"):
+                    environment.pop(name, None)
+                with patch.dict(os.environ, environment, clear=True), \
+                     patch.object(q, "api_document",
+                                  side_effect=lambda _, path: deepcopy(
+                                      documents.get(path, dict(commit=dict(id=head))))), \
+                     patch.object(q.subprocess, "run", side_effect=run):
+                    return call(environment)
+
+            def direct(environment):
+                return q.resolve_manual_binding(environment, checkout, main_may_move=True)["base_sha"]
+
+            def preflight(environment):
+                return history.authenticated_history_baseline(environment, checkout)
+
+            def final_receipt(_environment):
+                output = Path(temporary, "receipt.json")
+                output.unlink(missing_ok=True)
+                stderr = io.StringIO()
+                with redirect_stdout(io.StringIO()), redirect_stderr(stderr):
+                    code = q.main(["--output", str(output), "--repository", str(checkout)])
+                self.assertEqual(output.exists(), code == 0)
+                if code:
+                    raise q.QualificationError(stderr.getvalue())
+                return json.loads(output.read_text())["base_sha"]
+
+            timeout = subprocess.TimeoutExpired("git fetch", 60)
+            for call, refusal in ((direct, q.QualificationError), (preflight, history.HistoryError),
+                                  (final_receipt, q.QualificationError)):
+                with self.subTest(caller=call.__name__, main="contains the base"):
+                    self.assertEqual(resolve(tips["contained"], "served", call), base)
+                    self.assertEqual([argv[-2:] for argv in fetches],
+                                     [["https://forge.example/noirr/plurx.git", tips["contained"]]])
+                for main, tip, forge_answer in (
+                    ("does not contain the base", tips["replaced"], "served"),
+                    ("cannot be fetched", tips["contained"], "refused"),
+                    ("fetch times out", tips["contained"], timeout),
+                ):
+                    with self.subTest(caller=call.__name__, main=main):
+                        with self.assertRaises(refusal):
+                            resolve(tip, forge_answer, call)
+                        self.assertEqual(len(fetches), 1)
+            with self.assertRaisesRegex(q.QualificationError, "does not contain"):
+                resolve(tips["replaced"], "served", direct)
+            # A tip that is no commit id never reaches git, and the exact
+            # bindings refuse a moved main without asking for it.
+            for tip, ref, call in (
+                ("--upload-pack=x", "effort/queue", direct),
+                (tips["contained"], "codex/task", direct),
+                (tips["contained"], "effort/queue",
+                 lambda environment: q.resolve_manual_binding(environment, checkout)),
+            ):
+                with self.subTest(tip=tip, ref=ref), self.assertRaises(q.QualificationError):
+                    resolve(tip, "served", call, ref=ref)
+                self.assertEqual(fetches, [])
 
 
 if __name__ == "__main__":

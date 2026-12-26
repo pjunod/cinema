@@ -2,6 +2,8 @@
 pub(crate) mod admitted_work;
 pub mod artifacts;
 pub mod config;
+pub(crate) mod recognizer_child;
+pub(crate) mod selection;
 pub mod self_install;
 
 #[cfg(test)]
@@ -12,7 +14,9 @@ use plurx_core::{
     store::background_jobs::{BackgroundJob, EnqueueJob, EnqueueOutcome, JobPayload, JobRequest},
     store::background_jobs_transcription::ModelAction,
 };
-use plurxd_media::subtitle_models::{accepted_model_identity, self_test_for, SelfTest};
+use plurxd_media::subtitle_models::{
+    accepted_model_identity, self_test_for, Engine, Engines, SelfTest,
+};
 pub(crate) use plurxd_media::subtitle_models::{current_receipt, EngineIdentity};
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
@@ -73,6 +77,42 @@ pub(crate) struct EngineObservation {
     pub platform: String,
     pub binary_sha256: String,
     pub status: String,
+    /// Where the verified engine's recognizer runs (`cpu`, `metal`); empty
+    /// without one. A string, so that a device this build does not know
+    /// cannot make it refuse a peer's whole snapshot.
+    #[serde(default = "device_of_older_peer")]
+    pub device: String,
+}
+
+/// A peer that predates the device field has CPU engines only.
+fn device_of_older_peer() -> String {
+    "cpu".into()
+}
+
+impl EngineObservation {
+    fn observed(inspected: Result<&Engine, &String>) -> Self {
+        match inspected {
+            Ok(engine) => Self {
+                contract: engine.adapter_contract.clone(),
+                platform: engine.platform.clone(),
+                binary_sha256: engine.binary_sha256.clone(),
+                status: "available".into(),
+                device: engine.device.name().into(),
+            },
+            Err(reason) => Self {
+                contract: catalog().adapter_contract.clone(),
+                platform: String::new(),
+                binary_sha256: String::new(),
+                status: if reason == "packaged_engine_missing" {
+                    "missing"
+                } else {
+                    "unqualified"
+                }
+                .into(),
+                device: String::new(),
+            },
+        }
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ModelObservation {
@@ -134,6 +174,114 @@ impl WorkerObservation {
 
 const OBSERVATION_TTL: Duration = Duration::from_secs(60);
 
+const GPU_UNPROVED: &str = "gpu_unproved:";
+/// The CPU engine's timed re-run failed inside a GPU proof.
+const CPU_RERUN_FAILED: &str = "cpu_rerun_failed:";
+/// How long that proof waits before running again.
+const CPU_RERUN_DELAY_MS: i64 = 10 * 60 * 1000;
+
+/// A verification has two parts, each its own job: the CPU engine's proof,
+/// which verifies the model, and then the GPU engine's, which only adds to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VerifyPart {
+    Cpu,
+    Gpu,
+}
+
+#[derive(Clone, Copy)]
+struct GpuPart {
+    attempt: u64,
+    /// A fixed code for readiness.
+    reason: &'static str,
+    /// Whether the automatic verification will try it again.
+    open: bool,
+    /// The proof is running now and holds a session of its own.
+    proving: bool,
+}
+
+/// The identity an automatic verification is keyed by.
+fn verification_identity(
+    model_id: &str,
+    model: plurx_core::fs_secure::FileIdentity,
+    engine: plurx_core::fs_secure::FileIdentity,
+    gpu_attempt: Option<u64>,
+) -> String {
+    let identity = format!(
+        "{model_id}:{}:{}",
+        artifacts::identity_key(model),
+        artifacts::identity_key(engine)
+    );
+    match gpu_attempt {
+        Some(attempt) => format!("{identity}:gpu{attempt}"),
+        None => identity,
+    }
+}
+
+/// The engine runs one part of a verification makes, and what each timed run
+/// cost. The CPU part is the CPU engine's proof alone. The GPU part proves the
+/// GPU engine first and only then times both, each as a cold spawn.
+async fn run_verification<'e, P>(
+    engines: &'e Engines,
+    part: VerifyPart,
+    mut prove: impl FnMut(&'e Engine) -> P,
+) -> Result<Vec<(&'e Engine, selection::Timing)>, StoreError>
+where
+    P: std::future::Future<Output = Result<(), StoreError>>,
+{
+    if part == VerifyPart::Cpu {
+        prove(&engines.cpu).await?;
+        return Ok(vec![(&engines.cpu, selection::Timing::default())]);
+    }
+    let gpu = engines
+        .accelerated
+        .as_ref()
+        .ok_or_else(|| StoreError::Task("engine_unavailable".into()))?;
+    prove(gpu).await?;
+    let mut timed = Vec::new();
+    for engine in [&engines.cpu, gpu] {
+        let (outcome, timing) = selection::timed(prove(engine)).await;
+        outcome.map_err(|error| match error {
+            StoreError::Task(reason) if engine.device == artifacts::RecognizerDevice::Cpu => {
+                StoreError::Task(format!("{CPU_RERUN_FAILED}{reason}"))
+            }
+            other => other,
+        })?;
+        timed.push((engine, timing));
+    }
+    Ok(timed)
+}
+
+/// The receipt rows a verification writes. The first, the CPU engine's, is
+/// also the model receipt.
+fn verification_rows(
+    spec: &CatalogModel,
+    model: plurx_core::fs_secure::FileIdentity,
+    runs: &[(&Engine, selection::Timing)],
+) -> Vec<plurx_core::store::background_jobs_transcription::SubtitleEngineReceipt> {
+    use plurx_core::store::background_jobs_transcription::{
+        SubtitleEngineReceipt, SubtitleModelReceipt,
+    };
+    runs.iter()
+        .map(|(engine, timing)| SubtitleEngineReceipt {
+            receipt: SubtitleModelReceipt {
+                node_id: String::new(),
+                boot_id: String::new(),
+                model_id: spec.id.clone(),
+                model_sha256: spec.sha256.clone(),
+                adapter_contract: engine.adapter_contract.clone(),
+                engine_sha256: engine.binary_sha256.clone(),
+                model_file_identity: artifacts::identity_key(model),
+                engine_file_identity: artifacts::identity_key(engine.identity),
+                job_id: String::new(),
+                fence: 0,
+                verified_at_ms: 0,
+            },
+            window_ms: timing.window_ms,
+            compute_ms: timing.compute_ms,
+        })
+        .collect()
+}
+
 pub struct Runtime {
     pub translation: crate::subtitle_translation::Runtime,
     /// Persistent service data, never the disposable runtime-cache directory.
@@ -143,6 +291,9 @@ pub struct Runtime {
     peers: RwLock<Option<(Instant, Vec<Value>)>>,
     waits: RwLock<BTreeMap<String, (Instant, String)>>,
     automatic_verifications: RwLock<BTreeMap<String, String>>,
+    /// Models whose GPU proof is not done in this boot, by model id.
+    gpu_parts: RwLock<BTreeMap<String, GpuPart>>,
+    gpu_attempts: std::sync::atomic::AtomicU64,
     pub(crate) verification_failures: RwLock<std::collections::BTreeSet<String>>,
     pub(crate) self_install: self_install::Attempts,
     candidate_cursor: RwLock<Option<plurx_core::store::background_jobs::CandidateCursor>>,
@@ -170,10 +321,50 @@ impl Runtime {
             peers: RwLock::new(None),
             waits: RwLock::new(BTreeMap::new()),
             automatic_verifications: RwLock::new(Default::default()),
+            gpu_parts: RwLock::new(Default::default()),
+            gpu_attempts: Default::default(),
             verification_failures: RwLock::new(Default::default()),
             self_install: Default::default(),
             candidate_cursor: RwLock::new(None),
         }
+    }
+    /// Leave `model`'s GPU proof to do, under a new verification key.
+    async fn open_gpu_part(&self, model: &str, reason: &'static str) {
+        let attempt = self
+            .gpu_attempts
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.gpu_parts.write().await.insert(
+            model.to_owned(),
+            GpuPart {
+                attempt,
+                reason,
+                open: true,
+                proving: false,
+            },
+        );
+    }
+    async fn set_gpu_proving(&self, model: &str, proving: bool) {
+        if let Some(part) = self.gpu_parts.write().await.get_mut(model) {
+            part.proving = proving;
+        }
+    }
+    /// The GPU proof to ask capacity for. While it runs, the session it holds
+    /// is no reason to report.
+    async fn gpu_part_to_schedule(&self, model: &str) -> Option<GpuPart> {
+        self.gpu_part(model)
+            .await
+            .filter(|part| part.open && !part.proving)
+    }
+    /// Record why the open GPU proof has not happened, or, with `close`, why
+    /// it will not be retried on its own.
+    async fn note_gpu_part(&self, model: &str, reason: &'static str, close: bool) {
+        if let Some(part) = self.gpu_parts.write().await.get_mut(model) {
+            part.reason = reason;
+            part.open &= !close;
+        }
+    }
+    async fn gpu_part(&self, model: &str) -> Option<GpuPart> {
+        self.gpu_parts.read().await.get(model).copied()
     }
     pub async fn local_observation(&self) -> Option<WorkerObservation> {
         let entry = self.local.read().await;
@@ -387,6 +578,7 @@ impl WorkerObservation {
                 engine.contract.len() <= 256
                     && engine.platform.len() <= 64
                     && engine.binary_sha256.len() <= 64
+                    && engine.device.len() <= 16
                     && matches!(
                         engine.status.as_str(),
                         "available" | "missing" | "unqualified"
@@ -423,6 +615,137 @@ impl WorkerObservation {
             })
     }
 }
+/// One engine the package carries and what this boot has shown about it.
+pub struct SpeechEngineReport {
+    pub device: &'static str,
+    /// Models with a receipt for this engine from this boot.
+    pub proved: Vec<String>,
+    /// Models on which this engine failed since it was last verified.
+    pub failed: Vec<String>,
+}
+
+/// The package's engines as this node sees them.
+pub struct SpeechReport {
+    pub engines: Vec<SpeechEngineReport>,
+    /// Why a GPU engine the package carries cannot be run here.
+    pub gpu_unavailable: Option<String>,
+    /// What this boot's verifications measured, per model, where the package
+    /// carries both engines.
+    pub comparisons: Vec<SpeechComparison>,
+    /// Models whose GPU proof is not done, each with its reason code.
+    pub unproved: Vec<(String, &'static str)>,
+}
+
+/// One model's measured costs on each engine, and what follows from them.
+pub struct SpeechComparison {
+    pub model: String,
+    /// One cold window.
+    pub window: SpeechCost,
+    /// The compute a whole-file pass repeats.
+    pub track: SpeechCost,
+}
+
+pub struct SpeechCost {
+    pub cpu_ms: Option<u64>,
+    pub gpu_ms: Option<u64>,
+    pub gpu_runs: bool,
+}
+
+/// The package's engines as this node sees them: the portable CPU engine
+/// first, then the GPU engine when one is packaged. Advisory reading only.
+pub async fn speech_engine_report(
+    store: &dyn plurx_core::store::Store,
+    runtime: &Runtime,
+    node_id: &str,
+) -> Result<SpeechReport, String> {
+    let engines = artifacts::inspect_engines().await?;
+    let proofs = selection::Proofs::load(store, node_id)
+        .await
+        .map_err(|_| "model_receipts_unavailable".to_owned())?;
+    let receipts = &proofs.receipts;
+    let comparisons = engines.accelerated.as_ref().map_or_else(Vec::new, |gpu| {
+        catalog()
+            .models
+            .iter()
+            .filter_map(|spec| {
+                let row = |engine: &Engine| {
+                    proofs.engines.iter().find(|row| {
+                        row.receipt.boot_id == runtime.boot_id
+                            && row.receipt.model_id == spec.id
+                            && row.receipt.engine_sha256 == engine.binary_sha256
+                    })
+                };
+                let (cpu, accelerated) = (row(&engines.cpu), row(gpu));
+                (cpu.is_some() || accelerated.is_some()).then(|| {
+                    let cost = |work: selection::Work| {
+                        let of = |row: Option<&plurx_core::store::background_jobs_transcription::SubtitleEngineReceipt>| {
+                            row.and_then(|row| work.cost(row.window_ms, row.compute_ms))
+                        };
+                        let (cpu_ms, gpu_ms) = (of(cpu), of(accelerated));
+                        SpeechCost {
+                            cpu_ms,
+                            gpu_ms,
+                            gpu_runs: selection::gpu_measured_faster(cpu_ms, gpu_ms)
+                                && !runtime
+                                    .translation
+                                    .accelerator_failed(&gpu.binary_sha256, &spec.id),
+                        }
+                    };
+                    SpeechComparison {
+                        model: spec.id.clone(),
+                        window: cost(selection::Work::Window),
+                        track: cost(selection::Work::Track),
+                    }
+                })
+            })
+            .collect()
+    });
+    let reports = std::iter::once(&engines.cpu)
+        .chain(&engines.accelerated)
+        .map(|engine| {
+            let mut report = SpeechEngineReport {
+                device: engine.device.name(),
+                proved: Vec::new(),
+                failed: Vec::new(),
+            };
+            for receipt in receipts.iter().filter(|receipt| {
+                receipt.boot_id == runtime.boot_id && receipt.engine_sha256 == engine.binary_sha256
+            }) {
+                report.proved.push(receipt.model_id.clone());
+            }
+            report.proved.sort();
+            report.proved.dedup();
+            if engine.device != artifacts::RecognizerDevice::Cpu {
+                report.failed = catalog()
+                    .models
+                    .iter()
+                    .filter(|spec| {
+                        runtime
+                            .translation
+                            .accelerator_failed(&engine.binary_sha256, &spec.id)
+                    })
+                    .map(|spec| spec.id.clone())
+                    .collect();
+                report.proved.retain(|model| !report.failed.contains(model));
+            }
+            report
+        })
+        .collect();
+    let unproved = runtime
+        .gpu_parts
+        .read()
+        .await
+        .iter()
+        .map(|(model, part)| (model.clone(), part.reason))
+        .collect();
+    Ok(SpeechReport {
+        unproved,
+        engines: reports,
+        gpu_unavailable: engines.accelerated_unavailable.clone(),
+        comparisons,
+    })
+}
+
 /// The VAD companion has no individual self-test receipt. Check its digest
 /// through the same identity-keyed cache used by inference and installation.
 pub(crate) async fn verified_speech_vad(
@@ -456,13 +779,11 @@ impl ModelWorker<'_> {
 
 async fn refresh_local(state: &ModelWorker<'_>) -> Result<(), StoreError> {
     let now = crate::clock::clock_ms();
-    let inspected = artifacts::inspect_engine().await;
-    let engine = inspected.as_ref().ok();
-    let receipts = state
-        .local
-        .store
-        .subtitle_model_receipts(state.local.node_id)
-        .await?;
+    let inspected = artifacts::inspect_engines().await;
+    let engines = inspected.as_ref().ok();
+    let mut accelerated_in_use = false;
+    let proofs = selection::Proofs::load(state.local.store.as_ref(), state.local.node_id).await?;
+    let receipts = &proofs.receipts;
     let vad_available = verified_speech_vad(&state.local.models.root, state.local.shutdown)
         .await
         .is_ok();
@@ -491,17 +812,22 @@ async fn refresh_local(state: &ModelWorker<'_>) -> Result<(), StoreError> {
             && opened
                 .as_ref()
                 .ok()
-                .zip(engine)
-                .is_some_and(|(model, engine)| {
-                    current_receipt(
-                        &receipts,
-                        state.local.node_id,
-                        &state.local.models.boot_id,
+                .zip(engines)
+                .is_some_and(|(model, engines)| {
+                    let boot = state.local.boot();
+                    let translation = &state.local.models.translation;
+                    let engine = proofs.choose(
+                        translation,
+                        boot,
                         spec,
-                        &EngineIdentity::of(engine),
+                        engines,
                         *model,
-                    )
-                    .is_some()
+                        selection::Work::Window,
+                    );
+                    let usable = proofs.usable(translation, boot, spec, engine, *model);
+                    accelerated_in_use |=
+                        usable && engine.device != artifacts::RecognizerDevice::Cpu;
+                    usable
                 });
         let needs_vad = crate::subtitle_translation::profile::model_specs()
             .iter()
@@ -537,8 +863,39 @@ async fn refresh_local(state: &ModelWorker<'_>) -> Result<(), StoreError> {
             },
         });
         if !verified && !failed && (!needs_vad || vad_available) {
-            if let Some((model, engine)) = opened.as_ref().ok().zip(engine) {
-                requalify_accepted_model(state, spec, *model, engine.identity, receipt).await?;
+            if let Some((model, engines)) = opened.as_ref().ok().zip(engines) {
+                requalify_accepted_model(state, spec, *model, engines.cpu.identity, receipt)
+                    .await?;
+            }
+        }
+        // The GPU proof is scheduled once the CPU one stands, by the same
+        // automatic verification, and only while a session could be taken.
+        if verified {
+            if let Some(((model, engines), part)) = opened
+                .as_ref()
+                .ok()
+                .zip(engines)
+                .filter(|(_, engines)| engines.accelerated.is_some())
+                .zip(state.local.models.gpu_part_to_schedule(&spec.id).await)
+            {
+                match state.local.transcode.speech_gpu_refusal().await {
+                    Some(reason) => {
+                        state
+                            .local
+                            .models
+                            .note_gpu_part(&spec.id, reason, false)
+                            .await
+                    }
+                    None => {
+                        let key = verification_identity(
+                            &spec.id,
+                            *model,
+                            engines.cpu.identity,
+                            Some(part.attempt),
+                        );
+                        schedule_automatic_verification(state, spec, &key).await?;
+                    }
+                }
             }
         }
     }
@@ -561,30 +918,12 @@ async fn refresh_local(state: &ModelWorker<'_>) -> Result<(), StoreError> {
         eligible: state.cluster.ready() && !state.cluster.maintenance_active(),
         observed_at_ms: now,
         expires_at_ms: now.saturating_add(60_000),
-        engine: Some(
-            engine
-                .map(|engine| EngineObservation {
-                    contract: engine.adapter_contract.clone(),
-                    platform: engine.platform.clone(),
-                    binary_sha256: engine.binary_sha256.clone(),
-                    status: "available".into(),
-                })
-                .unwrap_or_else(|| EngineObservation {
-                    contract: catalog().adapter_contract.clone(),
-                    platform: String::new(),
-                    binary_sha256: String::new(),
-                    status: if inspected
-                        .as_ref()
-                        .err()
-                        .is_some_and(|reason| reason == "packaged_engine_missing")
-                    {
-                        "missing"
-                    } else {
-                        "unqualified"
-                    }
-                    .into(),
-                }),
-        ),
+        engine: Some(EngineObservation::observed(inspected.as_ref().map(
+            |engines| match &engines.accelerated {
+                Some(engine) if accelerated_in_use => engine,
+                _ => &engines.cpu,
+            },
+        ))),
         models,
         waits,
         cores: std::thread::available_parallelism()
@@ -661,15 +1000,41 @@ fn automatic_model_operation_current(
     else {
         return false;
     };
-    let key = format!(
-        "{}:{}:{}",
-        spec.id,
-        artifacts::identity_key(model),
-        artifacts::identity_key(engine)
-    );
+    let key = verification_identity(&spec.id, model, engine, None);
     boot_id == state.local.models.boot_id
         && accepted_model_identity(state.local.node_id, spec, model, receipt)
         && identity_sha == hex::encode(Sha256::digest(key.as_bytes()))
+}
+
+/// The part of a verification this model operation is: the GPU part when it
+/// is the automatic verification scheduled for the open GPU proof.
+async fn verification_part(
+    state: &ModelWorker<'_>,
+    job: &BackgroundJob,
+    payload: &JobPayload,
+    spec: &CatalogModel,
+    model: plurx_core::fs_secure::FileIdentity,
+    engine: plurx_core::fs_secure::FileIdentity,
+) -> VerifyPart {
+    let Some(ModelOperationOrigin::Automatic {
+        boot_id,
+        identity_sha,
+    }) = model_operation_origin(job, payload)
+    else {
+        return VerifyPart::Cpu;
+    };
+    let Some(part) = state.local.models.gpu_part(&spec.id).await else {
+        return VerifyPart::Cpu;
+    };
+    let key = verification_identity(&spec.id, model, engine, Some(part.attempt));
+    if part.open
+        && boot_id == state.local.models.boot_id
+        && identity_sha == hex::encode(Sha256::digest(key.as_bytes()))
+    {
+        VerifyPart::Gpu
+    } else {
+        VerifyPart::Cpu
+    }
 }
 
 async fn retire_obsolete_model_operation(
@@ -711,12 +1076,7 @@ async fn requalify_accepted_model(
     if !accepted_model_identity(state.local.node_id, spec, model, receipt) {
         return Ok(false);
     }
-    let key = format!(
-        "{}:{}:{}",
-        spec.id,
-        artifacts::identity_key(model),
-        artifacts::identity_key(engine)
-    );
+    let key = verification_identity(&spec.id, model, engine, None);
     schedule_automatic_verification(state, spec, &key).await
 }
 
@@ -1054,8 +1414,8 @@ pub async fn worker_pass(
         } else {
             None
         };
-        let engine = match artifacts::inspect_engine().await {
-            Ok(engine) => engine,
+        let engines = match artifacts::inspect_engines().await {
+            Ok(engines) => engines,
             Err(_) => {
                 state
                     .local
@@ -1065,6 +1425,7 @@ pub async fn worker_pass(
                 continue;
             }
         };
+        let mut part = VerifyPart::Cpu;
         if let Some(model) = automatic_model_identity {
             let receipts = state
                 .local
@@ -1072,19 +1433,33 @@ pub async fn worker_pass(
                 .subtitle_model_receipts(state.local.node_id)
                 .await?;
             let receipt = receipts.iter().find(|receipt| receipt.model_id == spec.id);
-            if !automatic_model_operation_current(
+            part = verification_part(
                 state,
                 &candidate,
                 &payload,
                 spec,
                 model,
-                engine.identity,
-                receipt,
-            ) {
+                engines.cpu.identity,
+            )
+            .await;
+            if part == VerifyPart::Cpu
+                && !automatic_model_operation_current(
+                    state,
+                    &candidate,
+                    &payload,
+                    spec,
+                    model,
+                    engines.cpu.identity,
+                    receipt,
+                )
+            {
                 retire_obsolete_model_operation(state, &candidate, spec).await?;
                 continue;
             }
         }
+        // Generation runs one engine, chosen before the claim; a model
+        // operation proves every engine the package carries.
+        let mut use_accelerated = false;
         let model_identity = if generation {
             let model = match artifacts::model_identity(&state.local.models.root, spec).await {
                 Ok(model) => model,
@@ -1097,11 +1472,18 @@ pub async fn worker_pass(
                     continue;
                 }
             };
-            let receipts = state
-                .local
-                .store
-                .subtitle_model_receipts(state.local.node_id)
-                .await?;
+            let proofs =
+                selection::Proofs::load(state.local.store.as_ref(), state.local.node_id).await?;
+            let translation = &state.local.models.translation;
+            let engine = proofs.choose(
+                translation,
+                state.local.boot(),
+                spec,
+                &engines,
+                model,
+                selection::Work::Track,
+            );
+            use_accelerated = engine.device != artifacts::RecognizerDevice::Cpu;
             if state
                 .local
                 .models
@@ -1109,15 +1491,7 @@ pub async fn worker_pass(
                 .read()
                 .await
                 .contains(&spec.id)
-                || current_receipt(
-                    &receipts,
-                    state.local.node_id,
-                    &state.local.models.boot_id,
-                    spec,
-                    &EngineIdentity::of(&engine),
-                    model,
-                )
-                .is_none()
+                || !proofs.usable(translation, state.local.boot(), spec, engine, model)
             {
                 state
                     .local
@@ -1229,6 +1603,14 @@ pub async fn worker_pass(
                 } else {
                     None
                 };
+                // Refused before the model is hashed: the CPU proof already
+                // stands, and there is nothing else for this job to do.
+                if part == VerifyPart::Gpu {
+                    let admission = preadmission.as_ref().expect("verification admission");
+                    if let Err(reason) = state.local.transcode.claim_speech_gpu(admission).await {
+                        return Err(StoreError::Task(format!("{GPU_UNPROVED}{reason}")));
+                    }
+                }
                 let model = match action {
                     ModelAction::Install => {
                         if crate::subtitle_translation::profile::model_specs()
@@ -1281,16 +1663,10 @@ pub async fn worker_pass(
                     {
                         return Err(StoreError::Task("subtitle_operation_fenced".into()));
                     }
-                    match self_test_for(spec) {
-                        SelfTest::English => crate::subtitle_transcription::self_test_managed(
-                            state.local.transcription(), &engine, &model, &fence, &admission, &cancel,
-                        ).await?,
-                        SelfTest::GermanToEnglish => crate::subtitle_translation::runtime::self_test_translation(
-                            state.local.execution(), &engine, &model, spec,
-                            plurx_core::store::subtitle_translation::SpeechTask::TranslateToEnglish,
-                            &fence, &admission, &cancel,
-                        ).await?,
-                    }
+                    let runs = run_verification(&engines, part, |engine| {
+                        prove_engine(state, spec, engine, &model, &fence, &admission, &cancel)
+                    })
+                    .await?;
                     if cancel.is_cancelled() {
                         return Err(StoreError::Task("worker_interrupted".into()));
                     }
@@ -1307,21 +1683,19 @@ pub async fn worker_pass(
                             .into(),
                         ));
                     }
-                    let receipt =
-                        plurx_core::store::background_jobs_transcription::SubtitleModelReceipt {
-                            node_id: String::new(),
-                            boot_id: String::new(),
-                            model_id: spec.id.clone(),
-                            model_sha256: spec.sha256.clone(),
-                            adapter_contract: engine.adapter_contract.clone(),
-                            engine_sha256: engine.binary_sha256.clone(),
-                            model_file_identity: artifacts::identity_key(model.identity),
-                            engine_file_identity: artifacts::identity_key(engine.identity),
-                            job_id: String::new(),
-                            fence: 0,
-                            verified_at_ms: 0,
-                        };
-                    fence.publish_subtitle_model(payload.clone(), receipt).await
+                    for (engine, _) in &runs {
+                        state
+                            .local
+                            .models
+                            .translation
+                            .clear_accelerator_failure(&engine.binary_sha256, &spec.id);
+                    }
+                    let rows = verification_rows(spec, model.identity, &runs);
+                    let receipt = rows
+                        .first()
+                        .map(|row| row.receipt.clone())
+                        .ok_or_else(|| StoreError::Task("model_self_test_failed".into()))?;
+                    fence.publish_subtitle_model(payload.clone(), receipt, rows).await
                 })
                 .await
             } else if let JobPayload::SubtitleTranscribeManaged {
@@ -1364,17 +1738,41 @@ pub async fn worker_pass(
                 if Some(model.identity) != model_identity {
                     return Err(StoreError::Task("worker_interrupted".into()));
                 }
+                let chosen = if use_accelerated {
+                    engines.accelerated.as_ref().unwrap_or(&engines.cpu)
+                } else {
+                    &engines.cpu
+                };
+                let engine = selection::admitted(
+                    state.local.transcode,
+                    admission.as_ref().expect("generation admission"),
+                    &engines,
+                    chosen,
+                )
+                .await;
                 let caption = crate::subtitle_transcription::transcribe_managed(
                     state.local.transcription(),
                     file,
                     &payload,
-                    &engine,
+                    engine,
                     &model,
                     &fence,
                     admission.as_ref().expect("generation admission"),
                     &cancel,
                 )
-                .await?;
+                .await
+                .map_err(|error| {
+                    if cancel.is_cancelled() {
+                        error
+                    } else {
+                        state.local.models.translation.attempt_error(
+                            engine,
+                            &spec.id,
+                            &candidate.id,
+                            error,
+                        )
+                    }
+                })?;
                 if !fence
                     .observe_subtitle(
                         plurx_core::store::background_jobs_transcription::SubtitlePhase::Publishing,
@@ -1398,6 +1796,9 @@ pub async fn worker_pass(
             }
         };
         tokio::pin!(operation);
+        if part == VerifyPart::Gpu {
+            state.local.models.set_gpu_proving(&spec.id, true).await;
+        }
         let result = loop {
             tokio::select! {
                 result=&mut operation=>break result,
@@ -1405,6 +1806,9 @@ pub async fn worker_pass(
                 ()=tokio::time::sleep(Duration::from_secs(15))=>{let _=tokio::time::timeout(Duration::from_secs(2),refresh_local(state)).await;}
             }
         };
+        if part == VerifyPart::Gpu {
+            state.local.models.set_gpu_proving(&spec.id, false).await;
+        }
         match result {
             Ok(true) => {
                 if !generation {
@@ -1415,6 +1819,15 @@ pub async fn worker_pass(
                         .write()
                         .await
                         .remove(&spec.id);
+                    if part == VerifyPart::Cpu && engines.accelerated.is_some() {
+                        state
+                            .local
+                            .models
+                            .open_gpu_part(&spec.id, "gpu_verification_pending")
+                            .await;
+                    } else {
+                        state.local.models.gpu_parts.write().await.remove(&spec.id);
+                    }
                 }
             }
             Ok(false) => {
@@ -1439,12 +1852,26 @@ pub async fn worker_pass(
                         .write()
                         .await
                         .remove(&spec.id);
+                    if part == VerifyPart::Gpu {
+                        state
+                            .local
+                            .models
+                            .open_gpu_part(&spec.id, "gpu_verification_pending")
+                            .await;
+                    }
                 } else if cancel.is_cancelled()
                     || shutdown.is_cancelled()
                     || reason.contains("waiting_for_playback_capacity")
                     || reason.contains("worker_interrupted")
                     || reason.contains("worker_source_unavailable")
                 {
+                    if part == VerifyPart::Gpu {
+                        state
+                            .local
+                            .models
+                            .note_gpu_part(&spec.id, "interrupted", false)
+                            .await;
+                    }
                     let _ = fence
                         .settle(JobSettlement::Yield {
                             error_code: Some(
@@ -1459,6 +1886,71 @@ pub async fn worker_pass(
                             ),
                             checkpoint: None,
                             not_before_ms: crate::clock::clock_ms().saturating_add(5000),
+                        })
+                        .await;
+                } else if part == VerifyPart::Gpu && reason.contains(CPU_RERUN_FAILED) {
+                    // Neither proof moves: the GPU one is still to do.
+                    tracing::warn!(
+                        model = %spec.id,
+                        error = %reason,
+                        "CPU speech engine failed while timing the GPU engine"
+                    );
+                    state
+                        .local
+                        .models
+                        .note_gpu_part(&spec.id, "gpu_verification_pending", false)
+                        .await;
+                    let code = reason.split(CPU_RERUN_FAILED).nth(1).unwrap_or_default();
+                    let _ = fence
+                        .settle(JobSettlement::Yield {
+                            error_code: Some(safe_operation_error(code).into()),
+                            checkpoint: None,
+                            not_before_ms: crate::clock::clock_ms()
+                                .saturating_add(CPU_RERUN_DELAY_MS),
+                        })
+                        .await;
+                } else if part == VerifyPart::Gpu {
+                    // The CPU proof stands whatever happened here.
+                    let refused = ["hardware_session_unavailable", "hardware_sessions_disabled"]
+                        .into_iter()
+                        .find(|code| reason.contains(&format!("{GPU_UNPROVED}{code}")));
+                    let code = match refused {
+                        Some(code) => {
+                            state.local.models.open_gpu_part(&spec.id, code).await;
+                            code
+                        }
+                        None => {
+                            tracing::warn!(
+                                model = %spec.id,
+                                error = %reason,
+                                "GPU speech engine failed its self-test"
+                            );
+                            if let Some(gpu) = &engines.accelerated {
+                                state
+                                    .local
+                                    .models
+                                    .translation
+                                    .record_accelerator_failure(&gpu.binary_sha256, &spec.id);
+                            }
+                            state
+                                .local
+                                .models
+                                .note_gpu_part(&spec.id, "gpu_self_test_failed", true)
+                                .await;
+                            "gpu_self_test_failed"
+                        }
+                    };
+                    let _ = fence
+                        .settle(JobSettlement::Stop {
+                            error_code: code.into(),
+                        })
+                        .await;
+                } else if reason.contains("accelerator_") {
+                    // The next claim of this job runs on the CPU engine.
+                    let _ = fence
+                        .settle(JobSettlement::Retry {
+                            error_code: safe_operation_error(&reason).into(),
+                            not_before_ms: crate::clock::clock_ms().saturating_add(1000),
                         })
                         .await;
                 } else {
@@ -1485,6 +1977,44 @@ pub async fn worker_pass(
     }
     Ok(())
 }
+/// Run the model's fixed self-test window on one engine.
+async fn prove_engine(
+    state: &ModelWorker<'_>,
+    spec: &CatalogModel,
+    engine: &Engine,
+    model: &artifacts::ManagedModel,
+    fence: &crate::background_jobs::JobFence,
+    admission: &crate::fragment_admission::FragmentAdmission,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<(), StoreError> {
+    match self_test_for(spec) {
+        SelfTest::English => {
+            crate::subtitle_transcription::self_test_managed(
+                state.local.transcription(),
+                engine,
+                model,
+                fence,
+                admission,
+                cancel,
+            )
+            .await
+        }
+        SelfTest::GermanToEnglish => {
+            crate::subtitle_translation::runtime::self_test_translation(
+                state.local.execution(),
+                engine,
+                model,
+                spec,
+                plurx_core::store::subtitle_translation::SpeechTask::TranslateToEnglish,
+                fence,
+                admission,
+                cancel,
+            )
+            .await
+        }
+    }
+}
+
 async fn admit_model_test(
     state: &ModelWorker<'_>,
     fence: &crate::background_jobs::JobFence,
@@ -1543,6 +2073,7 @@ async fn hash_admitted_model(
 
 fn safe_operation_error(reason: &str) -> &'static str {
     let code = reason.rsplit(": ").next().unwrap_or(reason);
+    let code = code.strip_prefix("accelerator_").unwrap_or(code);
     if [
         "decode_failed",
         "no_speech_detected",
@@ -1579,12 +2110,121 @@ fn safe_operation_error(reason: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    fn observation_wire(engine: EngineObservation) -> Value {
+        serde_json::to_value(WorkerObservation {
+            node_id: "node".into(),
+            label: "node".into(),
+            eligible: true,
+            observed_at_ms: 1,
+            expires_at_ms: 2,
+            engine: Some(engine),
+            models: Vec::new(),
+            waits: Vec::new(),
+            cores: None,
+            requirements: None,
+        })
+        .expect("observation wire")
+    }
+
+    fn verified_engine(
+        device: plurxd_media::subtitle_models::RecognizerDevice,
+    ) -> Result<Engine, String> {
+        let path = std::env::current_exe().expect("test binary");
+        let open = || std::fs::File::open(&path).expect("held file");
+        let identity = plurx_core::fs_secure::local_file_identity(&open()).expect("file identity");
+        Ok(Engine {
+            device,
+            handle: open(),
+            path: path.clone(),
+            binary_sha256: "a".repeat(64),
+            adapter_contract: catalog().adapter_contract.clone(),
+            platform: "macos-arm64".into(),
+            identity,
+            self_test_handle: open(),
+            self_test_identity: identity,
+            self_test_sha256: "b".repeat(64),
+        })
+    }
+
+    #[test]
+    fn engine_observation_carries_the_verified_device() {
+        use plurxd_media::subtitle_models::RecognizerDevice::{Cpu, Metal};
+        for (device, name) in [(Cpu, "cpu"), (Metal, "metal")] {
+            let engine = EngineObservation::observed(verified_engine(device).as_ref());
+            assert_eq!(engine.device, name);
+            let wire = observation_wire(engine.clone());
+            assert_eq!(wire["engine"]["device"], name);
+            let parsed: WorkerObservation = serde_json::from_value(wire).expect("parsed");
+            assert!(parsed.bounded("node"));
+            assert_eq!(parsed.engine, Some(engine));
+        }
+        let absent = EngineObservation::observed(Err(&"packaged_engine_missing".to_owned()));
+        assert_eq!(
+            (absent.status.as_str(), absent.device.as_str()),
+            ("missing", "")
+        );
+        assert_eq!(observation_wire(absent)["engine"]["device"], "");
+    }
+
+    #[test]
+    fn engine_device_is_compatible_between_releases() {
+        // The released parser's shape, which ignores what it does not know.
+        #[derive(Deserialize)]
+        struct ReleasedEngine {
+            contract: String,
+            platform: String,
+            binary_sha256: String,
+            status: String,
+        }
+        let newer = observation_wire(EngineObservation::observed(
+            verified_engine(plurxd_media::subtitle_models::RecognizerDevice::Metal).as_ref(),
+        ));
+        let released: ReleasedEngine =
+            serde_json::from_value(newer["engine"].clone()).expect("released parser");
+        assert_eq!(released.contract, catalog().adapter_contract);
+        assert_eq!(released.platform, "macos-arm64");
+        assert_eq!(released.binary_sha256, "a".repeat(64));
+        assert_eq!(released.status, "available");
+
+        let mut wire = newer;
+        let fields = wire["engine"].as_object_mut().expect("engine object");
+        fields.remove("device").expect("device on the wire");
+        let older: WorkerObservation = serde_json::from_value(wire.clone()).expect("older peer");
+        assert_eq!(older.engine.expect("engine").device, "cpu");
+
+        // A device a later release names must not invalidate the observation.
+        wire["engine"]["device"] = "later".into();
+        let later: WorkerObservation = serde_json::from_value(wire.clone()).expect("later peer");
+        assert!(later.bounded("node"));
+        wire["engine"]["device"] = "x".repeat(17).into();
+        let oversize: WorkerObservation = serde_json::from_value(wire).expect("parsed");
+        assert!(!oversize.bounded("node"));
+    }
+
     use super::test_fixture::SubtitleWorkerFixture;
     use super::*;
     use plurx_core::store::{
         background_jobs::{CancelJob, ClaimJob, ClaimOutcome, JobState},
         SqliteStore,
     };
+
+    /// The running proof holds a session, which must not be reported as why
+    /// that proof has not happened.
+    #[tokio::test]
+    async fn a_running_gpu_proof_is_not_asked_for_capacity() {
+        let root = crate::test_tempdir().expect("root");
+        let models = Runtime::new(root.path());
+        models.open_gpu_part("m", "gpu_verification_pending").await;
+        assert!(models.gpu_part_to_schedule("m").await.is_some());
+        models.set_gpu_proving("m", true).await;
+        assert!(models.gpu_part_to_schedule("m").await.is_none());
+        models.set_gpu_proving("m", false).await;
+        assert!(models.gpu_part_to_schedule("m").await.is_some());
+        models
+            .note_gpu_part("m", "gpu_self_test_failed", true)
+            .await;
+        assert!(models.gpu_part_to_schedule("m").await.is_none());
+    }
     fn state(root: &Path) -> SubtitleWorkerFixture {
         SubtitleWorkerFixture::new(
             root,
@@ -1691,6 +2331,7 @@ mod tests {
                     token,
                     source,
                     receipt,
+                    engines: Vec::new(),
                     now_ms: now + 2,
                 })
                 .await
@@ -1711,6 +2352,7 @@ mod tests {
                     token,
                     source,
                     receipt,
+                    engines: Vec::new(),
                     now_ms: now + 1,
                 })
                 .await

@@ -305,7 +305,7 @@ struct PlayerMetadataBadgeView: View {
                     Text(mark)
                 }
             }
-            .opacity(badge.dimmed ? PlayerMetadataBadgeMetrics.dimmedOpacity : 1)
+            .opacity(badge.dimmed ? Palette.textOpacity(PlayerMetadataBadgeMetrics.dimmedOpacity) : 1)
             if let renderedMark = badge.renderedMark {
                 Text("→ \(renderedMark)")
             }
@@ -984,7 +984,7 @@ struct PlayerView: View {
                 surfaceChanged: { surface, attached in controller.attachPlaybackSurface(surface, attached: attached) },
                 pictureInPicture: pictureInPicture,
                 pgsOverlay: controller.pgsOverlayWindow,
-                captionWindow: controller.progressiveCaptions.window,
+                captionWindow: controller.deviceCaptions.window ?? controller.progressiveCaptions.window,
                 captionHint: controller.captionHintSource,
                 captionPlacementChanged: { controller.noteCaptionPlacement($0) },
                 allowsAutomaticPictureInPicture: !controller.progressiveCaptionOutputSelected,
@@ -1142,6 +1142,7 @@ struct PlayerView: View {
                 }
             }
         }
+        .marqueeDarkGround()
         .diagnosticReportHost(owner: "player")
         .remoteScope(remoteScope)
         .background(RemoteOwnedPresentationProbe(navigation: remoteNavigation, token: remoteOwner, scope: remoteScope))
@@ -2208,7 +2209,7 @@ struct PlayerView: View {
         return VStack(spacing: 10) {
             Text(message)
                 .font(.system(.caption, design: .monospaced))
-                .foregroundColor(.white)
+                .foregroundColor(Palette.accentInk)
             if !actions.isEmpty {
                 HStack(spacing: 12) {
                     ForEach(actions, id: \.self) { action in
@@ -2317,14 +2318,14 @@ struct PlayerView: View {
             Button("Try Again") {
                 controller.retryAfterPlaybackFailure()
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(.accentProminent)
             .tint(Palette.accent)
             #if os(tvOS)
             .focused($focusedControl, equals: .retry)
             #endif
         case .signIn:
             Button("Sign In") { signInAfterPlaybackFailure() }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.accentProminent)
                 .tint(Palette.accent)
                 #if os(tvOS)
                 .focused($focusedControl, equals: .signIn)
@@ -2865,6 +2866,38 @@ struct PlayerView: View {
         return choices
     }
 
+    /// "Caption on this device", for both subtitle menus.
+    fileprivate static func deviceCaptionChoices(_ controller: PlayerController) -> [RemoteChoice] {
+        guard controller.offersDeviceCaptions else { return [] }
+        let session = controller.deviceCaptions
+        var choices = [RemoteChoice(
+            id: "device-captions",
+            label: session.selected ? "Stop device captions" : "Caption on this device",
+            selected: session.selected,
+            detail: deviceCaptionDetail(session.support, language: session.language)
+        ) {
+            controller.selectDeviceCaptions()
+        }]
+        if session.choosingLanguage {
+            choices += session.languages.map { language in
+                RemoteChoice(id: "device-captions-\(language)",
+                             label: "Spoken language: \(languageName(language) ?? language)", selected: false) {
+                    controller.selectDeviceCaptions(language: language)
+                }
+            }
+        }
+        return choices
+    }
+
+    private static func deviceCaptionDetail(_ support: DeviceSpeechSupport?, language: String?) -> String {
+        switch support {
+        case .unavailable(let reason): return reason
+        case .downloadable: return "Downloads a language model from Apple first"
+        case .installed: return "Spoken language \u{00B7} this device"
+        case nil: return language == nil ? "Choose the spoken language" : "Spoken language \u{00B7} this device"
+        }
+    }
+
     private var aiSubtitleRemoteLanguageChoices: [RemoteChoice] {
         guard controller.progressiveCaptions.selected, controller.progressiveCaptions.aiRoute != "text" else { return [] }
         let change = RemoteChoice(id: "ai-language", label: "Wrong language?", selected: false) {
@@ -2894,6 +2927,7 @@ struct PlayerView: View {
                     controller.selectAISubtitles()
                 }
             ] : []) + Self.aiSubtitleRemoteOptions(controller) + aiSubtitleRemoteLanguageChoices
+                + Self.deviceCaptionChoices(controller)
         case .quality:
             return [RemoteChoice(id: "auto", label: "Auto", selected: controller.selectedHeight == nil && !controller.selectedQualityIsOriginal) { controller.selectQuality(nil) },
                     RemoteChoice(id: "original", label: "Original", selected: controller.selectedQualityIsOriginal) { controller.selectOriginalQuality() }] + controller.qualityRungs.map { rung in
@@ -3443,6 +3477,7 @@ private struct PlayerChrome: View {
             })
                 .padding(16)
                 .frame(minWidth: 260, maxWidth: 340, alignment: .leading)
+                .ownGround()
                 .presentationCompactAdaptation(.popover)
         }
         #else
@@ -3475,7 +3510,7 @@ private struct PlayerChrome: View {
         .buttonStyle(TVReadableButtonStyle(prominent: true))
         .focused($focusedControl, equals: .marker)
         #else
-        .buttonStyle(.borderedProminent)
+        .buttonStyle(.accentProminent)
         .tint(Palette.accent)
         #endif
         .onAppear { controller.reportMarkerOffer(marker) }
@@ -3679,6 +3714,7 @@ private struct PlayerChrome: View {
             }
             .padding(48)
             .buttonStyle(TVReadableButtonStyle(prominent: false))
+            .ownGround()
             .diagnosticReportHost(owner: "player-more")
         }
         #endif
@@ -3708,7 +3744,7 @@ private struct PlayerChrome: View {
             // The name outranks the value: if the row is short of width, the
             // value truncates and the control keeps saying what it is.
             Text(name).layoutPriority(1)
-            Text(value).opacity(0.62)
+            Text(value).opacity(Palette.textOpacity(0.62))
         }
     }
     #endif
@@ -4175,7 +4211,7 @@ private struct PlayerOptionMenuControl: View {
         }
         .accessibilityLabel(accessibilityLabel)
         .popover(isPresented: isPresented, arrowEdge: .bottom) {
-            panel
+            panel.ownGround()
         }
     }
 
@@ -4324,6 +4360,16 @@ private struct PlayerOptionMenuControl: View {
                 VStack(alignment: .leading) {
                     Text(controller.progressiveCaptions.selected ? "Stop AI subtitles" : "AI subtitles")
                     if let detail = controller.progressiveCaptions.aiOptions?.label {
+                        Text(detail).font(.caption)
+                    }
+                }
+            }
+        }
+        ForEach(PlayerView.deviceCaptionChoices(controller)) { choice in
+            Button(action: choice.choose) {
+                VStack(alignment: .leading) {
+                    Text(choice.label)
+                    if let detail = choice.detail {
                         Text(detail).font(.caption)
                     }
                 }

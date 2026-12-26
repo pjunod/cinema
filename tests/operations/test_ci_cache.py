@@ -115,7 +115,6 @@ class CiCacheContractCase(unittest.TestCase):
         self.assertIn("CARGO_INCREMENTAL=0", action)
         self.assertIn("uses: https://github.com/Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c", action)
         self.assertNotIn("uses: https://github.com/Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c", workflow)
-        self.assertIn("needs.scope.outputs.execution_mode", workflow)
         self.assertNotIn('$CARGO_TARGET_DIR/${{ matrix.target }}', workflow)
         self.assertEqual(
             workflow.count("uses: ./.github/actions/cargo-cache\n"),
@@ -126,11 +125,9 @@ class CiCacheContractCase(unittest.TestCase):
             ".forgejo/workflows/ci.yml",
             ".forgejo/workflows/effort-ci.yml",
             ".forgejo/workflows/store-shards.yml",
-            ".forgejo/workflows/cluster-store-backstop.yml",
         ):
             text = (ROOT / caller).read_text(encoding="utf-8")
             self.assertNotIn("persistent-eligible", text)
-            self.assertNotIn("          execution-mode:", text)
         effort = (ROOT / ".forgejo/workflows/effort-ci.yml").read_text(
             encoding="utf-8"
         )
@@ -140,7 +137,6 @@ class CiCacheContractCase(unittest.TestCase):
         )
         for lane in (
             "rust-gate",
-            "cluster-store-legacy",
             "cluster-topology",
             "cluster-wal",
             "cluster-daemon",
@@ -1165,41 +1161,6 @@ class CiCacheContractCase(unittest.TestCase):
         self.assertIn('marker="$(dirname -- "$target_dir")/.last-used"', pruner)
         self.assertIn("cache remains over budget", pruner)
 
-    def test_execution_mode_is_explicit_and_fails_safe_to_legacy(self):
-        script = ROOT / "scripts/ci-execution-mode"
-        self.assertTrue(script.stat().st_mode & 0o111)
-        help_result = subprocess.run(
-            [str(script), "--help"],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        self.assertIn("legacy|shadow|accelerated", help_result.stdout)
-        for mode in ("legacy", "shadow", "accelerated"):
-            resolved = subprocess.run(
-                [str(script), "resolve", mode],
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(resolved.stdout.strip(), mode)
-        invalid = subprocess.run(
-            [str(script), "resolve", "surprise"],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        self.assertEqual(invalid.stdout.strip(), "legacy")
-        self.assertIn("::warning::Unknown CI_EXECUTION_MODE", invalid.stderr)
-
-        workflow = (ROOT / ".forgejo/workflows/ci.yml").read_text(encoding="utf-8")
-        effort = (ROOT / ".forgejo/workflows/effort-ci.yml").read_text(
-            encoding="utf-8"
-        )
-        for text in (workflow, effort):
-            self.assertIn("vars.CI_EXECUTION_MODE || 'legacy'", text)
-            self.assertIn("scripts/ci-execution-mode resolve", text)
-
     def test_cache_floor_is_satisfiable_on_the_smallest_runner_disk(self):
         """A reserve larger than the disk is a reserve that can never be met.
 
@@ -1629,6 +1590,149 @@ class CiCacheContractCase(unittest.TestCase):
                         self.assertIn("Cargo compiler cache: none", result.stdout)
                     else:
                         self.assertEqual(outputs["compiler_cache_gb"], expected)
+
+    def test_the_compiler_cache_server_outlives_a_long_test_run(self) -> None:
+        # sccache exits after ten idle minutes by default. A development
+        # check often tests for longer than that after its build, and the
+        # closing step then has no server to report the job's hit counts.
+        workflow = (ROOT / ".forgejo/workflows/compile.yml").read_text()
+        start = workflow.index('socket="$RUNNER_TEMP/plurx-sccache.sock"')
+        launched = workflow.index('"$dir/sccache" --start-server', start)
+        self.assertIn("SCCACHE_IDLE_TIMEOUT=0", workflow[start:launched])
+        # A client that has to start the server again must start it the same way.
+        exported = workflow[launched : workflow.index('>> "$GITHUB_ENV"', launched)]
+        self.assertIn('echo "SCCACHE_IDLE_TIMEOUT=0"', exported)
+
+    def test_a_large_firecracker_disk_sets_room_aside_for_the_compiler_cache(self):
+        gib = 1024 * 1024
+        # Sizes in GiB. `old` lanes are listed oldest first; `compile` is the
+        # job's own lane. The fake du and df count only directories that still
+        # exist, so what the pruner deletes is really freed.
+        cases = {
+            # Three lanes fill the budget (68): the oldest goes, sccache gets
+            # its bound. The rule before this one deleted nothing and granted
+            # nothing.
+            "full disk": dict(
+                disk=95, other=1, compile=21, old={"rust-gate": 18, "rust-units": 21},
+                home=3, sccache=4, pruned_to=62, gone={"rust-gate"}, grant="10",
+            ),
+            # Everything fits beside a full sccache: no lane is evicted for
+            # room the small compile target never uses.
+            "fits": dict(
+                disk=95, other=3, compile=8, old={"rust-gate": 18, "rust-units": 18},
+                home=3, sccache=10, pruned_to=66, gone=set(), grant="10",
+            ),
+            # A budget of 52 holds two lanes and sccache but not the Cargo
+            # home as well: nothing is set aside, so the lanes do not evict
+            # each other every job.
+            "threshold": dict(
+                disk=78, other=0, compile=21, old={"rust-units": 21},
+                home=3, sccache=0, pruned_to=52, gone=set(), grant=None,
+            ),
+            # Another executor's root is not in this budget: the old rule.
+            "sibling": dict(
+                disk=120, other=1, compile=0, old={"rust-units": 10},
+                home=5, sccache=0, sibling=17, pruned_to=76, gone=set(), grant="10",
+            ),
+            "small disk": dict(
+                disk=58, other=1, compile=21, old={},
+                home=3, sccache=0, pruned_to=31, gone=set(), grant=None,
+            ),
+            "not asked for": dict(
+                disk=95, other=1, compile=21, old={"rust-gate": 18, "rust-units": 21},
+                home=3, sccache=4, pruned_to=68, gone=set(), grant=None, ask="false",
+            ),
+        }
+        for name, case in cases.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as raw:
+                fixture, tool_cache, environment = self._runner_fixture(Path(raw).resolve())
+                environment["RUNNER_NAME"] = "ci-fleet-firecracker"
+                environment["COMPILER_CACHE"] = case.get("ask", "true")
+                environment["CACHE_LANE"] = "compile"
+                runner = tool_cache / "plurx-ci/cargo" / f"ci-fleet-firecracker-uid{os.getuid()}"
+                root = runner / "rust-1.97.1"
+                sizes = {
+                    root / "compile/target": case["compile"],
+                    root / "sccache": case["sccache"],
+                    root / "cargo-home/registry/cache": case["home"],
+                }
+                for age, (lane, size) in enumerate(case["old"].items()):
+                    sizes[root / lane / "target"] = size
+                    (root / lane / "target").mkdir(parents=True)
+                    marker = root / lane / ".last-used"
+                    marker.touch()
+                    os.utime(marker, (1_000_000 + age, 1_000_000 + age))
+                if "sibling" in case:
+                    sizes[runner.with_name("ci-fleet-firecracker-uid987654")] = case["sibling"]
+                for path, size in sizes.items():
+                    if size:
+                        path.mkdir(parents=True, exist_ok=True)
+                spec = fixture / "sizes"
+                spec.write_text(
+                    "".join(f"{size * gib} {path}\n" for path, size in sizes.items() if size),
+                    encoding="utf-8",
+                )
+                environment["FAKE_SPEC"] = str(spec)
+                count = (
+                    'count() {\n'
+                    '  total=0\n'
+                    '  while read -r kib entry; do\n'
+                    '    case "$entry" in "$1"|"$1"/*) [ ! -d "$entry" ] || total=$((total + kib)) ;; esac\n'
+                    '  done < "$FAKE_SPEC"\n'
+                    '}\n'
+                )
+                (fixture / "bin" / "du").write_text(
+                    "#!/bin/sh\n" + count +
+                    'for path; do :; done\n'
+                    'real=$(cd "$path" 2>/dev/null && pwd -P) || real=$path\n'
+                    'count "$real"\n'
+                    'printf "%s\\t%s\\n" "$total" "$path"\n',
+                    encoding="utf-8",
+                )
+                (fixture / "bin" / "du").chmod(0o755)
+                (fixture / "bin" / "df").write_text(
+                    "#!/bin/sh\n" + count +
+                    f'count "{fixture}"\n'
+                    f'used=$((total + {case["other"] * gib}))\n'
+                    "printf '%s\\n' 'Filesystem 1024-blocks Used Available Capacity Mounted'\n"
+                    f"printf 'fixture %s %s %s 0%% /fixture\\n' {case['disk'] * gib} \"$used\" $(({case['disk'] * gib} - used))\n",
+                    encoding="utf-8",
+                )
+                result, outputs = self._configure(fixture, environment)
+                summary = (fixture / "summary").read_text(encoding="utf-8")
+                self.assertIn(f"- budget: {case['pruned_to']} GiB", summary)
+                for lane in case["old"]:
+                    self.assertEqual(
+                        (root / lane / "target").is_dir(), lane not in case["gone"], lane
+                    )
+                # The job's own lane, the Cargo home and sccache always survive.
+                self.assertTrue((root / "compile/target").is_dir())
+                self.assertTrue((root / "cargo-home/registry/cache").is_dir())
+                if case["sccache"]:
+                    self.assertTrue((root / "sccache").is_dir())
+                if case.get("ask") != "false":
+                    # The log names what each lane held before the prune.
+                    for lane, size in case["old"].items():
+                        self.assertIn(f" {lane} {size * 1024} MiB,", result.stdout)
+                    self.assertIn(f" Cargo home {case['home']} GiB", result.stdout)
+                set_aside = "Cargo compiler cache: room set aside" in result.stdout
+                self.assertEqual(set_aside, name in ("full disk", "fits"))
+                if case.get("ask") == "false":
+                    self.assertNotIn("Cargo compiler cache", result.stdout)
+                elif case["grant"] is None:
+                    self.assertNotIn("compiler_cache_dir", outputs)
+                    self.assertIn(
+                        "Cargo compiler cache: none (the runner cache budget or disk has no room)"
+                        f" on a {case['disk']} GiB disk",
+                        result.stdout,
+                    )
+                else:
+                    self.assertEqual(outputs["compiler_cache_gb"], case["grant"])
+                    self.assertIn(
+                        f"Cargo compiler cache: up to {case['grant']} GiB, {case['sccache'] * 1024} MiB"
+                        f" kept from earlier jobs, on a {case['disk']} GiB disk",
+                        result.stdout,
+                    )
 
     def test_compiler_cache_shares_the_runner_budget_across_uids(self):
         with tempfile.TemporaryDirectory() as directory:

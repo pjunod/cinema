@@ -1,7 +1,0 @@
-[[fixes]]
-id = "apple.paused-reopen-matches-display"
-commits = ["a026a65f6cd230dde045f797e88aec16518e97ce"]
-source = "clients/apple/Sources/PlayerController.swift"
-source_anchor = "await itemPreparation.display(item)"
-test = "clients/apple/Tests/PlayerOperationOwnershipTests.swift"
-test_anchor = "func testPausedReopenMatchesTheDisplayBeforeItsItemAttaches()"

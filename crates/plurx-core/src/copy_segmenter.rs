@@ -284,6 +284,10 @@ pub trait CopyPublicationSink {
     /// completes a segment. The finest progress this pipe can show.
     fn observe_fragment(&mut self, _fragment: &fmp4::Fragment) {}
 
+    /// The lead to name in every playlist, known before the first segment is
+    /// written (`fmp4::picture_lead_line`).
+    fn set_picture_lead(&mut self, lead_ms: u32);
+
     fn torn_down(&self) -> impl std::future::Future<Output = bool> + Send;
     fn write_init(
         &mut self,
@@ -308,6 +312,10 @@ pub fn converted_dolby_vision_record(file: &MediaFile) -> Result<fmp4::DolbyVisi
     fmp4::DolbyVisionRecord::new(8, level, false, true, true, 1).map_err(|error| error.to_string())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one copy's pipe, sink, policy, source and clock, each owned by its caller"
+)]
 pub async fn run_copy_pipe<R: AsyncRead + Unpin, S: CopyPublicationSink>(
     src: R,
     sink: &mut S,
@@ -315,6 +323,7 @@ pub async fn run_copy_pipe<R: AsyncRead + Unpin, S: CopyPublicationSink>(
     limits: Limits,
     source: &MediaFile,
     video: CopyVideoOptions,
+    film_zero_seconds: Option<u32>,
     cancellation: Option<&tokio_util::sync::CancellationToken>,
 ) -> Outcome {
     run_copy_pipe_with(
@@ -324,6 +333,7 @@ pub async fn run_copy_pipe<R: AsyncRead + Unpin, S: CopyPublicationSink>(
         limits,
         source,
         video,
+        film_zero_seconds,
         None,
         cancellation,
     )
@@ -333,6 +343,10 @@ pub async fn run_copy_pipe<R: AsyncRead + Unpin, S: CopyPublicationSink>(
 /// The admitted copy graph moves this exact parser reservation into the
 /// original registered task. An overflowing box or input buffer refuses the
 /// stream without silently growing the native-work partition.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one copy's pipe, sink, policy, source and clock, each owned by its caller"
+)]
 pub async fn run_copy_pipe_prepared<R: AsyncRead + Unpin, S: CopyPublicationSink>(
     src: R,
     sink: &mut S,
@@ -340,6 +354,7 @@ pub async fn run_copy_pipe_prepared<R: AsyncRead + Unpin, S: CopyPublicationSink
     limits: Limits,
     source: &MediaFile,
     video: CopyVideoOptions,
+    film_zero_seconds: Option<u32>,
     parser: PreparedCopyParser,
 ) -> Outcome {
     run_copy_pipe_with(
@@ -349,6 +364,7 @@ pub async fn run_copy_pipe_prepared<R: AsyncRead + Unpin, S: CopyPublicationSink
         limits,
         source,
         video,
+        film_zero_seconds,
         Some(parser),
         None,
     )
@@ -366,6 +382,7 @@ async fn run_copy_pipe_with<R: AsyncRead + Unpin, S: CopyPublicationSink>(
     limits: Limits,
     source: &MediaFile,
     video: CopyVideoOptions,
+    film_zero_seconds: Option<u32>,
     parser: Option<PreparedCopyParser>,
     cancellation: Option<&tokio_util::sync::CancellationToken>,
 ) -> Outcome {
@@ -778,9 +795,14 @@ async fn run_copy_pipe_with<R: AsyncRead + Unpin, S: CopyPublicationSink>(
                             } else {
                                 Segmenter::starting_at(init, policy, sink.first_media_sequence())
                             };
-                        segmenter = Some(candidate.retaining_hevc_parameter_sets(
-                            retain_hevc_parameter_sets && !guard_dvh1,
-                        ));
+                        segmenter = Some(
+                            candidate
+                                .retaining_hevc_parameter_sets(
+                                    retain_hevc_parameter_sets && !guard_dvh1,
+                                )
+                                .placing_film_zero(film_zero_seconds)
+                                .leading_with_soundtrack(true),
+                        );
                     }
                     if let Some(init) = guarded_dvh1_init.as_ref() {
                         if let Err(error) = fmp4::validate_rolling_dvh1_fragment(init, &fragment) {
@@ -793,6 +815,9 @@ async fn run_copy_pipe_with<R: AsyncRead + Unpin, S: CopyPublicationSink>(
                     sink.observe_fragment(&fragment);
                     match seg.push(fragment) {
                         Ok(Some(published)) => {
+                            if let Some(lead_ms) = seg.picture_lead_ms() {
+                                sink.set_picture_lead(lead_ms);
+                            }
                             if let Err(e) = sink.write_segment(&published).await {
                                 if let PublishError::Contract(reason) = e {
                                     return Outcome::Unsupported(reason);
@@ -888,6 +913,9 @@ async fn finish<S: CopyPublicationSink>(
         // stops growing.
         match seg.finish() {
             Ok(published) => {
+                if let Some(lead_ms) = seg.picture_lead_ms() {
+                    sink.set_picture_lead(lead_ms);
+                }
                 for segment in published {
                     if let Err(e) = sink.write_segment(&segment).await {
                         if let PublishError::Contract(reason) = e {

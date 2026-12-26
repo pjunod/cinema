@@ -91,7 +91,7 @@ struct PlaybackFileContext: Hashable {
         else { throw APIError.badURL }
         let data = try await SharedDecisionClient.detail(reference: reference, transport: transport, expected: auth)
         let current = Session.shared.playbackAuthorization
-        guard current.generation == auth.generation, current.origin == auth.origin,
+        guard current.generation == auth.generation, Session.shared.isSameServer(auth.origin),
               current.token == auth.token, data.count <= 4_194_304,
               let detail = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let files = detail["files"] as? [[String: Any]]
@@ -140,7 +140,7 @@ struct PlaybackFileContext: Hashable {
     private func requireCurrent() throws {
         if reference != nil {
             let auth = Session.shared.playbackAuthorization
-            guard auth.generation == accountGeneration, auth.origin == accountOrigin, auth.token != nil
+            guard auth.generation == accountGeneration, let accountOrigin, Session.shared.isSameServer(accountOrigin), auth.token != nil
             else { throw APIError.badURL }
         }
     }

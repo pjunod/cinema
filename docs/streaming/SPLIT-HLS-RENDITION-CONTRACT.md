@@ -212,9 +212,10 @@ Indexed split serves only AVC video and has no DTS rendition. A
 split-capable client therefore keeps the qualified muxed copy of the soundtrack selected at create: TrueHD or DTS
 on HEVC titles, DTS on AVC ones, on both the prepared and the rolling muxed
 copy. A title started on another soundtrack is still split, and switching to
-DTS inside that session plays an encoded rendition. An AVC title with TrueHD
-stays split when the client admits the prepared split rendition. Until that
-rendition is ready, such a title still encodes its audio.
+DTS inside that session plays an encoded rendition. A client that admits the prepared TrueHD
+rendition offers both for an AVC title: the owner issues the split when that
+rendition is ready. Until then it queues the preparation and serves the muxed
+TrueHD copy, so that play has no in-place soundtrack switching.
 
 A Dolby Vision source delivered as its HDR10 base layer keeps its split only
 where a picture upgrade can follow, because the in-place upgrade rides on the

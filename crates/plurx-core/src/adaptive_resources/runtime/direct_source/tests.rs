@@ -825,6 +825,59 @@ async fn last_shared_domain_restores_original_selector_after_busy_finalization()
         .expect("known retirement remains idempotent");
 }
 
+/// A source that arrives while the last one is still settling the shared
+/// domain is told so, reserves nothing, and opens once the domain has gone.
+#[tokio::test]
+async fn a_source_arriving_while_the_domain_closes_waits_and_then_opens() {
+    let root = crate::test_tempdir().expect("actual isolated journal");
+    let path = root.path().join("closing-domain.bin");
+    std::fs::write(&path, b"original").unwrap();
+    let runtime = actual_runtime(root.path());
+    let (owner, app) = runtime
+        .prepare_direct_source(local_request(path.clone(), 31, 1), deadline())
+        .unwrap();
+    owner.open(deadline()).await.unwrap();
+    // This alias holds the domain in its closing state for as long as we like.
+    let busy = owner.preparation.clone();
+    let mut ticket = owner.prepare_retirement(deadline()).await.unwrap();
+    drop(owner);
+    drop(app);
+    assert!(ticket.finish_retirement(deadline()).await.is_err());
+
+    let refused = runtime
+        .prepare_direct_source(local_request(path.clone(), 32, 1), deadline())
+        .err()
+        .expect("a closing domain takes no new source");
+    assert!(refused.read_domain_closing());
+    assert!(refused.definitely_before_reservation());
+    assert_eq!(
+        runtime.accounting().unwrap().used,
+        ResourceVector::default()
+    );
+    assert!(runtime
+        .direct_read_domain_open(Instant::now() + Duration::from_millis(50))
+        .await
+        .expect_err("the wait ends at its deadline")
+        .read_domain_closing());
+
+    let waiting = tokio::spawn({
+        let runtime = Arc::clone(&runtime);
+        async move { runtime.direct_read_domain_open(deadline()).await }
+    });
+    tokio::task::yield_now().await;
+    assert!(!waiting.is_finished());
+    drop(busy);
+    ticket.finish_retirement(deadline()).await.unwrap();
+    waiting
+        .await
+        .unwrap()
+        .expect("woken when the domain leaves");
+    let (next, _next_app) = runtime
+        .prepare_direct_source(local_request(path, 32, 1), deadline())
+        .expect("the next source opens a new domain");
+    next.open(deadline()).await.unwrap();
+}
+
 #[tokio::test]
 async fn source_retry_finishes_after_other_member_finalizes_shared_domain() {
     let root = crate::test_tempdir().expect("actual isolated journal");

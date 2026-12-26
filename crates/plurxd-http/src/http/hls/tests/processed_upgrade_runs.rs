@@ -310,6 +310,170 @@ async fn the_upgrade_positions_its_trial_and_stage_at_the_viewer_not_the_start()
 
 }
 
+/// 2026-12-23: an iPhone's first-frame report started its upgrade 6 s before
+/// its first control exchange named the client. The trial began 8 s ahead
+/// instead of 12 s, so the viewer passed the successor's start before its
+/// private runway was rendered and the ordinary picture stayed.
+#[tokio::test]
+async fn an_upgrade_started_before_the_first_exchange_leaves_the_runway_lead() {
+    use plurx_core::scan::dv_title::{DvTitleStats, TitleConstant, TitleElKind};
+    let dir = crate::test_tempdir().expect("state dir");
+    let playback = unique_playback_id("upgrade-unnamed-client");
+    let (fixture, session_id, route) = staging_fixture_for_playback(dir.path(), &playback).await;
+    super::hooks::prime_prepared_successors(&fixture.state, true);
+    let file = fixture
+        .store
+        .get_file(fixture.file_id())
+        .await
+        .expect("source read")
+        .expect("the fixture's source");
+    let stats = DvTitleStats {
+        schema: plurx_core::scan::dv_title::SCHEMA,
+        complete: true,
+        decoded_frames: 1,
+        valid_l1_frames: 1,
+        missing_l1_frames: 0,
+        invalid_l1_frames: 0,
+        max_l1_pq: Some(2_000),
+        mastering_luminance: TitleConstant::Unknown,
+        mastering_primaries: TitleConstant::Unknown,
+        el_kind: TitleConstant::Consistent(TitleElKind::Fel),
+    };
+    let mut probe = plurx_core::domain::ProbeResult {
+        duration_ms: file.duration_ms,
+        container: file.container.clone(),
+        video_codec: file.video_codec.clone(),
+        width: file.width,
+        height: file.height,
+        audio_streams: file.audio_streams.clone(),
+        raw_json: Some(
+            serde_json::json!({ (plurx_core::scan::dv_title::PROBE_FIELD): stats }).to_string(),
+        ),
+        ..Default::default()
+    };
+    probe.dolby_vision.profile = Some(7);
+    // A new row: saving over an existing one drops its recorded title scan.
+    let measured = fixture
+        .store
+        .upsert_file(
+            file.item_id,
+            "/media/measured-fel.mkv",
+            file.size,
+            file.mtime,
+            &probe,
+        )
+        .await
+        .expect("a title measured as full enhancement layer");
+    let recipe: RemoteStartRequest =
+        serde_json::from_str(&route.recipe_json).expect("the route's recipe");
+    let mut request = recipe.request;
+    request.file_id = measured;
+    let user_id = route.principal.local_user_id().expect("a local viewer");
+    super::processed_upgrade::register(super::processed_upgrade::UpgradeIntent {
+        user_id,
+        playback_id: route.playback_id.clone(),
+        session_id: session_id.clone(),
+        incarnation_id: route.incarnation_id.clone(),
+        request,
+        hdr10_intent: false,
+        auto_policy: false,
+        network: None,
+        network_prior: None,
+        incumbent_receipt: None,
+    });
+    let (intent, run) = super::processed_upgrade::take_on_first_frame(user_id, &session_id)
+        .expect("the first frame takes the upgrade");
+    let asked = std::sync::Mutex::new(None);
+    let outcome = super::processed_upgrade::run_upgrade_with(
+        &fixture.state,
+        &intent,
+        &run,
+        |request, _recovery| {
+            *asked.lock().expect("asked") = Some(request.start_seconds);
+            std::future::ready(Err("test trial".to_owned()))
+        },
+    )
+    .await;
+    assert_eq!(outcome, "declined");
+    let asked = asked.lock().expect("asked").expect("the trial was reached");
+    assert!(
+        (12.0..20.0).contains(&asked),
+        "the trial's 8 s budget and the 4 s runway lead: {asked} s"
+    );
+}
+
+/// The exchange that names the client also decides whether its runway may be
+/// rendered now. Staging's budget is fixed and its refusal final, so a paused
+/// viewer, a far one and a client that never waits keep the ordinary wait.
+#[tokio::test]
+async fn a_client_named_after_the_trial_starts_its_runway_only_while_playing_toward_it() {
+    use crate::playback_control::{ClientPlatform, PlaybackDemand, RenderState};
+    let playing = (PlaybackDemand::Active, RenderState::Rendering);
+    let paused = (PlaybackDemand::Hold, RenderState::Rendering);
+    for (case, platform, (demand, render_state), floor_ms, starts) in [
+        ("apple", ClientPlatform::Apple, playing, 40_000, true),
+        ("android", ClientPlatform::Android, playing, 40_000, true),
+        ("web", ClientPlatform::Web, playing, 40_000, false),
+        ("paused", ClientPlatform::Apple, paused, 40_000, false),
+        ("far", ClientPlatform::Apple, playing, 90_000, false),
+    ] {
+        let dir = crate::test_tempdir().expect("state dir");
+        let playback = unique_playback_id("upgrade-named-late");
+        let (fixture, session_id, route) =
+            staging_fixture_for_playback(dir.path(), &playback).await;
+        super::hooks::prime_prepared_successors(&fixture.state, true);
+        let mut request = control_request(route.incarnation_id.clone());
+        request.position_ms = 30_000;
+        request.buffered_from_ms = Some(28_000);
+        request.buffered_through_ms = 50_000;
+        request.demand = demand;
+        request.render_state = render_state;
+        request
+            .capabilities
+            .as_mut()
+            .expect("the exchange's capabilities")
+            .platform = platform;
+        let (status, body) = control_body(
+            control_local_inner(
+                &fixture.state,
+                &route,
+                request,
+                unix_ms().saturating_add(4_000),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{case}: {body}");
+        let recipe: RemoteStartRequest =
+            serde_json::from_str(&route.recipe_json).expect("the route's recipe");
+        let intent = super::processed_upgrade::UpgradeIntent {
+            user_id: route.principal.local_user_id().expect("a local viewer"),
+            playback_id: route.playback_id.clone(),
+            session_id,
+            incarnation_id: route.incarnation_id.clone(),
+            request: recipe.request,
+            hdr10_intent: false,
+            auto_policy: false,
+            network: None,
+            network_prior: None,
+            incumbent_receipt: None,
+        };
+        let limit = std::time::Duration::from_secs(if starts { 20 } else { 1 });
+        let started = tokio::time::timeout(
+            limit,
+            super::processed_upgrade::await_named_runway_client(
+                &fixture.state,
+                &intent,
+                &route,
+                floor_ms,
+            ),
+        )
+        .await
+        .ok();
+        assert_eq!(started, starts.then_some(floor_ms), "{case}");
+    }
+}
+
 #[tokio::test]
 async fn a_trial_without_an_eligible_stream_reports_its_decline() {
     let dir = crate::test_tempdir().expect("state dir");
@@ -1292,6 +1456,7 @@ async fn staged_processing_delivery_round_trip(profile81: bool, verified: bool) 
                 dolby_vision: dv,
                 audio_streams: vec![plurx_core::domain::AudioStream {
                     stream_id: None,
+                    sample_entry: None,
                     commentary: false,
                     descriptions: false,
                     profile: None,

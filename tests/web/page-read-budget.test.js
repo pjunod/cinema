@@ -1497,8 +1497,9 @@ test("Settings executes exact required and secondary waves for every tab", async
     // readings arrive behind them because one of them asks membership for the
     // local applied roster.
     developer:{required:["/settings"],secondary:["/developer/readiness"]},
-    standalone:{tab:"cluster",clustered:false,required:[],secondary:[]},
-    sqlite:{tab:"cluster",legacy:true,roster:{unavailable:true,code:"membership_unavailable"},required:["/cluster/nodes"],secondary:[]},
+    // Without a cluster the section still holds the public address.
+    standalone:{tab:"cluster",clustered:false,required:[],secondary:["/settings"]},
+    sqlite:{tab:"cluster",legacy:true,roster:{unavailable:true,code:"membership_unavailable"},required:["/cluster/nodes"],secondary:["/settings"]},
   };
   for(const [caseName,expected] of Object.entries(cases)){
     const tab=expected.tab||caseName;
@@ -1532,8 +1533,11 @@ test("Settings executes exact required and secondary waves for every tab", async
       ()=>{},(_,__,phase)=>phases.push(phase),{getElementById:()=>null},
     );
     const load=harness.load(); await nextTurn();
-    assert.deepEqual(requests.map(request=>request.url),expected.required,`${tab} required wave`);
-    for(const request of requests.slice()) request.resolve(
+    // With nothing required there is nothing to wait for: the secondary wave is
+    // already out, and it is still pending below.
+    assert.deepEqual(requests.map(request=>request.url),
+      expected.required.length?expected.required:expected.secondary,`${caseName} required wave`);
+    for(const request of requests.slice(0,expected.required.length)) request.resolve(
       request.url==="/settings"?{}:request.url==="/trakt/status"?{}:
         request.url==="/system"?{}:request.url==="/cluster/nodes"?(expected.roster||{nodes:[]}):[],
     );

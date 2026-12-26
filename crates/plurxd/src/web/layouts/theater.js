@@ -98,7 +98,7 @@ function theaterChrome(active, inner){
     ? `<button class="ghost sm getappbtn" onclick="showInstall()" title="Install the ${APP_NAME} app">Get app</button>` : "";
   mountLayoutFrame(`
    <div class="layout-frame" data-layout-shell><header class="th-top">
-     <a href="#/" class="logo">${APP_NAME}</a>
+     <a href="#/" class="logo">${APP_NAME}</a>${nodeLabelHtml()}
      <nav class="th-nav" aria-label="Main">${theaterNavHtml(active)}</nav>
      <span class="spacer"></span>
      <button class="dvr-global" id="dvr-global" onclick="location.hash='#/activity'" aria-label="Recording status"></button>
@@ -444,7 +444,7 @@ function theaterItemBody(p){
       <div class="th-dposter">${artHtml(it)}</div>
       <div class="th-fg">${crumbs}
         ${kick?`<div class="th-kick">${kick}</div>`:''}
-        <h1>${esc(it.title)}${editBtn}${artBtn}${p.canFixMatch?fixMatchButton(p,"th-admin"):""}</h1>${bookByline(it)}
+        <h1>${itemTitleHtml(it)}${editBtn}${artBtn}${p.canFixMatch?fixMatchButton(p,"th-admin"):""}</h1>${bookByline(it)}
         ${chips.length?`<div class="chips">${chips.join("")}</div>`:''}
         ${ratingsSlot(it)}
         ${(it.tags&&it.tags.length)?`<div class="chips th-tags">${it.tags.map(t=>`<span>${esc(t)}</span>`).join("")}</div>`:''}

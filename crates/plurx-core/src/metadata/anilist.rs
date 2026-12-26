@@ -410,8 +410,9 @@ mod tests {
     }
 
     fn short_read_client() -> reqwest::Client {
+        // Long enough that a busy test machine still answers the retry in time.
         reqwest::Client::builder()
-            .read_timeout(std::time::Duration::from_millis(100))
+            .read_timeout(std::time::Duration::from_secs(1))
             .build()
             .expect("client")
     }

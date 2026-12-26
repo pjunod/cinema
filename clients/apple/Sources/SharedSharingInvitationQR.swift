@@ -9,7 +9,9 @@ import AVFoundation
 
 /// QR transport contains the exact invitation, with no URL or network lookup.
 enum SharedSharingInvitationQR {
-    static let maximumQRBytes = 2_331 // Version 40, byte mode, M correction.
+    // Version 40, byte mode. An invitation for four serving nodes needs L correction; smaller ones keep M.
+    static let mediumQRBytes = 2_331
+    static let maximumQRBytes = 2_953
     static let maximumImageBytes = 10 * 1_024 * 1_024
 
     static func invitation(_ text: String) throws -> String {
@@ -23,12 +25,34 @@ enum SharedSharingInvitationQR {
         return value
     }
 
+    private static let compactPrefix = "cinema-connect-qr1:"
+
+    /// The invitation text for a scanned payload. The QR-only compact form carries the JSON inside a
+    /// `cinema-connect-v1` text without its two base64 layers: prefix, invitation JSON, newline, network JSON,
+    /// in printable ASCII. A scan restores the v1 text; the v1 checks here and on the server stay the authority.
+    static func scanned(_ payload: String) throws -> String {
+        guard payload.hasPrefix(compactPrefix) else { return try invitation(payload) }
+        let refused = SharedSharingManagementError.invalid("That QR code does not contain a Cinema sharing invitation.")
+        guard payload.utf8.count <= maximumQRBytes else { throw refused }
+        let parts = payload.utf8.dropFirst(compactPrefix.utf8.count).split(separator: 10, omittingEmptySubsequences: false)
+        guard parts.count == 2, parts.allSatisfy({ $0.allSatisfy((32...126).contains) }),
+              parts[0].starts(with: "{".utf8), parts[0].suffix(1).elementsEqual("}".utf8),
+              parts[1].starts(with: "[{".utf8), parts[1].suffix(2).elementsEqual("}]".utf8) else { throw refused }
+        func encode(_ data: Data) -> String {
+            data.base64EncodedString().replacingOccurrences(of: "+", with: "-")
+                .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+        }
+        let wire = Data("{\"version\":1,\"invitation\":\"cinema-share-v1:\(encode(Data(parts[0])))\",\"network\":".utf8)
+            + Data(parts[1]) + Data("}".utf8)
+        return try invitation("cinema-connect-v1:" + encode(wire))
+    }
+
     static func image(for invitation: String) -> UIImage? {
         guard (try? self.invitation(invitation)) == invitation,
               invitation.utf8.count <= maximumQRBytes else { return nil }
         let filter = CIFilter.qrCodeGenerator()
         filter.message = Data(invitation.utf8)
-        filter.correctionLevel = "M"
+        filter.correctionLevel = invitation.utf8.count > mediumQRBytes ? "L" : "M"
         guard let output = filter.outputImage,
               let code = CIContext().createCGImage(output, from: output.extent) else { return nil }
         // Preserve integer modules and a four-module white quiet zone in saved images.
@@ -62,7 +86,7 @@ enum SharedSharingInvitationQR {
         guard payloads.count == 1, let payload = payloads.first else {
             throw SharedSharingManagementError.invalid("Choose an image containing one sharing invitation QR code.")
         }
-        return try invitation(payload)
+        return try scanned(payload)
     }
 
     static func read(_ url: URL) throws -> String {

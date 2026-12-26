@@ -30,6 +30,11 @@ class StartupAllowance(val remainingMs: Long) :
  * relative. The bearer token is added by an OkHttp interceptor (see [Net]).
  */
 interface PlurxApi {
+    /** One bounded window of a soundtrack as 16 kHz mono WAV, for captions recognized on this device. */
+    @Streaming @GET("files/{id}/audio-window")
+    suspend fun audioWindow(@Path("id") id: Long, @Query("audio") audio: Long,
+        @Query("from_ms") fromMs: Long, @Query("duration_ms") durationMs: Long): Response<ResponseBody>
+
     @Streaming @GET("files/{id}/ai-subtitles")
     suspend fun aiSubtitleOptions(@Path("id") id: Long, @Query("target") target: String? = null,
         @Query("audio_index") audioIndex: Long? = null): Response<ResponseBody>
@@ -148,6 +153,30 @@ interface PlurxApi {
 
     @POST("auth/logout")
     suspend fun logout()
+
+    /** The new device's half of QR sign-in; both are sent without a bearer. */
+    @POST("auth/device-sign-ins")
+    suspend fun startDeviceSignIn(@Body body: DeviceSignInStartReq): DeviceSignInStart
+
+    @POST("auth/device-sign-ins/{id}/poll")
+    suspend fun pollDeviceSignIn(@Path("id") id: String, @Body body: DeviceSignInPollReq): DeviceSignInPoll
+
+    /** The approver's half, sent with the signed-in bearer. */
+    @POST("auth/device-sign-ins/claim")
+    suspend fun claimDeviceSignIn(@Body body: DeviceSignInClaimReq): DeviceSignInClaim
+
+    @GET("auth/device-sign-ins/nearby")
+    suspend fun nearbyDeviceSignIns(): DeviceSignInNearbyList
+
+    /** A claim by the number picked on the nearby card. */
+    @POST("auth/device-sign-ins/{id}/claim")
+    suspend fun claimNearbyDeviceSignIn(@Path("id") id: String, @Body body: DeviceSignInNumberReq): DeviceSignInClaim
+
+    @POST("auth/device-sign-ins/{id}/approve")
+    suspend fun approveDeviceSignIn(@Path("id") id: String): Response<Unit>
+
+    @POST("auth/device-sign-ins/{id}/deny")
+    suspend fun denyDeviceSignIn(@Path("id") id: String): Response<Unit>
 
     @GET("me")
     suspend fun me(): User
@@ -268,7 +297,7 @@ interface PlurxApi {
     @POST("binge/episodes/{id}/skip")
     suspend fun bingeSkip(@Path("id") episodeId: Long)
 
-    /** Takes a skip back here only; Curator keeps it skipped. */
+    /** Takes a skip back; Curator is told, and the episode waits for them again. */
     @DELETE("binge/episodes/{id}/skip")
     suspend fun bingeUnskip(@Path("id") episodeId: Long)
 

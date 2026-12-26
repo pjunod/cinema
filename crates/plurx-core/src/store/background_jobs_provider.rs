@@ -73,7 +73,7 @@ pub(super) async fn update<T: QueueSql>(
         || !(request.lease.resource.starts_with("scan:library:")
             || matches!(
                 request.lease.resource.as_str(),
-                "provider:artwork" | "provider:genres"
+                "provider:artwork" | "provider:genres" | "provider:title-logos"
             ))
         || matches!(request.action, ProviderBudgetAction::Observe { cooldown_ms, interval_ms }
             if !(0..=86_400_000).contains(&cooldown_ms) || interval_ms.is_some_and(|ms| !(100..=60_000).contains(&ms)))

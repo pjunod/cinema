@@ -55,9 +55,18 @@ STACK_8M_JOB = '89fcea13dc18711bb02021fcd414e2489a07ce51831e0322fbc9940637e0fd3b
 # helper and test it exercised. Checkout, image, toolchain, Cargo flags,
 # job/test threads, stack, timeout and resource limits are unchanged; current
 # admission accepts only this recipe.
-CURRENT_JOB = 'd5ab64d11a15bc00aedfb2c6d099bd079f94091a4dcedef585aaa1384cda1fd6'
+ROOT_STEP_RETIRED_JOB = 'd5ab64d11a15bc00aedfb2c6d099bd079f94091a4dcedef585aaa1384cda1fd6'
+# Reviewed image pin only (2026-12-23): the container moves from BASELINE_IMAGE
+# to CI_IMAGE: added tools and libraries and a newer media runtime base
+# (docs/ci/GENERAL-LANE-IMAGE.md). rust-toolchain.toml still fixes the compiler.
+# Commands, flags, threads, stack, timeout and limits are unchanged. No pass
+# recorded on another image is retained.
+CURRENT_JOB = 'f8385e1c542e9942cca501ca2bcb2c0541d26716626ffcf46a1abb8d01b3d202'
+# A `stands-for` pin says the recipe does what the baseline does, on CI_IMAGE.
+BASELINE_IMAGE = b'6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d'
+CI_IMAGE = b'0bceeb18293884dc3dd0fb4a8b1516d8083f69bdde97f7ad779c81d2945b34bc'
 HISTORICAL_JOBS = (ORIGINAL_JOB, PRE_NONVOTER_JOB, NONVOTER_JOB, CGROUP_PARSE_JOB, TIMEOUT_180_JOB,
-                   IMAGE_6A989B4D_JOB, STACK_8M_JOB, CURRENT_JOB)
+                   IMAGE_6A989B4D_JOB, STACK_8M_JOB, ROOT_STEP_RETIRED_JOB, CURRENT_JOB)
 PROTECTED = {'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'Makefile'}
 NATIVE_ACTIONS = ('.cargo/', '.github/actions/rust-native-deps/', '.github/actions/ffmpeg/',
                   '.github/actions/cargo-cache/', '.github/actions/cargo-cache-finalize/')
@@ -249,6 +258,12 @@ def job_body(raw, job, next_job):
     receipts.require(raw.count(header) == raw.count(end) == 1 and 0 <= start < finish,
                      'Invalid selected preflight workflow job boundary')
     return raw[start:finish]
+
+
+def check_body(raw):
+    # The serial Store job followed `check` until it was retired.
+    legacy = b'\n  cluster_store_legacy:\n' in raw
+    return job_body(raw, 'check', 'cluster_store_legacy' if legacy else 'cluster_store_shards')
 
 
 # Reviewed delta (source lease plan step 2): the root-container source
@@ -602,7 +617,7 @@ def without_full_rust_fixture_storage(raw):
     if start not in raw:
         return raw
     end = b'      - name: Run the non-coverage Rust qualification checks\n'
-    check = job_body(raw, 'check', 'cluster_store_legacy')
+    check = check_body(raw)
     _, opening, remainder = check.partition(start)
     steps, closing, _ = remainder.partition(end)
     added = opening + steps
@@ -627,9 +642,20 @@ def pinned_workflow(raw):
     return True
 
 
+def ci_images(raw):
+    return set(re.findall(rb'/plurx-ci@sha256:([0-9a-f]{64})', raw))
+
+
+def require_same_image(prior, current):
+    receipts.require(ci_images(prior) == ci_images(current),
+                     'Historical Rust passes were recorded on another CI image')
+
+
 def continuation_preflight_recipe(raw):
     raw = mirror_guard.historical_recipe(raw)
-    if b'SOURCE_GATE_REPAIR_SELECTION_SHA256' in raw and pinned_workflow(raw):
+    pinned = b'SOURCE_GATE_REPAIR_SELECTION_SHA256' in raw and pinned_workflow(raw)
+    if pinned:
+        receipts.require(ci_images(raw) == {CI_IMAGE}, 'Pinned workflow does not run on the reviewed CI image')
         # Each pin says its recipe still does what this baseline does. A recipe
         # reviewed without that statement is refused here and cuts old passes.
         raw = retention.git_bytes(DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, '.github/workflows/ci.yml')
@@ -662,8 +688,8 @@ def continuation_preflight_recipe(raw):
     hdr_guard = (b'      - name: Validate HDR measurement colour conversion\n'
                  b"        if: needs.preflight.outputs.hdr_rgb_retained != 'true'\n")
     hdr_original = b'      - name: Validate HDR measurement colour conversion\n'
-    check = job_body(raw, 'check', 'cluster_store_legacy')
-    expected_check = job_body(original, 'check', 'cluster_store_legacy').replace(RETIRED_ROOT_RECOVERY_STEP, b'')
+    check = check_body(raw)
+    expected_check = check_body(original).replace(RETIRED_ROOT_RECOVERY_STEP, b'')
     if b'Run an official Rust partition' in check:
         expected_digest = (DAEMON_RECOVERY_OFFICIAL_RUST_CHECK_SHA256
                            if workflow_digest == DAEMON_RECOVERY_WORKFLOW_SHA256
@@ -673,7 +699,8 @@ def continuation_preflight_recipe(raw):
     else:
         receipts.require(hdr_guard in check and check.replace(hdr_guard, hdr_original) == expected_check,
                          'Ordinary continuation changed the reviewed Rust recipe')
-    return raw.replace(preflight, previous).replace(check, expected_check)
+    raw = raw.replace(preflight, previous).replace(check, expected_check)
+    return raw.replace(BASELINE_IMAGE, CI_IMAGE) if pinned else raw
 
 
 def selected_preflight_projection(raw):
@@ -712,7 +739,7 @@ def source_gate_workflow_compatible(before, after):
 def check_workflow_environment(workflow, expected):
     workflow = selected_preflight_projection(workflow.encode()).decode()
     commands.canonical_job_keys(workflow)
-    job = re.search(r'(?s)\n  check:\n.*?(?=\n  cluster_store_legacy:)', workflow)
+    job = re.search(r'(?s)\n  check:\n.*?(?=\n  cluster_store_(?:legacy|shards):)', workflow)
     global_env = re.findall(r'(?m)^env:\n((?:  [^\n]+\n)+)',workflow)
     roots = re.findall(r'(?m)^[^\s#][^\n]*$', workflow)
     accepted = expected if isinstance(expected, tuple) else (expected,)
@@ -812,7 +839,9 @@ def authenticate(api, descriptor, binding, candidate, *, current_run=None):
                      and jobs[0]['status'] in ('success','failure'), 'Original native Rust job differs')
     workflow = retention.git_bytes(prior, '.github/workflows/ci.yml').decode()
     check_workflow_environment(workflow,HISTORICAL_JOBS)
-    check_workflow_environment(retention.git_bytes(candidate,'.github/workflows/ci.yml').decode(),CURRENT_JOB)
+    current = retention.git_bytes(candidate,'.github/workflows/ci.yml')
+    check_workflow_environment(current.decode(),CURRENT_JOB)
+    require_same_image(workflow.encode(), current)
     commands.authenticate_scope(api, run_id, run, workflow, record, prior, repository)
     authenticate_native_inputs(api, inputs, binding, repository, prior)
     source = api.bytes(f'/actions/jobs/{job_id}/logs')

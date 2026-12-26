@@ -3,6 +3,69 @@
 function itemKindLabel(it){
   return it.kind==='episode'&&it.episode_number!=null?`episode ${it.episode_number}`:it.kind||'';
 }
+// ---- title logo: a movie or show's own artwork in place of its name ---------
+// The name decides the layout and stays in the page for a screen reader; only
+// what is painted changes, and only once the logo has loaded and can be read
+// here. With no logo this is the plain title.
+function itemTitleHtml(it){
+  if(!it.logo) return esc(it.title);
+  return `<span class="titlelogo"><span class="titlelogo-text">${esc(it.title)}</span><img class="titlelogo-img" src="${esc(tok(it.logo))}" alt="" decoding="async" onload="titleLogoLoaded(this)" onerror="this.remove()"></span>`;
+}
+// TMDB publishes logos for light and dark pages alike, so a wordmark may be
+// black on a dark theme or white on a light one. The rule is the Apple apps'
+// (TitleLogo.swift): at least half of the ink must stand out from the page
+// behind it at 2:1.
+const TITLE_LOGO_CONTRAST=2, TITLE_LOGO_SHARE=.5, TITLE_LOGO_ALPHA=64, TITLE_LOGO_SAMPLE=96;
+// WCAG relative luminance of an sRGB colour, 0–255 a channel.
+function titleLogoLuminance(r,g,b){
+  const linear=v=>{ v/=255; return v<=.04045?v/12.92:Math.pow((v+.055)/1.055,2.4); };
+  return .2126*linear(r)+.7152*linear(g)+.0722*linear(b);
+}
+// The visible pixels as [luminance, weight] pairs; empty when nothing shows.
+function titleLogoInk(data){
+  const ink=[];
+  for(let i=0;i<data.length;i+=4)
+    if(data[i+3]>=TITLE_LOGO_ALPHA) ink.push([titleLogoLuminance(data[i],data[i+1],data[i+2]),data[i+3]]);
+  return ink;
+}
+function titleLogoLegible(ink,ground){
+  let total=0,readable=0;
+  for(const [luminance,weight] of ink){
+    total+=weight;
+    if((Math.max(luminance,ground)+.05)/(Math.min(luminance,ground)+.05)>=TITLE_LOGO_CONTRAST) readable+=weight;
+  }
+  return total>0&&readable/total>=TITLE_LOGO_SHARE;
+}
+function titleLogoPixels(width,height,paint){
+  const canvas=document.createElement("canvas");
+  canvas.width=width; canvas.height=height;
+  const context=canvas.getContext("2d",{willReadFrequently:true});
+  paint(context);
+  return context.getImageData(0,0,width,height).data;
+}
+const TITLE_LOGO_INKS=new WeakMap();
+let TITLE_LOGO_THEME=null;
+function titleLogoLoaded(img){
+  try{
+    const scale=Math.min(1,TITLE_LOGO_SAMPLE/Math.max(img.naturalWidth,img.naturalHeight,1));
+    const width=Math.max(1,Math.round(img.naturalWidth*scale)), height=Math.max(1,Math.round(img.naturalHeight*scale));
+    TITLE_LOGO_INKS.set(img,titleLogoInk(titleLogoPixels(width,height,context=>context.drawImage(img,0,0,width,height))));
+    titleLogoPaint(img);
+  }catch(e){ img.remove(); return; }
+  // The theme can change with the page open, and with it the answer.
+  if(!TITLE_LOGO_THEME){
+    TITLE_LOGO_THEME=new MutationObserver(()=>document.querySelectorAll(".titlelogo-img").forEach(titleLogoPaint));
+    TITLE_LOGO_THEME.observe(document.documentElement,{attributes:true,attributeFilter:["style","data-theme","data-mode"]});
+  }
+}
+function titleLogoPaint(img){
+  const ink=TITLE_LOGO_INKS.get(img);
+  if(!ink) return;
+  // The stylesheet gives the image the page colour as its caret-color, which
+  // resolves to one colour and paints nothing.
+  const ground=titleLogoPixels(1,1,context=>{ context.fillStyle=getComputedStyle(img).caretColor; context.fillRect(0,0,1,1); });
+  img.parentElement.classList.toggle("has-logo",titleLogoLegible(ink,titleLogoLuminance(ground[0],ground[1],ground[2])));
+}
 function fmtChannels(n){ return n===8?"7.1":n===7?"6.1":n===6?"5.1":n===2?"2.0":n===1?"Mono":(n?n+"ch":""); }
 function fmtMbps(bps){ return bps? (bps>=1000000? (bps/1000000).toFixed(bps>=10000000?0:1)+" Mb/s" : Math.round(bps/1000)+" kb/s") : ""; }
 function fmtBytes(n){ if(n==null||!Number.isFinite(n)||n<0) return ""; const u=["B","KB","MB","GB","TB"]; let i=0; while(n>=1000&&i<u.length-1){ n/=1000; i++; } return (i?n.toFixed(n>=10?0:1):Math.round(n))+" "+u[i]; }

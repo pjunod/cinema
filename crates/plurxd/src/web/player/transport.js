@@ -891,7 +891,11 @@ function wirePlayer(){
   // second answer to what a key does, and it made every `ignore` row in the
   // routing table have an effect anyway. The adapter reveals where the
   // contract says to.
-  ["mousemove","pointerdown","touchstart"].forEach(ev=>window.addEventListener(ev,()=>{
+  //
+  // Bound to the player, not the window: beside a compact picture the pointer
+  // is using the page, and that must leave the picture's chrome hidden. Menus
+  // and panels that hang past the picture are its descendants and still count.
+  ["mousemove","pointerdown","touchstart"].forEach(ev=>p.addEventListener(ev,()=>{
     const modal=document.getElementById("modal"); if(modal&&modal.classList.contains("open")) playerActivity();
   }));
   // Page-level, and therefore bound once here rather than per element: they

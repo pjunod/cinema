@@ -1559,8 +1559,8 @@ mod tests {
     }
 
     /// A materialized segment's `mdat` payload. The merger copies each
-    /// track's samples contiguously, video first, so the film's video bytes
-    /// are the payload's prefix.
+    /// track's samples contiguously, and a copy's soundtrack leads, so the
+    /// film's video bytes are the payload's suffix.
     fn mdat_payload(segment: &[u8]) -> &[u8] {
         let mut found = None;
         box_walk(segment, |name, body| {
@@ -1679,10 +1679,33 @@ mod tests {
         };
         let writes = sink.taken();
         assert_eq!(writes.len(), film.plan.len(), "an entry per plan entry");
+        let init = muxer_init(&film.feed);
+        let mut muxed = 0;
         for (offset, (entry, bytes)) in writes.iter().enumerate() {
             assert_eq!(*entry as usize, offset, "entries must arrive in order");
-            assert!(!bytes.is_empty());
+            let mut reader = FragmentReader::new();
+            reader.push(&init.bytes);
+            reader.push(bytes);
+            assert!(matches!(reader.next_unit(), Ok(Some(Unit::Init(_)))));
+            let Ok(Some(Unit::Fragment(fragment))) = reader.next_unit() else {
+                panic!("entry {entry} must hold one media fragment");
+            };
+            let Some(video) = fragment.track(film.video_id) else {
+                continue;
+            };
+            let audio = fragment
+                .tracks
+                .iter()
+                .find(|track| track.track_id != film.video_id)
+                .expect("the fixture is muxed");
+            assert_eq!(audio.runs[0].data_offset, fragment.mdat_payload.start);
+            assert!(
+                video.runs[0].data_offset > audio.runs[0].data_offset,
+                "entry {entry} must send its sound before its picture"
+            );
+            muxed += 1;
         }
+        assert!(muxed >= 4, "regular and final publication must both run");
         assert_eq!(produced_through, Some(film.plan.len() as u32 - 1));
     }
 
@@ -1852,8 +1875,8 @@ mod tests {
         let of_mid = mdat_payload(&writes[0].1);
         assert!(of_full.len() >= payload && of_mid.len() >= payload);
         assert_eq!(
-            of_mid[..payload],
-            of_full[..payload],
+            of_mid[of_mid.len() - payload..],
+            of_full[of_full.len() - payload..],
             "entry {start_entry}'s video bytes differ between generations"
         );
     }
@@ -2291,8 +2314,8 @@ mod tests {
         let of_far = mdat_payload(&writes[0].1);
         assert!(of_full.len() >= payload && of_far.len() >= payload);
         assert_eq!(
-            of_far[..payload],
-            of_full[..payload],
+            of_far[of_far.len() - payload..],
+            of_full[of_full.len() - payload..],
             "entry {start_entry} must carry its own video, not the fragments in front of it"
         );
     }

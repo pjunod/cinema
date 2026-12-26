@@ -108,6 +108,8 @@ final class RemoteNavigationCoordinator: ObservableObject {
     private var presentations: [(UUID, String)] = []
     private var presentationControllers: [UUID: Set<ObjectIdentifier>] = [:]
     var presentationBlocked: () -> Bool = { true }
+    /// Whether any sheet, cover or menu is on screen, this app's own included.
+    var presentsAnything: () -> Bool = { false }
     /// B06 cancels credits/holds before physical UI changes, never after dispatch.
     var onPhysicalInput: () -> Void = {}
 
@@ -140,6 +142,14 @@ final class RemoteNavigationCoordinator: ObservableObject {
         guard itemID > 0 else { return }
         requestedPlaybackItem = itemID
         navigate(to: .item(itemID))
+    }
+    /// Show a title chosen outside the app, straight from Home, so Back
+    /// leads there whatever was open before.
+    func openFromHomeScreen(itemID: Int, plays: Bool) {
+        guard itemID > 0 else { return }
+        selectedTab = .home
+        paths[.home] = []
+        if plays { requestPlayback(itemID: itemID) } else { navigate(to: .item(itemID)) }
     }
     func consumePlaybackRequest(_ itemID: Int) -> Bool {
         guard requestedPlaybackItem == itemID else { return false }

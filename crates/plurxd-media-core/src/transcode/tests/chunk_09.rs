@@ -2230,6 +2230,7 @@ async fn candidate_catalog_and_execution_share_typed_audio_recipe_identity() {
     file.dolby_vision = Default::default();
     file.audio_streams = vec![plurx_core::domain::AudioStream {
         stream_id: None,
+        sample_entry: None,
         commentary: false,
         descriptions: false,
         profile: None,
@@ -2420,6 +2421,7 @@ fn normalized_presentation_freeze_preserves_actual_audio_codec_identity() {
                 file_id: file.id,
                 start_seconds: 0.0,
                 media_origin_seconds: 0.0,
+                film_zero_seconds: 0,
                 codecs: format!("avc1.640034{suffix}"),
                 supplemental_codecs: None,
                 frame_rate: Some(30.0),
@@ -2456,6 +2458,7 @@ async fn retained_audio_consumer_case(encoded: bool) {
     file.bit_depth = Some(8);
     file.audio_streams = vec![plurx_core::domain::AudioStream {
         stream_id: None,
+        sample_entry: None,
         commentary: false,
         descriptions: false,
         profile: None,

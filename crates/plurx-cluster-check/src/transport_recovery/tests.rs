@@ -1444,6 +1444,75 @@ fn a_warmup_step_that_plateaus_is_not_growth() {
     );
 }
 
+/// Node 1 of the voter campaigns on runs 19856 and 19982, sample for sample:
+/// three threads gained in the opening half, then no movement for the rest of
+/// the campaign. Growth that goes on, a step after the opening half, and a
+/// one-time jump too large for a pool each still fail.
+#[test]
+fn a_thread_pool_that_fills_in_the_opening_half_is_not_a_leak() {
+    let check = |series: &dyn Fn(u32) -> u64| {
+        let mut value = artifact();
+        with_node_series(&mut value.voter, 0, |cycle| counts(series(cycle), 8, 10));
+        validate_transport_recovery_artifact(&value)
+    };
+    let run_19856 = |cycle: u32| if cycle < 7 { 19 } else { 22 };
+    let run_19982 = |cycle: u32| match cycle {
+        1..=3 => 17,
+        4..=8 => 19,
+        _ => 20,
+    };
+    // Run 19982's learner campaign, whose node 1 did the same.
+    let run_19982_learner = |cycle: u32| match cycle {
+        1..=2 => 15,
+        3..=8 => 16,
+        _ => 18,
+    };
+    check(&run_19982_learner).expect("run 19982's learner filled its pool by cycle 9");
+    check(&run_19856).expect("run 19856 filled its pool by cycle 7");
+    check(&run_19982).expect("run 19982 filled its pool by cycle 9");
+    check(&|cycle| {
+        if cycle < 7 {
+            19
+        } else {
+            19 + THREAD_POOL_FILL_LIMIT
+        }
+    })
+    .expect("at the pool limit");
+
+    for (leak, series) in [
+        (
+            "a step past the pool limit",
+            &(|cycle: u32| {
+                if cycle < 7 {
+                    19
+                } else {
+                    20 + THREAD_POOL_FILL_LIMIT
+                }
+            }) as &dyn Fn(u32) -> u64,
+        ),
+        ("one more thread in the last cycle", &|cycle| {
+            run_19982(cycle) + u64::from(cycle == 20)
+        }),
+        ("a step in the closing half", &|cycle| {
+            if cycle <= 10 {
+                17
+            } else {
+                20
+            }
+        }),
+        ("one thread every recovery", &|cycle| 17 + u64::from(cycle)),
+        ("one thread every third recovery", &|cycle| {
+            17 + u64::from(cycle / 3)
+        }),
+    ] {
+        let error = check(series).expect_err(leak);
+        assert!(
+            format!("{error:#}").contains("node 1 threads"),
+            "{leak}: {error:#}"
+        );
+    }
+}
+
 /// The other measured shape: thread counts wander a couple either side
 /// of their floor with no recovery in flight, and the floor is not seen
 /// on every cycle.

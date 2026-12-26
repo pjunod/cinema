@@ -107,14 +107,17 @@ internal fun DetailTabletopTop(
                     .padding(start = side, end = side, bottom = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Text(
-                    item.title,
-                    color = OnBg,
-                    style = MaterialTheme.typography.headlineMedium.copy(fontSize = 32.sp, lineHeight = 38.sp),
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                // Two lines of the name, so the synopsis keeps the room it has without a logo.
+                DetailTitle(item, titleLogoSize(FormFactor.Compact)) {
+                    Text(
+                        item.title,
+                        color = OnBg,
+                        style = MaterialTheme.typography.headlineMedium.copy(fontSize = 32.sp, lineHeight = 38.sp),
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
                 Text(meta, color = Muted, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 item.overview?.takeIf { it.isNotBlank() }?.let { overview ->
                     Text(
