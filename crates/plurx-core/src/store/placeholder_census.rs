@@ -1136,6 +1136,20 @@ fn store_sql_helper_call(expression: &str) -> Option<String> {
                 ),
             )
         }
+        "analysis_retry_pipeline_sql" => {
+            static CALL: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+            let call = CALL.get_or_init(|| {
+                regex::Regex::new(r#"^(?:[A-Za-z_][A-Za-z0-9_]*::)*analysis_retry_pipeline_sql\(\s*"([a-z_]+)"\s*,\s*"([?$][1-9][0-9]*)"\s*,?\s*\)$"#)
+                    .expect("retry pipeline helper grammar")
+            });
+            let captures = call
+                .captures(expression)
+                .expect("retry pipeline helper takes a row alias and one literal placeholder");
+            Some(super::fragment_index_cluster::analysis_retry_pipeline_sql(
+                &captures[1],
+                &captures[2],
+            ))
+        }
         "analysis_source_capacity_clause"
         | "analysis_file_turn_clause"
         | "analysis_live_viewer_clause"
