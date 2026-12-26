@@ -178,19 +178,27 @@ async fn question_location(state: &AppState, location: &ArtworkLocation) {
         Err(error) => tracing::warn!(%error, "artwork verification admission failed"),
     }
 }
+/// What this node made of a request for the bytes its location row names.
+enum Served {
+    Response(Response),
+    /// The bytes are not there, or are not the row's.
+    Without,
+    /// They could not be read, which says nothing about the row.
+    Unreadable,
+}
 async fn serve_location(
     state: &AppState,
     location: &ArtworkLocation,
     headers: &HeaderMap,
-) -> Result<Option<Response>, ApiError> {
+) -> Result<Served, ApiError> {
     let Some(name) = location_filename(location) else {
-        return Ok(None);
+        return Ok(Served::Without);
     };
     let root = state.artwork_dir.join(DERIVED_DIR);
     let path = root.join(&name);
     if let Some(digest) = cached_not_modified(&state.artwork_fetch, &path, &name, headers).await {
         if hex::encode(digest) == location.blob_sha256 {
-            return Ok(Some(not_modified_artwork_response(digest)));
+            return Ok(Served::Response(not_modified_artwork_response(digest)));
         }
     }
     match read_verified_local_artwork(&state.artwork_fetch, path.clone(), &name).await {
@@ -198,7 +206,7 @@ async fn serve_location(
             if hex::encode(bytes.digest) == location.blob_sha256
                 && bytes.bytes.len() as i64 == location.bytes =>
         {
-            Ok(Some(admitted_artwork_response(
+            Ok(Served::Response(admitted_artwork_response(
                 &path,
                 bytes,
                 ARTWORK_CACHE_CONTROL,
@@ -217,10 +225,11 @@ async fn serve_location(
                 )
                 .await;
             }
-            Ok(None)
+            Ok(Served::Without)
         }
         LocalArtworkRead::Capacity => Err(artwork_capacity_error()),
-        _ => Ok(None),
+        LocalArtworkRead::Unreadable => Ok(Served::Unreadable),
+        LocalArtworkRead::Missing | LocalArtworkRead::Corrupt(_) => Ok(Served::Without),
     }
 }
 pub(super) async fn serve_local_variant(
@@ -231,7 +240,11 @@ pub(super) async fn serve_local_variant(
     let Some(location) = local_location(state, &spec.artifact_key()).await else {
         return Ok(None);
     };
-    serve_location(state, &location, headers).await
+    // A viewer is served another way whichever it is.
+    Ok(match serve_location(state, &location, headers).await? {
+        Served::Response(response) => Some(response),
+        Served::Without | Served::Unreadable => None,
+    })
 }
 /// Sharing reads a fresh publication selection rather than the disposable
 /// twenty-four-hour node-local proof cache. The same closed spec/name grammar
@@ -275,8 +288,11 @@ pub(super) async fn serve_peer_variant(
         })?
         .ok_or(ApiError::NotFound("artwork variant"))?;
     match serve_location(state, &location, headers).await? {
-        Some(response) => Ok(response),
-        None => {
+        Served::Response(response) => Ok(response),
+        Served::Unreadable => Err(ApiError::ServiceUnavailable(
+            "artwork could not be read".into(),
+        )),
+        Served::Without => {
             // The row a peer trusted is false as far as this read can tell.
             question_location(state, &location).await;
             Err(ApiError::NotFound("artwork variant"))
@@ -393,7 +409,7 @@ const HOLDER_UNREACHABLE: &str = "artwork_holder_unreachable";
 const COPY_DEFERRED: &str = "artwork_copy_deferred";
 
 /// The stop code of a hydration left with no node to copy from.
-const NOT_HELD: &str = "artwork_not_held";
+const NOT_HELD: &str = plurx_core::store::background_jobs::ARTWORK_NOT_HELD;
 
 /// Why a preparation published nothing.
 #[derive(Debug)]
@@ -546,9 +562,7 @@ async fn prepare(
 ) -> Result<bool, PrepareError> {
     let payload = job.supported_payload().map_err(|e| e.to_string())?;
     if let JobPayload::ArtifactVerify { artifact_key, .. } = &payload {
-        return verify_location(state, artifact_key, fence, cancel)
-            .await
-            .map_err(PrepareError::from);
+        return verify_location(state, artifact_key, fence, cancel).await;
     }
     let (key, supplied) = match payload {
         JobPayload::ArtworkDerivative { artifact_key, spec } => (artifact_key, Some(spec)),
@@ -827,13 +841,13 @@ async fn verify_location(
     key: &str,
     fence: &crate::background_jobs::JobFence,
     cancel: &CancellationToken,
-) -> Result<bool, String> {
+) -> Result<bool, PrepareError> {
     let key = key.strip_prefix("artwork:").ok_or("not artwork")?;
     let location = state
         .store
         .artwork_locations(key, now_ms())
         .await
-        .map_err(|error| error.to_string())?
+        .map_err(PrepareError::store)?
         .into_iter()
         .find(|location| location.node_id == state.node_id);
     let Some(location) = location else {
@@ -842,7 +856,7 @@ async fn verify_location(
                 error_code: "verification_location_retired".into(),
             })
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(PrepareError::store)?;
         return Ok(true);
     };
     let name = location_filename(&location).ok_or("invalid artwork locator")?;
@@ -866,12 +880,17 @@ async fn verify_location(
             hex::encode(bytes.digest) == location.blob_sha256
                 && bytes.bytes.len() as i64 == location.bytes
         }
-        _ => false,
+        // A disk or descriptor fault here is not evidence against the row:
+        // retiring it would drop good artwork. The verification runs again.
+        LocalArtworkRead::Unreadable => {
+            return Err(PrepareError::Cache("artwork could not be read".into()))
+        }
+        LocalArtworkRead::Missing | LocalArtworkRead::Corrupt(_) => false,
     };
     let published = fence
         .verify_artwork(location, valid)
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(PrepareError::store)?;
     if published {
         remember(state, key, None).await;
     }
@@ -1401,6 +1420,67 @@ mod tests {
         let mut unasked = peers[1..].to_vec();
         unasked.sort();
         assert_eq!(found.silent, unasked);
+    }
+
+    /// A holder that cannot open its file has not lost it. The asking peer is
+    /// told so with something other than *not found*, and the verification of
+    /// the row fails and runs again instead of retiring a good row.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_holder_that_cannot_read_its_bytes_keeps_its_row() {
+        let state = super::super::tests::derivative_state();
+        let source = "unreadable.png";
+        super::super::tests::write_test_image(
+            &state.artwork_dir.join(source),
+            "color=c=blue:s=640x360",
+            &["-frames:v", "1"],
+        );
+        let bytes = tokio::fs::read(state.artwork_dir.join(source))
+            .await
+            .expect("source");
+        let spec = spec(Sha256::digest(&bytes).into(), ArtworkSize::W300, source)
+            .await
+            .expect("spec");
+        let key = spec.artifact_key();
+        drop(
+            serve_derivative(&state, source, &HeaderMap::new(), ArtworkSize::W300)
+                .await
+                .expect("fallback"),
+        );
+        assert!(run_one(&state).await.expect("derivative"));
+        let rows = || async {
+            state
+                .store
+                .artwork_locations(&key, now_ms())
+                .await
+                .expect("locations")
+        };
+        let location = rows().await.remove(0);
+        let name = location_filename(&location).expect("name");
+        let ready = state.artwork_dir.join(DERIVED_DIR).join(&name);
+        // A socket in the file's place refuses `open` for every user, root
+        // included, which a permission bit does not. It is bound through a
+        // short link to the directory, for the socket path limit.
+        let short = tempfile::Builder::new()
+            .prefix("s")
+            .tempdir_in("/tmp")
+            .expect("short directory");
+        let link = short.path().join("d");
+        std::os::unix::fs::symlink(state.artwork_dir.join(DERIVED_DIR), &link).expect("link");
+        tokio::fs::remove_file(&ready).await.expect("clear");
+        let _socket = std::os::unix::net::UnixListener::bind(link.join("s")).expect("socket");
+        std::fs::rename(link.join("s"), &ready).expect("place the socket");
+        state.artwork_fetch.forget(&name).await;
+
+        let answer = serve_peer_variant(&state, &key, &HeaderMap::new()).await;
+        assert!(
+            matches!(answer, Err(ApiError::ServiceUnavailable(_))),
+            "unreadable is not an answer about the artwork"
+        );
+        question_location(&state, &location).await;
+        // The verification published nothing, so the pass reports no progress.
+        assert!(!run_one(&state).await.expect("verification"));
+        assert_eq!(rows().await.len(), 1, "the row stays");
     }
 
     /// The whole loop that grew Needs attention: a holder's location row

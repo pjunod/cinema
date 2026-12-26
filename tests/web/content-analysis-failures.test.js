@@ -30,7 +30,7 @@ test("content analysis failures retain distinct truthful operator guidance", () 
   const info = new Function(`${shippedFunction("analysisErrorInfo")}\nreturn analysisErrorInfo;`)();
   const timeout = info("index_budget_exceeded");
   const unverified = info("index_completion_unverified");
-  const shortfall = info("index_video_shortfall");
+  const shortfall = info("source_video_short");
   const legacy = info("truncated");
 
   assert.match(timeout.title, /timed out/i);

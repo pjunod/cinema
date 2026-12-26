@@ -1137,10 +1137,7 @@ async fn a_shortfall_with_a_read_fault_is_a_failed_run_not_a_verdict_on_the_file
         None,
         &proof_expectation(),
     );
-    assert_eq!(
-        code(&outcome),
-        (IndexFailureCode::IndexVideoShortfall, false)
-    );
+    assert_eq!(code(&outcome), (IndexFailureCode::SourceVideoShort, false));
 
     // A damaged read was reported: the classification a built index gets.
     let faulted = || async {
@@ -1217,6 +1214,19 @@ async fn a_shortfall_with_a_read_fault_is_a_failed_run_not_a_verdict_on_the_file
         true,
         Some(Default::default()),
         whole,
+        &proof_expectation(),
+    );
+    assert_eq!(code(&outcome), (IndexFailureCode::SourceVideoShort, false));
+    // A tap the scan refused as unsound vouches for nothing: no verdict.
+    let mut unsound = plurx_core::hevc_configuration::Scan::for_copy(false);
+    unsound.configuration_record(&[0]);
+    assert!(unsound.refusal().is_some() && !unsound.refused_configuration());
+    let mut outcome = shortfall_for_guard();
+    finish_header_scan(
+        &mut outcome,
+        true,
+        Some(Default::default()),
+        Some(Ok(unsound)),
         &proof_expectation(),
     );
     assert_eq!(

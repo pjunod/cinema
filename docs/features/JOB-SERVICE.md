@@ -66,7 +66,7 @@ a failed analysis request when its target node currently reports a different
 index engine than the one it names and no reporting node runs that one, its
 target node was removed from the cluster, its source revision is no longer in
 the catalog, or it ended as `pipeline_superseded`, `source_superseded`,
-`source_changed`, `source_deleted`, `unsupported` or `index_video_shortfall`.
+`source_changed`, `source_deleted`, `unsupported` or `source_video_short`.
 Running such a request again would only end the same way. A failed copy-index coordinator (`coordination-contract`
 pipeline) is skipped too when the copy index that readers are served (healthy,
 published, its artifact recorded) was published at the very generation that
@@ -175,7 +175,7 @@ source's I/O, the store, a permit or descriptor, cancellation, a limit of
 the pass) is an `index_source_io` or `index_process_failed` failure, which
 is retried and counted like any other.
 
-A `fragment_index_build` ends `index_video_shortfall` only when the index
+A `fragment_index_build` ends `source_video_short` only when the index
 process exited successfully, the scan of its log for damaged reads reached
 the end and found none, an HEVC pass's source tap was read whole, and the
 selected video's packets still end more than two seconds before the duration
@@ -184,6 +184,10 @@ run finds the same. FFmpeg exits successfully after a damaged read, and such
 a read can stop the video early too, so a shortfall with a damaged read
 reported, or on a pass whose log or tap was not read to its end, is an
 `index_process_failed` failure, which is retried and counted like any other.
+The older code `index_video_shortfall` is not a verdict: builds before this
+check recorded it for damaged reads too, so those rows stay retryable, and a
+retry settles which it was. It is also kept when the source tap was refused
+for something other than the source's own configuration.
 
 A `media_probe` ends `probe_refused` only when FFprobe ran, exited with its
 own refusal, and the reads behind it settled soundly. A probe killed by a
@@ -240,7 +244,16 @@ another holder, else a rebuild by the original derivative. Hot copies are
 made only for artwork a row advertises, so once the row is retired the
 hydration is not made again. A hydration left with no other node that
 advertises the artwork has nothing to copy: it is stopped with
-`artwork_not_held` (the job ends cancelled), not failed.
+`artwork_not_held` (the job ends cancelled), not failed. That end settles an
+earlier failure to copy the same artwork, which leaves Needs attention; any
+other cancelled run leaves the failure standing. A failed hydration whose
+artwork no row advertises at all has no source to copy either, a retry of it
+is refused, and it is not counted.
+
+Only a file that is not there, or holds other bytes, is *not found*. A holder
+that could not open or read its file (permissions, descriptors, disk I/O)
+answers `503`, which leaves the asker waiting uncharged, and its verification
+fails as `cache_unavailable` and runs again: the row stays.
 
 A job whose payload names the node it runs on (its own copy of the media:
 artifact verification and hydration, output and audio preparation, subtitle
@@ -277,7 +290,8 @@ model operation (`subtitle_text_model_operation` and
 each operation by the worker boot and its count of failures. While the newer
 one is queued or running the failure is shown as being retried; once it
 succeeds the failure leaves Needs attention; if it fails, it is the one
-failure that is counted.
+failure that is counted. A newer one that was cancelled ran nothing and is
+passed over, so it does not bring back a failure an earlier one fixed.
 
 ### A title scan handed back as a continuation
 

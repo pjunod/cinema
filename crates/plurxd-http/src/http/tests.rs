@@ -10696,7 +10696,7 @@ async fn retry_cause_never_recreates_a_dead_analysis_failure() {
 async fn a_file_verdict_is_settled_and_never_retried() {
     // The indexer's refusal of the content, and a video that ends before its
     // own declared duration on a clean exit.
-    for code in ["unsupported", "index_video_shortfall"] {
+    for code in ["unsupported", "source_video_short"] {
         file_verdict_is_settled_and_never_retried(code).await;
     }
 }

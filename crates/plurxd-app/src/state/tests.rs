@@ -2299,7 +2299,7 @@ fn a_timed_out_attestation_is_reported_as_a_timeout_not_a_refusal() {
 /// and lose a verdict about the file, which is not a failure at all.
 #[test]
 fn a_request_for_an_ended_build_ends_with_the_builds_own_code() {
-    for code in ["unsupported", "index_video_shortfall", "index_source_io"] {
+    for code in ["unsupported", "source_video_short", "index_source_io"] {
         assert_eq!(ended_build_code(code), code);
     }
     // Only a build that recorded no usable code leaves the request its own.

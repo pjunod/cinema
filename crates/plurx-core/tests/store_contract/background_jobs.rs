@@ -2571,7 +2571,7 @@ async fn file_verdicts_are_settled_outcomes_not_failure_causes() {
             store
                 .fail_fragment_job(FragmentJobFailure {
                     token: job.token.expect("token"),
-                    code: plurx_core::content_analysis::IndexFailureCode::IndexVideoShortfall,
+                    code: plurx_core::content_analysis::IndexFailureCode::SourceVideoShort,
                     transient_allowlisted: false,
                     diagnostic: Default::default(),
                     now_ms: 1_004,
@@ -2588,7 +2588,7 @@ async fn file_verdicts_are_settled_outcomes_not_failure_causes() {
                 .expect("short build")
                 .last_error_code
                 .as_deref(),
-            Some("index_video_shortfall"),
+            Some("source_video_short"),
             "{backend}"
         );
 
@@ -2843,7 +2843,7 @@ async fn file_verdicts_are_settled_outcomes_not_failure_causes() {
                     "shortfall",
                     "node-a",
                     claimed.fence,
-                    "index_video_shortfall",
+                    "source_video_short",
                     now + 7
                 )
                 .await
@@ -2852,7 +2852,7 @@ async fn file_verdicts_are_settled_outcomes_not_failure_causes() {
         );
         assert!(
             store
-                .analysis_request_failures("index_video_shortfall", None, None, 10, None)
+                .analysis_request_failures("source_video_short", None, None, 10, None)
                 .await
                 .expect("request failures")
                 .is_empty(),
@@ -3421,7 +3421,10 @@ async fn activity_later_runs_request_failures_and_continuations_agree() {
 /// model is other work.
 #[tokio::test]
 async fn a_newer_model_operation_for_the_node_and_model_is_the_later_run() {
-    use plurx_core::store::background_jobs_transcription::ModelAction;
+    use plurx_core::store::background_jobs_transcription::{
+        ModelAction, PublishSubtitleModel, SubtitleModelReceipt,
+    };
+    const BOOT: &str = "7b0d3c52-5b0e-4c55-9d53-0e2f1a6f8f11";
     for_each_backend(|store, backend| async move {
         let text = |node: &str, model: &str| JobPayload::SubtitleTextModelOperation {
             action: ModelAction::Install,
@@ -3430,7 +3433,7 @@ async fn a_newer_model_operation_for_the_node_and_model_is_the_later_run() {
             model_sha256: "a".repeat(64),
             adapter_contract: "candle-marian-0.11-v1".into(),
             target_node_id: node.into(),
-            target_boot_id: uuid::Uuid::new_v4().to_string(),
+            target_boot_id: BOOT.into(),
             admin_user_id: 0,
         };
         let speech = |node: &str, model: &str| JobPayload::SubtitleModelOperation {
@@ -3476,7 +3479,7 @@ async fn a_newer_model_operation_for_the_node_and_model_is_the_later_run() {
                 id
             }
         };
-        let fail = |id: String, kind: JobKind, at: i64| {
+        let claim = |id: String, kind: JobKind, at: i64| {
             let store = store.clone();
             async move {
                 let ClaimOutcome::Claimed { job } = store
@@ -3484,7 +3487,7 @@ async fn a_newer_model_operation_for_the_node_and_model_is_the_later_run() {
                         job_id: id,
                         expected_revision: 0,
                         node_id: "worker".into(),
-                        boot_id: uuid::Uuid::new_v4().to_string(),
+                        boot_id: BOOT.into(),
                         claim_id: uuid::Uuid::new_v4().to_string(),
                         kind,
                         payload_version: 1,
@@ -3496,13 +3499,67 @@ async fn a_newer_model_operation_for_the_node_and_model_is_the_later_run() {
                 else {
                     panic!("{backend}: the operation is claimable");
                 };
+                job.token.expect("token")
+            }
+        };
+        let publish = |id: String, kind: JobKind, at: i64, source: JobPayload| {
+            let store = store.clone();
+            let claimed = claim(id, kind, at);
+            async move {
+                let token = claimed.await;
+                let (JobPayload::SubtitleTextModelOperation {
+                    model_id,
+                    model_sha256,
+                    adapter_contract,
+                    ..
+                }
+                | JobPayload::SubtitleModelOperation {
+                    model_id,
+                    model_sha256,
+                    adapter_contract,
+                    ..
+                }) = source.clone()
+                else {
+                    panic!("{backend}: a model operation");
+                };
+                let receipt = SubtitleModelReceipt {
+                    node_id: token.node_id.clone(),
+                    boot_id: token.boot_id.clone(),
+                    model_id,
+                    model_sha256,
+                    adapter_contract,
+                    engine_sha256: "e".repeat(64),
+                    model_file_identity: "dev:ino:size:mtime".into(),
+                    engine_file_identity: "dev:ino:size:mtime".into(),
+                    job_id: token.job_id.clone(),
+                    fence: token.fence,
+                    verified_at_ms: at + 1,
+                };
+                assert!(
+                    store
+                        .publish_subtitle_model(PublishSubtitleModel {
+                            token,
+                            source,
+                            receipt,
+                            engines: Vec::new(),
+                            now_ms: at + 1,
+                        })
+                        .await
+                        .expect("publish"),
+                    "{backend}"
+                );
+            }
+        };
+        let settle = |id: String, kind: JobKind, at: i64, settlement: JobSettlement| {
+            let store = store.clone();
+            let claimed = claim(id, kind, at);
+            async move {
+                let token = claimed.await;
                 assert!(
                     store
                         .settle_job(SettleJob {
-                            token: job.token.expect("token"),
-                            settlement: JobSettlement::Fail {
-                                error_code: "model_verification_failed".into(),
-                            },
+                            token,
+                            settlement,
                             now_ms: at + 1,
                         })
                         .await
@@ -3510,6 +3567,16 @@ async fn a_newer_model_operation_for_the_node_and_model_is_the_later_run() {
                     "{backend}"
                 );
             }
+        };
+        let fail = |id: String, kind: JobKind, at: i64| {
+            settle(
+                id,
+                kind,
+                at,
+                JobSettlement::Fail {
+                    error_code: "model_verification_failed".into(),
+                },
+            )
         };
         let later = |id: String| {
             let store = store.clone();
@@ -3583,7 +3650,192 @@ async fn a_newer_model_operation_for_the_node_and_model_is_the_later_run() {
             );
             assert_eq!(later(replacement).await, None, "{backend}: {name}");
             assert_eq!(counted(name).await, vec![(1, 1)], "{backend}: {name}");
+
+            // One succeeds: nothing is left to attend to, and an operation
+            // stopped after it does not bring the failures back.
+            let source = payload("worker", model);
+            let fixed = enqueue(source.clone(), 1030).await;
+            publish(fixed.clone(), kind, 1031, source).await;
+            assert_eq!(counted(name).await, vec![], "{backend}: {name}");
+            let stopped = enqueue(payload("worker", model), 1040).await;
+            settle(
+                stopped,
+                kind,
+                1041,
+                JobSettlement::Stop {
+                    error_code: "worker_changed".into(),
+                },
+            )
+            .await;
+            assert_eq!(
+                later(failed.clone()).await,
+                Some((Some(fixed), "succeeded".into())),
+                "{backend}: {name}"
+            );
+            assert_eq!(counted(name).await, vec![], "{backend}: {name}");
         }
+    })
+    .await;
+}
+
+/// A failed copy of artwork leaves the failure causes, and the list behind
+/// them, once a later run found no node that holds it, or once no location row
+/// advertises it. A copy someone cancelled settles nothing.
+#[tokio::test]
+async fn a_failed_artwork_copy_is_settled_once_nobody_holds_the_artwork() {
+    use plurx_core::store::background_jobs_artwork::{
+        ArtworkLocation, ArtworkVariantSpec, PublishArtworkJob, ARTWORK_PIPELINE,
+    };
+    for_each_backend(|store, backend| async move {
+        let spec = ArtworkVariantSpec {
+            source_name: "poster.png".into(),
+            source_sha256: "a".repeat(64),
+            width: 300,
+            format: "png".into(),
+            pipeline: ARTWORK_PIPELINE.into(),
+        };
+        let key = spec.artifact_key();
+        let EnqueueOutcome::Accepted { job_id, .. } = store
+            .enqueue_artwork_demand(spec.clone(), "node-a", 1000)
+            .await
+            .expect("demand")
+        else {
+            panic!("{backend}: demand")
+        };
+        let token = integrity_claim(&store, &job_id, JobKind::ArtworkDerivative, 1000).await;
+        store
+            .publish_artwork_job(PublishArtworkJob {
+                token,
+                location: ArtworkLocation {
+                    artifact_key: key.clone(),
+                    node_id: "node-a".into(),
+                    spec,
+                    blob_sha256: "b".repeat(64),
+                    bytes: 100,
+                    built_by_node_id: "node-a".into(),
+                    built_at_ms: 1001,
+                    verified_at_ms: 1001,
+                },
+                now_ms: 1001,
+            })
+            .await
+            .expect("publish");
+        let hydrate = |artifact: String, at: i64, settlement: Option<JobSettlement>| {
+            let store = store.clone();
+            async move {
+                let id = uuid::Uuid::new_v4().to_string();
+                let outcome = store
+                    .enqueue_job(EnqueueJob {
+                        id: id.clone(),
+                        payload: JobPayload::ArtifactHydrate {
+                            artifact_key: format!("artwork:{artifact}"),
+                            target_node_id: "node-b".into(),
+                        },
+                        dedupe_key: format!("hydrate:{artifact}"),
+                        priority: 0,
+                        not_before_ms: at,
+                        now_ms: at,
+                        request: JobRequest {
+                            scope: "unheld-artwork".into(),
+                            request_id: id.clone(),
+                            request_digest: "a".repeat(64),
+                            consumer_kind: "artifact_copy".into(),
+                            consumer_ref: id.clone(),
+                            target_node_id: None,
+                            deadline_ms: None,
+                            retain_identity: false,
+                        },
+                    })
+                    .await
+                    .expect("hydration");
+                assert!(
+                    matches!(outcome, EnqueueOutcome::Accepted { .. }),
+                    "{backend}: {outcome:?}"
+                );
+                match settlement {
+                    Some(settlement) => {
+                        let token =
+                            integrity_claim_on(&store, &id, JobKind::ArtifactHydrate, at, "node-b")
+                                .await;
+                        assert!(
+                            store
+                                .settle_job(SettleJob {
+                                    token,
+                                    settlement,
+                                    now_ms: at + 1,
+                                })
+                                .await
+                                .expect("settle"),
+                            "{backend}"
+                        );
+                    }
+                    None => {
+                        store
+                            .cancel_job(CancelJob {
+                                job_id: id,
+                                now_ms: at + 1,
+                            })
+                            .await
+                            .expect("cancel");
+                    }
+                }
+            }
+        };
+        // The cause's count, and the failed rows a cause retry would page.
+        let counted = || {
+            let store = store.clone();
+            async move {
+                let causes = store
+                    .job_overview(10_000, None)
+                    .await
+                    .expect("overview")
+                    .causes
+                    .into_iter()
+                    .filter(|cause| cause.kind == "artifact_hydrate")
+                    .map(|cause| cause.count)
+                    .sum::<i64>();
+                let listed = store
+                    .list_job_rows(JobListQuery {
+                        kind: Some(JobKind::ArtifactHydrate),
+                        state: Some(JobListState::Failed),
+                        without_superseded: true,
+                        limit: 10,
+                        now_ms: 10_000,
+                        ..JobListQuery::default()
+                    })
+                    .await
+                    .expect("list")
+                    .total;
+                (causes, listed)
+            }
+        };
+        let fail = || {
+            Some(JobSettlement::Fail {
+                error_code: "artwork_unavailable".into(),
+            })
+        };
+
+        // A row advertises it: the failure stands, and a cancelled retry of it
+        // leaves it standing.
+        hydrate(key.clone(), 1010, fail()).await;
+        assert_eq!(counted().await, (1, 1), "{backend}");
+        hydrate(key.clone(), 1020, None).await;
+        assert_eq!(counted().await, (1, 1), "{backend}: cancelled by hand");
+
+        // A later run found nobody to copy from.
+        hydrate(
+            key.clone(),
+            1030,
+            Some(JobSettlement::Stop {
+                error_code: plurx_core::store::background_jobs::ARTWORK_NOT_HELD.into(),
+            }),
+        )
+        .await;
+        assert_eq!(counted().await, (0, 0), "{backend}: not held");
+
+        // No row advertises this one, so no retry could copy it.
+        hydrate("f".repeat(64), 1040, fail()).await;
+        assert_eq!(counted().await, (0, 0), "{backend}: no holder on record");
     })
     .await;
 }

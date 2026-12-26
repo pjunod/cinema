@@ -269,7 +269,7 @@ test("a file verdict is shown as settled, in plain tone, and offers no Retry", (
   assert.doesNotMatch(h.run(`activityJobProgressHtml(${j(verdict)})`), /class="d bad"/);
   assert.doesNotMatch(h.run(`activityJobActions(${j(verdict)}, true)`), />Retry</);
   // So is a video that ends before its own declared duration on a clean exit.
-  const short = {...verdict, id: "v3", error_code: "index_video_shortfall"};
+  const short = {...verdict, id: "v3", error_code: "source_video_short"};
   assert.match(h.run(`activityJobState(${j(short)})`), /Settled/);
   assert.match(h.run(`activityJobProgressHtml(${j(short)})`), /Selected video ended early/);
   assert.doesNotMatch(h.run(`activityJobProgressHtml(${j(short)})`), /class="d bad"/);

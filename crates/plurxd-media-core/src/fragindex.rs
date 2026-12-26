@@ -4650,14 +4650,17 @@ fn sibling_pipe() -> std::io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd
 /// either way, so it fails the pass as transient and is never stored as a
 /// refusal.
 ///
-/// A video shortfall (`index_video_shortfall`) is held to the same evidence,
-/// because it is stored as a verdict about the file: the selected video ends
-/// before its own declared duration. One that is still here came from a
+/// A video shortfall (`index_video_shortfall`) that passes the same evidence
+/// becomes `source_video_short`, a verdict about the file: the selected video
+/// ends before its own declared duration. One that is still here came from a
 /// child that exited successfully (any other exit has replaced it), and it
 /// stands only when the damaged-read scan reached the end of stderr and saw
 /// no fault, and an HEVC pass's tap was read whole. A damaged read can stop
 /// the video early too, so with one observed the pass failed as a built
-/// index would, and without the scan nothing vouches for the reads.
+/// index would, and without the scan nothing vouches for the reads. A tap the
+/// scan refused for anything but the source's own configuration (a truncated
+/// stream, a parser limit) vouches for nothing either: the plain shortfall
+/// stays, which is not a verdict.
 fn finish_header_scans(
     outcomes: &mut [IndexOutcome],
     hevc: bool,
@@ -4680,6 +4683,8 @@ fn finish_header_scans(
     // FFmpeg's own messages for it are matched in the stderr scan instead.
     let fault = faults.as_ref().and_then(|faults| faults.fault());
     let version = || expectation.source_object_version.clone();
+    let tap_unsound = matches!(&evidence, Some(Ok(scan))
+        if scan.refusal().is_some() && !scan.refused_configuration());
     let proof = match evidence {
         Some(Ok(scan)) => Ok(scan.finish(version(), expectation.stream_index)),
         Some(Err(error)) => Err(error.to_string()),
@@ -4721,6 +4726,9 @@ fn finish_header_scans(
                 (Ok(proof), IndexOutcome::Built(index)) => {
                     index.promotion.hevc_configuration = Some(proof.clone());
                 }
+                (Ok(_), IndexOutcome::Failed(failure)) if !tap_unsound => {
+                    failure.code = IndexFailureCode::SourceVideoShort;
+                }
                 (Ok(_), _) => {}
                 (Err(reason), _) => {
                     *outcome = IndexOutcome::Failed(Box::new(
@@ -4739,6 +4747,8 @@ fn finish_header_scans(
                     ));
                 }
             }
+        } else if let IndexOutcome::Failed(failure) = outcome {
+            failure.code = IndexFailureCode::SourceVideoShort;
         }
     }
 }
