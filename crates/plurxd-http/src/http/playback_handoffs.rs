@@ -649,6 +649,7 @@ pub async fn prune_loop(state: AppState, shutdown: tokio_util::sync::Cancellatio
                 {
                     tracing::warn!(%error, "playback handoff pruning failed");
                 }
+                super::device_sign_ins::prune(&state).await;
             }
         }
     }

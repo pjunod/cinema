@@ -5642,8 +5642,16 @@ fn a_late_first_picture_is_held_from_film_zero_and_the_lead_is_measured() {
         run(zero + 72_000 - 2_000, 2_000, 480_000 - 1_024),
         ((zero - 2_000, 73_000), Some(83))
     );
-    // Sound corrected to start earlier than any picture is decoded.
-    assert_eq!(run(zero, 0, 480_000 - 24_000), ((zero, 1_000), Some(500)));
+    // Sound corrected to start half a second before the film: 23 of its packets
+    // end before the first picture is decoded, and are not sent.
+    assert_eq!(run(zero, 0, 480_000 - 24_000), ((zero, 1_000), Some(9)));
+    let mut segmenter = Segmenter::new(muxed_init(), policy()).placing_film_zero(Some(10));
+    let whole = synthetic_muxed(zero, 480_000 - 24_000);
+    let sent = track_samples(&whole, 2);
+    segmenter.push(whole).expect("first");
+    let kept = segmenter.pending[0].track(2).expect("sound");
+    assert_eq!(kept.base_decode_time, 480_000 - 24_000 + 23 * 1_024);
+    assert_eq!(track_samples(&segmenter.pending[0], 2), sent[23..]);
     let mut unplaced = Segmenter::new(muxed_init(), policy());
     unplaced.push(synthetic_muxed(0, 0)).expect("first");
     unplaced.finish().expect("tail");

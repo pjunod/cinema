@@ -1,6 +1,9 @@
 //! Owned Source producer admission and lifetime. HTTP callers only wait.
 use super::*;
 use crate::fragment_index_cluster::HeldSource as _;
+#[path = "source_actor/activity.rs"]
+mod activity;
+pub use activity::{SourceSharedActivity, SourceSharedKind};
 #[cfg(unix)]
 #[path = "source_actor/growing.rs"]
 mod growing;
@@ -847,6 +850,8 @@ struct SourceViewerPayload {
     /// Immutable delivery kind remains available to cached Start/End replies
     /// after the original actor's application alias has retired.
     direct: bool,
+    /// What Activity names this session by; display only.
+    subject: activity::SourceActivitySubject,
     retirement_deadline: std::sync::OnceLock<Instant>,
     state: std::sync::Mutex<SourceViewerState>,
     changed: tokio::sync::Notify,
@@ -905,6 +910,8 @@ struct SourceViewerState {
     start: Option<Result<crate::transcode::start_response::StartResponse, SourceWorkerError>>,
     retirement_requested: bool,
     retirement_mode: crate::sharing_connection_custody::DriverCloseMode,
+    /// An administrator ended this session, so its durable row says so.
+    admin_stopped: bool,
     settled: Option<Result<(), SourceWorkerError>>,
     /// The owner has stopped for good and left the worker registry. Until
     /// then an unresolved `settled` may still be retried.
@@ -2514,6 +2521,15 @@ impl TranscodeManager {
             )),
             retirement_deadline: Default::default(),
             direct: false,
+            subject: activity::SourceActivitySubject::new(
+                prepared.file(),
+                &prepared.target().library_id,
+                if source_recipe_is_encoded(prepared.request()) {
+                    crate::delivery::Method::Transcode
+                } else {
+                    crate::delivery::Method::HlsCopy
+                },
+            ),
             state: std::sync::Mutex::new(SourceViewerState {
                 direct: None,
                 restart_admission: Some(SourceRestartAdmission::new(restart_admission)),
@@ -2521,6 +2537,7 @@ impl TranscodeManager {
                 start: None,
                 retirement_requested: false,
                 retirement_mode: crate::sharing_connection_custody::DriverCloseMode::Drain,
+                admin_stopped: false,
                 settled: None,
                 finished: false,
                 bodies: 0,
@@ -2824,29 +2841,6 @@ impl TranscodeManager {
             .lock()
             .expect("Source processed activity hook") = Some(hook);
     }
-    pub async fn stop_source_processed_session(&self, id: &str) -> Result<bool, SourceWorkerError> {
-        let owner = {
-            let entries = self.source_workers.entries.lock().expect("Source workers");
-            entries
-                .iter()
-                .find(|owner| {
-                    let current = owner.state.lock().expect("Source worker state");
-                    !current.finished
-                        && current
-                            .processed_activity
-                            .as_ref()
-                            .is_some_and(|activity| activity.stop_id == id)
-                })
-                .cloned()
-        };
-        let Some(owner) = owner else {
-            return Ok(false);
-        };
-        let actor = SourceViewerActor(owner);
-        actor.request_retirement();
-        actor.retire().await?;
-        Ok(true)
-    }
 
     async fn prepare_source_encoded_recipe(
         self: &Arc<Self>,
@@ -2994,10 +2988,7 @@ impl TranscodeManager {
             let ask = prepared.processed_upgrade_ask().clone();
             let deadline = deadline.min(Instant::now() + super::PROCESSED_UPGRADE_TRIAL_BUDGET);
             let activity = SourceProcessedActivity {
-                stop_id: format!(
-                    "source-{}",
-                    super::session_log_id(&owner.assignment.binding().incarnation_id().to_string())
-                ),
+                stop_id: activity::source_stop_id(&owner.assignment),
                 session_id: None,
                 title: prepared.file().path.file_name().map_or_else(
                     || "Shared title".to_owned(),
@@ -4014,6 +4005,16 @@ impl TranscodeManager {
             .media_session_route_by_incarnation(&incarnation)
             .await
             .map_err(|_| SourceSettlementFault::Transient)?;
+        let terminal_reason = if owner
+            .state
+            .lock()
+            .expect("Source retirement cause")
+            .admin_stopped
+        {
+            crate::vodserve::Terminal::AdminStop.durable_reason()
+        } else {
+            crate::vodserve::Terminal::Deleted.durable_reason()
+        };
         let terminal = if let Some(route) = route {
             if Some(&route.session_id)
                 != owner
@@ -4039,7 +4040,7 @@ impl TranscodeManager {
                             expected_owner_node_id: route.owner_node_id,
                             expected_owner_epoch: route.owner_epoch,
                             expected_lease_expires_at_ms: route.lease_expires_at_ms,
-                            terminal_reason: "deleted".into(),
+                            terminal_reason: terminal_reason.into(),
                             now_ms: crate::fragment_index_cluster::unix_ms(),
                         })
                         .await

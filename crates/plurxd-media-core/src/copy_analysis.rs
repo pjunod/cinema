@@ -7,6 +7,7 @@
 mod gap_fill_tests;
 mod lease;
 pub mod packet_peers;
+pub(crate) mod packet_scan;
 #[cfg(unix)]
 pub(crate) mod packet_work;
 mod physical;

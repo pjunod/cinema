@@ -121,6 +121,8 @@ mod channel_subject_prune;
 mod claim_selection;
 #[path = "store_contract/delegation.rs"]
 mod delegation;
+#[path = "store_contract/device_sign_ins.rs"]
+mod device_sign_ins;
 #[path = "store_contract/dv_refit_jobs.rs"]
 mod dv_refit_jobs;
 #[path = "store_contract/dv_title_jobs.rs"]
@@ -891,6 +893,7 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "observe_subtitle_job",
     "publish_subtitle_model",
     "subtitle_model_receipts",
+    "subtitle_engine_receipts",
     // Covered on both backends by
     // `background_jobs_transcription_publication_is_atomic_namespaced_and_stop_fenced`
     // (store_contract/background_jobs.rs).
@@ -21798,6 +21801,8 @@ async fn populated_v14_sqlite_import_has_exact_three_voter_parity() {
             "delegation_clients",
             "delegation_codes",
             "delegation_grants",
+            "device_sign_in_nearby",
+            "device_sign_ins",
             "dv_active_area",
             "dv_conversions",
             "dv_recovery_guards",
@@ -24233,7 +24238,10 @@ fn contract_inventory_matches_every_store_method() {
     // removes together, in one transaction. Named in CURATION_METHODS, covered
     // on both backends by curation_contract_runs_through_dyn_store.
     // No new trait or supertrait of `Store`.
-    assert_eq!(declared.len(), 713, "review the Store method count");
+    // 713 -> 714: `subtitle_engine_receipts` reads a node's bounded proofs per
+    // speech engine. Named in `BACKGROUND_JOB_METHODS`, covered on both
+    // backends by the managed_subtitle_model_operations contract.
+    assert_eq!(declared.len(), 714, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
