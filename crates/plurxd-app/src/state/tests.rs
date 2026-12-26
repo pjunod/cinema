@@ -5412,7 +5412,8 @@ async fn a_film_whose_replacement_is_refused_is_back_at_once_and_stays() {
             conversion.change_manifest(|manifest| {
                 let at = &mut manifest["publication_refused"]["at_ms"];
                 *at = (at.as_i64().expect("time") - 3_600_000).into();
-            })
+            });
+            conversion.an_hour_passes();
         };
         an_hour_ago();
         let refused = refuse();
