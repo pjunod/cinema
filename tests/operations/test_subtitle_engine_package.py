@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import shlex
+import struct
 import subprocess
 import sys
 import tempfile
@@ -29,6 +30,14 @@ TOOL = load("subtitle_engine_package_test", "scripts/build-subtitle-engine")
 SMOKE = load("subtitle_engine_smoke_test", "scripts/subtitle-engine-self-test")
 
 
+def capture(name):
+    """Stderr of a `small` run on 2026-12-22. `metal-*` ran on an M5 Max at
+    ae1cfab1e0; the others on an i7-8850H with Intel UHD 630 and a GTX 1050 Ti
+    (no driver in the image), repository image built from 76dcf85ae4.
+    """
+    return (ROOT / "tests/fixtures/subtitle-engine" / f"{name}.stderr").read_bytes()
+
+
 def fixture_bundle(directory):
     directory.mkdir()
     (directory / "whisper-cli").write_bytes(b"qualified executable fixture")
@@ -46,6 +55,28 @@ def fixture_bundle(directory):
     return facts
 
 
+def linux_facts(facts, platform):
+    """The same portable package as a Linux build, without the macOS variant."""
+    facts = dict(facts, platform=platform)
+    facts.pop("gpu_variants", None)
+    return facts
+
+
+def fixture_gpu_variant(directory, baseline, name):
+    facts = copy.deepcopy(baseline)
+    pin = copy.deepcopy(TOOL.PIN["gpu_variants"][name])
+    binary = directory / pin["filename"]
+    binary.write_bytes(b"qualified static GPU executable fixture")
+    binary.chmod(0o755)
+    facts = linux_facts(facts, pin["platform"])
+    dependencies = (["/System/Library/Frameworks/Metal.framework/Versions/A/Metal"] if pin["platform"].startswith("macos-")
+                    else ["libvulkan.so.1 => /lib/x86_64-linux-gnu/libvulkan.so.1", "/lib64/ld-linux-x86-64.so.2"])
+    facts["gpu_variants"] = {name: dict(pin, binary_sha256=TOOL.digest(binary), binary_bytes=binary.stat().st_size,
+                                        runtime_dependencies=dependencies)}
+    (directory / "subtitle-engine.json").write_text(json.dumps(facts))
+    return facts
+
+
 def fixture_variant(directory, baseline):
     facts = copy.deepcopy(baseline)
     pin = copy.deepcopy(TOOL.PIN["cpu_variants"]["x86_64-avx2"])
@@ -53,7 +84,7 @@ def fixture_variant(directory, baseline):
     binary.write_bytes(b"qualified static AVX2 executable fixture")
     binary.chmod(0o755)
     # The x86_64 AVX2 variant exists only for x86_64 Linux: macOS is arm64 only.
-    facts["platform"] = "linux-x86_64"
+    facts = linux_facts(facts, "linux-x86_64")
     facts["cpu_variants"] = {"x86_64-avx2": dict(pin,
         binary_sha256=TOOL.digest(binary), binary_bytes=binary.stat().st_size,
         runtime_dependencies=["libstdc++.so.6 => /lib/libstdc++.so.6", "/lib64/ld-linux-x86-64.so.2"])}
@@ -167,13 +198,168 @@ class SubtitleEnginePackageCase(unittest.TestCase):
         variant = facts["cpu_variants"]["x86_64-avx2"]
         self.assertEqual(variant["filename"], "whisper-cli-avx2")
         self.assertEqual(variant["required_features"], ["sse4.2", "avx", "avx2", "f16c", "fma", "bmi2"])
-        self.assertEqual(set(variant["build_options"]), set(self.facts["build_options"]))
-        changed = {key for key, value in variant["build_options"].items() if value != self.facts["build_options"][key]}
+        portable = TOOL.PIN["build_options"]
+        self.assertEqual(set(variant["build_options"]), set(portable))
+        changed = {key for key, value in variant["build_options"].items() if value != portable[key]}
         self.assertEqual(changed, {"GGML_SSE42", "GGML_AVX", "GGML_AVX2", "GGML_F16C", "GGML_FMA", "GGML_BMI2"})
         self.assertTrue(all(variant["build_options"][key] == "ON" for key in changed))
         self.assertEqual(variant["build_options"]["BUILD_SHARED_LIBS"], "OFF")
         self.assertEqual(variant["build_options"]["GGML_BACKEND_DL"], "OFF")
-        self.assertEqual(facts["build_options"], self.facts["build_options"])
+        self.assertEqual(facts["build_options"], portable)
+
+    def test_macos_package_carries_the_exact_metal_variant_beside_the_cpu_engine(self):
+        pin = TOOL.PIN["gpu_variants"]["arm64-metal"]
+        self.assertNotIn("platform_variants", TOOL.PIN)
+        self.assertEqual((pin["platform"], pin["gpu_backend"], pin["system_libraries"]), ("macos-arm64", "metal", []))
+        self.assertEqual(dict(TOOL.PIN["build_options"], GGML_METAL="ON", GGML_METAL_EMBED_LIBRARY="ON"),
+                         pin["build_options"])
+        facts = fixture_gpu_variant(self.package, self.facts, "arm64-metal")
+        self.assertEqual(TOOL.verify(self.package), facts)
+        for verifier in self.installer_verifiers():
+            result = subprocess.run(["/bin/bash", str(verifier), str(self.package)], capture_output=True, text=True)
+            if verifier.name == "portable-verifier":
+                self.assertEqual(result.returncode, 99, result.stderr)
+        changes = [
+            ("options", lambda fact: fact["build_options"].update(UNKNOWN="ON")),
+            ("backend", lambda fact: fact.update(gpu_backend="vulkan")),
+            ("filename", lambda fact: fact.update(filename="whisper-cli")),
+            ("library", lambda fact: fact.update(runtime_dependencies=["/private/libworker.dylib"])),
+            ("bytes", lambda fact: fact.update(binary_sha256="0" * 64)),
+        ]
+        for label, change in changes:
+            with self.subTest(label=label):
+                changed = copy.deepcopy(facts)
+                change(changed["gpu_variants"]["arm64-metal"])
+                (self.package / "subtitle-engine.json").write_text(json.dumps(changed))
+                with self.assertRaisesRegex(ValueError, "GPU variant|runtime|digest"):
+                    TOOL.verify(self.package)
+                for verifier in self.installer_verifiers():
+                    result = subprocess.run(["/bin/bash", str(verifier), str(self.package)], capture_output=True, text=True)
+                    self.assertNotIn(result.returncode, [0, 99], result.stderr)
+        for label, changed in [("on Linux", dict(facts, platform="linux-arm64")),
+                               ("primary claims a backend", dict(self.facts, gpu_backend="metal"))]:
+            with self.subTest(label=label):
+                (self.package / "subtitle-engine.json").write_text(json.dumps(changed))
+                with self.assertRaisesRegex(ValueError, "GPU variant|gpu_backend"):
+                    TOOL.verify(self.package)
+
+    def test_recognizer_flags_and_backend_proof_follow_the_declared_backend(self):
+        self.assertEqual(TOOL.recognizer_flags(self.facts), ["--no-gpu"])
+        metal = TOOL.PIN["gpu_variants"]["arm64-metal"]
+        self.assertEqual(TOOL.recognizer_flags(metal), [])
+        TOOL.check_backend(self.facts, b"")
+        # Byte-exact stderr of `small` runs on an M5 Max, 2026-12-22, head
+        # ae1cfab1e0. With VAD, its CPU-only context reports no GPU after the
+        # recognizer's line.
+        for name in ["metal-m5max", "metal-m5max-vad"]:
+            TOOL.check_backend(metal, capture(name))
+        # The no-device run is real (its local paths shortened); the rest are not.
+        for log in [b"", capture("metal-no-device"),
+                    b"whisper_backend_init_gpu: using BLAS backend\n",
+                    b"whisper_backend_init_gpu: using MTL0 backend\n"
+                    b"whisper_backend_init_gpu: failed to initialize MTL0 backend\n"]:
+            with self.subTest(log=log), self.assertRaisesRegex(ValueError, "metal backend"):
+                TOOL.check_backend(metal, log)
+
+    def test_linux_x86_vulkan_variant_adds_only_the_loader_and_needs_a_hardware_proof(self):
+        pin = TOOL.PIN["gpu_variants"]["x86_64-vulkan"]
+        self.assertEqual((pin["platform"], pin["gpu_backend"], pin["system_libraries"]),
+                         ("linux-x86_64", "vulkan", ["libvulkan.so.1"]))
+        # Its CPU side is the AVX2 engine's, so it needs the same processor.
+        avx2 = TOOL.PIN["cpu_variants"]["x86_64-avx2"]
+        self.assertEqual(dict(avx2["build_options"], GGML_VULKAN="ON"), pin["build_options"])
+        self.assertEqual(avx2["required_features"], pin["required_features"])
+        facts = fixture_gpu_variant(self.package, self.facts, "x86_64-vulkan")
+        self.assertEqual(TOOL.verify(self.package), facts)
+        for platform in ["linux-arm64", "macos-arm64"]:
+            (self.package / "subtitle-engine.json").write_text(json.dumps(dict(facts, platform=platform)))
+            with self.assertRaisesRegex(ValueError, "GPU variant"):
+                TOOL.verify(self.package)
+        leaked = dict(facts, runtime_dependencies=["libvulkan.so.1 => /lib/libvulkan.so.1"])
+        (self.package / "subtitle-engine.json").write_text(json.dumps(leaked))
+        with self.assertRaisesRegex(ValueError, "unqualified system runtime"):
+            TOOL.verify(self.package)
+        self.assertEqual(TOOL.recognizer_flags(pin), ["--device", "0"])
+        for name in ["vulkan-uhd630", "vulkan-uhd630-warm-30s"]:
+            TOOL.check_backend(pin, capture(name))
+        for name in ["vulkan-no-device", "vulkan-no-render-group", "vulkan-lavapipe-only",
+                     "vulkan-lavapipe-forced", "vulkan-nvidia-node", "vulkan-file-limit-window",
+                     "vulkan-file-limit-whole-file", "cpu-avx2"]:
+            with self.subTest(capture=name), self.assertRaisesRegex(ValueError, "vulkan backend"):
+                TOOL.check_backend(pin, capture(name))
+
+    def test_packaging_self_test_contains_the_recognizer_as_the_daemon_does(self):
+        cache = self.root / "cache"
+        base = self.root.resolve() / "caption"
+        # Stands in for whisper-cli: reports how it was contained.
+        engine = ('for last do :; done\n'
+                  'report="$(ulimit -f) $(ulimit -c) $(pwd -P) $last"\n'
+                  'env >&2\n'
+                  'if [ "$last" = - ]; then printf %s "$report"; else printf %s "$report" > "$last.vtt"; fi\n')
+        argv = ["/bin/sh", "-c", engine, "engine"]
+        captions, _, environment = SMOKE.run_recognizer(argv, self.facts, base, cache)
+        blocks, _, _, last = captions.decode().split()
+        # A shell counts file size in blocks of 512 or 1024 bytes.
+        self.assertIn(int(blocks), [SMOKE.CAPTION_BYTES // 512, SMOKE.CAPTION_BYTES // 1024])
+        self.assertEqual((last, environment), (str(base), {"LC_ALL": "C"}))
+        pin = TOOL.PIN["gpu_variants"]["x86_64-vulkan"]
+        captions, diagnostics, environment = SMOKE.run_recognizer(argv, pin, base, cache)
+        limit, core, directory, last = captions.decode().split()
+        self.assertEqual((limit, core, directory, last), ("unlimited", "0", SMOKE.GPU_CHILD_DIRECTORY, "-"))
+        self.assertEqual(environment["XDG_CACHE_HOME"], str(cache))
+        self.assertEqual(environment["HOME"], str(cache))
+        self.assertIn(f"XDG_CACHE_HOME={cache}".encode(), diagnostics)
+        self.assertNotIn(b"MESA_SHADER_CACHE_DISABLE", diagnostics)
+
+    def test_linux_dependencies_resolve_only_inside_the_system_library_directories(self):
+        def check(dependency):
+            TOOL.validate_runtime_dependencies([dependency], "Linux", ["libvulkan.so.1"])
+        for dependency in ["linux-vdso.so.1", "libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6",
+                           "libvulkan.so.1 => /usr/lib64/libvulkan.so.1", "/lib64/ld-linux-x86-64.so.2"]:
+            check(dependency)
+        for dependency in ["libc.so.6", "libc.so.6 => /opt/other/libc.so.6",
+                           "libvulkan.so.1 => /usr/local/lib/libvulkan.so.1",
+                           "libvulkan.so.1 => /usr/lib/../../home/x/libvulkan.so.1"]:
+            with self.subTest(dependency=dependency), self.assertRaisesRegex(ValueError, "unqualified system runtime"):
+                check(dependency)
+
+    def test_engine_with_its_own_library_search_path_is_refused(self):
+        def elf(tag):
+            data = bytearray(152)
+            data[:6] = b"\x7fELF\x02\x01"
+            struct.pack_into("<Q", data, 32, 64)
+            struct.pack_into("<HH", data, 54, 56, 1)
+            struct.pack_into("<I", data, 64, 2)
+            struct.pack_into("<Q", data, 72, 120)
+            struct.pack_into("<Q", data, 96, 32)
+            struct.pack_into("<Q", data, 120, tag)
+            return bytes(data)
+        # A CPU package keeps verifying as it did before the GPU rules.
+        cpu = self.package / "whisper-cli"
+        cpu.write_bytes(elf(15))
+        self.facts = dict(self.facts, binary_sha256=TOOL.digest(cpu), binary_bytes=152,
+                          runtime_dependencies=["libc.so.6"], platform="linux-x86_64")
+        (self.package / "subtitle-engine.json").write_text(json.dumps(self.facts))
+        TOOL.verify(self.package)
+        facts = fixture_gpu_variant(self.package, self.facts, "x86_64-vulkan")
+        binary = self.package / "whisper-cli-vulkan"
+        for tag, message in [(1, None), (15, "search path"), (29, "search path")]:
+            binary.write_bytes(elf(tag))
+            facts["gpu_variants"]["x86_64-vulkan"].update(binary_sha256=TOOL.digest(binary), binary_bytes=152)
+            (self.package / "subtitle-engine.json").write_text(json.dumps(facts))
+            with self.subTest(tag=tag):
+                if message is None:
+                    TOOL.verify(self.package)
+                else:
+                    with self.assertRaisesRegex(ValueError, message):
+                        TOOL.verify(self.package)
+
+    def test_image_build_fetches_the_vulkan_headers_from_an_immutable_commit(self):
+        source = (ROOT / "docker/Dockerfile.media-runtime").read_text()
+        stage = source.split("AS subtitle-engine-build", 1)[1].split("\nFROM ", 1)[0]
+        self.assertRegex(stage, r"ARG VULKAN_HEADERS_COMMIT=[0-9a-f]{40}\n")
+        self.assertIn('rev-parse HEAD)" = "$VULKAN_HEADERS_COMMIT"', stage)
+        self.assertNotIn("refs/tags", stage)
 
     def test_cpu_variant_metadata_rejects_unknown_features_options_fields_and_architecture(self):
         baseline = fixture_variant(self.package, self.facts)
@@ -183,7 +369,7 @@ class SubtitleEnginePackageCase(unittest.TestCase):
             ("extra options", lambda fact: fact["cpu_variants"]["x86_64-avx2"]["build_options"].update(UNKNOWN="ON")),
             ("filename", lambda fact: fact["cpu_variants"]["x86_64-avx2"].update(filename="../external")),
             ("extra field", lambda fact: fact["cpu_variants"]["x86_64-avx2"].update(unknown=True)),
-            ("ARM target", lambda fact: fact.update(platform="macos-arm64")),
+            ("ARM target", lambda fact: fact.update(platform="linux-arm64")),
             ("unknown variant", lambda fact: fact["cpu_variants"].update(other={})),
             ("null variants", lambda fact: fact.update(cpu_variants=None)),
         ]
@@ -226,7 +412,6 @@ class SubtitleEnginePackageCase(unittest.TestCase):
                 (self.package / "subtitle-engine.json").write_text(json.dumps(facts))
                 with self.assertRaisesRegex(ValueError, "runtime|dependency"):
                     TOOL.verify(self.package)
-        baseline["platform"] = "linux-x86_64"
         baseline["cpu_variants"]["x86_64-avx2"]["runtime_dependencies"] = ["libstdc++.so.6 => /lib/libstdc++.so.6", "/lib64/ld-linux-x86-64.so.2"]
         (self.package / "subtitle-engine.json").write_text(json.dumps(baseline))
         self.assertEqual(TOOL.verify(self.package), baseline)
@@ -259,7 +444,8 @@ class SubtitleEnginePackageCase(unittest.TestCase):
     def test_macos_installer_verifiers_refuse_intel_universal_and_cpu_variant_packages(self):
         cases = [("Intel", dict(self.facts, platform="macos-x86_64"), "not macOS arm64"),
                  ("universal", dict(self.facts, platform="macos-universal"), "not macOS arm64"),
-                 ("arm64 with a variant", dict(fixture_variant(self.package, self.facts), platform="macos-arm64"),
+                 ("arm64 with a CPU variant",
+                  dict(self.facts, cpu_variants=fixture_variant(self.package, self.facts)["cpu_variants"]),
                   "CPU variant requires x86_64")]
         for label, facts, message in cases:
             (self.package / "subtitle-engine.json").write_text(json.dumps(facts))
@@ -298,8 +484,10 @@ class SubtitleEnginePackageCase(unittest.TestCase):
             output = self.root / ("built-" + machine)
             with mock.patch.object(TOOL.platform, "system", return_value="Linux"), mock.patch.object(TOOL.platform, "machine", return_value=machine), mock.patch.object(TOOL, "unpack", return_value=self.root / "verified-source"), mock.patch.object(TOOL, "build_executable", side_effect=compile_executable), mock.patch.object(TOOL, "loader_dependencies", return_value=dependencies), mock.patch.object(TOOL, "run", side_effect=observe):
                 facts = TOOL.build(output, archive=self.root / "pinned-source.tar.gz")
-            self.assertEqual(len(built), 2 if machine == "x86_64" else 1)
+            expected = len(TOOL.variant_pins("cpu_variants", "linux-" + machine)) + len(TOOL.variant_pins("gpu_variants", "linux-" + machine))
+            self.assertEqual(len(built), 1 + expected)
             self.assertEqual(built[0][3], TOOL.PIN["build_options"])
+            self.assertNotIn("gpu_backend", facts)
             self.assertEqual(built[0][0], self.root / "verified-source")
             if machine == "x86_64":
                 self.assertEqual(built[1][0], built[0][0])
@@ -310,6 +498,26 @@ class SubtitleEnginePackageCase(unittest.TestCase):
                 self.assertNotIn("cpu_variants", facts)
             self.assertFalse(any(Path(command[0]).name == "whisper-cli-avx2" for command in commands))
             self.assertEqual(TOOL.verify(output), facts)
+
+    def test_builder_emits_the_cpu_engine_and_the_metal_variant_on_macos(self):
+        built = []
+        def compile_executable(source, build_root, binary, options, target, system, jobs, environment):
+            built.append((binary.name, copy.deepcopy(options)))
+            binary.write_bytes(b"static Metal fixture")
+            binary.chmod(0o755)
+            return "pinned-compiler-fixture"
+        def observe(argv, **kwargs):
+            version = "whisper.cpp version: 1.9.2" if Path(argv[0]).name == "whisper-cli" else "compiler or CMake fixture"
+            return subprocess.CompletedProcess(argv, 0, stdout=version + "\n")
+        output = self.root / "built-macos"
+        with mock.patch.object(TOOL.platform, "system", return_value="Darwin"), mock.patch.object(TOOL, "unpack", return_value=self.root / "verified-source"), mock.patch.object(TOOL, "build_executable", side_effect=compile_executable), mock.patch.object(TOOL, "loader_dependencies", return_value=["/System/Library/Frameworks/Metal.framework/Versions/A/Metal"]), mock.patch.object(TOOL, "run", side_effect=observe):
+            facts = TOOL.build(output, archive=self.root / "pinned-source.tar.gz", architecture="arm64")
+        self.assertEqual(built, [("whisper-cli", TOOL.PIN["build_options"]),
+                                 ("whisper-cli-metal", TOOL.PIN["gpu_variants"]["arm64-metal"]["build_options"])])
+        self.assertNotIn("gpu_backend", facts)
+        self.assertEqual(facts["gpu_variants"]["arm64-metal"]["filename"], "whisper-cli-metal")
+        self.assertNotIn("cpu_variants", facts)
+        self.assertEqual(TOOL.verify(output), facts)
 
     def test_source_archive_is_verified_before_extraction(self):
         archive = self.root / "source.tar.gz"

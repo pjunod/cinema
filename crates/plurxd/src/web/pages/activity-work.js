@@ -465,7 +465,7 @@ function activityScanFor(j){
 }
 function activityJobWaitText(j){
   if(j.not_before_ms>Date.now())return `Retrying at ${new Date(j.not_before_ms).toLocaleTimeString([], {hour:"numeric",minute:"2-digit"})}`;
-  if(j.waiting_on){const w=String(j.waiting_on),i=w.indexOf(":"),detail=w.slice(i+1),k=w.slice(0,i);return ({full_scan:`Waiting for the full scan of ${detail}`,root_unreadable:activityClustered()?`Waiting for a node that can read ${detail}`:`Waiting until this server can read ${detail}`,queue_position:`Queue position ${detail}`})[k]||w;}
+  if(j.waiting_on){const w=String(j.waiting_on),i=w.indexOf(":"),detail=w.slice(i+1),k=w.slice(0,i);return ({full_scan:`Waiting for the full scan of ${detail}`,root_unreadable:activityClustered()?`Waiting for a node that can read ${detail}`:`Waiting until this server can read ${detail}`,queue_position:`Queue position ${detail}`,output_capacity:`Waiting for playback cache space on ${activityNodeName(detail)||activityPlace()}`})[k]||w;}
   if(j.target_node_id)return `Waiting for ${activityNodeName(j.target_node_id)||activityPlace()}`;
   return "Waiting for a free slot";
 }

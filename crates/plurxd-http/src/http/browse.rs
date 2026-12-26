@@ -1718,6 +1718,18 @@ mod tests {
                 .expect("fixture scanner mtime");
         }
         page.state.detail_availability = crate::availability::AvailabilityCache::new();
+        // The page waits 250 ms for its stats and reads `unknown` for the
+        // rest, so on a busy host the clock would decide this half. Wait for
+        // the cache to hold every part's stat; the page then reads those.
+        let paths: Vec<_> = page.files.iter().map(|file| file.path.clone()).collect();
+        let stated = page
+            .state
+            .detail_availability
+            .observe_many_within(&paths, std::time::Duration::from_secs(60))
+            .await;
+        assert!(stated
+            .iter()
+            .all(|part| part.state == crate::availability::Availability::Available));
         let counts = HttpStoreOperationCounts::default();
         let body = scope_http_store_operations(counts.clone(), detail(&page)).await;
         let files = body["files"].as_array().expect("parts");

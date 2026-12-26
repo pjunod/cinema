@@ -110,6 +110,10 @@ pub struct NodeWork {
     /// (`crate::http::system::disk_work`). Absent from an older peer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_work: Option<serde_json::Value>,
+    /// Bytes this node can still give one output preparation, as its claim
+    /// measures it. Absent from an older peer and while the node cannot say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_room_bytes: Option<i64>,
 }
 
 impl NodeWork {
@@ -177,6 +181,7 @@ impl NodeWork {
         self.processes.clear();
         self.retained_output.clear();
         self.disk_work = None;
+        self.output_room_bytes = None;
         self
     }
 }
@@ -2438,6 +2443,53 @@ mod tests {
         }))
         .expect("old peer wire remains supported");
         assert!(old.workers.is_none());
+    }
+
+    #[tokio::test]
+    async fn subtitle_engine_device_crosses_the_snapshot_and_is_stripped_with_it() {
+        let (_, state) = crate::http::tests::test_app_with_state();
+        let mut workers = local_workers(&state).await;
+        workers.subtitles = Some(
+            serde_json::from_value(serde_json::json!({
+                "node_id":"node-a", "label":"mac", "eligible":true,
+                "observed_at_ms":1, "expires_at_ms":2, "models":[], "waits":[],
+                "engine":{"contract":"c", "platform":"macos-arm64",
+                    "binary_sha256":"", "status":"available", "device":"metal"}
+            }))
+            .expect("observation"),
+        );
+        let device = |body: &[u8]| {
+            let outcome = decode_snapshot(body, "node-a");
+            let worker = outcome.subtitle_worker()?;
+            let wire = serde_json::to_value(worker).expect("worker wire");
+            wire["engine"]["device"].as_str().map(str::to_owned)
+        };
+
+        let mut snapshot = empty_snapshot("node-a".into());
+        attach_workers(&mut snapshot, workers.clone());
+        let mut wire = serde_json::to_value(&snapshot).expect("snapshot wire");
+        let body = serde_json::to_vec(&wire).expect("body");
+        assert_eq!(device(&body).as_deref(), Some("metal"));
+        wire["workers"]["subtitles"]["engine"]
+            .as_object_mut()
+            .expect("engine object")
+            .remove("device")
+            .expect("device on the wire");
+        let body = serde_json::to_vec(&wire).expect("body");
+        assert_eq!(device(&body).as_deref(), Some("cpu"));
+
+        // Over the worker reserve: the observation goes, engine and all.
+        workers.children = vec!["\u{0000}".repeat(256); 64];
+        workers.child_count = 64;
+        let mut snapshot = empty_snapshot("node-a".into());
+        attach_workers(&mut snapshot, workers);
+        let stripped = snapshot.workers.as_ref().expect("capacity remains");
+        assert!(stripped.subtitles.is_none());
+        let body = serde_json::to_string(&snapshot).expect("body");
+        assert!(!body.contains("metal"));
+        assert!(decode_snapshot(body.as_bytes(), "node-a")
+            .subtitle_worker()
+            .is_none());
     }
 
     #[test]

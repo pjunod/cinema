@@ -81,6 +81,20 @@ impl crate::fragment_admission::SubtitleCapacity for TranscodeManager {
     async fn speech_capacity_observation(&self) -> (usize, usize, bool) {
         TranscodeManager::speech_capacity_observation(self).await
     }
+
+    async fn claim_speech_gpu(&self, admission: &FragmentAdmission) -> Result<(), &'static str> {
+        TranscodeManager::claim_speech_gpu(self, admission).await
+    }
+
+    async fn speech_gpu_refusal(&self) -> Option<&'static str> {
+        match self.max_hw_sessions().await {
+            0 => Some("hardware_sessions_disabled"),
+            max if !self.admissions.yielding_hardware_fits(max) => {
+                Some("hardware_session_unavailable")
+            }
+            _ => None,
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -376,6 +390,8 @@ impl TranscodeManager {
             interactive_library_waiters: tokio::sync::watch::Sender::new(0),
             playback_qualification_waiters: tokio::sync::watch::Sender::new(0),
             progressive_speech_waiters: tokio::sync::watch::Sender::new(0),
+            pictures_beside: Arc::new(tokio::sync::Semaphore::new(1)),
+            pictures_asked_aside: tokio::sync::watch::Sender::new(0),
             viewer_text_asked: tokio::sync::watch::Sender::new(None),
             offline_waiting: AtomicBool::new(false),
             dv_strippable: false,
@@ -1820,6 +1836,7 @@ impl TranscodeManager {
         limit: usize,
     ) -> Option<FragmentAdmission> {
         let restart_admission = self.serving_authority.try_restart_admission().await?;
+        let _aside = self.pictures_aside().await;
         let budget = self.software_budget().await;
         let threads = budget
             .checked_sub(self.admissions.software_in_use())?
@@ -1861,6 +1878,31 @@ impl TranscodeManager {
             })
     }
 
+    /// A speech attempt on a GPU engine holds a yielding hardware session:
+    /// a speculative single try within the node's session count that never
+    /// queues and never goes past a waiting viewer, is not advertised as
+    /// used, and is taken back by any other request for it.
+    pub(crate) async fn claim_speech_gpu(
+        &self,
+        admission: &FragmentAdmission,
+    ) -> Result<(), &'static str> {
+        if let Some(standing) = admission.speech_gpu_standing() {
+            return standing.then_some(()).ok_or("hardware_session_unavailable");
+        }
+        admission.hold_speech_gpu(self.speech_gpu_slot().await?);
+        Ok(())
+    }
+
+    async fn speech_gpu_slot(&self) -> Result<crate::admission::YieldingHwSlot, &'static str> {
+        let hardware_max = self.max_hw_sessions().await;
+        if hardware_max == 0 {
+            return Err("hardware_sessions_disabled");
+        }
+        self.admissions
+            .try_admit_yielding_hardware(hardware_max)
+            .ok_or("hardware_session_unavailable")
+    }
+
     pub async fn speech_capacity_observation(&self) -> (usize, usize, bool) {
         let budget = self.software_budget().await;
         let used = self.admissions.software_in_use();
@@ -1875,6 +1917,7 @@ impl TranscodeManager {
 
     pub(crate) fn speech_capacity_available(&self, admission: &FragmentAdmission) -> bool {
         (2..=8).contains(&admission.cpu_threads())
+            && admission.speech_gpu_standing() != Some(false)
             && !self.admissions.live_is_waiting()
             && !self
                 .offline_waiting
@@ -1916,6 +1959,13 @@ impl TranscodeManager {
             return None;
         }
         self.admit_source_work_with_heavy(1, heavy).await
+    }
+
+    /// Whether [`Self::admit_split_truehd`] would answer right now, evaluated
+    /// without taking anything.
+    #[cfg(unix)]
+    pub(crate) fn soundtrack_may_start(&self) -> bool {
+        !self.viewer_text_recent() && self.fragment_worker_may_start()
     }
 
     /// A watched text translation asked for a slice within the last minute.
@@ -2020,9 +2070,28 @@ impl TranscodeManager {
         self.admit_source_work(1).await
     }
 
+    /// Make the pictures that run beside the heavy lane leave, for a job that
+    /// just got the lane: it may need every thread, or time what it plays.
+    /// They stay away until the permit is dropped, which is after the job took
+    /// its capacity. Answers at once when none run. They leave within a tenth
+    /// of a second, or after a second more if the storage keeps a frame, so
+    /// `None` is for a node too busy to notice, and the job then tries anyway.
+    async fn pictures_aside(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.pictures_asked_aside.send_modify(|n| *n += 1);
+        let _asked = HeavyTurnWait(&self.pictures_asked_aside);
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            Arc::clone(&self.pictures_beside).acquire_owned(),
+        )
+        .await
+        .ok()?
+        .ok()
+    }
+
     /// A turn on the heavy lane for the pictures of a video somebody opened,
-    /// behind the job that has it, for at most `wait`. It stops no job. The
-    /// turn holds no capacity, so no stream waits for it.
+    /// behind the job that has it, for at most `wait`. Without one they run
+    /// beside that job, which may be an encode that takes hours. The turn
+    /// holds no capacity, so no stream waits for it.
     pub(crate) async fn wanted_scrub_previews_turn(
         &self,
         wait: Duration,
@@ -2041,11 +2110,25 @@ impl TranscodeManager {
     /// leaves as soon as one does not fit.
     pub(crate) async fn admit_wanted_scrub_previews(
         &self,
-        heavy: tokio::sync::OwnedSemaphorePermit,
+        heavy: Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> Option<FragmentAdmission> {
         let restart_admission = self.serving_authority.try_restart_admission().await?;
         let hardware_max = self.max_hw_sessions().await;
         let software_budget = self.software_budget().await;
+        let turn = match heavy {
+            Some(heavy) => heavy,
+            None => {
+                let beside = Arc::clone(&self.pictures_beside).try_acquire_owned().ok()?;
+                // A companion may be a qualification that a viewer waits for
+                // and that times what it plays, so they keep off it.
+                if self.admissions.in_use_beside_companions()
+                    != (self.admissions.in_use(), self.admissions.software_in_use())
+                {
+                    return None;
+                }
+                beside
+            }
+        };
         if self.wanted_scrub_previews_must_wait() {
             return None;
         }
@@ -2064,7 +2147,7 @@ impl TranscodeManager {
                 FragmentAdmission::admitted(
                     restart_admission,
                     permit,
-                    heavy,
+                    turn,
                     1,
                     // Yields to a start that lacks capacity, not to playback.
                     /* playback_qualification */
@@ -2087,6 +2170,9 @@ impl TranscodeManager {
                 .admissions
                 .refused_beside_companion_within(Duration::from_secs(10))
             || *self.playback_qualification_waiters.borrow() > 0
+            // Captions a viewer waits for need the lane and two threads.
+            || *self.progressive_speech_waiters.borrow() > 0
+            || *self.pictures_asked_aside.borrow() > 0
             || self
                 .offline_waiting
                 .load(std::sync::atomic::Ordering::Acquire)
@@ -2133,6 +2219,7 @@ impl TranscodeManager {
         .ok()?
         .ok()?;
         drop(waiting);
+        let _aside = self.pictures_aside().await;
         if self.admissions.live_is_waiting()
             || self
                 .offline_waiting
@@ -2194,6 +2281,7 @@ impl TranscodeManager {
         let heavy = Arc::clone(&self.background_heavy)
             .try_acquire_owned()
             .ok()?;
+        let _aside = self.pictures_aside().await;
         self.admissions
             .try_admit_bundle(
                 self.max_hw_sessions().await,
@@ -2250,6 +2338,11 @@ impl TranscodeManager {
         // All direct, title and FIFO source paths converge here before native
         // work; a heavy permit alone cannot cross the restart barrier.
         let restart_admission = self.serving_authority.try_restart_admission().await?;
+        // No reason to stop pictures for a job that something else keeps out.
+        if self.admissions.in_use_beside_companions() != (0, 0) {
+            return None;
+        }
+        let _aside = self.pictures_aside().await;
         if !self.pretranscode_worker_idle() {
             return None;
         }
@@ -2452,7 +2545,7 @@ impl TranscodeManager {
     }
 
     pub fn fragment_worker_idle(&self, admission: &FragmentAdmission) -> bool {
-        if self.admissions.background_paused() {
+        if self.admissions.background_paused() || admission.speech_gpu_standing() == Some(false) {
             return false;
         }
         if admission.is_probe_only() {
@@ -2527,6 +2620,37 @@ impl TranscodeManager {
     /// registry: the capacity an output-preparation claim is checked against.
     pub fn retained_output_remaining(&self, budget: u64) -> u64 {
         self.vod.retained_remaining(budget)
+    }
+
+    /// The room an output preparation has on this node, from the inputs its
+    /// claim loop uses, for Activity. Never waits: the shared cache answers
+    /// from its last inventory. `None` when the loop would not reach a claim
+    /// (no cache, no budget, no fresh scratch sample), an inventory is not
+    /// settled, or a preparation is being built (the others wait their turn),
+    /// so an unknown is never reported as a lack of room.
+    pub fn observed_output_room(&self, budget: Option<u64>) -> Option<i64> {
+        let (root, _) = self.cache_location()?;
+        let scratch = self.pretranscode_capabilities().scratch_bytes;
+        if scratch <= 0 {
+            return None;
+        }
+        let shared = match crate::playback_cache::lookup(root) {
+            Some(cache) => cache.last_known_available(root)?,
+            None => u64::MAX,
+        };
+        let capacity = self.vod.settled_retained_remaining(budget?)?.min(shared);
+        Some(crate::background_jobs::output_preparation_room(
+            scratch,
+            i64::try_from(capacity).unwrap_or(i64::MAX),
+        ))
+    }
+
+    /// Give this node a fresh scratch sample and finished inventories.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_settle_output_room(&self, scratch_bytes: i64) {
+        self.scratch_bytes_free.store(scratch_bytes, Relaxed);
+        self.scratch_sampled_at_unix_ms.store(unix_ms(), Relaxed);
+        self.vod.test_finish_retained_startup();
     }
 
     pub fn copy_preparation_attachment_observation(&self) -> u64 {

@@ -86,10 +86,16 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     // binge plans (phase 2) reuse without adding a site.
     // Authored HDR10+ (E-A5CB6B03B7) checks its shape and marker: two more.
     // The DV active-area table checks its committed shape: one more.
+    // Speech engine receipts check their committed shape and marker: two more.
     // Fresh index files (E-D92D1C5E0C) check their shape and marker: two more.
     // Title logos check their shape and marker: two more.
     // The queue maintenance indexes check their committed statements.
-    ("hiqlite.rs", 127),
+    // Reader turns check their two tables and two triggers: one more.
+    // Device sign-ins check their shape and marker: two more.
+    // The nearby table of device sign-ins checks its committed shape: one more.
+    // `settings_with_prefix` lists the sharing key holder's share records,
+    // which its caller changes and removes: one more.
+    ("hiqlite.rs", 134),
     // Dispatch installation and lost-ack reconciliation share one catalog probe.
     ("hiqlite/dispatch_turns.rs", 1),
     // Two rating-cache reads and three person-owned list membership/page reads.
@@ -134,6 +140,10 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     // and the token scope each read committed authority; see the
     // `authority:` reasons at the sites.
     ("hiqlite_playback_handoffs.rs", 4),
+    // Device sign-in: the claim, decision and redemption verdicts and the
+    // device's own poll each read committed authority, and so does the request
+    // a picked number is checked against.
+    ("hiqlite_device_sign_ins.rs", 5),
     ("hiqlite_pretranscode.rs", 2),
     ("hiqlite_publication.rs", 7),
     ("hiqlite_reading.rs", 2),
@@ -563,6 +573,7 @@ const STORE_TRAIT_SOURCES: &[&str] = &[
     include_str!("offline_claim.rs"),
     include_str!("offline_expiry.rs"),
     include_str!("playback_handoffs.rs"),
+    include_str!("device_sign_ins.rs"),
     include_str!("remote.rs"),
     include_str!("sharing.rs"),
     include_str!("sharing_catalogue.rs"),
@@ -625,6 +636,7 @@ const NOT_A_STORE_METHOD: &[(&str, &str)] = &[
     ("subtitle_translation_index_count", STARTUP),
     ("has_waiter_consumer_index", STARTUP),
     ("has_maintenance_indexes", STARTUP),
+    ("reader_turn_schema", STARTUP),
     ("delegation_schema_version", STARTUP),
     ("drain_deadline_column_present", STARTUP),
     ("dv_active_area_schema", STARTUP),
@@ -642,6 +654,8 @@ const NOT_A_STORE_METHOD: &[(&str, &str)] = &[
     ("offloaded_column_present", STARTUP),
     ("playback_device_caps_shape", STARTUP),
     ("playback_handoffs_schema_version", STARTUP),
+    ("device_sign_ins_schema_version", STARTUP),
+    ("device_sign_in_nearby_schema", STARTUP),
     ("playback_input_keys_shape", STARTUP),
     ("pointer_desired_revision_column_present", STARTUP),
     ("read_lineage_snapshot", STARTUP),
@@ -652,6 +666,7 @@ const NOT_A_STORE_METHOD: &[(&str, &str)] = &[
     ("seal_legacy", STARTUP),
     ("settle_migration_attempt", STARTUP),
     ("shared_caption_schema_version", STARTUP),
+    ("subtitle_engine_receipts_schema_version", STARTUP),
     ("source_arbitration_shape", STARTUP),
     ("ai_subtitle_compat_installed", STARTUP),
     ("has_offline_stored_subtitle_column", STARTUP),

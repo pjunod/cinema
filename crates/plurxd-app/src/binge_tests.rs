@@ -995,6 +995,141 @@ async fn starts_expire_only_on_a_supported_poll() {
         .is_empty());
 }
 
+/// A plan declined before any poll saw it: the accepted start goes on the
+/// next poll, withdrawn or not, with its invitations, so its sender is not
+/// left waiting. A plan opened since the mirror was read keeps its start.
+#[tokio::test]
+async fn a_start_declined_before_the_first_poll_is_finished() {
+    for withdrawn in [false, true] {
+        let store = memory_store();
+        let (show, _) = planned_show(store.as_ref()).await;
+        let asker = user(store.as_ref(), "mia", false).await;
+        let friend = user(store.as_ref(), "bo", false).await;
+        wire(store.as_ref(), asker).await;
+        store
+            .binge_start(&BingeStartRequest {
+                start_id: "s_mia",
+                user_id: asker,
+                show_item: show,
+                from: FROM,
+                invitations: &[("i_bo".to_owned(), friend)],
+                at: now() - 60,
+            })
+            .await
+            .expect("start");
+        deliver_all(store.as_ref()).await;
+        if withdrawn {
+            store
+                .binge_leave(asker, show, now())
+                .await
+                .expect("withdraw");
+        }
+        let open = Arc::new(AtomicBool::new(true));
+        let answers = Arc::clone(&open);
+        let received = Received::default();
+        let base = curator_fake(
+            script(move |body| {
+                ok(match body.get("kind") {
+                    None => json!({"plans": [], "plan_shows": []}),
+                    Some(_) if answers.load(Ordering::SeqCst) => {
+                        json!({"matched": true, "plan_id": 41, "state": "pending_approval"})
+                    }
+                    Some(_) => json!({"matched": true, "state": "none"}),
+                })
+            }),
+            Arc::clone(&received),
+            false,
+        )
+        .await;
+        pair(store.as_ref(), &base).await;
+        let left = || async {
+            (
+                store
+                    .binge_start_intents(asker)
+                    .await
+                    .expect("starts")
+                    .len(),
+                store
+                    .binge_invitation_list_for(friend)
+                    .await
+                    .expect("invitations")
+                    .len(),
+            )
+        };
+        poll_once(store.as_ref()).await.expect("poll");
+        assert_eq!(left().await, (1, 1), "open: the next poll will mirror it");
+        open.store(false, Ordering::SeqCst);
+        poll_once(store.as_ref()).await.expect("poll");
+        assert_eq!(left().await, (0, 0), "withdrawn: {withdrawn}");
+        assert!(sent(&received)
+            .iter()
+            .all(|body| body.get("user_id").is_none()));
+    }
+}
+
+/// Once the show has no open plan, the person whose start Curator received
+/// is named on its read, so Curator can tell them why it was declined.
+/// Everyone else stays anonymous, and so do they while a plan is open.
+#[tokio::test]
+async fn the_person_who_asked_is_named_once_their_plan_is_gone() {
+    let store = memory_store();
+    let (show, _) = planned_show(store.as_ref()).await;
+    let asker = user(store.as_ref(), "mia", false).await;
+    let stranger = user(store.as_ref(), "bo", false).await;
+    let asker_wire = wire(store.as_ref(), asker).await;
+    wire(store.as_ref(), stranger).await;
+    store
+        .binge_start(&BingeStartRequest {
+            start_id: "s_mia",
+            user_id: asker,
+            show_item: show,
+            from: FROM,
+            invitations: &[],
+            at: now() - 60,
+        })
+        .await
+        .expect("start");
+    let received = Received::default();
+    let base = curator_fake(
+        script(|body| {
+            ok(match body.get("user_id") {
+                Some(_) => json!({"matched": true, "plan_id": 41, "state": "declined",
+                                  "declined_reason": "No room until January"}),
+                None => json!({"matched": true, "state": "none"}),
+            })
+        }),
+        Arc::clone(&received),
+        false,
+    )
+    .await;
+    pair(store.as_ref(), &base).await;
+    let ids = show_ids();
+    let read = |who: i64| {
+        let store = Arc::clone(&store);
+        let ids = ids.clone();
+        async move {
+            match BingeClient::new(store).status(Some(who), Some(&ids)).await {
+                Ok(BingeStatus::Answer(answer)) => answer["state"].clone(),
+                other => panic!("{other:?}"),
+            }
+        }
+    };
+    assert_eq!(read(asker).await, "none", "Curator does not have it yet");
+    deliver_all(store.as_ref()).await;
+    assert_eq!(read(asker).await, "declined");
+    assert_eq!(read(stranger).await, "none");
+    store
+        .replace_plan_shows(&[mirror(42, Some(95_396), None)], 10)
+        .await
+        .expect("a new plan");
+    assert_eq!(read(asker).await, "none", "not in the plan open now");
+    let named = sent(&received)
+        .iter()
+        .filter_map(|body| body.get("user_id").cloned())
+        .collect::<Vec<_>>();
+    assert_eq!(named, vec![json!(asker_wire)]);
+}
+
 /// An admin's read says `"admin": true`; a member's does not, and the cache
 /// can be told to forget a show after a write.
 #[tokio::test]

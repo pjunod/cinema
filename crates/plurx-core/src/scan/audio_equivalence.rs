@@ -23,11 +23,13 @@ use crate::domain::{AudioStream, ObjectAudio};
 
 pub const PROBE_FIELD: &str = "plurx_audio_equivalence_v1";
 // A v1 reader accepts *any* algorithm under schema 1. Keep the graft
-// location stable but change the schema so it cannot act on v2 results.
-pub const SCHEMA: u32 = 2;
-/// The measurement revision. A record from an earlier revision is measured
-/// again (see [`needs_measure_sql`]); thresholds and windows below belong to it.
-pub const ALGORITHM: u32 = 2;
+// location stable but change the schema so it cannot act on later results.
+pub const SCHEMA: u32 = 3;
+/// The measurement revision; thresholds and windows below belong to it.
+/// Revision 3 measures as revision 2 did and only forgives more
+/// ([`BlockMisses`]), so of the revision 2 records just the pairs it could
+/// judge otherwise are measured again (see [`needs_measure_sql`]).
+pub const ALGORITHM: u32 = 3;
 
 /// Sample rate the centre channels are decoded to.
 pub const SAMPLE_RATE: u32 = 8_000;
@@ -48,6 +50,19 @@ const MIN_SCORE: f64 = 0.85;
 /// below this; a narration, a re-recorded line or a dub over the same
 /// effects does not.
 const MAX_RESIDUAL_DB: f64 = -12.0;
+/// A block that misses either limit is forgiven only when the loudest
+/// [`QUIET_STRETCH_MS`] of either track in it stays below this level (dBFS,
+/// full scale 1.0). It is a peak rather than the block's mean, so that one
+/// spoken word is not averaged away. The blocks this was measured on, a
+/// faint bed that an object mix and its channel mix carry differently, peak
+/// at -36.5; quiet dialogue peaks around -30 and above.
+const QUIET_DB: f64 = -35.0;
+const QUIET_STRETCH_MS: usize = 200;
+/// At most one block in this many may be forgiven.
+const BLOCKS_PER_MISS: u32 = 50;
+/// With any block forgiven, the residual energy of all blocks together must
+/// still be this far below the programme.
+const MAX_POOLED_RESIDUAL_DB: f64 = -20.0;
 /// Blocks a window is judged on, so a difference confined to a few seconds
 /// is not averaged away.
 const BLOCK_SECONDS: usize = 2;
@@ -110,13 +125,29 @@ impl TrackIdentity {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Verdict {
-    /// The same program: every voiced window correlates at one lag.
+    /// The same program: every voiced window correlates at one lag, but for
+    /// a few quiet blocks ([`BlockMisses`]).
     Equivalent,
     /// Enough voiced windows, and at least one disagrees.
     Different,
     /// Too few windows with signal to decide (silence, not dialogue as
     /// such: level is what is gated). Terminal for this algorithm revision.
     Inconclusive,
+}
+
+/// The blocks of a pair that missed a limit, kept so that a verdict can be
+/// explained, and its limits reviewed, without reading the source again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BlockMisses {
+    pub missed: u32,
+    /// Blocks with signal on either side, the missed ones included.
+    pub blocks: u32,
+    /// Level of the loudest 200 ms of either track in any missed block, in
+    /// tenths of a dBFS.
+    pub loudest_decibel_tenths: i32,
+    /// Residual energy of all blocks together, in tenths of a dB.
+    pub pooled_residual_decibel_tenths: i32,
 }
 
 /// The verdict for one pair, with the evidence behind it. Scores are
@@ -138,6 +169,17 @@ pub struct PairVerdict {
     pub max_residual_decibel_tenths: i32,
     pub windows: u8,
     pub voiced: u8,
+    /// Absent when no block missed a limit, and in records before revision 3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub misses: Option<BlockMisses>,
+}
+
+impl PairVerdict {
+    /// Whether this revision could judge a revision 2 pair otherwise: it was
+    /// different, at one steady lag. [`needs_measure_sql`] selects the same.
+    pub fn near_miss(&self) -> bool {
+        self.verdict == Verdict::Different && self.lag_spread_us <= MAX_LAG_SPREAD_US
+    }
 }
 
 /// The stored record.
@@ -198,9 +240,10 @@ fn bounded(mut text: String) -> String {
     text
 }
 
-// V1 evidence remains usable until the scanner replaces it.
+// V1 evidence remains usable until the scanner replaces it, and v2 evidence
+// for good: revision 3 would judge an equivalent pair the same way.
 fn known_revision(schema: u32, algorithm: u32) -> bool {
-    matches!((schema, algorithm), (1, 1) | (SCHEMA, ALGORITHM))
+    matches!((schema, algorithm), (1, 1) | (2, 2) | (SCHEMA, ALGORITHM))
 }
 
 impl AudioEquivalenceRecord {
@@ -218,6 +261,35 @@ impl AudioEquivalenceRecord {
             schema: SCHEMA,
             algorithm: ALGORITHM,
             reason: bounded(reason.into()),
+        }
+    }
+
+    /// The pairs an earlier measurement of this probe already judged by
+    /// revision 2 rules. A pass over the source again keeps them where it
+    /// has nothing better: revision 3 answers every pair but a
+    /// [`PairVerdict::near_miss`] the same way.
+    pub fn revision_two_pairs(document: Option<&str>) -> Vec<PairVerdict> {
+        match document.and_then(Self::from_probe_json) {
+            Some(Self::Measured {
+                algorithm: 2,
+                pairs,
+                ..
+            }) => pairs,
+            _ => Vec::new(),
+        }
+    }
+
+    /// The record of a pass that gave up: what was known before, or that the
+    /// source could not be read.
+    pub fn given_up(
+        ffmpeg: impl Into<String>,
+        known: Vec<PairVerdict>,
+        reason: impl Into<String>,
+    ) -> Self {
+        if known.is_empty() {
+            Self::unreadable(reason)
+        } else {
+            Self::measured(ffmpeg, known)
         }
     }
 
@@ -241,6 +313,9 @@ impl AudioEquivalenceRecord {
                             && usize::from(pair.windows) <= WINDOWS
                             && pair.voiced <= pair.windows
                             && pair.lag_spread_us >= 0
+                            && pair
+                                .misses
+                                .is_none_or(|misses| misses.missed <= misses.blocks)
                             && (pair.verdict != Verdict::Equivalent
                                 || (usize::from(pair.voiced) >= MIN_VOICED_WINDOWS
                                     && pair.lag_us.abs() <= COARSE_RANGE_US))
@@ -434,8 +509,67 @@ pub struct WindowMeasure {
     pub voiced: bool,
     /// Positive when `b` presents the content later than `a`.
     pub lag_us: i64,
+    /// Worst block, forgiven or not.
     pub score: f64,
     pub residual_db: f64,
+    pub blocks: BlockTally,
+}
+
+/// What [`judge`] needs to know about a window's blocks beyond the worst.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BlockTally {
+    pub active: u32,
+    pub missed: u32,
+    /// Mean square of the loudest [`QUIET_STRETCH_MS`] of either track in
+    /// any missed block.
+    pub loudest_miss: f64,
+    pub energy: f64,
+    pub residual_energy: f64,
+}
+
+impl BlockTally {
+    const EMPTY: Self = Self {
+        active: 0,
+        missed: 0,
+        loudest_miss: 0.0,
+        energy: 0.0,
+        residual_energy: 0.0,
+    };
+    /// A window that disagrees as a whole: one miss at full scale, which
+    /// nothing forgives.
+    const DISAGREES: Self = Self {
+        active: 1,
+        missed: 1,
+        loudest_miss: 1.0,
+        energy: 1.0,
+        residual_energy: 1.0,
+    };
+
+    fn add(self, other: Self) -> Self {
+        Self {
+            active: self.active + other.active,
+            missed: self.missed + other.missed,
+            loudest_miss: self.loudest_miss.max(other.loudest_miss),
+            energy: self.energy + other.energy,
+            residual_energy: self.residual_energy + other.residual_energy,
+        }
+    }
+
+    fn loudest_miss_db(&self) -> f64 {
+        10.0 * (self.loudest_miss + 1e-12).log10()
+    }
+
+    fn pooled_residual_db(&self) -> f64 {
+        10.0 * ((self.residual_energy + 1e-12) / (self.energy + 1e-12)).log10()
+    }
+
+    /// Whether the missed blocks are few, quiet and immaterial. A spoken line
+    /// that differs is louder; a narration is louder and longer.
+    fn forgivable(&self) -> bool {
+        self.missed * BLOCKS_PER_MISS <= self.active
+            && self.loudest_miss_db() <= QUIET_DB
+            && self.pooled_residual_db() <= MAX_POOLED_RESIDUAL_DB
+    }
 }
 
 fn mean_square(samples: &[f32]) -> f64 {
@@ -532,6 +666,12 @@ pub fn measure_window(a: &[f32], b: &[f32]) -> WindowMeasure {
         lag_us: 0,
         score: 0.0,
         residual_db: 0.0,
+        blocks: BlockTally::DISAGREES,
+    };
+    let silent = WindowMeasure {
+        voiced: false,
+        blocks: BlockTally::EMPTY,
+        ..disagree
     };
     if a.len() < MIN_WINDOW_SAMPLES
         || b.len() < MIN_WINDOW_SAMPLES
@@ -542,10 +682,7 @@ pub fn measure_window(a: &[f32], b: &[f32]) -> WindowMeasure {
     let length = a.len().min(b.len());
     let (a, b) = (&a[..length], &b[..length]);
     if mean_square(a) < VOICED_POWER && mean_square(b) < VOICED_POWER {
-        return WindowMeasure {
-            voiced: false,
-            ..disagree
-        };
+        return silent;
     }
     // Coarse: log-energy envelopes, 10 ms hops, ±2 s.
     let (envelope_a, envelope_b) = (log_envelope(a), log_envelope(b));
@@ -606,7 +743,8 @@ pub fn measure_window(a: &[f32], b: &[f32]) -> WindowMeasure {
         (&x[RADIUS..overlap - RADIUS], shifted.as_slice())
     };
     let block = BLOCK_SECONDS * SAMPLE_RATE as usize;
-    let (mut score, mut residual_db, mut active) = (f64::INFINITY, f64::NEG_INFINITY, 0);
+    let (mut score, mut residual_db) = (f64::INFINITY, f64::NEG_INFINITY);
+    let mut blocks = BlockTally::EMPTY;
     // Cover the tail even when alignment leaves a partial block. Anchor
     // the last complete block at the end instead of discarding up to 2 s.
     for at in (0..x.len()).step_by(block) {
@@ -616,7 +754,6 @@ pub fn measure_window(a: &[f32], b: &[f32]) -> WindowMeasure {
         if level(x) < VOICED_POWER && level(y) < VOICED_POWER {
             continue;
         }
-        active += 1;
         let cross: f64 = x.iter().zip(y).map(|(x, y)| x * y).sum();
         let energy_a: f64 = x.iter().map(|x| x * x).sum();
         let energy_b: f64 = y.iter().map(|y| y * y).sum();
@@ -626,14 +763,29 @@ pub fn measure_window(a: &[f32], b: &[f32]) -> WindowMeasure {
             0.0
         };
         let residual: f64 = x.iter().zip(y).map(|(x, y)| (x - gain * y).powi(2)).sum();
-        score = score.min(ncc(x, y, 0));
-        residual_db = residual_db.max(10.0 * ((residual + 1e-12) / (energy_a + 1e-12)).log10());
+        let block_score = ncc(x, y, 0);
+        let block_residual_db = 10.0 * ((residual + 1e-12) / (energy_a + 1e-12)).log10();
+        score = score.min(block_score);
+        residual_db = residual_db.max(block_residual_db);
+        let missed = !within_limits(block_score, block_residual_db);
+        blocks = blocks.add(BlockTally {
+            active: 1,
+            missed: u32::from(missed),
+            loudest_miss: if missed {
+                let stretch = QUIET_STRETCH_MS * SAMPLE_RATE as usize / 1000;
+                x.chunks_exact(stretch)
+                    .chain(y.chunks_exact(stretch))
+                    .map(level)
+                    .fold(0.0, f64::max)
+            } else {
+                0.0
+            },
+            energy: energy_a,
+            residual_energy: residual,
+        });
     }
-    if active == 0 {
-        return WindowMeasure {
-            voiced: false,
-            ..disagree
-        };
+    if blocks.active == 0 {
+        return silent;
     }
     if !score.is_finite() || !residual_db.is_finite() {
         return disagree;
@@ -643,7 +795,12 @@ pub fn measure_window(a: &[f32], b: &[f32]) -> WindowMeasure {
         lag_us,
         score,
         residual_db,
+        blocks,
     }
+}
+
+fn within_limits(score: f64, residual_db: f64) -> bool {
+    score >= MIN_SCORE && residual_db <= MAX_RESIDUAL_DB
 }
 
 /// The verdict for one pair from its windows.
@@ -670,13 +827,14 @@ pub fn judge(a: TrackIdentity, b: TrackIdentity, windows: &[WindowMeasure]) -> P
         .iter()
         .map(|window| window.residual_db)
         .fold(f64::NEG_INFINITY, f64::max);
+    let blocks = voiced
+        .iter()
+        .fold(BlockTally::EMPTY, |sum, window| sum.add(window.blocks));
+    let agrees =
+        within_limits(min_score, max_residual) || (blocks.missed > 0 && blocks.forgivable());
     let verdict = if voiced.len() < MIN_VOICED_WINDOWS {
         Verdict::Inconclusive
-    } else if finite
-        && min_score >= MIN_SCORE
-        && max_residual <= MAX_RESIDUAL_DB
-        && spread <= MAX_LAG_SPREAD_US
-    {
+    } else if finite && agrees && spread <= MAX_LAG_SPREAD_US {
         Verdict::Equivalent
     } else {
         Verdict::Different
@@ -702,6 +860,12 @@ pub fn judge(a: TrackIdentity, b: TrackIdentity, windows: &[WindowMeasure]) -> P
         max_residual_decibel_tenths: finite(max_residual, 10.0),
         windows: windows.len().min(WINDOWS) as u8,
         voiced: voiced.len().min(WINDOWS) as u8,
+        misses: (blocks.missed > 0).then(|| BlockMisses {
+            missed: blocks.missed,
+            blocks: blocks.active,
+            loudest_decibel_tenths: finite(blocks.loudest_miss_db(), 10.0),
+            pooled_residual_decibel_tenths: finite(blocks.pooled_residual_db(), 10.0),
+        }),
     }
 }
 
@@ -726,9 +890,12 @@ pub fn job_key(file_id: i64, size: i64, mtime: i64) -> String {
 /// audio-streams expression `$streams`: the pass should measure this source.
 /// True for a source with at least two audio tracks, one of them object
 /// audio by its probed profile, and no record from the current
-/// [`ALGORITHM`]. The pass itself decides the exact pairs and records a
+/// [`ALGORITHM`]. Revision 2 counts as current unless it found a pair
+/// different at one steady lag: only there can revision 3 judge otherwise,
+/// and reading every other source again would prove nothing. The pass itself decides the exact pairs and records a
 /// source with none as measured with no pairs, so the predicate never
-/// selects it again. The revision is pinned to [`ALGORITHM`] by a test.
+/// selects it again. The literals are pinned to [`ALGORITHM`] and
+/// [`MAX_LAG_SPREAD_US`] by a test.
 macro_rules! needs_measure_sql {
     ($probe:literal, $streams:literal) => {
         concat!(
@@ -745,7 +912,15 @@ macro_rules! needs_measure_sql {
             ",'$.plurx_audio_equivalence_v1') IS NULL OR ",
             "COALESCE(json_extract(",
             $probe,
-            ",'$.plurx_audio_equivalence_v1.algorithm'),0) < 2))"
+            ",'$.plurx_audio_equivalence_v1.algorithm'),0) < 2 OR (",
+            "json_extract(",
+            $probe,
+            ",'$.plurx_audio_equivalence_v1.algorithm') = 2 AND EXISTS(",
+            "SELECT 1 FROM json_each(",
+            $probe,
+            ",'$.plurx_audio_equivalence_v1.pairs') measured ",
+            "WHERE json_extract(measured.value,'$.verdict')='different' ",
+            "AND json_extract(measured.value,'$.lag_spread_us')<=1000))))"
         )
     };
 }
@@ -877,7 +1052,7 @@ mod tests {
     }
 
     #[test]
-    fn revision_two_schedules_a_rescan_without_reinterpreting_future_records() {
+    fn only_the_known_revisions_are_read_and_the_first_is_measured_again() {
         let db = rusqlite::Connection::open_in_memory().expect("SQLite");
         let query = format!("SELECT {}", needs_measure_sql!("?1", "?2"));
         let tracks = serde_json::to_string(&wild_robot()).expect("tracks");
@@ -888,6 +1063,8 @@ mod tests {
             (2, 1, false),
             (2, 2, true),
             (2, 3, false),
+            (3, 3, true),
+            (3, 4, false),
         ] {
             if let AudioEquivalenceRecord::Measured {
                 schema: s,
@@ -903,8 +1080,158 @@ mod tests {
             let needs: bool = db
                 .query_row(&query, [&doc, &tracks], |row| row.get(0))
                 .expect("selection");
-            assert_eq!(needs, algorithm < ALGORITHM);
+            assert_eq!(needs, algorithm < 2);
         }
+    }
+
+    /// Revision 3 forgives only quiet blocks at one steady lag, so nothing
+    /// else a revision 2 record says is worth another read of the source.
+    #[test]
+    fn a_revision_two_record_is_measured_again_only_for_a_near_miss() {
+        let db = rusqlite::Connection::open_in_memory().expect("SQLite");
+        let query = format!("SELECT {}", needs_measure_sql!("?1", "?2"));
+        let tracks = serde_json::to_string(&wild_robot()).expect("tracks");
+        // The Wild Robot's stored pair, as revision 2 wrote it.
+        let pair = |verdict: &str, spread: i64| {
+            serde_json::json!({
+                "a": {"index": 0, "codec": "truehd", "channels": 8,
+                      "profile": "Dolby TrueHD + Dolby Atmos"},
+                "b": {"index": 1, "codec": "eac3", "channels": 6,
+                      "profile": "Dolby Digital Plus + Dolby Atmos"},
+                "verdict": verdict, "lag_us": 0, "lag_spread_us": spread,
+                "min_score_milli": 572, "max_residual_decibel_tenths": -17,
+                "windows": 12, "voiced": 12,
+            })
+        };
+        for (algorithm, pairs, expected) in [
+            (2, vec![], false),
+            (2, vec![pair("equivalent", 163)], false),
+            (2, vec![pair("inconclusive", 163)], false),
+            (2, vec![pair("different", 163)], true),
+            (2, vec![pair("different", MAX_LAG_SPREAD_US)], true),
+            (2, vec![pair("different", MAX_LAG_SPREAD_US + 1)], false),
+            (2, vec![pair("equivalent", 9), pair("different", 163)], true),
+            (3, vec![pair("different", 163)], false),
+        ] {
+            let doc = serde_json::json!({ PROBE_FIELD: {
+                "outcome": "measured", "schema": algorithm, "algorithm": algorithm,
+                "ffmpeg": "ffmpeg 9.1", "pairs": pairs,
+            }})
+            .to_string();
+            assert!(AudioEquivalenceRecord::from_probe_json(&doc).is_some());
+            let needs: bool = db
+                .query_row(&query, [&doc, &tracks], |row| row.get(0))
+                .expect("selection");
+            assert_eq!(needs, expected, "{doc}");
+        }
+    }
+
+    /// The Wild Robot: a TrueHD track and its E-AC-3 that agree everywhere
+    /// but in two faint blocks of 164. The same blocks at speech level, one
+    /// word in them, or a longer passage make another programme.
+    #[test]
+    fn a_few_quiet_blocks_that_differ_do_not_make_another_programme() {
+        let rate = SAMPLE_RATE as usize;
+        let film = programme(WINDOW_SECONDS as usize, 7);
+        let other = programme(WINDOW_SECONDS as usize, 31);
+        let plain = measure_window(&film, &film);
+        // `count` whole blocks of the window at `gain`, with other content.
+        let edit = |count: usize, gain: f32| {
+            let (mut a, mut b) = (film.clone(), film.clone());
+            for at in rate * 4..rate * (4 + BLOCK_SECONDS * count) {
+                a[at] = film[at] * gain;
+                b[at] = other[at] * gain;
+            }
+            (a, b)
+        };
+        let verdict = |(a, b): (Vec<f32>, Vec<f32>)| {
+            let mut windows = [plain; WINDOWS];
+            windows[0] = measure_window(&a, &b);
+            let (a, b) = identities();
+            judge(a, b, &windows)
+        };
+        let faint = verdict(edit(2, 0.13));
+        let misses = faint.misses.expect("two misses");
+        assert_eq!(misses.missed, 2, "{faint:?}");
+        assert!(misses.blocks > 150, "{faint:?}");
+        assert!(faint.min_score_milli < 850, "the worst block is still told");
+        assert_eq!(faint.verdict, Verdict::Equivalent, "{faint:?}");
+        assert_eq!(verdict(edit(2, 1.0)).verdict, Verdict::Different);
+        let longer = verdict(edit(5, 0.13));
+        assert_eq!(longer.misses.expect("misses").missed, 5, "{longer:?}");
+        assert_eq!(longer.verdict, Verdict::Different);
+        // One half-second word at -30 dBFS in one track. Its block averages
+        // no more than -36, which is why the loudest stretch is what counts.
+        let (a, mut b) = edit(1, 0.0);
+        for (at, sample) in b[rate * 4..rate * 4 + rate / 2].iter_mut().enumerate() {
+            *sample = 0.0447 * ((at as f32) * 0.9).sin();
+        }
+        let word = verdict((a, b));
+        let misses = word.misses.expect("one miss");
+        assert_eq!(misses.missed, 1, "{word:?}");
+        assert!((-310..=-290).contains(&misses.loudest_decibel_tenths));
+        assert_eq!(word.verdict, Verdict::Different, "{word:?}");
+        // A window that did not decode is never forgiven.
+        assert_eq!(
+            verdict((film.clone(), Vec::new())).verdict,
+            Verdict::Different
+        );
+    }
+
+    #[test]
+    fn missed_blocks_are_forgiven_up_to_each_limit_and_no_further() {
+        let power = |db: f64| 10f64.powf(db / 10.0);
+        let tally = |missed: u32, active: u32, loudest: f64, pooled: f64| BlockTally {
+            active,
+            missed,
+            loudest_miss: power(loudest),
+            energy: 1.0,
+            residual_energy: power(pooled),
+        };
+        assert!(tally(3, 150, -35.1, -20.1).forgivable());
+        assert!(!tally(4, 199, -35.1, -20.1).forgivable(), "too many");
+        assert!(!tally(1, 49, -35.1, -20.1).forgivable(), "too many of few");
+        assert!(!tally(3, 150, -34.9, -20.1).forgivable(), "too loud");
+        assert!(!tally(3, 150, -35.1, -19.9).forgivable(), "too much in all");
+    }
+
+    #[test]
+    fn a_pass_that_gives_up_keeps_what_revision_two_knew() {
+        let (a, b) = identities();
+        let window = WindowMeasure {
+            voiced: true,
+            lag_us: 5_000,
+            score: 0.99,
+            residual_db: -20.0,
+            blocks: BlockTally::EMPTY,
+        };
+        let known = vec![judge(a, b, &[window; WINDOWS])];
+        let mut record = AudioEquivalenceRecord::measured("ffmpeg 9.1", known.clone());
+        let document = |record: &AudioEquivalenceRecord| {
+            serde_json::json!({ PROBE_FIELD: record }).to_string()
+        };
+        assert!(
+            AudioEquivalenceRecord::revision_two_pairs(Some(&document(&record))).is_empty(),
+            "a current record is not measured again"
+        );
+        if let AudioEquivalenceRecord::Measured {
+            schema, algorithm, ..
+        } = &mut record
+        {
+            (*schema, *algorithm) = (2, 2);
+        }
+        let kept = AudioEquivalenceRecord::revision_two_pairs(Some(&document(&record)));
+        assert_eq!(kept, known);
+        let given_up = AudioEquivalenceRecord::given_up("ffmpeg 9.2", kept, "no decoder");
+        assert_eq!(
+            deliverable_equivalences(Some(&document(&given_up)), &wild_robot()).len(),
+            1,
+            "the proof outlives a failed second reading"
+        );
+        assert!(matches!(
+            AudioEquivalenceRecord::given_up("ffmpeg 9.2", Vec::new(), "no decoder"),
+            AudioEquivalenceRecord::Unreadable { .. }
+        ));
     }
 
     #[test]
@@ -1033,6 +1360,7 @@ mod tests {
             max_residual_decibel_tenths: -180,
             windows: 12,
             voiced: 11,
+            misses: None,
         };
         let document = |pairs: Vec<PairVerdict>| {
             serde_json::json!({ PROBE_FIELD: AudioEquivalenceRecord::measured("ffmpeg 9.1", pairs) })
@@ -1113,8 +1441,10 @@ mod tests {
 
     #[test]
     fn the_needs_measure_predicate_names_the_current_algorithm() {
-        assert_eq!(ALGORITHM, 2, "update the literal in needs_measure_sql");
-        assert!(needs_measure_sql!("p", "s").contains("< 2"));
-        assert!(job_key(7, 100, 200).ends_with("algorithm2"));
+        assert_eq!(ALGORITHM, 3, "update the literals in needs_measure_sql");
+        let predicate = needs_measure_sql!("p", "s");
+        assert!(predicate.contains("< 2 OR") && predicate.contains("= 2 AND"));
+        assert!(predicate.contains(&format!("'$.lag_spread_us')<={MAX_LAG_SPREAD_US})")));
+        assert!(job_key(7, 100, 200).ends_with("algorithm3"));
     }
 }

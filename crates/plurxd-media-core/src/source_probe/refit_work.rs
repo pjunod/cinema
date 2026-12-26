@@ -64,6 +64,13 @@ use tokio_util::sync::CancellationToken;
 /// against the attempt limit, so yields are never unbounded.
 pub(super) const MAX_STALLED_YIELDS: i64 = 8;
 const STALLED_YIELDS: &str = "refit_stalled_yields";
+/// Checkpoint fields naming the node whose spool holds the fit's scenes, and
+/// until when the others leave the job to it.
+const KEPT_ON: &str = "refit_kept_on";
+const KEPT_UNTIL: &str = "refit_kept_until_ms";
+/// Long enough for the other groups to be repaid the longest lead twice; a
+/// node away for longer loses its claim, not the fit.
+const KEPT_FOR_MS: i64 = 4 * plurx_core::store::reader_turns::MAX_LEAD_MS;
 /// How often an idle pass drops curve tables superseded more than seven days ago.
 const PRUNE_EVERY_MS: i64 = 60 * 60 * 1000;
 static LAST_PRUNE_MS: AtomicI64 = AtomicI64::new(0);
@@ -75,6 +82,9 @@ pub(super) struct RefitTask {
     file_id: i64,
     probe_pipeline: String,
     probe_after: Option<CandidateCursor>,
+    /// The spool of a full fit, which keeps what it decoded and so can give
+    /// its reader up part way. A quick fit keeps nothing and runs through.
+    progress: Option<Spool>,
 }
 
 /// The two fits of a title. They differ in what the helper decodes and in
@@ -460,6 +470,20 @@ pub(super) async fn quick_first(
         }))
 }
 
+/// Another node holds what an interrupted full fit of this job decoded, and
+/// has the job to itself for [`KEPT_FOR_MS`]: elsewhere it would start over.
+pub(super) fn kept_elsewhere(job: &BackgroundJob, node: &str, now: i64) -> bool {
+    job.checkpoint.as_ref().is_some_and(|kept| {
+        kept.get(KEPT_ON)
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|owner| owner != node)
+            && kept
+                .get(KEPT_UNTIL)
+                .and_then(serde_json::Value::as_i64)
+                .is_some_and(|until| until > now)
+    })
+}
+
 fn claimed_source(mut source: RefitSource, job: &BackgroundJob) -> Result<RefitSource, StoreError> {
     let JobPayload::DvRefit { probe_revision, .. } = job.supported_payload()? else {
         return Err(StoreError::Task(
@@ -543,6 +567,7 @@ impl RefitTask {
             file_id: 0,
             probe_pipeline: String::new(),
             probe_after: None,
+            progress: None,
         }
     }
 
@@ -563,6 +588,18 @@ impl RefitTask {
             if !disk_needs_fit {
                 // Existing stop/execute ownership reaps and yields with the
                 // spool intact. Re-enabling can resume the same identity.
+                return Ok(true);
+            }
+        }
+        if let Some(spool) = &self.progress {
+            // Other background work is due this disk's reader. The next
+            // attempt resumes at the last whole scene.
+            if state
+                .store
+                .reader_turn_is_over(&self.job_id, now_ms())
+                .await?
+                && spool.run_has_new_scene().await
+            {
                 return Ok(true);
             }
         }
@@ -753,6 +790,9 @@ impl RefitLane for NodeLane<'_> {
         if self.prioritized && candidate.state != JobState::Queued {
             return Ok(Attempt::Passed);
         }
+        if kept_elsewhere(&candidate, &state.node_id, now) {
+            return Ok(Attempt::Passed);
+        }
         let Some((job, deadline)) = crate::background_jobs::claim_with_resolution(
             state.store.as_ref(),
             &candidate,
@@ -790,6 +830,7 @@ impl RefitLane for NodeLane<'_> {
         let source = claimed_source(source, &job)?;
         let cancel = CancellationToken::new();
         let file_id = file.id;
+        let progress = (Method::of(&source) == Method::Full).then(|| spool_of(state, &source));
         let work = execute(
             state.clone(),
             file,
@@ -813,6 +854,7 @@ impl RefitLane for NodeLane<'_> {
             file_id,
             probe_pipeline: self.probe_pipeline.clone(),
             probe_after: None,
+            progress,
         }))
     }
 }
@@ -898,6 +940,17 @@ pub(super) async fn settle_run(
     }
 }
 
+fn spool_of(state: &ProbeDeps, source: &RefitSource) -> Spool {
+    Spool::new(
+        Spool::root(state.transcode.runtime_cache_dir()),
+        source.file_id,
+        source.source_size,
+        source.source_mtime,
+        source.video_index,
+        &source.helper_identity,
+    )
+}
+
 /// How an interrupted attempt settles. A preemption that kept new scenes
 /// yields (the next attempt resumes there); one that kept nothing new adds
 /// to a stall count, and past [`MAX_STALLED_YIELDS`] it retries instead. A
@@ -905,6 +958,7 @@ pub(super) async fn settle_run(
 /// it: it yields for longer each time, up to ten minutes, and never fails.
 pub(super) fn interrupted(
     job: &BackgroundJob,
+    node: &str,
     kept_before: usize,
     kept_after: usize,
 ) -> JobSettlement {
@@ -932,11 +986,15 @@ pub(super) fn interrupted(
     JobSettlement::Yield {
         error_code: Some("refit_interrupted".into()),
         not_before_ms: now_ms().saturating_add(delay_ms),
-        checkpoint: Some(serde_json::Value::Object(
-            [(STALLED_YIELDS.to_owned(), stalled.into())]
-                .into_iter()
-                .collect(),
-        )),
+        checkpoint: Some(if kept_after > 0 {
+            serde_json::json!({
+                STALLED_YIELDS: stalled,
+                KEPT_ON: node,
+                KEPT_UNTIL: now_ms().saturating_add(KEPT_FOR_MS),
+            })
+        } else {
+            serde_json::json!({ STALLED_YIELDS: stalled })
+        }),
     }
 }
 
@@ -960,14 +1018,7 @@ pub(super) async fn execute(
     let admission = Arc::new(admission);
     let fence = active.fence();
     let cancel = fence.loss_token().child_token();
-    let spool = Spool::new(
-        Spool::root(state.transcode.runtime_cache_dir()),
-        source.file_id,
-        source.source_size,
-        source.source_mtime,
-        source.video_index,
-        &source.helper_identity,
-    );
+    let spool = spool_of(&state, &source);
     let kept_before = spool.partial().await.len();
     let source_version = crate::fragment_index_cluster::inspect_source(&file)
         .await
@@ -1015,7 +1066,12 @@ pub(super) async fn execute(
         // the jobs page or a source change (the dv_refit supersession
         // trigger) already moved the job out of `running`, so this settles
         // nothing and the identity's terminal outcome stands.
-        Some(interrupted(&job, kept_before, spool.partial().await.len()))
+        Some(interrupted(
+            &job,
+            &state.node_id,
+            kept_before,
+            spool.partial().await.len(),
+        ))
     } else if snapshot(&file.path).await != Some((source.source_size, source.source_mtime)) {
         Some(JobSettlement::Stop {
             error_code: "refit_source_changed".into(),
