@@ -2311,6 +2311,12 @@ pub async fn boot_observing(
     // Independent of every captured manager/sink/transport graph.
     let capture_owners = Arc::clone(&state.live_tv.capture_owners);
     spawn_background_loops(&state, background_loops.token());
+    #[cfg(unix)]
+    http::cluster_operations::replacement::socket::start(
+        state.clone(),
+        &config.storage.data_dir,
+        background_loops.token(),
+    );
 
     let progress = Arc::clone(&state.progress);
     let telemetry_store = Arc::clone(&state.store);
@@ -2449,7 +2455,7 @@ pub async fn boot_observing(
             .saturating_add(10_000)
             .try_into()
             .unwrap_or(u64::MAX);
-        let _ = operations_shutdown.prepare_restart_fence(expires).await;
+        operations_shutdown.fence_until_exit(expires).await;
         crate::telemetry::drain_for_shutdown(&telemetry_store).await;
         if let Err(error) = live_tv_shutdown.shutdown().await {
             #[cfg(any(target_os = "linux", target_os = "macos"))]

@@ -516,10 +516,12 @@ def begin_transaction(args, previous, action='install'):
     value = {'owner': OWNER, 'uid': os.getuid(), 'checkout': str(ROOT), 'id': identity,
              'role': args.role, 'runtime': args.server_runtime, 'action': action,
              'phase': 'prepared', 'previous': previous, 'snapshots': {}, 'browser_paths': [],
-             'old_running': False, 'old_image': None, 'old_containers_running': {}, 'old_enabled': False}
+             'old_running': False, 'old_image': None, 'old_containers': {}, 'old_containers_running': {}, 'old_enabled': False}
     if previous and args.role != 'cinema':
         if args.server_runtime == 'docker':
             value['old_image'] = run(['docker', 'inspect', '--format', '{{.Image}}', 'plurxd'], root=True, capture=True).strip()
+            value['old_containers'] = {name: run(['docker', 'inspect', '--format', '{{.Id}}', name], root=True, capture=True).strip()
+                                       for name in ('plurxd', 'plurx-discovery')}
             value['old_containers_running'] = {name: run(['docker', 'inspect', '--format', '{{.State.Running}}', name], root=True, capture=True).strip() == 'true'
                                               for name in ('plurxd', 'plurx-discovery')}
             value['old_running'] = value['old_containers_running']['plurxd']
@@ -590,6 +592,25 @@ def cleanup_obsolete_browser(value):
             run(['rm', '-rf', directory], root=True)
 
 
+def containers_untouched(value):
+    """Whether the containers from before the deployment are still in place.
+
+    A failed build, or a cluster that cannot spare this server yet, ends the
+    deployment before anything is replaced. Stopping the server then would take
+    down a healthy voter to undo nothing.
+    """
+    if not value.get('old_containers'):
+        return False
+    for name, identity in value['old_containers'].items():
+        try:
+            current = run(['docker', 'inspect', '--format', '{{.Id}} {{.State.Running}}', name], root=True, capture=True).split()
+        except subprocess.CalledProcessError:
+            return False
+        if current != [identity, 'true' if value['old_containers_running'][name] else 'false']:
+            return False
+    return True
+
+
 def recover_transaction(value):
     if value['phase'] in ('committed', 'rolled-back'):
         if value['phase'] == 'committed':
@@ -604,7 +625,8 @@ def recover_transaction(value):
         return
     previous = value['previous']
     deployed = value['phase'] == 'deployment'
-    server = value['role'] != 'cinema'
+    # Only the files need restoring while the old containers are still there.
+    server = value['role'] != 'cinema' and not (deployed and value['runtime'] == 'docker' and containers_untouched(value))
     # Stop the replacement BEFORE restoring its executable; start on an active unit is a no-op.
     if deployed and server:
         if value['runtime'] == 'native':

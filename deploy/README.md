@@ -374,8 +374,13 @@ target pulls while the existing voter runs, freezes the pulled image ID, and
 requires its nonempty `org.opencontainers.image.revision` OCI label to match
 the clean checkout before any checkout-owned budget proof runs. It also
 requires the server and discovery companion to resolve to that same frozen ID.
-Only then does it derive and prove one exact startup period and cross the quorum
-boundary with `compose up --no-build --pull never`.
+Only then does it derive and prove one exact startup period, ask the cluster
+whether this voter may go, and replace it with
+`compose up --no-build --pull never`. The replacement is refused while another
+voter is down or not ready, and the command fails if the new container keeps
+restarting. `make docker-up` asks the same way; `docker compose up -d` typed by
+hand does not. See
+[the check](../docs/cluster/DOCKER-REPLACEMENT-CHECK.md).
 
 The post-merge Forgejo job runs `scripts/registry-push` after the complete
 `main` validation fan-out. It publishes the moving `main` tag only after the

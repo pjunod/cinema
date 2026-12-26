@@ -99,6 +99,10 @@ pub struct PlannedOutageFenceToken {
 }
 
 impl PlannedOutageFenceToken {
+    pub fn is_restart(self) -> bool {
+        self.owner == PlannedOutageFenceOwner::Restart
+    }
+
     pub fn identity(self) -> String {
         let owner = match self.owner {
             PlannedOutageFenceOwner::Restart => "restart",
@@ -1267,6 +1271,23 @@ impl ServingFence {
             .expect("planned-outage release set")
             .insert(token);
         self.restart_drain.changed.notify_waiters();
+    }
+
+    /// A stopping process admits nothing again, however long its drain takes.
+    /// A preparation that is already open keeps its token; its timer must not
+    /// reopen admissions, or a second voter could be cleared to restart while
+    /// this one is still going down.
+    pub async fn fence_until_exit(&self, expires_at_unix_ms: u64) {
+        let token = match self
+            .begin_restart_preparation_until(expires_at_unix_ms)
+            .await
+        {
+            Some(token) => Some(token),
+            None => self.current_planned_outage().await,
+        };
+        if let Some(token) = token {
+            self.retain_planned_outage_preparation_until_cancelled(token);
+        }
     }
 
     /// Own the direct restart-cancellation request independently of the exact
@@ -2616,6 +2637,25 @@ mod tests {
             .begin_restart_preparation_until(unix_ms())
             .await
             .is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stopping_process_stays_fenced_past_every_timer() {
+        for prepared_first in [false, true] {
+            let fence = ServingFence::local();
+            if prepared_first {
+                fence
+                    .begin_restart_preparation_until(unix_ms().saturating_add(60_000))
+                    .await
+                    .expect("restart fence token");
+            }
+            fence
+                .fence_until_exit(unix_ms().saturating_add(10_000))
+                .await;
+            tokio::time::advance(Duration::from_secs(3_600)).await;
+            assert!(fence.restart_drain_status(0).await.new_admissions_blocked);
+            assert!(fence.try_restart_admission().await.is_none());
+        }
     }
 
     #[tokio::test(start_paused = true)]
