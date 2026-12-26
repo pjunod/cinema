@@ -637,6 +637,166 @@ async fn local_direct_play_prepares_on_the_real_node_runtime() {
     );
 }
 
+/// One direct-play file, and a daemon state on this node's real runtime.
+struct LocalDirectNode {
+    state: crate::state::AppState,
+    runtime: Arc<plurx_core::adaptive_resources::runtime::NodeResourceRuntime>,
+    file: plurx_core::domain::MediaFile,
+    // Drop order: the state goes before the custody and files it uses.
+    _node: crate::test_runtime::RealRuntime,
+    _root: tempfile::TempDir,
+}
+
+impl LocalDirectNode {
+    async fn open() -> Self {
+        let node = crate::test_runtime::RealRuntime::open().await;
+        let runtime = node.handle();
+        let root = crate::test_tempdir().expect("direct play root");
+        let path = root.path().join("direct-play.bin");
+        std::fs::write(&path, vec![0x5a_u8; 256 * 1024]).expect("direct play source");
+        let metadata = std::fs::metadata(&path).expect("direct play metadata");
+        let file = plurx_core::domain::MediaFile {
+            audio_equivalence: Vec::new(),
+            downloaded_subtitles: Vec::new(),
+            id: 1,
+            item_id: 1,
+            path,
+            size: metadata.len() as i64,
+            mtime: metadata
+                .modified()
+                .expect("mtime")
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("unix mtime")
+                .as_secs() as i64,
+            duration_ms: None,
+            container: None,
+            video_codec: None,
+            video_codec_tag: None,
+            field_order: None,
+            video_profile: None,
+            width: None,
+            height: None,
+            bit_depth: None,
+            hdr: None,
+            hdr_format: None,
+            max_cll: None,
+            max_fall: None,
+            mastering_max_luminance: None,
+            luminance_source: None,
+            hdr10plus_authored: None,
+            bitrate: None,
+            audio_streams: vec![],
+            subtitle_streams: vec![],
+            scanned_at: 1,
+            audio_offset_ms: 0,
+            probed: true,
+            dolby_vision: Default::default(),
+        };
+        let store: Arc<dyn plurx_core::store::Store> =
+            Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("direct play store"));
+        let state = crate::test_state::new_with_runtime(
+            "test".into(),
+            store,
+            crate::dirs::Dirs {
+                artwork: root.path().join("artwork"),
+                transcode: root.path().join("transcode"),
+                cache: root.path().join("cache"),
+                subs: root.path().join("subs"),
+                runtime_cache: root.path().join("runtime"),
+                renditions: root.path().join("renditions"),
+            },
+            "test-node".into(),
+            Default::default(),
+            Default::default(),
+            Arc::new(crate::logbuf::LogBuffer::new(64)),
+            Some(Arc::clone(&runtime)),
+        );
+        Self {
+            state,
+            runtime,
+            file,
+            _node: node,
+            _root: root,
+        }
+    }
+
+    /// Open the file as a direct-play route does, then let it settle.
+    async fn play(&self) {
+        let manager = &self.state.transcode;
+        let opened = manager
+            .open_local_direct(
+                self.state.resource_runtime.as_ref(),
+                plurx_core::adaptive_resources::runtime::direct_source::DirectSourceBinding::Local {
+                    authenticated_user_id: 7,
+                    file_id: self.file.id,
+                },
+                &self.file,
+                Instant::now() + Duration::from_secs(25),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("local direct open refused: {error:?}"));
+        assert_eq!(opened.length, self.file.size as u64);
+        drop(opened);
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while manager.fixture_local_direct_custody() != (0, 0) {
+                manager.fixture_drive_local_direct();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the direct play settles");
+        assert_eq!(
+            self.runtime.accounting().expect("ledger accounting").used,
+            plurx_core::adaptive_resources::ResourceVector::default(),
+            "the settled play leaves no charge behind"
+        );
+    }
+}
+
+/// A viewer's direct play stops a background playback trial and waits for it
+/// to clean up. That can take longer than the second a capacity sample is
+/// good for, so a sample taken before the wait refused the play with a 503.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_direct_play_opens_after_a_playback_trial_is_slow_to_clean_up() {
+    let node = LocalDirectNode::open().await;
+    let admissions = node.state.transcode.admissions();
+    let hold = admissions
+        .try_admit_software(2, 1, plurxd_admission::admission::Priority::Live)
+        .expect("the trial's producer");
+    let epoch = admissions.capture_trial_epoch().expect("an idle lane");
+    let exclusion = node
+        .state
+        .store
+        .local_dvr_trial_exclusion(tokio::time::Instant::now() + Duration::from_secs(20))
+        .await
+        .expect("durable capture snapshot")
+        .expect("no capture is due");
+    let mut trial = hold
+        .try_acquire_playback_trial_lane(epoch.with_exclusion(exclusion, None))
+        .expect("the trial lane");
+    trial.arm_native();
+    let cleanup = tokio::spawn(async move {
+        trial.stop_token().cancelled().await;
+        // Longer than a capacity sample is good for.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        trial.known_finished();
+    });
+    node.play().await;
+    cleanup.await.expect("the trial cleaned up");
+}
+
+/// A host that stalls between the capacity sample and the reservation leaves
+/// the sample too old to reserve on. The node may have plenty of room, so the
+/// open takes another sample instead of refusing the play. The clock samples
+/// are judged by starts far enough ahead that the first one is expired.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_direct_play_samples_capacity_again_when_the_first_sample_expires() {
+    let node = LocalDirectNode::open().await;
+    node.runtime
+        .fixture_hold_evidence_clock_ahead(Duration::from_millis(2500));
+    node.play().await;
+}
+
 /// A direct play is a run of range requests, each holding one of 64 owner
 /// slots until the manager reconciles it. Slots were reconciled only on the
 /// 15-second maintenance tick (two ticks to free one), so a player asking

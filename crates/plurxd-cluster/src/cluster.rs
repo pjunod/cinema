@@ -1923,13 +1923,17 @@ pub struct Artwork {
 impl Artwork {
     pub async fn targets(&self) -> Result<Vec<String>, MembershipError> {
         Ok(self
-            .cluster
-            .directory
-            .targets(Purpose::Artwork)
+            .peers()
             .await?
             .into_iter()
             .filter_map(|peer| peer.http_base)
             .collect())
+    }
+
+    /// The peers [`Self::targets`] asks, with their node identities, so a
+    /// caller can tell which node did not answer.
+    pub async fn peers(&self) -> Result<Vec<ActivityPeer>, MembershipError> {
+        self.cluster.directory.targets(Purpose::Artwork).await
     }
 
     pub fn sign(
