@@ -201,10 +201,12 @@ the whole group. The AAC path handles tracks outside the proven copy
 envelope, with one exception for a fresh start: when muxed delivery would
 copy the selected soundtrack, or a proven same-program sibling in its place,
 and the split cannot prove a copy of the selected soundtrack, the
-split is refused and the muxed copy serves the title. A title with several
-soundtracks whose selected source is AAC with at most two channels stays
-split, because its AAC encode keeps the codec and layout and the viewer
-keeps in-place switching. The plans cut on the nearest audio packet boundary to each
+split is refused and the muxed copy serves the title. Until that copy's audio
+evidence is prepared, the refusal is `vod_index_pending`: it queues the
+preparation, and that play takes the rolling recovery, which sends the same
+copied soundtrack. A title with several soundtracks whose muxed delivery is
+AAC with at most two channels stays split, because its AAC encode keeps the
+codec and layout and the viewer keeps in-place switching. The plans cut on the nearest audio packet boundary to each
 video boundary. The legacy continuous encoder
 keeps its fixed AAC grid.
 

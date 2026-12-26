@@ -6172,8 +6172,23 @@ async fn start_indexed_split(codecs: &[&str], channels: u8, delay: &str) -> Inde
         .await
         .expect("split soundtracks prepare");
     assert_eq!(soundtracks.len(), codecs.len());
-    for (index, (_, track)) in soundtracks.iter().enumerate() {
-        assert_eq!(track.is_source_copy(), sibling && codecs[index] == codec);
+    // The sibling's own proof has a two-second window and is not at stake.
+    let selected = if sibling { 1 } else { codecs.len() };
+    assert!(soundtracks[..selected]
+        .iter()
+        .all(|(_, track)| !track.is_source_copy()));
+    if sibling {
+        // Before the muxed copy's evidence exists the split still gives way,
+        // with the refusal the rolling recovery answers.
+        let cold = create_local_vod(&manager, &request, "test")
+            .await
+            .err()
+            .expect("no copied-audio evidence yet");
+        assert_eq!(
+            crate::transcode::vod_refusal(&cold).map(|(code, _)| code),
+            Some("vod_index_pending"),
+            "{cold}"
+        );
     }
     // A muxed copy publishes only once its copied-audio evidence exists. Run
     // the real pass, so a late soundtrack it could not prove fails the start.
@@ -6189,25 +6204,16 @@ async fn start_indexed_split(codecs: &[&str], channels: u8, delay: &str) -> Inde
     }
 }
 
-#[tokio::test]
-async fn indexed_split_falls_back_to_muxed_copy_for_delayed_eac3() {
-    let IndexedSplitStart {
-        base,
-        manager,
-        started,
-        delivery,
-    } = start_delayed_split("eac3", 6, 1).await;
-    assert_eq!(
-        started.vod_copy_layout,
-        Some(crate::transcode::VodCopyLayout::Muxed)
-    );
-    assert!(started.playlist_url.ends_with("/index.m3u8"));
-    assert_eq!(started.audio_delivery, Some(delivery));
-
+/// The served muxed init holds one soundtrack, a copied E-AC-3 5.1.
+async fn assert_served_muxed_eac3(
+    base: &tempfile::TempDir,
+    manager: &TranscodeManager,
+    started: &StartInfo,
+) {
     let init = base.path().join("delivered-init.mp4");
     std::fs::write(
         &init,
-        muxed_object(&manager, &started.session_id, "init.mp4").await,
+        muxed_object(manager, &started.session_id, "init.mp4").await,
     )
     .expect("save the served muxed init");
     let report = std::process::Command::new(crate::ffmpeg::ffprobe_bin())
@@ -6215,7 +6221,7 @@ async fn indexed_split_falls_back_to_muxed_copy_for_delayed_eac3() {
             "-v",
             "error",
             "-select_streams",
-            "a:0",
+            "a",
             "-show_entries",
             "stream=codec_name,codec_tag_string,channels",
             "-of",
@@ -6235,6 +6241,24 @@ async fn indexed_split_falls_back_to_muxed_copy_for_delayed_eac3() {
     assert_eq!(streams[0]["codec_name"], "eac3");
     assert_eq!(streams[0]["codec_tag_string"], "ec-3");
     assert_eq!(streams[0]["channels"], 6);
+}
+
+#[tokio::test]
+async fn indexed_split_falls_back_to_muxed_copy_for_delayed_eac3() {
+    let IndexedSplitStart {
+        base,
+        manager,
+        started,
+        delivery,
+    } = start_delayed_split("eac3", 6, 1).await;
+    assert_eq!(
+        started.vod_copy_layout,
+        Some(crate::transcode::VodCopyLayout::Muxed)
+    );
+    assert!(started.playlist_url.ends_with("/index.m3u8"));
+    assert_eq!(started.audio_delivery, Some(delivery));
+
+    assert_served_muxed_eac3(&base, &manager, &started).await;
     manager.stop_session(&started.session_id, "test").await;
 }
 
@@ -6288,6 +6312,7 @@ async fn indexed_split_keeps_the_same_program_sibling_the_muxed_copy_delivers() 
     );
     assert_eq!(start.delivery.source_index, Some(1));
     assert_eq!(start.started.audio_delivery, Some(start.delivery));
+    assert_served_muxed_eac3(&start.base, &start.manager, &start.started).await;
     start
         .manager
         .stop_session(&start.started.session_id, "test")

@@ -2648,8 +2648,9 @@ mod tests {
     /// carrier table gives its packager a different cell.
     ///
     /// The split column is one rendition per soundtrack, so it never names a
-    /// sibling. The media owner keeps the muxed copy when that rendition would
-    /// encode a soundtrack the muxed copy sends as a copy.
+    /// sibling. The split route decides only whether that rendition copies;
+    /// one that does not is encoded on the lattice, as the media owner does.
+    /// The owner keeps the muxed copy when that would replace a copy.
     #[test]
     fn every_route_makes_the_same_program_decision_its_packager_can_carry() {
         let caps: super::super::DeviceCaps = {
@@ -2699,49 +2700,49 @@ mod tests {
                 "MP3",
                 &caps,
                 alone("mp3", 2),
-                [OWN, OWN, OWN, ENCODE, LATTICE],
+                [OWN, OWN, OWN, LATTICE, LATTICE],
             ),
             (
                 "FLAC",
                 &caps,
                 alone("flac", 6),
-                [OWN, OWN, ENCODE, ENCODE, LATTICE],
+                [OWN, OWN, ENCODE, LATTICE, LATTICE],
             ),
             (
                 "TrueHD the client decodes",
                 &caps,
                 alone("truehd", 8),
-                [ENCODE, OWN, ENCODE, ENCODE, LATTICE],
+                [ENCODE, OWN, ENCODE, LATTICE, LATTICE],
             ),
             (
                 "DTS the client decodes",
                 &caps,
                 alone("dts", 6),
-                [ENCODE, OWN, ENCODE, ENCODE, LATTICE],
+                [ENCODE, OWN, ENCODE, LATTICE, LATTICE],
             ),
             (
                 "TrueHD it decodes, with a sibling",
                 &caps,
                 paired("truehd"),
-                [SIBLING, OWN, SIBLING, ENCODE, SIBLING],
+                [SIBLING, OWN, SIBLING, LATTICE, SIBLING],
             ),
             (
                 "TrueHD it cannot take, with a sibling",
                 &lossy,
                 paired("truehd"),
-                [SIBLING, SIBLING, SIBLING, ENCODE, SIBLING],
+                [SIBLING, SIBLING, SIBLING, LATTICE, SIBLING],
             ),
             (
                 "DTS it cannot take, with a sibling",
                 &lossy,
                 paired("dts"),
-                [SIBLING, SIBLING, SIBLING, ENCODE, SIBLING],
+                [SIBLING, SIBLING, SIBLING, LATTICE, SIBLING],
             ),
             (
                 "TrueHD it cannot take, alone",
                 &lossy,
                 alone("truehd", 8),
-                [ENCODE, ENCODE, ENCODE, ENCODE, LATTICE],
+                [ENCODE, ENCODE, ENCODE, LATTICE, LATTICE],
             ),
         ];
         for (name, caps, streams, expected) in rows {
@@ -2773,7 +2774,11 @@ mod tests {
             ];
             let mut encoded = None;
             for (column, route) in routes.into_iter().enumerate() {
-                let delivery = resolve(route, 0);
+                let mut delivery = resolve(route, 0);
+                if route == AudioRoute::SplitAudio && delivery.transcodes() {
+                    delivery =
+                        resolve_audio(Some(selected), &claim.profile(), AudioRoute::EncodedVod, 0);
+                }
                 assert!(delivery.valid_snapshot(), "{name} on {route:?}");
                 let sent = match &delivery.action {
                     AudioAction::Copy { codec, channels } => {
@@ -2803,8 +2808,8 @@ mod tests {
                     assert_eq!(child, expected[column], "{name} beside an encoded picture");
                 } else {
                     assert_eq!(sent, expected[column], "{name} on {route:?}: {delivery:?}");
-                    // Where routes encode, they encode one recipe.
-                    if delivery.transcodes() {
+                    // Where the other routes encode, they encode one recipe.
+                    if delivery.transcodes() && route != AudioRoute::SplitAudio {
                         assert!(
                             encoded
                                 .get_or_insert_with(|| delivery.clone())
