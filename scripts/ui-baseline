@@ -1150,8 +1150,17 @@ def discover_routes(base_url, token, args, preferred_library=None, preferred_ite
 
 # A numeric path segment is a row id, and a row id is a fact about this run's
 # database rather than about the app. `/api/v1/libraries/3/items` and
-# `/api/v1/libraries/1/items` are the same assertion.
-API_ID_RE = re.compile(r"/\d+(?=/|$)")
+# `/api/v1/libraries/1/items` are the same assertion. A UUID segment is minted
+# per run (a device sign-in request, for one), so it is a row id too.
+API_ID_RE = re.compile(
+    r"/(?:\d+|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})(?=/|$)", re.IGNORECASE)
+
+# Polls whose count is how long the capture took rather than what the page
+# asked for: the sign-in panel repeats these on a timer for as long as it is up.
+WALL_CLOCK_POLLS = frozenset({
+    "POST /api/v1/auth/device-sign-ins/<id>/poll",
+    "GET /api/v1/auth/device-sign-ins/nearby",
+})
 
 
 def api_path(path):
@@ -1607,6 +1616,8 @@ def counted_api_calls(name, route, api_calls):
     counted = {}
     for call in api_calls:
         if route.get("player") and call == "POST /api/v1/items/<id>/progress":
+            counted[call] = 1
+        elif call in WALL_CLOCK_POLLS:
             counted[call] = 1
         # Chromium is free to satisfy one direct-play video with one GET or
         # several byte-range GETs. The baseline contract is that the real
