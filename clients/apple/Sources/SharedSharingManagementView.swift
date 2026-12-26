@@ -25,6 +25,7 @@ struct SharedSharingManagementView: View {
     @State private var editingExport: SharedSharingExport?
     @State private var editingImport: SharedSharingImport?
     @State private var editingEndpoints: SharedSharingEndpointTarget?
+    @State private var showingOlderQR = false
     #if os(iOS)
     private struct QRRead: Identifiable { let id = UUID(); let revision: UInt64 }
     @State private var qrRead: QRRead?
@@ -199,8 +200,9 @@ struct SharedSharingManagementView: View {
         }
         Button("Create a one-day invitation") { Task { await invite() } }.disabled(busy || selected.isEmpty)
         if invitationId != nil, !enteredInvitation.isEmpty {
-            if let image = SharedSharingInvitationQR.image(for: enteredInvitation) {
-                Image(uiImage: image).interpolation(.none).resizable().scaledToFit().frame(maxWidth: 320, maxHeight: 320)
+            let packed = secrets.snapshot()?.packedQR.flatMap { SharedSharingInvitationQR.image(for: $0) }
+            if let image = showingOlderQR ? SharedSharingInvitationQR.image(for: enteredInvitation) : packed ?? SharedSharingInvitationQR.image(for: enteredInvitation) {
+                Image(uiImage: image).interpolation(packed != nil && !showingOlderQR ? .high : .none).resizable().scaledToFit().frame(maxWidth: 320, maxHeight: 320)
                     .frame(maxWidth: .infinity)
                     .accessibilityLabel("Sharing invitation QR code")
                 Text("Send this code to the other server's owner. They still need your approval before anything is shared.").font(.caption).foregroundStyle(Palette.muted)
@@ -216,6 +218,10 @@ struct SharedSharingManagementView: View {
                 #endif
             } else {
                 Text("This invitation is too long for a QR code. Copy its text instead.").font(.caption).foregroundStyle(Palette.muted)
+            }
+            if packed != nil {
+                Text(showingOlderQR ? "This larger code is for a Cinema that could not read the small one." : "If the other Cinema can't read this code, it runs an older version.").font(.caption).foregroundStyle(Palette.muted)
+                Button(showingOlderQR ? "Show the small code" : "Show the larger code") { showingOlderQR.toggle() }
             }
             SettingsDisclosure("Invitation text") {
                 Text(enteredInvitation).font(.caption.monospaced()).lineLimit(4)
@@ -355,7 +361,7 @@ struct SharedSharingManagementView: View {
             let client = try SharedSharingManagementClient(); let result = try await client.invite(libraries: selection); try client.requireCurrent()
             invitationId = result.id
             guard secrets.accepts(request.revision) else { message = "The invitation was created, but something else changed here first. Refresh before doing anything more."; return }
-            secrets.edit(invitation: result.invitation); invitationId = result.id
+            secrets.edit(invitation: result.invitation, packedQR: result.invitationQr); showingOlderQR = false; invitationId = result.id
             message = "Invitation created. Send the QR code, then approve the pairing code the other server shows."
         } catch { message = error.localizedDescription }
     }

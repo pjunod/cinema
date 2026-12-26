@@ -678,9 +678,17 @@ async fn invite(
             }
         }
     }
-    Ok(Json(
-        json!({"id":invitation_id,"invitation":blob.expose(),"expires_at_ms":expires_at_ms}),
-    ))
+    // The small text a QR code carries. Absent when it could not restore this
+    // invitation exactly; clients then draw the invitation text itself.
+    let qr = ConnectionInvitation::parse(&blob)
+        .ok()
+        .and_then(|invitation| plurx_core::sharing_invitation_pack::pack(&invitation));
+    let mut created =
+        json!({"id":invitation_id,"invitation":blob.expose(),"expires_at_ms":expires_at_ms});
+    if let Some(qr) = qr {
+        created["invitation_qr"] = json!(qr.expose());
+    }
+    Ok(Json(created))
 }
 async fn open_invitations(
     _admin: AdminUser,
