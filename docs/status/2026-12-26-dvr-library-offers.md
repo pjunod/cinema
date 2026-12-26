@@ -1,0 +1,1 @@
+- **2026-12-26 · Every node asked for the same DVR recording:** Claude (E-0B34F3F79D). Indexing never raced, but each node queued its own request; the cluster now asks once a minute. Next: lane, land. [Features](../FEATURES.md).

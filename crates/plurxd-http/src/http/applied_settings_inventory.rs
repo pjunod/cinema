@@ -104,7 +104,7 @@ const VIEW_READS: &[(&str, &str, usize, bool)] = &[
     // guide work. Each pays the Store's read and acts on it when it does.
     ("http/live_tv.rs", "guide_viewed_on", 1, true),
     ("live_tv.rs", "viewed_configs", 1, true),
-    ("live_tv/dvr.rs", "recordings_library_viewed_ours", 1, true),
+    ("live_tv/dvr.rs", "recordings_library_viewed_on", 1, true),
 ];
 
 /// The direct callers of each helper above, `(helper file, helper,
@@ -298,7 +298,7 @@ const HELPER_CALLERS: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "live_tv/dvr.rs",
-        "recordings_library_viewed_ours",
+        "recordings_library_viewed_on",
         "live_tv/dvr.rs",
         "sweep_recordings_library",
     ),
@@ -334,12 +334,6 @@ const HELPER_CALLERS: &[(&str, &str, &str, &str)] = &[
         "run_due_jobs",
     ),
     ("live_tv.rs", "viewed_configs", "live_tv/dvr.rs", "dvr_loop"),
-    (
-        "live_tv.rs",
-        "viewed_configs",
-        "live_tv/dvr.rs",
-        "reminder_loop",
-    ),
     (
         "live_tv.rs",
         "viewed_configs",

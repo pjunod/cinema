@@ -9041,7 +9041,7 @@ async fn idle_live_tv_loops_look_through_the_applied_view() {
             .is_none(),
         "an idle tick takes no Store configuration read"
     );
-    assert!(!super::dvr::recordings_library_viewed_ours(&applied, "node-a").await);
+    assert!(!super::dvr::recordings_library_viewed_on(&applied).await);
 
     let (viewed, _) = crate::live_tv::viewed_configs(&applied, "node-a")
         .await

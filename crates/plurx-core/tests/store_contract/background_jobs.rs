@@ -3936,6 +3936,79 @@ async fn background_library_intents_preserve_hints_and_do_not_settle_late_arriva
     }).await;
 }
 
+/// Every node offers the same finished recording. Offers join the pending
+/// request, a finished one answers for its interval, and a later one runs.
+#[tokio::test]
+async fn background_library_offers_from_every_node_run_once_per_interval() {
+    use super::acquired;
+    use plurx_core::store::background_jobs_library::{LibraryWorkInput, LibraryWorkResult};
+    for_each_backend(|store, backend| async move {
+        let (_, file_id) = seed_file(&store, "library-offers").await;
+        let file = store.get_file(file_id).await.expect("file").expect("file");
+        let library_id = store.get_item(file.item_id).await.expect("item").expect("item").library_id;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("clock").as_millis() as i64;
+        let offer = |now_ms| NewLibraryWork {
+            request_id: uuid::Uuid::new_v4().to_string(), library_id, now_ms,
+            input: LibraryWorkInput::Targeted { path: file.path.clone(), ids: None, book: None,
+                correlation_id: None, source: Some("dvr".into()) },
+        };
+        let interval = 60_000;
+        let (one, two) = tokio::join!(
+            store.offer_library_work(offer(now), interval),
+            store.offer_library_work(offer(now), interval)
+        );
+        let (one, two) = (one.expect("first node"), two.expect("second node"));
+        let ((EnqueueOutcome::Accepted { job_id, .. }, EnqueueOutcome::Existing { job_id: joined, .. })
+            | (EnqueueOutcome::Existing { job_id: joined, .. }, EnqueueOutcome::Accepted { job_id, .. })) = (one, two)
+            else { panic!("{backend}: exactly one node's offer is admitted") };
+        assert_eq!(job_id, joined, "{backend}");
+        // Still pending past the interval: no second request piles up.
+        assert!(matches!(store.offer_library_work(offer(now + 2 * interval), interval).await.expect("later sweep"),
+            EnqueueOutcome::Existing { job_id: id, .. } if id == job_id), "{backend}");
+        // Someone asking for the same path outside the sweep keeps an
+        // identity of their own.
+        let mut asked = offer(now);
+        asked.request_id = "asked-by-caller".into();
+        assert!(matches!(store.enqueue_library_work(asked).await.expect("caller"),
+            EnqueueOutcome::Accepted { job_id: id, .. } if id == job_id), "{backend}");
+
+        let ClaimOutcome::Claimed { job } = store.claim_job(ClaimJob {
+            job_id: job_id.clone(), expected_revision: 0, node_id: "node-a".into(),
+            boot_id: uuid::Uuid::new_v4().to_string(), claim_id: uuid::Uuid::new_v4().to_string(),
+            kind: JobKind::LibraryScan, payload_version: 1, now_ms: now, dispatched_at_ms: now,
+        }).await.expect("claim") else { panic!("{backend}: claim refused") };
+        let token = job.token.expect("token");
+        let lease = acquired(store.acquire_lease(&format!("scan:library:{library_id}"), "node-a", now, now + 90_000)
+            .await.expect("domain lease"), backend);
+        assert!(store.bind_library_job(BindLibraryJob { token: token.clone(), lease: lease.clone(), now_ms: now })
+            .await.expect("bind"), "{backend}");
+        let pending = store.library_work_requests(LibraryWorkQuery {
+            job_id: Some(job_id.clone()), pending_only: true, limit: 256, ..Default::default()
+        }).await.expect("pending");
+        assert_eq!(pending.len(), 2, "{backend}: one offer and the caller's request");
+        for request in pending {
+            assert!(store.complete_library_work(CompleteLibraryWork { token: token.clone(), lease: lease.clone(),
+                request_id: request.request_id, now_ms: now + 1,
+                result: LibraryWorkResult::Completed { scan: plurx_core::scan::TargetedScan {
+                    report: scan_report(0, 0, 1, 0), items: vec![] } },
+            }).await.expect("completion"), "{backend}");
+        }
+        assert_eq!(store.background_job(&job_id).await.expect("job").expect("job").state, JobState::Succeeded, "{backend}");
+
+        // It finished without linking the row, so every node offers it again.
+        // A clock far behind the receipt's is not held back by it.
+        assert!(matches!(store.offer_library_work(offer(now + interval - 1), interval).await.expect("same interval"),
+            EnqueueOutcome::Existing { job_id: id, cancelled: false, .. } if id == job_id), "{backend}");
+        for at in [now - interval, now + interval] {
+            let EnqueueOutcome::Accepted { job_id: id, .. } =
+                store.offer_library_work(offer(at), interval).await.expect("outside the interval")
+                else { panic!("{backend}: an offer at {at} must run") };
+            assert_ne!(id, job_id, "{backend}");
+            store.cancel_job(CancelJob { job_id: id, now_ms: at }).await.expect("cancel");
+        }
+    }).await;
+}
+
 #[tokio::test]
 async fn background_library_accepted_intent_survives_database_reopen() {
     use plurx_core::store::background_jobs_library::{LibraryTrigger, LibraryWorkInput};

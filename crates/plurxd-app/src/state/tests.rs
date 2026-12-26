@@ -6989,6 +6989,45 @@ async fn targeted_waiter_queue_is_bounded_and_overflow_is_terminal() {
     assert_eq!(rows.len(), MAX_PENDING_PER_LIBRARY);
 }
 
+/// Two nodes' job managers over one Store: the recordings sweep's production
+/// entry point leaves one request, where an ordinary targeted request from
+/// each would leave two.
+#[tokio::test]
+async fn a_recording_offered_by_two_nodes_is_one_request() {
+    let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
+    let artwork = crate::test_tempdir().expect("artwork");
+    let media = crate::test_tempdir().expect("media");
+    let library = store
+        .create_library(&NewLibrary {
+            name: "Recordings".into(),
+            kind: LibraryKind::Recordings,
+            paths: vec![media.path().to_path_buf()],
+            anime: false,
+        })
+        .await
+        .expect("library");
+    let path = media.path().join("programme.ts");
+    for _sweep in 0..2 {
+        for node in ["node-a", "node-b"] {
+            manager(store.clone(), artwork.path())
+                .offer_recording(library.id, path.clone(), Duration::from_secs(60))
+                .await
+                .unwrap_or_else(|error| panic!("{node}: {error}"));
+        }
+    }
+    let rows = store
+        .library_work_requests(
+            plurx_core::store::background_jobs_library::LibraryWorkQuery {
+                limit: MAX_PENDING_PER_LIBRARY,
+                pending_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("durable pending requests");
+    assert_eq!(rows.len(), 1);
+}
+
 #[tokio::test]
 async fn refresh_of_a_missing_library_finishes_with_an_error() {
     let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));

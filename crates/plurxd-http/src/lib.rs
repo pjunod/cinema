@@ -954,21 +954,11 @@ fn spawn_background_loops(
     tokio::spawn(crate::live_tv::dvr::dvr_library_loop(
         std::sync::Arc::clone(&state.store),
         state.applied.clone(),
-        state.node_id.clone(),
         move |library_id, path| {
             let jobs = std::sync::Arc::clone(&dvr_scan_jobs);
             async move {
-                jobs.request_scan(crate::job_manager::ScanRequest {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    library_id,
-                    path,
-                    ids: None,
-                    book: None,
-                    correlation_id: None,
-                    source: Some("dvr".to_owned()),
-                })
-                .await
-                .map(|_| ())
+                jobs.offer_recording(library_id, path, crate::live_tv::dvr::RECORDINGS_SWEEP)
+                    .await
             }
         },
         background_shutdown.clone(),

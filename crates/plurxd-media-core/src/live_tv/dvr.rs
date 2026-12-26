@@ -51,7 +51,7 @@ use super::{
 };
 use crate::live_tv_delivery::LiveSourceFacts;
 
-/// How often the owner re-reads the world. Fast enough that a capture starts
+/// How often each node re-reads the world. Fast enough that a capture starts
 /// within a quarter of a minute of its padding, slow enough that it is not a
 /// poll loop on the replicated Store.
 pub(crate) const DVR_TICK: std::time::Duration = std::time::Duration::from_secs(15);
@@ -70,6 +70,9 @@ const REMINDER_RETENTION_S: i64 = 7 * 24 * 3600;
 /// the scanner. Past this, a row that still has no item is one the scan cannot
 /// place, and repeating the request cannot change that.
 const UNLINKED_SCAN_WINDOW_S: i64 = 24 * 3600;
+/// How often each node looks for finished recordings the library lacks, and
+/// how often the cluster as a whole asks for one of them again.
+pub const RECORDINGS_SWEEP: std::time::Duration = std::time::Duration::from_secs(60);
 const DVR_WRITE_RATE_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
 pub const DVR_OBSERVATIONS_MAX: usize = 64;
 /// About 3.3 seconds of a 19.4 Mbit/s ATSC 1.0 multiplex. One stalled disk
@@ -1730,8 +1733,7 @@ impl LiveTvManager {
         };
         let live_tv = LiveTvConfig::from_snapshot(&snapshot, &self.node_id);
         let dvr = DvrConfig::from_snapshot(&snapshot);
-        std::time::Instant::now() < deadline
-            && !(live_tv.owner_node_id == self.node_id && live_tv.enabled && dvr.enabled)
+        std::time::Instant::now() < deadline && !(live_tv.enabled && dvr.enabled)
     }
 
     /// Channels currently held by captures, for the capacity refusal body.
@@ -2014,18 +2016,14 @@ impl LiveTvManager {
             let configs =
                 match crate::live_tv::viewed_configs(&self.applied_view(), &self.node_id).await {
                     Ok((live_tv, dvr))
-                        if (live_tv.owner_node_id == self.node_id
-                            && live_tv.enabled
-                            && dvr.enabled)
-                            || self.holds_transports() =>
+                        if (live_tv.enabled && dvr.enabled) || self.holds_transports() =>
                     {
                         self.dvr_configs().await
                     }
                     viewed => viewed,
                 };
             if let Ok((live_tv, dvr)) = configs {
-                let ours = live_tv.owner_node_id == self.node_id;
-                let capture_enabled = ours && live_tv.enabled && dvr.enabled;
+                let capture_enabled = live_tv.enabled && dvr.enabled;
                 #[cfg(target_os = "linux")]
                 if capture_enabled && capture_reservation.is_none() {
                     // Take the scheduling authority before recover or planning
@@ -2064,10 +2062,10 @@ impl LiveTvManager {
                             "the recording tick did not complete; it will be retried"
                         );
                     }
-                } else if !ours || !live_tv.enabled {
+                } else if !live_tv.enabled {
                     self.dvr_storage_free_bytes
                         .store(u64::MAX, Ordering::Relaxed);
-                    // Not this node's work any more, or Live TV switched off.
+                    // Live TV switched off.
                     // Close what we hold rather than leaving a tuner occupied
                     // by a feature the operator has turned off.
                     self.close_all_transports().await;
@@ -2819,7 +2817,7 @@ impl LiveTvManager {
     /// Remove the files of recordings a person deleted.
     ///
     /// The route writes the decision and cannot act on it: a viewer may press
-    /// Delete on any node, and only the owner has the DVR root. So a `deleted`
+    /// Delete on a node without the DVR root. So a `deleted`
     /// row that still names a path is a standing instruction, consumed here
     /// and then cleared — which is also what stops this running twice on the
     /// same file for ever.
@@ -2841,7 +2839,7 @@ impl LiveTvManager {
                 continue;
             }
             // Keep the path until catalog cleanup succeeds, so a failed
-            // replicated write is retried on the next owner tick.
+            // replicated write is retried on the next tick.
             self.store
                 .purge_dvr_recording_catalog(&row.id)
                 .await
@@ -4563,7 +4561,10 @@ pub async fn dvr_progress_loop(manager: Arc<LiveTvManager>, shutdown: Cancellati
 
 /// The reminder loop.
 ///
-/// Gated on being the owner and being admitted to serve, and on nothing else.
+/// Every node runs it, gated on being admitted to serve and on nothing else.
+/// The Store's one `armed` to `fired` update returns each reminder to a single
+/// caller, so one node notifies however many tick at once.
+///
 /// A reminder is a row with a time in it: it needs no tuner, no disk and no
 /// DVR root, so it fires with recording switched off and with Live TV itself
 /// switched off. Making it wait on either would be a gate on a feature that
@@ -4578,18 +4579,7 @@ pub async fn reminder_loop(
     shutdown: CancellationToken,
 ) {
     loop {
-        // The configuration's owner is the node reading it, so the read
-        // decides nothing but whether settings are readable at all; the
-        // applied view answers that without a leader round trip (A4). The
-        // tick's own reads and writes go through the Store.
-        let ours_and_serving =
-            match crate::live_tv::viewed_configs(&manager.applied_view(), &manager.node_id).await {
-                Ok((live_tv, _)) => {
-                    live_tv.owner_node_id == manager.node_id && manager.serving.admit().is_some()
-                }
-                Err(_) => false,
-            };
-        if ours_and_serving {
+        if manager.serving.admit().is_some() {
             if let Err(error) = reminder_tick(&manager, &events).await {
                 tracing::warn!(
                     code = error.code(),
@@ -4753,47 +4743,45 @@ async fn reminder_tick_at(
 /// that finishes while the scanner is busy, or while this node is restarting,
 /// still has to reach the shelf. A row with no `item_id` is a standing request
 /// that survives both.
-/// Whether this node's applied settings view holds recording on, a root, and
-/// this node as the owner; an unreadable view answers yes, so the Store
-/// decides.
-pub(super) async fn recordings_library_viewed_ours(applied: &AppliedView, node_id: &str) -> bool {
-    match applied.settings_snapshot().await {
-        Ok(snapshot) => {
-            let live_tv = LiveTvConfig::from_snapshot(&snapshot.values, node_id);
-            let dvr = DvrConfig::from_snapshot(&snapshot.values);
-            dvr.enabled && !dvr.root.is_empty() && live_tv.owner_node_id == node_id
-        }
-        Err(_) => true,
-    }
-}
-
+///
+/// Every node runs it, so a recording still reaches the shelf when the node
+/// that captured it is gone. Nothing is indexed here: `queue_scan` offers the
+/// path to the replicated library queue, which holds one request per path and
+/// runs it once, under the library's scan fence.
 pub async fn dvr_library_loop<ScanFuture>(
     store: Arc<dyn Store>,
     applied: AppliedView,
-    node_id: String,
     queue_scan: impl Fn(i64, PathBuf) -> ScanFuture,
     shutdown: CancellationToken,
 ) where
     ScanFuture: Future<Output = Result<(), TargetError>>,
 {
-    const SWEEP: std::time::Duration = std::time::Duration::from_secs(60);
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => return,
-            _ = tokio::time::sleep(SWEEP) => {}
+            _ = tokio::time::sleep(RECORDINGS_SWEEP) => {}
         }
-        if let Err(error) =
-            sweep_recordings_library(store.as_ref(), &applied, &node_id, &queue_scan).await
-        {
+        if let Err(error) = sweep_recordings_library(store.as_ref(), &applied, &queue_scan).await {
             tracing::warn!(%error, "could not reconcile the recordings library");
         }
+    }
+}
+
+/// Whether this node's applied settings view holds recording on and a root; an
+/// unreadable view answers yes, so the Store decides.
+pub(super) async fn recordings_library_viewed_on(applied: &AppliedView) -> bool {
+    match applied.settings_snapshot().await {
+        Ok(snapshot) => {
+            let dvr = DvrConfig::from_snapshot(&snapshot.values);
+            dvr.enabled && !dvr.root.is_empty()
+        }
+        Err(_) => true,
     }
 }
 
 async fn sweep_recordings_library<ScanFuture>(
     store: &dyn Store,
     applied: &AppliedView,
-    node_id: &str,
     queue_scan: &impl Fn(i64, PathBuf) -> ScanFuture,
 ) -> Result<(), plurx_core::error::StoreError>
 where
@@ -4801,15 +4789,12 @@ where
 {
     // The applied view says whether recording is on with a root here (A4);
     // only then is the configuration read from the Store and acted on.
-    if !recordings_library_viewed_ours(applied, node_id).await {
+    if !recordings_library_viewed_on(applied).await {
         return Ok(());
     }
     let settings = store.settings_snapshot().await?;
-    let live_tv = LiveTvConfig::from_snapshot(&settings, node_id);
     let dvr = DvrConfig::from_snapshot(&settings);
-    // The owner is the node that wrote the files; every other node would be
-    // racing it to index the same paths.
-    if !dvr.enabled || dvr.root.is_empty() || live_tv.owner_node_id != node_id {
+    if !dvr.enabled || dvr.root.is_empty() {
         return Ok(());
     }
     let root = std::path::PathBuf::from(&dvr.root);
@@ -4836,7 +4821,8 @@ where
             continue;
         }
         // Queued rather than dropped when a scan is already running, which is
-        // what makes a burst of finishes all reach the shelf.
+        // what makes a burst of finishes all reach the shelf. A peer's offer of
+        // the same path answers for this one.
         if let Err(error) = queue_scan(library.id, path).await {
             tracing::warn!(%error, "could not ask for a scan of a finished recording");
             break;
@@ -4847,7 +4833,9 @@ where
 
 /// Find the recordings library for this root, creating it once if there is
 /// none. Never creates a second: an operator who deleted it deliberately gets
-/// it back, and an operator who renamed it keeps their name.
+/// it back, and an operator who renamed it keeps their name. When two nodes
+/// create it at once, the unique name refuses one, and its next sweep finds
+/// the other's.
 async fn ensure_recordings_library(
     store: &dyn Store,
     root: &std::path::Path,

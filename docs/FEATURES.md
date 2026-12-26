@@ -84,7 +84,9 @@ them correct as the disk changes.
   metadata…`, `idle`, with errors surfaced. Results publish before enrichment.
   A scan waiting for a worker reads "Queued · waiting for a worker"; scan
   requests are durable, scheduled ticks share one pending request, and manual
-  and targeted requests stay separate (Activity: "targeted scan").
+  and targeted requests stay separate (Activity: "targeted scan"). Every node
+  offers a finished DVR recording the library lacks; the cluster runs that as
+  one request a minute.
 - **Curator seams.** Curator can request a targeted scan of exactly the paths it
   imported or removed; an upgrade or extra copy joins the existing item as a
   version. When Curator deletes files to free disk, the item, metadata and

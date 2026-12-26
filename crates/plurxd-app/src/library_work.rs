@@ -115,6 +115,36 @@ impl JobManager {
         }
     }
 
+    /// Offer one finished DVR recording to the library. Every node's sweep
+    /// offers it each `interval` until its row links to an item; the
+    /// replicated admission makes that one request per interval.
+    pub async fn offer_recording(
+        &self,
+        library_id: i64,
+        path: PathBuf,
+        interval: Duration,
+    ) -> Result<(), TargetError> {
+        let outcome = self
+            .store
+            .offer_library_work(
+                NewLibraryWork {
+                    request_id: uuid::Uuid::new_v4().to_string(),
+                    library_id,
+                    input: LibraryWorkInput::Targeted {
+                        path,
+                        ids: None,
+                        book: None,
+                        correlation_id: None,
+                        source: Some("dvr".to_owned()),
+                    },
+                    now_ms: clock_ms(),
+                },
+                i64::try_from(interval.as_millis()).unwrap_or(i64::MAX),
+            )
+            .await?;
+        self.admission_outcome(outcome).map(|_| ())
+    }
+
     /// Contract v2 admission (§5.1): the request and its sidecar in one
     /// transaction. A `request_key` another request of the same API key
     /// already holds — a replay, or a concurrent identical POST that won —
