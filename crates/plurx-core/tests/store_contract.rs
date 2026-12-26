@@ -465,6 +465,7 @@ const USER_METHODS: &[&str] = &[
     "list_users_page",
     "delete_user",
     "delete_user_preserving_admin",
+    "user_has_open_adaptive_playback",
     "count_admins",
     "set_password",
     "reset_password_and_revoke_tokens",

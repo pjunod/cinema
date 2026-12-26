@@ -520,7 +520,7 @@ account you are signed in with`.
 Deleting an account also ends its playback. While a server still runs or
 releases one of its adaptive playbacks the account is kept and the answer is
 409 `this account still has playback in progress; stop it and try again in a
-few minutes`. What remains of a deleted account's playback history stays under
+few minutes; a server that played it must be running to finish`. What remains of a deleted account's playback history stays under
 its old ID, and no later account ever gets that ID.
 
 Passwords must be at least 8 characters. A duplicate username is 409. Setting

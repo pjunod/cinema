@@ -16,7 +16,7 @@
 use super::schema::{self, Layout, OutageFence};
 
 /// [`ledger_sql`]: this database has no adaptive ledger.
-const ABSENT: i64 = 0;
+pub(crate) const ABSENT: i64 = 0;
 /// [`ledger_sql`]: the ledger has exactly the objects this build knows. Any
 /// other shape keeps all its fences.
 pub(crate) const RECOGNIZED: i64 = 2;
@@ -31,6 +31,12 @@ const OPEN_WORK: &str =
     "EXISTS(SELECT 1 FROM media_resource_attempts a WHERE a.owner_key='local:'||$1 \
      AND (a.phase!='closed' OR EXISTS(SELECT 1 FROM media_sessions s \
        WHERE s.incarnation_id=a.route_incarnation_id AND s.state!='ended')))";
+
+/// Whether account `$1` has such an attempt. Only for a ledger that is not
+/// [`ABSENT`].
+pub(crate) fn has_open_work() -> String {
+    format!("SELECT {OPEN_WORK} AS count")
+}
 
 /// The triggers on the rows an account deletion changes.
 const IN_THE_WAY: [&str; 2] = ["media_resource_root_update", "media_resource_lease_update"];

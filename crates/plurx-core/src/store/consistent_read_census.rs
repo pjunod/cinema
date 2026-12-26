@@ -95,7 +95,10 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     // The nearby table of device sign-ins checks its committed shape: one more.
     // `settings_with_prefix` lists the sharing key holder's share records,
     // which its caller changes and removes: one more.
-    ("hiqlite.rs", 134),
+    // Deleting an account reads the adaptive ledger's shape and whether the
+    // account has history in it; a refusal reads whether playback is open. The
+    // deleted account ID mark checks its shape and marker: five more.
+    ("hiqlite.rs", 139),
     // Dispatch installation and lost-ack reconciliation share one catalog probe.
     ("hiqlite/dispatch_turns.rs", 1),
     // Two rating-cache reads and three person-owned list membership/page reads.

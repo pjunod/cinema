@@ -2325,16 +2325,7 @@ impl HiqliteAuthStore {
         use super::adaptive_resource_attempts::owner_retirement as retirement;
         use super::adaptive_resource_attempts::schema::OutageFence::Replicated;
 
-        let ledger = one_count(
-            self.client()
-                // authority: the committed ledger shape selects the delete transaction.
-                .query_consistent_map::<CountRow, _>(
-                    method,
-                    retirement::ledger_sql(Replicated),
-                    params!(),
-                )
-                .await?,
-        )?;
+        let ledger = self.adaptive_ledger(method).await?;
         let has_history = ledger == retirement::RECOGNIZED
             && one_count(
                 self.client()
@@ -2356,6 +2347,23 @@ impl HiqliteAuthStore {
             .chain(plan.after.into_iter().map(|sql| (sql, params!())))
             .collect();
         Ok(self.credential_mutation(method, statements).await?[position] > 0)
+    }
+
+    /// See `adaptive_resource_attempts::owner_retirement::ledger_sql`.
+    async fn adaptive_ledger(&self, method: &'static str) -> Result<i64, StoreError> {
+        use super::adaptive_resource_attempts::owner_retirement as retirement;
+        use super::adaptive_resource_attempts::schema::OutageFence::Replicated;
+
+        one_count(
+            self.client()
+                // authority: the committed ledger shape selects the delete transaction.
+                .query_consistent_map::<CountRow, _>(
+                    method,
+                    retirement::ledger_sql(Replicated),
+                    params!(),
+                )
+                .await?,
+        )
     }
 
     /// Reset attempted client-call accounting before a validation workload.
@@ -2808,7 +2816,6 @@ impl HiqliteAuthStore {
         |store, admission, _| Box::pin(store.install_hdr10plus_generated_schema(admission)),
         |store, admission, _| Box::pin(store.install_hdr10plus_authored_schema(admission)),
         |store, admission, _| Box::pin(store.install_title_logos_schema(admission)),
-        |store, admission, _| Box::pin(store.install_user_identity_schema(admission)),
         |store, admission, _| Box::pin(store.install_fragment_index_fresh_schema(admission)),
         |store, admission, _| Box::pin(store.install_subtitle_managed_schema(admission)),
         |store, admission, _| Box::pin(store.install_subtitle_translation_schema(admission)),
@@ -2828,6 +2835,8 @@ impl HiqliteAuthStore {
         |store, admission, _| Box::pin(store.install_delegation_schema(admission)),
         |store, admission, _| Box::pin(store.install_dispatch_turns(admission)),
         |store, admission, _| Box::pin(store.install_scan_request_v2_schema(admission)),
+        // After every table it reads for accounts deleted before it.
+        |store, admission, _| Box::pin(store.install_user_identity_schema(admission)),
         |store, admission, _| Box::pin(store.install_custody_retention_schema(admission)),
         |store, admission, _| Box::pin(store.install_fragment_publication_schema(admission)),
         |store, admission, _| Box::pin(store.install_offloaded_schema(admission)),
@@ -10330,6 +10339,25 @@ impl UserStore for HiqliteAuthStore {
         };
         self.delete_user_row("delete_user_preserving_admin", id, delete, params)
             .await
+    }
+
+    async fn user_has_open_adaptive_playback(&self, id: i64) -> Result<bool, StoreError> {
+        use super::adaptive_resource_attempts::owner_retirement as retirement;
+
+        let method = "user_has_open_adaptive_playback";
+        if self.adaptive_ledger(method).await? == retirement::ABSENT {
+            return Ok(false);
+        }
+        Ok(one_count(
+            self.client()
+                // authority: names the reason of a deletion that was just refused.
+                .query_consistent_map::<CountRow, _>(
+                    method,
+                    retirement::has_open_work(),
+                    params!(id),
+                )
+                .await?,
+        )? == 1)
     }
 
     async fn count_admins(&self) -> Result<i64, StoreError> {

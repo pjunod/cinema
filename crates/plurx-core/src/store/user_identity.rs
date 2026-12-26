@@ -10,8 +10,8 @@
 //! marker, revision-tagged object names, no schema version bump on either
 //! store. An older node in a rolling upgrade records its deletions through the
 //! same trigger. If the newest account was just deleted, its own account
-//! creation is refused rather than handed the old ID; it succeeds on an
-//! upgraded node.
+//! creation is refused rather than handed the old ID, until an upgraded node
+//! has created one; after a rollback, that means after upgrading again.
 use crate::error::StoreError;
 
 pub(crate) const SCHEMA: &str = include_str!("user_identity.sql");
@@ -28,12 +28,16 @@ pub(crate) const OBJECT_NAMES: [&str; 4] = [
 pub(crate) const NEXT_ID: &str = "max(COALESCE((SELECT max(id) FROM users),0),\
      COALESCE((SELECT retired_through FROM user_identity_r1 WHERE singleton=1),0))+1";
 
-/// Raise the mark over accounts deleted before it existed: playback history
-/// is kept without a foreign key, so it still names them. Runs at install and
-/// after an import.
+/// Raise the mark over accounts deleted before it existed: these tables name
+/// accounts without a foreign key, so they still do after a deletion. The
+/// Jellyfin map keeps every retired ID for good. Runs at install, after every
+/// table it reads exists, and after an import.
 pub(crate) const RETIRE_REMEMBERED: &str = "UPDATE user_identity_r1 SET retired_through=max(retired_through,\
      COALESCE((SELECT max(user_id) FROM media_session_requests WHERE user_id NOT IN (SELECT id FROM users)),0),\
-     COALESCE((SELECT max(user_id) FROM media_sessions WHERE user_id NOT IN (SELECT id FROM users)),0)) \
+     COALESCE((SELECT max(user_id) FROM media_sessions WHERE user_id NOT IN (SELECT id FROM users)),0),\
+     COALESCE((SELECT max(user_id) FROM subtitle_translation_demands WHERE user_id NOT IN (SELECT id FROM users)),0),\
+     COALESCE((SELECT max(user_id) FROM subtitle_translation_requests WHERE user_id NOT IN (SELECT id FROM users)),0),\
+     COALESCE((SELECT max(native_id) FROM jellyfin_entity_ids WHERE entity_kind='user' AND native_id NOT IN (SELECT id FROM users)),0)) \
      WHERE singleton=1";
 
 /// Carry the mark of an imported database.
@@ -151,7 +155,10 @@ mod tests {
         conn.execute_batch(
             "CREATE TABLE users(id INTEGER PRIMARY KEY, username TEXT);
              CREATE TABLE media_session_requests(user_id INTEGER);
-             CREATE TABLE media_sessions(user_id INTEGER);",
+             CREATE TABLE media_sessions(user_id INTEGER);
+             CREATE TABLE subtitle_translation_demands(user_id INTEGER);
+             CREATE TABLE subtitle_translation_requests(user_id INTEGER);
+             CREATE TABLE jellyfin_entity_ids(entity_kind TEXT, native_id INTEGER);",
         )
         .expect("in-memory SQLite fixture");
         conn
@@ -205,13 +212,14 @@ mod tests {
         conn.execute_batch(
             "INSERT INTO users(id) VALUES(4);
              INSERT INTO media_session_requests VALUES(4),(7),(NULL);
-             INSERT INTO media_sessions VALUES(9),(4),(NULL);",
+             INSERT INTO media_sessions VALUES(9),(4),(NULL);
+             INSERT INTO jellyfin_entity_ids VALUES('user',4),('user',11),('item',500);",
         )
         .expect("in-memory SQLite fixture");
         install_sqlite(&conn).expect("install");
         let next: i64 = conn
             .query_row(&format!("SELECT {NEXT_ID}"), [], |row| row.get(0))
             .expect("next ID");
-        assert_eq!(next, 10);
+        assert_eq!(next, 12);
     }
 }

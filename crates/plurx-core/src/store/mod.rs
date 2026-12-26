@@ -3153,6 +3153,9 @@ pub trait UserStore: Send + Sync + 'static {
         id: i64,
         claim: Option<&CacheAdminMutationClaim>,
     ) -> Result<bool, StoreError>;
+    /// Whether a server still runs or has yet to release an adaptive playback
+    /// of this account. Such an account is not deleted.
+    async fn user_has_open_adaptive_playback(&self, id: i64) -> Result<bool, StoreError>;
     async fn count_admins(&self) -> Result<i64, StoreError>;
     /// Replace a user's password hash. Callers should also revoke the user's
     /// tokens so old sessions die with the old password.

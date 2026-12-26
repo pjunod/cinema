@@ -377,6 +377,27 @@ pub async fn update(
     Ok(Json(user.into()))
 }
 
+/// Why the store has just refused to delete this account.
+async fn deletion_refusal(state: &AppState, id: i64) -> Result<ApiError, ApiError> {
+    let Some(target) = state.store.get_user(id).await? else {
+        return Ok(ApiError::NotFound("user"));
+    };
+    if target.is_admin && state.store.count_admins().await? <= 1 {
+        return Ok(ApiError::Conflict("cannot delete the last admin".into()));
+    }
+    if state.store.user_has_open_adaptive_playback(id).await? {
+        // It ends once the server that played it has released it.
+        return Ok(ApiError::Conflict(
+            "this account still has playback in progress; stop it and try again in a few minutes; \
+             a server that played it must be running to finish"
+                .into(),
+        ));
+    }
+    Ok(ApiError::ServiceUnavailable(
+        "the deletion lost its cache-revocation exclusion; retry the request".into(),
+    ))
+}
+
 /// DELETE /api/v1/users/:id (admin)
 pub async fn delete(
     _admin: AdminUser,
@@ -402,18 +423,7 @@ pub async fn delete(
         .await?
     {
         proof_revocation.finish(&state).await?;
-        let Some(target) = state.store.get_user(id).await? else {
-            return Err(ApiError::NotFound("user"));
-        };
-        if target.is_admin && state.store.count_admins().await? <= 1 {
-            return Err(ApiError::Conflict("cannot delete the last admin".into()));
-        }
-        // The store keeps an account while a server still runs or releases
-        // one of its playbacks; that ends by itself.
-        return Err(ApiError::Conflict(
-            "this account still has playback in progress; stop it and try again in a few minutes"
-                .into(),
-        ));
+        return Err(deletion_refusal(&state, id).await?);
     }
     proof_revocation.finish(&state).await?;
     Ok(Json(serde_json::json!({ "ok": true })))

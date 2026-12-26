@@ -327,6 +327,16 @@ impl UserStore for SqliteStore {
         .await
     }
 
+    async fn user_has_open_adaptive_playback(&self, id: i64) -> Result<bool, StoreError> {
+        self.with_conn(move |conn| {
+            let ledger: i64 =
+                conn.query_row(&retirement::ledger_sql(Standalone), [], |row| row.get(0))?;
+            Ok(ledger != retirement::ABSENT
+                && conn.query_row(&retirement::has_open_work(), params![id], |row| row.get(0))?)
+        })
+        .await
+    }
+
     async fn count_admins(&self) -> Result<i64, StoreError> {
         self.with_conn(|conn| {
             Ok(

@@ -3365,6 +3365,11 @@ Upgrade one node at a time. Check readiness, protocol and eligibility.
 Keep one eligible owner per ingress cohort. Drain its old ingress and
 sessions before upgrading the last node.
 
+No deleted account's ID is ever reused, also not by a node on a build from
+before 2026-12-26. Such a node cannot create an account right after the newest
+one was deleted. Create it on an upgraded node, or after a rollback, upgrade
+again first.
+
 Record strict envelope changes here and bump `PROTOCOL_VERSION`.
 
 - 2026-12-17 · protocol 28 keeps sub-threshold audio in the last muxed copy segment.
