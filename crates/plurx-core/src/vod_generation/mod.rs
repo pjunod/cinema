@@ -1610,9 +1610,9 @@ impl<S: Sink> GenerationRun<'_, S> {
     /// One fragment after the landing: keep verifying the candidate index,
     /// including after earlier segments were published, drop it while the
     /// discard to the target entry is unfinished, and otherwise cut it.
-    async fn feed_landed(&mut self, mut fragment: Fragment) -> Result<(), Outcome> {
+    async fn feed_landed(&mut self, fragment: Fragment) -> Result<(), Outcome> {
         let video_bytes = self.video_bytes_of(&fragment);
-        let mut film_dts = None;
+        let mut indexed = None;
         if let (Some(bytes), Some(row)) = (video_bytes, self.verify_row) {
             let expected = self
                 .generation
@@ -1627,20 +1627,13 @@ impl<S: Sink> GenerationRun<'_, S> {
                      {expected:?}"
                 )));
             }
-            let indexed = self
+            indexed = self
                 .generation
                 .index
                 .as_ref()
-                .and_then(|index| index.rows.get(row));
-            film_dts = indexed.map(|row| row.dts);
+                .and_then(|index| index.rows.get(row))
+                .map(crate::fmp4::IndexedFragment::from);
             self.verify_row = Some(row + 1);
-            if let (Some(segmenter), Some(indexed)) = (self.segmenter.as_ref(), indexed) {
-                if segmenter.copies_audio() {
-                    segmenter
-                        .restore_first_picture(&mut fragment, indexed.duration)
-                        .map_err(|error| landing_failed(format!("copied audio: {error}")))?;
-                }
-            }
         }
         if self.discard_remaining > 0 {
             if video_bytes.is_some() {
@@ -1652,18 +1645,21 @@ impl<S: Sink> GenerationRun<'_, S> {
                 .expect("only called once the landing built the segmenter");
             if segmenter.copies_audio() {
                 segmenter
-                    .lead_in(fragment, film_dts)
+                    .lead_in(fragment, indexed)
                     .map_err(|error| landing_failed(format!("copied audio lead-in: {error}")))?;
                 let held = segmenter.pending_bytes();
                 self.check_memory_bound(MemoryPartition::Segment, held, 0)?;
             }
             return Ok(());
         }
-        self.push_to_segmenter(fragment).await?;
-        Ok(())
+        self.push_to_segmenter(fragment, indexed).await
     }
 
-    async fn push_to_segmenter(&mut self, fragment: Fragment) -> Result<(), Outcome> {
+    async fn push_to_segmenter(
+        &mut self,
+        fragment: Fragment,
+        indexed: Option<crate::fmp4::IndexedFragment>,
+    ) -> Result<(), Outcome> {
         self.check_fragment_retention(&fragment)?;
         let pending = self
             .segmenter
@@ -1675,7 +1671,11 @@ impl<S: Sink> GenerationRun<'_, S> {
             .segmenter
             .as_mut()
             .expect("only called once the landing built the segmenter");
-        let published = match segmenter.push(fragment) {
+        let pushed = match indexed {
+            Some(row) => segmenter.push_indexed(fragment, row),
+            None => segmenter.push(fragment),
+        };
+        let published = match pushed {
             Ok(published) => published,
             Err(error) => {
                 return Err(Outcome::Failed(Failure::Stream(format!(

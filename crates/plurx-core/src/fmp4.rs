@@ -7364,8 +7364,8 @@ mod finite_segmenter;
 mod prefix_budget;
 pub use copied_audio::{
     CopiedAudioClock, CopiedAudioCodec, CopiedAudioEvidence, EvidenceError, EvidenceHeader,
-    EvidenceStream, EvidenceUnit, EvidenceWriter, UnitRecord, COPIED_AUDIO_MISMATCH,
-    EVIDENCE_HEADER_BYTES, EVIDENCE_VERSION, MIN_LOCATE_RUN,
+    EvidenceStream, EvidenceUnit, EvidenceWriter, IndexedFragment, UnitRecord,
+    COPIED_AUDIO_MISMATCH, EVIDENCE_HEADER_BYTES, EVIDENCE_VERSION, MIN_LOCATE_RUN,
 };
 pub use finite_segmenter::FiniteSegmenterLimits;
 
@@ -7964,7 +7964,16 @@ impl Segmenter {
     /// new fragment, which is the whole trick: a boundary can only be judged
     /// once you can see what comes after it.
     pub fn push(&mut self, fragment: Fragment) -> Result<Option<Published>, Fmp4Error> {
-        let mut fragment = fragment;
+        self.push_with(fragment, false)
+    }
+
+    /// [`Segmenter::push`]; `placed` when the fragment is already on the
+    /// film's timeline.
+    fn push_with(
+        &mut self,
+        mut fragment: Fragment,
+        placed: bool,
+    ) -> Result<Option<Published>, Fmp4Error> {
         // The admitted copy reservation is a ceiling like the byte and time
         // ceilings, not a property of the stream. `frag_keyframe` emits one
         // fragment per GOP, so an open-GOP remux with ~1 s GOPs and no clean
@@ -8010,7 +8019,9 @@ impl Segmenter {
                 ));
             }
         }
-        self.on_film_time_at(&mut fragment, None)?;
+        if !placed {
+            self.on_film_time_at(&mut fragment, None)?;
+        }
         self.place_copied_audio(&mut fragment)?;
         self.hold_first_picture_from_film_zero(&mut fragment)?;
         let class = classify(&fragment, &self.init);
@@ -8202,6 +8213,8 @@ impl Segmenter {
         planned: u64,
         target_seconds: u32,
     ) -> Result<Vec<Published>, Fmp4Error> {
+        // The overhang below counts only audio this generation serves.
+        self.settle_copied_audio()?;
         if self.next_index.checked_add(1) != Some(planned)
             || self.boundaries.is_none()
             || self.policy.strict_max_ticks.is_some()
@@ -8248,6 +8261,7 @@ impl Segmenter {
     /// video remains intact, every encoded sample is copied verbatim, and the
     /// tail stays within the same duration ceiling as the rest of the stream.
     pub fn finish(&mut self) -> Result<Vec<Published>, Fmp4Error> {
+        self.settle_copied_audio()?;
         self.finish_copied_audio()?;
         if self.pending.is_empty() {
             return Ok(Vec::new());

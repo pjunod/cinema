@@ -293,6 +293,34 @@ pub(super) struct CopiedAudio {
     /// Ordinal of the next unit, once the generation is located. Until then
     /// every pending unit still carries the muxer's own time.
     next: Option<u64>,
+    /// When the generation's first picture is shown on the film. No decode
+    /// time ffmpeg guessed is later than this.
+    first_shown: Option<u64>,
+    /// The film anchor came from a fragment that ends before `first_shown`,
+    /// so its end may be displaced too and a later one decides. Nothing is
+    /// located until then.
+    provisional: bool,
+}
+
+/// What the index says of one video-carrying fragment, in video ticks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexedFragment {
+    /// Its first picture's decode time on the film.
+    pub dts: u64,
+    /// Its video samples' durations, summed.
+    pub duration: u64,
+    /// Its first picture's composition offset, when the index recorded it.
+    pub first_cto: Option<i64>,
+}
+
+impl From<&crate::segplan::IndexRow> for IndexedFragment {
+    fn from(row: &crate::segplan::IndexRow) -> Self {
+        Self {
+            dts: row.dts,
+            duration: row.duration,
+            first_cto: row.first_cto,
+        }
+    }
 }
 
 impl CopiedAudio {
@@ -395,6 +423,8 @@ impl Segmenter {
             clock,
             track_id,
             next: None,
+            first_shown: None,
+            provisional: false,
         });
         Ok(segmenter)
     }
@@ -403,77 +433,166 @@ impl Segmenter {
         self.copied_audio.is_some()
     }
 
-    /// Undo the muxer's stretch of the generation's first picture.
-    ///
-    /// When audio leads, `-avoid_negative_ts make_zero` delays the video and
-    /// `-use_editlist 0` stretches its first sample back to zero, so that
-    /// fragment's start is not the picture's time; its end is. Before the
-    /// film anchor is learned, a fragment whose video outlasts its index row
-    /// (`indexed_duration`) starts that much later and its first picture is
-    /// that much shorter, as the index measured it.
-    pub fn restore_first_picture(
-        &self,
-        fragment: &mut Fragment,
-        indexed_duration: u64,
-    ) -> Result<(), Fmp4Error> {
-        if self.media_time.is_none_or(|media| media.delta.is_some()) {
-            return Ok(());
+    /// [`Segmenter::push`] for a fragment the generation matched to `row` of
+    /// the index.
+    pub fn push_indexed(
+        &mut self,
+        mut fragment: Fragment,
+        row: IndexedFragment,
+    ) -> Result<Option<super::Published>, Fmp4Error> {
+        let first_planned = self
+            .media_time
+            .is_some_and(|media| media.delta.is_none() || media.check_start);
+        if !self.place_by_index(&mut fragment, row)? {
+            return self.push(fragment);
         }
-        let Some(video) = self.init.video().map(|video| video.id) else {
-            return Ok(());
-        };
-        let Some(track) = fragment
-            .tracks
-            .iter_mut()
-            .find(|track| track.track_id == video)
+        if let Some(media) = self.media_time.as_mut().filter(|_| first_planned) {
+            media.check_start = false;
+            if media.start_ticks != row.dts {
+                return Err(Fmp4Error::Unsupported(format!(
+                    "the first planned picture is indexed at {} and planned at {}",
+                    row.dts, media.start_ticks
+                )));
+            }
+        }
+        self.push_with(fragment, true)
+    }
+
+    /// Learn the film anchor of a copied-audio generation from its first
+    /// fragments, and put this one's video where the index has it. `false`
+    /// when there is nothing to learn: the fragment is then placed as any
+    /// other.
+    ///
+    /// The start of a generation's first fragment is not its picture's time;
+    /// its end is. Two things move the start:
+    ///
+    /// - When audio leads, `-avoid_negative_ts make_zero` delays the video
+    ///   and `-use_editlist 0` stretches its first sample back to zero.
+    /// - Matroska stores no decode times. After a seek ffmpeg guesses the
+    ///   first one from the decoder's reorder depth, which is late for a
+    ///   keyframe with leading pictures, and pushes the pictures after it
+    ///   later too until the source's own order catches up.
+    ///
+    /// So the anchor aligns the fragment's end with the end of its index row,
+    /// and the row supplies the first picture's time and offset. A first GOP
+    /// shorter than the reorder depth can end before the guess is caught up,
+    /// and then even lasts as long as its row while sitting late. The guess is
+    /// never later than the first picture's presentation time, so an anchor is
+    /// provisional until a fragment ends after that.
+    pub(super) fn place_by_index(
+        &mut self,
+        fragment: &mut Fragment,
+        row: IndexedFragment,
+    ) -> Result<bool, Fmp4Error> {
+        let (Some(state), Some(media)) = (self.copied_audio.as_mut(), self.media_time.as_mut())
         else {
-            return Ok(());
+            return Ok(false);
         };
-        let observed: u64 = track
+        if media.delta.is_some() && !state.provisional {
+            return Ok(false);
+        }
+        let Some(track) = self.init.video().and_then(|video| {
+            fragment
+                .tracks
+                .iter_mut()
+                .find(|track| track.track_id == video.id)
+        }) else {
+            return Ok(false);
+        };
+        let observed: i128 = track
             .samples()
-            .map(|sample| u64::from(sample.duration))
+            .map(|sample| i128::from(sample.duration))
             .sum();
-        let Some(stretch) = observed.checked_sub(indexed_duration).filter(|s| *s > 0) else {
-            return Ok(());
-        };
-        let first = track
+        let missing = i128::from(row.duration) - observed;
+        let delta = i128::from(row.dts) + missing - i128::from(track.base_decode_time);
+        let delta = i64::try_from(delta).map_err(|_| {
+            Fmp4Error::Unsupported(format!("{delta} ticks is too far to place a generation"))
+        })?;
+        let run = track
             .runs
             .iter_mut()
-            .flat_map(|run| &mut run.samples)
-            .next()
-            .expect("the track has samples");
-        if u64::from(first.duration) <= stretch {
-            return Err(Fmp4Error::Unsupported(format!(
-                "the first picture outlasts its index row by {stretch} ticks, more than \
-                 its own duration"
-            )));
+            .find(|run| !run.samples.is_empty())
+            .ok_or_else(|| Fmp4Error::Malformed("a video fragment without samples".into()))?;
+        let first = &mut run.samples[0];
+        first.duration = u32::try_from(i128::from(first.duration) + missing)
+            .ok()
+            .filter(|duration| *duration > 0)
+            .ok_or_else(|| {
+                Fmp4Error::Unsupported(format!(
+                    "the first picture lasts {} ticks and its fragment differs from its index \
+                     row by {missing}",
+                    first.duration
+                ))
+            })?;
+        if let Some(cto) = row.first_cto.filter(|_| run.composition_offsets_present) {
+            first.cto = cto;
         }
-        first.duration -= stretch as u32;
-        track.base_decode_time += stretch;
+        track.base_decode_time = row.dts;
+        let end = row.dts.saturating_add(row.duration);
+        let shown = *state.first_shown.get_or_insert(
+            row.first_cto
+                .map_or(end, |cto| row.dts.saturating_add_signed(cto)),
+        );
+        state.provisional = end <= shown;
+        media.delta = Some(delta);
+        Ok(true)
+    }
+
+    /// Whether the audio still waits for a fragment that decides its anchor.
+    #[cfg(test)]
+    pub(super) fn copied_audio_waits(&self) -> bool {
+        self.copied_audio
+            .as_ref()
+            .is_some_and(|state| state.provisional)
+    }
+
+    /// At the end of the stream no later fragment can correct a provisional
+    /// anchor: place the audio still waiting for one.
+    pub(super) fn settle_copied_audio(&mut self) -> Result<(), Fmp4Error> {
+        let Some(state) = self.copied_audio.as_mut().filter(|state| state.provisional) else {
+            return Ok(());
+        };
+        state.provisional = false;
+        if let Some(mut last) = self.pending.pop() {
+            self.place_copied_audio(&mut last)?;
+            if !last.tracks.is_empty() {
+                self.pending.push(last);
+            }
+            self.pending_bytes = self.pending.iter().map(Fragment::len).sum();
+        }
         Ok(())
     }
 
     /// A fragment the landing discards ahead of the first planned boundary.
     /// Its video is dropped; its audio is kept and placed, because units the
     /// muxer interleaved before that boundary's picture can belong after it.
-    /// `film_dts` is the index's decode time for the fragment's video.
+    /// `row` is what the index says of the fragment's video.
     pub fn lead_in(
         &mut self,
         mut fragment: Fragment,
-        film_dts: Option<u64>,
+        row: Option<IndexedFragment>,
     ) -> Result<(), Fmp4Error> {
         if self.copied_audio.is_none() {
             return Err(Fmp4Error::Unsupported(
                 "only a copied-audio generation keeps lead-in audio".into(),
             ));
         }
-        let anchor = match self.film_time_of(&fragment) {
-            Some(_) => Some(film_dts.ok_or_else(|| {
+        let row = match self.film_time_of(&fragment) {
+            Some(_) => Some(row.ok_or_else(|| {
                 Fmp4Error::Unsupported("a lead-in picture has no indexed decode time".into())
             })?),
             None => None,
         };
-        self.on_film_time_at(&mut fragment, anchor)?;
+        let placed = match row {
+            Some(row) => self.place_by_index(&mut fragment, row)?,
+            None => false,
+        };
+        if placed {
+            // The first planned picture must still be where the plan has it.
+            self.media_time.as_mut().expect("placed").check_start = true;
+        } else {
+            self.on_film_time_at(&mut fragment, row.map(|row| row.dts))?;
+        }
         let Some(mut audio) = take_encoded_audio_before_budgeted(
             &mut fragment,
             &self.init,
@@ -499,7 +618,7 @@ impl Segmenter {
         let Some(state) = self.copied_audio.as_ref() else {
             return Ok(());
         };
-        if self.media_time.and_then(|media| media.delta).is_none() {
+        if state.provisional || self.media_time.and_then(|media| media.delta).is_none() {
             // Not yet on the film's clock; it waits in `pending` and is
             // shifted with everything else when the anchor arrives.
             return Ok(());

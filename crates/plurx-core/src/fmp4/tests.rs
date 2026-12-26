@@ -5452,6 +5452,65 @@ fn restarted_generations_publish_the_continuous_copied_audio_units() {
     restarts_publish_the_continuous_copied_audio(&source, evidence);
 }
 
+/// The same laid out as a disc remux. A generation's first fragment then
+/// starts later than its picture, because ffmpeg guesses the landing
+/// keyframe's decode time; placing the audio by that start put it 83 ms off
+/// on a real film, and every seek and restart failed.
+#[test]
+fn restarted_generations_publish_the_continuous_audio_of_a_disc_remux() {
+    let source = crate::testfixtures::source_with_remux_truehd();
+    let evidence = crate::testfixtures::source_audio_evidence(&source, [1; 32]);
+    restarts_publish_the_continuous_copied_audio(&source, evidence);
+}
+
+/// The same when the landing GOP ends before the late guess is caught up, so
+/// that even its fragment's end is displaced and the next one's decides.
+#[test]
+fn restarted_generations_publish_the_continuous_audio_after_a_short_remux_gop() {
+    let source = crate::testfixtures::source_with_short_gop_remux_truehd();
+    let evidence = crate::testfixtures::source_audio_evidence(&source, [1; 32]);
+    restarts_publish_the_continuous_copied_audio(&source, evidence);
+}
+
+/// Two GOPs that end while ffmpeg's guess is still ahead of the source: each
+/// lasts exactly as long as its row and sits 4000 ticks late. Neither may
+/// decide the anchor; the first fragment to end after the landing picture is
+/// shown does.
+#[test]
+fn a_displaced_gop_as_long_as_its_row_does_not_decide_the_anchor() {
+    let source = crate::testfixtures::source_with_truehd();
+    let evidence = crate::testfixtures::source_audio_evidence(&source, [1; 32]);
+    let policy = CutPolicy::new(6, 6, 64 * 1024 * 1024, 15, 24_000);
+    let mut segmenter = Segmenter::following_copied_audio(
+        muxed_init(),
+        policy,
+        1,
+        vec![128_000],
+        CopiedAudioClock::new(evidence, 0),
+    )
+    .expect("a copied-audio plan");
+    let row = |dts, duration| IndexedFragment {
+        dts,
+        duration,
+        first_cto: Some(5_000),
+    };
+    let mut place = |base, samples, row: IndexedFragment| {
+        let mut fragment = synthetic(1, base, 1_000, samples, 4_000);
+        assert!(segmenter
+            .place_by_index(&mut fragment, row)
+            .expect("placed"));
+        let video = fragment.track(1).expect("video");
+        let duration: u64 = video.samples().map(|s| u64::from(s.duration)).sum();
+        assert_eq!((video.base_decode_time, duration), (row.dts, row.duration));
+        let delta = segmenter.media_time.expect("placed").delta;
+        (delta.expect("learned"), segmenter.copied_audio_waits())
+    };
+    // Muxer time 0 is film time 104 000, 4000 past the landing picture's own.
+    assert_eq!(place(0, 2, row(100_000, 2_000)), (100_000, true));
+    assert_eq!(place(2_000, 2, row(102_000, 2_000)), (100_000, true));
+    assert_eq!(place(4_000, 20, row(104_000, 24_000)), (104_000, false));
+}
+
 /// The same for Opus whose frames change duration: every unit is placed
 /// where the source clock puts it, not at a multiple of one width.
 #[test]
@@ -5484,6 +5543,15 @@ fn restarts_publish_the_continuous_copied_audio(
         .iter()
         .filter_map(|fragment| fragment.track(video))
         .map(|track| track.base_decode_time)
+        .collect();
+    let rows: Vec<IndexedFragment> = fragments
+        .iter()
+        .filter_map(|fragment| fragment.track(video))
+        .map(|track| IndexedFragment {
+            dts: track.base_decode_time,
+            duration: track.samples().map(|s| u64::from(s.duration)).sum(),
+            first_cto: track.samples().next().map(|sample| sample.cto),
+        })
         .collect();
     assert_eq!(starts[0], 0);
     // The prepared origin: the source's audio-to-picture offset carried onto
@@ -5538,9 +5606,11 @@ fn restarts_publish_the_continuous_copied_audio(
     };
     let original = video_bytes(&fragments, video);
     for target in 1..starts.len() {
-        // FFmpeg seeks B-frame video ~130 ms early, so land well inside.
+        // FFmpeg seeks B-frame video 3/23 s early, so ask for just past that
+        // after the target's first picture is shown.
+        let shown = |row: IndexedFragment| row.dts as i64 + row.first_cto.expect("measured");
         let inside = (
-            starts[target] as f64 / f64::from(timescale) + 0.2,
+            (shown(rows[target]) - shown(rows[0])) as f64 / f64::from(timescale) + 0.135,
             "inside the target",
         );
         let earlier = (
@@ -5551,6 +5621,12 @@ fn restarts_publish_the_continuous_copied_audio(
             let (second_init, second, _) =
                 read_all(&crate::testfixtures::copied_audio_pipe(source, seconds));
             let second_video = second_init.video().expect("video").id;
+            let second: Vec<Fragment> = second
+                .into_iter()
+                .flat_map(|fragment| {
+                    split_merged_gops(fragment, &second_init.tracks, second_video).expect("split")
+                })
+                .collect();
             let observed = video_bytes(&second, second_video);
             let landing = (0..=target)
                 .find(|&row| original[row..].starts_with(&observed[..3.min(observed.len())]))
@@ -5571,16 +5647,18 @@ fn restarts_publish_the_continuous_copied_audio(
             let mut restarted = Vec::new();
             let result = (|| -> Result<(), Fmp4Error> {
                 for fragment in &second {
+                    let indexed = fragment.track(second_video).map(|_| {
+                        row += 1;
+                        rows[row - 1]
+                    });
                     if discard > 0 {
-                        let film = fragment.track(second_video).map(|_| starts[row]);
-                        if film.is_some() {
-                            discard -= 1;
-                            row += 1;
-                        }
-                        segmenter.lead_in(fragment.clone(), film)?;
-                        continue;
+                        discard -= usize::from(indexed.is_some());
+                        segmenter.lead_in(fragment.clone(), indexed)?;
+                    } else if let Some(indexed) = indexed {
+                        restarted.extend(segmenter.push_indexed(fragment.clone(), indexed)?);
+                    } else {
+                        restarted.extend(segmenter.push(fragment.clone())?);
                     }
-                    restarted.extend(segmenter.push(fragment.clone())?);
                 }
                 restarted.extend(segmenter.finish()?);
                 Ok(())
