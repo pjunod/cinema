@@ -19147,6 +19147,80 @@ async fn processed_hdr10_setting_routes_a_non_dv_client_over_hls() {
     }
 }
 
+/// The route's own output, from the start and after a seek that lands on the
+/// first picture: the header names film zero and the first picture is there.
+#[tokio::test]
+async fn progressive_remux_serves_the_film_zero_it_names() {
+    use plurx_core::domain::{AudioStream, ProbeResult};
+
+    crate::transcode::require_ffmpeg();
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    let seeded = seed_content(&state).await;
+    let dir = crate::test_tempdir().expect("progressive route");
+    let source = dir.path().join("Film.mkv");
+    plurx_core::testfixtures::run(
+        std::process::Command::new(crate::ffmpeg::ffmpeg_bin())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=192x108:rate=25:duration=4")
+            .args(["-f", "lavfi", "-i", "sine=sample_rate=48000:duration=4"])
+            .args(["-c:v", "libx264", "-preset", "ultrafast"])
+            .args(["-pix_fmt", "yuv420p", "-g", "50", "-bf", "3"])
+            .args(["-c:a", "aac"])
+            .arg(&source),
+    );
+    let metadata = std::fs::metadata(&source).expect("film");
+    let modified = metadata.modified().expect("mtime");
+    let file = state
+        .store
+        .upsert_file(
+            seeded.movie,
+            &source.to_string_lossy(),
+            metadata.len() as i64,
+            modified
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("unix mtime")
+                .as_secs() as i64,
+            &ProbeResult {
+                duration_ms: Some(4_000),
+                container: Some("mkv".into()),
+                video_codec: Some("h264".into()),
+                width: Some(192),
+                height: Some(108),
+                bit_depth: Some(8),
+                audio_streams: vec![AudioStream {
+                    index: 0,
+                    codec: "aac".into(),
+                    channels: Some(1),
+                    default: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("seed film");
+    for start in ["0", "1"] {
+        let path = format!(
+            "/api/v1/files/{file}/stream.mp4?start={start}&audio=0&vcodec=h264&acodec=aac&container=mp4"
+        );
+        let response = app
+            .clone()
+            .oneshot(get(&path, Some(&admin)))
+            .await
+            .expect("progressive response");
+        assert_eq!(response.status(), StatusCode::OK, "start {start}");
+        assert_eq!(response.headers()["x-plurx-media-origin-ms"], "0");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("whole film");
+        let out = dir.path().join(format!("out-{start}.mp4"));
+        std::fs::write(&out, body).expect("served film");
+        let pictures = super::stream::tests::packet_times(&out, "v:0");
+        assert!(pictures[0].abs() < 0.001, "start {start}: {}", pictures[0]);
+    }
+}
+
 #[tokio::test]
 async fn android_dv_delivery_http_boundaries_bind_conversion_to_hls_and_narrow_progressive() {
     use plurx_core::domain::{AudioStream, DolbyVisionFacts, ProbeResult};
