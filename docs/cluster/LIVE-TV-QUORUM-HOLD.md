@@ -40,7 +40,8 @@ and single-use nonce are checked on arrival and need no quorum, so only a peer
 can wait. That the peer is still a committed member is a quorum read, so it is
 made after authority returns and before anything is answered. Asking for it
 first would refuse the request the wait is for. A sender that is not a member
-gets 401. A membership read that fails gets 503, which a player retries.
+gets 401. A membership read that fails gets 503, which the player retries for a
+playlist or segment.
 
 A request whose capability is malformed, or names this node as owner but no
 session running on it, is refused at once. One that names another node is held,
