@@ -266,6 +266,28 @@ pub async fn create(
     Ok(Json(user.into()))
 }
 
+/// Why the store has just refused to delete this account. Explains a decision
+/// already made; the last-admin rule itself lives in the store's write.
+async fn deletion_refusal(state: &AppState, id: i64) -> Result<ApiError, ApiError> {
+    let Some(target) = state.store.get_user(id).await? else {
+        return Ok(ApiError::NotFound("user"));
+    };
+    if target.is_admin && state.store.count_admins().await? <= 1 {
+        return Ok(ApiError::Conflict("cannot delete the last admin".into()));
+    }
+    if state.store.user_has_open_adaptive_playback(id).await? {
+        // It ends once the server that played it has released it.
+        return Ok(ApiError::Conflict(
+            "this account still has playback in progress; stop it and try again in a few minutes; \
+             a server that played it must be running to finish"
+                .into(),
+        ));
+    }
+    Ok(ApiError::ServiceUnavailable(
+        "the deletion lost its cache-revocation exclusion; retry the request".into(),
+    ))
+}
+
 #[derive(Deserialize)]
 pub struct UpdateUser {
     /// New password (resets the user's sessions). Absent = unchanged.
@@ -375,27 +397,6 @@ pub async fn update(
         .await?
         .ok_or(ApiError::NotFound("user"))?;
     Ok(Json(user.into()))
-}
-
-/// Why the store has just refused to delete this account.
-async fn deletion_refusal(state: &AppState, id: i64) -> Result<ApiError, ApiError> {
-    let Some(target) = state.store.get_user(id).await? else {
-        return Ok(ApiError::NotFound("user"));
-    };
-    if target.is_admin && state.store.count_admins().await? <= 1 {
-        return Ok(ApiError::Conflict("cannot delete the last admin".into()));
-    }
-    if state.store.user_has_open_adaptive_playback(id).await? {
-        // It ends once the server that played it has released it.
-        return Ok(ApiError::Conflict(
-            "this account still has playback in progress; stop it and try again in a few minutes; \
-             a server that played it must be running to finish"
-                .into(),
-        ));
-    }
-    Ok(ApiError::ServiceUnavailable(
-        "the deletion lost its cache-revocation exclusion; retry the request".into(),
-    ))
 }
 
 /// DELETE /api/v1/users/:id (admin)
