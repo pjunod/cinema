@@ -9883,6 +9883,37 @@ impl SettingsStore for HiqliteAuthStore {
         Ok(rows.into_iter().map(|row| (row.key, row.value)).collect())
     }
 
+    async fn settings_with_prefix(
+        &self,
+        prefix: &str,
+    ) -> Result<std::collections::BTreeMap<String, String>, StoreError> {
+        let sql = "SELECT key, value FROM settings \
+                   WHERE key >= $1 AND key < $1 || char(1114111) ORDER BY key";
+        validate_sql(sql)?;
+        let rows = self
+            .client()
+            // authority: the caller acts on, changes and removes these records.
+            .query_consistent_map::<SettingEntryRow, _>(
+                "settings_with_prefix",
+                sql,
+                params!(prefix),
+            )
+            .await?;
+        Ok(rows.into_iter().map(|row| (row.key, row.value)).collect())
+    }
+
+    async fn delete_settings(&self, keys: &[&str]) -> Result<(), StoreError> {
+        crate::resource_settings::validate_legacy_keys(keys.iter().copied())?;
+        let keys = super::selected_settings_json(keys)?;
+        self.execute_idempotent(
+            "delete_settings",
+            "DELETE FROM settings WHERE key IN (SELECT value FROM json_each($1))",
+            params!(keys),
+        )
+        .await?;
+        Ok(())
+    }
+
     async fn local_setting_hint(&self, key: &str) -> Result<Option<String>, StoreError> {
         let sql = "SELECT value FROM settings WHERE key = $1";
         validate_sql(sql)?;

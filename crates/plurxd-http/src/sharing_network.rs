@@ -1,5 +1,12 @@
 //! External connectivity belongs to the Cinema invitation lifecycle.
 //! Only user-owned API authorization reaches the fixed Tailscale control API.
+//!
+//! The saved API key never leaves the node that holds it. In a cluster the
+//! replicated setting [`HOLDER`] names the one node whose saved key is the
+//! cluster's; the other nodes ask it through `sharing_handoff`. What each
+//! invitation shared on Tailscale is a replicated record under
+//! [`JOB_PREFIX`], which only the holder changes, so whichever node holds the
+//! key next can finish it. A server outside a cluster is its own holder.
 use crate::{clock::clock_ms, sharing_host, state::AppState};
 use plurx_core::{
     secrets::{SealedSecret, Secret, SharingSecretPurpose},
@@ -8,7 +15,9 @@ use plurx_core::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    path::{Path, PathBuf},
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+    sync::Mutex,
     time::Duration,
 };
 use tokio_util::sync::CancellationToken;
@@ -18,6 +27,25 @@ pub(crate) type Result<T> = std::result::Result<T, &'static str>;
 const API: &str = "https://api.tailscale.com/api/v2/";
 const AUTH_ID: Uuid = Uuid::from_u128(0x8ab154b2_8186_4e80_9a04_7eacb3425a18);
 const LIMIT: usize = 2 * 1024 * 1024;
+/// The node ID of the one cluster node whose saved API key is the cluster's.
+const HOLDER: &str = "sharing.network.holder";
+/// One record per invitation with Tailscale shares, by invitation ID.
+const JOB_PREFIX: &str = "sharing.network.job.";
+/// The Cinema invitation a Tailscale device invite belongs to, by invite ID.
+const INVITE_PREFIX: &str = "sharing.network.invite.";
+const MAX_JOBS: usize = 128;
+const UNAUTHORIZED: &str = "sharing_network_authorization_required";
+const AUTHORITY: &str = "sharing_authority_unavailable";
+const STORAGE: &str = "sharing_network_storage_unavailable";
+const UNAVAILABLE: &str = "sharing_network_unavailable";
+/// The designated key holder did not answer; the cluster does have one.
+pub(crate) const HOLDER_UNREACHABLE: &str = "sharing_network_holder_unreachable";
+/// When an issue stops asking for further shares. A share already asked for
+/// is always followed to its record.
+const ISSUE_TIMEOUT: Duration = Duration::from_secs(22);
+/// One attempt to store a share record, and how often it is attempted.
+const STORE_TIMEOUT: Duration = Duration::from_secs(5);
+const STORE_ATTEMPTS: u32 = 3;
 
 fn directory(state: &AppState) -> Result<PathBuf> {
     let p = state
@@ -36,7 +64,8 @@ pub(crate) fn good_id(value: &str) -> bool {
 }
 fn client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
-        .https_only(true)
+        // Unit tests answer for the control API on a loopback listener.
+        .https_only(!cfg!(test))
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(15))
@@ -44,49 +73,187 @@ fn client() -> Result<reqwest::Client> {
         .build()
         .map_err(|_| "sharing_network_unavailable")
 }
+/// What the control API last refused, for the log line that names the cause.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Refused {
+    code: &'static str,
+    /// Absent when no response arrived.
+    status: Option<u16>,
+    /// The method and path with every ID replaced.
+    route: String,
+}
+/// A failed pass over the share records, with the provider refusal behind it.
+#[derive(Debug)]
+pub(crate) struct Failed {
+    code: &'static str,
+    refused: Option<Refused>,
+}
+impl Failed {
+    /// Tailscale itself refused the key, rather than anything on the way.
+    fn key_refused(&self) -> bool {
+        let refused = self.refused.as_ref();
+        matches!(refused.and_then(|r| r.status), Some(401 | 403))
+    }
+}
+impl From<&'static str> for Failed {
+    fn from(code: &'static str) -> Self {
+        Self {
+            code,
+            refused: None,
+        }
+    }
+}
+/// One user-owned API key and the control API it is used with.
+struct Account {
+    token: Secret,
+    api: String,
+    refused: Mutex<Option<Refused>>,
+}
+impl Account {
+    fn new(state: &AppState, token: Secret) -> Self {
+        #[cfg(test)]
+        let api = state
+            .sharing
+            .network_fixture
+            .lock()
+            .expect("network fixture")
+            .api
+            .clone()
+            .unwrap_or_else(|| API.to_owned());
+        #[cfg(not(test))]
+        let api = {
+            let _ = state;
+            API.to_owned()
+        };
+        Self {
+            token,
+            api,
+            refused: Mutex::new(None),
+        }
+    }
+    /// The refusal behind `code`, when the control API gave it.
+    fn failed(&self, code: &'static str) -> Failed {
+        let refused = self.refused.lock().expect("refusal").clone();
+        Failed {
+            code,
+            refused: refused.filter(|refused| refused.code == code),
+        }
+    }
+}
+/// The path with its IDs replaced, for logs.
+fn route_template(path: &str) -> String {
+    let mut segments: Vec<&str> = path.split('/').collect();
+    if matches!(segments[0], "device" | "device-invites" | "users") && segments.len() > 1 {
+        segments[1] = "{id}";
+    }
+    if matches!(segments[..], ["tailnet", _, "keys", _]) {
+        segments[3] = "{id}";
+    }
+    segments.join("/")
+}
 async fn request(
-    token: &Secret,
+    account: &Account,
     method: reqwest::Method,
     path: &str,
     body: Option<Value>,
 ) -> Result<Value> {
-    let mut req = client()?
-        .request(method, format!("{API}{path}"))
-        .bearer_auth(token.expose());
+    let route = format!("{method} {}", route_template(path));
+    exchange(account, method, path, body)
+        .await
+        .map_err(|(code, status)| {
+            *account.refused.lock().expect("refusal") = Some(Refused {
+                code,
+                status,
+                route,
+            });
+            code
+        })
+}
+async fn exchange(
+    account: &Account,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<Value>,
+) -> std::result::Result<Value, (&'static str, Option<u16>)> {
+    let mut req = client()
+        .map_err(|code| (code, None))?
+        .request(method, format!("{}{path}", account.api))
+        .bearer_auth(account.token.expose());
     if let Some(body) = body {
         req = req.json(&body);
     }
     let mut reply = req
         .send()
         .await
-        .map_err(|_| "sharing_network_outcome_unknown")?;
+        .map_err(|_| ("sharing_network_outcome_unknown", None))?;
+    let status = Some(reply.status().as_u16());
     if !reply.status().is_success() {
-        return Err(match reply.status().as_u16() {
-            401 | 403 => "sharing_network_authorization_required",
-            429 => "sharing_network_rate_limited",
-            404 => "sharing_network_not_found",
-            _ => "sharing_network_unavailable",
-        });
+        return Err((
+            match reply.status().as_u16() {
+                401 | 403 => UNAUTHORIZED,
+                429 => "sharing_network_rate_limited",
+                404 => "sharing_network_not_found",
+                _ => "sharing_network_unavailable",
+            },
+            status,
+        ));
     }
     let mut bytes = zeroize::Zeroizing::new(Vec::new());
     while let Some(chunk) = reply
         .chunk()
         .await
-        .map_err(|_| "sharing_network_outcome_unknown")?
+        .map_err(|_| ("sharing_network_outcome_unknown", status))?
     {
         if bytes.len().saturating_add(chunk.len()) > LIMIT {
-            return Err("sharing_network_invalid_response");
+            return Err(("sharing_network_invalid_response", status));
         }
         bytes.extend_from_slice(&chunk);
     }
     if bytes.is_empty() {
         return Ok(Value::Null);
     }
-    serde_json::from_slice(&bytes).map_err(|_| "sharing_network_invalid_response")
+    serde_json::from_slice(&bytes).map_err(|_| ("sharing_network_invalid_response", status))
+}
+fn authorization_path(state: &AppState) -> Result<PathBuf> {
+    Ok(directory(state)?.join("authorization.json"))
+}
+pub(crate) fn clustered(state: &AppState) -> bool {
+    #[cfg(test)]
+    if let Some(clustered) = state
+        .sharing
+        .network_fixture
+        .lock()
+        .expect("network fixture")
+        .clustered
+    {
+        return clustered;
+    }
+    state.cluster.role().is_clustered()
+}
+/// The node whose saved API key acts for this server: the designated cluster
+/// node, or this node itself outside a cluster. `None` while no cluster node
+/// has been designated.
+pub(crate) async fn designated(state: &AppState) -> Result<Option<String>> {
+    if !clustered(state) {
+        return Ok(Some(state.node_id.clone()));
+    }
+    state.store.get_setting(HOLDER).await.map_err(|_| AUTHORITY)
+}
+pub(crate) async fn is_designated(state: &AppState) -> Result<bool> {
+    Ok(designated(state).await?.as_deref() == Some(state.node_id.as_str()))
+}
+/// This node's saved key, while it may act: a node that another node has
+/// replaced as holder has none, even before its saved key is discarded. A
+/// node with no saved key never reads the store here.
+async fn account(state: &AppState) -> Result<Account> {
+    let token = token(state).await?;
+    match designated(state).await? {
+        Some(holder) if holder != state.node_id => Err(UNAUTHORIZED),
+        _ => Ok(Account::new(state, token)),
+    }
 }
 async fn token(state: &AppState) -> Result<Secret> {
-    let p = directory(state)?.join("authorization.json");
-    let raw = sharing_host::read_json(&p).map_err(|_| "sharing_network_authorization_required")?;
+    let raw = sharing_host::read_json(&authorization_path(state)?).map_err(|_| UNAUTHORIZED)?;
     let sealed = SealedSecret::from_persisted(
         raw.get("sealed")
             .and_then(Value::as_str)
@@ -114,9 +281,9 @@ async fn token(state: &AppState) -> Result<Secret> {
 /// Cinema's own Tailscale node join the tailnet once, as a device of the API
 /// key's user. Expires in ten minutes; never stored.
 pub(crate) async fn mint_join_key(state: &AppState) -> Result<Secret> {
-    let token = token(state).await?;
+    let account = account(state).await?;
     let reply = request(
-        &token,
+        &account,
         reqwest::Method::POST,
         "tailnet/-/keys",
         Some(json!({
@@ -151,10 +318,10 @@ pub(crate) fn auth_key(key: &str) -> Result<Secret> {
         .map(Secret::from_cleartext)
         .ok_or("sharing_network_invalid_response")
 }
-/// Whether this node holds a usable saved API key: then it acts for the
-/// cluster's other nodes' own devices (`sharing_handoff`).
+/// Whether this node holds the usable saved API key that acts for this
+/// server: then it acts for the cluster's other nodes (`sharing_handoff`).
 pub(crate) async fn holds_authorization(state: &AppState) -> bool {
-    token(state).await.is_ok()
+    account(state).await.is_ok()
 }
 /// How a device a cluster member names relates to that member.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,8 +343,8 @@ pub(crate) async fn device_match(
     if !good_id(device) {
         return Err("sharing_network_invalid_response");
     }
-    let token = token(state).await?;
-    Ok(classify_device(&devices(&token).await?, device, hostname))
+    let account = account(state).await?;
+    Ok(classify_device(&devices(&account).await?, device, hostname))
 }
 fn classify_device(rows: &[Device], device: &str, hostname: &str) -> DeviceMatch {
     match rows.iter().find(|d| d.id == device || d.node_id == device) {
@@ -194,9 +361,9 @@ pub(crate) async fn disable_key_expiry(state: &AppState, device: &str) -> Result
     if !good_id(device) {
         return Err("sharing_network_invalid_response");
     }
-    let token = token(state).await?;
+    let account = account(state).await?;
     request(
-        &token,
+        &account,
         reqwest::Method::POST,
         &format!("device/{device}/key"),
         Some(json!({"keyExpiryDisabled": true})),
@@ -210,9 +377,9 @@ pub(crate) async fn delete_device(state: &AppState, device: &str) -> Result<()> 
     if !good_id(device) {
         return Err("sharing_network_invalid_response");
     }
-    let token = token(state).await?;
+    let account = account(state).await?;
     request(
-        &token,
+        &account,
         reqwest::Method::DELETE,
         &format!("device/{device}"),
         None,
@@ -231,9 +398,16 @@ struct Device {
     addresses: Vec<String>,
     #[serde(default)]
     is_external: bool,
+    /// The login of the user who owns an untagged device.
+    #[serde(default)]
+    user: Option<String>,
+    /// A tagged device belongs to its tags, not to a user.
+    #[serde(default)]
+    tags: Option<Vec<String>>,
 }
-async fn devices(token: &Secret) -> Result<Vec<Device>> {
-    let raw = request(token, reqwest::Method::GET, "tailnet/-/devices", None).await?;
+/// The complete device listing of the key's tailnet; never a partial one.
+async fn devices(account: &Account) -> Result<Vec<Device>> {
+    let raw = request(account, reqwest::Method::GET, "tailnet/-/devices", None).await?;
     let rows: Vec<Device> = serde_json::from_value(
         raw.get("devices")
             .cloned()
@@ -244,6 +418,15 @@ async fn devices(token: &Secret) -> Result<Vec<Device>> {
         return Err("sharing_network_invalid_response");
     }
     Ok(rows)
+}
+/// The tailnet a device listing belongs to, from its own devices.
+fn tailnet_in(rows: &[Device]) -> Option<String> {
+    rows.iter()
+        .filter(|d| !d.is_external)
+        .find_map(|d| tailnet_of(&d.name))
+}
+fn find_device<'a>(rows: &'a [Device], id: &str) -> Option<&'a Device> {
+    rows.iter().find(|d| d.id == id || d.node_id == id)
 }
 fn select_devices(rows: &[Device], endpoints: &[Endpoint]) -> Result<Vec<String>> {
     let mut ids = Vec::new();
@@ -274,17 +457,48 @@ pub(crate) async fn authorization(state: &AppState, value: Secret) -> Result<()>
     {
         return Err("sharing_network_user_token_required");
     }
+    // What the key being replaced could reach, from whichever node holds it.
+    let current = status(state).await.ok();
     // Never persist an unverified key, or broaden an OAuth application's scope.
     let _guard = state.sharing.network_invite_lock.lock().await;
-    let owned = devices(&value).await?;
-    let mut pending = jobs(state)?;
-    for job in &pending {
-        for share in &job.shares {
-            if !owned.iter().any(|d| d.id == share.device && !d.is_external) {
+    let sealed = seal_authorization(state, &value).await?;
+    let account = Account::new(state, value);
+    let owned = devices(&account).await?;
+    let tailnet = tailnet_in(&owned);
+    let legacy = legacy_jobs(state)?;
+    if !legacy.is_empty() {
+        let listing = own_listing(state).await.map_err(|failed| failed.code)?;
+        hand_over(state, legacy, &listing.unwrap_or_default()).await?;
+    }
+    // A key for the same tailnet reaches every share the replaced key did.
+    let renewal = tailnet.is_some()
+        && current
+            .as_ref()
+            .is_some_and(|c| c["tailnet"] == json!(tailnet));
+    for job in records(state).await?.jobs {
+        // Nothing live depends on a record that only waits for cleanup: the
+        // new key finishes it, or it is stranded and the owner can discard it.
+        if job.devices().next().is_none() || job.cleanup || ended(state, &job).await? {
+            continue;
+        }
+        if !job.within(&owned, tailnet.as_deref()) {
+            if renewal {
+                continue;
+            }
+            return Err("sharing_network_account_mismatch");
+        }
+        for device in job.devices() {
+            if find_device(&owned, device).is_some_and(|d| d.is_external) {
                 return Err("sharing_network_account_mismatch");
             }
+        }
+        for share in &job.shares {
+            // Tailscale ended this share with its device.
+            if find_device(&owned, &share.device).is_none() {
+                continue;
+            }
             let record = request(
-                &value,
+                &account,
                 reqwest::Method::GET,
                 &format!("device-invites/{}", share.id),
                 None,
@@ -294,19 +508,41 @@ pub(crate) async fn authorization(state: &AppState, value: Secret) -> Result<()>
                 return Err("sharing_network_account_mismatch");
             }
         }
-        if job
-            .attempting
-            .as_ref()
-            .is_some_and(|id| !owned.iter().any(|d| &d.id == id && !d.is_external))
-        {
-            return Err("sharing_network_account_mismatch");
-        }
     }
+    // The key first, then the designation: a node is never designated without
+    // the key, and a key whose designation failed is discarded or claimed by
+    // the next pass.
+    write_authorization(state, &sealed, tailnet.as_deref())?;
+    if clustered(state) {
+        state
+            .store
+            .put_setting(HOLDER, &state.node_id)
+            .await
+            .map_err(|_| AUTHORITY)?;
+    }
+    verified(state, tailnet);
+    crate::sharing_handoff::forget_status(state).await;
+    Ok(())
+}
+/// Tailscale just accepted the key this node now acts with: what was known
+/// about the share records was known through another one.
+fn verified(state: &AppState, tailnet: Option<String>) {
+    set_swept(state, Swept::default());
+    let mut observation = state
+        .sharing
+        .network_observation
+        .lock()
+        .expect("network share observation");
+    observation.checked_at_ms = Some(clock_ms());
+    observation.tailnet = tailnet;
+    observation.error = None;
+}
+async fn seal_authorization(state: &AppState, value: &Secret) -> Result<String> {
     let identity = state
         .store
         .sharing_identity(clock_ms())
         .await
-        .map_err(|_| "sharing_authority_unavailable")?;
+        .map_err(|_| AUTHORITY)?;
     let sealed = state
         .sharing
         .key
@@ -316,36 +552,185 @@ pub(crate) async fn authorization(state: &AppState, value: Secret) -> Result<()>
             AUTH_ID,
             value.expose(),
         )
-        .map_err(|_| "sharing_network_storage_unavailable")?;
-    for job in &mut pending {
-        job.authorization = sealed
-            .to_persist()
-            .map_err(|_| "sharing_network_storage_unavailable")?
-            .to_owned();
-        save(state, job)?;
-    }
-    sharing_host::write_json(
-        &directory(state)?.join("authorization.json"),
-        &json!({"sealed":sealed.to_persist().map_err(|_| "sharing_network_storage_unavailable")?}),
-    )
-    .map_err(|_| "sharing_network_storage_unavailable")
+        .map_err(|_| STORAGE)?;
+    Ok(sealed.to_persist().map_err(|_| STORAGE)?.to_owned())
 }
-pub(crate) async fn status(state: &AppState) -> Value {
-    let jobs = jobs(state).unwrap_or_default();
+/// The sealed key, with the tailnet it was verified against: that name stays
+/// known after the key expires.
+fn write_authorization(state: &AppState, sealed: &str, tailnet: Option<&str>) -> Result<()> {
+    sharing_host::write_json(
+        &authorization_path(state)?,
+        &json!({"sealed":sealed,"tailnet":tailnet}),
+    )
+    .map_err(|_| STORAGE)
+}
+fn authorized_tailnet(state: &AppState) -> Option<String> {
+    let raw = sharing_host::read_json(&authorization_path(state).ok()?).ok()?;
+    raw["tailnet"].as_str().map(str::to_owned)
+}
+
+/// What the holder says about the server's Tailscale account and shares; the
+/// same from whichever node it is read.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct AccountStatus {
+    pub configured: bool,
+    /// Counts cover every readable record, stranded ones included; `None`
+    /// when they could not be read.
+    pub pending_cleanup: Option<usize>,
+    pub unknown_outcomes: Option<usize>,
+    pub last_error: Option<String>,
+    pub tailnet: Option<String>,
+    pub observed_at_ms: Option<i64>,
+    pub observation_error: Option<String>,
+    pub shares: Vec<Value>,
+    pub stranded: Vec<Stranded>,
+}
+/// Why nothing here can finish a share record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Reason {
+    /// Its device belongs to another tailnet, or to an unknown one.
+    OtherAccount,
+    /// Tailscale never answered whether it created a share for a device that
+    /// still exists.
+    UnknownOutcome,
+    /// The stored record cannot be decoded.
+    Unreadable,
+}
+/// A share record only the owner can decide about, by discarding it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Stranded {
+    pub invitation_id: Uuid,
+    pub created_at_ms: Option<i64>,
+    pub tailnet: Option<String>,
+    pub reason: Reason,
+    pub devices: Vec<StrandedDevice>,
+}
+/// What the last cleanup pass left behind and cannot finish, so that the next
+/// ones need no device listing to find the same.
+#[derive(Clone, Default)]
+pub(crate) struct Swept {
+    /// When a complete pass last listed the devices.
+    at_ms: Option<i64>,
+    /// Each with the device names that listing had, by device ID.
+    records: BTreeMap<Uuid, (Reason, BTreeMap<String, String>)>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct StrandedDevice {
+    pub id: String,
+    /// Its Tailscale name, when the record or the last listing had one.
+    pub name: Option<String>,
+}
+/// The account and every share record as this node sees them.
+pub(crate) async fn account_status(state: &AppState) -> AccountStatus {
+    let configured = holds_authorization(state).await;
+    let records = records(state).await;
     let observation = state
         .sharing
         .network_observation
         .lock()
         .expect("network share observation")
         .clone();
-    json!({"configured":token(state).await.is_ok(),"node_id":state.node_id,
-        "pending_cleanup":jobs.iter().filter(|j| j.cleanup).count(),
-        "unknown_outcomes":jobs.iter().filter(|j| j.attempting.is_some()).count(),
-        "last_error":*state.sharing.network_invite_error.lock().expect("network cleanup observation"),
-        "tailnet":observation.tailnet,
-        "observed_at_ms":observation.checked_at_ms,
-        "observation_error":observation.error,
-        "shares":observation.invites})
+    let swept = swept(state);
+    let cleanup_error = *state
+        .sharing
+        .network_invite_error
+        .lock()
+        .expect("network cleanup observation");
+    let known = records.as_ref().ok().map(|records| &records.jobs);
+    let mut stranded: Vec<Stranded> = known
+        .into_iter()
+        .flatten()
+        .filter_map(|job| Some((job, swept.records.get(&job.invitation)?)))
+        .map(|(job, (reason, listed))| Stranded {
+            invitation_id: job.invitation,
+            created_at_ms: Some(job.created_at_ms),
+            tailnet: job.tailnet.clone(),
+            reason: *reason,
+            devices: job
+                .devices()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .map(|id| StrandedDevice {
+                    id: id.to_owned(),
+                    name: job.device_names.get(id).or(listed.get(id)).cloned(),
+                })
+                .collect(),
+        })
+        .collect();
+    let unreadable = records.iter().flat_map(|records| &records.unreadable);
+    stranded.extend(unreadable.map(|invitation| Stranded {
+        invitation_id: *invitation,
+        created_at_ms: None,
+        tailnet: None,
+        reason: Reason::Unreadable,
+        devices: Vec::new(),
+    }));
+    AccountStatus {
+        configured,
+        pending_cleanup: known.map(|jobs| jobs.iter().filter(|j| j.cleanup).count()),
+        unknown_outcomes: known.map(|jobs| jobs.iter().filter(|j| j.attempting.is_some()).count()),
+        last_error: records
+            .as_ref()
+            .err()
+            .copied()
+            .or(cleanup_error)
+            .map(str::to_owned),
+        tailnet: configured
+            .then(|| observation.tailnet.or_else(|| authorized_tailnet(state)))
+            .flatten(),
+        observed_at_ms: observation.checked_at_ms,
+        observation_error: observation.error.map(str::to_owned),
+        shares: observation.invites.iter().map(|i| json!(i)).collect(),
+        stranded,
+    }
+}
+/// The account status any member answers with. `node_id` is this node.
+pub(crate) async fn status(state: &AppState) -> Result<Value> {
+    let clustered = clustered(state);
+    let designated = designated(state).await?;
+    let in_cluster = match designated.as_deref() {
+        Some(holder) if clustered && holder == state.node_id => Some(true),
+        Some(holder) if clustered => crate::sharing_handoff::roster(state)
+            .await
+            .map(|roster| roster.contains(holder)),
+        _ => None,
+    };
+    let (account, holder, reachable) = match designated {
+        Some(holder) if holder == state.node_id => {
+            let account = account_status(state).await;
+            let holder = (clustered || account.configured).then_some(holder);
+            (account, holder, clustered.then_some(true))
+        }
+        Some(holder) => match crate::sharing_handoff::holder_status(state, &holder).await {
+            Some(account) => (account, Some(holder), Some(true)),
+            // A key is saved; only its node can say more.
+            None => (
+                AccountStatus {
+                    configured: true,
+                    observation_error: Some(HOLDER_UNREACHABLE.to_owned()),
+                    ..Default::default()
+                },
+                Some(holder),
+                Some(false),
+            ),
+        },
+        None => (
+            AccountStatus {
+                configured: false,
+                ..account_status(state).await
+            },
+            None,
+            Some(false),
+        ),
+    };
+    let mut value = json!(account);
+    value["node_id"] = json!(state.node_id);
+    value["scope"] = json!(if clustered { "cluster" } else { "server" });
+    value["holder_node_id"] = json!(holder);
+    value["holder_reachable"] = json!(reachable);
+    value["holder_in_cluster"] = json!(in_cluster);
+    Ok(value)
 }
 
 /// What the Tailscale control API says about the device shares this node
@@ -389,8 +774,8 @@ fn accepted_login(record: &Value) -> Option<String> {
 /// enough to notice an expired key without a steady stream of API calls.
 const ACCOUNT_RECHECK_MS: i64 = 10 * 60 * 1000;
 async fn observe(state: &AppState) {
-    let token = match token(state).await {
-        Ok(token) => token,
+    let account = match account(state).await {
+        Ok(account) => account,
         Err(_) => {
             *state
                 .sharing
@@ -408,8 +793,10 @@ async fn observe(state: &AppState) {
         .clone();
     let mut open: Vec<Job> = {
         let _guard = state.sharing.network_invite_lock.lock().await;
-        jobs(state)
+        records(state)
+            .await
             .unwrap_or_default()
+            .jobs
             .into_iter()
             .filter(|j| j.completed && !j.cleanup && !j.shares.is_empty())
             .collect()
@@ -449,12 +836,9 @@ async fn observe(state: &AppState) {
         .collect();
     if pending || account_due {
         current.checked_at_ms = Some(now);
-        match devices(&token).await {
+        match devices(&account).await {
             Ok(rows) => {
-                current.tailnet = rows
-                    .iter()
-                    .filter(|d| !d.is_external)
-                    .find_map(|d| tailnet_of(&d.name));
+                current.tailnet = tailnet_in(&rows);
                 names.extend(
                     rows.into_iter()
                         .filter(|d| !d.is_external)
@@ -478,7 +862,7 @@ async fn observe(state: &AppState) {
             let device_id = share.device.clone();
             shares.push(
                 match request(
-                    &token,
+                    &account,
                     reqwest::Method::GET,
                     &format!("device-invites/{}", share.id),
                     None,
@@ -539,7 +923,15 @@ async fn observe(state: &AppState) {
     }
     if current.error != previous.error {
         match current.error {
-            Some(error) => tracing::warn!(code = error, "Tailscale account check failed"),
+            Some(error) => {
+                let refused = account.failed(error).refused;
+                tracing::warn!(
+                    code = error,
+                    status = refused.as_ref().and_then(|r| r.status),
+                    route = refused.as_ref().map(|r| r.route.as_str()),
+                    "Tailscale account check failed"
+                )
+            }
             None => tracing::info!("Tailscale account check recovered"),
         }
     }
@@ -549,9 +941,189 @@ async fn observe(state: &AppState) {
         .lock()
         .expect("network share observation") = current;
 }
+/// What one invitation shared on Tailscale and what is left to finish.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Job {
+    invitation: Uuid,
+    created_at_ms: i64,
+    cleanup: bool,
+    completed: bool,
+    /// The device a share was requested for with no recorded outcome.
+    attempting: Option<String>,
+    shares: Vec<Share>,
+    /// The tailnet of the key that created the shares, where known.
+    tailnet: Option<String>,
+    /// The node that created the record.
+    origin_node: String,
+    /// The names of its devices, by ID, where a listing showed them: a
+    /// stranded record's devices are in no listing any more.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    device_names: BTreeMap<String, String>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Share {
+    device: String,
+    id: String,
+}
+impl Job {
+    fn valid(&self) -> bool {
+        self.shares.len() <= 4
+            && self
+                .shares
+                .iter()
+                .all(|s| good_id(&s.id) && good_id(&s.device))
+    }
+    fn devices(&self) -> impl Iterator<Item = &str> {
+        self.shares
+            .iter()
+            .map(|s| s.device.as_str())
+            .chain(self.attempting.as_deref())
+    }
+    /// The names `rows` gives this record's devices.
+    fn names_in(&self, rows: &[Device]) -> BTreeMap<String, String> {
+        self.devices()
+            .filter_map(|id| Some((id.to_owned(), find_device(rows, id)?.name.clone())))
+            .collect()
+    }
+    /// Whether the key behind this device listing answers for this record:
+    /// the tailnets match, or one of its devices is the key's own. Only then
+    /// does a device missing from the listing mean that it is gone.
+    fn within(&self, rows: &[Device], tailnet: Option<&str>) -> bool {
+        (self.tailnet.is_some() && self.tailnet.as_deref() == tailnet)
+            || self
+                .devices()
+                .any(|id| find_device(rows, id).is_some_and(|d| !d.is_external))
+    }
+    /// Tailscale ends a device's shares with the device, so a share whose
+    /// device is gone is finished, and an unknown outcome for one is "no
+    /// share". Only for a record [`within`](Self::within) the listing.
+    fn finish_absent(&mut self, rows: &[Device]) -> bool {
+        let before = self.devices().count();
+        self.shares
+            .retain(|share| find_device(rows, &share.device).is_some());
+        self.attempting
+            .take_if(|device| find_device(rows, device).is_none());
+        self.devices().count() != before
+    }
+    fn finished(&self) -> bool {
+        self.attempting.is_none() && self.shares.is_empty()
+    }
+    /// Why this record, ended and with its removed devices already dropped,
+    /// can never be finished with the key behind this listing.
+    fn unfinishable(&self, rows: &[Device], tailnet: Option<&str>) -> Option<Reason> {
+        if !self.within(rows, tailnet) {
+            return Some(Reason::OtherAccount);
+        }
+        let attempted = self.attempting.as_deref()?;
+        (self.shares.is_empty() && find_device(rows, attempted).is_some())
+            .then_some(Reason::UnknownOutcome)
+    }
+}
+fn job_key(id: Uuid) -> String {
+    format!("{JOB_PREFIX}{id}")
+}
+async fn write(state: &AppState, job: &Job) -> Result<()> {
+    let value = serde_json::to_string(job).map_err(|_| STORAGE)?;
+    state
+        .store
+        .put_setting(&job_key(job.invitation), &value)
+        .await
+        .map_err(|_| AUTHORITY)
+}
+/// Save an existing record. One that another node has ended meanwhile, or
+/// already finished and removed, stays ended: `job.cleanup` then says so.
+async fn save(state: &AppState, job: &mut Job) -> Result<()> {
+    job.cleanup |= stored(state, job.invitation)
+        .await?
+        .is_none_or(|stored| stored.cleanup);
+    write(state, job).await
+}
+/// [`save`] for a record that knows what no later pass could find out.
+async fn save_surely(state: &AppState, job: &mut Job) -> Result<()> {
+    let mut attempt = 1;
+    loop {
+        let saved = tokio::time::timeout(STORE_TIMEOUT, save(state, job)).await;
+        match saved.unwrap_or(Err(AUTHORITY)) {
+            Err(_) if attempt < STORE_ATTEMPTS => {
+                tokio::time::sleep(Duration::from_millis(200) * attempt).await;
+                attempt += 1;
+            }
+            result => return result,
+        }
+    }
+}
+/// Mark the stored record for cleanup, and return it as it now is.
+async fn end(state: &AppState, invitation: Uuid) -> Result<Option<Job>> {
+    let Some(mut job) = stored(state, invitation).await? else {
+        return Ok(None);
+    };
+    if !job.cleanup {
+        job.cleanup = true;
+        write(state, &job).await?;
+    }
+    Ok(Some(job))
+}
+/// Whether the invitation of a completed record grants nothing any more.
+async fn ended(state: &AppState, job: &Job) -> Result<bool> {
+    let retained = state
+        .store
+        .sharing_network_retained(job.invitation, clock_ms());
+    Ok(job.completed && !retained.await.map_err(|_| AUTHORITY)?)
+}
+fn decode(key: &str, value: &str) -> Option<Job> {
+    serde_json::from_str::<Job>(value)
+        .ok()
+        .filter(|job| job.valid() && key == job_key(job.invitation))
+}
+async fn stored(state: &AppState, invitation: Uuid) -> Result<Option<Job>> {
+    let key = job_key(invitation);
+    let value = state.store.get_setting(&key).await;
+    match value.map_err(|_| AUTHORITY)? {
+        Some(value) => decode(&key, &value).map(Some).ok_or(STORAGE),
+        None => Ok(None),
+    }
+}
+/// Create a record; false when this invitation already has one.
+async fn create(state: &AppState, job: &Job) -> Result<bool> {
+    let value = serde_json::to_string(job).map_err(|_| STORAGE)?;
+    state
+        .store
+        .put_setting_if_absent(&job_key(job.invitation), &value)
+        .await
+        .map_err(|_| AUTHORITY)
+}
+/// Every share record, whichever node created it.
+#[derive(Default)]
+struct Records {
+    jobs: Vec<Job>,
+    /// The invitations whose record cannot be decoded. One of them never
+    /// keeps the others from being finished.
+    unreadable: Vec<Uuid>,
+}
+async fn records(state: &AppState) -> Result<Records> {
+    let rows = state
+        .store
+        .settings_with_prefix(JOB_PREFIX)
+        .await
+        .map_err(|_| AUTHORITY)?;
+    let mut records = Records::default();
+    for (key, value) in &rows {
+        match decode(key, value) {
+            Some(job) => records.jobs.push(job),
+            None => records
+                .unreadable
+                .extend(Uuid::parse_str(&key[JOB_PREFIX.len()..]).ok()),
+        }
+    }
+    Ok(records)
+}
+
+/// A record as releases before the replicated ones kept it, in one file per
+/// invitation on the node that created it, with its own copy of the key.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Job {
+struct LegacyJob {
     invitation: Uuid,
     created_at_ms: i64,
     cleanup: bool,
@@ -560,51 +1132,227 @@ struct Job {
     attempting: Option<String>,
     shares: Vec<Share>,
 }
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Share {
-    device: String,
-    id: String,
-}
-fn job_path(state: &AppState, id: Uuid) -> Result<PathBuf> {
-    Ok(directory(state)?.join(format!("{id}.json")))
-}
-fn save(state: &AppState, job: &Job) -> Result<()> {
-    sharing_host::write_json(&job_path(state, job.invitation)?, job)
-        .map_err(|_| "sharing_network_storage_unavailable")
-}
-fn jobs(state: &AppState) -> Result<Vec<Job>> {
-    let directory = directory(state)?;
+fn legacy_jobs(state: &AppState) -> Result<Vec<(PathBuf, LegacyJob)>> {
     let mut jobs = Vec::new();
-    for entry in std::fs::read_dir(&directory).map_err(|_| "sharing_network_storage_unavailable")? {
-        let entry = entry.map_err(|_| "sharing_network_storage_unavailable")?;
-        let name = entry.file_name();
-        let Some(id) = name
+    for entry in std::fs::read_dir(directory(state)?).map_err(|_| STORAGE)? {
+        let entry = entry.map_err(|_| STORAGE)?;
+        let Some(id) = entry
+            .file_name()
             .to_str()
             .and_then(|n| n.strip_suffix(".json"))
             .and_then(|n| Uuid::parse_str(n).ok())
         else {
             continue;
         };
-        let raw = sharing_host::read_json(&entry.path())
-            .map_err(|_| "sharing_network_storage_unavailable")?;
-        let job: Job =
-            serde_json::from_value(raw).map_err(|_| "sharing_network_storage_unavailable")?;
-        if job.invitation != id
-            || job.shares.len() > 4
-            || job
-                .shares
-                .iter()
-                .any(|s| !good_id(&s.id) || !good_id(&s.device))
-        {
-            return Err("sharing_network_storage_unavailable");
+        let raw = sharing_host::read_json(&entry.path()).map_err(|_| STORAGE)?;
+        let job: LegacyJob = serde_json::from_value(raw).map_err(|_| STORAGE)?;
+        if job.invitation != id {
+            return Err(STORAGE);
         }
-        jobs.push(job);
-        if jobs.len() > 128 {
-            return Err("sharing_network_capacity");
-        }
+        jobs.push((entry.path(), job));
     }
     Ok(jobs)
+}
+/// The devices this node's own saved key lists, whether or not this node is
+/// the holder. A key Tailscale refuses is `Ok(Err(..))`; an outage, which
+/// says nothing about the key, is `Err`.
+async fn own_listing(
+    state: &AppState,
+) -> std::result::Result<std::result::Result<Vec<Device>, Failed>, Failed> {
+    let token = match token(state).await {
+        Ok(token) => token,
+        Err(AUTHORITY) => return Err(AUTHORITY.into()),
+        Err(code) => return Ok(Err(code.into())),
+    };
+    let account = Account::new(state, token);
+    match devices(&account).await {
+        Ok(rows) => Ok(Ok(rows)),
+        Err(code) => {
+            let failed = account.failed(code);
+            match failed.refused.as_ref().and_then(|r| r.status) {
+                None | Some(429 | 500..=599) => Err(failed),
+                _ => Ok(Err(failed)),
+            }
+        }
+    }
+}
+/// Move this node's record files into the replicated store. A file goes only
+/// after the store holds its record, so an interrupted move repeats safely.
+async fn hand_over(
+    state: &AppState,
+    legacy: Vec<(PathBuf, LegacyJob)>,
+    rows: &[Device],
+) -> Result<()> {
+    let tailnet = tailnet_in(rows);
+    for (path, old) in legacy {
+        let mut job = Job {
+            invitation: old.invitation,
+            created_at_ms: old.created_at_ms,
+            cleanup: old.cleanup,
+            completed: old.completed,
+            attempting: old.attempting,
+            shares: old.shares,
+            tailnet: tailnet.clone(),
+            origin_node: state.node_id.clone(),
+            device_names: BTreeMap::new(),
+        };
+        if !job.valid() {
+            return Err(STORAGE);
+        }
+        job.device_names = job.names_in(rows);
+        // False: an earlier pass stored it and stopped before the file went.
+        create(state, &job).await?;
+        std::fs::remove_file(&path).map_err(|_| STORAGE)?;
+        tracing::info!(invitation_id = %job.invitation, "moved a Tailscale share record into the replicated store");
+    }
+    Ok(())
+}
+/// Bring this node's own files in line with the cluster: its key and share
+/// records first, so that nothing wrong with the device records holds them up.
+async fn settle(state: &AppState) -> std::result::Result<(), Failed> {
+    let key = settle_key(state).await;
+    let devices = crate::sharing_handoff::hand_over_devices(state).await;
+    key.and(devices.map_err(Failed::from))
+}
+/// Hand this node's legacy records over and decide about its saved key. An
+/// open designation is claimed, also by a key Tailscale refuses: then one
+/// node says for the whole cluster what is wrong. A key Tailscale accepts
+/// replaces a refused one as the cluster's; any other key is discarded once
+/// the holder has shown that its own works. An outage, a holder that does not
+/// answer and one that left the cluster decide nothing. A node with neither
+/// records nor a key does nothing and reads nothing.
+async fn settle_key(state: &AppState) -> std::result::Result<(), Failed> {
+    use crate::sharing_handoff::HolderKey;
+    let _guard = state.sharing.network_invite_lock.lock().await;
+    let legacy = legacy_jobs(state)?;
+    let key = authorization_path(state)?;
+    let keyed = key.exists();
+    if legacy.is_empty() && !keyed {
+        return Ok(());
+    }
+    let holder = designated(state).await?;
+    let holder_key = match holder.as_deref() {
+        Some(holder) if keyed && holder != state.node_id => {
+            crate::sharing_handoff::holder_key(state, holder).await
+        }
+        _ => HolderKey::Unknown,
+    };
+    let deciding = keyed && (holder.is_none() || holder_key == HolderKey::Refused);
+    let listing = if deciding || !legacy.is_empty() {
+        own_listing(state).await?
+    } else {
+        Ok(Vec::new())
+    };
+    let rows = listing.as_deref().unwrap_or_default();
+    let tailnet = tailnet_in(rows);
+    hand_over(state, legacy, rows).await?;
+    if !keyed {
+        return Ok(());
+    }
+    let raw = || {
+        let raw = sharing_host::read_json(&key).map_err(|_| STORAGE)?;
+        raw["sealed"].as_str().map(str::to_owned).ok_or(STORAGE)
+    };
+    let Some(holder) = holder else {
+        match &listing {
+            Ok(_) => write_authorization(state, &raw()?, tailnet.as_deref())?,
+            Err(failed) if failed.key_refused() => {}
+            Err(_) => return listing.map(|_| ()),
+        }
+        // A lost race leaves the winner's name; the next pass asks it.
+        let claimed = state
+            .store
+            .put_setting_if_absent(HOLDER, &state.node_id)
+            .await
+            .map_err(|_| AUTHORITY)?;
+        if claimed {
+            tracing::info!(
+                accepted = listing.is_ok(),
+                "this node's saved Tailscale API key is now the cluster's"
+            );
+            if listing.is_ok() {
+                verified(state, tailnet);
+            }
+        }
+        return Ok(());
+    };
+    if holder == state.node_id {
+        return Ok(());
+    }
+    match (holder_key, &listing) {
+        (HolderKey::Unknown, _) => {}
+        (HolderKey::Refused, Ok(_)) => {
+            write_authorization(state, &raw()?, tailnet.as_deref())?;
+            // The owner may have linked another node while this one asked.
+            if designated(state).await?.as_deref() == Some(holder.as_str()) {
+                let named = state.store.put_setting(HOLDER, &state.node_id).await;
+                named.map_err(|_| AUTHORITY)?;
+                verified(state, tailnet);
+                tracing::info!(
+                    previous = holder,
+                    "this node's saved Tailscale API key replaced a refused one as the cluster's"
+                );
+            }
+        }
+        (HolderKey::Refused | HolderKey::Accepted, _) => {
+            crate::sharing_handoff::record_own_device(state).await?;
+            std::fs::remove_file(&key).map_err(|_| STORAGE)?;
+            tracing::info!(
+                holder,
+                "discarded this node's saved Tailscale API key; another cluster node holds the cluster's"
+            );
+        }
+    }
+    Ok(())
+}
+/// Clear a designation whose node has left the cluster, from any member that
+/// remains, so that the cluster stops waiting for it. The replica's own copy
+/// is enough to see that there is nothing to do.
+async fn release_departed_holder(state: &AppState) -> Result<()> {
+    if !clustered(state) {
+        return Ok(());
+    }
+    let named = state.store.local_setting_hint(HOLDER).await;
+    let gone = match named.map_err(|_| AUTHORITY)? {
+        Some(holder) if holder != state.node_id => crate::sharing_handoff::roster(state)
+            .await
+            .is_some_and(|roster| !roster.contains(&holder))
+            .then_some(holder),
+        _ => None,
+    };
+    let now = clock_ms();
+    let holder = {
+        let mut absent = state
+            .sharing
+            .network_holder_absent
+            .lock()
+            .expect("absent holder");
+        let Some(holder) = gone else {
+            *absent = None;
+            return Ok(());
+        };
+        let since = match absent.as_ref() {
+            Some((name, since)) if *name == holder => *since,
+            _ => now,
+        };
+        *absent = Some((holder.clone(), since));
+        if now.saturating_sub(since) < crate::sharing_handoff::DEPARTED_GRACE_MS as i64 {
+            return Ok(());
+        }
+        holder
+    };
+    // A key saved between this read and the delete is claimed again by its
+    // own node's next pass.
+    if designated(state).await?.as_deref() == Some(holder.as_str()) {
+        let cleared = state.store.delete_settings(&[HOLDER]).await;
+        cleared.map_err(|_| AUTHORITY)?;
+        crate::sharing_handoff::forget_status(state).await;
+        tracing::warn!(
+            holder,
+            "the node that held the cluster's Tailscale API key left the cluster; link the account again on another node"
+        );
+    }
+    Ok(())
 }
 /// Tailscale omits false-valued flags in DeviceInvite responses.
 /// Missing means the requested default, while explicit broader permissions
@@ -634,35 +1382,109 @@ fn created_invite(value: Value) -> Result<(String, String)> {
     Ok((row.id, row.invite_url))
 }
 
-async fn issue_inner(state: &AppState, invite: &Invitation) -> Result<Secret> {
-    let _guard = state.sharing.network_invite_lock.lock().await;
-    let token = token(state).await?;
-    if jobs(state)?.len() >= 128 {
-        return Err("sharing_network_capacity");
+/// Whether an issue owns the record of its invitation: only then may its
+/// failure end that record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Begun {
+    No,
+    /// Another issue created the record before this one.
+    Earlier,
+    Created,
+}
+/// Whether this node still acts for the invitation's record: another node may
+/// have become the holder, or the record may have been ended, at any moment.
+async fn still_issuing(state: &AppState, job: &Job) -> Result<()> {
+    if job.cleanup || !is_designated(state).await? {
+        return Err(UNAVAILABLE);
     }
-    let ids = select_devices(&devices(&token).await?, &invite.endpoints)?;
+    Ok(())
+}
+/// The share just created could not be recorded: end it while the key is at
+/// hand. If that fails too, the stored record keeps its unknown outcome.
+async fn take_back(state: &AppState, account: &Account, job: &mut Job) {
+    let Some(share) = job.shares.pop() else {
+        return;
+    };
+    let path = format!("device-invites/{}", share.id);
+    match request(account, reqwest::Method::DELETE, &path, None).await {
+        Ok(_) | Err("sharing_network_not_found") => {
+            job.cleanup = true;
+            if let Err(code) = save_surely(state, job).await {
+                tracing::warn!(invitation_id = %job.invitation, code, "ended an unrecorded Tailscale device share, but its record still says its outcome is unknown");
+            }
+        }
+        Err(code) => {
+            tracing::warn!(invitation_id = %job.invitation, code, "could not end a Tailscale device share that could not be recorded")
+        }
+    }
+}
+fn issue_timeout(state: &AppState) -> Duration {
+    #[cfg(test)]
+    if let Some(timeout) = state
+        .sharing
+        .network_fixture
+        .lock()
+        .expect("network fixture")
+        .issue_timeout
+    {
+        return timeout;
+    }
+    let _ = state;
+    ISSUE_TIMEOUT
+}
+/// The node whose key acts for this server, settling an open designation.
+async fn settled_holder(state: &AppState) -> Result<Option<String>> {
+    match designated(state).await? {
+        Some(holder) => Ok(Some(holder)),
+        None => {
+            // The first pass has not claimed yet.
+            settle_key(state).await.map_err(|failed| failed.code)?;
+            designated(state).await
+        }
+    }
+}
+async fn issue_inner(state: &AppState, invite: &Invitation, begun: &mut Begun) -> Result<Secret> {
+    let deadline = tokio::time::Instant::now() + issue_timeout(state);
+    // Nothing is created before the record, so this part may be cut short.
+    let (_guard, account, rows, ids) = tokio::time::timeout_at(deadline, async {
+        let guard = state.sharing.network_invite_lock.lock().await;
+        let account = account(state).await?;
+        if !is_designated(state).await? {
+            return Err(UNAUTHORIZED);
+        }
+        let known = records(state).await?;
+        if known.jobs.len() + known.unreadable.len() >= MAX_JOBS {
+            return Err("sharing_network_capacity");
+        }
+        let rows = devices(&account).await?;
+        let ids = select_devices(&rows, &invite.endpoints)?;
+        Ok((guard, account, rows, ids))
+    })
+    .await
+    .unwrap_or(Err(UNAVAILABLE))?;
     let mut job = Job {
         invitation: invite.id,
         created_at_ms: clock_ms(),
         cleanup: false,
         completed: false,
-        authorization: state
-            .sharing
-            .key
-            .seal_sharing(
-                SharingSecretPurpose::NetworkAuthorization,
-                invite.identity.server_id,
-                AUTH_ID,
-                token.expose(),
-            )
-            .map_err(|_| "sharing_network_storage_unavailable")?
-            .to_persist()
-            .map_err(|_| "sharing_network_storage_unavailable")?
-            .to_owned(),
         attempting: None,
         shares: Vec::new(),
+        tailnet: tailnet_in(&rows),
+        origin_node: state.node_id.clone(),
+        device_names: ids
+            .iter()
+            .filter_map(|id| Some((id.clone(), find_device(&rows, id)?.name.clone())))
+            .collect(),
     };
-    save(state, &job)?;
+    // An invitation that already has a record was issued before; its shares
+    // are never created again. A record that landed without an answer has no
+    // share, and the next pass removes it.
+    let created = tokio::time::timeout(STORE_TIMEOUT, create(state, &job)).await;
+    if !created.unwrap_or(Err(AUTHORITY))? {
+        *begun = Begun::Earlier;
+        return Err("sharing_network_outcome_unknown");
+    }
+    *begun = Begun::Created;
     let mut network = Vec::new();
     for (endpoint, device) in invite.endpoints.iter().zip(ids) {
         if network
@@ -671,12 +1493,17 @@ async fn issue_inner(state: &AppState, invite: &Invitation) -> Result<Secret> {
         {
             continue;
         }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(UNAVAILABLE);
+        }
+        still_issuing(state, &job).await?;
         // Write intent before calling a provider without idempotency keys.
-        // An unknown outcome is retained and never blindly re-created.
+        // An unknown outcome is retained and never blindly re-created. From
+        // here to the record of the answer, no deadline applies.
         job.attempting = Some(device.clone());
-        save(state, &job)?;
+        save_surely(state, &mut job).await?;
         let raw = request(
-            &token,
+            &account,
             reqwest::Method::POST,
             &format!("device/{device}/device-invites"),
             Some(json!([{"multiUse":false,"allowExitNode":false}])),
@@ -690,17 +1517,17 @@ async fn issue_inner(state: &AppState, invite: &Invitation) -> Result<Secret> {
                     id: id.clone(),
                 });
                 job.attempting = None;
-                save(state, &job)?;
+                if let Err(code) = save_surely(state, &mut job).await {
+                    take_back(state, &account, &mut job).await;
+                    return Err(code);
+                }
                 // Non-secret cluster metadata lets another publishing node
                 // retain a shared user's other live Cinema grants.
                 state
                     .store
-                    .put_setting(
-                        &format!("sharing.network.invite.{id}"),
-                        &invite.id.to_string(),
-                    )
+                    .put_setting(&format!("{INVITE_PREFIX}{id}"), &invite.id.to_string())
                     .await
-                    .map_err(|_| "sharing_authority_unavailable")?;
+                    .map_err(|_| AUTHORITY)?;
                 network.push(NetworkShare {
                     ts_fqdn: endpoint.ts_fqdn.clone(),
                     invite_url: url,
@@ -717,7 +1544,7 @@ async fn issue_inner(state: &AppState, invite: &Invitation) -> Result<Secret> {
                 ) {
                     job.attempting = None;
                 }
-                save(state, &job)?;
+                save_surely(state, &mut job).await?;
                 return Err(error);
             }
         }
@@ -728,8 +1555,10 @@ async fn issue_inner(state: &AppState, invite: &Invitation) -> Result<Secret> {
     }
     .encode()
     .map_err(|_| "sharing_invalid_request")?;
+    still_issuing(state, &job).await?;
     job.completed = true;
-    save(state, &job)?;
+    save_surely(state, &mut job).await?;
+    still_issuing(state, &job).await?;
     tracing::info!(
         invitation_id = %invite.id,
         shares = job.shares.len(),
@@ -737,56 +1566,138 @@ async fn issue_inner(state: &AppState, invite: &Invitation) -> Result<Secret> {
     );
     Ok(combined)
 }
-pub(crate) async fn cleanup(state: &AppState) -> Result<()> {
+/// Finish the shares of ended invitations. Only the holder changes records;
+/// on any other node this does nothing.
+pub(crate) async fn cleanup(state: &AppState) -> std::result::Result<(), Failed> {
     let _guard = state.sharing.network_invite_lock.lock().await;
-    for mut job in jobs(state)? {
-        if !job.completed || job.cleanup {
-            job.cleanup = true;
-            save(state, &job)?;
+    let mut used = None;
+    let result = async {
+        // A cluster node with no saved key costs no store read here.
+        if clustered(state)
+            && !(authorization_path(state)?.exists() && is_designated(state).await?)
+        {
+            set_swept(state, Swept::default());
+            return Ok(());
+        }
+        sweep(state, &mut used).await
+    }
+    .await;
+    result.map_err(|code| match &used {
+        Some(account) => account.failed(code),
+        None => code.into(),
+    })
+}
+fn swept(state: &AppState) -> Swept {
+    let swept = state.sharing.network_swept.lock();
+    swept.expect("swept shares").clone()
+}
+fn set_swept(state: &AppState, swept: Swept) {
+    *state.sharing.network_swept.lock().expect("swept shares") = swept;
+}
+async fn sweep(state: &AppState, used: &mut Option<Account>) -> Result<()> {
+    let known = swept(state);
+    let mut due = Vec::new();
+    for mut job in records(state).await?.jobs {
+        if !job.cleanup {
+            if job.completed && !ended(state, &job).await? {
+                continue;
+            }
+            match end(state, job.invitation).await? {
+                Some(ended) => job = ended,
+                None => continue,
+            }
+        }
+        // The pass that found the record unfinishable has cancelled it.
+        if !known.records.contains_key(&job.invitation) {
             state
                 .store
                 .cancel_share_invitation(job.invitation)
                 .await
-                .map_err(|_| "sharing_authority_unavailable")?;
-            job.cleanup = true;
-            save(state, &job)?;
+                .map_err(|_| AUTHORITY)?;
         }
-        let retained = state
-            .store
-            .sharing_network_retained(job.invitation, clock_ms())
-            .await
-            .map_err(|_| "sharing_authority_unavailable")?;
-        if !job.cleanup && retained {
+        if job.finished() {
+            remove(state, &job).await?;
+        } else {
+            due.push(job);
+        }
+    }
+    if due.is_empty() {
+        set_swept(state, Swept::default());
+        return Ok(());
+    }
+    let now = clock_ms();
+    let recent = known
+        .at_ms
+        .is_some_and(|at| now.saturating_sub(at) < ACCOUNT_RECHECK_MS);
+    if recent
+        && due
+            .iter()
+            .all(|job| known.records.contains_key(&job.invitation))
+    {
+        return Ok(());
+    }
+    let account = used.insert(account(state).await?);
+    // One complete listing decides the whole pass; without it nothing is
+    // finished and nothing is called stranded.
+    let rows = devices(account).await?;
+    let mut left = BTreeMap::new();
+    let result = finish(state, account, &rows, due, &mut left).await;
+    set_swept(
+        state,
+        Swept {
+            at_ms: result.is_ok().then_some(now),
+            records: left,
+        },
+    );
+    result
+}
+/// Finish what the key behind this listing can, and collect in `left` the
+/// records it never will.
+async fn finish(
+    state: &AppState,
+    account: &Account,
+    rows: &[Device],
+    due: Vec<Job>,
+    left: &mut BTreeMap<Uuid, (Reason, BTreeMap<String, String>)>,
+) -> Result<()> {
+    let tailnet = tailnet_in(rows);
+    let mut reachable = Vec::new();
+    for mut job in due {
+        let within = job.within(rows, tailnet.as_deref());
+        let ended = within && job.finish_absent(rows);
+        let unfinishable = job.unfinishable(rows, tailnet.as_deref());
+        if let Some(reason) = unfinishable {
+            left.insert(job.invitation, (reason, job.names_in(rows)));
+        }
+        if within {
+            reachable.push((job, ended));
+        }
+    }
+    for (mut job, ended) in reachable {
+        let learned = job.tailnet.is_none() && tailnet.is_some();
+        if learned {
+            job.tailnet.clone_from(&tailnet);
+            job.device_names = job.names_in(rows);
+        }
+        if ended {
+            tracing::info!(invitation_id = %job.invitation, "Tailscale shares ended with their removed device");
+        }
+        if job.finished() {
+            remove(state, &job).await?;
             continue;
         }
-        job.cleanup = true;
-        save(state, &job)?;
-        let sealed = SealedSecret::from_persisted(job.authorization.clone())
-            .map_err(|_| "sharing_network_storage_unavailable")?;
-        let identity = state
-            .store
-            .sharing_identity(clock_ms())
-            .await
-            .map_err(|_| "sharing_authority_unavailable")?;
-        let token = state
-            .sharing
-            .key
-            .open_sharing(
-                SharingSecretPurpose::NetworkAuthorization,
-                identity.server_id,
-                AUTH_ID,
-                &sealed,
-            )
-            .map_err(|_| "sharing_network_authorization_required")?;
+        if learned || ended {
+            save(state, &mut job).await?;
+        }
         let mut index = 0;
         while index < job.shares.len() {
             let share = &job.shares[index];
-            if retain_other_authority(state, &token, share).await? {
+            if retain_other_authority(state, account, share).await? {
                 index += 1;
                 continue;
             }
             match request(
-                &token,
+                account,
                 reqwest::Method::DELETE,
                 &format!("device-invites/{}", share.id),
                 None,
@@ -795,74 +1706,194 @@ pub(crate) async fn cleanup(state: &AppState) -> Result<()> {
             {
                 Ok(_) | Err("sharing_network_not_found") => {
                     job.shares.remove(index);
-                    save(state, &job)?;
+                    save(state, &mut job).await?;
                 }
                 Err(error) => return Err(error),
             }
         }
-        if job.attempting.is_none() && job.shares.is_empty() {
-            std::fs::remove_file(job_path(state, job.invitation)?)
-                .map_err(|_| "sharing_network_storage_unavailable")?;
+        if job.finished() {
+            remove(state, &job).await?;
+        } else if let Some(reason) = job.unfinishable(rows, tailnet.as_deref()) {
+            left.insert(job.invitation, (reason, job.names_in(rows)));
         }
     }
     Ok(())
 }
+async fn remove(state: &AppState, job: &Job) -> Result<()> {
+    state
+        .store
+        .delete_settings(&[&job_key(job.invitation)])
+        .await
+        .map_err(|_| AUTHORITY)
+}
+/// Forget one stranded record, from any node. The current holder checks it
+/// against a fresh listing: a record its key can still finish is refused.
+pub(crate) async fn discard(state: &AppState, invitation: Uuid) -> Result<()> {
+    match designated(state).await? {
+        Some(holder) if holder != state.node_id => {
+            crate::sharing_handoff::discard(state, &holder, invitation).await
+        }
+        Some(_) => discard_here(state, invitation).await,
+        None => Err(UNAUTHORIZED),
+    }
+}
+pub(crate) async fn discard_here(state: &AppState, invitation: Uuid) -> Result<()> {
+    let _guard = state.sharing.network_invite_lock.lock().await;
+    let account = account(state).await?;
+    let records = records(state).await?;
+    let mut keys = vec![job_key(invitation)];
+    if !records.unreadable.contains(&invitation) {
+        let job = records
+            .jobs
+            .into_iter()
+            .find(|job| job.invitation == invitation)
+            .ok_or("sharing_not_found")?;
+        if !job.cleanup || job.finished() {
+            return Err("sharing_network_not_stranded");
+        }
+        let rows = devices(&account).await?;
+        if job
+            .unfinishable(&rows, tailnet_in(&rows).as_deref())
+            .is_none()
+        {
+            return Err("sharing_network_not_stranded");
+        }
+        let owners = job.shares.iter();
+        keys.extend(owners.map(|share| format!("{INVITE_PREFIX}{}", share.id)));
+    }
+    let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+    state
+        .store
+        .delete_settings(&keys)
+        .await
+        .map_err(|_| AUTHORITY)?;
+    state
+        .sharing
+        .network_swept
+        .lock()
+        .expect("swept shares")
+        .records
+        .remove(&invitation);
+    tracing::info!(invitation_id = %invitation, "discarded a stranded Tailscale share record");
+    Ok(())
+}
+/// Record what a pass ended with, and log it once when it changes.
+fn record_outcome(state: &AppState, result: std::result::Result<(), Failed>) {
+    let failed = result.err();
+    let error = failed.as_ref().map(|failed| failed.code);
+    let previous = std::mem::replace(
+        &mut *state
+            .sharing
+            .network_invite_error
+            .lock()
+            .expect("network cleanup observation"),
+        error,
+    );
+    if previous == error {
+        return;
+    }
+    match failed {
+        Some(Failed { code, refused }) => tracing::warn!(
+            code,
+            status = refused.as_ref().and_then(|r| r.status),
+            route = refused.as_ref().map(|r| r.route.as_str()),
+            "Tailscale share cleanup failed; retrying every 30 s"
+        ),
+        None => tracing::info!(
+            previous = previous.unwrap_or(""),
+            "Tailscale share cleanup recovered"
+        ),
+    }
+}
+/// One pass of the share loop: own files first, then the records.
+pub(crate) async fn pass(state: &AppState) {
+    let released = release_departed_holder(state).await.map_err(Failed::from);
+    let settled = settle(state).await;
+    let cleaned = cleanup(state).await;
+    record_outcome(state, released.and(settled).and(cleaned));
+}
 pub(crate) async fn run(state: AppState, stop: CancellationToken) {
     loop {
-        let result = cleanup(&state).await;
-        let error = result.err();
-        let previous = std::mem::replace(
-            &mut *state
-                .sharing
-                .network_invite_error
-                .lock()
-                .expect("network cleanup observation"),
-            error,
-        );
-        if previous != error {
-            match error {
-                Some(code) => {
-                    tracing::warn!(code, "Tailscale share cleanup failed; retrying every 30 s")
-                }
-                None => tracing::info!(
-                    previous = previous.unwrap_or(""),
-                    "Tailscale share cleanup recovered"
-                ),
-            }
-        }
+        pass(&state).await;
         observe(&state).await;
         crate::sharing_handoff::prune_departed(&state).await;
         tokio::select! { _ = stop.cancelled() => break, _ = tokio::time::sleep(Duration::from_secs(30)) => {} }
     }
 }
 
+/// Create the device shares of an invitation and return it combined with
+/// them: here on the holder, otherwise through it. Without a key in the
+/// cluster this is `sharing_network_authorization_required`; when its holder
+/// does not answer, [`HOLDER_UNREACHABLE`].
 pub(crate) async fn issue(state: &AppState, invite: Invitation) -> Result<Secret> {
     let invitation_id = invite.id;
-    let result = issue_owned(state, invite).await;
+    let result = async {
+        match settled_holder(state).await? {
+            Some(holder) if holder != state.node_id => {
+                crate::sharing_handoff::issue(state, &holder, &invite).await
+            }
+            Some(_) => issue_owned(state, invite, true).await,
+            None => Err(UNAUTHORIZED),
+        }
+    }
+    .await;
     if let Err(code) = result {
         tracing::warn!(%invitation_id, code, "invitation with Tailscale device shares could not be created");
     }
     result
 }
+/// The holder's side of a member's [`issue`]. Only this server's own open
+/// invitation that has no share record yet, and only for the devices in its
+/// published endpoints: a member cannot have any other of the key user's
+/// devices shared, nor an invitation somebody already used issued again.
+pub(crate) async fn issue_for_member(state: &AppState, invite: Invitation) -> Result<Secret> {
+    let identity = state
+        .store
+        .sharing_identity(clock_ms())
+        .await
+        .map_err(|_| AUTHORITY)?;
+    let published = state
+        .store
+        .sharing_endpoint_manifest()
+        .await
+        .map_err(|_| AUTHORITY)?
+        .map(|manifest| manifest.endpoints)
+        .unwrap_or_default();
+    let open = state.store.sharing_open_invitations(clock_ms()).await;
+    let recorded = state.store.get_setting(&job_key(invite.id)).await;
+    if invite.identity.server_id != identity.server_id
+        || !invite.endpoints.iter().all(|e| published.contains(e))
+        || !open
+            .map_err(|_| AUTHORITY)?
+            .iter()
+            .any(|known| known.id == invite.id)
+        || recorded.map_err(|_| AUTHORITY)?.is_some()
+    {
+        return Err("sharing_invalid_request");
+    }
+    issue_owned(state, invite, false).await
+}
 
-async fn issue_owned(state: &AppState, invite: Invitation) -> Result<Secret> {
+/// `own` is an invitation this node has just made for this one call, which
+/// nobody can have used. The work runs to its end whatever becomes of the
+/// caller, and an invitation that did not reach it is ended again.
+async fn issue_owned(state: &AppState, invite: Invitation, own: bool) -> Result<Secret> {
     let state = state.clone();
     let (send, receive) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
-        let result = tokio::time::timeout(Duration::from_secs(22), issue_inner(&state, &invite))
-            .await
-            .unwrap_or(Err("sharing_network_outcome_unknown"));
+        let mut begun = Begun::No;
+        let result = issue_inner(&state, &invite, &mut begun).await;
         let failed = result.is_err();
         let delivered = send.send(result).is_ok();
-        if failed || !delivered {
-            {
-                let _guard = state.sharing.network_invite_lock.lock().await;
-                if let Ok(path) = job_path(&state, invite.id) {
-                    if path.exists() {
-                        let _ = abandon_file(&path);
-                    }
-                }
+        if delivered && !failed {
+            return;
+        }
+        if begun == Begun::Created {
+            if let Err(code) = abandon(&state, invite.id).await {
+                tracing::warn!(invitation_id = %invite.id, code, "could not mark an undelivered invitation's Tailscale shares for cleanup");
             }
+        }
+        if begun == Begun::Created || (own && begun == Begun::No) {
             observe_failed_issue_cleanup(&state, invite.id).await;
         }
     });
@@ -887,19 +1918,14 @@ async fn observe_failed_issue_cleanup(state: &AppState, invitation: Uuid) {
     // Always attempt cleanup. A failed issue may have no saved job, so an
     // empty successful sweep must not hide its failed authority cancellation.
     let cleanup = cleanup(state).await;
-    *state
-        .sharing
-        .network_invite_error
-        .lock()
-        .expect("network cleanup observation") = cancellation.and(cleanup).err();
+    record_outcome(state, cancellation.map_err(Failed::from).and(cleanup));
 }
 
-fn abandon_file(path: &Path) -> Result<()> {
-    let raw = sharing_host::read_json(path).map_err(|_| "sharing_network_storage_unavailable")?;
-    let mut job: Job =
-        serde_json::from_value(raw).map_err(|_| "sharing_network_storage_unavailable")?;
-    job.cleanup = true;
-    sharing_host::write_json(path, &job).map_err(|_| "sharing_network_storage_unavailable")
+/// Keep the intent to clean up an invitation nobody received, even when its
+/// record was already complete.
+async fn abandon(state: &AppState, invitation: Uuid) -> Result<()> {
+    let _guard = state.sharing.network_invite_lock.lock().await;
+    end(state, invitation).await.map(|_| ())
 }
 
 fn accepted_user(record: &Value) -> Option<String> {
@@ -912,9 +1938,13 @@ fn accepted_user(record: &Value) -> Option<String> {
         .map(str::to_owned)
         .or_else(|| value.as_u64().map(|n| n.to_string()))
 }
-async fn retain_other_authority(state: &AppState, token: &Secret, share: &Share) -> Result<bool> {
+async fn retain_other_authority(
+    state: &AppState,
+    account: &Account,
+    share: &Share,
+) -> Result<bool> {
     let record = match request(
-        token,
+        account,
         reqwest::Method::GET,
         &format!("device-invites/{}", share.id),
         None,
@@ -929,7 +1959,7 @@ async fn retain_other_authority(state: &AppState, token: &Secret, share: &Share)
         return Ok(false);
     };
     let raw = request(
-        token,
+        account,
         reqwest::Method::GET,
         &format!("device/{}/device-invites", share.device),
         None,
@@ -949,7 +1979,7 @@ async fn retain_other_authority(state: &AppState, token: &Secret, share: &Share)
         }
         let owner = state
             .store
-            .get_setting(&format!("sharing.network.invite.{id}"))
+            .get_setting(&format!("{INVITE_PREFIX}{id}"))
             .await
             .map_err(|_| "sharing_authority_unavailable")?;
         // A manual/external share is independent authority. Never revoke its
@@ -1057,6 +2087,8 @@ mod tests {
             name: endpoint.ts_fqdn.clone(),
             addresses: vec![endpoint.ipv4.to_string()],
             is_external: false,
+            user: None,
+            tags: None,
         }];
         assert_eq!(
             select_devices(&rows, std::slice::from_ref(&endpoint)).expect("owned device"),
@@ -1079,6 +2111,8 @@ mod tests {
             name: name.into(),
             addresses: vec!["100.64.0.2".into()],
             is_external,
+            user: None,
+            tags: None,
         };
         let rows = vec![
             device("111", "nMember", "cinema-home-b.tail123.ts.net", false),
@@ -1138,115 +2172,6 @@ mod tests {
 }
 
 #[cfg(test)]
-mod abandonment_test {
-    use super::*;
-    #[tokio::test]
-    async fn failed_issue_reports_cancellation_failure_and_preserves_cleanup_intent() {
-        use std::sync::Arc;
-        let root = tempfile::tempdir().expect("owned failed issue fixture");
-        let database = root.path().join("store.sqlite");
-        let store = plurx_core::store::SqliteStore::open(&database).expect("fixture store");
-        let dirs = crate::dirs::Dirs {
-            artwork: root.path().join("artwork"),
-            transcode: root.path().join("transcode"),
-            cache: root.path().join("cache"),
-            subs: root.path().join("subs"),
-            runtime_cache: root.path().join("runtime"),
-            renditions: root.path().join("renditions"),
-        };
-        let mut state = crate::test_state::new(
-            "test".into(),
-            Arc::new(store),
-            dirs,
-            "test-node".into(),
-            Default::default(),
-            Default::default(),
-            Arc::new(crate::logbuf::LogBuffer::new(64)),
-        );
-        state.sharing = Arc::new(crate::sharing::SharingManager::new(
-            Arc::clone(&state.sharing.key),
-            root.path().join("sharing-tls"),
-            Default::default(),
-        ));
-        assert!(directory(&state)
-            .expect("owned journal directory")
-            .starts_with(root.path()));
-        let connection = rusqlite::Connection::open(&database).expect("owned database fault");
-        connection
-            .execute_batch("DROP TABLE sharing_invitations;")
-            .expect("inject cancellation storage failure");
-        let invitation = Uuid::new_v4();
-        assert!(jobs(&state)
-            .expect("no job saved before failed issuance")
-            .is_empty());
-        observe_failed_issue_cleanup(&state, invitation).await;
-        assert_eq!(
-            *state
-                .sharing
-                .network_invite_error
-                .lock()
-                .expect("failure observation"),
-            Some("sharing_authority_unavailable")
-        );
-        let job = Job {
-            invitation,
-            created_at_ms: 1,
-            completed: false,
-            cleanup: false,
-            authorization: "synthetic sealed credential".into(),
-            attempting: None,
-            shares: Vec::new(),
-        };
-        save(&state, &job).expect("owned cleanup journal");
-        observe_failed_issue_cleanup(&state, invitation).await;
-        let recovered: Job = serde_json::from_value(
-            sharing_host::read_json(&job_path(&state, invitation).expect("job path"))
-                .expect("retained journal"),
-        )
-        .expect("retained job");
-        assert!(
-            recovered.cleanup,
-            "cleanup is attempted despite the first cancellation failure"
-        );
-        assert_eq!(recovered.authorization, job.authorization);
-        assert_eq!(
-            *state
-                .sharing
-                .network_invite_error
-                .lock()
-                .expect("retained failure"),
-            Some("sharing_authority_unavailable")
-        );
-    }
+pub(crate) mod record_tests;
 
-    #[test]
-    fn abandoned_completed_network_job_keeps_durable_cleanup_intent() {
-        let root = tempfile::tempdir().expect("network journal directory");
-        let id = Uuid::new_v4();
-        let path = root.path().join(format!("{id}.json"));
-        let job = Job {
-            invitation: id,
-            created_at_ms: 1,
-            completed: true,
-            cleanup: false,
-            authorization: "synthetic sealed credential".into(),
-            attempting: None,
-            shares: vec![Share {
-                device: "123".into(),
-                id: "456".into(),
-            }],
-        };
-        sharing_host::write_json(&path, &job).expect("completed job persisted before delivery");
-        abandon_file(&path).expect("lost recipient recorded before authority cancellation");
-        let recovered: Job =
-            serde_json::from_value(sharing_host::read_json(&path).expect("durable journal"))
-                .expect("decode job");
-        assert!(recovered.completed);
-        assert!(
-            recovered.cleanup,
-            "a still-open Cinema invitation cannot hide abandonment after restart"
-        );
-        assert_eq!(recovered.shares[0].id, "456");
-        assert_eq!(recovered.authorization, job.authorization);
-    }
-}
+pub(crate) mod accept;

@@ -93,8 +93,10 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     // Reader turns check their two tables and two triggers: one more.
     // Device sign-ins check their shape and marker: two more.
     // The nearby table of device sign-ins checks its committed shape: one more.
-    // The queue upkeep command checks its committed statements.
-    ("hiqlite.rs", 134),
+    // `settings_with_prefix` lists the sharing key holder's share records,
+    // which its caller changes and removes: one more.
+    // The queue upkeep command checks its committed statements: one more.
+    ("hiqlite.rs", 135),
     // Dispatch installation and lost-ack reconciliation share one catalog probe.
     ("hiqlite/dispatch_turns.rs", 1),
     // Two rating-cache reads and three person-owned list membership/page reads.

@@ -203,14 +203,19 @@ jobs:
           # spare, and its pruner counts and removes the directory.
           [[ "$CACHE_GB" =~ ^[1-9][0-9]*$ ]]
           socket="$RUNNER_TEMP/plurx-sccache.sock"
+          # The server would otherwise exit after ten idle minutes, which a
+          # test run after the build easily exceeds, and its hit counts for
+          # the job would go with it.
           env -u GITHUB_TOKEN -u GITEA_TOKEN -u FORGEJO_TOKEN -u ACTIONS_RUNTIME_TOKEN \
             SCCACHE_DIR="$CACHE_DIR" SCCACHE_CACHE_SIZE="${CACHE_GB}G" SCCACHE_SERVER_UDS="$socket" \
+            SCCACHE_IDLE_TIMEOUT=0 \
             "$dir/sccache" --start-server
           {
             echo "SCCACHE_DIR=$CACHE_DIR"
             echo "SCCACHE_SERVER_UDS=$socket"
             echo "SCCACHE_CACHE_SIZE=${CACHE_GB}G"
             echo "SCCACHE_IGNORE_SERVER_IO_ERROR=1"
+            echo "SCCACHE_IDLE_TIMEOUT=0"
             echo "RUSTC_WRAPPER=$dir/sccache"
           } >> "$GITHUB_ENV"
           echo "tool=$dir/sccache" >> "$GITHUB_OUTPUT"
@@ -329,17 +334,6 @@ jobs:
         run: |
           env -u CARGO_TARGET_DIR -u GITHUB_TOKEN -u GITEA_TOKEN -u FORGEJO_TOKEN -u ACTIONS_RUNTIME_TOKEN \
             python3 -m validation.rust_units shard --archive target/rust-units/archive.tar.zst --index 1 --threads 2
-      # One text file per core of a test program a signal killed (docs/ci/TEST-CRASH-EVIDENCE.md).
-      - name: Keep the native backtraces of crashed test programs
-        if: always()
-        continue-on-error: true  # evidence: a failed upload must not cost the receipt
-        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
-        with:
-          name: crash-evidence-compile-${{ github.run_id }}
-          path: target/crash-evidence/
-          if-no-files-found: ignore
-          overwrite: true
-          retention-days: 30
       - name: Write the development check's crate receipts
         id: units
         if: ${{ inputs.units != '' && steps.units-run.outcome == 'success' }}

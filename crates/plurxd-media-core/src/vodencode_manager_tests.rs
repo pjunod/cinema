@@ -2573,6 +2573,7 @@ async fn check_encoded_companion(codec: &str, rate: u32, entry: &str, sibling: b
                 max_residual_decibel_tenths: -180,
                 windows: 12,
                 voiced: 12,
+                misses: None,
             }],
         );
         rusqlite::Connection::open(&db).expect("open fixture")

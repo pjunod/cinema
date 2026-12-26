@@ -3305,7 +3305,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-http/src/http/desktop_control/tests.rs" = 3
 "crates/plurxd-http/src/http/developer.rs" = 6
 # The owner-slot regression test runs the real manager reap_loop as a test task and aborts and joins it.
-"crates/plurxd-http/src/http/direct_start_failure_tests.rs" = 1
+# The slow-trial regression test runs the trial's cleanup as a second test task and joins it.
+"crates/plurxd-http/src/http/direct_start_failure_tests.rs" = 2
 "crates/plurxd-http/src/http/dvr.rs" = 1
 "crates/plurxd-http/src/http/extract.rs" = 3
 "crates/plurxd-http/src/http/fix_match.rs" = 1
@@ -3398,6 +3399,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-http/src/sharing.rs" = 6
 "crates/plurxd-http/src/sharing_host.rs" = 1
 "crates/plurxd-http/src/sharing_network.rs" = 1
+"crates/plurxd-http/src/sharing_network/record_tests.rs" = 1
 "crates/plurxd-http/src/startup_tests.rs" = 24
 "crates/plurxd-http/src/subtitle_downloads.rs" = 1
 "crates/plurxd-http/src/subtitles/cluster_consumer_tests.rs" = 2
@@ -5435,7 +5437,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/developer.rs" = 5
 # direct_start_failure_tests.rs 7 -> 10: the owner-slot regression test bounds each release wait by
 # a 5 s timeout and polls at 5 ms, and lets the spawned reaper start (test-only, no production timer).
-"crates/plurxd-http/src/http/direct_start_failure_tests.rs" = 11
+# 11 -> 14: the capacity-sample regression tests bound and poll one settle, and one trial cleanup takes 1.5 s.
+"crates/plurxd-http/src/http/direct_start_failure_tests.rs" = 14
 # Bound the accepted-platform scheduling hint by the preparation store budget.
 "crates/plurxd-http/src/http/extract.rs" = 2
 "crates/plurxd-http/src/http/file_grants.rs" = 1
@@ -5562,7 +5565,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/sharing_connection_custody/daemon_tests.rs" = 1
 "crates/plurxd-http/src/sharing_diagnosis.rs" = 1
 "crates/plurxd-http/src/sharing_host.rs" = 4
-"crates/plurxd-http/src/sharing_network.rs" = 2
+"crates/plurxd-http/src/sharing_network.rs" = 5
+"crates/plurxd-http/src/sharing_network/record_tests.rs" = 2
 "crates/plurxd-http/src/sharing_node.rs" = 1
 "crates/plurxd-http/src/startup_tests.rs" = 32
 "crates/plurxd-http/src/state.rs" = 1
@@ -7528,6 +7532,8 @@ pattern = "(?<![:.\\w])(?:sleep|sleep_until|interval|interval_at|timeout|timeout
 # D2 start contract: the shared-start observer and its two local `timeout()`
 # factory calls are gone; the claim join loop answers `create_still_starting`.
 [module_structures.occurrences]
+"crates/plurxd-http/src/sharing_handoff.rs" = 1
+"crates/plurxd-http/src/sharing_network/accept.rs" = 4
 "crates/plurxd-media-core/src/vod/ready_file.rs" = 10
 "crates/plurxd-playback/src/playback_control.rs" = 1
 
@@ -7565,6 +7571,7 @@ pattern = "use\\s+tokio::time"
 "crates/plurxd-http/src/http/hls/tests/authority_recovery.rs" = 1
 "crates/plurxd-http/src/http/shared_receiver_playback.rs" = 1
 "crates/plurxd-http/src/http/transcode_copies.rs" = 1
+"crates/plurxd-http/src/sharing_network/accept.rs" = 1
 "crates/plurxd-media-core/src/availability.rs" = 1
 "crates/plurxd-media-core/src/copy_analysis/packet_scan.rs" = 1
 "crates/plurxd-media-core/src/copyrange/meter.rs" = 1
@@ -7581,6 +7588,7 @@ pattern = "use\\s+tokio::time"
 
 [[module_structures]]
 id = "process-command-construction"
+# Probe exit classification (#3027): scan/probe.rs +1, a test runs a stub ffprobe script once per exit kind through the bounded capture and waits for it.
 # Client ingress origins (2026-12-24): http/cluster.rs +1, the test re-runs its own binary once under a fixture node name and waits for it.
 # No-fork copy root (#2736): deny_process_creation only configures a caller-owned
 # Command (process_group, pre_exec seccomp install); its tests spawn /bin/sh and
@@ -8130,7 +8138,7 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 "crates/plurx-core/src/process/reaped.rs" = 3
 "crates/plurx-core/src/process/rlimit.rs" = 2
 "crates/plurx-core/src/process/source_lifetime/policy.rs" = 2
-"crates/plurx-core/src/scan/probe.rs" = 4
+"crates/plurx-core/src/scan/probe.rs" = 5
 # §5.11 record-less Dolby Vision promotion: one bounded ffprobe packet sample
 # (scan/probe/dv_sample.rs read_sample), run through the existing probe output
 # helper with a 30 s timeout and 1 MiB cap, and reaped before the scan continues.
@@ -8521,8 +8529,12 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-http/src/sharing.rs" = 15
 "crates/plurxd-http/src/sharing_client.rs" = 1
 "crates/plurxd-http/src/sharing_diagnosis.rs" = 1
+"crates/plurxd-http/src/sharing_handoff.rs" = 1
 "crates/plurxd-http/src/sharing_host.rs" = 9
-"crates/plurxd-http/src/sharing_network.rs" = 2
+"crates/plurxd-http/src/sharing_network.rs" = 3
+"crates/plurxd-http/src/sharing_network/accept.rs" = 1
+"crates/plurxd-http/src/sharing_network/accept/tests.rs" = 1
+"crates/plurxd-http/src/sharing_network/record_tests.rs" = 1
 "crates/plurxd-http/src/startup_tests.rs" = 8
 "crates/plurxd-http/src/subtitle_translation/installer.rs" = 2
 "crates/plurxd-http/src/telemetry/tests.rs" = 2

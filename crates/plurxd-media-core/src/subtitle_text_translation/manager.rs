@@ -638,19 +638,11 @@ pub async fn worker_pass(
                     .await;
             }
             Err(error) => {
-                let reason = safe_reason(&error.to_string());
-                let settlement =
-                    if cancel.is_cancelled() || reason == "waiting_for_playback_capacity" {
-                        JobSettlement::Yield {
-                            error_code: Some(reason.into()),
-                            checkpoint: None,
-                            not_before_ms: crate::clock::clock_ms() + 1000,
-                        }
-                    } else {
-                        JobSettlement::Fail {
-                            error_code: reason.into(),
-                        }
-                    };
+                let settlement = unfinished_settlement(
+                    safe_reason(&error.to_string()),
+                    cancel.is_cancelled(),
+                    crate::clock::clock_ms(),
+                );
                 let _ = fence.settle(settlement).await;
             }
         }
@@ -659,6 +651,31 @@ pub async fn worker_pass(
     }
     Ok(false)
 }
+/// How an attempt that ended with `reason` settles. An interrupted attempt,
+/// or one waiting for playback capacity, goes back to the queue. A model
+/// operation names the worker boot it was made for, so after a restart the
+/// operation of the boot that ended is stopped, not failed (`worker_changed`):
+/// nothing went wrong with the model, and the restarted worker's
+/// self-install pass, or an administrator's Install or Verify, makes the
+/// operation again for the new boot. Anything else is a failure.
+fn unfinished_settlement(reason: &'static str, interrupted: bool, now_ms: i64) -> JobSettlement {
+    if interrupted || reason == "waiting_for_playback_capacity" {
+        JobSettlement::Yield {
+            error_code: Some(reason.into()),
+            checkpoint: None,
+            not_before_ms: now_ms + 1000,
+        }
+    } else if reason == "worker_changed" {
+        JobSettlement::Stop {
+            error_code: reason.into(),
+        }
+    } else {
+        JobSettlement::Fail {
+            error_code: reason.into(),
+        }
+    }
+}
+
 pub(crate) fn safe_reason(message: &str) -> &'static str {
     for reason in [
         "waiting_for_playback_capacity",
@@ -695,6 +712,36 @@ pub(crate) fn safe_reason(message: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A model operation left over from a worker boot that ended is stopped
+    /// (the job ends cancelled, as a probe of a changed source does), never
+    /// failed: every restart leaves one, and the new boot makes its own. A
+    /// real model failure still fails, and an interruption still yields.
+    #[test]
+    fn an_operation_of_an_ended_worker_boot_is_stopped_not_failed() {
+        let ended = unfinished_settlement(safe_reason("worker_changed"), false, 1_000);
+        assert!(
+            matches!(&ended, JobSettlement::Stop { error_code } if error_code == "worker_changed"),
+            "{ended:?}"
+        );
+        let failed = unfinished_settlement(safe_reason("model_changed"), false, 1_000);
+        assert!(
+            matches!(&failed, JobSettlement::Fail { error_code } if error_code == "model_changed"),
+            "{failed:?}"
+        );
+        for (reason, interrupted) in [
+            ("worker_changed", true),
+            ("worker_interrupted", true),
+            ("waiting_for_playback_capacity", false),
+        ] {
+            let yielded = unfinished_settlement(reason, interrupted, 1_000);
+            assert!(
+                matches!(&yielded, JobSettlement::Yield { error_code: Some(code), not_before_ms: 2_000, .. }
+                    if code == reason),
+                "{reason}: {yielded:?}"
+            );
+        }
+    }
 
     /// A speech attempt on a GPU engine counts against the node's hardware
     /// sessions; with none free it is refused at once, not queued.

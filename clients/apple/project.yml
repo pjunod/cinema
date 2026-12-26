@@ -205,6 +205,10 @@ targets:
         # Same reasoning as the app — docs/PUBLISHING.md §4.
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
+        # Xcode adds this to the app but not to an extension, and App Store
+        # Connect refuses the upload of a 64-bit bundle without it.
+        UIRequiredDeviceCapabilities:
+          - arm64
         NSExtension:
           NSExtensionPointIdentifier: com.apple.tv-top-shelf
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).ContentProvider

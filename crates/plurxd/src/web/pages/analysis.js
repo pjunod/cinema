@@ -14,7 +14,7 @@ function analysisErrorInfo(code){
     source_attestation_timeout:["Source verification timed out","Verification reads a fixed 64 MiB sample of the source, so ten minutes without finishing means the mount stopped answering rather than that the file is large.","Check that the library mount is online and responding, then retry. This spends an attempt, so a mount that stays unreachable will exhaust the retry budget.","bad"],
     source_record_failed:["Source identity could not be saved","The source was verified, but its identity could not be committed to the store.","Check database or cluster health, then retry.","bad"],
     source_superseded:["Source changed after this request","The catalog now points at a newer version of the file.","Queue a fresh analysis for the current file.","warn"],
-    source_changed:["Source changed during analysis","The file changed while the index was being built, so the result was discarded.","Wait for the file copy or replacement to finish, then retry.","warn"],
+    source_changed:["Source file changed","The file was replaced or modified while this work was running, so its result was discarded instead of being saved against a file it no longer matches.","Wait for the file copy or replacement to finish, then retry.","warn"],
     source_deleted:["Source was removed","The catalog file was deleted while analysis was pending.","No action is needed unless the deletion was unexpected.","warn"],
     pipeline_superseded:["Analysis pipeline changed","The server’s index pipeline changed while this job was running.","No action is needed: the current pipeline queues its own analysis of the file, and running this one again would end the same way.","warn"],
     invalid_cache_identity:["Invalid cache identity","The server could not derive a safe content-addressed key for this source.","Inspect server logs; retry after correcting the source metadata.","bad"],
@@ -48,7 +48,9 @@ function analysisErrorInfo(code){
     copy_publication_retry:["Copy index publication failed","Sealing or publishing the copy index from its observations did not complete.","Retries automatically; repeated failures need server-log inspection.","bad"],
     copy_observation_refused:["Copy observations refused","The observed copy fragments can never seal this source as they are.","No retry will help with these observations; a fresh copy of the title records new ones.","bad"],
   };
-  const parts=known[code]||[String(code||"Analysis failed").replace(/_/g," "),"The analysis pipeline reported an unrecognized error code.","Copy the diagnostics and inspect the server logs before retrying.","bad"];
+  // Ends of jobs that are not analysis failures; kept out of `known`, which mirrors the server's analysis failure codes.
+  const other={worker_changed:["The server restarted","This model operation was made for a worker run that ended when the server restarted, so it was stopped, not failed.","The restarted worker installs the models it needs by itself. Run an Install or Verify you asked for again.","warn"]};
+  const parts=known[code]||other[code]||[String(code||"Analysis failed").replace(/_/g," "),"The analysis pipeline reported an unrecognized error code.","Copy the diagnostics and inspect the server logs before retrying.","bad"];
   return {title:parts[0],detail:parts[1],next:parts[2],tone:parts[3]};
 }
 // The queue's own verdict, in one sentence, before any of the counts.
