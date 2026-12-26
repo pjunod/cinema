@@ -1,9 +1,0 @@
-# A TV connected directly and the same TV behind an AV receiver share this
-# computer's connector and sink names, so those alone cannot scope choices.
-[[fixes]]
-id = "linux-player.title-choices-output-chain"
-commits = ["323f125b0bad2aff6aee319e3a83eba2c7006dc8"]
-source = "clients/linux-player/plurx_player/output_chain.py"
-source_anchor = "def output_chain(displays, drm=DRM):"
-test = "clients/linux-player/tests/test_cinema_controls.py"
-test_anchor = "def test_title_receiver_on_the_same_port_and_sink_has_its_own_choices(self):"

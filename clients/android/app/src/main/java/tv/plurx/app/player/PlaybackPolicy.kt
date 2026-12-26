@@ -188,7 +188,7 @@ internal fun isCompatibilityPlaybackError(errorCode: Int): Boolean = errorCode i
 /** AudioTrack errors are sink failures, not proof that the media codec is unsupported. */
 internal enum class AudioSinkFailure { InitFailed, WriteFailed, OffloadInitFailed, None }
 
-internal enum class AudioSinkRecovery { ReSnapshotAndRetry, TranscodeRescue, FailDisconnected, Fail }
+internal enum class AudioSinkRecovery { ReSnapshotAndRetry, UntunneledRetry, TranscodeRescue, FailDisconnected, Fail }
 
 internal fun audioSinkFailure(errorCode: Int): AudioSinkFailure = when (errorCode) {
     5001 -> AudioSinkFailure.InitFailed
@@ -197,17 +197,33 @@ internal fun audioSinkFailure(errorCode: Int): AudioSinkFailure = when (errorCod
     else -> AudioSinkFailure.None
 }
 
-/** One route refresh and the existing one-shot transcode rescue are the whole budget. */
+/**
+ * One route refresh, one untunnelled retry and the existing one-shot transcode
+ * rescue are the whole budget.
+ *
+ * [untunneledRetryAvailable] is [TunnelingRecovery.blamesSinkFailure]: the
+ * track failed to open or write while its selection ran tunnelled and
+ * tunnelling has not been shown to work for that kind of sound, or the open
+ * began tunnelled before a known refusal was applied. The same media
+ * untunnelled comes before a transcode,
+ * which would replace sound the device can play. The retry turns tunnelling
+ * off, so the failure that follows it takes the rest of the ladder; it can
+ * come again only after a track of the other kind has turned tunnelling back
+ * on.
+ */
 internal fun audioSinkAction(
     failure: AudioSinkFailure,
     outputDevicePresent: Boolean,
     routeChangedSinceSnapshot: Boolean,
     sinkRetryUsed: Boolean,
     transcodeRescueAlreadyUsed: Boolean,
+    untunneledRetryAvailable: Boolean = false,
 ): AudioSinkRecovery = when {
     failure == AudioSinkFailure.None -> AudioSinkRecovery.Fail
     !outputDevicePresent -> AudioSinkRecovery.FailDisconnected
     routeChangedSinceSnapshot && !sinkRetryUsed -> AudioSinkRecovery.ReSnapshotAndRetry
+    untunneledRetryAvailable && failure in setOf(AudioSinkFailure.InitFailed, AudioSinkFailure.WriteFailed) ->
+        AudioSinkRecovery.UntunneledRetry
     failure in setOf(AudioSinkFailure.InitFailed, AudioSinkFailure.OffloadInitFailed) &&
         !transcodeRescueAlreadyUsed -> AudioSinkRecovery.TranscodeRescue
     else -> AudioSinkRecovery.Fail

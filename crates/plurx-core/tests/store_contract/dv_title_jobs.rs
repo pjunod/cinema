@@ -46,7 +46,7 @@ fn stats() -> DvTitleStats {
         el_kind: TitleConstant::Unknown,
     }
 }
-async fn reprobe(store: &Arc<dyn Store>, file: &MediaFile) {
+pub(super) async fn reprobe(store: &Arc<dyn Store>, file: &MediaFile) {
     store
         .upsert_file(
             file.item_id,
@@ -2417,10 +2417,10 @@ async fn stale_sweep_reopen_waits_for_its_node_without_lapsing() {
             Some("title-node"),
             "{backend}"
         );
-        assert_eq!(
-            open.fel_head_recipe.as_deref(),
-            Some(recipe.identity.as_str())
-        );
+        // It may be claimed days later, over a deploy that changed the
+        // recipe, so it names no recipe: its node measures the one it runs
+        // then. (File 5420's named one ended with no verdict on 2026-12-20.)
+        assert_eq!(open.fel_head_recipe, None, "{backend}");
         let id = open.active_job_id.clone().expect("queued sweep job");
 
         // Maintenance, not a viewer: a pause holds it, and only its target
@@ -2459,6 +2459,11 @@ async fn stale_sweep_reopen_waits_for_its_node_without_lapsing() {
         );
         let joined = open_job(later).await.expect("joined title");
         assert_eq!(joined.fel_head_target.as_deref(), Some("viewer-node"));
+        assert_eq!(
+            joined.fel_head_recipe.as_deref(),
+            Some(recipe.identity.as_str()),
+            "{backend}: a viewer's head keeps its exact recipe"
+        );
         assert_eq!(joined.active_job_id.as_deref(), Some(id.as_str()));
         assert!(
             !try_claim(id.clone(), "title-node", later).await,
@@ -2767,6 +2772,67 @@ async fn a_queued_sweep_reopen_stays_listed_for_its_node_while_it_may_claim_it()
                 .expect("job")
                 .state,
             JobState::Cancelled,
+            "{backend}"
+        );
+        // Ending it loses nothing: the title is still stale, so the node's
+        // next pass that can measure lists it again.
+        let again = hours + 60_004;
+        assert_eq!(
+            listed("title-node", again).await,
+            vec![file.id],
+            "{backend}: a retired reopen lost its title"
+        );
+
+        // An M7 reopen takes the title's one job. No reopen can be queued
+        // beside it, so it is offered itself to every node still to measure.
+        assert_eq!(
+            store
+                .reopen_stale_dv_m7_titles(
+                    &"d".repeat(64),
+                    plurx_core::transcode::dv_refit::FIT_VERSION,
+                    16,
+                    again,
+                )
+                .await
+                .expect("M7 reopen"),
+            vec![file.id],
+            "{backend}"
+        );
+        assert!(
+            !store
+                .request_dv_fel_head(request(
+                    "title-node",
+                    again,
+                    FelHeadPurpose::Requalification
+                ))
+                .await
+                .expect("refused beside the M7 job"),
+            "{backend}"
+        );
+        for node in ["title-node", "other-node"] {
+            assert_eq!(listed(node, again).await, vec![file.id], "{backend}");
+        }
+        let open = store
+            .dv_title_demand_for_file(&scanner, 1, file.id, again)
+            .await
+            .expect("read the title")
+            .expect("M7 reopen");
+        assert_eq!(open.fel_head_target, None, "{backend}");
+        assert!(open.aggregate_current, "{backend}: no whole-title read");
+        let m7_job = open.queued_job_id.expect("queued M7 job");
+        store
+            .put_setting("jobs.paused.all", "true")
+            .await
+            .expect("pause background work");
+        assert!(listed("title-node", again).await.is_empty(), "{backend}");
+        store
+            .put_setting("jobs.paused.all", "false")
+            .await
+            .expect("resume background work");
+        // Once a node runs it, nobody else is offered it.
+        claim(&store, &m7_job, again).await;
+        assert!(
+            listed("other-node", again + 1).await.is_empty(),
             "{backend}"
         );
     })
@@ -4101,7 +4167,13 @@ async fn m7_candidate_slots_survive_reprobe_duplicate_catalogue_ids_and_owner_ch
         let owner_a = authority(&demand, job.token.unwrap(), &scanner, 1001);
         let fit_method = plurx_core::transcode::dv_refit::FIT_VERSION;
         assert!(store
-            .dv_refit_demands(&scanner, fit_method, true, 0, 16)
+            .dv_refit_demands(
+                &scanner,
+                fit_method,
+                true,
+                plurx_core::store::dv_refit_jobs::RefitWalk::Files { after_file_id: 0 },
+                16
+            )
             .await
             .unwrap()
             .is_empty());
@@ -4118,7 +4190,13 @@ async fn m7_candidate_slots_survive_reprobe_duplicate_catalogue_ids_and_owner_ch
             .await
             .unwrap());
         assert!(store
-            .dv_refit_demands(&scanner, fit_method, true, 0, 16)
+            .dv_refit_demands(
+                &scanner,
+                fit_method,
+                true,
+                plurx_core::store::dv_refit_jobs::RefitWalk::Files { after_file_id: 0 },
+                16
+            )
             .await
             .unwrap()
             .iter()

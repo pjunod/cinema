@@ -1165,6 +1165,8 @@ fn write_real_video(path: &std::path::Path, seconds: u32) {
         "ultrafast",
         "-g",
         "15",
+        "-bf",
+        "2",
         "-y",
     ])
     .arg(path)
@@ -1376,6 +1378,34 @@ async fn rolling_real_copy_complete_retention_attaches_new_owner_and_verified_bo
     assert!(std::str::from_utf8(&playlist)
         .expect("playlist")
         .contains("#EXT-X-ENDLIST"));
+    // The replay names the lead and the caption clock its producer had.
+    let live = manager
+        .playlist(&initial.session_id)
+        .await
+        .expect("live playlist");
+    let leads = |playlist: &[u8]| {
+        String::from_utf8_lossy(playlist)
+            .lines()
+            .filter(|line| line.starts_with(plurx_core::fmp4::PICTURE_LEAD_TAG))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(leads(&live).len(), 1, "one lead: {live:?}");
+    assert_eq!(leads(&live), leads(&playlist));
+    let film_zero = |session: &Session| {
+        session
+            .frozen_presentation
+            .as_ref()
+            .expect("frozen presentation")
+            .context
+            .film_zero_seconds
+    };
+    let source_file = &first.frozen_presentation.as_ref().expect("frozen").file;
+    assert_eq!(
+        Some(film_zero(&first)),
+        plurx_core::transcode::rolling_copy_film_zero_seconds(source_file, 0.0)
+    );
+    assert_eq!(film_zero(&first), film_zero(&second));
     let manifest = artifact.manifest().expect("verified inventory");
     let media_name = manifest
         .objects
@@ -1936,8 +1966,6 @@ async fn rolling_busy_optional_capture_never_waits_on_ordinary_publication() {
 
 /// A real 12 s copy session with retention on. `readrate` 1 spaces
 /// segment capture and reaches EOF within the 30 s publication budget.
-/// Unpaced publication can legally refuse optional retention when a
-/// prior capture still owns its gate.
 async fn d3_copy_session(
     readrate: &str,
     retention: bool,
@@ -2077,6 +2105,7 @@ async fn browser_hdr10_split_recoverable_local_start_failures_offer_vod() {
                 "browser-start",
                 true,
                 None,
+                None,
                 Some(false),
                 false,
                 false,
@@ -2170,6 +2199,7 @@ async fn d3_start(
             None,
             playback_id,
             false,
+            None,
             None,
             (!retention).then_some(false),
             false,
@@ -2382,6 +2412,102 @@ async fn capture_racing_abandon_leaves_no_link() {
         "and the collector then frees the directory"
     );
     drop(collection);
+    manager.stop_session(&info.session_id, "test_done").await;
+}
+
+/// Segments committed while an earlier link is still in flight wait for it:
+/// retention is kept, publication does not wait, and the completed output
+/// holds every one of them.
+#[tokio::test]
+async fn captures_behind_a_slow_link_are_queued_and_published() {
+    let (manager, session, info, file_id, _media, work) = d3_copy_session("1", true).await;
+    // The session's own collection must not publish under the same binding.
+    session
+        .rolling_collection
+        .as_ref()
+        .expect("session collection")
+        .abandon();
+    let production = session.rolling_provenance.as_ref().expect("production");
+    let collection = manager
+        .vod
+        .begin_rolling_collection(
+            Arc::clone(production),
+            1 << 30,
+            1 << 20,
+            Instant::now() + Duration::from_secs(60),
+            Arc::clone(manager.scratch_ledger.headroom()),
+            work.path(),
+            file_id,
+            "queued-links",
+        )
+        .await
+        .expect("collection");
+    let duration = plurx_core::output_measurement::WireDuration::parse("4.000000");
+    let mut members = Vec::new();
+    for index in 0..4_u8 {
+        std::fs::write(
+            work.path().join(format!("queued-{index}.m4s")),
+            [index; 64],
+        )
+        .expect("object");
+        members.push((
+            format!("seg0000{index}.m4s"),
+            crate::rolling_output::CommittedObject {
+                bytes: 64,
+                digest: [index; 32],
+            },
+            duration,
+        ));
+    }
+    let capture = |index: usize| {
+        let (name, object, _) = &members[index];
+        collection.capture(
+            work.path().join(format!("queued-{index}.m4s")),
+            name,
+            object.clone(),
+        );
+    };
+    let (reached, resume) = collection.pause_next_link_for_test();
+    capture(0);
+    tokio::task::spawn_blocking(move || reached.recv())
+        .await
+        .expect("join")
+        .expect("the first capture reached its link");
+    // The first link is parked: these return without waiting for it.
+    capture(1);
+    capture(2);
+    assert!(
+        !collection.abandoned(),
+        "a busy link must not cost the title its retained output"
+    );
+    resume.send(()).expect("resume the first link");
+    let held = collection.hold_optional_capture_for_test().await;
+
+    let rates = plurx_core::output_measurement::CompleteOutputRates {
+        identity: [1; 32],
+        wire_bytes: 256,
+        duration_micros: 16_000_000,
+        average_bps: 128,
+        rfc_peak_bps: 128,
+        segment_burst_bps: 128,
+    };
+    let attempt = session.control.current_producer_attempt();
+    let inventory = (rates, members.clone(), uuid::Uuid::new_v4(), 4);
+    // Completion is first in line for the gate, ahead of the last capture's
+    // worker, so it has to link that segment itself.
+    let mut finish = std::pin::pin!(collection.finish(inventory, b"#EXTM3U\n", attempt));
+    tokio::select! {
+        biased;
+        _ = &mut finish => panic!("completion waits for the gate"),
+        () = std::future::ready(()) => {}
+    }
+    capture(3);
+    drop(held);
+    let artifact = finish.await;
+    let artifact = artifact.expect("the queued output is published");
+    for index in 0..4 {
+        assert!(artifact.directory.join(format!("seg0000{index}.m4s")).exists());
+    }
     manager.stop_session(&info.session_id, "test_done").await;
 }
 
@@ -4218,6 +4344,7 @@ fn hls_master_advertises_the_output_frame_size_or_omits_it() {
         file_id: 91,
         start_seconds: 0.0,
         media_origin_seconds: 0.0,
+        film_zero_seconds: 0,
         codecs: "avc1.640028,mp4a.40.2".into(),
         supplemental_codecs: None,
         frame_rate: None,
@@ -5257,4 +5384,93 @@ async fn terminal_producer_failure_is_not_taken_without_authority_or_during_drai
         manager.rolling_terminal_failures().is_empty(),
         "and takes no new one"
     );
+}
+
+/// FFmpeg's own HLS muxer writes the retry's playlist and names no lead, so the
+/// session reads it from the first segment, once, and only for its own output.
+#[tokio::test]
+async fn a_retry_playlist_names_the_lead_its_first_segment_shows() {
+    use plurx_core::fmp4::{FragmentReader, Unit};
+    let mut reader = FragmentReader::new();
+    reader.push(&plurx_core::testfixtures::pipe("h264"));
+    let Some(Unit::Init(init)) = reader.next_unit().expect("init") else {
+        panic!("no init");
+    };
+    let Some(Unit::Fragment(fragment)) = reader.next_unit().expect("fragment") else {
+        panic!("no fragment");
+    };
+    let earliest = fragment
+        .tracks
+        .iter()
+        .map(|track| {
+            let scale = init
+                .tracks
+                .iter()
+                .find(|known| known.id == track.track_id)
+                .expect("known track")
+                .timescale;
+            track.base_decode_time as f64 / f64::from(scale)
+        })
+        .fold(f64::INFINITY, f64::min);
+    let expected = ((10.0 - earliest) * 1_000.0).round() as i64;
+    let playlist = b"#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:2.0,\nseg00000.m4s\n";
+    let session = |film_zero_seconds| {
+        let dir = crate::test_tempdir().expect("session dir");
+        let mut session = test_session(dir.path().to_path_buf());
+        session.frozen_presentation = Some(FrozenHlsPresentation::new(
+            execution_file_for_retry(),
+            HlsContext {
+                codec_facts: None,
+                bandwidth: None,
+                file_id: 91,
+                start_seconds: 0.0,
+                media_origin_seconds: 0.0,
+                film_zero_seconds,
+                codecs: "avc1.640028,mp4a.40.2".into(),
+                supplemental_codecs: None,
+                frame_rate: None,
+            },
+            &SessionKind::Copy {
+                aac: false,
+                preserve_dolby_vision: false,
+                convert_dolby_vision: false,
+                dual_layer_as_copied: false,
+            },
+        ));
+        (dir, session)
+    };
+    let (dir, retry) = session(10);
+    // Not written yet: no lead, and the answer is not remembered.
+    assert_eq!(retry.served_picture_lead_ms(playlist).await, 0);
+    std::fs::write(dir.path().join("init.mp4"), &init.bytes).expect("init");
+    std::fs::write(dir.path().join("seg00000.m4s"), &fragment.bytes).expect("segment");
+    // A name that leaves the session's folder is never opened.
+    let outside = b"#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:2.0,\n../seg00000.m4s\n";
+    assert_eq!(retry.served_picture_lead_ms(outside).await, 0);
+    // The segmenter's own line is copied from its header instead.
+    let named = b"#EXTM3U\n#PLURX-PICTURE-LEAD-MS:83\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:2.0,\nseg00000.m4s\n";
+    assert_eq!(retry.served_picture_lead_ms(named).await, 0);
+    assert_eq!(retry.served_picture_lead_ms(playlist).await, expected);
+    // And a viewer's playlist carries it.
+    let ended = [&playlist[..], b"#EXT-X-ENDLIST\n"].concat();
+    let ended = String::from_utf8(ended).expect("playlist").replace(
+        "#EXTM3U\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:16\n#EXT-X-PLAYLIST-TYPE:EVENT\n",
+    );
+    std::fs::write(dir.path().join("index.m3u8"), ended).expect("writer playlist");
+    retry
+        .publication_cycle("retry-lead")
+        .await
+        .expect("publication");
+    let clock = retry.publication.lock().await;
+    let served = clock.served.as_ref().expect("a finished film is served");
+    let tag = plurx_core::fmp4::picture_lead_line(u32::try_from(expected).expect("lead"));
+    assert_eq!(String::from_utf8_lossy(&served.raw).matches(&tag).count(), 1);
+    drop(clock);
+    // Remembered after the window has moved past the first segment.
+    std::fs::remove_file(dir.path().join("seg00000.m4s")).expect("prune");
+    assert_eq!(retry.served_picture_lead_ms(playlist).await, expected);
+    // Any other output's clock starts at its own zero.
+    let (_dir, other) = session(0);
+    assert_eq!(other.served_picture_lead_ms(playlist).await, 0);
 }

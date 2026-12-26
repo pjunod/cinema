@@ -45,7 +45,8 @@ or native FEL split drops the muxed claim (#2267 narrows this); a non-zero
 ### 2.2 The fallback is a fixed ladder
 
 After a refused copy `resolve_audio` encodes E-AC-3 (≤6 ch, 640k), else AC-3,
-else AAC. Encodes never exceed 6 channels and never stay lossless. No other
+else AAC. Encodes never exceed 6 channels and never stay lossless (before
+#2639; tvOS now gets FLAC beds). No other
 source track is considered, and no core is extracted (`truehd_core` and
 `dca_core` appear nowhere in the tree). A client that sends no sink claim
 keeps the legacy contract (`resolve_audio`, `audio.rs`): compatible copy and
@@ -117,6 +118,10 @@ and the split TrueHD predicate) now read it, with exactly their previous
 answers. `carrier::refusal_reason` names the excluding packager.
 The resolver includes it in `AudioDelivery.reason` when the current sink
 could reproduce the source but this route cannot carry it. The sample-entry writers are not yet unified.
+
+*Built:* direct play's own sample entry is now checked too; an `ac-3`
+entry over E-AC-3 samples is delivered by copy
+([carrier matrix](AUDIO-CARRIER-QUALIFICATION.md#direct-play-and-the-sources-own-sample-entry)).
 
 **Carrier qualification [F-2].** A carrier-table cell is advertised only
 after it is qualified on a versioned player build, separately for muxed and
@@ -267,6 +272,10 @@ renderer*. Ranking, first admitted wins:
    verified-equivalent JOC companion track, or a prepared JOC derivative
    (3.4). Objects outrank channel count, so TrueHD Atmos on a JOC-capable
    route takes an equivalent JOC track before FLAC 7.1.
+   2b. **Object render (built, protocol 30).** Below every object-preserving
+   form and above the lossless bed: a server render of TrueHD Atmos to 7.1.4
+   PCM for a player with a device receipt; see
+   [Atmos without TrueHD §4](AUDIO-ATMOS-WITHOUT-TRUEHD.md#4-object-render-to-714-pcm).
 3. Lossless re-encode keeping the layout (FLAC, or PCM where the carrier
    allows), for a client that decodes it at that channel count, with the
    encoder qualified for that target layout. The channel count is the
@@ -354,6 +363,16 @@ on, so a probe republish drops the record.
   - *Equivalent* needs at least 8 windows with signal, every block with
     NCC ≥ 0.85 and a gain-matched residual ≤ −12 dB, and every lag within
     1 ms of the median.
+  - Revision 3 forgives a block that misses those limits when the loudest
+    200 ms of either track in it stays below −35 dBFS. At most one block in
+    50 is forgiven, and the residual of all blocks together must be
+    ≤ −20 dB. An object mix can carry a faint bed differently from its
+    channel mix. A dub, a narration or one ordinary spoken word is louder;
+    a changed whisper below the limit would be missed.
+  - A record with missed blocks keeps their number, their loudest 200 ms and
+    the pooled residual, so the limits can be reviewed without reading the
+    sources again. The −35 dBFS limit rests on one title, whose missed blocks
+    peak at −36.5 dBFS, and on synthetic counterexamples.
   - Too few windows with signal is *inconclusive*, which is terminal for
     the algorithm revision.
   - Anything else is *different*.
@@ -363,11 +382,14 @@ on, so a probe republish drops the record.
 - **Consumption.**
   - Every file read projects the graft into `MediaFile::audio_equivalence`,
     keeping only *equivalent* pairs whose identities still match the
-    probe and whose lag is at most 10 ms.
+    probe and whose lag is at most 45 ms.
+  - A copied sibling may present at most 45 ms later and 15 ms earlier than
+    the selected track, the lip-sync tolerance of ATSC IS-191.
   - A sync offset forces an encode, so the lag is tolerated, not applied.
   - Every `resolve_program_audio` call site therefore passes the same proof
     from the file it already holds, and a decision and its later re-proof
-    cannot disagree.
+    cannot disagree on one build. Nodes on different builds may, when the
+    lag limit differs between them.
   - `same_program_companions` accepts a measured sibling alongside a shared
     stream id; dispositions still exclude.
 - **Production.** A background job, `audio_equivalence_scan`, measures and
@@ -396,10 +418,19 @@ on, so a probe republish drops the record.
   - Every source the pass reads gets a record, so none is selected again
     under the same algorithm: a source with no candidate pair is recorded
     with no pairs, and a title too short for the windows as inconclusive.
+  - Revision 3 only forgives more than revision 2, so of the revision 2
+    records just those with a *different* pair at one steady lag (within
+    1 ms) are measured again: 15 of 295 records on 2026-12-23. The others
+    stay in force, as do the other pairs of a measured file and everything
+    known about it if the source can no longer be read. A node on an older
+    build ignores a revision 3 record, does not replace it, and encodes; so
+    would the whole cluster after a rollback.
   - A source that keeps failing is recorded as unreadable.
-- **Library evidence.** With the same thresholds, standalone algorithm 2
-  measurements matched Wicked and Bring Her Back. The Wild Robot exceeded
-  the lag limit. Published records and listening checks are still pending.
+- **Library evidence.** On 2026-12-23 one library held 98 *equivalent* and 43
+  *different* pairs. The matching siblings were 6 ms earlier to 38.1 ms
+  later, 55 of them by more than 10 ms, the limit until then. The Wild
+  Robot is *different* on two quiet blocks of 164 although its E-AC-3 is the
+  same programme, about 24 ms late; revision 3 answers that. Listening checks are still pending.
   The split rendition and encoded VOD still seal the selected index.
 
 ### 3.3 Object audio and profiles as facts
@@ -471,46 +502,9 @@ on, so a probe republish drops the record.
 
 ### 3.4 Atmos for receivers without TrueHD [F-9]
 
-The only common format for the two measured setups is E-AC-3 JOC. Order of
-preference:
-
-1. A verified-equivalent JOC companion already in the source.
-2. A prepared derivative from a licensed Dolby Encoding Engine ADM/DAMF path,
-   if one is available to the owner.
-3. The experimental chain `truehdd` or `oadec` (TrueHD → DAMF/ADM BWF) into
-   JOCForge (ADM BWF → E-AC-3 JOC; file-based; 5.1 is its validated path;
-   its README records a silent-playback case on the iOS system decoder).
-
-Whichever source is used, it ships only as a **prepared derivative** in the
-existing prepared-soundtrack artifact machinery, keyed to source generation,
-track index, recipe and tool versions, and therefore available on every
-transport through 3.1. Live JOC encoding is out of scope.
-
-**Acceptance receipt, per setup (Hisense U7 internal speakers; Apple TV 4K
-to Sonos Arc):** excerpt and tool versions; an independent parse of the JOC
-extension and `dec3` complexity; HLS `CHANNELS` matching it; sustained
-audible playback and a seek; the device's own indication (U7 input/render
-mode; Sonos app Now Playing "Dolby Atmos", with the Apple TV audio settings
-recorded); and a plain E-AC-3 control under the same settings. Delivered-JOC
-evidence and device-rendering evidence are recorded separately.
-When both encoder chains are available, compare the same source excerpt
-with matched layout, bitrate and playback settings. Retain each chain’s
-packet, signalling, seek and rendering results per setup. If an
-encoder or renderer receipt cannot be obtained, the effort records the
-concrete blocker (AC-7).
-
-**Built (slice 6a, signalling).** The `dec3` extension's complexity index is
-a proved init fact (`DolbyAudioSampleEntryFacts.joc_complexity`; a JOC flag
-without an index is malformed). A copied E-AC-3 JOC soundtrack on split HLS
-is admitted with it, and the split master writes `CHANNELS="{n}/JOC"` (Apple
-HLS Authoring Specification) instead of the bed channel count; before this a
-selected Atmos E-AC-3 track failed the split generation outright. Rolling
-native split still refuses a JOC init at projection (its one rendition is an
-encode). Encoded VOD can publish an independently verified E-AC-3
-companion alongside encoded video. The paired fallback stays AAC.
-#2411 protects the object contract across
-prepared switches. #2419 supplies measured sibling evidence where companion
-copy is supported. A failed measurement leaves the selected program in place.
+Moved to [Atmos without TrueHD](AUDIO-ATMOS-WITHOUT-TRUEHD.md): the JOC
+preference order and receipt (§1–3, unchanged) and the 7.1.4 object render
+(§4, rank 2b).
 
 ### 3.5 Clients and route changes [F-10]
 
@@ -609,6 +603,9 @@ preference on a multi-track title can coexist with a qualified muxed audio
 claim. The catalogue and session creation use the same selected track and
 carrier checks. A positive claim retires the split preference before recipe
 selection. Unqualified audio keeps its normal fallback.
+
+The same holds where the [indexed split](SPLIT-HLS-RENDITION-CONTRACT.md)
+(its section 7) cannot carry the soundtrack.
 
 The native copy writer has a separate hard limit on one published segment.
 Before adding a GOP, account for the merged sample table, track boxes and

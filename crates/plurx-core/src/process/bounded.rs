@@ -281,7 +281,7 @@ pub async fn output_command(
         Environment::Service,
         None,
         &[],
-        None,
+        StdoutTarget::Retained,
         None,
     )
     .await
@@ -324,7 +324,37 @@ pub async fn output_command_with_descriptors(
         Environment::Service,
         None,
         &[],
+        StdoutTarget::Retained,
+        Some(manifest),
+    )
+    .await
+}
+
+/// Receives a child's stdout in order, chunk by chunk. It runs on the pipe's
+/// own task and must not block.
+pub type StdoutFold = Box<dyn FnMut(&[u8]) + Send>;
+
+/// [`output_command_with_descriptors`] for a caller that reduces stdout as it
+/// arrives. Nothing of stdout is retained, so its length has no cap: the wall
+/// time bounds it. The returned output's `stdout` is empty, and the fold has
+/// seen every byte once this returns `Ok`.
+pub async fn output_command_folding_stdout_with_descriptors(
+    command: &mut Command,
+    wall_time: Duration,
+    max_stderr_bytes: usize,
+    work: super::ChildWork,
+    manifest: std::sync::Arc<super::source_lifetime::DescriptorManifest>,
+    fold: StdoutFold,
+) -> io::Result<Output> {
+    output_command_environment(
+        command,
+        wall_time,
+        max_stderr_bytes,
+        work,
+        Environment::Service,
         None,
+        &[],
+        StdoutTarget::Folded(fold),
         Some(manifest),
     )
     .await
@@ -374,7 +404,7 @@ async fn output_command_clean_environment(
         Environment::Clean,
         None,
         &[],
-        None,
+        StdoutTarget::Retained,
         manifest,
     )
     .await
@@ -397,7 +427,7 @@ pub async fn output_command_inherited_env(
         Environment::Inherited,
         None,
         &[],
-        None,
+        StdoutTarget::Retained,
         None,
     )
     .await
@@ -427,7 +457,7 @@ pub async fn output_command_bundle_env(
         Environment::Clean,
         None,
         bundle_env,
-        None,
+        StdoutTarget::Retained,
         None,
     )
     .await
@@ -484,7 +514,7 @@ pub async fn output_command_bundle_env_to_file(
         Environment::Clean,
         None,
         bundle_env,
-        Some(stdout),
+        StdoutTarget::File(stdout),
         manifest,
     )
     .await
@@ -515,7 +545,7 @@ pub async fn output_command_clean_env_selected_stderr(
         Environment::Clean,
         Some(select),
         &[],
-        None,
+        StdoutTarget::Retained,
         None,
     )
     .await
@@ -526,6 +556,16 @@ enum Environment {
     Service,
     Clean,
     Inherited,
+}
+
+/// Where a bounded child's stdout goes.
+enum StdoutTarget {
+    /// Kept in memory up to the output cap.
+    Retained,
+    /// Written by the child itself.
+    File(std::fs::File),
+    /// Handed to the caller's fold as it arrives.
+    Folded(StdoutFold),
 }
 
 #[expect(
@@ -540,7 +580,7 @@ async fn output_command_environment(
     environment: Environment,
     stderr_selector: Option<fn(&[u8]) -> bool>,
     bundle_env: &[(String, std::ffi::OsString)],
-    stdout_file: Option<std::fs::File>,
+    stdout_target: StdoutTarget,
     manifest: Option<std::sync::Arc<super::source_lifetime::DescriptorManifest>>,
 ) -> io::Result<Output> {
     check_cancellation()?;
@@ -555,6 +595,11 @@ async fn output_command_environment(
     for (name, value) in bundle_env {
         command.env(name, value);
     }
+    let (stdout_file, stdout_fold) = match stdout_target {
+        StdoutTarget::Retained => (None, None),
+        StdoutTarget::File(file) => (Some(file), None),
+        StdoutTarget::Folded(fold) => (None, Some(fold)),
+    };
     let stdout_to_file = stdout_file.is_some();
     command
         .stdin(std::process::Stdio::null())
@@ -623,7 +668,10 @@ async fn output_command_environment(
             reader,
             keeper: original_keeper(),
         };
-        tokio::spawn(drain_capped_owned(pipe, max_output_bytes, None))
+        match stdout_fold {
+            Some(fold) => tokio::spawn(drain_folded_owned(pipe, fold)),
+            None => tokio::spawn(drain_capped_owned(pipe, max_output_bytes, None)),
+        }
     });
     let stderr = OriginalPipe {
         reader: stderr,
@@ -717,6 +765,23 @@ async fn drain_capped_owned<R: AsyncRead + Unpin>(
         retain_uncertainty(&original.keeper, OriginalWorkUncertainty::PipeDrainFailed);
     }
     result
+}
+
+async fn drain_folded_owned<R: AsyncRead + Unpin>(
+    mut original: OriginalPipe<R>,
+    mut fold: StdoutFold,
+) -> io::Result<Vec<u8>> {
+    let mut chunk = [0_u8; 8 * 1024];
+    loop {
+        match original.reader.read(&mut chunk).await {
+            Ok(0) => return Ok(Vec::new()),
+            Ok(read) => fold(&chunk[..read]),
+            Err(error) => {
+                retain_uncertainty(&original.keeper, OriginalWorkUncertainty::PipeDrainFailed);
+                return Err(error);
+            }
+        }
+    }
 }
 
 type OriginalPipeTask = Option<tokio::task::JoinHandle<io::Result<Vec<u8>>>>;

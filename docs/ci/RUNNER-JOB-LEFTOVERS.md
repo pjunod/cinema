@@ -1,6 +1,6 @@
 # Runner job leftovers — what a job that dies never deletes
 
-**Status:** live · **Reconciled:** 2026-11-25
+**Status:** live · **Reconciled:** 2026-12-25
 
 Companion to [RUNNER-DISK.md](RUNNER-DISK.md). Some per-job state is created
 when a job starts and deleted in the job's last step. A job that never
@@ -14,6 +14,7 @@ within budget while it filled.
 |---|---|---|---|
 | Container job workspace | Docker volumes `<32 hex>` and `<32 hex>-env` | 47 G on `gha-lab6-general-02` (one volume 36 G), 13 G on lab5, 6 G on `gha-lab4-general-01` | the Linux janitor, every pass |
 | Apple job simulators | the runner user's `CoreSimulator/Devices` | 10 G of `gha-maca-apple-01`'s last 11 G | the macOS janitor, while that user's runners are idle |
+| Cluster test databases | `/tmp/.tmp*` of a host-mode job | 2.7 G on x1e, 2026-12-24 | for wrapped jobs (below), the job or its runner, else the next wrapped job |
 
 ## Container job workspace volumes
 
@@ -51,6 +52,47 @@ pass the idle test the cache reset uses (no child processes, `_work` quiet for
 two minutes). That test covers every runner plist, including ones the cache
 pass skips, and it runs again before each delete. A user with a busy daemon
 keeps its simulators until the next pass.
+
+## Cluster test databases
+
+The transport recovery roles and the schema-lineage test build real clusters
+in a temporary directory. Two things left those behind in the host's `/tmp`:
+
+- **A cancel.** The runner kills the running step with SIGKILL and runs none
+  of the later ones, `if: always()` included (job 212950 ends in `RUN signal:
+  killed`). The role deletes its cluster when it exits, and never got to.
+- **A failure of the lineage test,** which keeps its databases on purpose and
+  prints where.
+
+On x1e `/tmp` is a tmpfs, so 2.7 G of leftovers counted as memory. On
+2026-12-24 a Rust archive build beside them ran out of it (job 215149).
+
+[`validation/job_scratch.py`](../../validation/job_scratch.py) now runs the voter
+and learner roles, the lineage job, and the cluster tests of `cluster_topology`
+in `ci.yml`. It points `TMPDIR` at
+`.plurx-cluster-scratch.*` in the job's workspace, refuses a tmpfs, and deletes
+the directory when the command and everything it started have ended. After a
+cancel the runner deletes it with the workspace.
+
+If the runner itself is killed, its workspaces stay, and the janitor does not
+clean `_work` because it cannot tell a finished tree from a live one. This
+scratch can be told apart: the command and everything it starts hold a kernel
+lock on it. The next cluster job on that runner removes each scratch directory
+whose lock is free. It touches nothing else in the workspace, and never a
+directory whose job still has a process.
+
+A Python program between the wrapper and a cluster must start its children
+with `close_fds=False`, as `validation.coverage_profiles` does. Python drops
+the lock from them otherwise.
+
+A new job that puts a cluster on disk should run it the same way:
+
+```bash
+python3 -m validation.job_scratch run -- make some-cluster-check
+```
+
+A database from a failed lineage run no longer outlives its job. Run the test
+locally, without the wrapper, to keep one.
 
 ## Reading it
 

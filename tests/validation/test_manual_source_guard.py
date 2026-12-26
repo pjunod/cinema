@@ -41,22 +41,24 @@ class ManualSourceGuardTests(unittest.TestCase):
             source.projected_main_workflow(Path('.forgejo/workflows/main-fast-lane.yml').read_bytes()),
             projected,
         )
-        self.assertEqual(source.retention.digest(projected), source.HARNESS['.github/workflows/main-fast-lane.yml'])
         with self.assertRaises(r.ReceiptError):
-            source.projected_main_workflow(raw + b'\n# unreviewed workflow change\n')
+            source.projected_main_workflow(raw + b'\nenv:\n  RUSTFLAGS: -Copt-level=0\n')
+        with self.assertRaises(r.ReceiptError):
+            source.projected_main_workflow(raw.replace(b'\n  rust_units:\n', b'\n  rust_units:\n    continue-on-error: true\n', 1))
         with self.assertRaises(r.ReceiptError):
             source.projected_main_workflow(raw.replace(b'GITHUB_TOKEN:', b'OTHER_TOKEN:'))
 
     def test_every_reviewed_harness_pin_is_the_current_file(self):
         # A harness edit without its re-pin refuses every source-gate and
         # nextest continuation on the next PR (b4a5d0517).
-        for path, digest in source.HARNESS.items():
+        for path in source.HARNESS:
             current_path = mirror_guard.workflow_path(path, forgejo_layout=True)
             raw = (mirror_guard.read_file(current_path, binary=True) if mirror_guard.is_ci_workflow(path)
                    else Path(current_path).read_bytes())
-            if current_path == '.forgejo/workflows/main-fast-lane.yml':
-                raw = source.projected_main_workflow(raw)
-            elif path == source.RUST_INPUTS:
-                digest = source.RELOCATED_RUST_INPUTS_SHA256
             with self.subTest(path=current_path):
-                self.assertEqual(source.retention.digest(raw), digest)
+                if current_path == '.forgejo/workflows/main-fast-lane.yml':
+                    source.projected_main_workflow(raw)
+                    continue
+                source.require_reviewed_harness(path, raw, 'HEAD')
+                with self.assertRaises(r.ReceiptError):
+                    source.require_reviewed_harness(path, raw + b'unreviewed: change\n', 'HEAD')

@@ -1,8 +1,0 @@
-# The packaging rules were tested as pure functions only: nothing failed when a call site stopped using them.
-[[fixes]]
-id = "android.packaging-rules-wired"
-commits = ["db76ac2c55b402fce63f2a752f4ea6db22f3ce3b"]
-source = "clients/android/app/src/main/java/tv/plurx/app/data/Caps.kt"
-source_anchor = "videoCodecCaps(claimableDecoderLimits(videoLimits, Session.capabilityFeatures))"
-test = "clients/android/app/src/test/java/tv/plurx/app/data/CapsPolicyTest.kt"
-test_anchor = "fun thePackagingRulesAreWiredWhereTheDocumentIsBuiltAndSent()"

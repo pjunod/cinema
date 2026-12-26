@@ -83,9 +83,8 @@ pub(super) async fn exercise(
             .accounting()
             .expect("uncertain original charge")
             .used;
-        let counts = runtime
-            .planning_ownership_diagnostics()
-            .expect("complete held original inventory");
+        let counts =
+            planning_inventory(runtime, deadline, "complete held original inventory").await;
         assert_eq!(counts.metadata_owners, 1);
         assert_eq!(counts.native_roles_held, 1);
         assert_eq!(

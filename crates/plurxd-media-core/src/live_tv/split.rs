@@ -127,6 +127,8 @@ struct Layout {
     audio_init: Bytes,
     master: String,
     peak_bps: u64,
+    /// A pair over `peak_bps` was already logged for this session.
+    over_peak: AtomicBool,
 }
 
 #[derive(Default)]
@@ -374,13 +376,33 @@ impl Projection {
                 // Allow AAC quantization and a reordered picture at the cut.
                 if (video_time.0 - audio_time.0).abs() > 0.12
                     || (video_time.1 - audio_time.1).abs() > 0.12
-                    || (parts.video.bytes.len() + parts.audio.bytes.len()) as f64 * 8.0
-                        > layout.peak_bps as f64
-                            * (video_time.1 - video_time.0).min(audio_time.1 - audio_time.0)
                 {
-                    return Err(
-                        "live-TV split clocks or bandwidth do not prove an aligned pair".into(),
-                    );
+                    return Err("live-TV split clocks do not prove an aligned pair".into());
+                }
+                let pair_bits = (parts.video.bytes.len() + parts.audio.bytes.len()) as f64 * 8.0;
+                let pair_seconds = (video_time.1 - video_time.0).min(audio_time.1 - audio_time.0);
+                if pair_bits > layout.peak_bps as f64 * pair_seconds {
+                    // Before publication the muxed output can still take over.
+                    if previous.is_none() {
+                        return Err(format!(
+                            "live-TV split opening runs at {:.0} bps, over its declared {}",
+                            pair_bits / pair_seconds,
+                            layout.peak_bps
+                        ));
+                    }
+                    // Afterwards the peak is only an estimate the master declared:
+                    // a broadcaster sets a copied track's rate and an encoder may
+                    // overshoot, so a busy second is not a fault. Memory has its
+                    // own limit, `WindowBudget`, which still ends the stream.
+                    if !layout.over_peak.swap(true, Ordering::Relaxed) {
+                        tracing::info!(
+                            target: "plurxd::live_tv",
+                            sequence,
+                            pair_bps = (pair_bits / pair_seconds) as u64,
+                            peak_bps = layout.peak_bps,
+                            "live-TV split pair exceeds its declared bandwidth"
+                        );
+                    }
                 }
                 let video_span = extent(&parts.video.tracks[0])?;
                 let audio_span = extent(&parts.audio.tracks[0])?;
@@ -604,5 +626,6 @@ fn layout(
         audio_init: budget.hold(audio.bytes.clone())?,
         master,
         peak_bps,
+        over_peak: AtomicBool::new(false),
     })
 }

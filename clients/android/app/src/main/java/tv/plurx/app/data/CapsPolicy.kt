@@ -312,6 +312,12 @@ internal data class VideoDecoderLimit(
     val profiles: List<String> = emptyList(),
     val maxWidth: Int? = null,
     val maxFrameRate: DecoderFrameRate? = null,
+    /**
+     * A smaller, faster rectangle added beside a level's largest one. It is
+     * the first thing left out when the document would pass
+     * [MAX_CLIENT_DECODER_ENTRIES]; it never reaches the wire.
+     */
+    val fasterRaster: Boolean = false,
 )
 
 /**
@@ -342,9 +348,21 @@ internal data class VideoCodecCaps(
         )
     }
 
-    fun videoEntries(present: List<String>, dvProfiles: List<Int>): List<VideoEntry> =
-        (decoderEntries.takeIf { it.isNotEmpty() }
-            ?: codecs.map { VideoDecoderLimit(it, maxHeights.getValue(it)) }).map { limit ->
+    fun videoEntries(present: List<String>, dvProfiles: List<Int>): List<VideoEntry> {
+        val limits = decoderEntries.takeIf { it.isNotEmpty() }
+            ?: codecs.map { VideoDecoderLimit(it, maxHeights.getValue(it)) }
+        val all = videoRows(limits, present, dvProfiles)
+        // The server refuses a document past the entry contract in several
+        // places. The faster rectangles are an addition to each level's claim,
+        // so a device with enough decoders to pass it sends the claim without
+        // them (1080p60 beside 2160p30 is then transcoded, as before they
+        // existed) and stays inside the contract.
+        return if (all.size <= MAX_CLIENT_DECODER_ENTRIES || limits.none { it.fasterRaster }) all
+        else videoRows(limits.filterNot { it.fasterRaster }, present, dvProfiles)
+    }
+
+    private fun videoRows(limits: List<VideoDecoderLimit>, present: List<String>, dvProfiles: List<Int>): List<VideoEntry> =
+        limits.map { limit ->
             VideoEntry(
                 codec = limit.codec,
                 profiles = limit.profiles,

@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 /// future layout can live beside this one rather than having to read it.
 pub const STORE_DIR: &str = "subtitle-source-v1";
 /// The manifest format this build reads and would write.
-pub const MANIFEST_VERSION: u32 = 1;
+pub const MANIFEST_VERSION: u32 = plurx_core::store::SUBTITLE_SOURCE_MANIFEST_VERSION;
 pub const MANIFEST_NAME: &str = "manifest.json";
 /// A manifest is a few hundred bytes per track; anything near this is not one.
 pub const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;

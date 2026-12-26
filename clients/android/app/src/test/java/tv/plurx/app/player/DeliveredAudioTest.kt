@@ -24,6 +24,7 @@ class DeliveredAudioTest {
         outputs.initialized("prepared", joc)
         assertEquals("HDMI · up to 8 ch · AudioTrack PCM 16-bit · 2 ch · 44100 Hz", outputs.summary("active", "HDMI · up to 8 ch"))
         assertEquals("AudioTrack E-AC-3 JOC · 48000 Hz · offloaded", outputs.summary("prepared", null))
+        assertEquals("AudioTrack PCM 16-bit · 2 ch · 44100 Hz · tunnelled", pcm.copy(tunneled = true).summary())
         outputs.initialized("active", joc)
         outputs.released("active", pcm.copy())
         assertEquals(outputs.summary("prepared", null), outputs.summary("active", null))

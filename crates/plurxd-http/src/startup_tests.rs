@@ -1311,12 +1311,17 @@ async fn gdm_answers_a_search_and_ignores_everything_else() {
         .expect("bind server");
     let server_addr = server.local_addr().expect("addr");
     let responder = tokio::spawn(async move {
-        let _ = gdm_serve(
+        let _ = discovery::gdm_run(
             &server,
-            "instance-id",
-            None,
-            "Living Room",
-            32400,
+            discovery::Gdm {
+                identity: standalone_identity(),
+                advertised: discovery::Advertised {
+                    name: "Living Room".to_owned(),
+                    present_nodes: false,
+                },
+                http_port: 32400,
+                port: 0,
+            },
             &standalone_discovery(),
         )
         .await;
@@ -1972,8 +1977,8 @@ async fn a_loopback_server_starts_no_discovery_at_all() {
     assert!(
         start_discovery(
             &config,
-            "instance-1",
-            None,
+            standalone_identity(),
+            false,
             advertiser_that_fails,
             standalone_discovery()
         )
@@ -2421,6 +2426,41 @@ async fn the_gdm_responder_binds_its_port_and_joins_the_search_group() {
         .expect("the responder joined the search group on loopback");
 }
 
+/// A host with no multicast route cannot join the search group. It keeps its
+/// port and still hears a search sent straight to it.
+#[tokio::test]
+async fn a_refused_search_group_leaves_the_gdm_port_answering() {
+    // TEST-NET-1 is never an interface of this host, so the join is refused.
+    let interface = std::net::Ipv4Addr::new(192, 0, 2, 1);
+    let socket = gdm_socket_on(0, interface).await.expect("a held GDM port");
+    assert!(
+        socket
+            .leave_multicast_v4(
+                plurx_compat_plex::gdm::GDM_MULTICAST_ADDR
+                    .parse()
+                    .expect("valid GDM multicast address"),
+                interface,
+            )
+            .is_err(),
+        "the group was not joined"
+    );
+
+    let port = socket.local_addr().expect("addr").port();
+    let client = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("client");
+    client
+        .send_to(b"M-SEARCH * HTTP/1.0\r\n\r\n", ("127.0.0.1", port))
+        .await
+        .expect("send search");
+    let mut buf = [0u8; 64];
+    let (read, _) = tokio::time::timeout(Duration::from_secs(5), socket.recv_from(&mut buf))
+        .await
+        .expect("the search arrives")
+        .expect("recv");
+    assert!(plurx_compat_plex::gdm::is_search(&buf[..read]));
+}
+
 /// A free UDP port, released before it is handed back. Racy in principle
 /// and stable in practice; the alternative is hard-coding 32414 and
 /// fighting whatever else on the machine wants it.
@@ -2463,8 +2503,8 @@ async fn a_lan_server_answers_plex_searches_on_the_configured_port() {
     // stub advertiser keeps Bonjour off the network.
     let discovery = start_discovery(
         &config,
-        "instance-1",
-        None,
+        standalone_identity(),
+        false,
         advertiser_that_fails,
         standalone_discovery(),
     )
@@ -2695,9 +2735,11 @@ async fn a_gdm_port_that_cannot_be_bound_is_a_warning_not_a_failure() {
         standalone_discovery(),
         || None,
         Some(discovery::Gdm {
-            instance_id: "instance-1".into(),
-            node_id: None,
-            name: config.server.name.clone(),
+            identity: standalone_identity(),
+            advertised: discovery::Advertised {
+                name: config.server.name.clone(),
+                present_nodes: false,
+            },
             http_port: config.server.bind.port(),
             port: taken,
         }),
@@ -3414,6 +3456,17 @@ fn a_dead_raft_core_drains_like_a_signal_and_exits_non_zero() {
         !source.contains("std::process::exit(code)"),
         "process exit belongs to the daemon after the runtime shuts down"
     );
+}
+
+fn standalone_identity() -> discovery::Identity {
+    let store = plurx_core::store::SqliteStore::open_in_memory().expect("store");
+    discovery::Identity {
+        instance_id: "instance-1".to_owned(),
+        node_id: "node-1".to_owned(),
+        deployed: false,
+        store: Arc::new(store),
+        cluster: crate::cluster::Cluster::local(),
+    }
 }
 
 fn standalone_discovery() -> tokio::sync::watch::Receiver<crate::cluster::Standing> {

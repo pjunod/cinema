@@ -805,8 +805,10 @@ final class PlayerSurfaceView: UIView {
                 visibility.beginTime = AVCoreAnimationBeginTimeAtZero
                     + Double(itemStart) / 1_000
                 visibility.duration = Double(itemEnd - itemStart) / 1_000
+                // A seek back revisits the interval, so the animation stays for
+                // the window's lifetime, as it does for text captions above.
                 visibility.fillMode = .removed
-                visibility.isRemovedOnCompletion = true
+                visibility.isRemovedOnCompletion = false
                 imageLayer.add(visibility, forKey: "pgs-visibility")
                 synchronized.addSublayer(imageLayer)
                 overlayNodes.append(OverlayNode(

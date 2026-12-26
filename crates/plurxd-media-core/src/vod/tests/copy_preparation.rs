@@ -1,3 +1,72 @@
+/// A create measures an HEVC source's parameter sets and records them on the row
+/// it already planned from. The rolling copy it falls back to must still start.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn selected_copy_planning_admits_a_probe_enriched_after_the_create_read_it() {
+    let base = crate::test_tempdir().expect("probe graft");
+    let path = base.path().join("source.mkv");
+    std::fs::copy(fixture_file().path, &path).expect("owned source");
+    let file = media_file_at(path, 12_000);
+    let source = crate::fragment_index_cluster::open_source_fence(&file, None)
+        .await
+        .expect("held source");
+    let probe_json = crate::ffmpeg::held_source_probe_json(
+        &source.handle,
+        crate::process_control::ChildWork::background("probe graft fixture"),
+    )
+    .await
+    .expect("source probe");
+    drop(source);
+    let probe = plurx_core::scan::probe::parse_probe_json(
+        &serde_json::from_str(&probe_json).expect("probe JSON"),
+    );
+    let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
+    let library = store
+        .create_library(&plurx_core::domain::NewLibrary {
+            name: "graft".into(),
+            kind: plurx_core::domain::LibraryKind::Movies,
+            paths: vec![base.path().to_owned()],
+            anime: false,
+        })
+        .await
+        .expect("library");
+    let item = store
+        .insert_item(&plurx_core::domain::NewItem {
+            library_id: library.id,
+            kind: plurx_core::domain::ItemKind::Movie,
+            parent_id: None,
+            title: "graft".into(),
+            year: None,
+            season_number: None,
+            episode_number: None,
+        })
+        .await
+        .expect("item");
+    let id = store
+        .upsert_file(item, &file.path.to_string_lossy(), file.size, file.mtime, &probe)
+        .await
+        .expect("file");
+    let runtime = crate::test_runtime::RealRuntime::open().await;
+    let manager = crate::transcode::TranscodeManager::new(
+        store,
+        base.path().join("work"),
+        plurx_core::transcode::EncoderCaps::default(),
+        plurx_core::transcode::Pipeline::Cpu,
+    )
+    .with_cache_layout(
+        base.path().join("cache"),
+        base.path().join("runtime"),
+        base.path().join("subs"),
+        base.path().join("renditions"),
+        "probe-graft-test".into(),
+        "test-local".into(),
+        None,
+        None,
+        Some(runtime.handle()),
+    );
+    manager.selected_copy_probe_graft_regression(id).await;
+}
+
 
 #[tokio::test]
 async fn manual_copy_queued_metadata_and_unsupported_versions_refuse_before_publication() {
@@ -754,6 +823,66 @@ async fn claim_pretranscode_honors_allowed_kinds() {
         Some(crate::background_jobs::PreparationClaim::Copy(_, active, _)) => active.finish().await,
         _ => panic!("the copy lane claims its row"),
     }
+}
+
+/// The claim skips an output exactly when Activity's rule says it does not
+/// fit: one byte short is skipped, an exact fit is claimed.
+#[tokio::test]
+async fn the_claim_and_the_waiting_reason_share_one_capacity_rule() {
+    use crate::background_jobs::{output_preparation_fits, output_preparation_room, output_reservation};
+    use plurx_core::store::background_jobs::JobKind;
+    let (store, file, base) = d2_store_with_file().await;
+    let id = d2_queue_copy_row(&store, &file, "test-local", "boundary").await;
+    let payload = store.background_job(&id).await.expect("read").expect("row").supported_payload().expect("payload");
+    let (node, bytes) = output_reservation(&payload).expect("an output reserves room");
+    assert_eq!(node, "test-local");
+    let manager = crate::transcode::TranscodeManager::new(
+        Arc::clone(&store), base.path().join("work"),
+        plurx_core::transcode::EncoderCaps::default(), plurx_core::transcode::Pipeline::Cpu,
+    ).with_cache(base.path().join("cache"), "rule-test".into(), "test-local".into());
+    for (scratch, capacity, fits) in [(i64::MAX, bytes - 1, false), (bytes - 1, i64::MAX, false), (bytes, bytes, true)] {
+        assert_eq!(output_preparation_fits(bytes, output_preparation_room(scratch, capacity)), fits);
+        let mut capabilities = manager.pretranscode_capabilities();
+        capabilities.scratch_bytes = scratch;
+        let claim = crate::background_jobs::claim_pretranscode(
+            Arc::clone(&store), Arc::new(CopyPreparationAuthority), &manager, "test-local",
+            &[JobKind::CopyOutputPrepare], &capabilities, i64::MAX, capacity, &[],
+        ).await.expect("claim pass");
+        assert_eq!(claim.is_some(), fits, "scratch {scratch}, capacity {capacity}");
+        if let Some(crate::background_jobs::PreparationClaim::Copy(_, active, _)) = claim {
+            active.finish().await;
+        }
+    }
+    assert_eq!(manager.observed_output_room(Some(1 << 30)), None, "no scratch sample is not a lack of room");
+}
+
+/// An encoded output reserves room by the same rule as a copy.
+#[test]
+fn an_encoded_output_reserves_room_on_its_target_node() {
+    use plurx_core::playback::audio::{AudioAction, AudioClaim, AudioDelivery};
+    use plurx_core::store::background_jobs::{EncodedOutputIntent, JobPayload};
+    let payload = JobPayload::EncodedOutputPrepare {
+        encoded_output_version: 1, file_id: 1, source_generation: "source:1".into(),
+        source_size: 10_000, source_mtime: 1, source_object_version: "object:1".into(),
+        policy_generation: "policy:1".into(),
+        intent: EncodedOutputIntent {
+            target_node_id: "encoder".into(), target_height: 360, requested_height: None,
+            copy_for_burn: None, audio_index: None, audio_offset_ms: 0,
+            audio_claim: AudioClaim {
+                muxed_copy: None, hls_truehd_sample_entry: None, decoders: vec![], sinks: vec![],
+            },
+            audio_delivery: AudioDelivery {
+                source_index: None, action: AudioAction::None, downmix: None, reason: "no_audio".into(),
+            },
+            subtitle_burn: None, subtitle_digest: None, hdr10_requested: false,
+            grade: plurx_core::transcode::OutputGrade::Sdr, normalized_geometry: false,
+            profile: None, width: 640, height: 360, plan_digest: "a".repeat(64),
+            executable_digest: "b".repeat(64), engine_digest: "c".repeat(64),
+            candidate_id: None, candidate_digest: None,
+        },
+        candidate_catalog: None, scratch_bytes: 4096, reason: "recent_demand".into(),
+    };
+    assert_eq!(crate::background_jobs::output_reservation(&payload), Some(("encoder", 4096)));
 }
 
 #[tokio::test]

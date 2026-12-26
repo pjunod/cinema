@@ -182,12 +182,22 @@ pub async fn prepare(
 
 /// What a viewer may read of one enhancement job: the kinds the Picture row
 /// and the player link to, in their own words.
-fn enhancement_job_words(kind: &str) -> Option<(&'static str, &'static str)> {
-    match kind {
+fn enhancement_job_words(payload: &serde_json::Value) -> Option<(&'static str, &'static str)> {
+    let field = |name| payload.get(name).and_then(serde_json::Value::as_str);
+    match field("kind")? {
         "dv_title_scan" => Some((
             "Dolby Vision title scan",
             "FEL qualification, display-targeted HDR10-E and per-shot dynamic metadata",
         )),
+        "dv_refit"
+            if field("fit_version")
+                == Some(plurx_core::transcode::dv_refit_quick::QUICK_FIT_VERSION) =>
+        {
+            Some((
+                "Dolby Vision quick F+ curve fit",
+                "F+ curves for Profile 7 FEL playback until the full fit",
+            ))
+        }
         "dv_refit" => Some((
             "Dolby Vision F+ curve fit",
             "F+ curves for Profile 7 FEL playback",
@@ -242,12 +252,7 @@ pub async fn work(
         .background_job(&job_id)
         .await?
         .ok_or(ApiError::NotFound("job"))?;
-    let (title, unlocks) = job
-        .payload
-        .get("kind")
-        .and_then(serde_json::Value::as_str)
-        .and_then(enhancement_job_words)
-        .ok_or(ApiError::NotFound("job"))?;
+    let (title, unlocks) = enhancement_job_words(&job.payload).ok_or(ApiError::NotFound("job"))?;
     let file_id = job
         .payload
         .get("file_id")

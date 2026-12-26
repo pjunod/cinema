@@ -58,7 +58,7 @@ class SweepTests(unittest.TestCase):
         forge = FakeForge([
             artifact(1, "rust-units-archive-100", 1.5),
             artifact(2, "rust-units-archive-99", 2.5),
-            artifact(3, "rust-units-archive-98", 20),
+            artifact(3, "rust-units-archive-98", 11),
             artifact(4, "rust-units-plan-98", 20),
             artifact(5, "rust-units-shard-98-1", 20),
             artifact(6, "rust-units-archive-97", 30, expired=True),
@@ -67,8 +67,8 @@ class SweepTests(unittest.TestCase):
         self.assertEqual(sorted(ra.sweep(forge, NOW)), [2, 3])
         self.assertEqual(sorted(forge.deleted), [2, 3])
 
-    def test_stops_paging_past_the_retention(self):
-        old = [artifact(1000 + i, f"other-{i}", 60 + i) for i in range(3 * ra.PAGE)]
+    def test_stops_paging_past_scan_back(self):
+        old = [artifact(1000 + i, f"other-{i}", 25 + i) for i in range(3 * ra.PAGE)]
         forge = FakeForge([artifact(1, "rust-units-archive-5", 3)] + old)
         self.assertEqual(ra.sweep(forge, NOW), [1])
         self.assertEqual(forge.pages, [1])
@@ -79,6 +79,24 @@ class SweepTests(unittest.TestCase):
         self.assertEqual(ra.sweep(forge, NOW), [1])
         self.assertEqual(forge.pages, [1, 2, 3])
 
+
+    def test_stops_listing_in_time_to_drop_what_it_found(self):
+        clock = iter(range(0, 10_000, 20))  # every look at the clock costs 20 s
+        archives = [artifact(i, f"rust-units-archive-{i}", 3 + i / 1000) for i in range(1, 9 * ra.PAGE)]
+        forge = FakeForge(archives)
+        dropped = ra.sweep(forge, NOW, deadline=90, clock=lambda: next(clock))
+        self.assertEqual(forge.pages, [1, 2])  # 20 s and 40 s are under 60 s
+        # 80 s is under 90 s, 100 s is not: one drop, the oldest listed.
+        self.assertEqual(dropped, [2 * ra.PAGE])
+
+    def test_a_listing_error_still_drops_earlier_finds(self):
+        class Breaking(FakeForge):
+            def get(self, path, query=None):
+                if (query or {}).get("page") == 2:
+                    raise ru.NotAdopted("TimeoutError")
+                return super().get(path, query)
+        archives = [artifact(i, f"rust-units-archive-{i}", 3) for i in range(1, ra.PAGE + 1)]
+        self.assertEqual(len(ra.sweep(Breaking(archives), NOW)), ra.PAGE)
 
     def test_keeps_the_archive_of_a_run_still_in_progress(self):
         forge = FakeForge([
@@ -148,10 +166,15 @@ class WorkflowContractTests(unittest.TestCase):
     def setUp(self):
         self.workflow = (ROOT / ".forgejo/workflows/rust-units.yml").read_text()
 
-    def test_archive_job_sweeps_before_uploading(self):
-        sweep = self.workflow.index("python3 -m validation.rust_unit_archives sweep")
-        upload = self.workflow.index("name: rust-units-archive-${{ github.run_id }}")
-        self.assertLess(sweep, upload)
+    def test_only_the_verdict_sweeps(self):
+        # Never in the archive job: its VM and every shard would wait for the listing.
+        command = "python3 -m validation.rust_unit_archives sweep"
+        self.assertEqual(self.workflow.count(command), 1)
+        verdict = self.workflow[self.workflow.index("\n  verdict:\n"):self.workflow.index("\n  rust_units_baseline:\n")]
+        block = verdict[verdict.index("- name: Drop Rust unit archives older than two hours"):]
+        block = block[:block.index("- name: Fail when")]
+        for clause in ("if: always()", "continue-on-error: true", "timeout-minutes: 5", command):
+            self.assertIn(clause, block)
 
     def test_verdict_drops_only_a_complete_passing_run(self):
         block = self.workflow[self.workflow.index("- name: Drop this run's archive"):]

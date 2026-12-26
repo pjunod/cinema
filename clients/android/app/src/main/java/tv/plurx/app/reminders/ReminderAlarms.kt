@@ -6,8 +6,12 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withContext
+import tv.plurx.app.data.Net
 import tv.plurx.app.data.SettingsStore
+import tv.plurx.app.data.sameCluster
 import tv.plurx.app.livetv.DvrApi
 import tv.plurx.app.livetv.DvrReminder
 
@@ -192,10 +196,17 @@ object ReminderAlarms {
         context.getSharedPreferences(STORE, Context.MODE_PRIVATE).edit().remove(id).apply()
     }
 
-    /** The saved profile, for work that starts in a receiver rather than a screen. */
+    /** The saved profile, for work that starts in a receiver rather than a screen.
+     *  Null when the saved address now answers as another server. */
     internal suspend fun profile(context: Context): Pair<String, String>? {
         val saved = runCatching { SettingsStore(context).flow.first() }.getOrNull() ?: return null
         val token = saved.token ?: return null
-        return saved.origin.takeIf { it.isNotEmpty() }?.let { it to token }
+        val origin = (saved.cluster.pinInForce?.url ?: saved.origin).takeIf { it.isNotEmpty() } ?: return null
+        val expected = saved.instanceId
+        if (!expected.isNullOrEmpty()) {
+            val answered = withContext(Dispatchers.IO) { Net.probeServer(origin) }
+            if (answered != null && !sameCluster(expected, answered.instance_id)) return null
+        }
+        return origin to token
     }
 }

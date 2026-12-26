@@ -217,6 +217,6 @@ private fun readSharingInvitationImage(context: Context, uri: android.net.Uri): 
         val result = runCatching { reader.decode(BinaryBitmap(HybridBinarizer(source)), hints) }.getOrElse {
             reader.reset(); reader.decode(BinaryBitmap(HybridBinarizer(source.invert())), hints)
         }
-        result.text.also { require(SharedSharingValidation.invitation(it)) { "Invalid invitation" } }
+        SharedSharingValidation.scannedInvitation(result.text)
     } finally { image.recycle() }
 }

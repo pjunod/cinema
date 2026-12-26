@@ -78,8 +78,10 @@ reshaping or RPU colour conversion was applied; **DYN** means a typed per-shot
 display-mapping operation was applied for the reported target brightness.
 DYN in HDR10 describes metadata applied by the server to its pixels. It does
 not claim Dolby Vision metadata travels in the HDR10 stream. The detail line
-distinguishes all, some or no creative trims. Native Dolby Vision delivery
-continues to use the server's carried-metadata description.
+distinguishes all, some or no creative trims. A pill marks Cinema's own work,
+so the source's own Dolby Vision delivered unchanged shows the server's
+carried-metadata rows and no pill; a Profile 7 source converted or rebuilt as
+Profile 8.1 keeps **DYN**, because that is what puts its metadata on the display.
 
 A seek, replacement, fallback or stale generation removes processed claims
 until current evidence returns. The regression is

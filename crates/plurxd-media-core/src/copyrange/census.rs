@@ -1,7 +1,10 @@
 //! One-packet head census from the same copy recipe and triple-output engine.
 //! Its artificial fragment supplies promotion/clocks, never coverage rows.
 use super::pipes::{spawn_source_generation, CopyGenerationOwner, CopyPipeEvent, CopyPipeKind};
-use crate::{prodrun::ProducerSlot, source_input::SourceInput};
+use crate::{
+    prodrun::ProducerSlot,
+    source_input::{SealedReadCeiling, SourceInput},
+};
 use plurx_core::{
     domain::MediaFile,
     fmp4::{Fragment, FragmentReader, Init, Unit},
@@ -221,7 +224,7 @@ fn one_fragment(bytes: &[u8]) -> Result<(Init, Fragment), String> {
     let mut fragment = None;
     while let Some(unit) = reader
         .next_unit()
-        .map_err(|_| "copy_head_mp4_invalid".to_owned())?
+        .map_err(|error| format!("copy_head_mp4_invalid: {error}"))?
     {
         match unit {
             Unit::Init(value) => {
@@ -302,10 +305,14 @@ pub(crate) async fn run_source_census(
     deadline: Option<Instant>,
     stop: &CancellationToken,
 ) -> Result<CopyClockCensus, String> {
-    if let Err(error) = input.seal_read_ceiling(MAX_CENSUS_SOURCE_BYTES) {
-        let _ = input.close_and_wait().await;
-        return Err(error);
-    }
+    let ceiling = match input.seal_read_ceiling(MAX_CENSUS_SOURCE_BYTES) {
+        Ok(ceiling) => ceiling,
+        Err(error) => {
+            let _ = input.close_and_wait().await;
+            return Err(error);
+        }
+    };
+    input.bound_read_ahead();
     let mut args =
         match plurx_core::transcode::copy_head_census_args(file, video, "pipe:6", "pipe:7") {
             Ok(args) => args,
@@ -376,13 +383,41 @@ pub(crate) async fn run_source_census(
         }
     }
     let receipt = running.settle(result.is_ok()).await?;
-    result?;
+    result.map_err(|error| head_failure(&ceiling, error))?;
     if !receipt.exit_success() {
-        return Err("copy_head_child_failed".into());
+        return Err(head_failure(&ceiling, "copy_head_child_failed".into()));
     }
-    let (raw_canonical_init, raw_canonical_fragment) = one_fragment(&canonical)?;
-    let (raw_av_init, _) = one_fragment(&av)?;
-    let packet = one_clock(&clock)?;
+    read_head(object, &av, &canonical, &clock, format.finish())
+        .map_err(|error| head_failure(&ceiling, error))
+}
+
+/// FFmpeg whose input was refused at the ceiling can still exit 0, having
+/// written an MP4 with no packet and an empty configuration record. What that
+/// output fails to be is not the cause; a stop or a deadline still is.
+fn head_failure(ceiling: &SealedReadCeiling, error: String) -> String {
+    if ceiling.refused_read()
+        && !matches!(
+            error.as_str(),
+            "copy_range_cancelled" | "copy_head_deadline"
+        )
+    {
+        tracing::warn!(target: "plurxd::transcode", %error, "copy head read spent its source ceiling");
+        "copy_head_source_ceiling".to_owned()
+    } else {
+        error
+    }
+}
+
+fn read_head(
+    object: String,
+    av: &[u8],
+    canonical: &[u8],
+    clock: &[u8],
+    format_start: Option<SourceTimestamp>,
+) -> Result<CopyClockCensus, String> {
+    let (raw_canonical_init, raw_canonical_fragment) = one_fragment(canonical)?;
+    let (raw_av_init, _) = one_fragment(av)?;
+    let packet = one_clock(clock)?;
     let video_track = raw_canonical_init
         .video()
         .ok_or("copy_head_missing_video")?;
@@ -406,11 +441,44 @@ pub(crate) async fn run_source_census(
             time_base_den: packet.time_base_den,
         },
         first_pts: packet.pts,
-        format_start: format.finish(),
+        format_start,
         raw_canonical_init,
         raw_canonical_fragment,
         raw_av_init,
     })
+}
+
+#[cfg(test)]
+mod head_failure_tests {
+    use super::*;
+
+    #[test]
+    fn a_spent_ceiling_is_the_cause_of_whatever_the_output_failed_to_be() {
+        let spent = SealedReadCeiling::fixture(true);
+        for error in ["copy_head_mp4_invalid: x", "copy_head_missing_fragment"] {
+            assert_eq!(
+                head_failure(&spent, error.into()),
+                "copy_head_source_ceiling"
+            );
+        }
+        for error in ["copy_range_cancelled", "copy_head_deadline"] {
+            assert_eq!(head_failure(&spent, error.into()), error);
+        }
+        let unspent = SealedReadCeiling::fixture(false);
+        assert_eq!(
+            head_failure(&unspent, "copy_head_missing_fragment".into()),
+            "copy_head_missing_fragment"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_head_says_what_is_wrong_with_it() {
+        let error = one_fragment(b"\0\0\0\x04ftyp").expect_err("malformed");
+        assert!(
+            error.starts_with("copy_head_mp4_invalid: malformed fMP4: "),
+            "{error}"
+        );
+    }
 }
 
 #[cfg(test)]

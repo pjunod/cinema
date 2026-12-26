@@ -2035,6 +2035,53 @@ async fn jellyfin_progress_rejects_a_changed_probe_even_when_source_size_and_mti
     }).await;
 }
 
+/// plurx records its own measurements on the stored probe while a title plays.
+/// The file did not change, so the play keeps reporting; a changed FFprobe
+/// fact beside those measurements still ends it.
+#[tokio::test]
+async fn jellyfin_progress_survives_application_measurements_grafted_onto_the_probe() {
+    for_each_backend(|store, backend| async move {
+        let mut initial = fixture(&store).await;
+        let source = store.playback_planning_snapshot(initial.file_id, &[]).await.expect(backend).expect("source").file;
+        let store_probe = |document: &'static str| {
+            let (store, source) = (store.clone(), source.clone());
+            async move {
+                store.upsert_file(source.item_id, source.path.to_str().expect("path"), source.size, source.mtime,
+                    &plurx_core::domain::ProbeResult {
+                        duration_ms: source.duration_ms,
+                        raw_json: Some(document.into()),
+                        ..Default::default()
+                    }).await.expect(backend);
+            }
+        };
+        // FFprobe's own spelling: indented, escaped, and with a decimal the
+        // graft's rewrite of the document must not appear to change.
+        store_probe("{\n  \"streams\": [\n    {\"index\": 0, \"level\": 40, \"ratio\": 1.50, \"title\": \"\\u00e9 \\/ a\"}\n  ],\n  \"format\": {\"size\": \"16\"}\n}").await;
+        let negotiated = store.playback_planning_snapshot(initial.file_id, &[]).await.expect(backend).expect("source").probe_json;
+        initial.selection_json = serde_json::json!({"source":{"size":source.size,"mtime":source.mtime,"probe":negotiated}}).to_string();
+        let play = manual_active(&store, initial).await;
+
+        assert!(store.merge_file_probe_hevc_parameter_sets(play.file_id, source.size, source.mtime, "{\"verdict\":\"constant\"}").await.expect(backend));
+        store.merge_file_probe_chapters_if_missing(play.file_id, source.size, source.mtime, "[]").await.expect(backend);
+        let grafted = store.playback_planning_snapshot(play.file_id, &[]).await.expect(backend).expect("source").probe_json.expect("probe");
+        assert!(grafted.contains("plurx_hevc_parameter_sets") && grafted.contains("chapters"), "{backend}: {grafted}");
+        let beat = progress_write(&play, 0, 2000, false);
+        assert!(store.jellyfin_progress_is_current(&beat).await.expect(backend), "{backend}: read admission");
+        assert!(store.put_jellyfin_progress(beat.clone(), None).await.expect(backend).is_some(), "{backend}: commit");
+
+        for changed in [
+            // A changed value, a removed section and an added one.
+            "{\"streams\":[{\"index\":0,\"level\":41,\"ratio\":1.50,\"title\":\"\\u00e9 \\/ a\"}],\"format\":{\"size\":\"16\"},\"plurx_hevc_parameter_sets\":{}}",
+            "{\"streams\":[{\"index\":0,\"level\":40,\"ratio\":1.50,\"title\":\"\\u00e9 \\/ a\"}]}",
+            "{\"streams\":[{\"index\":0,\"level\":40,\"ratio\":1.50,\"title\":\"\\u00e9 \\/ a\"}],\"format\":{\"size\":\"16\"},\"programs\":[1]}",
+        ] {
+            store_probe(changed).await;
+            assert!(!store.jellyfin_progress_is_current(&beat).await.expect(backend), "{backend}: {changed}");
+            assert!(store.put_jellyfin_progress(progress_write(&play, 0, 9000, true), None).await.expect(backend).is_none(), "{backend}: {changed}");
+        }
+    }).await;
+}
+
 #[tokio::test]
 async fn jellyfin_media_progress_requires_the_live_exact_native_pointer_and_preserves_deleted_final_retry(
 ) {

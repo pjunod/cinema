@@ -55,6 +55,7 @@ struct SearchView: View {
         .searchable(text: $query, prompt: "Movies, shows, and episodes")
 
         #endif
+        .onTitleChange { results = results.applyingReaderState(of: $0) }
         .remoteScope("search")
         .onAppear {
             updateRemoteOrder()
@@ -117,6 +118,7 @@ struct SearchView: View {
                         )
                     }
                     .posterButtonStyle()
+                    .titleQuickActions(item)
                     .id(item.id)
                     .remoteControl("search:item:\(item.id)", label: item.title) { remoteNavigation.navigate(to: .item(item.id)) }
                 }

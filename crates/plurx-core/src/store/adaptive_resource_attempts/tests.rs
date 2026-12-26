@@ -87,6 +87,7 @@ struct Fault<'a> {
     store: &'a SqliteStore,
     lose_ack: bool,
     fail_final: bool,
+    sent: std::sync::Mutex<Vec<crate::store::sharing::Statement>>,
 }
 #[async_trait]
 impl Backend for Fault<'_> {
@@ -96,10 +97,17 @@ impl Backend for Fault<'_> {
     async fn attempt_read(&self, sql: String) -> Result<Vec<String>, StoreError> {
         self.store.attempt_read(sql).await
     }
-    async fn attempt_transaction(&self, mut statements: Vec<String>) -> Result<(), StoreError> {
+    async fn attempt_transaction(
+        &self,
+        mut statements: transactions::Statements,
+    ) -> Result<(), StoreError> {
         if self.fail_final {
-            statements.push(schema::assertion("0"));
+            statements.extend([schema::assertion("0")]);
         }
+        self.sent
+            .lock()
+            .expect("sent statements")
+            .extend(statements.clone());
         self.store.attempt_transaction(statements).await?;
         if self.lose_ack {
             return Err(StoreError::Database(
@@ -123,6 +131,7 @@ async fn unknown_prepare_and_adopt_outcomes_require_reconciliation() {
         store: &store,
         lose_ack: true,
         fail_final: false,
+        sent: Default::default(),
     };
     assert!(transactions::claim(&fault, &claim).await.is_err());
     // The actual transaction committed, despite the caller's error. No fresh
@@ -149,6 +158,65 @@ async fn unknown_prepare_and_adopt_outcomes_require_reconciliation() {
     );
 }
 
+/// A session write compiles every trigger on its table inside the apply, so
+/// its text must be the one already compiled for the previous attempt.
+#[tokio::test]
+async fn closing_attempts_sends_one_session_write_text() {
+    let mut writes = Vec::new();
+    for closed_ms in [20_002, 20_003] {
+        let (store, claim) = fixture().await;
+        let backend = Fault {
+            store: &store,
+            lose_ack: false,
+            fail_final: false,
+            sent: Default::default(),
+        };
+        let applied = |result| match result {
+            AttemptMutation::Applied(status) => status,
+            other => panic!("{other:?}"),
+        };
+        let context = |status: &RequestStatus, now_ms| MutationContext {
+            operation_id: Uuid::new_v4(),
+            expected_request_sequence: status.sequence,
+            expected_attempt_sequence: status.attempts[0].sequence,
+            now_ms,
+        };
+        let claimed = applied(transactions::claim(&backend, &claim).await.expect("claim"));
+        let fence = AttemptFence {
+            context: context(&claimed, 20_001),
+            binding: claim.binding.clone(),
+            key: claim.key.clone(),
+            cancel_request: true,
+        };
+        let fenced = applied(transactions::fence(&backend, &fence).await.expect("fence"));
+        let close = AttemptClose {
+            context: context(&fenced, closed_ms),
+            binding: claim.binding.clone(),
+            key: claim.key.clone(),
+            worker_instance_id: claim.worker_instance_id,
+            serving_generation: claim.serving_generation,
+            cleanup_operation_id: fence.context.operation_id,
+        };
+        applied(transactions::close(&backend, &close).await.expect("close"));
+        let route = store
+            .media_session_route_by_incarnation(&claim.key.route_incarnation_id.to_string())
+            .await
+            .expect("route")
+            .expect("closed route is retained");
+        assert_eq!(route.state, "ended");
+        assert_eq!(route.updated_at_ms, closed_ms);
+        let sent = backend.sent.into_inner().expect("sent statements");
+        writes.push(
+            sent.into_iter()
+                .map(|(sql, _)| sql)
+                .filter(|sql| sql.starts_with("UPDATE media_sessions"))
+                .collect::<Vec<_>>(),
+        );
+    }
+    assert_eq!(writes[0].len(), 1);
+    assert_eq!(writes[0], writes[1]);
+}
+
 #[tokio::test]
 async fn failed_conditional_statement_rolls_back_lease_route_predecessor_pointer_and_claim() {
     let (store, claim) = fixture().await;
@@ -156,6 +224,7 @@ async fn failed_conditional_statement_rolls_back_lease_route_predecessor_pointer
         store: &store,
         lose_ack: false,
         fail_final: true,
+        sent: Default::default(),
     };
     assert!(transactions::claim(&fault, &claim).await.is_err());
     assert!(store

@@ -62,9 +62,18 @@ fn segment_window(file_size: i64, duration_ms: Option<i64>, audio_bits_per_secon
         _ => segment_max,
     }
 }
-/// The pairs one child may have in flight on one pipe beyond the other: a
-/// protocol bound on skew, not a memory bound.
+/// The fragments that may wait for their pair whatever their size. The pipes
+/// are scheduled independently and buffer bytes, not fragments, so a title
+/// with several keyframes a second puts one of them many small fragments
+/// ahead: past this many, only [`SKEW_BYTES`] of them is a protocol fault.
 const MAX_FRAGMENTS: usize = 8;
+/// The bytes more than [`MAX_FRAGMENTS`] may hold: one longest segment. Far
+/// more than the pipes buffer, far less than the node's memory.
+const SKEW_BYTES: usize = plurx_core::transcode::COPY_SEGMENT_MAX_BYTES;
+/// What one fragment waiting for its pair costs beside its bytes, so tiny
+/// ones reach the bound too.
+const FRAGMENT_BYTES: usize =
+    std::mem::size_of::<Fragment>() + std::mem::size_of::<(TrimmedFragment, SourceFragmentClock)>();
 /// What one held packet inspection costs: the record and its digest string.
 const INSPECTION_BYTES: usize = std::mem::size_of::<PacketInspection>() + 64;
 /// What one row inspection costs: the record, its configuration digest and
@@ -606,12 +615,12 @@ impl ObservedCopyMux {
         Ok(())
     }
     fn hold_fragment(&mut self, bytes: usize) -> Result<(), String> {
-        self.hold_bytes(bytes)?;
-        self.queued_fragments += 1;
         self.largest_fragment = self.largest_fragment.max(bytes);
+        self.hold_bytes(bytes.saturating_add(FRAGMENT_BYTES))?;
+        self.queued_fragments += 1;
         // One pipe this far ahead of the other is a protocol fault of the
         // child's outputs, not a fact about the source's size.
-        if self.queued_fragments > MAX_FRAGMENTS {
+        if self.queued_fragments > MAX_FRAGMENTS && self.queued_bytes > SKEW_BYTES {
             return Err("copy_observation_skew".into());
         }
         Ok(())
@@ -832,7 +841,7 @@ impl ObservedCopyMux {
             let (mut canonical, clock) = self.canonical.pop_front().ok_or("copy_pair_missing")?;
             let mut av = self.av.pop_front().ok_or("copy_pair_missing")?;
             self.queued_fragments -= 2;
-            self.queued_bytes -= canonical.held_len() + av.len();
+            self.queued_bytes -= canonical.held_len() + av.len() + 2 * FRAGMENT_BYTES;
             if self.inspect_hevc {
                 self.inspected.drain(..packets);
             }
@@ -1044,20 +1053,41 @@ fn write_generated_pair(
     canonical: &mut TrimmedFragment,
     av: &mut Fragment,
 ) -> Result<Result<(), &'static str>, String> {
-    let source_time_base = (
-        clock.first_packet.time_base_num,
-        clock.first_packet.time_base_den,
+    let Some((timescale, track)) = canonical_init
+        .video()
+        .and_then(|video| Some((video.timescale, canonical.kept().track(video.id)?)))
+    else {
+        return Ok(Err("hdr10plus_no_video_track"));
+    };
+    // The clock was associated on the MP4 track's own ticks, which are finer
+    // than a Matroska source's: read each picture's time there, exactly, and
+    // only then in the scan's ticks. The scan's tick must be a whole number
+    // of the track's, as the source's always is.
+    let (num, den) = (
+        i128::from(generation.time_base.0),
+        i128::from(generation.time_base.1),
     );
-    if source_time_base != generation.time_base {
+    let scan_tick = num * i128::from(timescale);
+    if scan_tick == 0 || den == 0 || scan_tick % den != 0 {
         return Ok(Err("hdr10plus_scan_time_base"));
     }
+    let scan_tick = scan_tick / den;
+    // The source time of the fragment's first sample as the MP4 wrote it: a
+    // tick or more past its clock packet's when the muxer raised it, so it is
+    // counted back from the last sample's.
+    let before_last = track
+        .samples()
+        .take(track.sample_count().saturating_sub(1))
+        .map(|sample| i64::from(sample.duration))
+        .sum::<i64>();
+    let first_dts = clock.last_muxed_dts - before_last;
     let timed = |init: &Init, fragment: &Fragment| {
         let video = init.video()?;
         Some(plurx_core::transcode::dv_refit_serve::SourceClock {
             track_timescale: video.timescale,
             track_ticks: i128::from(fragment.track(video.id)?.base_decode_time),
-            source_pts: clock.first_packet.dts,
-            source_time_base,
+            source_pts: first_dts,
+            source_time_base: (1, timescale),
         })
     };
     let (Some(canonical_clock), Some(av_clock)) =
@@ -1067,9 +1097,25 @@ fn write_generated_pair(
     };
     let payload = |clock: plurx_core::transcode::dv_refit_serve::SourceClock| {
         move |time: fmp4::SampleTime| {
-            let pts = clock
-                .source_pts(time.presentation())
-                .map_err(|error| fmp4::Fmp4Error::Unsupported(error.to_string()))?;
+            let unsupported = |error: String| fmp4::Fmp4Error::Unsupported(error);
+            let ticks = i128::from(
+                clock
+                    .source_pts(time.presentation())
+                    .map_err(|error| unsupported(error.to_string()))?,
+            );
+            // A source picture presents on a whole scan tick. FFmpeg moves
+            // one off it only by raising it to its own decode time, where it
+            // is shown as it decodes. Usually that is inside the tick before.
+            // A leading picture restamped after an open-GOP seek can move by
+            // several pictures: it carries the message of the time it is
+            // shown at, because the clock no longer holds its own.
+            if ticks.rem_euclid(scan_tick) != 0 && time.cto != 0 {
+                return Err(unsupported(format!(
+                    "a picture at {ticks}/{timescale} is on no tick of the generated HDR10+ scan"
+                )));
+            }
+            let pts = i64::try_from(ticks.div_euclid(scan_tick))
+                .map_err(|error| unsupported(error.to_string()))?;
             Ok(crate::hdr10plus_copy_serving::payload_at(generation, pts))
         }
     };
@@ -1090,6 +1136,7 @@ fn write_generated_pair(
 #[cfg(test)]
 mod hold_tests {
     use super::{admission_charge, CopyMuxEvent, ObservedCopyMux};
+    use super::{PacketInspection, FRAGMENT_BYTES, MAX_FRAGMENTS, SKEW_BYTES};
     use crate::copyrange::meter::HoldMirror;
     /// A copy's audio track rate, as the recipe reserves for AAC.
     const AUDIO: u32 = 256_000;
@@ -1207,12 +1254,13 @@ mod hold_tests {
             .expect("AV init");
         mux.feed(CopyPipeEvent::Data(CopyPipeKind::Av, fragment.clone()))
             .expect("AV fragment");
-        assert_eq!(mux.held(), framed.len() as u64, "the unpaired AV fragment");
+        let unpaired = framed.len() + FRAGMENT_BYTES;
+        assert_eq!(mux.held(), unpaired as u64, "the unpaired AV fragment");
         let half = fragment[..fragment.len() / 2].to_vec();
         let next = CopyPipeEvent::Data(CopyPipeKind::Canonical, half.clone());
         assert_eq!(
             mux.need_for(&next),
-            framed.len() as u64 + half.len() as u64 + 2 * framed.len() as u64
+            (unpaired + half.len() + 2 * framed.len()) as u64
         );
         let events = mux
             .feed(CopyPipeEvent::Data(CopyPipeKind::Canonical, init))
@@ -1222,7 +1270,7 @@ mod hold_tests {
             .all(|event| !matches!(event, CopyMuxEvent::Segment(_))));
         mux.feed(next).expect("half a canonical fragment");
         assert!(
-            mux.held() > framed.len() as u64 && mux.held() <= (framed.len() + half.len()) as u64,
+            mux.held() > unpaired as u64 && mux.held() <= (unpaired + half.len()) as u64,
             "what is kept of the canonical fragment being framed is held too"
         );
     }
@@ -1375,6 +1423,138 @@ mod hold_tests {
         assert_eq!(shots.len(), 3, "the copy crosses both cuts");
     }
 
+    /// Write a scan in 1/1000 into both twins of one fragment timed as
+    /// `table`: each sample's (decode, presentation, source milliseconds) in
+    /// 1/16000, the first two as the MP4 muxer wrote them. `first_dts` is the
+    /// clock's decode time for the first. Returns each picture's shot, where
+    /// every picture begins a shot of its own.
+    fn shots_written(table: &[(i64, i64, i64)], first_dts: i64) -> Result<Vec<i64>, &'static str> {
+        use plurx_core::segplan::packet_clock::{SourceFragmentClock, SourcePacketObservation};
+        use plurx_core::testfixtures;
+        use plurx_core::transcode::hdr10plus_scan::GeneratedShot;
+
+        let mut reader = FragmentReader::new();
+        reader.push(&testfixtures::video_only_pipe("closed-gop"));
+        let Some(Unit::Init(mut init)) = reader.next_unit().expect("init") else {
+            panic!("missing init");
+        };
+        let Some(Unit::Fragment(mut fragment)) = reader.next_unit().expect("fragment") else {
+            panic!("missing fragment");
+        };
+        for track in &mut init.tracks {
+            track.timescale = 16_000;
+        }
+        // The muxer shifts the whole output, so its decode times are not the
+        // source's; only their differences are.
+        fragment.tracks[0].base_decode_time = 4_000;
+        fragment.tracks[0].runs.truncate(1);
+        let samples = &mut fragment.tracks[0].runs[0].samples;
+        assert!(samples.len() >= table.len());
+        samples.truncate(table.len());
+        for (at, sample) in samples.iter_mut().enumerate() {
+            let (decode, presentation, _) = table[at];
+            let next = table.get(at + 1).map_or(decode + 672, |next| next.0);
+            sample.duration = u32::try_from(next - decode).expect("forward decode times");
+            sample.cto = presentation - decode;
+        }
+        let duration = fragment.tracks[0].duration();
+        let mut starts: Vec<i64> = table.iter().map(|picture| picture.2).collect();
+        starts.sort_unstable();
+        let shots: Vec<GeneratedShot> = starts
+            .iter()
+            .enumerate()
+            .map(|(at, &first_pts)| GeneratedShot {
+                first_pts,
+                end_pts: starts.get(at + 1).copied().unwrap_or(first_pts + 1),
+                payload: testfixtures::st2094_40(at as u32 + 1),
+            })
+            .collect();
+        let generation = plurx_core::store::hdr10plus_generated::Hdr10PlusGeneration::succeeded(
+            1,
+            1,
+            1,
+            "test",
+            (1, 1000),
+            shots,
+        );
+        let clock = SourceFragmentClock {
+            first_packet: SourcePacketObservation {
+                sequence: 0,
+                dts: first_dts,
+                pts: table[0].1,
+                duration: 656,
+                size: 1,
+                checksum: 0,
+                flags: 1,
+                side_data_count: 0,
+                time_base_num: 1,
+                time_base_den: 16_000,
+            },
+            canonical_dts: 0,
+            duration,
+            next_packet_sequence: table.len() as u64,
+            last_muxed_dts: table[table.len() - 1].0,
+        };
+        let mut canonical = plurx_core::fmp4::TrimmedFragment::whole(fragment.clone());
+        let mut av = fragment;
+        super::write_generated_pair(&generation, &clock, &init, &init, &mut canonical, &mut av)
+            .expect("the twins stay alike")?;
+        assert_eq!(canonical.kept().bytes, av.bytes);
+        let video = init.video().expect("video").id;
+        Ok(av
+            .samples_with_bytes(video)
+            .into_iter()
+            // The rewrite reads the fragment back from its bytes, which
+            // still hold the samples the table does not time.
+            .take(table.len())
+            .map(|(_, bytes)| {
+                let message = plurx_core::fmp4::sample_st2094_40(bytes.expect("sample"), 4)
+                    .expect("parses")
+                    .expect("every picture carries a message");
+                generation
+                    .shots
+                    .iter()
+                    .find(|shot| shot.payload == message)
+                    .expect("a shot of the scan")
+                    .first_pts
+            })
+            .collect())
+    }
+
+    /// A Matroska picture's time is a whole millisecond even where FFmpeg
+    /// synthesized a decode time that is not, or raised the picture to it.
+    #[test]
+    fn a_millisecond_scan_reaches_pictures_with_synthesized_decode_times() {
+        let source = |table: &[(i64, i64, i64)]| table.iter().map(|row| row.2).collect::<Vec<_>>();
+        // 'Avatar' restarted at 18.493 s, as the MP4 wrote it: its first
+        // decode times are no whole millisecond, its pictures' times are.
+        let seeked = [
+            (256_259, 258_928, 16_183),
+            (256_915, 261_600, 16_350),
+            (257_571, 260_256, 16_266),
+            (258_227, 259_600, 16_225),
+            (258_928, 260_928, 16_308),
+        ];
+        assert_eq!(shots_written(&seeked, 256_259), Ok(source(&seeked)));
+        // A fragment beginning on its predecessor's last decode time: the
+        // strict muxer wrote it a tick later than the clock has it, and the
+        // first picture, shown as it decodes, with it. The others keep their
+        // own times, each the first of its shot.
+        let raised = [
+            (32_001, 32_001, 2_000),
+            (32_002, 33_344, 2_084),
+            (32_672, 34_672, 2_167),
+        ];
+        assert_eq!(shots_written(&raised, 32_000), Ok(source(&raised)));
+        // No FFmpeg repair puts a reordered picture off the source's own
+        // ticks, so one that is there is not timed by guess.
+        let unexplained = [(32_000, 32_000, 2_000), (32_672, 33_345, 2_084)];
+        assert_eq!(
+            shots_written(&unexplained, 32_000),
+            Err("hdr10plus_write_refused")
+        );
+    }
+
     /// The fragment with the most bytes across the Dolby Vision fixtures: a
     /// video-only copy with a Profile 7 RPU after every sample's slices.
     fn largest_dolby_fragment() -> (plurx_core::fmp4::Init, plurx_core::fmp4::Fragment) {
@@ -1448,7 +1628,11 @@ mod hold_tests {
         mux.feed(CopyPipeEvent::Data(CopyPipeKind::Clock, clock.into_bytes()))
             .expect("its clock");
         assert_eq!(mux.canonical.len(), 1, "released to wait for its AV pair");
-        assert_eq!(mux.held(), kept, "waiting for its AV pair");
+        assert_eq!(
+            mux.held(),
+            kept + FRAGMENT_BYTES as u64,
+            "waiting for its AV pair"
+        );
         assert_eq!(mux.largest_fragment as u64, kept);
     }
 
@@ -1653,22 +1837,97 @@ mod hold_tests {
         assert_eq!(admission_charge(rate, Some(100_000), 640_000), full);
     }
 
-    /// One pipe far ahead of the other is the child's protocol fault, named
-    /// as such, never "too large".
+    /// Shared-library file 5054 (2026-12-22), a title of short keyframe
+    /// groups: whole pairs waited for the source tap and were refused as
+    /// skew at the ninth fragment, a few hundred kilobytes in. However far
+    /// one pipe is ahead, the copy pairs once the others catch up.
+    #[tokio::test]
+    async fn many_small_fragments_wait_for_a_late_pipe() {
+        let stream = plurx_core::testfixtures::video_only_pipe("closed-gop");
+        let mut reader = FragmentReader::new();
+        reader.push(&stream);
+        let (mut init, mut fragments) = (None, Vec::new());
+        while let Some(unit) = reader.next_unit().expect("the fixture parses") {
+            match unit {
+                Unit::Init(value) => init = Some(value),
+                Unit::Fragment(fragment) => fragments.push(fragment),
+                Unit::Trailer => {}
+            }
+        }
+        let init = init.expect("init");
+        assert!(2 * fragments.len() > MAX_FRAGMENTS);
+        let video = init.video().expect("video").clone();
+        let mut clock = format!("#tb 0: 1/{}\n#media_type 0: video\n", video.timescale);
+        let mut packets = 0;
+        for fragment in &fragments {
+            let track = fragment.track(video.id).expect("video");
+            let mut dts = track.base_decode_time as i64;
+            for sample in track.samples() {
+                clock.push_str(&format!(
+                    "0, {}, {}, {}, {}, 0x00000000\n",
+                    dts,
+                    dts + sample.cto,
+                    sample.duration,
+                    sample.size
+                ));
+                dts += i64::from(sample.duration);
+                packets += 1;
+            }
+        }
+        let pool = CopyMemoryPool::new(1 << 30);
+        let memory = pool
+            .acquire(1 << 29, CopyPriority::Live, tokio::time::Instant::now())
+            .await
+            .expect("memory");
+        let mut mux = mux_of(&init, &fragments[0], Arc::new(memory));
+        mux.inspect_hevc = true;
+        for (kind, bytes) in [
+            (CopyPipeKind::Av, stream.clone()),
+            (CopyPipeKind::Canonical, stream.clone()),
+            (CopyPipeKind::Clock, clock.into_bytes()),
+        ] {
+            mux.feed(CopyPipeEvent::Data(kind, bytes)).expect("held");
+        }
+        assert_eq!(mux.av.len(), fragments.len());
+        assert_eq!(mux.canonical.len(), fragments.len());
+
+        // The tap's packets, as its reader queues them.
+        for sequence in 0..packets {
+            mux.inspected.push_back(PacketInspection {
+                sequence,
+                slices: 1,
+                configuration_sha256: "configuration".into(),
+            });
+        }
+        mux.feed(CopyPipeEvent::Eof(CopyPipeKind::Diagnostic))
+            .expect("every pair");
+        assert!(mux.av.is_empty() && mux.canonical.is_empty());
+        assert_eq!(mux.queued_bytes, 0);
+    }
+
+    /// One pipe a whole segment ahead of the other is the child's protocol
+    /// fault, named as such through the step a copy takes, long before the
+    /// node's memory; a few large fragments are not.
     #[tokio::test]
     async fn skew_between_pipes_has_its_own_code() {
         let (init, fragment, _, _) = authored();
         let mut mux = mux().await;
-        mux.feed(CopyPipeEvent::Data(CopyPipeKind::Av, init))
+        let stop = tokio_util::sync::CancellationToken::new();
+        let waiting = HoldMirror::default();
+        mux.step(CopyPipeEvent::Data(CopyPipeKind::Av, init), &stop, &waiting)
+            .await
             .expect("AV init");
-        let mut refused = None;
-        for _ in 0..16 {
-            if let Err(error) = mux.feed(CopyPipeEvent::Data(CopyPipeKind::Av, fragment.clone())) {
-                refused = Some(error);
-                break;
+        // Stands for all but the last bytes of a segment's worth.
+        mux.queued_bytes = SKEW_BYTES;
+        for held in 1..=MAX_FRAGMENTS + 1 {
+            let event = CopyPipeEvent::Data(CopyPipeKind::Av, fragment.clone());
+            let fed = mux.step(event, &stop, &waiting).await;
+            if held <= MAX_FRAGMENTS {
+                fed.expect("few enough to wait whatever their size");
+            } else {
+                assert_eq!(fed.err().as_deref(), Some("copy_observation_skew"));
             }
         }
-        assert_eq!(refused.as_deref(), Some("copy_observation_skew"));
     }
 
     /// A real x265 stream whose SPS changes mid-stream, as the range child's

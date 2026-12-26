@@ -221,6 +221,7 @@ async fn store_fixture() -> Fixture {
         lease_ms: 600_000,
         renew_every: std::time::Duration::from_secs(60),
         retry_ms: 1_000,
+        retry_max_ms: 300_000,
         metrics: Arc::new(IgnoreLeaseEvents),
         copy_memory: crate::admission::CopyMemoryPool::new(1 << 30),
     };
@@ -1120,6 +1121,7 @@ impl Fixture {
             lease_ms: self.context.lease_ms,
             renew_every: self.context.renew_every,
             retry_ms: self.context.retry_ms,
+            retry_max_ms: self.context.retry_max_ms,
             metrics: Arc::new(IgnoreLeaseEvents),
             copy_memory: crate::admission::CopyMemoryPool::new(1 << 30),
         })
@@ -1371,4 +1373,38 @@ async fn a_demand_makes_its_request_before_its_source_is_idle() {
     // Dropped unbuilt, the demand's request is named for retirement.
     pending.settle_for_test(key, source, &Attempt::Discard("dropped".into()));
     assert_eq!(pending.take_dropped(), vec![made[0].0.clone()]);
+}
+
+/// A charged copy step backs off like every other analysis retry: each wait
+/// is longer than the last, up to the cap, so the default five attempts take
+/// several times longer to spend than they did at the base interval. A busy
+/// source is not charged and keeps the base interval.
+#[test]
+fn a_charged_copy_step_backs_off_and_a_busy_one_does_not() {
+    use super::work::retry_delay_ms;
+    const BASE: i64 = 5_000;
+    const MAX: i64 = 300_000;
+    let request = "0f4d7a52-9a53-4f0e-8a51-0d2f6c1b7e10";
+    let waits = (1..=6)
+        .map(|attempts| retry_delay_ms(request, attempts, BASE, MAX, true))
+        .collect::<Vec<_>>();
+    assert!(
+        waits.windows(2).all(|pair| pair[1] > pair[0]),
+        "each charged wait is longer than the last: {waits:?}"
+    );
+    assert_eq!(
+        waits,
+        (1..=6)
+            .map(|attempts| plurx_core::store::analysis_backoff_ms(request, attempts, BASE, MAX))
+            .collect::<Vec<_>>(),
+        "the analysis backoff, not a formula of its own"
+    );
+    // The waits between the default five attempts, at the least jitter.
+    let between: i64 = waits[..4].iter().sum();
+    assert!(between >= (BASE * 15) * 3 / 4, "{between}");
+    assert!(between > 4 * BASE * 2, "more than twice the fixed interval");
+    assert_eq!(retry_delay_ms(request, 60, BASE, MAX, true), MAX);
+    for attempts in [1, 5, 60] {
+        assert_eq!(retry_delay_ms(request, attempts, BASE, MAX, false), BASE);
+    }
 }

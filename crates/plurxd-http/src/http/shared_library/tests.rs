@@ -642,78 +642,143 @@ async fn sharing_catalogue_blocked_http1_body_holds_no_monitor_after_authorizati
         crate::HttpDrain::Complete
     );
 }
-#[tokio::test]
-async fn sharing_artwork_blocked_http1_http2_bytes_own_their_lease_without_a_monitor() {
+/// A grant whose first item has an 8 MiB original poster, with the opaque
+/// resource that names it.
+async fn art_fixture() -> (
+    BodyFixture,
+    plurx_core::sharing_catalogue_details::CatalogueRevisionKey,
+    plurx_core::sharing_artwork::SourceArtResource,
+) {
     use plurx_core::{
         sharing_artwork::{artwork_expiry, ArtKind, ArtVariant, SourceArtReference},
         sharing_catalogue_details::CatalogueRevisionKey,
     };
+    let mut fixture = body_fixture().await;
+    fixture.state.artwork_dir = fixture
+        ._directory
+        .path()
+        .canonicalize()
+        .expect("canonical owned path")
+        .join("artwork");
+    std::fs::create_dir(&fixture.state.artwork_dir).expect("owned artwork fixture");
+    let mut bytes = vec![23u8; 8 * 1024 * 1024];
+    bytes[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+    std::fs::write(fixture.state.artwork_dir.join("fixture.png"), bytes).expect("bounded original");
+    let identity = fixture
+        .state
+        .store
+        .sharing_identity(1000)
+        .await
+        .expect("identity");
+    let envelope =
+        CatalogueRevisionKey::generate_sealed(&fixture.state.sharing.key, identity.clone())
+            .expect("fixture key");
+    let key = CatalogueRevisionKey::open(&fixture.state.sharing.key, identity.clone(), &envelope)
+        .expect("fixture key open");
+    let writer = rusqlite::Connection::open(&fixture.path).expect("fixture writer");
+    writer
+        .execute_batch(plurx_core::store::sharing_catalogue_source::CANDIDATE_REVISION_KEY_SCHEMA)
+        .expect("candidate key only");
+    writer
+        .execute(
+            "INSERT INTO sharing_catalogue_keys VALUES(1,?1,?2,?3)",
+            rusqlite::params![
+                identity.server_id.to_string(),
+                identity.catalogue_epoch.to_string(),
+                envelope.as_stored()
+            ],
+        )
+        .expect("key selection");
+    writer
+        .execute(
+            "UPDATE items SET poster_path='fixture.png' WHERE id=?1",
+            [fixture.item],
+        )
+        .expect("poster");
+    drop(writer);
+    let now = clock_ms();
+    let resource = key
+        .issue_art(
+            &SourceArtReference {
+                server_id: identity.server_id,
+                catalogue_epoch: identity.catalogue_epoch,
+                grant_id: fixture.grant,
+                library_id: SourceId::parse(&fixture.library.to_string()).expect("library"),
+                item_id: SourceId::parse(&fixture.item.to_string()).expect("item"),
+                kind: ArtKind::Poster,
+                variant: ArtVariant::Original,
+                expires_at_ms: artwork_expiry(now).expect("expiry"),
+            },
+            now,
+        )
+        .expect("opaque resource");
+    (fixture, key, resource)
+}
+
+/// The peer guard gave this route its 3 s default while the handler budgeted
+/// 5 s, so a slow but healthy poster was refused as
+/// `sharing_authority_unavailable`. The guard is the outer bound: work inside
+/// the handler's budget is answered, and work past it is refused by the
+/// handler. Tokio time is held, so only the test moves these deadlines.
+#[tokio::test]
+async fn sharing_source_artwork_outlasts_the_short_peer_deadline() {
+    use std::time::Duration;
+    let _serial = BODY_FIXTURES.lock().await;
+    let _art_serial = super::super::shared_artwork::ART_FIXTURES.lock().await;
+    let (fixture, _key, resource) = art_fixture().await;
+    let app = sharing::peer_router(fixture.state.clone());
+    crate::ffmpeg::fragment_index_engine_digest().await;
+    tokio::time::pause();
+    for (held_for, expected, code) in [
+        (Duration::from_millis(3_500), StatusCode::OK, None),
+        (
+            Duration::from_millis(4_500),
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("sharing_art_unavailable"),
+        ),
+    ] {
+        let pause = super::super::shared_artwork::SOURCE_PAUSE.arm("source_artwork");
+        let request = Request::builder()
+            .uri(format!("/sharing/v1/art/{}", resource.as_str()))
+            .header(
+                "authorization",
+                format!("CinemaShare {}", fixture.secret.expose()),
+            )
+            .body(Body::empty())
+            .expect("art request");
+        let answer = async {
+            let response = app.clone().oneshot(request).await.expect("art answer");
+            let status = response.status();
+            let bytes = to_bytes(response.into_body(), 16 * 1024 * 1024)
+                .await
+                .expect("bounded answer");
+            (status, bytes)
+        };
+        let slow = async {
+            let held = pause.reached().await;
+            tokio::time::advance(held_for).await;
+            held.release();
+        };
+        let ((status, bytes), ()) = tokio::join!(answer, slow);
+        let shown = String::from_utf8_lossy(&bytes[..bytes.len().min(200)]);
+        assert_eq!(status, expected, "held {held_for:?}: {shown}");
+        match code {
+            None => assert_eq!(bytes.len(), 8 * 1024 * 1024),
+            Some(code) => {
+                let refusal: Value = serde_json::from_slice(&bytes).expect("typed refusal");
+                assert_eq!(refusal["code"], code, "held {held_for:?}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn sharing_artwork_blocked_http1_http2_bytes_own_their_lease_without_a_monitor() {
+    use plurx_core::sharing_artwork::ArtVariant;
     let _serial = BODY_FIXTURES.lock().await;
     let _art_serial = super::super::shared_artwork::ART_FIXTURES.lock().await;
     for h2 in [false, true] {
-        let mut fixture = body_fixture().await;
-        fixture.state.artwork_dir = fixture
-            ._directory
-            .path()
-            .canonicalize()
-            .expect("canonical owned path")
-            .join("artwork");
-        std::fs::create_dir(&fixture.state.artwork_dir).expect("owned artwork fixture");
-        let mut bytes = vec![23u8; 8 * 1024 * 1024];
-        bytes[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
-        std::fs::write(fixture.state.artwork_dir.join("fixture.png"), bytes)
-            .expect("bounded original");
-        let identity = fixture
-            .state
-            .store
-            .sharing_identity(1000)
-            .await
-            .expect("identity");
-        let envelope =
-            CatalogueRevisionKey::generate_sealed(&fixture.state.sharing.key, identity.clone())
-                .expect("fixture key");
-        let key =
-            CatalogueRevisionKey::open(&fixture.state.sharing.key, identity.clone(), &envelope)
-                .expect("fixture key open");
-        let writer = rusqlite::Connection::open(&fixture.path).expect("fixture writer");
-        writer
-            .execute_batch(
-                plurx_core::store::sharing_catalogue_source::CANDIDATE_REVISION_KEY_SCHEMA,
-            )
-            .expect("candidate key only");
-        writer
-            .execute(
-                "INSERT INTO sharing_catalogue_keys VALUES(1,?1,?2,?3)",
-                rusqlite::params![
-                    identity.server_id.to_string(),
-                    identity.catalogue_epoch.to_string(),
-                    envelope.as_stored()
-                ],
-            )
-            .expect("key selection");
-        writer
-            .execute(
-                "UPDATE items SET poster_path='fixture.png' WHERE id=?1",
-                [fixture.item],
-            )
-            .expect("poster");
-        drop(writer);
-        let now = clock_ms();
-        let resource = key
-            .issue_art(
-                &SourceArtReference {
-                    server_id: identity.server_id,
-                    catalogue_epoch: identity.catalogue_epoch,
-                    grant_id: fixture.grant,
-                    library_id: SourceId::parse(&fixture.library.to_string()).expect("library"),
-                    item_id: SourceId::parse(&fixture.item.to_string()).expect("item"),
-                    kind: ArtKind::Poster,
-                    variant: ArtVariant::Original,
-                    expires_at_ms: artwork_expiry(now).expect("expiry"),
-                },
-                now,
-            )
-            .expect("opaque resource");
+        let (fixture, key, resource) = art_fixture().await;
         let reference = resource.reference_unverified().expect("closed reference");
         assert!(key.verify_art(&resource, fixture.grant, clock_ms()).is_ok());
         let snapshot = fixture
@@ -748,7 +813,7 @@ async fn sharing_artwork_blocked_http1_http2_bytes_own_their_lease_without_a_mon
             "current source scope"
         );
         if !h2 {
-            // The handler bounds the whole request at 5 s and its pre-demand
+            // The handler bounds the whole request at 4 s and its pre-demand
             // authority re-read at 1 s. Both are real request deadlines, but
             // this block proves the variant answer and demand dedup, so the
             // engine attestation the daemon establishes once per process is

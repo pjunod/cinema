@@ -2,7 +2,7 @@
 // F+ statistics modes of segment_decode_render (FEL-RPU-REFIT-BUILD.md §3.2):
 //
 //   segment_decode_render --refit-stats SOURCE VIDEO_INDEX [--threads N]
-//                         [--frames FIRST LAST | --resume FIRST FIRST_PTS]
+//                         [--frames FIRST LAST | --resume FIRST FIRST_PTS | --sparse]
 //   segment_decode_render --dump-composed SOURCE VIDEO_INDEX FIRST LAST
 //   segment_decode_render --export-composed-topleft SOURCE VIDEO_INDEX FIRST LAST NEW_OUTPUT.yuv
 //   segment_decode_render --m7-sample-fel-v1 SOURCE VIDEO_INDEX FIRST LAST
@@ -83,6 +83,9 @@
 // rpu_scene_frames the caller rebuilds the whole title's summary from the
 // scenes before FIRST and this run's. FIRST_PTS must be a frame's pts after
 // a random-access point (exit 1 otherwise).
+//
+// --sparse decodes a sample of the title's pictures and writes its own lines
+// (refit_sparse.h).
 
 #include "refit_picture.h"
 #include "refit_compose.h"
@@ -135,12 +138,11 @@ static void refit_content(int ok, const char *reason) {
   }
 }
 
-static bool refit_emit(const struct refit_scene *scene, void *unused) {
-  (void)unused;
-  if (printf("{\"kind\":\"refit_scene\",\"first_frame\":%lld,\"frames\":%lld,"
+static bool refit_scene_line(const struct refit_scene *scene, const char *kind) {
+  if (printf("{\"kind\":\"%s\",\"first_frame\":%lld,\"frames\":%lld,"
              "\"first_pts\":%lld,\"end_pts\":%lld,\"time_base\":\"%d/%d\","
              "\"rpu_scene_frames\":[",
-             (long long)scene->first_frame, (long long)scene->frames,
+             kind, (long long)scene->first_frame, (long long)scene->frames,
              (long long)scene->first_pts, (long long)scene->end_pts, source_time_base.num,
              source_time_base.den) <= 0)
     return false;
@@ -159,9 +161,13 @@ static bool refit_emit(const struct refit_scene *scene, void *unused) {
          refit_stats_json(stdout, &scene->fit) && fputs(",\"held_out\":", stdout) != EOF &&
          refit_stats_json(stdout, &scene->held_out) && fputs("}\n", stdout) != EOF;
 }
+static bool refit_emit(const struct refit_scene *scene, void *unused) {
+  (void)unused;
+  return refit_scene_line(scene, "refit_scene");
+}
 
 // An RPU scene ends: remember its length for the summary, then pool it.
-static void refit_close_raw(void) {
+static void refit_close_raw_into(refit_emit_fn emit) {
   if (!refit_raw->frames)
     return;
   need(refit_lengths_count < REFIT_MAX_TITLE_FRAMES, "bounded scene count");
@@ -173,9 +179,12 @@ static void refit_close_raw(void) {
     refit_lengths_capacity = capacity;
   }
   refit_lengths[refit_lengths_count++] = refit_raw->frames;
-  need(refit_pool_close(refit_pooled, refit_raw, refit_emit, NULL), "scene statistics write");
+  need(refit_pool_close(refit_pooled, refit_raw, emit, NULL), "scene statistics write");
   memset(refit_raw, 0, sizeof(*refit_raw));
 }
+static void refit_close_raw(void) { refit_close_raw_into(refit_emit); }
+
+#include "refit_sparse.h"
 
 static inline uint16_t refit_code(const AVFrame *frame, int plane, int x, int y) {
   uint16_t v = ((const uint16_t *)(frame->data[plane] + (size_t)y * frame->linesize[plane]))[x];
@@ -448,6 +457,10 @@ static void refit_frame(const AVFrame *bl, const AVFrame *el, int64_t ordinal) {
                 (long long)counts[1]) > 0 &&
              fwrite(refit_records, 1, bytes, stdout) == bytes,
          "composed dump write");
+  } else if (refit_sparse) {
+    refit_sparse_picture(bl, refresh);
+    refit_composed++;
+    return;
   } else {
     // A scene starts at FIRST and at every scene_refresh_flag after it.
     if (refit_raw->frames && refresh)
@@ -477,6 +490,11 @@ static void refit_pairs(void) {
          el ? "positive decoded frame duration" : "positive M7 candidate frame duration");
     need_pairing(!el || (bl->pts == el->pts && bl->duration == el->duration),
                  "unmatched or ambiguous BL/EL PTS/duration");
+    if (refit_sparse) {
+      refit_frame(bl, el, 0);
+      drop_pair();
+      continue;
+    }
     need(last_pts == AV_NOPTS_VALUE || bl->pts > last_pts,
          "duplicate/out-of-order paired frame");
     last_pts = bl->pts;
@@ -613,7 +631,7 @@ static int refit_main(int argc, char **argv) {
                     "FIRST LAST [--area LEFT RIGHT TOP BOTTOM]");
   else
     need(argc >= 4, "usage: segment_decode_render --refit-stats SOURCE VIDEO_INDEX "
-                    "[--threads N] [--frames FIRST LAST | --resume FIRST FIRST_PTS] "
+                    "[--threads N] [--frames FIRST LAST | --resume FIRST FIRST_PTS | --sparse] "
                     "[--area LEFT RIGHT TOP BOTTOM]");
   refit_mode = true;
   // Refusals leave without exit-time teardown while decoder threads run.
@@ -661,12 +679,21 @@ static int refit_main(int argc, char **argv) {
         refit_resume_pts = refit_ticks(argv[i + 2]);
         resumed = true;
         i += 3;
+      } else if (!strcmp(argv[i], "--sparse") && !refit_sparse) {
+        refit_sparse = true;
+        i++;
+      } else if (!strcmp(argv[i], "--sparse-stride") && refit_sparse && !refit_stride_fixed &&
+                 i + 1 < argc) {
+        refit_stride = number(argv[i + 1], 1, REFIT_SPARSE_STRIDE);
+        refit_stride_fixed = true;
+        i += 2;
       } else {
         need(0, "usage: segment_decode_render --refit-stats SOURCE VIDEO_INDEX "
-                "[--threads N] [--frames FIRST LAST | --resume FIRST FIRST_PTS] "
+                "[--threads N] [--frames FIRST LAST | --resume FIRST FIRST_PTS | --sparse] "
                 "[--area LEFT RIGHT TOP BOTTOM]");
       }
     }
+    need(!refit_sparse || !(ranged || resumed), "a sparse run covers the whole title");
   }
   // Decoder chatter must not change what a refusal looks like on stderr.
   av_log_set_level(AV_LOG_QUIET);
@@ -790,6 +817,10 @@ static int refit_main(int argc, char **argv) {
     need(refit_raw && refit_pooled && refit_frame_stats[0] && refit_frame_stats[1],
          "scene statistics allocation");
   }
+  if (refit_sparse) {
+    refit_validation = calloc(1, sizeof(*refit_validation));
+    need(refit_validation != NULL, "validation statistics allocation");
+  }
   if (refit_dump)
     need(printf("{\"kind\":\"composed_dump\",\"format\":\"plurx-composed-v1\","
                 "\"time_base\":\"%d/%d\",\"first\":%lld,\"last\":%lld,\"area\":\"%s\","
@@ -812,6 +843,12 @@ static int refit_main(int argc, char **argv) {
     need(packet->size <= REFIT_MAX_PACKET_BYTES, "bounded packet size");
     if (refit_m7)
       need(++m7_packets <= M7_SAMPLE_MAX_PACKETS, "bounded M7 demux packet count");
+    if (refit_sparse) {
+      if (packet->stream_index == stream_index)
+        refit_sparse_packet(input, stream, packet);
+      av_packet_unref(packet);
+      continue;
+    }
     if (packet->stream_index == stream_index) {
       if (refit_m7) {
         need(packet->pts != AV_NOPTS_VALUE && packet->duration > 0,
@@ -859,6 +896,8 @@ static int refit_main(int argc, char **argv) {
   } else if (refit_dump) {
     need(printf("{\"kind\":\"dump_complete\",\"frames\":%lld}\n", (long long)refit_composed) > 0,
          "composed dump trailer");
+  } else if (refit_sparse) {
+    refit_sparse_finish();
   } else {
     refit_close_raw();
     need(refit_pool_finish(refit_pooled, refit_emit, NULL), "scene statistics write");
@@ -888,6 +927,7 @@ static int refit_main(int argc, char **argv) {
   avio_context_free(&refit_avio);
   movie_source_close(&refit_io);
   free(refit_raw);
+  free(refit_validation);
   free(refit_pooled);
   free(refit_frame_stats[0]);
   free(refit_frame_stats[1]);

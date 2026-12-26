@@ -22,7 +22,8 @@ internal class RemoteApi(private val authorization: Session.PlaybackAuthorizatio
     }
     private val origin = requireNotNull(Session.canonicalOrigin(authorization.origin)).toHttpUrl()
     private val http = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false).cache(null)
-        .connectTimeout(10, TimeUnit.SECONDS).readTimeout(25, TimeUnit.SECONDS).callTimeout(30, TimeUnit.SECONDS).build()
+        .connectTimeout(10, TimeUnit.SECONDS).readTimeout(25, TimeUnit.SECONDS).callTimeout(30, TimeUnit.SECONDS)
+        .addInterceptor(tv.plurx.app.data.ClusterNodeInterceptor(attaches = false)).build()
     val current get() = Session.playbackAuthorization() == authorization
     private suspend fun request(path: String, method: String = "POST", fields: JsonObject? = null, proof: Pair<String, String>? = null): JsonObject {
         check(current && authorization.token != null)

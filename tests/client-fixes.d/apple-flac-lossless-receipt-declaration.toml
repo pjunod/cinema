@@ -1,0 +1,10 @@
+# Apple claimed FLAC decode so the server's lossless rank can keep a TrueHD or
+# DTS-HD MA bed sample-exact, and only the tvOS build, which has the device
+# receipt, declares the layouts it was tested at (effort E-292F8E56AD).
+[[fixes]]
+id = "apple.flac-lossless-receipt-declaration"
+commits = ["fd7cbe0b685c8cb41f9422089d006fe17efe6d98", "1d8567e4dd3cf96799cf4c128b10ff57eed0062e"]
+source = "clients/apple/Sources/Caps.swift"
+source_anchor = "sink(\"flac\", decoded, decodeLimit: 8, tested: tvOS ? [\"5.1(side)\", \"7.1\"] : nil)"
+test = "clients/apple/Tests/AppleClientTests.swift"
+test_anchor = "testAudioSinkClaimIsSpelledAsTheVersionedEvidenceClaim"

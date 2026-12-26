@@ -21,6 +21,7 @@ pub(crate) mod source_scope;
 pub(crate) mod transactions;
 pub(crate) mod trial_domain;
 pub use codec::selected_recipe_digest;
+pub use transactions::assertion_failed;
 pub const MAX_HELD_SOURCE_VERSION_BYTES: usize = 192;
 
 #[cfg(feature = "hiqlite-contract-tests")]
@@ -235,8 +236,11 @@ pub struct AttemptClose {
 }
 
 /// An exact worker-local terminal settlement for a previously adopted winner.
-/// Created by the original physical/application owner; there is no wire
-/// decoder or resource refund capability in this Store input.
+/// Created by the original physical/application owner or, once that owner's
+/// whole process is proven gone and its custody settled, by its node from the
+/// durable row. The Store checks the same exact binding and ended route for
+/// both, never the caller's proof. There is no wire decoder or resource refund
+/// capability in this Store input.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AdoptedAttemptClose {
     pub context: MutationContext,
@@ -312,6 +316,9 @@ pub enum AttemptRefusal {
     UnsupportedPrincipal,
     StaleBinding,
     WinnerLost,
+    /// The named worker holds a durable maintenance or restart fence. Nothing
+    /// was claimed for it; another worker may still take the request.
+    WorkerFenced,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

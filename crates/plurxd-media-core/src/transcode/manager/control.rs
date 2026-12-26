@@ -216,7 +216,7 @@ impl TranscodeManager {
     /// The fMP4 init object this session actually publishes.
     ///
     /// Anything that opens the init by name — the exact-codec probe, the
-    /// Apple High-tier rewrite — must ask, because a fenced successor names
+    /// Dolby Vision record check — must ask, because a fenced successor names
     /// its init after its ownership epoch. `None` for an unknown session.
     pub async fn session_init_object(&self, session_id: &str) -> Option<String> {
         if self.vod.session_file_id(session_id).await.is_some() {

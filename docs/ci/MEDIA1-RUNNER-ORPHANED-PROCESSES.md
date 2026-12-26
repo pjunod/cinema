@@ -103,7 +103,8 @@ Cleanup is a unit operation, never a PID sweep:
    runner to report `idle`.
 2. Restart one runner service. Its `KillMode=control-group` owns every retained
    child; systemd also continues stopped tasks so its termination signal can be
-   handled.
+   handled. The runner installers now write `KillMode=mixed`, which instead
+   kills whatever is left once the runner exits.
 3. Require the unit to return to `active`, its stopped/orphan counts to be zero,
    and its Forgejo registration to return to `idle` before touching the next
    unit.

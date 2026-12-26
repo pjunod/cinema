@@ -219,6 +219,18 @@ pub(super) fn poster_cache_key(
     ))))
 }
 
+/// How long the Source works on one artwork answer. It ends inside
+/// [`SOURCE_GUARD`], so the handler's own refusal is the one that is sent.
+const SOURCE_BUDGET: std::time::Duration = std::time::Duration::from_secs(4);
+/// The peer guard's bound on this route, equal to the 5 s a receiver allows
+/// (`fetch_artwork`). The receiver's time starts first, at its dial, so a
+/// longer guard would only cover answers nobody is waiting for.
+pub(super) const SOURCE_GUARD: std::time::Duration = std::time::Duration::from_secs(5);
+/// Holds one authorized Source read, so a test can make it slow.
+#[cfg(test)]
+pub(super) static SOURCE_PAUSE: LazyLock<crate::seam_hooks::PauseSlot> =
+    LazyLock::new(Default::default);
+
 pub(super) async fn source(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -228,7 +240,7 @@ pub(super) async fn source(
     if raw.as_deref().is_some_and(|q| !q.is_empty()) {
         return Err(fail(StatusCode::BAD_REQUEST, "sharing_invalid_request"));
     }
-    tokio::time::timeout(std::time::Duration::from_secs(5),async {
+    tokio::time::timeout(SOURCE_BUDGET,async {
         if !crate::sharing::enabled(state.store.as_ref()).await.map_err(|_| unavailable())? {return Err(missing());}
         let (hash,grant)=super::shared_library::authority(&state,&headers).await?;
         let resource=SourceArtResource::parse(&resource).map_err(|_| missing())?;
@@ -237,6 +249,8 @@ pub(super) async fn source(
         let envelope=state.store.source_catalogue_revision_key(reference.server_id,reference.catalogue_epoch).await.map_err(|_| unavailable())?.ok_or_else(missing)?;
         let key=CatalogueRevisionKey::open(&state.sharing.key,selection.identity().clone(),&envelope).map_err(|_| unavailable())?;
         let reference=key.verify_art(&resource,grant,clock_ms()).map_err(|_| missing())?;
+        #[cfg(test)]
+        SOURCE_PAUSE.hold().await;
         let lease=ArtBodyLease::source(reference.variant!=ArtVariant::Original)?;
         let asset=super::images::shared_artwork_asset(&state,&selection,&hash,lease.clone()).await?;
         let Some(asset)=asset else {return Err(if reference.variant==ArtVariant::Original {missing()} else {variant_busy()});};

@@ -17,7 +17,7 @@ mod causal_tests {
     use plurx_core::cluster::clock::{ClockDecision, ClockRefusal, PeerClockOffset};
     use plurx_core::cluster::membership::{
         decode_join_token, join_token_digest, ActivitySigningKey, ClusterPeer, ClusterRole,
-        InternalPeerAuth, JoinSecrets, MembershipManager, RedeemJoinRequest,
+        InternalPeerAuth, JoinSecrets, MembershipManager, NodeHttpOrigins, RedeemJoinRequest,
         StartupMembershipAdmission,
     };
     use plurx_core::cluster::migration::select_daemon_store_observing;
@@ -247,7 +247,10 @@ mod causal_tests {
             identity,
             local,
             source_config.cluster.join_url.clone(),
-            learner_config.cluster.artwork_url.clone(),
+            NodeHttpOrigins {
+                artwork: learner_config.cluster.artwork_url.clone(),
+                client: None,
+            },
             JoinSecrets {
                 raft: payload.secrets().raft.clone(),
                 api: payload.secrets().api.clone(),

@@ -279,6 +279,7 @@ mod tests {
     fn stream(index: i64, codec: &str, channels: i64, default: bool) -> AudioStream {
         AudioStream {
             stream_id: None,
+            sample_entry: None,
             commentary: false,
             descriptions: false,
             profile: None,

@@ -66,7 +66,7 @@ def compiled_targets():
     # the build subprocess uses this stack; the runner inherits the test setting.
     result = subprocess.run([*test_command(), '--no-run', '--message-format=json'],
                             cwd=ROOT, stdout=subprocess.PIPE, check=True, text=True,
-                            env={**os.environ, 'RUST_MIN_STACK': '16777216'})
+                            env={**os.environ, 'RUST_MIN_STACK': '33554432'})
     metadata = json.loads(subprocess.check_output(['cargo','metadata','--locked','--no-deps',
                           '--format-version','1'], cwd=ROOT))
     packages = {p['id']:Path(p['manifest_path']).parent for p in metadata['packages']}

@@ -1,6 +1,6 @@
 # HDR10+ source media: what happens today, and the plan
 
-**Effort:** `E-3EDECE2CA6` · **Owner:** Claude · **Updated:** 2026-11-29 · **Backlog:** D08
+**Effort:** `E-3EDECE2CA6` · **Owner:** Claude · **Updated:** 2026-12-22 · **Backlog:** D08
 
 The goal: a title whose only dynamic metadata is HDR10+ (SMPTE ST 2094-40)
 reaches an HDR10+ display with that metadata on every delivery route,
@@ -255,11 +255,18 @@ no peak (the shared Start carries the viewer's caps), the Source:
   offered to Analysis;
 - writes each sample's shot message into both twins of every pair before
   they are verified (`ObservedCopyMux::with_hdr10plus`), timed from that
-  pair's own packet clock, the copy's exact source timeline. The same
+  pair's own packet clock, the copy's exact source timeline. That clock
+  counts the MP4 track's ticks (1/16000 for a Matroska source), so each
+  picture's time is read there and then taken to the scan's 1/1000. The same
   message in the same sample keeps the twins size-equal, as the Dolby Vision
   conversion does;
-- stops for good, leaving the pair untouched, if a pair cannot be timed
-  (another time base, no video track).
+- gives a leading picture that FFmpeg restamped after an open-GOP seek the
+  message of the time it is shown at, which near a cut can be the next
+  shot's: the clock no longer holds the picture's own time;
+- fails the copy if a pair cannot be timed: `hdr10plus_scan_time_base` (a scan
+  tick that is no whole number of the track's), `hdr10plus_no_video_track`, or
+  `hdr10plus_write_refused` (a reordered picture on no tick of the scan). No
+  byte of a refused pair is served.
 
 The HDR10+ message travels inside the shared samples. The shared Start
 response keeps its existing shape and the HDR10+ Playback info row remains
@@ -269,24 +276,22 @@ sample timing as the Source when it rehearses a generated copy.
 **Live TV** needs none: its sources are broadcast transport streams with no
 title scan, and its split path refuses Dolby Vision.
 
-Not yet: device checks on a real HDR10+ display (AC-5), including whether a
-target luminance of 0 behaves on real TVs. A rolling copy that fails before it
-publishes and retries hands over to FFmpeg's own HLS muxer, which plurx
-never parses; that retry carries plain HDR10, and the start, which claims
-only a published segment, says so.
+Checked on real displays (AC-5, AC-10): matched controls showed repeatable
+shot-dependent mapping on a laptop's built-in HDR10+ display, and the same
+generated clip played as plain HDR10 on a display without HDR10+. No HDR10+
+TV was tested, so how TVs treat a target luminance of 0 is unknown.
+
+A rolling copy that fails before it publishes and retries hands over to
+FFmpeg's own HLS muxer, which plurx never parses; that retry carries plain
+HDR10, and the start, which claims only a published segment, says so.
 
 The processed (libplacebo) grade never needs generated HDR10+. It renders
 for a reported peak only; a display with no supported peak gets the master
 grade (`display_target_policy`), which is the stripped copy or re-encode
 above. A known-peak session keeps its processed picture unchanged (AC-6).
 
-## Still to do
+## What is left
 
-1. Real titles: confirm detection and route survival with the deployed
-   FFmpeg on real HDR10+ files. This includes whether any real encode omits
-   the record on its first frame.
-2. Re-encode: the routes in the table above. Where a route cannot carry
-   it, Playback info must say so.
-3. The row for direct play, prepared re-encode successors and remote-owner
-   re-encodes.
-4. Device checks on a real HDR10+ display.
+All ten criteria of `E-3EDECE2CA6` were met on 2026-12-06, including
+detection and carriage on real titles with the deployed build. The routes
+listed under "Not carried, and why" stay as they are by decision.

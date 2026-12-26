@@ -1,7 +1,0 @@
-[[fixes]]
-id = "apple.captured-screen-hdr-claim"
-commits = ["855cce580b87836d48224eb5c1bc477da2fa7dc9"]
-source = "clients/apple/Sources/Caps.swift"
-source_anchor = "nonisolated static func presentsHDR(eligible: Bool, captured: Bool) -> Bool {"
-test = "clients/apple/Tests/ScreenCaptureHDRClaimTests.swift"
-test_anchor = "func testCapturedScreenClaimsSDROnIOSOnly() {"

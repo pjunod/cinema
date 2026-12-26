@@ -150,7 +150,9 @@ The standing server verdict this plan codes against:
   copies the video playlist's segmentation
   (`subtitle_media_playlist(&video)`), each `seg#####.vtt` is sliced from
   the cached sidecar to that segment's window, and every slice's header
-  stamps `X-TIMESTAMP-MAP=MPEGTS:<90kHz offset>,LOCAL:00:00:00.000`. Cue
+  stamps `X-TIMESTAMP-MAP=MPEGTS:<90kHz offset>,LOCAL:<the segment's start>`.
+  Cue times count from the playlist's start, so a cue that crosses segments
+  is the same cue in each of them. Cue
   alignment at resume/seek offsets is the server's job; clients just play.
 - **Forced renditions are always `DEFAULT=NO`** (`312a9ccdd`) and duplicate
   same-language tracks are `AUTOSELECT=NO` (`ab5438ca2`), so **the client

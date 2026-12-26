@@ -41,7 +41,7 @@ fn a_title_scan_pairs_every_frame_with_its_picture_and_writes_each_shot() {
         .collect();
     let size = proxy_size(640, 360).expect("size");
     let mut scan = GenerationScan::new(pictures.clone(), &forced, size);
-    let frames = run(&proxy_decode_args(&input, 0, size, None));
+    let frames = run(&proxy_decode_args(&input, 0, size, None, 1));
     assert_eq!(frames.len() % scan.frame_bytes(), 0);
     for frame in frames.chunks_exact(scan.frame_bytes()) {
         scan.push_frame(frame).expect("a frame per picture");
@@ -76,7 +76,7 @@ fn a_title_scan_pairs_every_frame_with_its_picture_and_writes_each_shot() {
     loop {
         let start = resumed.resume_start(listing.time_base, stream_start);
         assert_eq!(start.is_some(), stops > 0);
-        let frames = run(&proxy_decode_args(&input, 0, size, start));
+        let frames = run(&proxy_decode_args(&input, 0, size, start, 2));
         let mut stopped = None;
         for frame in frames.chunks_exact(resumed.frame_bytes()) {
             resumed.push_frame(frame).expect("a frame per picture");
