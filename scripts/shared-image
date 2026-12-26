@@ -91,18 +91,23 @@ SHA_PATTERN = re.compile(r"^[0-9a-f]{40}$")
 MISSING_PATTERN = re.compile(r"manifest unknown|name unknown|not found", re.IGNORECASE)
 TRANSFER_TIMEOUT = 900
 
-# One fixed tag, so taking turns never adds images to the registry.
+# One fixed tag, so taking turns leaves one tag behind, not one per deploy.
 TURN_TAG = "deploy-turn"
 TURN_LABEL = "tv.plurx.deploy-turn"
 TURN_PLATFORM = "linux/amd64"   # it never runs; one value lets every host read it
-TURN_REFRESH = 30        # how often a holder rewrites its turn
-TURN_STALE = 150         # an unchanged turn this old has lost its holder
+TURN_TIMEOUT = 30        # one Docker command on the turn, so a refresh is bounded
+TURN_REFRESH = 60        # how often a holder rewrites its turn
+TURN_STALE = 480         # an unchanged turn this old has lost its holder: outlasts
+                         # two refreshes in which every command timed out
 TURN_SETTLE = 10         # after writing, how long a competing write may take to land
-TURN_POLL = 15
+TURN_SLOW = 5            # a write slower than this may have landed on a new holder
+TURN_SLOW_SETTLE = 240   # long enough for that holder to take its turn back
+TURN_POLL = 15           # first wait between looks; grows to TURN_POLL_MAX, because
+TURN_POLL_MAX = 60       # some registries limit how often a host may pull
 TURN_JITTER = 3
 TURN_LIMIT = 3 * 3600    # one host holding on this long is stuck, not slow
 TURN_ERRORS = 3          # consecutive registry failures before deploying alone
-HEALTH_LIMIT = 1800
+HEALTH_MARGIN = 900      # past the start period the container itself allows
 EMPTY_TAR = bytes(10240)
 
 
@@ -297,7 +302,8 @@ class Registry:
 
     def read(self) -> str:
         """The current turn, or "" when no host has ever taken one."""
-        result = run("docker", "pull", "--quiet", "--platform", TURN_PLATFORM, self.ref, timeout=60)
+        result = run("docker", "pull", "--quiet", "--platform", TURN_PLATFORM, self.ref,
+                     timeout=TURN_TIMEOUT)
         if result.returncode != 0:
             detail = " ".join(result.stderr.split())
             if MISSING_PATTERN.search(detail):
@@ -310,10 +316,10 @@ class Registry:
     def write(self, value: str) -> None:
         made = subprocess.run(
             ["docker", "import", "--platform", TURN_PLATFORM, "--change", f'LABEL {TURN_LABEL}="{value}"', "-", self.ref],
-            input=EMPTY_TAR, capture_output=True, timeout=60)
+            input=EMPTY_TAR, capture_output=True, timeout=TURN_TIMEOUT)
         if made.returncode != 0:
             raise Skip(f"cannot make {self.ref} ({made.stderr.decode(errors='replace').strip()})")
-        pushed = run("docker", "push", "--quiet", self.ref, timeout=60)
+        pushed = run("docker", "push", "--quiet", self.ref, timeout=TURN_TIMEOUT)
         run("docker", "image", "rm", self.ref)
         if pushed.returncode != 0:
             raise Skip(f"cannot write {self.ref} ({' '.join(pushed.stderr.split())})")
@@ -329,7 +335,7 @@ def take_turn(registry, me: str, host: str, delay: float, sleep=time.sleep,
     errors = 0
     last, changed = None, clock()   # the turn as last seen, and when it last moved
     holder, since = "", clock()
-    waited = False
+    waited, looks = False, 0
     while True:
         try:
             value = registry.read()
@@ -339,22 +345,25 @@ def take_turn(registry, me: str, host: str, delay: float, sleep=time.sleep,
             if owner == me:
                 return  # an earlier write landed although reading it back failed
             if owner != holder:
-                holder, since = owner, clock()
+                holder, since, looks = owner, clock(), 0
                 if owner:
                     note(f"{value.split()[2]} is deploying; waiting for its turn to end")
             if owner and clock() - since >= TURN_LIMIT:
                 raise Skip(f"{value.split()[2]} has held the turn for {TURN_LIMIT // 3600} hours; not waiting")
             if owner and clock() - changed < TURN_STALE:
-                errors = 0
-                sleep(TURN_POLL)
+                errors, looks = 0, looks + 1
+                sleep(min(TURN_POLL * looks, TURN_POLL_MAX))
                 continue
             if not waited:
                 # Lets a preferred builder go first, and spreads equal hosts.
                 waited = True
                 sleep(delay + random.uniform(0, TURN_JITTER))
                 continue
+            writing = clock()
             registry.write(f"{me} 0 {host}")
-            sleep(TURN_SETTLE)
+            # A slow write can land after another host has already read back its
+            # own claim and started; that host then rewrites it (hold_turn).
+            sleep(TURN_SETTLE if clock() - writing <= TURN_SLOW else TURN_SLOW_SETTLE)
             # The last write wins; every competing host reads the same winner.
             if registry.read().split()[:1] == [me]:
                 return
@@ -381,14 +390,20 @@ def alive(pid: int) -> bool:
 def hold_turn(registry, me: str, host: str, pid: int, sleep=time.sleep,
               clock=time.monotonic, running=alive) -> None:
     """Refresh the turn until the deploy's shell ends, then free it."""
-    beat, refreshed = 0, clock()
+    beat, tried, written = 0, clock(), clock()
     while running(pid):
-        if clock() - refreshed >= TURN_REFRESH:
-            beat, refreshed = beat + 1, clock()
+        if clock() - tried >= TURN_REFRESH:
+            beat, tried = beat + 1, clock()
             try:
+                # Another host's turn here is a late claim that landed on this
+                # one, unless this turn went unrefreshed long enough to be passed
+                # over. Then the other host is deploying: leave the turn to it.
+                if registry.read().split()[:1] != [me] and clock() - written >= TURN_STALE:
+                    return
                 registry.write(f"{me} {beat} {host}")
-            except (Skip, subprocess.TimeoutExpired):
-                pass  # the next refresh retries; waiting hosts allow for several misses
+                written = clock()
+            except Exception:  # noqa: BLE001 - the next refresh retries
+                pass
         sleep(1)
     for _ in range(TURN_ERRORS):
         try:
@@ -396,16 +411,26 @@ def hold_turn(registry, me: str, host: str, pid: int, sleep=time.sleep,
             if registry.read().split()[:1] == [me]:
                 registry.write("free")
             return
-        except (Skip, subprocess.TimeoutExpired):
+        except Exception:  # noqa: BLE001 - waiting hosts pass over it in the end
             sleep(2)
 
 
 def turn(pid: int) -> None:
-    registry = Registry(repository())
+    try:
+        name = repository()
+    except Skip:
+        return  # `pull` reports it once
+    registry = Registry(name)
     raw = setting("PLURX_DEPLOY_TURN_DELAY") or "0"
     if not re.fullmatch(r"[0-9]{1,3}", raw):
         raise Skip(f"PLURX_DEPLOY_TURN_DELAY {raw!r} is not a number of seconds from 0 to 999; "
                    "deploying without taking turns")
+    if variant() != "cluster":
+        try:
+            clean_head()
+            require_standard_image()
+        except Skip:
+            return  # nothing to share and no voters to protect; `pull` says why
     me, host = uuid.uuid4().hex, re.sub(r"[^A-Za-z0-9.-]", "-", socket.gethostname()) or "host"
     try:
         take_turn(registry, me, host, int(raw))
@@ -413,27 +438,39 @@ def turn(pid: int) -> None:
         raise Skip(f"{skip}; deploying without taking turns") from skip
     # Its own session: Ctrl-C ends the deploy, and the holder then frees the turn.
     subprocess.Popen(
-        [sys.executable, str(Path(__file__).resolve()), "hold", "--pid", str(pid), "--me", me,
-         "--host", host], start_new_session=True,
+        [sys.executable, str(Path(__file__).resolve()), "hold", "--pid", str(pid), f"--me={me}",
+         f"--host={host}"], start_new_session=True,
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def settle(sleep=time.sleep, clock=time.monotonic) -> None:
     """Keep a cluster member's turn until its new container is healthy."""
-    repository()
+    try:
+        repository()
+    except Skip:
+        return  # `pull` reported it
     if variant() != "cluster":
         return
-    started = clock()
+    started, limit = clock(), HEALTH_MARGIN
     while True:
-        container = run("docker", "compose", "ps", "--quiet", "plurxd", cwd=DEPLOY).stdout.strip()
-        state = run("docker", "inspect", "--format",
-                    "{{if .State.Health}}{{.State.Health.Status}}{{end}}", container).stdout.strip()
+        try:
+            container = run("docker", "compose", "ps", "--quiet", "plurxd", cwd=DEPLOY).stdout.strip()
+            seen = run("docker", "inspect", "--format",
+                       "{{if .State.Health}}{{.State.Health.Status}}{{end}} "
+                       "{{with .Config.Healthcheck}}{{printf \"%d\" .StartPeriod}}{{end}}",
+                       container).stdout.split()
+        except subprocess.TimeoutExpired:
+            seen = ["starting"]  # a busy Docker says nothing about the container
+        state = seen[0] if seen else ""
+        if len(seen) == 2 and seen[1].isdigit():
+            limit = int(seen[1]) / 1e9 + HEALTH_MARGIN
         if state == "healthy":
             return
         if state != "starting":
-            raise Skip(f"plurxd is {state or 'not reporting its health'}; check this host")
-        if clock() - started >= HEALTH_LIMIT:
-            raise Skip(f"plurxd is not healthy after {HEALTH_LIMIT // 60} minutes; check this host")
+            raise Skip(f"plurxd is {state or 'not reporting its health'}; check this host "
+                       "before the others start this commit")
+        if clock() - started >= limit:
+            raise Skip(f"plurxd is not healthy after {limit / 60:.0f} minutes; check this host")
         sleep(5)
 
 

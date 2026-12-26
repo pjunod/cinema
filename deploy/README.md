@@ -438,15 +438,21 @@ one. Hosts take turns, so started together they still compile once:
    against that image and starts it without compiling. The log line names the
    image ID it used.
 
-A cluster member keeps the turn until its container is healthy, so two voters
-are never restarted together. The turn is one small image in the same
+A cluster member keeps the turn until its container is healthy, so voters
+restart one at a time. If it turns unhealthy instead, that host says so, but the
+next one still goes ahead: deploy a risky commit to one host first. The turn is one small image in the same
 repository, tagged `deploy-turn`, that the deploying host refreshes. It ends
 with the deploy, including after a failed build or Ctrl-C. If a host loses
-power, the next one goes ahead after about three minutes. If the registry
+power, the next one goes ahead after about ten minutes. If the registry
 cannot carry the turn, the host says so and deploys on its own.
 
 Any host may win the first turn. If one compiles much slower, make it wait
 longer to claim one, in seconds, in its `deploy/.env`: `PLURX_DEPLOY_TURN_DELAY=30`.
+
+Hosts that share a repository share the turn, whatever their architecture or
+cluster. Give separate clusters separate repositories if they should not wait
+for each other. A waiting host looks at the tag about once a minute; on a
+registry that limits pulls, such as Docker Hub, that counts towards the limit.
 
 Things to know:
 

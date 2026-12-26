@@ -5,11 +5,13 @@ from __future__ import annotations
 import importlib.machinery
 import importlib.util
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 from pathlib import Path
@@ -297,6 +299,7 @@ class FakeRegistry:
 
     def __init__(self, hosts: Hosts, value: str = "") -> None:
         self.hosts, self.value, self.down, self.writes = hosts, value, None, 0
+        self.slow: dict[str, float] = {}  # a host's first write takes this long
 
     def _check(self) -> None:
         if self.down is not None:
@@ -308,7 +311,7 @@ class FakeRegistry:
         return self.value
 
     def write(self, value: str) -> None:
-        self.hosts.sleep(2)
+        self.hosts.sleep(self.slow.pop(value.split()[0], 2))
         self._check()
         self.value = value
         self.writes += 1
@@ -350,17 +353,44 @@ class DeployTurnCase(unittest.TestCase):
     def kinds(self, kind: str) -> list[str]:
         return [name for name, what, _ in self.events if what == kind]
 
+    def assertSerial(self, names) -> None:
+        spans = sorted(
+            (next(at for n, w, at in self.events if (n, w) == (name, "start")),
+             next(at for n, w, at in self.events if (n, w) == (name, "end")))
+            for name in names)
+        for (_, ended), (started, _) in zip(spans, spans[1:]):
+            self.assertGreaterEqual(started, ended - 5)
+
+    def test_a_slow_claim_does_not_make_a_second_holder(self):
+        for seconds in (6, 14, 29, 80):
+            with self.subTest(seconds=seconds):
+                self.setUp()
+                self.registry.slow = {"b": seconds}
+                self.hosts.run(a=self.deploy("a"), b=self.deploy("b"))
+                self.assertEqual(len(self.kinds("build")), 1)
+                self.assertSerial("ab")
+
+    def test_a_holder_that_was_passed_over_leaves_its_successor_alone(self):
+        script, registry, hosts = self.script, self.registry, self.hosts
+        registry.value = "a 0 a"
+        def holder() -> None:
+            script.hold_turn(registry, "a", "a", 1, hosts.sleep, hosts.clock,
+                             lambda _pid: hosts.now < 3000)
+            self.events.append(("a", "end", hosts.now))
+        def outage() -> None:
+            hosts.sleep(70)
+            registry.down = script.Skip("refused")
+            hosts.sleep(script.TURN_STALE + 60)
+            registry.down, registry.value = None, "b 0 b"
+        hosts.run(a=holder, outage=outage)
+        self.assertEqual(registry.value, "b 0 b")
+
     def test_hosts_started_together_build_once_and_never_overlap(self):
         self.hosts.run(a=self.deploy("a"), b=self.deploy("b"), c=self.deploy("c"))
         self.assertEqual(len(self.kinds("build")), 1)
         self.assertEqual(len(self.kinds("pull")), 2)
-        spans = sorted(
-            (next(at for n, w, at in self.events if (n, w) == (name, "start")),
-             next(at for n, w, at in self.events if (n, w) == (name, "end")))
-            for name in "abc")
-        for (_, ended), (started, _) in zip(spans, spans[1:]):
-            self.assertGreaterEqual(started, ended - 5)
-        self.assertLess(self.hosts.now, 1200 + 2 * 60 + 200)
+        self.assertLess(self.hosts.now, 1200 + 2 * 60 + 300)
+        self.assertSerial("abc")
         self.assertEqual(self.registry.value, "free")
 
     def test_a_preferred_builder_goes_first(self):
@@ -374,7 +404,7 @@ class DeployTurnCase(unittest.TestCase):
     def test_a_dead_holder_is_passed_over(self):
         self.hosts.run(a=self.deploy("a", dies=True), b=self.deploy("b", delay=30))
         start = next(at for name, what, at in self.events if (name, what) == ("b", "start"))
-        self.assertLess(start, self.script.TURN_STALE + 120)
+        self.assertLess(start, self.script.TURN_STALE + 180)
         self.assertEqual(self.kinds("build"), ["a", "b"])
 
     def test_a_registry_that_cannot_carry_turns_leaves_hosts_on_their_own(self):
@@ -390,7 +420,7 @@ class DeployTurnCase(unittest.TestCase):
             self.registry.down = subprocess.TimeoutExpired("docker", 60)
         with self.assertRaises(self.script.Skip):
             self.hosts.run(a=self.deploy("a"), outage=outage)
-        self.assertLess(self.hosts.now, 120)
+        self.assertLess(self.hosts.now, 180)
 
     def test_a_holder_that_never_finishes_is_not_waited_for_forever(self):
         def stuck() -> None:
@@ -414,9 +444,14 @@ class DeployTurnCase(unittest.TestCase):
         self.assertFalse(self.script.alive(shell.pid))
 
     def test_settle_waits_for_a_cluster_member_only(self):
-        states = iter(["starting", "starting", "healthy"])
+        minutes = 43
+        states = iter(["starting", "busy", "healthy"])
         def docker(*args, **_kwargs):
             out = "container" if "ps" in args else next(states)
+            if out == "busy":
+                raise subprocess.TimeoutExpired("docker", 60)
+            if out != "container":
+                out += f" {minutes * 60 * 10 ** 9}"
             return subprocess.CompletedProcess(args, 0, out + "\n", "")
         naps: list[float] = []
         with mock.patch.dict(os.environ, PLURX_IMAGE_REPOSITORY=REPOSITORY, PLURXD_VARIANT="cluster"), \
@@ -426,9 +461,64 @@ class DeployTurnCase(unittest.TestCase):
             states = iter(["unhealthy"])
             with self.assertRaisesRegex(self.script.Skip, "unhealthy"):
                 self.script.settle(naps.append)
+            # A voter still starting inside its own start period keeps the turn.
+            now = [0.0]
+            states = iter(["starting"] * 100000)
+            with self.assertRaisesRegex(self.script.Skip, "not healthy after"):
+                self.script.settle(lambda seconds: now.__setitem__(0, now[0] + seconds), lambda: now[0])
+            self.assertGreater(now[0], minutes * 60)
             os.environ["PLURXD_VARIANT"] = "standalone"
             self.script.settle(naps.append)
         self.assertEqual(len(naps), 2)
+
+    def test_turn_refreshes_through_docker_until_the_deploy_shell_ends(self):
+        """The real script, its holder process and Docker's commands, on a file registry."""
+        docker = """#!/bin/sh
+case "$1" in
+  pull) [ -f "$STUB_TAG" ] || { echo "manifest unknown" >&2; exit 1; } ;;
+  import) cat >/dev/null; printf '%s\\n' "$5" | sed 's/^LABEL tv.plurx.deploy-turn="//; s/"$//' > "$STUB_TAG.local" ;;
+  push) cp "$STUB_TAG.local" "$STUB_TAG"; cat "$STUB_TAG" >> "$STUB_TAG.log" ;;
+  image) case "$2 $4" in *tv.plurx.deploy-turn*) cat "$STUB_TAG" ;; "rm "*) ;; *) exit 97 ;; esac ;;
+  *) exit 98 ;;
+esac
+"""
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            (directory / "scripts").mkdir()
+            (directory / "deploy").mkdir()
+            source = SCRIPT.read_text(encoding="utf-8")
+            for name, value in (("TURN_SETTLE", 0), ("TURN_JITTER", 0), ("TURN_REFRESH", 1)):
+                source, count = re.subn(rf"(?m)^{name} = [0-9]+", f"{name} = {value}", source)
+                self.assertEqual(count, 1)
+            script = directory / "scripts" / "shared-image"
+            script.write_text(source, encoding="utf-8")
+            stub = directory / "docker"
+            stub.write_text(docker, encoding="utf-8")
+            stub.chmod(0o755)
+            tag = directory / "tag"
+            environment = dict(
+                os.environ, PATH=f"{directory}:{os.environ['PATH']}", STUB_TAG=str(tag),
+                PLURX_IMAGE_REPOSITORY=REPOSITORY, PLURXD_VARIANT="cluster")
+            environment.pop("PLURX_DEPLOY_TURN_DELAY", None)
+            shell = subprocess.Popen(["sleep", "60"])
+            try:
+                result = subprocess.run(
+                    [sys.executable, str(script), "turn", "--pid", str(shell.pid)],
+                    env=environment, capture_output=True, text=True, timeout=30)
+                self.assertEqual((result.returncode, result.stderr), (0, ""))
+                self.assertEqual(len(tag.read_text().split()), 3)
+                log = directory / "tag.log"
+                def wait_for(ready) -> None:
+                    deadline = time.monotonic() + 20
+                    while not ready():
+                        self.assertLess(time.monotonic(), deadline, log.read_text())
+                        time.sleep(0.05)
+                wait_for(lambda: any(line.split()[1:2] == ["1"] for line in log.read_text().splitlines()))
+                self.assertNotIn("free", log.read_text())
+            finally:
+                shell.kill()
+                shell.wait()
+            wait_for(lambda: tag.read_text().strip() == "free")
 
 
 class HostSettingsCase(unittest.TestCase):
