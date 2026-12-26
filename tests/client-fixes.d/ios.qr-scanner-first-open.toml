@@ -2,7 +2,7 @@
 # was started once with a refusal ignored.
 [[fixes]]
 id = "ios.qr-scanner-first-open"
-commits = ["a25670950cc21100a0079eb60413832ef874f228", "cfe7b2f61429c92721c8e709322c0346a5ca2b35"]
+commits = ["a25670950cc21100a0079eb60413832ef874f228", "cfe7b2f61429c92721c8e709322c0346a5ca2b35", "154ec907cc05c7be6d45c1a94bb26ca4c4fede65"]
 source = "clients/apple/Sources/AuthViews.swift"
 source_anchor = "let started = await QRCodeScannerStart.run {"
 test = "clients/apple/Tests/SharedSharingManagementTests.swift"
