@@ -5352,7 +5352,6 @@ assert.equal(context.ACT_TIMER, null);
         apple = local("macOS", "ARM64", "lab", "apple", "xcode-27.2")
         ci_store = "    runs-on: [ci-nonvoter-store]"
         ci_topology = local("Linux", "X64", "lab", "ci-topology")
-        release_general = "    runs-on: [self-hosted, Linux, X64, lab, general]"
         release_high_cpu = (
             "    runs-on: [self-hosted, Linux, X64, lab, general, high-cpu]"
         )
@@ -5496,8 +5495,10 @@ assert.equal(context.ACT_TIMER, null);
                         f"{path}:{name} must verify each architecture natively",
                     )
                     continue
-                expected = release_general if name in {"resolve", "index"} else release_high_cpu
-                self.assertEqual(expected, runs_on.group(0), f"{path}:{name}")
+                # Each uses the host's Docker daemon. Plain `general` also
+                # selects container runners that have none: two media runtime
+                # publications failed there on 2026-12-26.
+                self.assertEqual(release_high_cpu, runs_on.group(0), f"{path}:{name}")
 
         for name, block in workflow_job_blocks(
             ".forgejo/workflows/rust-audit.yml"
@@ -5977,12 +5978,9 @@ assert.equal(context.ACT_TIMER, null);
         # it is outside. A job leaves this table by entering the image;
         # nothing is added to it without a reason of the same kind.
         outside = {
-            # Their subject is the runner host's Docker daemon (manifest
-            # push, registry copy, buildx inspect); a job container is given
-            # no daemon socket.
-            (".forgejo/workflows/media-runtime.yml", "index"),
+            # Its subject is the runner host's Docker daemon (registry copy);
+            # a job container is given no daemon socket.
             (".github/workflows/media-runtime-public.yml", "copy"),
-            (".forgejo/workflows/publish-release.yml", "resolve"),
             # Runs the image `ci-image.yml` has just published, before any
             # lane pins it, with the same options, credential and shell.
             (".forgejo/workflows/ci-image.yml", "probe"),
