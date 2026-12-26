@@ -3313,14 +3313,24 @@ async fn a_timed_out_settlement_finishes_detached_and_replays_durably() {
         route.incarnation_id
     );
 
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    let committed_before_retry = fixture
-        .state
-        .store
-        .media_session_route_for_playback(&route.principal, &route.playback_id)
-        .await
-        .expect("pointer after detached settlement")
-        .expect("the detached settlement committed the successor");
+    // No request is outstanding, so only the detached task can move the pointer.
+    let committed_before_retry = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let current = fixture
+                .state
+                .store
+                .media_session_route_for_playback(&route.principal, &route.playback_id)
+                .await
+                .expect("pointer after detached settlement")
+                .expect("a session stays current throughout the settlement");
+            if current.incarnation_id != route.incarnation_id {
+                break current;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the detached settlement committed the successor");
     assert_eq!(
         committed_before_retry.incarnation_id, staged.staged_incarnation_id,
         "the timed-out request's detached task, not the retry, must advance the pointer"

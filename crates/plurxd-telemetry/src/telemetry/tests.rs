@@ -1331,9 +1331,13 @@ async fn emit_stays_synchronous_under_a_wedged_writer_and_the_queue_stays_bounde
 
 #[test]
 fn a_store_outliving_its_writer_runtime_cannot_reuse_a_stale_sink() {
+    // Tokio does not advance a paused clock while the store's blocking work
+    // runs, so the wait below ends early only if the writer has stopped, not
+    // because the machine is slow.
     let runtime = || {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
+            .start_paused(true)
             .build()
             .expect("runtime")
     };

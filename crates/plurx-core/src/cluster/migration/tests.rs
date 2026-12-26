@@ -1975,9 +1975,14 @@ async fn restored_join_admission_fixture() {
 }
 
 #[cfg(feature = "hiqlite-store")]
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_accepted_join_that_never_answers_is_reported_as_ambiguous() {
     use axum::routing::post;
+
+    const TIMEOUT: Duration = Duration::from_millis(50);
+    // Only the accepted request moves the clock, so the client cannot time out
+    // before the coordinator has the request, however slow the machine is.
+    let _clock_held = crate::occupy_blocking_thread();
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -1986,17 +1991,20 @@ async fn an_accepted_join_that_never_answers_is_reported_as_ambiguous() {
     tokio::spawn(async move {
         let app = axum::Router::new().route(
             "/join",
-            post(|| async { std::future::pending::<axum::http::StatusCode>().await }),
+            post(|| async {
+                tokio::time::advance(TIMEOUT).await;
+                std::future::pending::<axum::http::StatusCode>().await
+            }),
         );
         let _ = axum::serve(listener, app).await;
     });
     let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_millis(50))
-        .timeout(Duration::from_millis(50))
+        .connect_timeout(TIMEOUT)
+        .timeout(TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("bounded test client");
-    let started = std::time::Instant::now();
+    let started = tokio::time::Instant::now();
 
     let error = post_join_url(
         &client,

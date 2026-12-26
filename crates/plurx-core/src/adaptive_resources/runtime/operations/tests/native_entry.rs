@@ -153,9 +153,7 @@ async fn expired_original_continuous_cutoff_closes_native_entry_and_keeps_the_ch
     let original = clock
         .capture_continuous()
         .expect("actual Linux clock")
-        .deadline_after(std::time::Duration::from_millis(50))
-        .expect("original live cutoff");
-    std::thread::sleep(std::time::Duration::from_millis(100));
+        .expired_for_test();
 
     let (enter, entered) = oneshot::channel();
     assert!(matches!(

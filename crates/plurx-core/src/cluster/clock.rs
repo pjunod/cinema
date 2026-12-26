@@ -1759,6 +1759,15 @@ impl ContinuousClockCapture {
         })
     }
 
+    /// A local cutoff that has passed on every clock: it is the instant of the
+    /// capture itself. A test that minted a short live cutoff and slept past it
+    /// failed when a busy machine let the cutoff pass before the mint did.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn expired_for_test(&self) -> ContinuousDeadline {
+        self.deadline(Duration::ZERO, ContinuousMint::Local)
+            .expect("the anchor is its own cutoff")
+    }
+
     /// Local mint: fix a cutoff from the original anchor, validated on local
     /// evidence only. A delayed caller therefore expires instead of receiving
     /// a fresh window. Used by local creates and the worker's CONTROL cutoff.

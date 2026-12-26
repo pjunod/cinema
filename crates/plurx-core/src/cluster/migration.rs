@@ -9769,7 +9769,7 @@ pub mod status {
             );
         }
 
-        #[tokio::test]
+        #[tokio::test(start_paused = true)]
         async fn idle_observer_republishes_and_stops_on_cancellation() {
             let (_sender, receiver) =
                 tokio::sync::watch::channel(local_sample(7, Some(42), Some(1)));
@@ -9803,7 +9803,7 @@ pub mod status {
                 .expect("observer task");
         }
 
-        #[tokio::test]
+        #[tokio::test(start_paused = true)]
         async fn watch_change_publishes_without_waiting_for_the_fallback_tick() {
             let (sender, receiver) =
                 tokio::sync::watch::channel(local_sample(7, Some(42), Some(1)));
@@ -9823,7 +9823,7 @@ pub mod status {
             ));
             tokio::time::timeout(Duration::from_millis(100), async {
                 while snapshots.load(Ordering::Relaxed) < 1 {
-                    tokio::task::yield_now().await;
+                    tokio::time::sleep(Duration::from_millis(1)).await;
                 }
             })
             .await
@@ -9834,7 +9834,7 @@ pub mod status {
                 .expect("publish watch change");
             tokio::time::timeout(Duration::from_millis(100), async {
                 while snapshots.load(Ordering::Relaxed) < 2 {
-                    tokio::task::yield_now().await;
+                    tokio::time::sleep(Duration::from_millis(1)).await;
                 }
             })
             .await

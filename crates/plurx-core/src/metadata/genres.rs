@@ -526,15 +526,6 @@ mod tests {
         RequestInFlight,
     }
 
-    /// Occupy one of the runtime's blocking threads until the returned guard
-    /// is dropped.
-    #[must_use]
-    fn occupy_blocking_thread() -> std::sync::mpsc::Sender<()> {
-        let (guard, dropped) = std::sync::mpsc::channel();
-        tokio::task::spawn_blocking(move || dropped.recv());
-        guard
-    }
-
     /// Drive `pass` until `reached` holds, then drop it: a crash at a known
     /// await, with no chance to tidy up.
     ///
@@ -562,7 +553,7 @@ mod tests {
                     return std::task::Poll::Ready(());
                 }
                 polled = true;
-                let _no_store_call_finishes = occupy_blocking_thread();
+                let _no_store_call_finishes = crate::occupy_blocking_thread();
                 assert!(
                     pass.as_mut().poll(cx).is_pending(),
                     "the pass must be cut short, but it finished first"
@@ -608,7 +599,7 @@ mod tests {
         // whenever the runtime is idle, which includes waiting for a socket.
         // It does not jump while a blocking task is running, so keep one
         // running.
-        let _clock_held = occupy_blocking_thread();
+        let _clock_held = crate::occupy_blocking_thread();
         let (store, ids) = seed(TITLES as i64).await;
         let hits = Arc::new(std::sync::Mutex::new(Vec::new()));
         let base = serve(details_mock(hits.clone(), false)).await;

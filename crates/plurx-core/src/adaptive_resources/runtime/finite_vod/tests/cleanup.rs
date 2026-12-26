@@ -908,9 +908,7 @@ async fn expired_original_continuous_cutoff_refuses_r_before_any_reservation() {
     let original = clock
         .capture_continuous()
         .expect("actual Linux clock")
-        .deadline_after(Duration::from_millis(50))
-        .expect("original live cutoff");
-    std::thread::sleep(Duration::from_millis(100));
+        .expired_for_test();
     let (runtime, result) = original_owner_with_cutoff(root.path(), false, 1, Some(original));
     let Err(error) = result else {
         panic!("an expired original cutoff must not admit an R owner");
