@@ -60,7 +60,8 @@ may have used the fan-out.
 `ci.yml` is not a key input, and any branch can dispatch it. A `ci.yml` run's
 evidence therefore counts only when the `ci.yml` it ran is byte-identical to
 the head's, the same rule as a development check's `compile.yml`. Its stage
-jobs log `workflow_dispatch`, the only way `ci.yml` starts.
+jobs must log `workflow_call`, as the jobs of a called workflow do even when
+the caller was dispatched. The jobs of `ci.yml` itself log `workflow_dispatch`.
 
 ## What it does not prove
 
@@ -69,10 +70,5 @@ declared serial ignored ones. The five partitions of `ci.yml` also run these,
 which need their own job when the partitions go:
 
 - the workspace doctests;
-- `make fmt-check`, `spike-lock-check`, `lint` and
-  `test-socket-permission-check`.
-
-A caller's job must have the id `rust_units`: the stage's jobs are recognised
-in the forge's logs by that prefix. That jobs called from a dispatched
-`ci.yml` log `workflow_dispatch` is assumed, not yet observed. If they do not,
-every such receipt is refused.
+- `make fmt-check`, `spike-lock-check`, `lint`,
+  `test-socket-permission-check` and `vodencode-restart-check`.

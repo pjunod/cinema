@@ -621,15 +621,15 @@ reason = "reads member manifests"
         self.assertEqual(self.adopted(self.forge(workflow="main-fast-lane.yml")), set())
 
     def test_receipts_from_a_ci_yml_caller_of_the_stage_are_adopted(self):
-        # ci.yml starts only by dispatch, so its stage jobs log that event.
+        # ci.yml is dispatched, but the jobs of a workflow it calls log the call.
         self.assertIn("ci.yml", ru.RECEIPT_WORKFLOWS)
         self.repo.write(ru.CI_PATH, "name: ci\n")
         self.commit = self.repo.commit("ci")
         self.key = ru.Keys(ru.Tree(self.commit, self.repo.root), self.config).key("app")
-        self.assertEqual(self.adopted(self.forge(workflow="ci.yml"), head=self.commit), set(self.passes))
-        for event in ("workflow_call", "pull_request"):
-            with self.subTest(event=event):
-                self.assertEqual(self.adopted(self.forge(workflow="ci.yml", event=event), head=self.commit), set())
+        self.assertEqual(self.adopted(self.forge(workflow="ci.yml", event="workflow_call"), head=self.commit),
+                         set(self.passes))
+        # A job of ci.yml itself, only named like the stage's.
+        self.assertEqual(self.adopted(self.forge(workflow="ci.yml"), head=self.commit), set())
 
     def test_a_ci_yml_run_counts_only_if_it_ran_the_heads_ci_yml(self):
         # Any branch may dispatch ci.yml, and ci.yml is not a key input.
@@ -638,8 +638,9 @@ reason = "reads member manifests"
         self.key = ru.Keys(ru.Tree(self.commit, self.repo.root), self.config).key("app")
         self.repo.write(ru.CI_PATH, "name: ci\n# fake verdict and shard jobs\n")
         head = self.repo.commit("another ci.yml")
-        self.assertEqual(self.adopted(self.forge(workflow="ci.yml"), head=head), set())
-        self.assertEqual(self.adopted(self.forge(workflow="ci.yml")), set())
+        called = {"workflow": "ci.yml", "event": "workflow_call"}
+        self.assertEqual(self.adopted(self.forge(**called), head=head), set())
+        self.assertEqual(self.adopted(self.forge(**called)), set())
 
     def test_ci_yml_is_not_a_key_input(self):
         harness = ru.Config.load((ROOT / ru.CONFIG).read_text()).harness
@@ -922,10 +923,11 @@ class WorkspaceReceiptTests(unittest.TestCase):
         return ru.workspace_receipt(plan, self.RUN, outcome)
 
     def run_forge(self, receipt, history=None, shard_log=None, publisher=ru.JOB_VERDICT, upload=True,
-                  commit=None, workflow="rust-units.yml", stated=None, attempts=(1, 1)):
+                  commit=None, workflow="rust-units.yml", stated=None, attempts=(1, 1), event=None):
         """The forge's record of run 60, which published `receipt`; other paths go to `history`."""
         ran = {test: "PASS" for entry in receipt["crates"].values() for test in entry["passed"]}
         job_id = "verdict" if publisher == ru.JOB_VERDICT else "gate"
+        event = event or ("workflow_call" if workflow == "ci.yml" else "workflow_dispatch")
         uploaded = (f"Artifact {ru.ARTIFACT_WORKSPACE.format(run=self.RUN)} has been successfully uploaded!\n"
                     if upload else "")
         uploaded = f"2026-11-12T10:00:00.1Z {ru.workspace_statement(stated or receipt)}\n" + uploaded
@@ -936,8 +938,8 @@ class WorkspaceReceiptTests(unittest.TestCase):
                 {"id": 602, "name": ru.JOB_SHARD.format(index=1) + " (1)", "status": "success",
                  "attempt": attempts[1]},
                 {"id": 603, "name": ru.JOB_SHARD.format(index=2) + " (2)", "status": "cancelled"}],
-            "/actions/jobs/601/logs": (self.task(job_id) + uploaded).encode(),
-            "/actions/jobs/602/logs": (self.task("shard") + (shard_log if shard_log is not None
+            "/actions/jobs/601/logs": (self.task(job_id, event) + uploaded).encode(),
+            "/actions/jobs/602/logs": (self.task("shard", event) + (shard_log if shard_log is not None
                                                              else evidence_log(ran, 0))).encode(),
         }
 
@@ -987,6 +989,16 @@ class WorkspaceReceiptTests(unittest.TestCase):
                      forge=self.run_forge(gate, publisher=ru.JOB_GATE, shard_log=evidence_log({}, 4)))
         # A ci.yml run's own ci.yml is the head's only if the head has one.
         self.refused(receipt, "ci.yml is absent", forge=self.run_forge(receipt, workflow="ci.yml"))
+
+    def test_a_ci_yml_run_that_called_the_stage_is_accepted(self):
+        self.repo.write(ru.CI_PATH, "name: ci\n")
+        self.commit = self.repo.commit("ci")
+        self.keys = ru.Keys(ru.Tree(self.commit, self.repo.root), self.config)
+        receipt = self.receipt()
+        self.assertEqual(self.verify(receipt, forge=self.run_forge(receipt, workflow="ci.yml")),
+                         dict.fromkeys(self.keys.units, 2))
+        self.refused(receipt, "was not the stage's verdict job",
+                     forge=self.run_forge(receipt, workflow="ci.yml", event="workflow_dispatch"))
 
     def test_a_receipt_changed_after_its_job_wrote_it_is_refused(self):
         written, receipt = self.receipt(), self.receipt()

@@ -117,10 +117,12 @@ COMPILE_WORKFLOW = "compile.yml"
 LANE_FEATURES = ("plurxd/cluster",)
 COMPILE_PATH = ".forgejo/workflows/compile.yml"
 JOB_COMPILE = "compile"
-# Workflows whose runs start only by dispatch, so their stage jobs log that
-# event: the stage itself, the compile workflow and ci.yml (manual only). The
-# main lane calls the stage from a pull request, which never logs a dispatch.
-DISPATCHED_WORKFLOWS = ("rust-units.yml", COMPILE_WORKFLOW, "ci.yml")
+# Workflows whose own jobs are the stage's, started only by dispatch, so those
+# jobs log that event. The main lane and ci.yml call the stage instead, and a
+# called job logs `workflow_call` even when its caller was dispatched (ci.yml
+# runs 20732 and 20735). A job of ci.yml itself logs the dispatch, so one that
+# only borrows a stage job's name is refused.
+DISPATCHED_WORKFLOWS = ("rust-units.yml", COMPILE_WORKFLOW)
 # ci.yml is not a key input (it changes far more often than the stage, and
 # would re-key every crate), and any branch may dispatch it. A ci.yml run's
 # evidence therefore counts only when the ci.yml that ran is byte-identical to
