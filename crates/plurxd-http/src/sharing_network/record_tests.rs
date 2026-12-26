@@ -22,6 +22,13 @@ pub(crate) struct Api {
     /// The open device invites, by ID, with their device.
     invites: BTreeMap<String, String>,
     calls: Vec<String>,
+    /// The status an unknown invite is refused with, when not 404. Tailscale
+    /// answers a user-owned key with 400.
+    unknown_invite: Option<u16>,
+    /// Invites that exist but cannot be read: 400 as well.
+    unreadable: Vec<String>,
+    /// Answer every list of a device's invites with this body instead.
+    invite_list: Option<&'static str>,
     /// Refuse to end any share.
     keep_shares: bool,
     /// How long a created share takes to be answered.
@@ -69,10 +76,30 @@ async fn serve_api(api: Shared) -> String {
     ) -> std::result::Result<Json<Value>, StatusCode> {
         let mut api = api.lock().expect("api");
         api.calls.push(format!("get {id}"));
+        if api.unreadable.contains(&id) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
         let known = api.invites.contains_key(&id);
+        let unknown = StatusCode::from_u16(api.unknown_invite.unwrap_or(404)).expect("status");
         known
             .then(|| Json(json!({"id":id,"accepted":false})))
-            .ok_or(StatusCode::NOT_FOUND)
+            .ok_or(unknown)
+    }
+    /// As Tailscale does, `null` rather than an empty list.
+    async fn invites(State(api): State<Shared>, Route(device): Route<String>) -> String {
+        let mut api = api.lock().expect("api");
+        api.calls.push(format!("invites {device}"));
+        if let Some(body) = api.invite_list {
+            return body.to_owned();
+        }
+        let of_device = api.invites.iter().filter(|(_, on)| **on == device);
+        let rows: Vec<Value> = of_device
+            .map(|(id, _)| json!({"id":id,"accepted":false}))
+            .collect();
+        if rows.is_empty() {
+            return "null".into();
+        }
+        json!(rows).to_string()
     }
     async fn revoke(State(api): State<Shared>, Route(id): Route<String>) -> StatusCode {
         let mut api = api.lock().expect("api");
@@ -165,7 +192,7 @@ async fn serve_api(api: Shared) -> String {
         .route("/users/{id}", get(user))
         .route("/device-invites/-/accept", post(accept))
         .route("/device-invites/{id}", get(invite).merge(delete(revoke)))
-        .route("/device/{id}/device-invites", post(share))
+        .route("/device/{id}/device-invites", get(invites).post(share))
         .route("/device/{id}", delete(remove_device))
         .route("/device/{id}/key", post(keep_device))
         .route("/tailnet/-/keys", post(mint))
@@ -677,6 +704,90 @@ async fn a_present_device_keeps_its_unknown_outcome_and_loses_only_ended_shares(
     let calls = cluster.calls();
     assert!(calls.contains(&"delete 500".to_owned()));
     assert!(!calls.iter().any(|call| call.ends_with("501")));
+}
+
+/// The three records that stayed on the reported cluster: their devices still
+/// exist, and Tailscale answers 400, not 404, for the ended invites.
+#[tokio::test]
+async fn an_ended_invite_refused_with_400_is_finished_from_the_devices_own_list() {
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", true);
+    authorize(&a, KEY_A).await.expect("holder");
+    cluster.api.lock().expect("api").unknown_invite = Some(400);
+    // First the device has no invite left at all, then one of someone else's.
+    for other in [None, Some("700")] {
+        if let Some(id) = other {
+            let mut api = cluster.api.lock().expect("api");
+            api.invites.insert(id.into(), "11".into());
+        }
+        let job = record(Some("tail-a.ts.net"), None, vec![share("11", "500")]);
+        store_job(&a, &job).await.expect("record");
+        cluster.calls();
+        pass(&a).await;
+        assert!(jobs(&a).await.expect("records").is_empty());
+        assert_eq!(last_error(&a), None);
+        assert_eq!(cluster.calls(), ["list", "get 500", "invites 11"]);
+    }
+    let api = cluster.api.lock().expect("api");
+    assert!(
+        api.invites.contains_key("700"),
+        "another share is untouched"
+    );
+}
+
+#[tokio::test]
+async fn one_share_that_cannot_be_ended_does_not_hold_up_the_others() {
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", true);
+    authorize(&a, KEY_A).await.expect("holder");
+    {
+        let mut api = cluster.api.lock().expect("api");
+        api.unknown_invite = Some(400);
+        for id in ["500", "501", "502"] {
+            api.invites.insert(id.into(), "11".into());
+        }
+        // Still in the device's list, so 400 does not mean it ended.
+        api.unreadable = vec!["500".into()];
+    }
+    let mut stuck = record(
+        Some("tail-a.ts.net"),
+        None,
+        vec![share("11", "500"), share("11", "501")],
+    );
+    let gone = record(Some("tail-a.ts.net"), None, vec![share("11", "499")]);
+    let open = record(Some("tail-a.ts.net"), None, vec![share("11", "502")]);
+    for job in [&stuck, &gone, &open] {
+        store_job(&a, job).await.expect("record");
+    }
+    let failed = cleanup(&a).await.expect_err("one share is left");
+    assert_eq!(
+        failed.refused,
+        Some(Refused {
+            code: UNAVAILABLE,
+            status: Some(400),
+            route: "GET device-invites/{id}".into(),
+        })
+    );
+    stuck.shares.pop();
+    assert_eq!(jobs(&a).await.expect("records"), [stuck]);
+    let api = cluster.api.lock().expect("api");
+    assert_eq!(api.invites.keys().collect::<Vec<_>>(), ["500"]);
+}
+
+#[tokio::test]
+async fn an_unreadable_list_of_invites_never_proves_that_a_share_ended() {
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", true);
+    authorize(&a, KEY_A).await.expect("holder");
+    cluster.api.lock().expect("api").unknown_invite = Some(400);
+    let job = record(Some("tail-a.ts.net"), None, vec![share("11", "500")]);
+    store_job(&a, &job).await.expect("record");
+    for body in ["", "{}", r#"[{"accepted":true}]"#] {
+        cluster.api.lock().expect("api").invite_list = Some(body);
+        let failed = cleanup(&a).await.expect_err(body);
+        assert_eq!(failed.code, INVALID_RESPONSE, "{body}");
+        assert_eq!(jobs(&a).await.expect("records"), [job.clone()], "{body}");
+    }
 }
 
 #[tokio::test]

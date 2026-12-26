@@ -222,6 +222,11 @@ The account link belongs to the cluster, while the sealed key stays on one node.
   from a complete device listing of the same tailnet. **Assumption about the
   provider, not something measured:** Tailscale removes a device's shares
   together with the device, and the listing is complete for the key's user.
+  Where the device still exists, the invite is asked for: 404 means it is gone.
+  For a user-owned key Tailscale answers 400 instead (seen on a running cluster,
+  2026-12-26), which can mean other things too, so the share is finished only
+  when the device's own list of invites no longer has it. A share Tailscale
+  refuses to end is retried without holding up the others.
 - **Stranded records.** Settings lists a record that Cinema cannot finish for an
   administrator to discard, which removes Cinema's record only. There are three
   reasons: `other_account` (made under a tailnet other than the linked
