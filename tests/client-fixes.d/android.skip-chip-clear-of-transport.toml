@@ -1,0 +1,11 @@
+# Skip Intro was drawn under the Android transport, a guessed 112dp from the
+# bottom (on the seek bar and playback buttons of a phone with two button
+# rows), and vanished with the controls. It now has its own row above the
+# timeline and stays in that place for a while after the controls hide.
+[[fixes]]
+id = "android.skip-chip-clear-of-transport"
+commits = ["81ef1298d7b8e4b46428ae45628dd4494eb4cbfc", "2c418f3db22daa67e5f1805a871b36d34ae24b5c"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlayerScreen.kt"
+source_anchor = "internal fun BoxScope.MarkerChipPlacement(slot: ComposeRect, content: @Composable () -> Unit) {"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/MarkerChipPlacementTest.kt"
+test_anchor = "fun aPhoneWithTwoButtonRows() = check()"

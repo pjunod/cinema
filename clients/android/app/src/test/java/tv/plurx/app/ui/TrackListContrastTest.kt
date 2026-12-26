@@ -10,11 +10,16 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.unit.dp
 import tv.plurx.app.player.TrackMenuHeading
 import tv.plurx.app.player.TrackMenuSheet
+import tv.plurx.app.data.Item
+import tv.plurx.app.ui.components.FactState
 import tv.plurx.app.ui.components.MediaFact
+import tv.plurx.app.ui.components.PosterCard
 import tv.plurx.app.ui.components.MediaFactChip
 import tv.plurx.app.ui.components.MediaFactKind
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -37,12 +42,17 @@ import tv.plurx.app.data.Appearance
 import tv.plurx.app.data.AudioStream
 import tv.plurx.app.data.MediaFileDto
 import tv.plurx.app.data.SubtitleStream
+import tv.plurx.app.data.Tag
 import tv.plurx.app.data.ThemeId
 import tv.plurx.app.player.PreplayTracks
 import tv.plurx.app.player.TrackRow
+import tv.plurx.app.ui.components.TvButton
+import tv.plurx.app.ui.components.TvOutlinedButton
+import tv.plurx.app.ui.components.TvTextButton
 import tv.plurx.app.ui.components.audioStreamLabel
 import tv.plurx.app.ui.components.subtitleStreamLabel
 import tv.plurx.app.ui.theme.Bg
+import tv.plurx.app.ui.theme.OnBg
 import tv.plurx.app.ui.theme.PlurxTheme
 
 /**
@@ -133,6 +143,58 @@ class TrackListContrastTest {
             facts.forEach { fact ->
                 assertReadable(case, fact.label, compose.onNodeWithContentDescription(fact.accessibilityLabel).fetchSemanticsNode())
             }
+        }
+    }
+
+    /** "This one is not on screen" is still text: Marquee may quieten it, not lose it. */
+    @Test
+    fun marqueesDowngradedFactsStillRead() {
+        val off = MediaFact(MediaFactKind.DynamicRange, "Dolby Vision", state = FactState.Downgraded, activeLabel = "HDR10")
+        val resolution = MediaFact(MediaFactKind.Resolution, "4K", state = FactState.Downgraded, activeLabel = "1080p")
+        for (dark in listOf(false, true)) {
+            val case = Case(ThemeId.Marquee, dark)
+            show(case) {
+                Box(Modifier.fillMaxSize().background(Bg)) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        MediaFactChip(off, ground = Bg)
+                        QualityPill(resolution, OnBg)
+                    }
+                }
+            }
+            for (fact in listOf(off, resolution)) {
+                assertReadable(case, fact.label, compose.onNodeWithContentDescription(fact.accessibilityLabel).fetchSemanticsNode())
+            }
+        }
+    }
+
+    /** Material writes plain buttons in `primary`; Marquee's light gold is too pale for that. */
+    @Test
+    fun marqueesButtonsAndTagsRead() {
+        for (dark in listOf(false, true)) {
+            val case = Case(ThemeId.Marquee, dark)
+            show(case) {
+                Surface(Modifier.fillMaxSize(), color = Bg) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TvButton(onClick = {}) { Text("Filled") }
+                        TvOutlinedButton(onClick = {}) { Text("Outlined") }
+                        TvTextButton(onClick = {}) { Text("Plain") }
+                        TagChip(Tag(id = 1, name = "Amber", color = "amber"))
+                    }
+                }
+            }
+            for (label in listOf("Filled", "Outlined", "Plain", "Amber")) assertTextReadable(case, label)
+        }
+    }
+
+    /** An offloaded title dims its picture, never its name. */
+    @Test
+    fun marqueesOffloadedTitleStillReads() {
+        val gone = Item(id = 9, kind = "movie", title = "Gone Film", offloaded = true)
+        for (dark in listOf(false, true)) {
+            val case = Case(ThemeId.Marquee, dark)
+            // The title inherits its colour from the app's surface.
+            show(case) { Surface(Modifier.fillMaxSize(), color = Bg) { Column(Modifier.padding(16.dp)) { PosterCard(gone) {} } } }
+            assertTextReadable(case, "Gone Film")
         }
     }
 

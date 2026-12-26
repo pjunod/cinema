@@ -1,5 +1,6 @@
 use super::*;
 use std::sync::atomic::AtomicUsize;
+use std::time::Instant;
 
 fn cap() -> ResourceCapacity {
     Metric::Known(ResourceVector {
@@ -18,7 +19,7 @@ fn ledger() -> ResourceLedger {
 }
 fn fresh(ledger: &ResourceLedger) {
     ledger
-        .observe_capacity(cap(), Instant::now())
+        .observe_pinned_capacity(cap())
         .expect("actual fixture observation");
 }
 fn install(ledger: &ResourceLedger) -> Result<SupportIdentity, AdmissionRefusal> {
@@ -97,10 +98,12 @@ fn demand(trial: bool) -> WorkloadDemand {
 fn support_requires_actual_fresh_nonfuture_known_ram_at_unchanged_epoch() {
     let ledger = ledger();
     let calls = AtomicUsize::new(0);
+    let now = Instant::now();
+    ledger.pin_evidence_clock(now);
     for observation in [
         None,
-        Some(Instant::now() - Duration::from_secs(2)),
-        Some(Instant::now() + Duration::from_secs(2)),
+        Some(now - Duration::from_secs(2)),
+        Some(now + Duration::from_secs(2)),
     ] {
         ledger.inner.lock().expect("state").capacity_observed_at = observation;
         assert_eq!(
@@ -130,7 +133,7 @@ fn support_requires_actual_fresh_nonfuture_known_ram_at_unchanged_epoch() {
     let mut unknown_ram = cap();
     unknown_ram.memory_bytes = Metric::Unknown(UnknownReason::InsufficientEvidence);
     ledger
-        .observe_capacity(unknown_ram, Instant::now())
+        .observe_pinned_capacity(unknown_ram)
         .expect("same epoch observation");
     assert_eq!(
         install(&ledger),
@@ -140,6 +143,77 @@ fn support_requires_actual_fresh_nonfuture_known_ram_at_unchanged_epoch() {
     fresh(&ledger);
     assert_eq!(ledger.snapshot().expect("snapshot").limit_epoch, 1);
     install(&ledger).expect("fresh known RAM now permits support");
+}
+
+/// A cold or loaded runner can deschedule a test for longer than the freshness
+/// window between the fixture's observation and a reservation. Only the
+/// ledger's own clock may age the evidence.
+#[test]
+fn a_stalled_test_does_not_age_the_fixture_observation() {
+    let ledger = ledger();
+    fresh(&ledger);
+    std::thread::sleep(FRESH_FOR + Duration::from_millis(50));
+    let (held, _) = ledger
+        .reserve(demand(false))
+        .expect("reservation after a host stall");
+    install(&ledger).expect("support after a host stall");
+    drop(held);
+}
+
+/// Reservation and support admit evidence up to exactly `FRESH_FOR` old and
+/// refuse anything older; the snapshot reports the same age.
+#[test]
+fn capacity_evidence_expires_just_past_the_freshness_window() {
+    let ledger = ledger();
+    let observed = Instant::now();
+    ledger
+        .observe_capacity(cap(), observed)
+        .expect("observation");
+    ledger.pin_evidence_clock(observed + FRESH_FOR + Duration::from_nanos(1));
+    assert_eq!(
+        ledger.reserve(demand(false)).err(),
+        Some(AdmissionRefusal::InsufficientEvidence)
+    );
+    assert_eq!(
+        install(&ledger),
+        Err(AdmissionRefusal::InsufficientEvidence)
+    );
+    ledger.pin_evidence_clock(observed + FRESH_FOR);
+    assert_eq!(
+        ledger
+            .snapshot()
+            .expect("snapshot")
+            .capacity_observation_age_ms,
+        Metric::Known(1000)
+    );
+    let (held, _) = ledger
+        .reserve(demand(false))
+        .expect("evidence at the window's edge");
+    install(&ledger).expect("support at the window's edge");
+    drop(held);
+}
+
+/// A held sample admits however long ago it was taken, and the same sample is
+/// refused again as soon as the hold is dropped.
+#[test]
+fn a_held_sample_stays_fresh_only_while_it_is_held() {
+    let ledger = ledger();
+    ledger
+        .observe_capacity(cap(), Instant::now() - FRESH_FOR - Duration::from_millis(1))
+        .expect("a sample the host then stalled on");
+    assert_eq!(
+        ledger.reserve(demand(false)).err(),
+        Some(AdmissionRefusal::InsufficientEvidence)
+    );
+    let held = ledger.hold_sampled_capacity();
+    let (reservation, _) = ledger.reserve(demand(false)).expect("held sample");
+    install(&ledger).expect("support from the held sample");
+    drop(held);
+    assert_eq!(
+        ledger.reserve(demand(false)).err(),
+        Some(AdmissionRefusal::InsufficientEvidence)
+    );
+    drop(reservation);
 }
 
 #[test]

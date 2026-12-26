@@ -1,0 +1,27 @@
+{
+  "matched": true,
+  "plan_id": 41,
+  "tmdb": 95396,
+  "state": "declined",
+  "open": false,
+  "waiting": null,
+  "approver": "",
+  "declined_reason": "No room until January",
+  "defaults": {
+    "lookahead": 3,
+    "keep_after": 1,
+    "pause_days": 21
+  },
+  "supported": true,
+  "show": 100,
+  "me": 2,
+  "local": {
+    "starting": [],
+    "asked": [],
+    "joined": [],
+    "leaving": [],
+    "invitations": [],
+    "invited": [],
+    "skips": []
+  }
+}

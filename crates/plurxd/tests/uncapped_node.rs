@@ -295,25 +295,14 @@ async fn an_uncapped_node_serves_direct_play_and_adaptive_creates() {
         {
             let detail =
                 get_json(&client, &base, &token, &format!("/api/v1/items/{item_id}")).await;
+            // VOD refuses to start until the file's index is durable.
             if let Some(file_id) = detail["files"]
                 .as_array()
                 .and_then(|files| files.first())
+                .filter(|file| file["vod_index_status"] == "indexed")
                 .and_then(|file| file["id"].as_i64())
             {
-                // VOD refuses to start until the file's index is durable.
-                let indexed = daemon.log().lines().any(|line| {
-                    line.contains("fragment indexing pass finished")
-                        && line
-                            .split_once("built_files=")
-                            .and_then(|(_, tail)| tail.split_once(']'))
-                            .and_then(|(ids, _)| {
-                                serde_json::from_str::<Vec<i64>>(&format!("{ids}]")).ok()
-                            })
-                            .is_some_and(|ids| ids.contains(&file_id))
-                });
-                if indexed {
-                    break file_id;
-                }
+                break file_id;
             }
         }
         assert!(

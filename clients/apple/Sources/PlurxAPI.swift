@@ -114,6 +114,15 @@ struct PlurxAPI {
         configuration.timeoutIntervalForResource = 5
         return ServerTrust.session(configuration: configuration)
     }()
+    /// Asking a node whether it is there. Short, because the caller has other
+    /// nodes to ask, and never waiting for connectivity that would not come.
+    private static let probeSession: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.waitsForConnectivity = false
+        configuration.timeoutIntervalForRequest = 4
+        configuration.timeoutIntervalForResource = 4
+        return ServerTrust.session(configuration: configuration)
+    }()
     private var session: URLSession {
         #if DEBUG
         if let testTransport { return testTransport }
@@ -149,6 +158,11 @@ struct PlurxAPI {
     func getTagsJSON<T: Decodable>(_ path: String, query: [URLQueryItem] = []) async throws -> T { try await get(path, query: query) }
     func putTagsJSON<B: Encodable, T: Decodable>(_ path: String, body: B) async throws -> T { try await put(path, body: body) }
     func postTagsJSON<B: Encodable, T: Decodable>(_ path: String, body: B) async throws -> T { try await post(path, body: body) }
+    // Binge.swift's extension reads and writes through the seams above, and
+    // deletes through these two: a decoding one, so a refusal keeps its typed
+    // code, and a bodiless one for a 204 answer.
+    func deleteBridgeJSON<T: Decodable>(_ path: String) async throws -> T { try await delete(path) }
+    func deleteBridgeNoContent(_ path: String) async throws { try await deleteNoContent(path) }
 
     private func get<T: Decodable>(_ path: String, query: [URLQueryItem] = []) async throws -> T {
         guard let url = makeURL(path, query: query) else { throw APIError.badURL }
@@ -202,6 +216,14 @@ struct PlurxAPI {
         Session.shared.authorize(&req)
         let (_, resp) = try await ReadAfterHTTP.shared.data(for: req, using: session)
         try Self.check(resp)
+    }
+
+    private func delete<T: Decodable>(_ path: String) async throws -> T {
+        guard let url = makeURL(path) else { throw APIError.badURL }
+        var req = URLRequest(url: url)
+        req.httpMethod = "DELETE"
+        Session.shared.authorize(&req)
+        return try await run(req)
     }
 
     private func deleteNoContent(_ path: String, query: [URLQueryItem] = []) async throws {
@@ -261,22 +283,13 @@ struct PlurxAPI {
         using session: URLSession? = nil
     ) async throws -> T {
         let authorization = Session.shared.playbackAuthorization
-        let diagnosticOwner = req.value(forHTTPHeaderField: "Authorization") == authorization.token.map { "Bearer " + $0 }
-        let diagnosticStart = ProcessInfo.processInfo.systemUptime
-        let path = req.url?.path ?? ""
-        let diagnosticRoute = path.contains("/auth/") ? "auth" : path.contains("/diagnostics/") ? "diagnostics" : path.contains("/sessions") || path.contains("/decision") ? "playback" : "browse"
-        func observe(_ status: Int, failure: String? = nil) {
-            guard diagnosticOwner, Session.shared.playbackAuthorization.generation == authorization.generation else { return }
-            var facts: [String: DiagnosticFact] = ["route": .text(diagnosticRoute), "method": .text(req.httpMethod ?? "GET"), "status": .number(UInt64(max(0, status))),
-                "duration_ms": .number(UInt64(min(604_800_000, max(0, (ProcessInfo.processInfo.systemUptime - diagnosticStart) * 1000))))]
-            if let failure { facts["failure"] = .text(failure) }
-            DiagnosticRecorder.shared.record("network", "request", facts, generation: authorization.generation)
-        }
+        let owned = req.value(forHTTPHeaderField: "Authorization") == authorization.token.map { "Bearer " + $0 }
+        let observed = DiagnosticRequest(req, generation: owned ? authorization.generation : nil)
         let data: Data
         let resp: URLResponse
         do { (data, resp) = try await ReadAfterHTTP.shared.data(for: req, using: session ?? self.session) }
-        catch { observe(0, failure: "network"); throw Self.transportError(from: error, origin: origin) }
-        observe((resp as? HTTPURLResponse)?.statusCode ?? 0)
+        catch { observed.unanswered(error); throw Self.transportError(from: error, origin: origin) }
+        observed.answered((resp as? HTTPURLResponse)?.statusCode ?? 0, body: data)
         try Self.check(resp, data: data)
         return try Self.decoder.decode(T.self, from: data)
     }
@@ -293,6 +306,11 @@ struct PlurxAPI {
         if error is CancellationError { return CancellationError() }
         if let urlError = error as? URLError, urlError.code == .cancelled {
             return CancellationError()
+        }
+        // A pinned server has no other node to fall back to, so say which one
+        // did not answer.
+        if let origin, let label = Session.shared.pinnedLabel(for: origin) {
+            return APIError.transport("\(label) didn't answer. \(error.localizedDescription)")
         }
         return APIError.transport(error.localizedDescription)
     }
@@ -356,12 +374,12 @@ struct PlurxAPI {
     /// Resolve an HTTP discovery address before sending a password or saved
     /// bearer. The public identity endpoint intentionally never redirects;
     /// this credential-free HEAD follows the app listener's HTTPS upgrade.
-    func connectionOrigin() async throws -> String {
+    func connectionOrigin(using transport: URLSession? = nil) async throws -> String {
         guard let selected = URL(string: origin), selected.scheme?.lowercased() == "http" else { return origin }
         guard let url = makeURL("me") else { throw APIError.badURL }
         var request = URLRequest(url: url)
         request.httpMethod = "HEAD"
-        let (_, response) = try await session.data(for: request)
+        let (_, response) = try await (transport ?? session).data(for: request)
         guard let actual = response.url,
               actual.host?.lowercased() == selected.host?.lowercased(),
               ["http", "https"].contains(actual.scheme?.lowercased() ?? ""),
@@ -379,13 +397,71 @@ struct PlurxAPI {
         guard let url = makeURL("server") else { throw APIError.badURL }
         return try await run(URLRequest(url: url))
     }
-    /// The other ingresses this household's media may be retried through.
+    private var probeTransport: URLSession {
+        #if DEBUG
+        if let testTransport { return testTransport }
+        #endif
+        return Self.probeSession
+    }
+    /// Who is at an address that nobody has chosen? The public identity route
+    /// itself, exactly as announced: it never redirects, so nothing here
+    /// follows one, and unlike every other request it does not let the host
+    /// enrol a private certificate (`ServerTrust.allowFirstUse`).
+    func publicIdentity() async -> ServerInfo? {
+        guard let url = URL(string: origin + "/api/v1/server"),
+              let (data, response) = try? await ReadAfterHTTP.shared.data(
+                for: URLRequest(url: url), using: probeTransport, refuseRedirects: true),
+              (response as? HTTPURLResponse)?.statusCode == 200, data.count <= 65_536 else { return nil }
+        return try? Self.decoder.decode(ServerInfo.self, from: data)
+    }
+    /// Which cluster does this address belong to? Asked only of an address the
+    /// person chose or a node of the saved cluster, because it may enrol the
+    /// host's private certificate. Both requests are public and
+    /// carry no credential; nil means it did not answer.
+    func clusterProof() async -> ClusterProof? {
+        let transport = probeTransport
+        guard let resolved = try? await connectionOrigin(using: transport) else { return nil }
+        var api = self
+        if resolved != origin {
+            api = PlurxAPI(origin: resolved)
+            #if DEBUG
+            api.testTransport = testTransport
+            #endif
+        }
+        guard let url = api.makeURL("server"),
+              let info: ServerInfo = try? await api.run(URLRequest(url: url), using: transport) else { return nil }
+        return ClusterProof(origin: resolved, info: info)
+    }
+    /// The nodes that may serve this session, this one first.
     /// Signed-in only, and deliberately not part of `serverInfo()`: that call
     /// probes candidates that have not been trusted yet, so it carries no
     /// credential and must not receive the cluster's addresses either.
     func clusterIngress() async throws -> ClusterIngress { try await get("cluster/ingress") }
 
     func login(_ body: LoginRequest) async throws -> LoginResponse { try await post("auth/login", body: body) }
+
+    // Sign in with another device. Start and poll are the new device's and
+    // carry no bearer; claim, approve and deny are the signed-in approver's.
+    func startDeviceSignIn(device: String) async throws -> DeviceSignInStart {
+        try await run(try jsonRequest("auth/device-sign-ins", body: DeviceSignInStartRequest(device: device)))
+    }
+    func pollDeviceSignIn(id: String, secret: String) async throws -> DeviceSignInPoll {
+        try await run(try jsonRequest("auth/device-sign-ins/\(id)/poll", body: DeviceSignInPollRequest(secret: secret)))
+    }
+    func claimDeviceSignIn(code: String) async throws -> DeviceSignInClaim {
+        try await post("auth/device-sign-ins/claim", body: DeviceSignInClaimRequest(code: code))
+    }
+    #if !os(tvOS)
+    // The nearby prompt. A television shows the number and never the card.
+    func nearbyDeviceSignIns() async throws -> DeviceSignInNearbyList {
+        try await get("auth/device-sign-ins/nearby")
+    }
+    func claimNearbyDeviceSignIn(id: String, number: Int) async throws -> DeviceSignInClaim {
+        try await post("auth/device-sign-ins/\(id)/claim", body: DeviceSignInNumberRequest(number: number))
+    }
+    #endif
+    func approveDeviceSignIn(id: String) async throws { try await postNoContent("auth/device-sign-ins/\(id)/approve") }
+    func denyDeviceSignIn(id: String) async throws { try await postNoContent("auth/device-sign-ins/\(id)/deny") }
     func me() async throws -> User { try await get("me") }
     /// Which optional areas (Live TV, Recordings, Shared libraries, Library
     /// channels) are switched on. Any signed-in user may read it.
@@ -657,6 +733,25 @@ struct PlurxAPI {
         }
     }
 
+    /// Which scrub preview tiles this server has for a file.
+    func scrubManifest(context: PlaybackFileContext) async throws -> ScrubManifest {
+        try await get(try context.apiPath("scrub-previews"))
+    }
+
+    /// One sheet of tiles, a JPEG. Its address never changes meaning.
+    func scrubSheet(context: PlaybackFileContext, generation: String, index: Int) async throws -> Data {
+        guard let url = makeURL(try context.apiPath("scrub-previews/\(generation)/\(index)"))
+        else { throw APIError.badURL }
+        var request = URLRequest(url: url)
+        Session.shared.authorize(&request)
+        let data: Data
+        let response: URLResponse
+        do { (data, response) = try await session.data(for: request) }
+        catch { throw Self.transportError(from: error) }
+        try Self.check(response, data: data)
+        return data
+    }
+
     /// The Dolby Vision Level 5 active-area timeline, the caption placement
     /// hint (docs/clients/DV-LEVEL5-CAPTION-HINT.md §4, §6.4). `ifNoneMatch`
     /// is the cached generation's entity tag; a `304` keeps that copy.
@@ -731,8 +826,14 @@ struct PlurxAPI {
     func prepareHlsStartup(fileId: Int, body: CreateSessionRequest) async throws {
         let context = try PlaybackFileContext.local(fileId)
         var request = try jsonRequest(try context.apiPath("hls/prepare-startup"), body: body)
+        let generation = Session.shared.playbackAuthorization.generation
         Session.shared.authorize(&request)
-        let (data, response) = try await ReadAfterHTTP.shared.data(for: request, using: preparationSession)
+        let observed = DiagnosticRequest(request, generation: generation)
+        let data: Data
+        let response: URLResponse
+        do { (data, response) = try await ReadAfterHTTP.shared.data(for: request, using: preparationSession) }
+        catch { observed.unanswered(error); throw error }
+        observed.answered((response as? HTTPURLResponse)?.statusCode ?? 0, body: data)
         try Self.check(response, data: data)
     }
 
@@ -1022,6 +1123,30 @@ struct CaptionServiceError: LocalizedError {
 }
 
 extension PlurxAPI {
+    /// One bounded window of a soundtrack as 16 kHz mono WAV, for captions
+    /// recognized on this device.
+    func audioWindow(fileId: Int, audioIndex: Int, window: DeviceCaptionWindow) async throws -> Data {
+        guard let url = makeURL("files/\(fileId)/audio-window", query: [
+            URLQueryItem(name: "audio", value: String(audioIndex)),
+            URLQueryItem(name: "from_ms", value: String(window.fromMs)),
+            URLQueryItem(name: "duration_ms", value: String(window.durationMs)),
+        ]) else { throw APIError.badURL }
+        var request = URLRequest(url: url)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.timeoutInterval = 90
+        Session.shared.authorize(&request)
+        let (data, response) = try await preparationSession.data(for: request)
+        guard let http = response as? HTTPURLResponse else { throw DeviceCaptionFetchError.failed(status: 0) }
+        switch http.statusCode {
+        case 200 where data.count <= window.durationMs * 32 + 4_096: return data
+        case 401, 403: throw DeviceCaptionFetchError.unauthorized
+        case 503:
+            throw DeviceCaptionFetchError.busy(
+                seconds: http.value(forHTTPHeaderField: "Retry-After").flatMap(Int.init) ?? 5)
+        default: throw DeviceCaptionFetchError.failed(status: http.statusCode)
+        }
+    }
+
     func captionOwner(generation: UInt64) -> PlurxAPI {
         var copy = self
         copy.captionAuthorizationGeneration = generation

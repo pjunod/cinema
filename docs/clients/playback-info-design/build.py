@@ -158,6 +158,7 @@ I_CLOCK = '<circle cx="12" cy="12" r="8.5"></circle><path d="M12 7.5V12l3 2"></p
 I_WARN = '<path d="M12 4.5l8.5 15h-17z"></path><path d="M12 10.5v4M12 17v.4"></path>'
 I_CHECK = '<circle cx="12" cy="12" r="8.5"></circle><path d="M8.3 12.3l2.6 2.6 4.8-5.4"></path>'
 I_SWAP = '<path d="M5 9h13l-3.2-3.2M19 15H6l3.2 3.2"></path>'
+I_INFO = '<circle cx="12" cy="12" r="8.5"></circle><path d="M12 11.5v5M12 7.6v.4"></path>'
 I_DOWN = '<circle cx="12" cy="12" r="8.5"></circle><path d="M12 7.5v8M8.7 12.4l3.3 3.3 3.3-3.3"></path>'
 
 
@@ -233,6 +234,8 @@ def scenario(kind, p):
         sc["state"] = "Playing"
     sc["k2"] = kind
     sc["verdict"], sc["vicon"], sc["vtone"] = METHOD[sc["verdict"]]
+    if sc["verdict"] == "Transcode" and p["id"] in ("android", "gtv"):
+        sc["vicon"], sc["vtone"] = I_INFO, "info"  # Android's badge: Marquee contract §5
     if sc["kind"] == "live":
         sc["cont"], sc["cont_sent"] = "MPEG-TS", "HLS · fMP4"
     elif sc["kind"] == "transcode":

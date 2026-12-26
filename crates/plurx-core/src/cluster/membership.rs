@@ -614,6 +614,23 @@ const BACKFILL_LIVE_TV_ACTIVATION_SQL: &str =
      SELECT 1, CASE WHEN EXISTS (SELECT 1 FROM settings \
          WHERE key = 'live_tv.enabled' AND value = '1') THEN 1 ELSE 0 END \
      ON CONFLICT(singleton) DO UPDATE SET enabled = excluded.enabled";
+/// Triggers an earlier release installed under the same name with other text.
+/// The delete guard's d0 candidate aborted instead of ignoring an unproved
+/// delete; replacing it lets a legacy heartbeat reach the expiry trigger.
+const REPLACED_MEMBERSHIP_TRIGGERS: [(&str, &str); 3] = [
+    (
+        "cluster_operation_lease_heartbeat_expiry",
+        EXPIRE_OPERATION_LEASE_FROM_HEARTBEAT_SQL,
+    ),
+    (
+        "cluster_operation_lease_delete_intent_guard",
+        REQUIRE_OPERATION_LEASE_DELETE_INTENT_SQL,
+    ),
+    (
+        "cluster_cache_admin_lease_heartbeat_expiry",
+        EXPIRE_CACHE_ADMIN_LEASE_FROM_HEARTBEAT_SQL,
+    ),
+];
 const EXPIRE_OPERATION_LEASE_FROM_HEARTBEAT_SQL: &str =
     "CREATE TRIGGER IF NOT EXISTS cluster_operation_lease_heartbeat_expiry \
      BEFORE UPDATE OF last_seen_at ON cluster_nodes \
@@ -1028,6 +1045,12 @@ const MEMBERSHIP_SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS cluster_node_hostnames (\
          node_id TEXT PRIMARY KEY, \
          hostname TEXT NOT NULL) STRICT",
+    // Where household clients reach this node, unlike `cluster_node_http`,
+    // which peers use. Additive for the same rolling upgrade; a node with
+    // nothing to publish has no row.
+    "CREATE TABLE IF NOT EXISTS cluster_node_client_origin (\
+         node_id TEXT PRIMARY KEY, \
+         origin TEXT NOT NULL) STRICT",
     // Activity HTTP authority is node-specific. Unlike the shared Hiqlite API
     // secret, a removed node's retained private key cannot impersonate a
     // surviving voter. Keys are immutable once published for a node id.
@@ -1093,6 +1116,36 @@ const MEMBERSHIP_SCHEMA: &[&str] = &[
     MARK_LEGACY_NODE_HEARTBEAT_DURING_REMOVAL_SQL,
     MARK_LEGACY_NODE_FINALIZE_DURING_REMOVAL_SQL,
 ];
+
+/// How many membership tables and additive columns this replica lacks.
+/// Derived from the installed schema, so a new table is covered without
+/// another list to keep in step.
+fn missing_membership_schema_sql() -> String {
+    let tables = MEMBERSHIP_SCHEMA
+        .iter()
+        .filter_map(|sql| sql.strip_prefix("CREATE TABLE IF NOT EXISTS "))
+        .filter_map(|rest| rest.split([' ', '(']).next())
+        .map(|name| {
+            format!("NOT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='{name}')")
+        });
+    let columns = MEMBERSHIP_ADDITIVE_COLUMNS.iter().map(|column| {
+        format!(
+            "NOT EXISTS(SELECT 1 FROM pragma_table_info('{}') WHERE name='{}')",
+            column.table, column.column
+        )
+    });
+    let terms = tables
+        .chain(columns)
+        .map(|term| format!("({term})"))
+        .collect::<Vec<_>>();
+    format!("SELECT {} AS count", terms.join(" + "))
+}
+
+/// Whether a replica lacking `missing` tables and columns has everything the
+/// cluster has, when the cluster itself lacks `cluster_lacks` of them.
+fn replica_holds_the_cluster_schema(missing: Option<i64>, cluster_lacks: i64) -> bool {
+    missing.is_some_and(|missing| missing <= cluster_lacks)
+}
 
 /// The membership schema a voter installs at boot, for offline restore
 /// fixtures that need the production tables and triggers without a cluster.
@@ -2167,24 +2220,76 @@ const PEER_POOL_IDLE_TIMEOUT: Duration = crate::cluster::timing::membership::PEE
 /// manager's behalf, and every clone of the manager shares it. A client built
 /// per caller is a connection pool per caller: nothing is reused, and each
 /// request pays a fresh TCP and TLS handshake.
+///
+/// Requests that register their connection with a playback assignment are the
+/// one exception, and use [`PeerHttpClient::custody_lane`].
 #[derive(Clone)]
-pub struct PeerHttpClient(Result<reqwest::Client, String>);
+pub struct PeerHttpClient {
+    shared: Result<reqwest::Client, String>,
+    custody: Arc<Mutex<BTreeMap<uuid::Uuid, CustodyLane>>>,
+}
+
+/// The connections of one playback assignment to its owner.
+struct CustodyLane {
+    client: reqwest::Client,
+    used: Instant,
+}
 
 impl PeerHttpClient {
     fn new() -> Self {
-        Self(
-            reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(PEER_CONNECT_TIMEOUT)
-                .pool_idle_timeout(PEER_POOL_IDLE_TIMEOUT)
-                .build()
-                .map_err(|error| error.to_string()),
-        )
+        Self {
+            shared: Self::pool(),
+            custody: Arc::default(),
+        }
     }
 
-    /// The pooled client, or why it could not be built.
-    pub fn into_result(self) -> Result<reqwest::Client, String> {
-        self.0
+    fn pool() -> Result<reqwest::Client, String> {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(PEER_CONNECT_TIMEOUT)
+            .pool_idle_timeout(PEER_POOL_IDLE_TIMEOUT)
+            .build()
+            .map_err(|error| error.to_string())
+    }
+
+    /// The shared pool, or why it could not be built.
+    pub fn shared(&self) -> Result<reqwest::Client, String> {
+        self.shared.clone()
+    }
+
+    /// The pool for requests whose connection the owner registers as a writer
+    /// of the assignment `incarnation`.
+    ///
+    /// The owner closes every registered connection when that assignment
+    /// retires, because retirement needs proof that the writers are gone. An
+    /// idle HTTP/1.1 connection closes without notice, so a request already
+    /// written to it is lost. In the shared pool that request could be any
+    /// other viewer's. Here it can only belong to the retired assignment.
+    ///
+    /// A lane unused for the idle timeout holds no idle connection worth
+    /// keeping, so it is dropped on the next lookup. Requests in flight keep
+    /// their own connection.
+    pub fn custody_lane(&self, incarnation: uuid::Uuid) -> Result<reqwest::Client, String> {
+        let now = Instant::now();
+        let mut lanes = self.custody.lock().expect("peer custody lanes");
+        // Refreshed before the sweep: `used` is the last lookup, so a lane whose
+        // last body streamed for longer may still hold a live connection.
+        if let Some(lane) = lanes.get_mut(&incarnation) {
+            lane.used = now;
+        }
+        lanes.retain(|_, lane| now.duration_since(lane.used) < PEER_POOL_IDLE_TIMEOUT);
+        if let Some(lane) = lanes.get(&incarnation) {
+            return Ok(lane.client.clone());
+        }
+        let client = Self::pool()?;
+        lanes.insert(
+            incarnation,
+            CustodyLane {
+                client: client.clone(),
+                used: now,
+            },
+        );
+        Ok(client)
     }
 }
 
@@ -4718,6 +4823,16 @@ impl FlooredClient {
     }
 }
 
+/// The HTTP origins one node publishes about itself.
+#[derive(Clone, Debug)]
+pub struct NodeHttpOrigins {
+    /// Where other nodes reach it (`cluster.artwork_url`).
+    pub artwork: String,
+    /// Where household clients reach it (`cluster.client_url`); `None`
+    /// publishes nothing, so no client is sent here.
+    pub client: Option<String>,
+}
+
 struct ReplicatedMembership {
     client: FlooredClient,
     peer_http: PeerHttpClient,
@@ -4735,7 +4850,7 @@ struct ReplicatedMembership {
     local: ClusterPeer,
     local_hostname: String,
     bootstrap_http: String,
-    artwork_http: String,
+    http_origins: NodeHttpOrigins,
     secrets: JoinSecrets,
     purpose_master: Mutex<Option<Arc<crate::secrets::CredentialKey>>>,
     source_boot_attempt: Mutex<Option<String>>,
@@ -5350,7 +5465,7 @@ impl MembershipManager {
         identity: ClusterIdentity,
         local: ClusterPeer,
         bootstrap_http: String,
-        artwork_http: String,
+        http_origins: NodeHttpOrigins,
         secrets: JoinSecrets,
         activity_signing_key: ActivitySigningKey,
         activation_marker: ActivationMarker,
@@ -5365,7 +5480,7 @@ impl MembershipManager {
             identity,
             local,
             bootstrap_http,
-            artwork_http,
+            http_origins,
             secrets,
             activity_signing_key,
             activation_marker,
@@ -5390,7 +5505,7 @@ impl MembershipManager {
         identity: ClusterIdentity,
         local: ClusterPeer,
         bootstrap_http: String,
-        artwork_http: String,
+        http_origins: NodeHttpOrigins,
         secrets: JoinSecrets,
         activity_signing_key: ActivitySigningKey,
         activation_marker: ActivationMarker,
@@ -5405,7 +5520,7 @@ impl MembershipManager {
             identity,
             local,
             bootstrap_http,
-            artwork_http,
+            http_origins,
             secrets,
             activity_signing_key,
             activation_marker,
@@ -5417,7 +5532,7 @@ impl MembershipManager {
         let applied = inner.local_metrics.current().ok_or_else(|| {
             MembershipError::Internal("clock observation lacks applied membership".into())
         })?;
-        if applied.members.len() == 1
+        let cluster_lacks = if applied.members.len() == 1
             && applied.voters.len() == 1
             && applied.local_node == inner.identity.raft_id
             && applied.voters.contains(&inner.identity.raft_id)
@@ -5446,9 +5561,24 @@ impl MembershipManager {
                     ClockRefusal::GenerationChanged,
                 ));
             }
+            0
         } else {
             manager.require_membership_schema().await?;
-        }
+            // Nothing was installed on this path: a voter of an existing
+            // cluster installs what its binary adds only after clock
+            // observation. Its replica can be asked to hold what the cluster
+            // holds, not a table no voter has created yet. Waiting for that
+            // one stopped every voter upgraded onto a binary with a new
+            // membership table (2026-12-25).
+            manager.cluster_missing_membership_schema().await?
+        };
+        manager
+            .wait_for_local_membership_schema(
+                inner,
+                tokio::time::Instant::now() + HEARTBEAT_INTERVAL,
+                cluster_lacks,
+            )
+            .await?;
         manager.require_clock_observation_identity().await?;
         manager.publish_activity_signing_key().await?;
         manager.refresh_activity_public_keys().await?;
@@ -5558,7 +5688,7 @@ impl MembershipManager {
     ) -> Result<(), MembershipError> {
         let inner = self.replicated_inner()?;
         if inner.role.is_learner() {
-            self.require_membership_schema().await?;
+            self.require_learner_schema().await?;
         } else {
             self.install_membership_schema_only_admitted(Some(original))
                 .await?;
@@ -5566,6 +5696,8 @@ impl MembershipManager {
             // idempotent reconciliation, not a new acquisition to regate.
             self.backfill_removed_job_owner_fences().await?;
         }
+        self.wait_for_local_membership_schema(inner, original.deadline, 0)
+            .await?;
         self.commit_heartbeat_admitted(inner, Some(original))
             .await?;
         // These immutable metadata publications already established clock
@@ -5575,7 +5707,9 @@ impl MembershipManager {
             .await?;
         self.refresh_activity_public_keys().await?;
         original.revalidate()?;
-        self.publish_http_url_admitted(Some(original)).await
+        self.publish_http_url_admitted(Some(original)).await?;
+        original.revalidate()?;
+        self.publish_client_origin().await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5587,7 +5721,7 @@ impl MembershipManager {
         identity: ClusterIdentity,
         local: ClusterPeer,
         bootstrap_http: String,
-        artwork_http: String,
+        http_origins: NodeHttpOrigins,
         secrets: JoinSecrets,
         activity_signing_key: ActivitySigningKey,
         activation_marker: ActivationMarker,
@@ -5638,7 +5772,7 @@ impl MembershipManager {
                 local,
                 local_hostname,
                 bootstrap_http,
-                artwork_http,
+                http_origins,
                 secrets,
                 purpose_master: Mutex::new(None),
                 source_boot_attempt: Mutex::new(None),
@@ -5706,14 +5840,113 @@ impl MembershipManager {
             // safe. It still has to prove the cluster's membership schema is
             // one it understands, so it takes the read and refuses on a
             // mismatch rather than skipping the question.
-            self.require_membership_schema().await?;
+            self.require_learner_schema().await?;
+            self.wait_for_local_membership_schema(
+                inner,
+                tokio::time::Instant::now() + HEARTBEAT_INTERVAL,
+                0,
+            )
+            .await?;
         } else {
             self.install_membership_schema().await?;
         }
         self.heartbeat().await?;
         self.publish_activity_signing_key().await?;
         self.refresh_activity_public_keys().await?;
-        self.publish_http_url().await
+        self.publish_http_url().await?;
+        self.publish_client_origin().await
+    }
+
+    /// [`Self::require_membership_schema`], and the client-origin table the
+    /// roster reads. Only for a learner: an upgrading voter meets the shared
+    /// check before the point where it installs this table itself.
+    async fn require_learner_schema(&self) -> Result<(), MembershipError> {
+        self.require_membership_schema().await?;
+        let (table, column) = ("cluster_node_client_origin", "origin");
+        if !self.membership_column_exists(table, column).await? {
+            tracing::warn!(
+                table,
+                column,
+                "refusing to start: no voter has installed a membership table this binary \
+                 requires; upgrade a voter first"
+            );
+            return Err(MembershipError::Incompatible);
+        }
+        Ok(())
+    }
+
+    /// Wait until this replica has applied the membership schema that the
+    /// first heartbeat reads locally.
+    ///
+    /// The installs above commit through the leader, and a consistent read is
+    /// answered by it, so neither says this follower has replayed them. A
+    /// voter restarted onto a newer binary could therefore run its first local
+    /// read before its own replica had the table, and startup failed with
+    /// `no such table: cluster_node_maintenance`. A replica that already has
+    /// the schema passes on the first read, however far behind it is.
+    ///
+    /// `cluster_lacks` is how many of those tables and columns the cluster
+    /// itself does not have yet: zero after this node installed the schema,
+    /// [`Self::cluster_missing_membership_schema`] where it has not. A replica
+    /// is a prefix of the cluster's log, so it lacks at least what the cluster
+    /// lacks, and lacking no more means it has caught up.
+    async fn wait_for_local_membership_schema(
+        &self,
+        inner: &ReplicatedMembership,
+        deadline: tokio::time::Instant,
+        cluster_lacks: i64,
+    ) -> Result<(), MembershipError> {
+        let sql = missing_membership_schema_sql();
+        let mut metrics = inner.local_metrics.clone();
+        loop {
+            // Sampled before the read, so an apply that lands between the
+            // two wakes the wait below instead of being missed.
+            let observed = metrics.snapshot().last_applied_index;
+            let missing = inner
+                .client
+                .query_map::<CountRow, _>(
+                    "wait_for_local_membership_schema",
+                    sql.clone(),
+                    params!(),
+                )
+                .await?
+                .first()
+                .map(|row| row.count);
+            if replica_holds_the_cluster_schema(missing, cluster_lacks) {
+                return Ok(());
+            }
+            let applied = tokio::time::timeout_at(deadline, async {
+                while metrics.snapshot().last_applied_index == observed {
+                    if !metrics.wait_for_change().await {
+                        return false;
+                    }
+                }
+                true
+            })
+            .await
+            .unwrap_or(false);
+            if !applied {
+                return Err(MembershipError::Internal(
+                    "this node's replica has not applied the membership schema yet".into(),
+                ));
+            }
+        }
+    }
+
+    /// How many membership tables and additive columns the cluster has not
+    /// installed: what this binary adds and no voter running it has created.
+    async fn cluster_missing_membership_schema(&self) -> Result<i64, MembershipError> {
+        let inner = self.replicated_inner()?;
+        let rows = inner
+            .client
+            // authority: the cluster's schema, which a lagging replica cannot answer for.
+            .query_consistent_map::<CountRow, _>(
+                "cluster_missing_membership_schema",
+                missing_membership_schema_sql(),
+                params!(),
+            )
+            .await?;
+        Ok(rows.first().map_or(0, |row| row.count))
     }
 
     async fn require_membership_schema(&self) -> Result<(), MembershipError> {
@@ -5736,7 +5969,10 @@ impl MembershipManager {
         // heartbeat as an opaque `no such column: role`, which tells an
         // operator nothing about what to do.
         for column in MEMBERSHIP_ADDITIVE_COLUMNS {
-            if !self.membership_column_exists(column).await? {
+            if !self
+                .membership_column_exists(column.table, column.column)
+                .await?
+            {
                 tracing::warn!(
                     table = column.table,
                     column = column.column,
@@ -5752,7 +5988,8 @@ impl MembershipManager {
     /// Whether one additive membership column is present in replicated SQL.
     async fn membership_column_exists(
         &self,
-        column: &AdditiveColumn,
+        table: &str,
+        column: &str,
     ) -> Result<bool, MembershipError> {
         let inner = self.replicated_inner()?;
         let rows = inner
@@ -5760,7 +5997,7 @@ impl MembershipManager {
             .query_consistent_map::<CountRow, _>(
                 "membership_column_exists",
                 "SELECT COUNT(*) AS count FROM pragma_table_info($1) WHERE name = $2",
-                params!(column.table, column.column),
+                params!(table, column),
             )
             .await?;
         Ok(rows.first().is_some_and(|row| row.count > 0))
@@ -5789,7 +6026,10 @@ impl MembershipManager {
         for _ in 0..3 {
             let mut pending = Vec::new();
             for column in MEMBERSHIP_ADDITIVE_COLUMNS {
-                if !self.membership_column_exists(column).await? {
+                if !self
+                    .membership_column_exists(column.table, column.column)
+                    .await?
+                {
                     pending.push((column.statement.to_owned(), params!()));
                 }
             }
@@ -5831,6 +6071,33 @@ impl MembershipManager {
         )))
     }
 
+    /// The replaceable triggers installed with other text than this binary's.
+    ///
+    /// Only these are dropped. Any schema change makes every node recompile
+    /// each cached write inside its serial apply, so a restart that has
+    /// nothing to replace must not make one.
+    async fn outdated_membership_triggers(&self) -> Result<Vec<&'static str>, MembershipError> {
+        let inner = self.replicated_inner()?;
+        let mut outdated = Vec::new();
+        for (name, create) in REPLACED_MEMBERSHIP_TRIGGERS {
+            let rows = inner
+                .client
+                // authority: the committed catalog decides whether the trigger is replaced.
+                .query_consistent_map::<CountRow, _>(
+                    "outdated_membership_triggers",
+                    "SELECT COUNT(*) AS count FROM sqlite_master \
+                     WHERE type = 'trigger' AND name = $1 AND sql <> $2",
+                    // SQLite stores the statement without IF NOT EXISTS.
+                    params!(name, create.replacen("IF NOT EXISTS ", "", 1)),
+                )
+                .await?;
+            if rows.first().is_some_and(|row| row.count > 0) {
+                outdated.push(name);
+            }
+        }
+        Ok(outdated)
+    }
+
     async fn install_membership_schema_only(&self) -> Result<(), MembershipError> {
         self.install_membership_schema_only_admitted(None).await
     }
@@ -5862,82 +6129,70 @@ impl MembershipManager {
         if let Some(original) = original {
             original.revalidate()?;
         }
+        let mut statements = self
+            .outdated_membership_triggers()
+            .await?
+            .into_iter()
+            .map(|name| (format!("DROP TRIGGER IF EXISTS {name}"), params!()))
+            .collect::<Vec<_>>();
+        if let Some(original) = original {
+            original.revalidate()?;
+        }
+        statements.extend(vec![
+            (RETIRE_RESTORED_REMOVAL_ATTEMPTS_SQL.to_owned(), params!()),
+            (RETIRE_RESTORED_REMOVALS_SQL.to_owned(), params!()),
+            (BACKFILL_REMOVAL_ATTEMPT_REFS_SQL.to_owned(), params!()),
+            (REQUIRE_REMOVAL_INTENT_SQL.to_owned(), params!()),
+            (REQUIRE_LEARNER_JOIN_INTENT_SQL.to_owned(), params!()),
+            (
+                EXPIRE_OPERATION_LEASE_FROM_HEARTBEAT_SQL.to_owned(),
+                params!(),
+            ),
+            (
+                REQUIRE_OPERATION_LEASE_INSERT_INTENT_SQL.to_owned(),
+                params!(),
+            ),
+            (
+                REQUIRE_OPERATION_LEASE_UPDATE_INTENT_SQL.to_owned(),
+                params!(),
+            ),
+            (
+                REQUIRE_OPERATION_LEASE_DELETE_INTENT_SQL.to_owned(),
+                params!(),
+            ),
+            (
+                REQUIRE_CACHE_ADMIN_LEASE_INSERT_INTENT_SQL.to_owned(),
+                params!(),
+            ),
+            (
+                REQUIRE_CACHE_ADMIN_LEASE_UPDATE_INTENT_SQL.to_owned(),
+                params!(),
+            ),
+            (
+                REQUIRE_CACHE_ADMIN_LEASE_DELETE_INTENT_SQL.to_owned(),
+                params!(),
+            ),
+            (
+                EXPIRE_CACHE_ADMIN_LEASE_FROM_HEARTBEAT_SQL.to_owned(),
+                params!(),
+            ),
+            (BACKFILL_LIVE_TV_ACTIVATION_SQL.to_owned(), params!()),
+            (
+                MIRROR_LIVE_TV_ACTIVATION_ON_INSERT_SQL.to_owned(),
+                params!(),
+            ),
+            (
+                MIRROR_LIVE_TV_ACTIVATION_ON_UPDATE_SQL.to_owned(),
+                params!(),
+            ),
+            (
+                MIRROR_LIVE_TV_ACTIVATION_ON_DELETE_SQL.to_owned(),
+                params!(),
+            ),
+        ]);
         inner
             .client
-            .txn(
-                "install_membership_schema_only_admitted",
-                vec![
-                    (RETIRE_RESTORED_REMOVAL_ATTEMPTS_SQL.to_owned(), params!()),
-                    (RETIRE_RESTORED_REMOVALS_SQL.to_owned(), params!()),
-                    (BACKFILL_REMOVAL_ATTEMPT_REFS_SQL.to_owned(), params!()),
-                    (REQUIRE_REMOVAL_INTENT_SQL.to_owned(), params!()),
-                    (REQUIRE_LEARNER_JOIN_INTENT_SQL.to_owned(), params!()),
-                    (
-                        "DROP TRIGGER IF EXISTS cluster_operation_lease_heartbeat_expiry"
-                            .to_owned(),
-                        params!(),
-                    ),
-                    (
-                        EXPIRE_OPERATION_LEASE_FROM_HEARTBEAT_SQL.to_owned(),
-                        params!(),
-                    ),
-                    (
-                        REQUIRE_OPERATION_LEASE_INSERT_INTENT_SQL.to_owned(),
-                        params!(),
-                    ),
-                    (
-                        REQUIRE_OPERATION_LEASE_UPDATE_INTENT_SQL.to_owned(),
-                        params!(),
-                    ),
-                    (
-                        // Replace the aborting d0 candidate trigger atomically:
-                        // the compatibility guard below still refuses every
-                        // unproved mutation, but lets a legacy heartbeat advance
-                        // to the trusted UPDATE-owned expiry path.
-                        "DROP TRIGGER IF EXISTS cluster_operation_lease_delete_intent_guard"
-                            .to_owned(),
-                        params!(),
-                    ),
-                    (
-                        REQUIRE_OPERATION_LEASE_DELETE_INTENT_SQL.to_owned(),
-                        params!(),
-                    ),
-                    (
-                        REQUIRE_CACHE_ADMIN_LEASE_INSERT_INTENT_SQL.to_owned(),
-                        params!(),
-                    ),
-                    (
-                        REQUIRE_CACHE_ADMIN_LEASE_UPDATE_INTENT_SQL.to_owned(),
-                        params!(),
-                    ),
-                    (
-                        REQUIRE_CACHE_ADMIN_LEASE_DELETE_INTENT_SQL.to_owned(),
-                        params!(),
-                    ),
-                    (
-                        "DROP TRIGGER IF EXISTS cluster_cache_admin_lease_heartbeat_expiry"
-                            .to_owned(),
-                        params!(),
-                    ),
-                    (
-                        EXPIRE_CACHE_ADMIN_LEASE_FROM_HEARTBEAT_SQL.to_owned(),
-                        params!(),
-                    ),
-                    (BACKFILL_LIVE_TV_ACTIVATION_SQL.to_owned(), params!()),
-                    (
-                        MIRROR_LIVE_TV_ACTIVATION_ON_INSERT_SQL.to_owned(),
-                        params!(),
-                    ),
-                    (
-                        MIRROR_LIVE_TV_ACTIVATION_ON_UPDATE_SQL.to_owned(),
-                        params!(),
-                    ),
-                    (
-                        MIRROR_LIVE_TV_ACTIVATION_ON_DELETE_SQL.to_owned(),
-                        params!(),
-                    ),
-                ],
-            )
+            .txn("install_membership_schema_only_admitted", statements)
             .await?
             .into_iter()
             .collect::<Result<Vec<_>, _>>()?;
@@ -5990,6 +6245,12 @@ impl MembershipManager {
 
     async fn install_membership_schema(&self) -> Result<(), MembershipError> {
         self.install_membership_schema_only().await?;
+        self.wait_for_local_membership_schema(
+            self.replicated_inner()?,
+            tokio::time::Instant::now() + HEARTBEAT_INTERVAL,
+            0,
+        )
+        .await?;
         self.backfill_removed_job_owner_fences().await?;
         self.heartbeat().await?;
         if let Err(error) = self.refresh_membership_metrics().await {
@@ -7084,6 +7345,18 @@ impl MembershipManager {
                 ),
             ),
             (
+                "INSERT INTO cluster_node_capabilities \
+                     (node_id, capability, last_seen_at) VALUES ($1, $2, $3) \
+                     ON CONFLICT(node_id, capability) DO UPDATE SET \
+                       last_seen_at = excluded.last_seen_at"
+                    .to_owned(),
+                params!(
+                    inner.identity.node_id.as_str(),
+                    crate::store::binge::BINGE_CAPABILITY,
+                    now
+                ),
+            ),
+            (
                 "INSERT INTO cluster_node_capabilities
                      (node_id, capability, last_seen_at) VALUES ($1, $2, $3)
                      ON CONFLICT(node_id, capability) DO UPDATE SET
@@ -7536,7 +7809,7 @@ impl MembershipManager {
         &self,
         original: Option<&StartupActivationAdmission>,
     ) -> Result<(), MembershipError> {
-        let artwork_http = self.replicated_inner()?.artwork_http.clone();
+        let artwork_http = self.replicated_inner()?.http_origins.artwork.clone();
         self.publish_http_url_value_admitted(&artwork_http, original)
             .await
     }
@@ -7633,6 +7906,48 @@ impl MembershipManager {
         }
         self.upsert_hostname(&inner.identity.node_id, &inner.local_hostname)
             .await
+    }
+
+    /// Publish where household clients reach this node, or withdraw it. Once
+    /// at startup, like the HTTP URL: every input applies only at a restart.
+    /// A learner publishes too, so a promotion needs no further write; the
+    /// roster rule keeps it from clients until it is a voter.
+    /// Never during pending clock observation, which precedes both this
+    /// node's schema work and its right to be offered to clients.
+    async fn publish_client_origin(&self) -> Result<(), MembershipError> {
+        let inner = self.replicated_inner()?;
+        let node_id = inner.identity.node_id.as_str();
+        match inner.http_origins.client.as_deref() {
+            Some(origin) => {
+                inner
+                    .client
+                    .execute(
+                        "publish_client_origin",
+                        "INSERT INTO cluster_node_client_origin (node_id, origin) \
+                         VALUES ($1, $2) \
+                         ON CONFLICT(node_id) DO UPDATE SET origin = excluded.origin",
+                        params!(node_id, origin),
+                    )
+                    .await?
+            }
+            None => {
+                inner
+                    .client
+                    .execute(
+                        "publish_client_origin",
+                        "DELETE FROM cluster_node_client_origin WHERE node_id = $1",
+                        params!(node_id),
+                    )
+                    .await?
+            }
+        };
+        Ok(())
+    }
+
+    /// The origin this node publishes to household clients, when it has one.
+    #[must_use]
+    pub fn client_origin(&self) -> Option<String> {
+        self.inner.as_deref()?.http_origins.client.clone()
     }
 
     /// Claim the one cluster-wide provider/source repair for an item.
@@ -9024,13 +9339,10 @@ impl MembershipManager {
 
     /// Public HTTP bases for currently reachable peers.
     ///
-    /// Originally node-to-node only, for recovering materialized bytes such as
-    /// artwork. Since the media pool's client failover it is also what
-    /// `GET /api/v1/cluster/ingress` hands to a **signed-in** client, so these
-    /// values are no longer purely internal — an operator's
-    /// `cluster.artwork_url` must name an address a household client can
-    /// actually reach. The ordinary membership status still omits addresses,
-    /// and no unauthenticated route exposes them.
+    /// Node-to-node only, for recovering materialized bytes such as artwork.
+    /// Clients are given `cluster_node_client_origin` instead, through
+    /// `GET /api/v1/cluster/ingress`. The ordinary membership status omits
+    /// addresses, and no unauthenticated route exposes them.
     pub(super) async fn reachable_peer_http_urls(&self) -> Result<Vec<String>, MembershipError> {
         let Some(inner) = self.inner.as_ref() else {
             return Ok(Vec::new());
@@ -14532,6 +14844,7 @@ struct MediaPeerRow {
     raft_id: u64,
     last_seen_at: i64,
     http_base: Option<String>,
+    client_origin: Option<String>,
     bounded_read_ready: bool,
     observed_at: Option<i64>,
 }
@@ -14545,6 +14858,7 @@ impl From<&mut Row<'_>> for MediaPeerRow {
             raft_id: u64::try_from(raft_id).unwrap_or_default(),
             last_seen_at: row.get("last_seen_at"),
             http_base: row.get("public_http_url"),
+            client_origin: row.get("client_origin"),
             bounded_read_ready: row.get("bounded_read_ready"),
             observed_at: row.get("observed_at"),
         }
