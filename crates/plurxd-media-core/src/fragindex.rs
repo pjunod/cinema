@@ -33,8 +33,10 @@ use plurx_core::content_analysis::{
     VideoCompletionExpectation,
 };
 use plurx_core::domain::MediaFile;
+use plurx_core::error::StoreError;
 use plurx_core::fmp4::{self, FragmentReader, Init, PromotionInputs, TrackKind, Unit};
 use plurx_core::segplan::{FragmentIndex, IndexRow, SourceIdentity};
+use plurx_core::store::Store;
 use plurx_core::transcode;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -2099,6 +2101,57 @@ pub fn video_identities_with_transforms(
         }
     }
     identities
+}
+
+/// Every copy-video identity this node would build for a file, paired with the
+/// argv fingerprint that names it.
+pub async fn fragment_index_video_identity_options(
+    store: &dyn Store,
+    file: &MediaFile,
+    have_dovi: bool,
+    convert: bool,
+) -> Result<Vec<(transcode::CopyVideoOptions, String)>, StoreError> {
+    let probe_json = store.get_file_probe_json(file.id).await?;
+    let refit = crate::dv_refit_serving::index_digest(store, file, convert)
+        .await
+        .map_err(StoreError::Task)?;
+    let hdr10plus = crate::hdr10plus_copy_serving::index_digest(store, file)
+        .await
+        .map_err(StoreError::Task)?;
+    Ok(video_identities_with_transforms(
+        file,
+        probe_json.as_deref(),
+        have_dovi,
+        convert,
+        refit,
+        hdr10plus,
+    )
+    .into_iter()
+    .map(|video| {
+        let fingerprint = identity_for(file, video).argv_fingerprint;
+        (video, fingerprint)
+    })
+    .collect())
+}
+
+/// Every copy-video identity any node may build for `file`, over every Dolby
+/// Vision capability, without repeats: which node asks must not decide which
+/// identities count.
+pub async fn video_identity_options_any_node(
+    store: &dyn Store,
+    file: &MediaFile,
+) -> Result<Vec<(transcode::CopyVideoOptions, String)>, StoreError> {
+    let mut all: Vec<(transcode::CopyVideoOptions, String)> = Vec::new();
+    for (have_dovi, convert) in [(false, false), (true, false), (false, true), (true, true)] {
+        for (video, fingerprint) in
+            fragment_index_video_identity_options(store, file, have_dovi, convert).await?
+        {
+            if !all.iter().any(|(_, known)| *known == fingerprint) {
+                all.push((video, fingerprint));
+            }
+        }
+    }
+    Ok(all)
 }
 
 /// What this pass must do about the muxer's Dolby Vision record.

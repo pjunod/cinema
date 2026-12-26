@@ -1121,22 +1121,7 @@ async fn fragment_identity_options_any_node(
     state: &AppState,
     file: &plurx_core::domain::MediaFile,
 ) -> Result<Vec<(plurx_core::transcode::CopyVideoOptions, String)>, ApiError> {
-    let mut all: Vec<(plurx_core::transcode::CopyVideoOptions, String)> = Vec::new();
-    for (have_dovi, convert) in [(false, false), (true, false), (false, true), (true, true)] {
-        for (video, fingerprint) in crate::state::fragment_index_video_identity_options(
-            state.store.as_ref(),
-            file,
-            have_dovi,
-            convert,
-        )
-        .await?
-        {
-            if !all.iter().any(|(_, known)| *known == fingerprint) {
-                all.push((video, fingerprint));
-            }
-        }
-    }
-    Ok(all)
+    Ok(crate::fragindex::video_identity_options_any_node(state.store.as_ref(), file).await?)
 }
 
 /// The identity among `options` whose pipeline under `engine` is `digest`.
