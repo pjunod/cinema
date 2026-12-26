@@ -15,6 +15,7 @@ use super::*;
 
 mod activity_routes;
 mod delegation;
+mod device_sign_ins;
 mod playback_devices;
 mod playback_handoffs;
 mod public_copy_wire;
@@ -1181,6 +1182,10 @@ async fn metrics_route_attribution_renders_fixed_labels_and_scoped_store_counts(
     );
     for (path, expected) in [
         ("/api/v1/auth/login", 0),
+        ("/api/v1/auth/device-sign-ins", 0),
+        ("/api/v1/auth/device-sign-ins/{id}/poll", 0),
+        ("/api/v1/auth/device-sign-ins/{id}/claim", 0),
+        ("/api/v1/auth/device-sign-ins/nearby", 0),
         ("/api/v1/home/previews", 1),
         ("/api/v1/libraries", 2),
         ("/api/v1/items/{id}", 3),
@@ -1777,6 +1782,11 @@ fn maintenance_route_matrix_keeps_admin_and_existing_sessions_but_blocks_new_wor
         (Method::POST, crate::sharing_handoff::PATH),
         (Method::POST, "/api/v1/auth/login"),
         (Method::POST, "/api/v1/auth/logout"),
+        (Method::POST, "/api/v1/auth/device-sign-ins"),
+        (Method::POST, "/api/v1/auth/device-sign-ins/claim"),
+        (Method::POST, "/api/v1/auth/device-sign-ins/request/poll"),
+        (Method::GET, "/api/v1/auth/device-sign-ins/nearby"),
+        (Method::POST, "/api/v1/auth/device-sign-ins/request/claim"),
         // Read beside /me so a client signed in to a node under
         // maintenance still lists only the sections that are on.
         (Method::GET, "/api/v1/features"),

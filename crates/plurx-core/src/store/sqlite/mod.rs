@@ -15,6 +15,7 @@ mod cache;
 mod classification;
 mod coordination;
 mod curation;
+mod device_sign_ins;
 mod dv_conversion;
 mod dvr;
 mod file_grants;
@@ -1630,6 +1631,10 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     // history for a removed node is no longer protected. After v160, which
     // recreates the version 2 sweep trigger.
     super::analysis_history_sweep::MIGRATION_V3,
+    // v176: requests to sign in a new device from a signed-in one.
+    super::device_sign_ins::SCHEMA,
+    // v177: which of those requests nearby signed-in devices are offered.
+    super::device_sign_ins::NEARBY_SCHEMA,
 ];
 
 /// Highest SQLite schema version this binary can read and migrate.
@@ -2659,6 +2664,7 @@ impl SqliteStore {
         super::subtitle_text_translation_schema::verify_sqlite(conn)?;
         super::shared_caption_schema::verify_sqlite(conn)?;
         super::playback_handoffs::verify_sqlite(conn)?;
+        super::device_sign_ins::verify_sqlite(conn)?;
         super::access_tokens::verify_sqlite(conn)?;
         super::apply_indexes::verify_sqlite(conn)?;
         super::analysis_history_sweep::verify_sqlite(conn)?;
