@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import dataclasses
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
@@ -99,6 +100,16 @@ class MobileVersionCase(unittest.TestCase):
         current = read_versions(lambda path: (ROOT / path).read_text(encoding="utf-8"))
         self.assertEqual(current.apple_build, APPLE_PLACEHOLDER_BUILD)
         self.assertEqual(current.android_version_code, "plurxVersionCode")
+
+    def test_each_shipped_app_extension_declares_arm64(self):
+        """App Store Connect refuses a 64-bit extension that does not."""
+        project = (ROOT / "clients/apple/project.yml").read_text()
+        targets = re.split(r"(?m)^  (?=[\w-]+:\n)", project.split("\ntargets:\n", 1)[1])
+        extensions = [target for target in targets if "\n    type: app-extension\n" in target]
+        self.assertTrue(extensions)
+        for target in extensions:
+            with self.subTest(target=target.split(":", 1)[0]):
+                self.assertIn("\n        UIRequiredDeviceCapabilities:\n          - arm64\n", target)
 
     def test_mobile_marketing_versions_still_match_the_workspace_release(self):
         errors = validate_versions(versions(android_name="0.2.1", apple_name="0.2.3"))
