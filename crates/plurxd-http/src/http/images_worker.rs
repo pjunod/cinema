@@ -1080,7 +1080,7 @@ mod tests {
             waited(5),
         ];
         assert_eq!(
-            consecutive_hand_backs(&[running.clone()], HOLDER_UNREACHABLE),
+            consecutive_hand_backs(std::slice::from_ref(&running), HOLDER_UNREACHABLE),
             0
         );
         assert_eq!(
