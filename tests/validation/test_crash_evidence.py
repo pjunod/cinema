@@ -287,9 +287,14 @@ class CrashEvidenceWiringTests(unittest.TestCase):
             made, done = text.index("CrashEvidence("), text.index("crashes.finish(")
             self.assertLess(made, done, runner)
 
+    def test_compile_has_no_room_for_another_upload_step(self):
+        # The runner checks out one copy of an action per step that uses it, on a
+        # small disk. The 24th copy failed every compile on 2026-12-26.
+        text = (ROOT / ".forgejo/workflows/compile.yml").read_text()
+        self.assertLessEqual(text.count("/upload-artifact@"), 23)
+
     def test_the_wrapped_jobs_upload_the_backtraces(self):
         for workflow, runner in (("rust-units.yml", "validation.rust_units shard"),
-                                 ("compile.yml", "validation.rust_units shard"),
                                  ("ci.yml", "validation.workspace_rust_partitions --run"),
                                  ("store-shards.yml", "validation.store_shard run")):
             text = (ROOT / ".forgejo/workflows" / workflow).read_text()

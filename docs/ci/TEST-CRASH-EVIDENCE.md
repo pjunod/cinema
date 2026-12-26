@@ -60,6 +60,10 @@ These runs of test programs are not wrapped yet: `make ci-rust-gate`, the
 workspace continuation, doctests, the merge-base rerun of failures, and the
 cluster, uncapped and nightly checks.
 
+A development check (`compile.yml`) prints the backtrace in its log but uploads
+nothing: the runner keeps one copy of an action for every step that uses it, and
+that workflow already fills the space.
+
 Reading cores gets five minutes per test runner.
 
 It never changes a result. A crash still fails the test, and nothing is run
