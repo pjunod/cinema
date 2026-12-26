@@ -66,3 +66,16 @@ It never changes a result. A crash still fails the test, and nothing is run
 again. If there is nothing to show, `no-core.txt` in the artifact says why. The
 usual reason is a host whose `kernel.core_pattern` pipes cores to its own
 handler, which a container cannot read or change.
+
+## The two crashes that started this
+
+Neither is explained, and neither left a backtrace. Compare the first real
+report with them (recorded 2026-12-26):
+
+- `source_status_saved_switch_race_refuses_without_activity` died with SIGSEGV
+  at teardown in run 20608. 485 repeats, and 25 of its `source_status_` family,
+  did not crash in 45 minutes under load (run 20901).
+- `store_contract` died with SIGSEGV in run 20791, around
+  `current_fixture_rewind_refuses_drift_and_retained_tail_without_mutation`.
+  2 full repeats and 8 of its `queue_fixture` tests did not crash (run 20991).
+  One pass takes many minutes, so that says little.
