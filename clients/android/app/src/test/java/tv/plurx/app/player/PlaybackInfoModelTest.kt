@@ -66,14 +66,14 @@ class PlaybackInfoModelTest {
 
     @Test
     fun theSurfaceGroupExistsOnlyAfterASurfaceEvent() {
-        assertNull(surfaceKindLabel(PlaybackSurface.None, surfaceEventSeen = false))
-        assertEquals("None", surfaceKindLabel(PlaybackSurface.None, surfaceEventSeen = true))
+        // Nothing over the picture is no row, whatever was over it before.
+        assertNull(surfaceKindLabel(PlaybackSurface.None))
         assertNull(surfaceHistoryLine(emptyList(), epochMs = 0))
         val plain = buildPlaybackInfo(rich.copy(surfaceKind = null))
         assertNotNull(plain.page(InfoPage.Diagnostics))
         assertNull(plain.diagnosticsGroup("Surface"))
-        val faulted = buildPlaybackInfo(rich.copy(surfaceKind = "None"))
-        assertEquals(listOf("None"), faulted.diagnosticsGroup("Surface")?.map { it.value })
+        val faulted = buildPlaybackInfo(rich.copy(surfaceKind = "Blocking"))
+        assertEquals(listOf("Blocking"), faulted.diagnosticsGroup("Surface")?.map { it.value })
     }
 
     @Test
@@ -83,18 +83,23 @@ class PlaybackInfoModelTest {
             playerAtRaise = SurfacePlayerSample(rate = 0f, positionMs = 0, presenting = false, stoppedByOwner = false),
             clearedAtMs = cleared, clearedBy = cleared?.let { "presenting" },
         )
-        val text = surfaceHistoryLine(
-            listOf(
-                row(1, SurfaceClass.Preparing, "client_preparing", 252_848_100, 252_848_900),
-                row(2, SurfaceClass.Recovering, "owner_recovery_step", 252_848_922, null),
-            ),
-            epochMs = 252_848_000,
+        val rows = listOf(
+            row(1, SurfaceClass.Preparing, "client_preparing", 252_848_100, 252_848_900),
+            row(2, SurfaceClass.Recovering, "owner_recovery_step", 252_848_922, null),
         )
+        val drawn = surfaceHistoryLine(rows, epochMs = 252_848_000)
+        assertEquals("Recovering · since 0.9 s\nPreparing · 0.1 s → 0.9 s", drawn)
+        assertEquals("Recovering · since 0.9 s · demoted", surfaceHistoryLine(listOf(rows[1].copy(disagreed = true)), epochMs = 252_848_000))
+        val record = surfaceHistoryRecord(rows, epochMs = 252_848_000)
         assertEquals(
             "recovering · owner_recovery_step · 922 ms → open · rate 0.0 · 0 ms · not presenting · owner running\n" +
                 "preparing · client_preparing · 100 ms → 900 ms (presenting) · rate 0.0 · 0 ms · not presenting · owner running",
-            text,
+            record,
         )
+        // The panel draws the words; the shared report keeps the whole record.
+        val info = buildPlaybackInfo(rich.copy(surfaceHistory = drawn, surfaceHistoryRecord = record))
+        assertEquals(listOf(drawn), info.diagnosticsGroup("Surface")?.map { it.value })
+        assertTrue(info.report.contains("owner_recovery_step"))
     }
 
     @Test
@@ -134,7 +139,7 @@ class PlaybackInfoModelTest {
 
     @Test
     fun theTextExportKeepsOneLineARow() {
-        val details = rich.copy(surfaceKind = "None", surfaceHistory = "newest fault\nolder fault")
+        val details = rich.copy(surfaceKind = "Banner", surfaceHistory = "newest fault\nolder fault")
         val report = playbackInfoReport(details, playbackInfoRows(details), emptyList())
         val lines = report.lines()
         assertTrue(report, lines.any { it.endsWith(": newest fault  |  older fault") })
