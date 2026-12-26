@@ -115,6 +115,7 @@ struct FillBatch<'a> {
     seek_bootstrap: &'a SourceSeekBootstrap,
     wanted_ms: i64,
     max_rows: usize,
+    raw_init: Option<Arc<Init>>,
     init: Option<Arc<Init>>,
     rows: Vec<IndexRow>,
     row_inspections: Vec<CopyRowInspection>,
@@ -123,7 +124,12 @@ impl FillBatch<'_> {
     fn apply(&mut self, events: Vec<CopyMuxEvent>) -> Result<(), String> {
         for event in events {
             match event {
-                CopyMuxEvent::Init { canonical, .. } => {
+                CopyMuxEvent::Init {
+                    raw_canonical,
+                    canonical,
+                    ..
+                } => {
+                    self.raw_init = Some(raw_canonical);
                     if self.init.replace(canonical).is_some() {
                         return Err("copy_init_contract_changed".into());
                     }
@@ -299,6 +305,7 @@ where
         seek_bootstrap: &seek_bootstrap,
         wanted_ms,
         max_rows: fill.max_rows,
+        raw_init: None,
         init: None,
         rows: Vec::new(),
         row_inspections: Vec::new(),
@@ -374,11 +381,13 @@ where
         FillEnd::NextObservedRow | FillEnd::Yielded => (false, None),
     };
     let FillBatch {
+        raw_init,
         init,
         rows,
         row_inspections,
         ..
     } = batch;
+    let raw_init = raw_init.ok_or_else(|| Failed("copy_init_missing".into()))?;
     let init = init.ok_or_else(|| Failed("copy_init_missing".into()))?;
     let first = rows
         .first()
@@ -391,6 +400,7 @@ where
     }
     let begins_title = first == fill.canonical_title_start;
     Ok(AnalysisCopyRows {
+        raw_init,
         init,
         source_origin: census.first_dts,
         canonical_title_start: fill.canonical_title_start,

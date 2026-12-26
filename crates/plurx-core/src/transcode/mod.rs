@@ -2590,8 +2590,22 @@ pub fn indexed_copy_video_args(source: &MediaFile, options: CopyVideoOptions) ->
             crate::segplan::COPY_LANDING_CLOCK_REVISION
         ));
     }
+    if options.enhancement_track.is_some()
+        && options.dv_convert
+        && source.hdr.as_deref() == Some("dolby_vision")
+    {
+        args.push(TWO_TRACK_SEAL_MARKER.into());
+    }
     args
 }
+
+/// Index identity of a conversion whose RPUs come from a track of their own.
+/// An index sealed without it promises an init no generation serves (the seal
+/// promoted an init that was already promoted), so it must never be selected.
+/// Other recipes keep their identity: the same second promotion changed one of
+/// them only where a single SEI NAL carries HDR10 metadata and another message,
+/// and re-keying them all would read every HEVC title again.
+const TWO_TRACK_SEAL_MARKER: &str = "--plurx-two-track-init-seal=1";
 
 /// The arguments that decide the **video** bytes of a copy pipe.
 ///

@@ -176,6 +176,15 @@ impl CopyNormalizers {
     pub fn canonical_init(&self) -> &Init {
         &self.canonical.served_init
     }
+    /// The canonical output's init as the muxer wrote it, before promotion.
+    /// An index seal promotes this one: promoting [`Self::canonical_init`]
+    /// again is not the same function of it. HDR10 promotion treats an entry
+    /// that already has a Dolby Vision record differently, and the first
+    /// promotion adds that record to a picture whose RPUs were in a track of
+    /// their own.
+    pub fn raw_canonical_init(&self) -> &Init {
+        &self.canonical.raw_init
+    }
     pub fn av_init(&self) -> &Init {
         &self.av.served_init
     }

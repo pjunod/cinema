@@ -155,6 +155,7 @@ pub(crate) struct CopyRangeFiles {
     source_origin: SourceTimestamp,
     contract: String,
     promotion: PromotionInputs,
+    raw_canonical_init: Option<Arc<Init>>,
     canonical_init: Option<Arc<Init>>,
     av_init: Option<Arc<Init>>,
     split_request: Option<SplitRangeRequest>,
@@ -283,6 +284,7 @@ impl CopyRangeFiles {
             source_origin,
             contract,
             promotion,
+            raw_canonical_init: None,
             canonical_init: None,
             av_init: None,
             split_request: None,
@@ -383,6 +385,10 @@ impl CopyRangeFiles {
     pub(crate) fn publisher(&self) -> CopyRangePublisher {
         self.publisher.clone()
     }
+    /// [`Self::canonical_init`] as the muxer wrote it, before promotion.
+    pub(crate) fn raw_canonical_init(&self) -> Option<Arc<Init>> {
+        self.raw_canonical_init.clone()
+    }
     pub(crate) fn canonical_init(&self) -> Option<Arc<Init>> {
         self.canonical_init.clone()
     }
@@ -415,6 +421,7 @@ impl CopyRangeFiles {
     }
     pub(crate) async fn set_init(
         &mut self,
+        raw_canonical: Arc<Init>,
         canonical: Arc<Init>,
         av: Arc<Init>,
         retirement: &CancellationToken,
@@ -441,6 +448,7 @@ impl CopyRangeFiles {
                     "Source range split init refused before publication"),
             };
         }
+        self.raw_canonical_init = Some(raw_canonical);
         self.canonical_init = Some(canonical);
         self.av_init = Some(av);
         Ok(())

@@ -109,9 +109,19 @@ fn set_of(init: &Arc<Init>, rows: &[IndexRow], eof: bool) -> CopyObservationSet 
         time_base_den: timescale,
     };
     let promotion = PromotionInputs::default();
-    let mut set =
-        CopyObservationSet::empty(NAMESPACE, &source(), init, timescale, origin, 0, &promotion)
-            .expect("an empty set of this source");
+    let mut set = CopyObservationSet::empty(
+        NAMESPACE,
+        &source(),
+        ObservedInits {
+            raw: init,
+            served: init,
+        },
+        timescale,
+        origin,
+        0,
+        &promotion,
+    )
+    .expect("an empty set of this source");
     let row_inspections = inspections(rows);
     let inspection = plurx_core::hevc_configuration::RangeInspection {
         packets: 2 * rows.len() as u64,
@@ -134,6 +144,97 @@ fn set_of(init: &Arc<Init>, rows: &[IndexRow], eof: bool) -> CopyObservationSet 
     })
     .expect("observed rows");
     set
+}
+
+/// Asserts that a set whose copies observed the muxer's init under the `head`
+/// promotion seals the init a generation planned from the index serves: the
+/// muxer's own init promoted once. `head` must be one that a second promotion
+/// of the observed init does not reproduce.
+fn assert_seals_the_muxer_init_promoted_once(
+    hdr10: &plurx_core::fmp4::Hdr10IndexMetadata,
+    head: PromotionInputs,
+) {
+    let raw = muxer_init();
+    assert!(!raw.video().expect("video track").dolby_vision_config);
+    let mut observed = (*raw).clone();
+    crate::copy_normalization::normalize_init(&mut observed, &head).expect("observed init");
+    let observed = Arc::new(observed);
+    let timescale = raw.video().expect("video track").timescale;
+    let origin = SourceTimestamp {
+        dts: 0,
+        time_base_num: 1,
+        time_base_den: timescale,
+    };
+    let set = CopyObservationSet::empty(
+        NAMESPACE,
+        &source(),
+        ObservedInits {
+            raw: &raw,
+            served: &observed,
+        },
+        timescale,
+        origin,
+        0,
+        &head,
+    )
+    .expect("an empty set of this source");
+
+    let index = PromotionInputs {
+        hdr10_sei: hdr10.promotion_nals(),
+        indexed_hdr10_metadata: true,
+        ..head
+    };
+    let served = |init: &Init| {
+        crate::copy_normalization::served_init_contract_sha256(init, &index).expect("contract")
+    };
+    assert_eq!(
+        set.sealed_init_contract(&index).expect("sealed contract"),
+        served(&raw)
+    );
+    assert_ne!(
+        served(&observed),
+        served(&raw),
+        "the fixture has the shape that a second promotion changes"
+    );
+}
+
+fn hdr10_facts() -> plurx_core::fmp4::Hdr10IndexMetadata {
+    plurx_core::fmp4::Hdr10IndexMetadata::from_parts(Some((0..24).collect()), Some([1_000, 400]))
+        .expect("HDR10 facts")
+}
+
+/// A Profile 7 film that keeps its RPUs in a track of their own gives the
+/// muxer a picture with no Dolby Vision record; the first promotion adds it.
+/// Promoting the observed init again put the HDR10 boxes behind the record,
+/// so every indexed start was refused.
+#[test]
+fn a_seal_promises_the_init_of_a_picture_whose_rpus_were_in_another_track() {
+    let hdr10 = hdr10_facts();
+    let head = PromotionInputs {
+        hdr10_sei: hdr10.promotion_nals(),
+        dolby_vision: Some(
+            plurx_core::fmp4::DolbyVisionRecord::new(8, 6, false, true, true, 1).expect("record"),
+        ),
+        ..PromotionInputs::default()
+    };
+    assert_seals_the_muxer_init_promoted_once(&hdr10, head);
+}
+
+/// An encoder can put its HDR10 messages and an unrelated one in a single SEI
+/// NAL. The head's promotion copies that NAL whole, and promoting the observed
+/// init again kept the unrelated message, which no served init carries.
+#[test]
+fn a_seal_leaves_out_what_shared_a_nal_with_the_hdr10_metadata() {
+    let mut nal = vec![0x4e, 0x01, 137, 24];
+    nal.extend(0..24);
+    nal.extend([144, 4, 0x03, 0xe8, 0x01, 0x90]);
+    // An active parameter sets message, then the RBSP stop bit.
+    nal.extend([129, 1, 0x40, 0x80]);
+    let head = PromotionInputs {
+        hdr10_sei: vec![nal],
+        ..PromotionInputs::default()
+    };
+    assert_seals_the_muxer_init_promoted_once(&hdr10_facts(), head);
 }
 
 /// The index a seal of `rows` publishes, with `slices` in its HEVC proof.

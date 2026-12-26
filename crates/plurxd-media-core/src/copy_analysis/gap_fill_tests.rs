@@ -290,7 +290,10 @@ fn set_for(
     CopyObservationSet::empty(
         NAMESPACE,
         source,
-        &rows.init,
+        ObservedInits {
+            raw: &rows.raw_init,
+            served: &rows.init,
+        },
         timescale,
         rows.source_origin,
         rows.canonical_title_start,
@@ -688,6 +691,7 @@ async fn head_and_gap_equal_the_whole_title(stop: CancellationToken) -> Result<(
     let mut differing = whole.rows.clone();
     differing[0].bytes += 1;
     let contradiction = AnalysisCopyRows {
+        raw_init: Arc::clone(&whole.raw_init),
         init: Arc::clone(&whole.init),
         source_origin: whole.source_origin,
         canonical_title_start: whole.canonical_title_start,
