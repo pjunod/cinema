@@ -297,7 +297,8 @@ class CrashEvidenceWiringTests(unittest.TestCase):
             self.assertLess(text.index(runner), step, workflow)
             block = re.split(r"\n      - ", text[step:], maxsplit=1)[0]
             self.assertIn("if: always()", block, workflow)
-            self.assertIn("continue-on-error: true", block, workflow)
+            # ci.yml's job may not use it, and needs none: only a crash, which fails the job, leaves files.
+            self.assertEqual("continue-on-error: true" in block, workflow != "ci.yml", workflow)
             self.assertIn(f"path: {ce.DIRECTORY}/", block, workflow)
 
 
