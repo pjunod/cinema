@@ -433,13 +433,37 @@ pub fn decide(
     // blocking GETs turn that hole into a request the instant anybody wants
     // it, and running backwards for it on spec is exactly what starved the
     // reader above.
-    let from = position.reach().unwrap_or(furthest);
+    //
+    // Unless that run is over and every reader is well past it. A run outlives
+    // its viewer: the next one attaches to the same rendition further on, and
+    // carrying on from where the last one stopped reads film no reader is
+    // near, only to be killed by the new viewer's first request. Then it
+    // starts at the nearest reader instead, as if that run had not happened.
+    // A live run keeps its place: a viewer who has just gone back asks for one
+    // segment at a time, and their frontier follows only later.
+    let nearest = demands
+        .iter()
+        .map(|demand| demand.frontier)
+        .min()
+        .unwrap_or(furthest);
+    let away = position.positioned_at.is_none()
+        && position
+            .reach()
+            .is_some_and(|reach| nearest > reach.saturating_add(reposition));
+    let (from, produced_through) = if away {
+        (nearest, None)
+    } else {
+        (
+            position.reach().unwrap_or(furthest),
+            position.produced_through,
+        )
+    };
     let Some(gap) = manifest.next_gap(from) else {
         // Everything in front of every reader exists. Whether to stop depends
         // on how far past the furthest demand the producer has already run —
         // and not at all on the working set, which this producer is not adding
         // to.
-        return stop(position.produced_through, furthest, horizon, early_line);
+        return stop(produced_through, furthest, horizon, early_line);
     };
 
     // A gap beyond the ahead horizon is not owed yet — that is what the
@@ -447,12 +471,10 @@ pub fn decide(
     // a reader who has watched four minutes.
     if gap > furthest.saturating_add(horizon)
         || early_line.is_some_and(|line| {
-            position
-                .produced_through
-                .is_some_and(|through| through > furthest.saturating_add(line))
+            produced_through.is_some_and(|through| through > furthest.saturating_add(line))
         })
     {
-        return stop(position.produced_through, furthest, horizon, early_line);
+        return stop(produced_through, furthest, horizon, early_line);
     }
 
     // There is real ahead-fill to do and no room to do it in. Nobody is
@@ -1111,6 +1133,102 @@ mod tests {
             "the open request outranks a hole nobody has asked for; serving \
              the hole first is how the waiting reader times out"
         );
+    }
+
+    /// A run that ended, or was reclaimed, having written through `through`.
+    fn ended(through: u32) -> Position {
+        Position {
+            positioned_at: None,
+            ..position(Some(through))
+        }
+    }
+
+    #[test]
+    fn a_viewer_past_the_last_run_is_not_filled_from_where_it_stopped() {
+        // Measured in production: a film watched to 324 was resumed at 488.
+        // Until the player's first request the new viewer was only a frontier,
+        // so a producer was started at 325, and killed again for the request.
+        let mut manifest = manifest(600);
+        for index in 320..325 {
+            manifest.materialize(index, 1_000, 0);
+        }
+        assert_eq!(
+            decide(&manifest, &[demand(488)], ended(324), &[]),
+            Action::Reposition { to: 488 }
+        );
+        // What the new viewer already has is not made again.
+        for index in 488..491 {
+            manifest.materialize(index, 1_000, 0);
+        }
+        assert_eq!(
+            decide(&manifest, &[demand(488)], ended(324), &[]),
+            Action::Reposition { to: 491 }
+        );
+        for index in 491..530 {
+            manifest.materialize(index, 1_000, 0);
+        }
+        assert_eq!(
+            decide(&manifest, &[demand(488)], ended(324), &[]),
+            Action::Idle
+        );
+    }
+
+    #[test]
+    fn a_live_run_behind_a_stale_frontier_keeps_its_place() {
+        // A viewer at 488 goes back to 300. The producer moved there for their
+        // request, which is now served, and their frontier still says 488.
+        // Between that segment and the next request nothing else holds the
+        // producer there, and moving it away would restart it once a segment.
+        let mut manifest = manifest(600);
+        manifest.materialize(300, 1_000, 0);
+        for index in 488..530 {
+            manifest.materialize(index, 1_000, 0);
+        }
+        for live in [position(Some(300)), positioned(301)] {
+            assert_eq!(
+                decide(&manifest, &[demand(488)], live, &[]),
+                Action::Produce { next: 301 },
+                "{live:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_viewer_near_the_last_run_or_sharing_it_keeps_it() {
+        let mut manifest = manifest(600);
+        for index in 300..325 {
+            manifest.materialize(index, 1_000, 0);
+        }
+        // Reading a few segments forward beats a restart.
+        assert_eq!(
+            decide(&manifest, &[demand(330)], position(Some(324)), &[]),
+            Action::Produce { next: 325 }
+        );
+        // Somebody is still watching here; the far viewer asks when it needs to.
+        assert_eq!(
+            decide(
+                &manifest,
+                &[demand(310), demand(488)],
+                position(Some(324)),
+                &[]
+            ),
+            Action::Produce { next: 325 }
+        );
+    }
+
+    #[test]
+    fn a_run_that_ended_ahead_of_everyone_is_still_ahead() {
+        // Two distant readers, each with a full window. The run stopped a
+        // horizon past the further one; its end does not make the film between
+        // them owed.
+        let mut manifest = manifest(600);
+        for index in (40..76).chain(200..231) {
+            manifest.materialize(index, 1_000, 0);
+        }
+        assert!(matches!(
+            decide(&manifest, &[demand(40), demand(200)], ended(230), &[]),
+            Action::Idle | Action::Suspend { .. }
+        ));
     }
 
     #[test]
