@@ -71,11 +71,11 @@ pub(super) fn delay_next_preparation_settlement(
 }
 
 #[cfg(test)]
-pub(super) fn pause_before_preparation_settlement(
+pub(super) fn pause_next_preparation_settlement(
     state: &AppState,
     incarnation_id: &str,
 ) -> Arc<AsyncPause> {
-    hls_route_hooks::pause_before_preparation_settlement(&state.hls_route_hooks, incarnation_id)
+    hls_route_hooks::pause_next_preparation_settlement(&state.hls_route_hooks, incarnation_id)
 }
 
 #[cfg(test)]

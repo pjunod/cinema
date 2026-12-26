@@ -3219,6 +3219,10 @@ async fn a_staged_successor_commits_into_a_usable_route() {
 
 #[tokio::test]
 async fn a_timed_out_settlement_finishes_detached_and_replays_durably() {
+    // Every wait inside an exchange is capped at four seconds whatever the
+    // caller's deadline, so this only keeps a stalled host from using up the
+    // deadline before the exchange starts waiting.
+    const ADMISSION_MS: i64 = 60_000;
     let dir = crate::test_tempdir().expect("state dir");
     let (fixture, session_id, route) = staging_fixture(dir.path()).await;
     fixture
@@ -3261,7 +3265,7 @@ async fn a_timed_out_settlement_finishes_detached_and_replays_durably() {
             &fixture.state,
             &route,
             request.clone(),
-            unix_ms().saturating_add(4_000),
+            unix_ms().saturating_add(ADMISSION_MS),
         )
         .await,
     )
@@ -3283,22 +3287,32 @@ async fn a_timed_out_settlement_finishes_detached_and_replays_durably() {
         committed_media_origin_ms: prepare_body["action"]["media_origin_ms"].as_i64(),
         first_frame_unix_ms: Some(unix_ms()),
     });
-    let settlement = pause_before_preparation_settlement(&fixture.state, &route.incarnation_id);
+    let pause = pause_next_preparation_settlement(&fixture.state, &route.incarnation_id);
     let request_body =
         Bytes::from(serde_json::to_vec(&request).expect("serialize timed-out acknowledgement"));
-    // The settlement is held until the request has given up on it, so which
-    // comes first does not depend on how fast either runs.
+    // Once the settlement is held, the clock runs out for the request instead
+    // of the test waiting.
     let (failed, held) = tokio::join!(
         control_local_inner(
             &fixture.state,
             &route,
             request.clone(),
-            unix_ms().saturating_add(2_000),
+            unix_ms().saturating_add(ADMISSION_MS),
         ),
-        settlement.reached(),
+        async {
+            let held = pause.reached().await;
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(4)).await;
+            tokio::time::resume();
+            held
+        }
     );
     let (failed_status, _) = control_body(failed).await;
     assert_eq!(failed_status, StatusCode::SERVICE_UNAVAILABLE);
+    // The request is over and its settlement has written nothing yet.
+    let (_, settlement) =
+        fixture_preparation_receipt(&route.incarnation_id, &staged.staged_incarnation_id)
+            .expect("the timed-out request's settlement outlives it");
     assert_eq!(
         fixture
             .state
@@ -3311,25 +3325,24 @@ async fn a_timed_out_settlement_finishes_detached_and_replays_durably() {
         route.incarnation_id
     );
 
-    // No request is outstanding, so only the detached task can move the pointer.
+    assert!(held.is_held(), "the settlement was pending for that read");
     held.release();
-    let committed_before_retry = tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            let current = fixture
-                .state
-                .store
-                .media_session_route_for_playback(&route.principal, &route.playback_id)
-                .await
-                .expect("pointer after detached settlement")
-                .expect("a session stays current throughout the settlement");
-            if current.incarnation_id != route.incarnation_id {
-                break current;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("the detached settlement committed the successor");
+    // Join the detached task itself, before any retry exists. The bound is a
+    // hang guard, not a latency budget.
+    settlement
+        .fixture_join_before(tokio::time::Instant::now() + Duration::from_secs(60))
+        .await;
+    assert!(
+        settlement.fixture_original_closed(),
+        "the detached settlement ends with a durable outcome"
+    );
+    let committed_before_retry = fixture
+        .state
+        .store
+        .media_session_route_for_playback(&route.principal, &route.playback_id)
+        .await
+        .expect("pointer after detached settlement")
+        .expect("the detached settlement committed the successor");
     assert_eq!(
         committed_before_retry.incarnation_id, staged.staged_incarnation_id,
         "the timed-out request's detached task, not the retry, must advance the pointer"
@@ -3361,7 +3374,7 @@ async fn a_timed_out_settlement_finishes_detached_and_replays_durably() {
             fixture.state.clone(),
             session_id,
             request_body,
-            unix_ms().saturating_add(4_000),
+            unix_ms().saturating_add(ADMISSION_MS),
         )
         .await,
     )

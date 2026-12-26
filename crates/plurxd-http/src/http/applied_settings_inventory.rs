@@ -36,6 +36,9 @@ const VIEW_READS: &[(&str, &str, usize, bool)] = &[
     ("http/public_url.rs", "page_redirect", 1, true),
     ("http/system.rs", "configured_server_name", 1, true),
     ("http/system.rs", "features", 1, false),
+    // The room Activity compares a queued output with, to say what it waits
+    // for: display only; no claim or reservation takes this answer.
+    ("http/system.rs", "output_room", 1, true),
     ("http/system.rs", "server_info", 1, false),
     // GET only: the PUT passes `SettingsDtoSource::Authority`.
     ("http/system.rs", "settings_dto", 1, true),
@@ -228,6 +231,24 @@ const HELPER_CALLERS: &[(&str, &str, &str, &str)] = &[
         "settings_dto",
         "http/system.rs",
         "get_settings",
+    ),
+    (
+        "http/system.rs",
+        "output_room",
+        "http/system.rs",
+        "local_node_work",
+    ),
+    (
+        "http/system.rs",
+        "output_room",
+        "http/system.rs",
+        "output_rooms",
+    ),
+    (
+        "http/system.rs",
+        "output_room",
+        "http/system.rs",
+        "activity_detail",
     ),
     // With `SettingsDtoSource::Authority` (pinned below). The capacity form
     // (cb7bc7588) is its own transaction boundary and answers the same way:
