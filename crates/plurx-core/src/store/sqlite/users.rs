@@ -7,7 +7,10 @@ use super::{user_from_row, SqliteStore, USER_COLS};
 use crate::auth::TokenIdlePolicy;
 use crate::domain::User;
 use crate::error::StoreError;
+use crate::store::adaptive_resource_attempts::owner_retirement as retirement;
+use crate::store::adaptive_resource_attempts::schema::OutageFence::Standalone;
 use crate::store::playback_device_caps as device_caps;
+use crate::store::user_identity::NEXT_ID;
 use crate::store::{
     bounded_device_label, keys, CacheAdminMutationClaim, DeleteTokenByPrefixOutcome,
     PlaybackDeviceCaps, TokenAuthentication, TokenSummary, UserStore, MAX_DEVICE_LABEL_BYTES,
@@ -23,6 +26,24 @@ pub(super) fn require_standalone_claim(
         ));
     }
     Ok(())
+}
+
+/// The standalone twin of the replicated store's `delete_user_row`.
+fn delete_user_row(conn: &rusqlite::Connection, id: i64, delete: &str) -> Result<bool, StoreError> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let ledger = tx.query_row(&retirement::ledger_sql(Standalone), [], |row| row.get(0))?;
+    let has_history = ledger == retirement::RECOGNIZED
+        && tx.query_row(retirement::HAS_HISTORY, params![id], |row| row.get(0))?;
+    let plan = retirement::plan(Standalone, ledger, has_history, delete);
+    for sql in &plan.before {
+        tx.execute(sql, [])?;
+    }
+    let deleted = tx.execute(&plan.delete, params![id])? > 0;
+    for sql in &plan.after {
+        tx.execute(sql, [])?;
+    }
+    tx.commit()?;
+    Ok(deleted)
 }
 
 /// The standalone twin of the replicated store's activity gate: one
@@ -168,6 +189,21 @@ impl SqliteStore {
     }
 }
 
+#[cfg(test)]
+impl SqliteStore {
+    /// Let the next account take a deleted one's ID, as it did before IDs
+    /// were retired. Rows of accounts deleted back then may still exist, so
+    /// what refuses their credentials keeps its own tests.
+    pub(crate) async fn forget_retired_user_ids(&self) {
+        self.with_conn(|conn| {
+            conn.execute("UPDATE user_identity_r1 SET retired_through=0", [])?;
+            Ok(())
+        })
+        .await
+        .expect("forget retired user IDs");
+    }
+}
+
 #[async_trait]
 impl UserStore for SqliteStore {
     async fn count_users(&self) -> Result<i64, StoreError> {
@@ -188,8 +224,8 @@ impl UserStore for SqliteStore {
         self.with_conn(move |conn| {
             let user = conn.query_row(
                 &format!(
-                    "INSERT INTO users (username, password_hash, is_admin)
-                     VALUES (?1, ?2, ?3) RETURNING {USER_COLS}"
+                    "INSERT INTO users (id, username, password_hash, is_admin)
+                     SELECT {NEXT_ID}, ?1, ?2, ?3 RETURNING {USER_COLS}"
                 ),
                 params![username, password_hash, is_admin as i64],
                 user_from_row,
@@ -266,10 +302,8 @@ impl UserStore for SqliteStore {
     }
 
     async fn delete_user(&self, id: i64) -> Result<bool, StoreError> {
-        self.with_conn(move |conn| {
-            Ok(conn.execute("DELETE FROM users WHERE id = ?1", params![id])? > 0)
-        })
-        .await
+        self.with_conn(move |conn| delete_user_row(conn, id, "DELETE FROM users WHERE id = $1"))
+            .await
     }
 
     async fn delete_user_preserving_admin(
@@ -279,15 +313,16 @@ impl UserStore for SqliteStore {
     ) -> Result<bool, StoreError> {
         require_standalone_claim(claim)?;
         self.with_conn(move |conn| {
-            Ok(conn.execute(
+            delete_user_row(
+                conn,
+                id,
                 "DELETE FROM users
-                 WHERE id = ?1
+                 WHERE id = $1
                    AND (is_admin = 0 OR EXISTS (
                      SELECT 1 FROM users AS other
-                     WHERE other.is_admin = 1 AND other.id != ?1
+                     WHERE other.is_admin = 1 AND other.id != $1
                    ))",
-                params![id],
-            )? > 0)
+            )
         })
         .await
     }

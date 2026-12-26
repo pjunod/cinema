@@ -621,6 +621,7 @@ const NOT_A_STORE_METHOD: &[(&str, &str)] = &[
     ("hdr10plus_generated_shape", STARTUP),
     ("hdr10plus_authored_shape", STARTUP),
     ("title_logos_shape", STARTUP),
+    ("user_identity_shape", STARTUP),
     ("fragment_index_fresh_shape", STARTUP),
     ("dispatch_turns_installed", STARTUP),
     ("committed_schema_version_unchecked", STARTUP),

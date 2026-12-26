@@ -16,7 +16,7 @@ const TABLES: [&str; 11] = [
     "sharing_delivery_grants",
 ];
 
-async fn text_rows(client: &Client, sql: String) -> Vec<String> {
+pub(super) async fn text_rows(client: &Client, sql: String) -> Vec<String> {
     client
         .query_consistent_map::<SchemaText, _>(sql, hiqlite::params!())
         .await
@@ -291,7 +291,22 @@ async fn sharing_principal_owner_deletion_and_revocation_fence_three_voter_autho
         ["revoked"]
     );
     assert_eq!(text_rows(&client, "SELECT CAST(count(*) AS TEXT) AS value FROM media_sessions WHERE principal_kind='sharing' AND state='active'".into()).await, ["2"]);
-    client.execute("INSERT INTO users(id,username,password_hash,is_admin,created_at) VALUES(1,'replacement','hash',0,2)", hiqlite::params!()).await.expect("reuse local numeric ID");
+    let reuse = "INSERT INTO users(id,username,password_hash,is_admin,created_at) VALUES(1,'replacement','hash',0,2)";
+    assert!(
+        client.execute(reuse, hiqlite::params!()).await.is_err(),
+        "a deleted account's ID is refused"
+    );
+    client
+        .execute(
+            "UPDATE user_identity_r1 SET retired_through=0",
+            hiqlite::params!(),
+        )
+        .await
+        .expect("forget the deletion, as before IDs were retired");
+    client
+        .execute(reuse, hiqlite::params!())
+        .await
+        .expect("reuse local numeric ID");
     assert_eq!(text_rows(&client, "SELECT CAST(count(*) AS TEXT) AS value FROM media_sessions WHERE principal_kind='local' AND user_id=1 AND state!='ended'".into()).await, ["0"]);
     client.execute("UPDATE sharing_exports SET state='revoked' WHERE id='00000000-0000-4000-a000-000000000001'", hiqlite::params!()).await.expect("revoke first grant");
     assert_eq!(text_rows(&client, "SELECT state || ':' || terminal_reason || ':' || lease_expires_at_ms AS value FROM media_sessions WHERE incarnation_id='00000000-0000-4000-a000-000000000001'".into()).await, ["ended:revoked:0"]);

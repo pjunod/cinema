@@ -24,6 +24,7 @@ pub mod hdr10plus_authored;
 pub mod hdr10plus_generated;
 pub mod playback_device_caps;
 pub mod title_logos;
+pub(crate) mod user_identity;
 pub use playback_device_caps::PlaybackDeviceCaps;
 pub mod playback_input_keys;
 pub use copy_index_v3::{

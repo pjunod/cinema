@@ -517,6 +517,12 @@ yourself**. They surface as 409 `cannot remove admin from the last admin
 account`, 409 `cannot delete the last admin`, and 400 `you cannot delete the
 account you are signed in with`.
 
+Deleting an account also ends its playback. While a server still runs or
+releases one of its adaptive playbacks the account is kept and the answer is
+409 `this account still has playback in progress; stop it and try again in a
+few minutes`. What remains of a deleted account's playback history stays under
+its old ID, and no later account ever gets that ID.
+
 Passwords must be at least 8 characters. A duplicate username is 409. Setting
 a password deletes every token of that user in the same transaction;
 `is_admin: true` *plus* a password is executed as one statement rather than

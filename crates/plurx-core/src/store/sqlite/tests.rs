@@ -4028,6 +4028,7 @@ async fn expired_join_outcomes_and_reused_user_ids_do_not_invent_consent() {
             vec![]
         };
         assert_eq!(leave_users(&store).await, expected);
+        store.forget_retired_user_ids().await;
         let next = store
             .create_user("replacement", "hash", false)
             .await

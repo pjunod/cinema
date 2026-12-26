@@ -14635,15 +14635,15 @@ async fn authenticated_client_log_stays_bound_to_captured_credential_generation(
         .create_user("paul", &replacement_hash, true)
         .await
         .expect("replacement user");
-    assert_eq!(replacement.id, original.id, "numeric id must be reused");
+    assert_ne!(replacement.id, original.id, "a user id is never reused");
     let same_second_replacement_generation = plurx_core::domain::CredentialGeneration::derive(
-        replacement.id,
+        original.id,
         original.created_at,
         &replacement.password_hash,
     );
     assert_ne!(
         same_second_replacement_generation, original_generation,
-        "the generation must distinguish replacement credentials even at the same second"
+        "the generation must distinguish credentials even at the same id and second"
     );
     let replacement_generation = plurx_core::domain::CredentialGeneration::derive(
         replacement.id,

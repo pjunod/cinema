@@ -192,6 +192,8 @@ mod subtitle_text;
 mod subtitle_translation_upgrade;
 #[path = "store_contract/token_proofs.rs"]
 mod token_proofs;
+#[path = "store_contract/user_identity.rs"]
+mod user_identity;
 
 #[cfg(feature = "hiqlite-contract-tests")]
 use std::borrow::Cow;

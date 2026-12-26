@@ -215,6 +215,80 @@ async fn drained_source_rebind_preserves_synthetic_terminal_audit_bytes_and_oper
     }).await.expect("real source rebuild transaction");
 }
 
+#[tokio::test]
+#[cfg(feature = "hiqlite-store")]
+async fn deleting_an_account_keeps_closed_adaptive_history_and_every_fence() {
+    fn catalog(conn: &rusqlite::Connection) -> Vec<(String, String)> {
+        let mut query = conn.prepare(schema::CATALOG_SQL).expect("catalog");
+        let rows = query
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("catalog")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("catalog");
+        rows
+    }
+    const REFUSED_WRITE: &str =
+        "UPDATE media_session_requests SET state='failed',claim_expires_at_ms=0,response_json=NULL";
+    let (store, claim) = fixture().await;
+    store.claim_adaptive_attempt(&claim).await.expect("claim");
+    let user = claim
+        .binding
+        .principal
+        .local_user_id()
+        .expect("local owner");
+    assert!(
+        !store.delete_user(user).await.expect("refuse, not fail"),
+        "an open attempt keeps its account in the legacy session layout too"
+    );
+    let before = store
+        .with_conn(|conn| {
+            // A terminal audit row needs no worker in this disposable database.
+            let tx = conn.unchecked_transaction()?;
+            for (name, _) in schema::trigger_objects(schema::Layout::Legacy) {
+                tx.execute(&format!("DROP TRIGGER {name}"), [])?;
+            }
+            tx.execute("UPDATE media_resource_attempts SET phase='closed'", [])?;
+            tx.execute("UPDATE media_sessions SET state='ended',terminal_reason='replaced',lease_expires_at_ms=1", [])?;
+            for (_, sql) in schema::trigger_objects(schema::Layout::Legacy) {
+                tx.execute(&sql, [])?;
+            }
+            for sql in crate::store::sharing_source_layout::provisioned_adaptive_layout_statements()
+            {
+                tx.execute(&sql, [])?;
+            }
+            tx.commit()?;
+            assert!(schema::sqlite_ready(conn, schema::Layout::Principal)?);
+            assert!(conn.execute(REFUSED_WRITE, []).is_err());
+            assert!(
+                conn.execute("DELETE FROM users", []).is_err(),
+                "the plain deletion of an older build runs into the fences"
+            );
+            Ok(catalog(conn))
+        })
+        .await
+        .expect("closed history");
+    assert!(store
+        .delete_user_preserving_admin(user, None)
+        .await
+        .expect("delete"));
+    assert!(!store.user_exists(user).await.expect("owner absent"));
+    let replacement = store
+        .create_user("replacement", "synthetic-unused-password-hash", false)
+        .await
+        .expect("replacement account");
+    assert!(replacement.id > user);
+    store
+        .with_conn(move |conn| {
+            assert_eq!(catalog(conn), before, "every fence is back, unchanged");
+            assert!(schema::sqlite_ready(conn, schema::Layout::Principal)?);
+            assert!(conn.execute(REFUSED_WRITE, []).is_err());
+            assert!(evaluate(conn, "(SELECT count(*) FROM media_session_requests WHERE state='failed' AND claim_expires_at_ms=0 AND response_json IS NULL)=1 AND (SELECT count(*) FROM media_resource_attempts WHERE phase='closed')=1 AND (SELECT count(*) FROM media_resource_operations WHERE action='claim')=1"));
+            Ok(())
+        })
+        .await
+        .expect("retained history and fences");
+}
+
 #[test]
 fn partial_future_and_extra_schema_objects_remain_unavailable_without_repair() {
     for mode in ["partial", "future", "extra"] {

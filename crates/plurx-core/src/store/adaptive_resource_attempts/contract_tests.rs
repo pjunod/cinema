@@ -917,6 +917,140 @@ async fn adopted_terminal_settlement_keeps_live_winner_and_replays_its_exact_clo
     .await;
 }
 
+/// What every voter compares before it uses the ledger, byte for byte.
+#[cfg(feature = "hiqlite-contract-tests")]
+async fn adaptive_schema(client: &hiqlite::Client) -> Vec<String> {
+    super::session_principals::text_rows(
+        client,
+        "SELECT name||char(10)||sql AS value FROM sqlite_master WHERE sql IS NOT NULL AND (name GLOB 'media_resource_*' OR tbl_name GLOB 'media_resource_*') ORDER BY name".into(),
+    )
+    .await
+}
+
+#[cfg(feature = "hiqlite-contract-tests")]
+#[tokio::test]
+async fn account_retirement_rejects_active_adaptive_work_and_keeps_closed_receipts() {
+    with_adaptive_cluster(|cluster| {
+        Box::pin(async move {
+            cluster.install_source().await;
+            let store = cluster.open_store().await;
+            let fixture = AttemptFixture::new(&store).await;
+            let adoption = ready_adoption(&store, &fixture).await;
+            assert_adopt_publishes_once_worker_publishes(&store, "hiqlite-3-voter", &adoption)
+                .await;
+            let binding = &adoption.binding;
+            let user = binding.principal.local_user_id().expect("local owner");
+            let committed = adaptive_schema(&cluster.client()).await;
+            assert!(
+                !store
+                    .delete_user_preserving_admin(user, None)
+                    .await
+                    .expect("refuse, not fail"),
+                "a running playback keeps its account"
+            );
+            assert!(store.user_exists(user).await.expect("account survived"));
+            let status = store
+                .adaptive_request_status(&binding.key, &binding.principal)
+                .await
+                .expect("read still-owned request")
+                .expect("retained request");
+            let route = store
+                .media_session_route_by_incarnation(&adoption.activation.incarnation_id)
+                .await
+                .expect("read still-owned route")
+                .expect("retained route");
+            assert_eq!(route.state, "active");
+            assert_eq!(status.attempts[0].phase, AttemptPhase::Winner);
+            store
+                .end_media_session_if_owner(&plurx_core::domain::MediaSessionEnd {
+                    incarnation_id: route.incarnation_id,
+                    session_id: route.session_id,
+                    expected_owner_node_id: route.owner_node_id,
+                    expected_owner_epoch: route.owner_epoch,
+                    expected_lease_expires_at_ms: route.lease_expires_at_ms,
+                    terminal_reason: "deleted".into(),
+                    now_ms: 20_099,
+                })
+                .await
+                .expect("commit exact end")
+                .expect("end retained route");
+            let close = AdoptedAttemptClose {
+                context: MutationContext {
+                    operation_id: Uuid::new_v4(),
+                    expected_request_sequence: status.sequence,
+                    expected_attempt_sequence: status.attempts[0].sequence,
+                    now_ms: 20_100,
+                },
+                binding: binding.clone(),
+                key: adoption.key.clone(),
+                worker: adoption.worker.clone(),
+                adoption_operation_id: adoption.context.operation_id,
+            };
+            assert!(
+                !store.delete_user(user).await.expect("refuse, not fail"),
+                "an ended playback keeps its account until the worker released it"
+            );
+            let closed = applied(
+                store
+                    .close_adopted_adaptive_attempt(&close)
+                    .await
+                    .expect("close worker"),
+            );
+            assert!(
+                cluster
+                    .client()
+                    .execute("DELETE FROM users WHERE id=$1", hiqlite::params!(user))
+                    .await
+                    .is_err(),
+                "an older voter's plain deletion still runs into the fences"
+            );
+            assert!(store
+                .delete_user_preserving_admin(user, None)
+                .await
+                .expect("retire owner"));
+            assert!(!store.user_exists(user).await.expect("account removed"));
+            assert_eq!(
+                adaptive_schema(&cluster.client()).await,
+                committed,
+                "every fence is back exactly as an older voter expects it"
+            );
+            assert_eq!(
+                store.adaptive_attempt_schema().await.expect("readiness"),
+                AttemptSchemaReadiness::Ready
+            );
+            let replacement = store
+                .create_user("replacement", "synthetic-unused-password-hash", false)
+                .await
+                .expect("replacement account");
+            assert!(replacement.id > user);
+            let replacement_principal =
+                plurx_core::playback_principal::PlaybackPrincipal::LocalUser {
+                    user_id: replacement.id,
+                };
+            assert!(store
+                .adaptive_request_status(&binding.key, &replacement_principal)
+                .await
+                .expect("no inherited history")
+                .is_none());
+            let root = store
+                .media_session_request_progress(&binding.principal, &binding.key.request_id)
+                .await
+                .expect("read retired root")
+                .expect("native history");
+            assert_eq!(root.state, "failed");
+            assert_eq!(root.claim_expires_at_ms, 0);
+            assert_eq!(
+                store
+                    .adaptive_request_status(&binding.key, &binding.principal)
+                    .await
+                    .expect("read guarded ledger"),
+                Some(closed)
+            );
+        })
+    })
+    .await;
+}
+
 /// After its owner is gone, lease maintenance ends an adopted route. The row
 /// then closes whether or not the End's terminal projection has completed, and
 /// even days later: retention keeps the route and lease that an attempt names.

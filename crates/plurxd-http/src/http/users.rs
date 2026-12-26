@@ -402,10 +402,18 @@ pub async fn delete(
         .await?
     {
         proof_revocation.finish(&state).await?;
-        if state.store.get_user(id).await?.is_none() {
+        let Some(target) = state.store.get_user(id).await? else {
             return Err(ApiError::NotFound("user"));
+        };
+        if target.is_admin && state.store.count_admins().await? <= 1 {
+            return Err(ApiError::Conflict("cannot delete the last admin".into()));
         }
-        return Err(ApiError::Conflict("cannot delete the last admin".into()));
+        // The store keeps an account while a server still runs or releases
+        // one of its playbacks; that ends by itself.
+        return Err(ApiError::Conflict(
+            "this account still has playback in progress; stop it and try again in a few minutes"
+                .into(),
+        ));
     }
     proof_revocation.finish(&state).await?;
     Ok(Json(serde_json::json!({ "ok": true })))

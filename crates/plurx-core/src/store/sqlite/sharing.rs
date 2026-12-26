@@ -240,6 +240,7 @@ mod tests {
             .expect("authorize")
             .expect("viewer");
         s.delete_user(user.id).await.expect("delete");
+        s.forget_retired_user_ids().await;
         s.with_conn(move|c| {c.execute("INSERT INTO users(id,username,password_hash) VALUES(?1,'recreated','synthetic-hash')",[user.id])?;Ok(())}).await.expect("recreate same numeric id");
         assert!(s
             .authorize_share_viewer(id, library.clone(), user.id)

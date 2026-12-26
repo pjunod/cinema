@@ -184,21 +184,21 @@ async fn jellyfin_login_replacement_is_atomic_scoped_and_password_fenced() {
             .expect("reader row");
         assert!(reader.source_active);
         assert_eq!(reader.revoked_at, None);
-        // Highest user integer can be reused; its deleted scope must not survive.
+        // A later account takes neither the deleted one's ID nor its scope.
         assert!(store
             .delete_user(other.id)
             .await
             .expect("delete other user"));
         let replacement = store
-            .create_user("reused-login-user", "hash", false)
+            .create_user("later-login-user", "hash", false)
             .await
-            .expect("reused user");
-        assert_eq!(replacement.id, other.id);
+            .expect("later user");
+        assert!(replacement.id > other.id);
         assert!(store
             .replace_jellyfin_login(
                 write(
                     replacement.id,
-                    "reused-user",
+                    "later-user",
                     "shared-device",
                     Family::Infuse
                 ),

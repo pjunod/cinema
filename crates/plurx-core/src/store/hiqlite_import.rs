@@ -188,6 +188,9 @@ enum SourceChunk {
 }
 
 enum SourceRequest {
+    UserIdentityMark {
+        reply: oneshot::Sender<Result<Option<i64>, StoreError>>,
+    },
     ItemIdentityWatermark {
         reply: oneshot::Sender<Result<Option<i64>, StoreError>>,
     },
@@ -259,6 +262,9 @@ impl SourceReader {
 
             while let Some(request) = receiver.blocking_recv() {
                 match request {
+                    SourceRequest::UserIdentityMark { reply } => {
+                        let _ = reply.send(super::user_identity::source_mark(&source));
+                    }
                     SourceRequest::ItemIdentityWatermark { reply } => {
                         let _ = reply.send(source_item_identity_watermark(&source));
                     }
@@ -312,6 +318,12 @@ impl SourceReader {
             import_error("SQLite source worker stopped before reporting initialization")
         })??;
         Ok((Self { requests }, metadata))
+    }
+
+    async fn user_identity_mark(&self) -> Result<Option<i64>, StoreError> {
+        let (reply, response) = oneshot::channel();
+        self.send(SourceRequest::UserIdentityMark { reply }).await?;
+        receive_source(response).await
     }
 
     async fn item_identity_watermark(&self) -> Result<Option<i64>, StoreError> {
@@ -3378,6 +3390,21 @@ impl HiqliteAuthStore {
             self.client().execute("import_sqlite_backup_inner", "INSERT INTO sharing_catalogue_revisions(library_id,order_revision) SELECT id,1 FROM libraries WHERE true ON CONFLICT(library_id) DO NOTHING",params!()).await?;
             self.client().execute("import_sqlite_backup_inner", "UPDATE item_identity_watermark SET importing=0 WHERE singleton=1 AND importing=1",params!()).await?;
         }
+        // Deleted accounts stay deleted: carry the source's highest deleted
+        // user ID, or derive it from the imported history of an older source.
+        let retired_users = source.user_identity_mark().await?.unwrap_or(0);
+        self.client()
+            .txn(
+                "import_sqlite_backup_inner",
+                [
+                    (super::user_identity::IMPORT, params!(retired_users)),
+                    (super::user_identity::RETIRE_REMEMBERED, params!()),
+                ],
+            )
+            .await?
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(database_error)?;
         Ok(SqliteImportReport {
             source_schema_version: metadata.schema_version,
             backup_sha256: metadata.backup_sha256,

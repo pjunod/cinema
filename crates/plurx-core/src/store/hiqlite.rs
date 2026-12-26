@@ -2283,16 +2283,20 @@ impl HiqliteAuthStore {
     pub(super) async fn credential_mutation(
         &self,
         method: &'static str,
-        statements: Vec<(&'static str, Params)>,
+        statements: Vec<(impl Into<Cow<'static, str>>, Params)>,
     ) -> Result<Vec<usize>, StoreError> {
+        let statements = statements
+            .into_iter()
+            .map(|(sql, params)| (sql.into(), params))
+            .collect::<Vec<(Cow<'static, str>, Params)>>();
         for (sql, _) in &statements {
             validate_sql(sql)?;
         }
         let statement_count = statements.len();
         let mut transaction = Vec::with_capacity(statement_count + 2);
-        transaction.push((CREDENTIAL_MUTATION_INTENT_BEGIN_SQL, params!()));
+        transaction.push((CREDENTIAL_MUTATION_INTENT_BEGIN_SQL.into(), params!()));
         transaction.extend(statements);
-        transaction.push((CREDENTIAL_MUTATION_INTENT_END_SQL, params!()));
+        transaction.push((CREDENTIAL_MUTATION_INTENT_END_SQL.into(), params!()));
         let results = self
             .client()
             .txn(method, transaction)
@@ -2306,6 +2310,52 @@ impl HiqliteAuthStore {
             ));
         }
         Ok(results[1..=statement_count].to_vec())
+    }
+
+    /// Delete one account in the transaction that also ends its access. See
+    /// `adaptive_resource_attempts::owner_retirement` for what an account with
+    /// adaptive playback history needs. `delete` binds the user ID as `$1`.
+    async fn delete_user_row(
+        &self,
+        method: &'static str,
+        id: i64,
+        delete: &'static str,
+        params: Params,
+    ) -> Result<bool, StoreError> {
+        use super::adaptive_resource_attempts::owner_retirement as retirement;
+        use super::adaptive_resource_attempts::schema::OutageFence::Replicated;
+
+        let ledger = one_count(
+            self.client()
+                // authority: the committed ledger shape selects the delete transaction.
+                .query_consistent_map::<CountRow, _>(
+                    method,
+                    retirement::ledger_sql(Replicated),
+                    params!(),
+                )
+                .await?,
+        )?;
+        let has_history = ledger == retirement::RECOGNIZED
+            && one_count(
+                self.client()
+                    // authority: only an account with retained history detaches the fences.
+                    .query_consistent_map::<CountRow, _>(
+                        method,
+                        retirement::HAS_HISTORY,
+                        params!(id),
+                    )
+                    .await?,
+            )? == 1;
+        let plan = retirement::plan(Replicated, ledger, has_history, delete);
+        let position = plan.before.len();
+        let statements = plan
+            .before
+            .into_iter()
+            .map(|sql| (sql, params!()))
+            .chain([(plan.delete, params)])
+            .chain(plan.after.into_iter().map(|sql| (sql, params!())))
+            .collect();
+        Ok(self.credential_mutation(method, statements).await?[position] > 0)
     }
 
     /// Reset attempted client-call accounting before a validation workload.
@@ -2758,6 +2808,7 @@ impl HiqliteAuthStore {
         |store, admission, _| Box::pin(store.install_hdr10plus_generated_schema(admission)),
         |store, admission, _| Box::pin(store.install_hdr10plus_authored_schema(admission)),
         |store, admission, _| Box::pin(store.install_title_logos_schema(admission)),
+        |store, admission, _| Box::pin(store.install_user_identity_schema(admission)),
         |store, admission, _| Box::pin(store.install_fragment_index_fresh_schema(admission)),
         |store, admission, _| Box::pin(store.install_subtitle_managed_schema(admission)),
         |store, admission, _| Box::pin(store.install_subtitle_translation_schema(admission)),
@@ -4974,6 +5025,65 @@ impl HiqliteAuthStore {
         attempt?;
         Err(StoreError::Migration(
             "title logo extension did not settle".into(),
+        ))
+    }
+
+    /// The user-identity extension: its table, triggers and marker. `None` when
+    /// none exist, `Some(true)` when all match exactly and the marker is
+    /// committed; a partial shape is refused.
+    async fn user_identity_shape(&self) -> Result<Option<bool>, StoreError> {
+        let expected = super::user_identity::schema_objects()?;
+        let names = super::user_identity::object_name_list();
+        // authority: the user-identity objects must match the committed extension exactly before the shape is trusted.
+        let installed=self.client().query_consistent_map::<RemoteShapeRow,_>("user_identity_shape", format!("SELECT name,COALESCE(sql,'') AS sql FROM sqlite_master WHERE name IN ({names}) ORDER BY name"),params!()).await?;
+        if installed.is_empty() {
+            return Ok(None);
+        }
+        if installed.len() != expected.len()
+            || installed
+                .iter()
+                .zip(&expected)
+                .any(|(row, (name, sql))| row.name != *name || row.sql != *sql)
+        {
+            return Err(StoreError::Migration(
+                "user identity extension has incompatible shape".into(),
+            ));
+        }
+        let marker = self
+            .client()
+            // authority: the committed marker closes the extension; shape alone is not admission.
+            .query_consistent_map::<CountRow, _>(
+                "user_identity_shape",
+                "SELECT count(*) AS count FROM user_identity_schema marker JOIN user_identity_r1 mark USING(singleton) WHERE marker.singleton=1 AND marker.version>=1",
+                params!(),
+            )
+            .await?;
+        Ok(Some(matches!(marker.as_slice(),[row] if row.count==1)))
+    }
+
+    async fn install_user_identity_schema(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        match self.user_identity_shape().await? {
+            Some(true) => return Ok(()),
+            Some(false) => {
+                return Err(StoreError::Migration("user identity marker missing".into()))
+            }
+            None => {}
+        }
+        let raced=format!("SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM sqlite_master WHERE name IN ({})) THEN 1 ELSE json('user identity extension raced') END",super::user_identity::object_name_list());
+        let mut statements = vec![(raced, params!())];
+        statements
+            .extend(super::user_identity::statements().map(|sql| (sql.to_owned(), params!())));
+        admit_schema_migration(admission)?;
+        let attempt = self.schema_migration_transaction(statements).await;
+        if self.user_identity_shape().await? == Some(true) {
+            return Ok(());
+        }
+        attempt?;
+        Err(StoreError::Migration(
+            "user identity extension did not settle".into(),
         ))
     }
 
@@ -8855,6 +8965,11 @@ impl HiqliteAuthStore {
             ("DELETE FROM tokens WHERE true".to_owned(), params!()),
             ("DELETE FROM api_keys".to_owned(), params!()),
             ("DELETE FROM users".to_owned(), params!()),
+            // An emptied fixture is a new database, not one with deletions.
+            (
+                "UPDATE user_identity_r1 SET retired_through=0".to_owned(),
+                params!(),
+            ),
             (CREDENTIAL_MUTATION_INTENT_END_SQL.to_owned(), params!()),
             (
                 "DELETE FROM settings WHERE key <> $1 \
@@ -10095,11 +10210,13 @@ impl UserStore for HiqliteAuthStore {
         is_admin: bool,
     ) -> Result<User, StoreError> {
         let now = self.now()?;
-        let sql = "INSERT INTO users \
-                   (username, password_hash, is_admin, created_at) \
-                   VALUES ($1, $2, $3, $4) \
-                   RETURNING id, username, password_hash, is_admin, created_at";
-        validate_sql(sql)?;
+        let sql = format!(
+            "INSERT INTO users (id, username, password_hash, is_admin, created_at) \
+             SELECT {}, $1, $2, $3, $4 \
+             RETURNING id, username, password_hash, is_admin, created_at",
+            super::user_identity::NEXT_ID
+        );
+        validate_sql(&sql)?;
         let row = self
             .client()
             .execute_returning_map_one::<_, UserRow>(
@@ -10173,13 +10290,13 @@ impl UserStore for HiqliteAuthStore {
     }
 
     async fn delete_user(&self, id: i64) -> Result<bool, StoreError> {
-        Ok(self
-            .credential_mutation(
-                "delete_user",
-                vec![("DELETE FROM users WHERE id = $1", params!(id))],
-            )
-            .await?[0]
-            > 0)
+        self.delete_user_row(
+            "delete_user",
+            id,
+            "DELETE FROM users WHERE id = $1",
+            params!(id),
+        )
+        .await
     }
 
     async fn delete_user_preserving_admin(
@@ -10187,7 +10304,7 @@ impl UserStore for HiqliteAuthStore {
         id: i64,
         claim: Option<&CacheAdminMutationClaim>,
     ) -> Result<bool, StoreError> {
-        let statement = match claim {
+        let (delete, params) = match claim {
             Some(claim) => (
                 "DELETE FROM users
                      WHERE id = $1
@@ -10211,10 +10328,8 @@ impl UserStore for HiqliteAuthStore {
                 params!(id),
             ),
         };
-        let changed = self
-            .credential_mutation("delete_user_preserving_admin", vec![statement])
-            .await?[0];
-        Ok(changed > 0)
+        self.delete_user_row("delete_user_preserving_admin", id, delete, params)
+            .await
     }
 
     async fn count_admins(&self) -> Result<i64, StoreError> {
