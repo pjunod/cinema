@@ -491,6 +491,23 @@ class Case(unittest.TestCase):
                     self.assertNotIn("operations:meant", state["passes"])
                     self.assertTrue(state["complete"])
 
+    def test_a_skip_of_the_numpy_control_fails_although_the_image_probe_expects_it(self):
+        from validation import selected_python_dependencies as dependencies
+
+        control = dependencies.CASE.split(":", 1)[1]
+        self.assertIn("operations:" + control, receipts.reviewed_skips())
+        for outcome, expected in (("skip", 1), ("pass", 0)):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as root, \
+                    patch.object(receipts, "SourceApplicability"), \
+                    patch.object(receipts, "discover", side_effect={
+                        "validation": [Fake("val", [])], "operations": [Fake(control, [])]}.__getitem__), \
+                    patch.object(dependencies, "requirements_for_operations"), \
+                    patch.object(dependencies, "stage"), patch.object(dependencies, "verify_staged"), \
+                    patch.object(dependencies, "IsolatedRgb16Case", return_value=Fake(control, [], outcome)), \
+                    patch("sys.stderr", new=io.StringIO()), patch("sys.stdout", new=io.StringIO()):
+                state = {**journal(), "applicability_commit": COMMIT}
+                self.assertEqual(receipts.execute(state, Path(root) / "receipt.json"), expected)
+
     def test_isolation_corruption_and_incomplete_refuse(self):
         state = journal()
         state["complete"] = True
