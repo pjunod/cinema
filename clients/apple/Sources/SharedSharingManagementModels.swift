@@ -306,7 +306,7 @@ final class SharedSharingSecretDraft: ObservableObject {
     deinit { removeDraftRegistration(); if let observation { Session.shared.removeAuthorizationObserver(observation) } }
     private func current() -> Bool {
         let now = Session.shared.playbackAuthorization
-        return now.generation == authorization.generation && now.origin == authorization.origin && now.token == authorization.token && now.token != nil
+        return now.generation == authorization.generation && Session.shared.isSameServer(authorization.origin) && now.token == authorization.token && now.token != nil
     }
     private func notifyPresentation() {
         if Thread.isMainThread { objectWillChange.send() }

@@ -19,7 +19,7 @@ use super::extract::{AuthUser, CacheOnlyAdminAuthenticationTicket, RawToken};
 use super::internal_auth_revocation::ClusterCacheRevocation;
 use crate::state::AppState;
 
-pub(crate) use plurxd_app::auth_state::{LoginThrottle, PasswordCapacity};
+pub(crate) use plurxd_app::auth_state::{LoginThrottle, PasswordCapacity, SignInCodeThrottle};
 
 /// Human-entered secrets are small. The byte cap keeps every creation and
 /// verification route on one contract and bounds request memory without
@@ -299,6 +299,14 @@ async fn login_jellyfin_user_inner(
     Ok(AuthenticatedLogin { token, user })
 }
 
+/// Whether `address` is a listed proxy's. A dual-stack listener reports IPv4
+/// peers as `::ffff:a.b.c.d`, which a list may name in either form.
+pub(super) fn is_trusted_proxy(trusted: &[ipnet::IpNet], address: IpAddr) -> bool {
+    trusted
+        .iter()
+        .any(|network| network.contains(&address) || network.contains(&address.to_canonical()))
+}
+
 pub(super) fn client_ip(
     headers: &HeaderMap,
     peer: Option<SocketAddr>,
@@ -307,21 +315,26 @@ pub(super) fn client_ip(
     let peer = peer
         .map(|address| address.ip())
         .unwrap_or(IpAddr::from([127, 0, 0, 1]));
-    if !trusted.iter().any(|network| network.contains(&peer)) {
+    if !is_trusted_proxy(trusted, peer) {
         return peer;
     }
-    let Some(forwarded) = headers
-        .get("x-forwarded-for")
-        .and_then(|value| value.to_str().ok())
-    else {
-        return peer;
-    };
-    for raw in forwarded.split(',').rev() {
-        let Some(address) = parse_forwarded_ip(raw.trim()) else {
+    // A proxy may append its hop as a header line of its own, below one the
+    // client sent, so the lines are one list and the last line is nearest.
+    let lines = headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .collect::<Vec<_>>();
+    for line in lines.into_iter().rev() {
+        let Ok(line) = line.to_str() else {
             return peer;
         };
-        if !trusted.iter().any(|network| network.contains(&address)) {
-            return address;
+        for raw in line.split(',').rev() {
+            let Some(address) = parse_forwarded_ip(raw.trim()) else {
+                return peer;
+            };
+            if !is_trusted_proxy(trusted, address) {
+                return address;
+            }
         }
     }
     peer
@@ -629,6 +642,51 @@ mod tests {
             client_ip(&headers, Some(trusted_peer), &proxies),
             "198.51.100.4".parse::<IpAddr>().expect("client")
         );
+        // The same proxy, as a dual-stack listener reports it, whichever way
+        // it is listed.
+        let mapped_peer: SocketAddr = "[::ffff:10.9.8.7]:443".parse().expect("peer");
+        let mapped_proxies = vec!["::ffff:10.0.0.0/104".parse().expect("network")];
+        let mut one_hop = HeaderMap::new();
+        one_hop.insert("x-forwarded-for", "198.51.100.4".parse().expect("header"));
+        for proxies in [&proxies, &mapped_proxies] {
+            assert_eq!(
+                client_ip(&one_hop, Some(mapped_peer), proxies),
+                "198.51.100.4".parse::<IpAddr>().expect("client")
+            );
+        }
+        // An unlisted peer keeps the form it was reported in.
+        let mapped_stranger: SocketAddr = "[::ffff:203.0.113.9]:443".parse().expect("peer");
+        assert_eq!(
+            client_ip(&headers, Some(mapped_stranger), &proxies),
+            mapped_stranger.ip()
+        );
+    }
+
+    #[test]
+    fn forwarded_for_reads_every_header_line_nearest_hop_first() {
+        let proxies = vec!["10.0.0.0/8".parse().expect("network")];
+        let peer: SocketAddr = "10.9.8.7:443".parse().expect("peer");
+        let client = |lines: &[&[u8]]| {
+            let mut headers = HeaderMap::new();
+            for line in lines {
+                headers.append(
+                    "x-forwarded-for",
+                    axum::http::HeaderValue::from_bytes(line).expect("header"),
+                );
+            }
+            client_ip(&headers, Some(peer), &proxies).to_string()
+        };
+        // The client's own line is above the one the trusted proxy added.
+        assert_eq!(client(&[b"192.168.1.7", b"198.51.100.4"]), "198.51.100.4");
+        // The trusted hops continue across lines.
+        assert_eq!(
+            client(&[b"192.168.1.7, 198.51.100.4", b"10.1.2.3", b"10.1.2.4"]),
+            "198.51.100.4"
+        );
+        // Nothing beyond an unreadable hop is believed.
+        assert_eq!(client(&[b"198.51.100.4", b"garbage"]), "10.9.8.7");
+        assert_eq!(client(&[b"198.51.100.4", b"\xff"]), "10.9.8.7");
+        assert_eq!(client(&[b"10.1.2.3", b"10.1.2.4"]), "10.9.8.7");
     }
 
     #[test]

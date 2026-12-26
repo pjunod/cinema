@@ -2,6 +2,8 @@ import javax.inject.Inject
 import org.gradle.api.DefaultTask
 import org.gradle.api.file.DirectoryProperty
 import org.gradle.api.file.FileSystemOperations
+import org.gradle.api.provider.ListProperty
+import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.InputDirectory
 import org.gradle.api.tasks.OutputDirectory
 import org.gradle.api.tasks.TaskAction
@@ -18,6 +20,9 @@ abstract class GenerateReaderAssets @Inject constructor(
     @get:InputDirectory
     abstract val sourceDirectory: DirectoryProperty
 
+    @get:Input
+    abstract val assetNames: ListProperty<String>
+
     @get:OutputDirectory
     abstract val outputDirectory: DirectoryProperty
 
@@ -25,7 +30,7 @@ abstract class GenerateReaderAssets @Inject constructor(
     fun generate() {
         fileSystem.sync {
             from(sourceDirectory)
-            include("reader.js", "offline-reader.js", "offline-reader.html")
+            include(assetNames.get())
             into(outputDirectory)
         }
     }
@@ -33,7 +38,15 @@ abstract class GenerateReaderAssets @Inject constructor(
 
 val generateReaderAssets = tasks.register<GenerateReaderAssets>("generateReaderAssets") {
     sourceDirectory.set(layout.projectDirectory.dir("../../../crates/plurxd/src/web"))
+    assetNames.set(listOf("reader.js", "offline-reader.js", "offline-reader.html"))
     outputDirectory.set(layout.buildDirectory.dir("generated/reader-assets"))
+}
+
+// The fixed speech clip Settings → Developer times on-device captions with.
+val generateCaptionAssets = tasks.register<GenerateReaderAssets>("generateCaptionAssets") {
+    sourceDirectory.set(layout.projectDirectory.dir("../../../crates/plurxd-media-core/src/subtitle_models"))
+    assetNames.set(listOf("self-test.wav"))
+    outputDirectory.set(layout.buildDirectory.dir("generated/caption-assets"))
 }
 
 /**
@@ -244,6 +257,10 @@ androidComponents {
     onVariants(selector().all()) { variant ->
         variant.sources.assets?.addGeneratedSourceDirectory(
             generateReaderAssets,
+            GenerateReaderAssets::outputDirectory,
+        )
+        variant.sources.assets?.addGeneratedSourceDirectory(
+            generateCaptionAssets,
             GenerateReaderAssets::outputDirectory,
         )
     }

@@ -1,5 +1,8 @@
 //! Durable, node-local preparation using the common source job resources.
-use super::truehd_artifact::{self as artifact, SplitTrueHdDemand};
+use super::{
+    soundtrack_receipt,
+    truehd_artifact::{self as artifact, SplitTrueHdDemand},
+};
 use crate::{
     background_jobs::{ActiveBackgroundJob, JobFence},
     copyrange::truehd::TrueHdDemux,
@@ -25,6 +28,9 @@ use sha2::{Digest, Sha256};
 use std::{io, path::Path, sync::Arc, time::Duration};
 
 const KIND: JobKind = JobKind::SplitTrueHdPrepare;
+/// How often a check that queues for its node's slot renews its want.
+const ASK_AGAIN: Duration =
+    Duration::from_millis(plurx_core::store::reader_turns::WANT_REFRESH_MS as u64);
 const PROOF_ALLOWANCE: u64 = 8 * 1024 * 1024;
 
 /// A viewer may adopt a ready exact proof. A cold newly issued layout can
@@ -68,30 +74,36 @@ pub(crate) async fn soundtrack_ready(
             Err(error) => return Err(error),
         }
     }
-    if let Some(job) = prior.as_ref() {
-        match job.state {
-            JobState::Succeeded => {
-                if let Some(result) = job.result_ref.as_deref() {
-                    if issued.is_some_and(|expected| result != expected) {
-                        return Ok(None);
-                    }
-                    match artifact::ReadyTrueHdReader::open_cached(runtime, &key, result).await {
-                        Ok(reader) => return Ok(Some((result.to_owned(), reader))),
-                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
-                        Err(error)
-                            if matches!(
-                                error.kind(),
-                                io::ErrorKind::NotFound | io::ErrorKind::InvalidData
-                            ) =>
-                        {
-                            if !artifact::discard_corrupt(runtime, &key, result).await? {
-                                return Ok(None);
-                            }
-                        }
-                        Err(error) => return Err(error),
-                    }
+    // The row of a completed job can leave the queue long before its result
+    // leaves the cache; its receipt still names that result.
+    let completed = match prior.as_ref() {
+        Some(job) if job.state == JobState::Succeeded => job.result_ref.clone(),
+        Some(_) => None,
+        None => usable_receipt(soundtrack_receipt::read(runtime, &key).await, &key, issued),
+    };
+    if let Some(result) = completed {
+        if issued.is_some_and(|expected| result != expected) {
+            return Ok(None);
+        }
+        match artifact::ReadyTrueHdReader::open_cached(runtime, &key, &result).await {
+            Ok(reader) => return Ok(Some((result, reader))),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+                ) =>
+            {
+                if !artifact::discard_corrupt(runtime, &key, &result).await? {
+                    return Ok(None);
                 }
             }
+            Err(error) => return Err(error),
+        }
+    }
+    if let Some(job) = prior.as_ref() {
+        match job.state {
+            JobState::Succeeded => {}
             JobState::Cancelled => {}
             JobState::Failed
                 if matches!(
@@ -158,32 +170,101 @@ pub(crate) async fn soundtrack_ready(
     Ok(None)
 }
 
+/// A receipt stands in for a missing row only when it names a result of this
+/// demand, and the one an issued layout was sealed to. Any other receipt is
+/// ignored, so it cannot keep the preparation from being queued again.
+fn usable_receipt(receipt: Option<String>, key: &str, issued: Option<&str>) -> Option<String> {
+    receipt.filter(|result| {
+        artifact::manifest_digest(key, result).is_ok()
+            && issued.is_none_or(|expected| result == expected)
+    })
+}
+
+/// The listing leaves out checks no reader is free for, so without this the
+/// other work on a full disk would never know that one waits. Ask on each
+/// such disk for one check this node may run, and say whether any waits.
+///
+/// A check belongs to one node, so it asks also while that node is busy: the
+/// work in its way may be what holds the reader. It asks only while the
+/// reader is taken, so a node that then cannot use it holds it for at most
+/// one want.
+pub(crate) async fn want_soundtrack_reader(
+    store: &dyn Store,
+    authority: &dyn ClusterJobAuthority,
+    node: &str,
+) -> Result<bool, StoreError> {
+    let mut asked = std::collections::BTreeMap::new();
+    for kind in [KIND, JobKind::AudioPacketPrepare] {
+        if !authority.may_execute_job(kind).await {
+            continue;
+        }
+        for wait in store
+            .jobs_waiting_for_reader(kind, node, crate::clock::clock_ms())
+            .await?
+        {
+            if wait.job.supported_payload().is_ok() {
+                asked.entry(wait.key).or_insert(wait.job.id);
+            }
+        }
+    }
+    let jobs = asked
+        .into_values()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    crate::background_jobs::want_reader(store, node, &jobs).await;
+    Ok(!jobs.is_empty())
+}
+
 pub async fn work_one(
     store: Arc<dyn Store>,
     authority: Arc<dyn ClusterJobAuthority>,
     transcode: &TranscodeManager,
     node: &str,
 ) -> Result<(), StoreError> {
-    if !transcode.fragment_worker_may_start() {
+    if transcode.background_yield_reason().is_some() {
         return Ok(());
     }
-    let now = crate::clock::clock_ms();
-    let candidates = store
-        .job_candidates(CandidateQuery {
+    let candidates = || {
+        store.job_candidates(CandidateQuery {
             node_id: node.into(),
             kinds: vec![KIND, JobKind::AudioPacketPrepare],
             after: None,
-            now_ms: now,
+            now_ms: crate::clock::clock_ms(),
             limit: 16,
             admissible_only: true,
         })
-        .await?;
-    if candidates.jobs.is_empty() {
+    };
+    let none_ready = candidates().await?.jobs.is_empty();
+    let waits = want_soundtrack_reader(store.as_ref(), authority.as_ref(), node).await?;
+    // With the slot free there is nothing to queue for until the reader is.
+    if none_ready && (!waits || transcode.soundtrack_may_start()) {
         return Ok(());
     }
-    let Some(admission) = transcode.admit_split_truehd().await else {
+    // This node's slot and the reader may be held by the same job. Queue for
+    // the slot and keep asking, so that its end hands both to the check.
+    let admission = {
+        let mut admission = std::pin::pin!(transcode.admit_split_truehd());
+        loop {
+            tokio::select! {
+                biased;
+                admission = &mut admission => break admission,
+                () = tokio::time::sleep(ASK_AGAIN) => {
+                    want_soundtrack_reader(store.as_ref(), authority.as_ref(), node).await?;
+                }
+            }
+        }
+    };
+    let Some(admission) = admission else {
         return Ok(());
     };
+    // The turn can take hours to come; claim what is waiting now.
+    let candidates = candidates().await?;
+    if candidates.jobs.is_empty() {
+        // The reader went to other work meanwhile.
+        want_soundtrack_reader(store.as_ref(), authority.as_ref(), node).await?;
+        return Ok(());
+    }
     static BOOT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let boot = BOOT.get_or_init(|| uuid::Uuid::new_v4().to_string());
     for candidate in candidates.jobs {
@@ -296,6 +377,7 @@ async fn prepare_with_pressure(
     admission: &FragmentAdmission,
 ) -> io::Result<()> {
     let lost = fence.loss_token();
+    let started = std::time::Instant::now();
     if transcode.fragment_must_yield(admission)
         || !fence
             .source_may_continue()
@@ -311,7 +393,7 @@ async fn prepare_with_pressure(
         let mut tick = tokio::time::interval(Duration::from_millis(300));
         loop {
             tick.tick().await;
-            if transcode.fragment_must_yield(admission)
+            if transcode.soundtrack_must_yield(admission, started)
                 || !fence.source_may_continue().await.unwrap_or(false)
             {
                 return;
@@ -481,6 +563,7 @@ async fn prepare_owned(
         {
             return Err(interrupted());
         }
+        soundtrack_receipt::record(runtime, &demand_key, &witness).await;
         Ok(())
     }
     .await;
@@ -490,4 +573,23 @@ async fn prepare_owned(
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::usable_receipt;
+
+    #[test]
+    fn a_receipt_replaces_a_missing_row_only_for_the_same_demand_and_witness() {
+        let (key, other) = ("a".repeat(64), "b".repeat(64));
+        let result = format!("thd1:{key}:{}", "c".repeat(64));
+        let newer = format!("thd1:{key}:{}", "d".repeat(64));
+        let usable = |receipt: &str, issued| usable_receipt(Some(receipt.into()), &key, issued);
+        assert_eq!(usable(&result, None).as_deref(), Some(&*result));
+        assert_eq!(usable(&result, Some(&result)).as_deref(), Some(&*result));
+        assert_eq!(usable(&newer, Some(&result)), None);
+        assert_eq!(usable("thd1:damaged", None), None);
+        assert_eq!(usable_receipt(Some(result), &other, None), None);
+        assert_eq!(usable_receipt(None, &key, None), None);
+    }
 }

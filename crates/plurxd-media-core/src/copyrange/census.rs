@@ -473,7 +473,7 @@ mod head_failure_tests {
 
     #[test]
     fn an_unreadable_head_says_what_is_wrong_with_it() {
-        let error = one_fragment(b"\0\0\0\x04ftyp").err().expect("malformed");
+        let error = one_fragment(b"\0\0\0\x04ftyp").expect_err("malformed");
         assert!(
             error.starts_with("copy_head_mp4_invalid: malformed fMP4: "),
             "{error}"

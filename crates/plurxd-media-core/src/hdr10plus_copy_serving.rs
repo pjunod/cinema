@@ -23,6 +23,8 @@ pub fn eligible(file: &MediaFile) -> bool {
         && matches!(file.dolby_vision.bl_compat_id, Some(1 | 6))
         && plurx_core::playback::checked_without_own_hdr10plus(file)
         && matches!(file.video_codec.as_deref(), Some("hevc" | "h265"))
+        // The scan and the copy read the RPUs beside the picture they describe.
+        && !plurx_core::playback::dolby_vision_layers_are_split(file)
 }
 
 /// Whether a session's request is a stripping copy.

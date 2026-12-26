@@ -21,6 +21,28 @@ use tokio::io::AsyncReadExt;
 /// What the Activity page calls the scan's children.
 pub(crate) const ACTIVITY: &str = "HDR10+ generation scan of a Dolby Vision title";
 
+/// CPU threads a scan claims of a node's `budget`: its pixel read's decoder
+/// threads, and one for folding the frames in process. The RPU reads before
+/// it only copy.
+///
+/// Without a limit the pixel read of a 4K title took about three of four
+/// cores, and with 16 CPUs 1.5 GiB. Two decoders are the most that pay: on
+/// four CPUs a third saved under a tenth of the time. A node with a budget of
+/// three gets one, so that a chapter thumbnail or subtitle step still fits
+/// beside a scan that can take hours. That takes half as long again as two.
+pub(crate) fn scan_threads(budget: usize) -> usize {
+    if budget > 3 {
+        3
+    } else {
+        2
+    }
+}
+
+/// The decoder threads in a scan's claim.
+pub(crate) fn decoder_threads(claimed: usize) -> usize {
+    claimed.saturating_sub(1).max(1)
+}
+
 /// Film seconds one RPU read covers.
 const RPU_SPAN_SECONDS: f64 = 600.0;
 /// One span's listing: two short lines per picture.
@@ -707,6 +729,7 @@ pub(crate) async fn scan_title(
     runtime_cache: &Path,
     resume: Option<&Resume>,
     cancel: &tokio_util::sync::CancellationToken,
+    decoder_threads: usize,
 ) -> Result<((u32, u32), Vec<GeneratedShot>), ScanError> {
     let stream = video_stream_index(title.probe_json)
         .ok_or_else(|| verdict("the probe names no video stream"))?;
@@ -901,6 +924,7 @@ pub(crate) async fn scan_title(
         stream,
         size,
         start,
+        decoder_threads,
         scan,
         time_base,
         keep,
@@ -934,6 +958,7 @@ fn read_pixels<'a>(
     stream: usize,
     size: (u32, u32),
     start: Option<PixelStart>,
+    decoder_threads: usize,
     scan: GenerationScan,
     time_base: (u32, u32),
     keep: Option<&'a Resume>,
@@ -946,7 +971,7 @@ fn read_pixels<'a>(
         let spawned = plurx_core::process::source_lifetime::mediated_spawn(|| {
             crate::producer_spawn::spawn(
                 program,
-                &proxy_decode_args(&opened.url, stream, size, start),
+                &proxy_decode_args(&opened.url, stream, size, start, decoder_threads),
                 crate::producer_spawn::SpawnOptions {
                     runtime_cache,
                     progress: crate::producer_spawn::Progress::None,
@@ -1154,6 +1179,7 @@ mod tests {
             &std::env::temp_dir(),
             None,
             &tokio_util::sync::CancellationToken::new(),
+            2,
         )
         .await;
         std::fs::remove_file(&path).ok();
@@ -1206,6 +1232,7 @@ mod tests {
             &std::env::temp_dir(),
             None,
             &cancel,
+            2,
         )
         .await
         .expect("a straight scan");
@@ -1222,6 +1249,7 @@ mod tests {
                 &std::env::temp_dir(),
                 Some(&resume),
                 &cancel,
+                2,
             )
             .await
             {
@@ -1297,6 +1325,7 @@ mod tests {
             &cache,
             None,
             &cancel,
+            2,
         );
         let read = read(&program, &source, |_| Vec::new(), &cache, &cancel, 1);
         let ceiling = 64 * 1024;
@@ -1334,6 +1363,7 @@ mod tests {
             &std::env::temp_dir(),
             None,
             &tokio_util::sync::CancellationToken::new(),
+            2,
         )
         .await;
         std::fs::remove_file(&path).ok();

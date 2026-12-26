@@ -1,0 +1,95 @@
+use super::{hand_back, hand_back_code, JobSettlement, QualifyEnd, CONTINUATION};
+
+const ENDS: [QualifyEnd; 6] = [
+    QualifyEnd::Stored,
+    QualifyEnd::NotDue,
+    QualifyEnd::NotMeasurable,
+    QualifyEnd::Busy,
+    QualifyEnd::Interrupted,
+    QualifyEnd::Failed,
+];
+
+/// The continuation code is the hand-back of a turn that stored its verdict
+/// or found nothing due, with no measurement left owed here. Activity treats
+/// that code as benign, so no other end may carry it.
+#[test]
+fn only_a_settled_qualification_hands_back_as_a_continuation() {
+    for end in ENDS {
+        for owed in [false, true] {
+            let code = hand_back_code(end, owed, "title_interrupted");
+            let settled = matches!(end, QualifyEnd::Stored | QualifyEnd::NotDue) && !owed;
+            assert_eq!(code == CONTINUATION, settled, "{end:?}, owed {owed}");
+        }
+    }
+}
+
+#[test]
+fn every_other_end_says_what_happened() {
+    let code = |end, owed| hand_back_code(end, owed, "title_playback_released");
+    assert_eq!(
+        code(QualifyEnd::Stored, false),
+        "title_qualification_continuation"
+    );
+    assert_eq!(
+        code(QualifyEnd::NotDue, false),
+        "title_qualification_continuation"
+    );
+    // The request is registered before the slot is asked for.
+    assert_eq!(code(QualifyEnd::Busy, false), "fel_recipe_pending");
+    // The scheduler's own reason, or the general interruption.
+    assert_eq!(
+        code(QualifyEnd::Interrupted, false),
+        "title_playback_released"
+    );
+    assert_eq!(
+        hand_back_code(QualifyEnd::Interrupted, false, "title_interrupted"),
+        "title_interrupted"
+    );
+    // An error with nothing registered leaves nothing pending.
+    assert_eq!(code(QualifyEnd::Failed, false), "fel_qualification_failed");
+    // A request this node will not measure as things are is not pending
+    // work for it, whether or not the request is still on the title.
+    for owed in [false, true] {
+        assert_eq!(
+            code(QualifyEnd::NotMeasurable, owed),
+            "fel_qualification_unavailable"
+        );
+    }
+    // Otherwise a measurement still owed here is what the job waits for,
+    // whatever ended this turn: an error or a preemption after the request
+    // was stored, or another recipe pending beside a stored verdict. Both a
+    // borrowed job and a viewer's turn read what is pending before they
+    // hand back.
+    for end in ENDS {
+        if end != QualifyEnd::NotMeasurable {
+            assert_eq!(code(end, true), "fel_recipe_pending", "{end:?}");
+        }
+    }
+}
+
+/// A settled or interrupted turn is offered again after a second. A turn
+/// whose measurement is owed, failed or cannot be made waits five, so one
+/// that cannot finish does not come back every second.
+#[test]
+fn a_hand_back_that_cannot_finish_waits_longer() {
+    for end in ENDS {
+        for owed in [false, true] {
+            let JobSettlement::Yield {
+                error_code,
+                not_before_ms,
+                checkpoint: None,
+            } = hand_back(end, owed, "title_interrupted", None, 100)
+            else {
+                panic!("a hand-back is an uncharged yield");
+            };
+            let code = error_code.expect("code");
+            assert_eq!(code, hand_back_code(end, owed, "title_interrupted"));
+            let soon = code == CONTINUATION || code == "title_interrupted";
+            assert_eq!(
+                not_before_ms,
+                if soon { 1_100 } else { 5_100 },
+                "{end:?}, owed {owed}"
+            );
+        }
+    }
+}

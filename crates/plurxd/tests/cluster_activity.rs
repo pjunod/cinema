@@ -688,12 +688,19 @@ async fn wait_for_remote_file(
     }
 }
 
-fn analysis_history_has_ready_index(history: &Value, file_id: &str) -> bool {
+fn analysis_request_has_local_index(job: &Value) -> bool {
+    // The cache-keyed worker can be cancelled after the targeted analysis
+    // request published its local artifact. Follow the durable request.
+    job["request_state"] == "ready" && job["preparation"]["local_available"] == true
+}
+
+fn analysis_history_has_ready_index(history: &Value, file_id: &str, request_id: &str) -> bool {
     history["rows"].as_array().is_some_and(|rows| {
         rows.iter().any(|row| {
             row["file_id"] == file_id
+                && row["request_id"] == request_id
                 && row["component"] == "fragment_index"
-                && row["state"] == "ready"
+                && row["request_state"] == "ready"
         })
     })
 }
@@ -800,7 +807,7 @@ async fn prepare_fragment_index_on_voter(
             .json::<Value>()
             .await
             .expect("analysis job JSON");
-        if job["state"] == "published" && job["preparation"]["local_available"] == true {
+        if analysis_request_has_local_index(&job) {
             let item = client
                 .get(format!("{base}/api/v1/items/{item_id}"))
                 .bearer_auth(token)
@@ -895,13 +902,22 @@ fn strip_ansi_csi(input: &str) -> String {
 #[test]
 fn fragment_index_readiness_requires_the_exact_published_file() {
     let mut history = json!({"rows": [
-        {"file_id":"11", "component":"fragment_index", "state":"ready"},
-        {"file_id":"1", "component":"skip_markers", "state":"ready"},
-        {"file_id":"1", "component":"fragment_index", "state":"running"},
+        {"file_id":"11", "request_id":"target", "component":"fragment_index", "request_state":"ready"},
+        {"file_id":"1", "request_id":"other", "component":"fragment_index", "request_state":"ready"},
+        {"file_id":"1", "request_id":"target", "component":"skip_markers", "request_state":"ready"},
+        {"file_id":"1", "request_id":"target", "component":"fragment_index",
+         "request_state":"running", "state":"ready"},
     ]});
-    assert!(!analysis_history_has_ready_index(&history, "1"));
-    history["rows"][2]["state"] = json!("ready");
-    assert!(analysis_history_has_ready_index(&history, "1"));
+    assert!(!analysis_history_has_ready_index(&history, "1", "target"));
+    history["rows"][3]["request_state"] = json!("ready");
+    history["rows"][3]["state"] = json!("cancelled");
+    assert!(analysis_history_has_ready_index(&history, "1", "target"));
+
+    let mut detail = json!({"request_state":"ready", "state":"canceled",
+                            "preparation":{"local_available":false}});
+    assert!(!analysis_request_has_local_index(&detail));
+    detail["preparation"]["local_available"] = json!(true);
+    assert!(analysis_request_has_local_index(&detail));
 }
 
 #[test]
@@ -910,8 +926,24 @@ fn stripping_terminal_color_preserves_diagnostic_fields() {
     assert_eq!(strip_ansi_csi(line), "store operation reads=1");
 }
 
-fn write_av_fixture(path: &Path) {
-    write_av_fixture_secs(path, 30);
+/// Thirty seconds of the same video as `write_av_fixture_secs`, with no audio
+/// track. An indexed copy that carries audio starts as rolling until this node
+/// has verified that audio once; a copy without audio is VOD from its first
+/// play.
+fn write_video_fixture(path: &Path) {
+    let output = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i"])
+        .arg("testsrc=size=96x64:rate=2:duration=30")
+        .args(["-c:v", "libx264", "-preset", "ultrafast", "-g", "4"])
+        .args(["-pix_fmt", "yuv420p", "-y"])
+        .arg(path)
+        .output()
+        .expect("run ffmpeg fixture generator");
+    assert!(
+        output.status.success(),
+        "ffmpeg fixture failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 fn write_av_fixture_secs(path: &Path, seconds: u32) {
@@ -1878,6 +1910,40 @@ fn two_voter_config(
     config
 }
 
+/// How a test's voters listen.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    Loopback,
+    /// All interfaces, which is what starts a node's GDM responder. It takes
+    /// the UDP port with the HTTP port's number; Bonjour stays off the LAN.
+    Discoverable,
+}
+
+fn spawn_voter(reach: Reach, http: u16, config: &Path, log: PathBuf, hostname: &str) -> Daemon {
+    if reach == Reach::Discoverable {
+        let loopback = std::fs::read_to_string(config).expect("voter config");
+        let wildcard = loopback.replace(
+            &format!("bind = \"127.0.0.1:{http}\"\n"),
+            &format!("bind = \"0.0.0.0:{http}\"\njellyfin_port = 0\n"),
+        );
+        assert_ne!(loopback, wildcard, "the HTTP bind is rewritten");
+        std::fs::write(config, wildcard).expect("discoverable voter config");
+    }
+    Daemon::spawn_with(
+        config,
+        log,
+        hostname,
+        SchedulerCadence::Production,
+        |command| {
+            if reach == Reach::Discoverable {
+                command
+                    .env("PLURX_GDM_PORT", http.to_string())
+                    .env("PLURX_MDNS_ADVERTISE", "0");
+            }
+        },
+    )
+}
+
 fn two_voter_client() -> reqwest::Client {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(2))
@@ -1899,6 +1965,14 @@ struct TwoVoters {
 }
 
 async fn start_two_voters(client: &reqwest::Client, root: &Path) -> TwoVoters {
+    start_two_voters_reaching(client, root, Reach::Loopback).await
+}
+
+async fn start_two_voters_reaching(
+    client: &reqwest::Client,
+    root: &Path,
+    reach: Reach,
+) -> TwoVoters {
     let mut reserved = reserved_ports(6);
     let [a_http, a_raft, a_api, b_http, b_raft, b_api] =
         std::array::from_fn(|index| reserved[index].port);
@@ -1915,7 +1989,13 @@ async fn start_two_voters(client: &reqwest::Client, root: &Path) -> TwoVoters {
     for port in &mut reserved[..3] {
         port.release();
     }
-    let mut node_a = Daemon::spawn(&a_config, root.join("node-a.log"), "plurx-node-a");
+    let mut node_a = spawn_voter(
+        reach,
+        a_http,
+        &a_config,
+        root.join("node-a.log"),
+        "plurx-node-a",
+    );
     wait_ready(client, &mut node_a, a_http).await;
     let a_base = format!("http://127.0.0.1:{a_http}");
     let setup = client
@@ -1957,7 +2037,13 @@ async fn start_two_voters(client: &reqwest::Client, root: &Path) -> TwoVoters {
     for port in &mut reserved[3..] {
         port.release();
     }
-    let mut node_b = Daemon::spawn(&b_config, root.join("node-b.log"), "plurx-node-b");
+    let mut node_b = spawn_voter(
+        reach,
+        b_http,
+        &b_config,
+        root.join("node-b.log"),
+        "plurx-node-b",
+    );
     wait_ready(client, &mut node_b, b_http).await;
     let b_base = format!("http://127.0.0.1:{b_http}");
     let roster = wait_for_voters(client, &mut node_a, &a_base, &token, 2).await;
@@ -2145,6 +2231,7 @@ async fn join_voter(
     root: &Path,
     voters: &TwoVoters,
     name: &str,
+    reach: Reach,
 ) -> (Daemon, String) {
     let mut reserved = reserved_ports(3);
     let [http, raft, api] = std::array::from_fn(|index| reserved[index].port);
@@ -2175,7 +2262,9 @@ async fn join_voter(
     for port in &mut reserved {
         port.release();
     }
-    let mut daemon = Daemon::spawn(
+    let mut daemon = spawn_voter(
+        reach,
+        http,
         &config,
         root.join(format!("{name}.log")),
         &format!("plurx-{name}"),
@@ -2200,8 +2289,12 @@ struct ThreeVoters {
 
 impl ThreeVoters {
     async fn start(client: &reqwest::Client, root: &Path) -> Self {
-        let mut voters = start_two_voters(client, root).await;
-        let (node_c, c_base) = join_voter(client, root, &voters, "node-c").await;
+        Self::start_reaching(client, root, Reach::Loopback).await
+    }
+
+    async fn start_reaching(client: &reqwest::Client, root: &Path, reach: Reach) -> Self {
+        let mut voters = start_two_voters_reaching(client, root, reach).await;
+        let (node_c, c_base) = join_voter(client, root, &voters, "node-c", reach).await;
         let roster =
             wait_for_voters(client, &mut voters.node_a, &voters.a_base, &voters.token, 3).await;
         let mut bases = Vec::new();
@@ -2804,6 +2897,420 @@ async fn an_operator_removes_a_killed_follower_from_three_voters() {
         .await;
 }
 
+/// One GDM answer, by header.
+async fn gdm_search(base: &str) -> std::collections::BTreeMap<String, String> {
+    let port: u16 = base
+        .rsplit(':')
+        .next()
+        .and_then(|port| port.parse().ok())
+        .expect("GDM port");
+    let client = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("GDM client");
+    client.connect(("127.0.0.1", port)).await.expect("connect");
+    let mut buf = [0; 2048];
+    for _ in 0..20 {
+        // A responder that has not bound yet refuses the datagram.
+        let _ = client.send(b"M-SEARCH * HTTP/1.0\r\n\r\n").await;
+        if let Ok(Ok(read)) =
+            tokio::time::timeout(Duration::from_millis(500), client.recv(&mut buf)).await
+        {
+            return String::from_utf8_lossy(&buf[..read])
+                .lines()
+                .filter_map(|line| line.split_once(": "))
+                .map(|(name, value)| (name.to_owned(), value.to_owned()))
+                .collect();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("no GDM answer from {base}");
+}
+
+/// The `machineIdentifier` a Plex client reads at `path`.
+async fn plex_identifier(client: &reqwest::Client, base: &str, path: &str) -> String {
+    let response = client
+        .get(format!("{base}{path}"))
+        .header("X-Plex-Product", "cluster-proof")
+        .send()
+        .await
+        .expect("Plex facade");
+    assert_eq!(response.status(), StatusCode::OK, "{path}");
+    let body = response.text().await.expect("Plex facade body");
+    body.split_once("machineIdentifier=\"")
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .unwrap_or_else(|| panic!("no machineIdentifier in {body}"))
+        .0
+        .to_owned()
+}
+
+/// Three real voters are one server to a Plex client: their GDM answers and
+/// `/identity` carry the cluster id. The admin's switch makes every node its
+/// own server and back, and a rename reaches GDM, with no restart. The web app
+/// has one public address, and a sign-in there survives its serving node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn three_voters_present_one_server_until_the_admin_shows_nodes() {
+    let root = canonical_tempdir();
+    let client = two_voter_client();
+    let mut cluster = ThreeVoters::start_reaching(&client, root.path(), Reach::Discoverable).await;
+    let bases = cluster.bases.clone();
+    let mut nodes = Vec::new();
+    let mut clusters = std::collections::BTreeSet::new();
+    for base in &bases {
+        let info: Value = client
+            .get(format!("{base}/api/v1/server"))
+            .send()
+            .await
+            .expect("server info")
+            .json()
+            .await
+            .expect("server info JSON");
+        assert_eq!(info["present_nodes"], false, "{info}");
+        clusters.insert(info["instance_id"].as_str().expect("cluster id").to_owned());
+        nodes.push(info["node_id"].as_str().expect("node id").to_owned());
+    }
+    assert_eq!(clusters.len(), 1, "one cluster id: {clusters:?}");
+    let cluster_id = clusters.pop_first().expect("cluster id");
+    assert_eq!(
+        nodes
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        3,
+        "three node ids: {nodes:?}"
+    );
+
+    // Off by default, on through a follower, off through another node.
+    for (step, (present_nodes, through)) in [
+        (None, 0),
+        (Some(true), cluster.target_index),
+        (Some(false), 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("Cinema {step}");
+        let mut body = json!({"server_name": name});
+        if let Some(present_nodes) = present_nodes {
+            body["cluster_present_nodes"] = json!(present_nodes);
+        }
+        let saved = client
+            .put(format!("{}/api/v1/settings", bases[through]))
+            .bearer_auth(&cluster.voters.token)
+            .json(&body)
+            .send()
+            .await
+            .expect("save settings");
+        assert_eq!(saved.status(), StatusCode::OK);
+        for (base, node_id) in bases.iter().zip(&nodes) {
+            let expected = if present_nodes == Some(true) {
+                node_id
+            } else {
+                &cluster_id
+            };
+            // Each replica applies the save in its own time.
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                let answer = gdm_search(base).await;
+                assert_eq!(answer["Logical-Identifier"], cluster_id, "{answer:?}");
+                assert_eq!(&answer["Node-Identifier"], node_id, "{answer:?}");
+                let identity = plex_identifier(&client, base, "/identity").await;
+                let capabilities = plex_identifier(&client, base, "/").await;
+                if [&answer["Resource-Identifier"], &identity, &capabilities]
+                    .iter()
+                    .all(|shown| *shown == expected)
+                    && answer["Name"] == name
+                {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "step {step}: {base} shows {answer:?}, /identity {identity}, / {capabilities}; \
+                     expected {expected}\n{}",
+                    cluster.diagnostics()
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+    // The web app's address: a save through one node sends page loads on every
+    // node there, and the recovery command works through a node's own address.
+    let saved = client
+        .put(format!("{}/api/v1/settings", bases[0]))
+        .bearer_auth(&cluster.voters.token)
+        .json(&json!({"cluster_public_url": "https://cinema.example"}))
+        .send()
+        .await
+        .expect("save the public address");
+    assert_eq!(saved.status(), StatusCode::OK);
+    await_page_loads(&bases, Some("https://cinema.example/some/page?x=1")).await;
+    let cleared = clear_public_url(
+        root.path(),
+        &cluster.voters.token,
+        &["--show-nodes", "--server", &bases[cluster.target_index]],
+    )
+    .await;
+    assert!(cleared.status.success(), "{cleared:?}");
+    await_page_loads(&bases, None).await;
+    let settings: Value = client
+        .get(format!("{}/api/v1/settings", bases[cluster.target_index]))
+        .bearer_auth(&cluster.voters.token)
+        .send()
+        .await
+        .expect("settings")
+        .json()
+        .await
+        .expect("settings JSON");
+    assert_eq!(settings["cluster_public_url"], "");
+    assert_eq!(settings["cluster_present_nodes"], true);
+
+    for (index, base) in bases.iter().enumerate() {
+        cluster.daemon(index).assert_running("after the switch");
+        let node: Value = client
+            .get(format!("{base}/api/v1/server/node"))
+            .bearer_auth(&cluster.voters.token)
+            .send()
+            .await
+            .expect("server node")
+            .json()
+            .await
+            .expect("server node JSON");
+        assert_eq!(node["cluster_member"], true, "{node}");
+    }
+
+    // One sign-in at the public address, served by the leader, outlives it:
+    // the same token reads and writes through another node under that name.
+    let through = |method: reqwest::Method, index: usize, path: &str| {
+        client
+            .request(method, format!("{}{path}", bases[index]))
+            .header(header::HOST, "cinema.example")
+    };
+    let served = cluster.leader_index;
+    let other = cluster.target_index;
+    let signed_in = through(reqwest::Method::POST, served, "/api/v1/auth/login")
+        .json(&json!({"username": "owner", "password": "cluster-proof-password"}))
+        .send()
+        .await
+        .expect("sign in");
+    assert_eq!(signed_in.status(), StatusCode::OK);
+    let session = signed_in.json::<Value>().await.expect("sign-in JSON")["token"]
+        .as_str()
+        .expect("session token")
+        .to_owned();
+    assert_ne!(session, cluster.voters.token, "a sign-in of its own");
+    cluster.daemon(served).terminate();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while cluster.daemon(served).exited().is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "the serving node never stopped\n{}",
+            cluster.diagnostics()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    for (method, path, body) in [
+        (reqwest::Method::GET, "/api/v1/me", None),
+        (
+            reqwest::Method::PUT,
+            "/api/v1/settings",
+            Some(json!({"server_name": "Cinema after a stop"})),
+        ),
+    ] {
+        // A new leader may take a moment; the sign-in is never refused.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let mut request = through(method.clone(), other, path).bearer_auth(&session);
+            if let Some(body) = &body {
+                request = request.json(body);
+            }
+            let response = request.send().await.expect("the other node answers");
+            let status = response.status();
+            assert_ne!(status, StatusCode::UNAUTHORIZED, "{method} {path}");
+            if status == StatusCode::OK {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{method} {path} answered {status}\n{}",
+                cluster.diagnostics()
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    let info: Value = through(reqwest::Method::GET, other, "/api/v1/server")
+        .send()
+        .await
+        .expect("server info")
+        .json()
+        .await
+        .expect("server info JSON");
+    assert_eq!(info["name"], "Cinema after a stop", "{info}");
+}
+
+/// Run the real recovery command as an operator does, with the token in an
+/// owner-only file under `root`.
+async fn clear_public_url(root: &Path, token: &str, arguments: &[&str]) -> std::process::Output {
+    let token_file = root.join("admin-token");
+    std::fs::write(&token_file, token).expect("token file");
+    std::fs::set_permissions(&token_file, Permissions::from_mode(0o600))
+        .expect("owner-only token file");
+    let config = root.join("node-a.toml");
+    tokio::process::Command::new(env!("CARGO_BIN_EXE_plurxd"))
+        .arg("--config")
+        .arg(config)
+        .args(["cluster", "clear-public-url", "--token-file"])
+        .arg(&token_file)
+        .args(arguments)
+        .current_dir(root)
+        .output()
+        .await
+        .expect("run the recovery command")
+}
+
+/// On a node with built-in HTTPS the settings API answers plain HTTP with a
+/// redirect, and https with a certificate only that node knows. The recovery
+/// command still works there from the plain loopback address, and trusts the
+/// certificate only because it can read it from the node's data directory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_recovery_command_works_on_a_node_with_its_own_https() {
+    let root = canonical_tempdir();
+    let mut ports = reserved_ports(4);
+    let [http, raft, api, https] = std::array::from_fn(|index| ports[index].port);
+    let data = root.path().join("node-a");
+    std::fs::create_dir_all(&data).expect("node data");
+    drop(SqliteStore::open(&data.join("plurx.db")).expect("legacy SQLite source"));
+    let config = root.path().join("node-a.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "{}[server.https]\nenabled = true\nport = {https}\n",
+            two_voter_config(http, &data, raft, api, None)
+        ),
+    )
+    .expect("node config");
+    for port in &mut ports {
+        port.release();
+    }
+    let mut daemon = Daemon::spawn(&config, root.path().join("node-a.log"), "plurx-node-a");
+    wait_ready(&two_voter_client(), &mut daemon, http).await;
+
+    let pem = std::fs::read(data.join("https/identity.pem")).expect("generated identity");
+    let certificate = String::from_utf8(pem).expect("PEM");
+    let end = "-----END CERTIFICATE-----";
+    let certificate = &certificate[..certificate.find(end).expect("certificate") + end.len()];
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .add_root_certificate(
+            reqwest::Certificate::from_pem(certificate.as_bytes()).expect("certificate"),
+        )
+        .build()
+        .expect("client that trusts the node");
+    let secure = format!("https://127.0.0.1:{https}");
+    let setup = client
+        .post(format!("{secure}/api/v1/setup"))
+        .json(&json!({"username": "owner", "password": "cluster-proof-password"}))
+        .send()
+        .await
+        .expect("setup");
+    assert_eq!(setup.status(), StatusCode::OK);
+    let token = setup.json::<Value>().await.expect("setup JSON")["token"]
+        .as_str()
+        .expect("token")
+        .to_owned();
+    let public_url = || async {
+        let info: Value = client
+            .get(format!("{secure}/api/v1/server"))
+            .send()
+            .await
+            .expect("server info")
+            .json()
+            .await
+            .expect("server info JSON");
+        info["public_url"].as_str().map(str::to_owned)
+    };
+    let plain = format!("http://127.0.0.1:{http}");
+    for server in [&plain, &secure] {
+        let saved = client
+            .put(format!("{secure}/api/v1/settings"))
+            .bearer_auth(&token)
+            .json(&json!({"cluster_public_url": "https://cinema.example"}))
+            .send()
+            .await
+            .expect("save the public address");
+        assert_eq!(saved.status(), StatusCode::OK);
+        assert_eq!(
+            public_url().await.as_deref(),
+            Some("https://cinema.example")
+        );
+
+        // Without the node's certificate it is not trusted, and nothing is sent.
+        let directory = data.join("https");
+        let aside = data.join("https-aside");
+        std::fs::rename(&directory, &aside).expect("hide the identity");
+        let refused = clear_public_url(root.path(), &token, &["--server", server]).await;
+        std::fs::rename(&aside, &directory).expect("restore the identity");
+        assert_eq!(refused.status.code(), Some(3), "{refused:?}");
+        let message = String::from_utf8_lossy(&refused.stderr).into_owned();
+        assert!(
+            message.contains("the public address was not cleared")
+                && message.contains("certificate could not be read"),
+            "{message}"
+        );
+        assert_eq!(
+            public_url().await.as_deref(),
+            Some("https://cinema.example")
+        );
+
+        let cleared = clear_public_url(root.path(), &token, &["--server", server]).await;
+        assert!(cleared.status.success(), "{cleared:?}");
+        assert_eq!(public_url().await, None);
+    }
+    let refused = clear_public_url(root.path(), "not-a-token", &["--server", &plain]).await;
+    assert_eq!(refused.status.code(), Some(2), "{refused:?}");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("refused the token"),
+        "{refused:?}"
+    );
+    daemon.assert_running("after the recovery command");
+}
+
+/// Wait until a browser's page load on every node is sent to `target`, or is
+/// served there when `target` is `None`.
+async fn await_page_loads(bases: &[String], target: Option<&str>) {
+    let browser = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("browser client");
+    for base in bases {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let response = browser
+                .get(format!("{base}/some/page?x=1"))
+                .header(header::ACCEPT, "text/html")
+                .send()
+                .await
+                .expect("page load");
+            let status = response.status();
+            let location = response
+                .headers()
+                .get(header::LOCATION)
+                .map(|value| value.to_str().expect("location"));
+            let expected = if target.is_some() {
+                StatusCode::FOUND
+            } else {
+                StatusCode::OK
+            };
+            if status == expected && location == target {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{base} answered {status} {location:?}; expected {target:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Create-path Store operation counts (startup and tone-map handoff §5.3).
 //
@@ -3182,36 +3689,49 @@ async fn release_measured_session(
     // cleanup can still hold a charge. Observe that charge outside the POST
     // being measured before admitting the next independent shape.
     if cfg!(target_os = "linux") {
-        let deadline = Instant::now() + Duration::from_secs(20);
+        // The diagnostic route also awaits cluster and transcode state.
+        // Bound each read separately from the wait for ownership to settle.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut last_accounting = Value::Null;
+        let mut timed_out_reads = 0;
         loop {
             daemon.assert_running("waiting for measured playback resources to drain");
-            let system = client
-                .get(format!("{base}/api/v1/system"))
-                .bearer_auth(token)
-                .timeout(deadline.saturating_duration_since(Instant::now()))
-                .send()
-                .await
-                .expect("read measured worker capacity")
-                .error_for_status()
-                .expect("worker capacity status")
-                .json::<Value>()
-                .await
-                .expect("worker capacity JSON");
-            let accounting = &system["resource_ownership"]["accounting"];
-            let drained = [
-                "unknown_peak_producers",
-                "unknown_task_peak_producers",
-                "active_bounded_producers",
-            ]
-            .iter()
-            .all(|name| accounting[*name].as_u64() == Some(0));
-            if drained {
-                return;
-            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
             assert!(
-                Instant::now() < deadline,
-                "measured session resources did not drain: {accounting}"
+                !remaining.is_zero(),
+                "measured session resources did not drain: last accounting {last_accounting}, \
+                 {timed_out_reads} capacity reads timed out\n{}",
+                daemon.diagnostics()
             );
+            let sample = async {
+                client
+                    .get(format!("{base}/api/v1/system"))
+                    .bearer_auth(token)
+                    .timeout(remaining.min(Duration::from_secs(20)))
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json::<Value>()
+                    .await
+            }
+            .await;
+            match sample {
+                Ok(mut system) => {
+                    last_accounting = system["resource_ownership"]["accounting"].take();
+                    if [
+                        "unknown_peak_producers",
+                        "unknown_task_peak_producers",
+                        "active_bounded_producers",
+                    ]
+                    .iter()
+                    .all(|name| last_accounting[*name].as_u64() == Some(0))
+                    {
+                        return;
+                    }
+                }
+                Err(error) if error.is_timeout() => timed_out_reads += 1,
+                Err(error) => panic!("read measured worker capacity: {error:?}"),
+            }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
@@ -3233,7 +3753,7 @@ async fn measure_create_shapes() -> Result<(), String> {
     let root = canonical_tempdir();
     let media = root.path().join("media");
     std::fs::create_dir_all(&media).expect("media directory");
-    write_av_fixture(&media.join("Create Path Indexed.mp4"));
+    write_video_fixture(&media.join("Create Path Indexed.mp4"));
 
     let mut ports = reserved_ports(6).into_iter();
     let mut a_http = ports.next().expect("node A HTTP reservation");
@@ -3407,7 +3927,8 @@ async fn measure_create_shapes() -> Result<(), String> {
             .json::<Value>()
             .await
             .expect("analysis job JSON");
-        if job["state"] == "published" && job["preparation"]["local_available"] == true {
+        let request_state = job["request_state"].as_str();
+        if analysis_request_has_local_index(&job) {
             let item = client
                 .get(&item_url)
                 .bearer_auth(&token)
@@ -3428,7 +3949,7 @@ async fn measure_create_shapes() -> Result<(), String> {
             let history = client
                 .get(&history_url)
                 .bearer_auth(&token)
-                .query(&[("q", indexed_file_id.as_str()), ("state", "published")])
+                .query(&[("q", request_id)])
                 .send()
                 .await
                 .expect("read the follower's durable analysis history")
@@ -3437,13 +3958,12 @@ async fn measure_create_shapes() -> Result<(), String> {
                 .json::<Value>()
                 .await
                 .expect("analysis history JSON");
-            if indexed && analysis_history_has_ready_index(&history, &indexed_file_id) {
+            if indexed && analysis_history_has_ready_index(&history, &indexed_file_id, request_id) {
                 break;
             }
         }
         assert!(
-            Instant::now() < deadline
-                && !matches!(job["state"].as_str(), Some("failed" | "canceled" | "stale")),
+            Instant::now() < deadline && !matches!(request_state, Some("failed" | "cancelled")),
             "the follower did not receive the indexed fixture: {job}\n{}",
             node_b.diagnostics(),
         );

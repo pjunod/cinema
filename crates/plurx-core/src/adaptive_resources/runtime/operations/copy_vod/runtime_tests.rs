@@ -21,7 +21,7 @@ async fn original(root: &Path) -> (Arc<NodeResourceRuntime>, CopyVodOwner, Owned
 const MAX_NATIVE_COPY_TEST_FILE: usize = 4 * 1024 * 1024;
 
 #[cfg(target_arch = "x86_64")]
-async fn native_copy_fixture(
+pub(super) async fn native_copy_fixture(
     root: &Path,
     delegated: &Path,
     limits: crate::process::containment::NativeDomainLimits,
@@ -124,14 +124,16 @@ async fn native_copy_fixture(
     resources.handles = u64::from(request.output.live_handles) + 9 + handles;
     resources.peak_memory_bytes = copy_memory + memory;
     let charged = *resources;
-    request.demand.limit_epoch = runtime
-        .refresh_admission_capacity(deadline())
+    let (epoch, sample) = runtime
+        .refresh_admission_capacity_held(deadline())
         .await
         .expect("real node capacity and task observation");
+    request.demand.limit_epoch = epoch;
     let owner = runtime
         .prepare_copy_vod(request, deadline())
         .await
         .expect("contained copy R");
+    drop(sample);
     let charged_now = runtime.accounting().unwrap();
     assert_eq!(charged_now.used, charged);
     assert_eq!(charged_now.unknown_peak_producers, 0);
@@ -2582,19 +2584,21 @@ async fn copy_post_arm_actual_epoch_refusal_closes_same_never_root_and_refunds()
     copy_post_arm_native_admission_refusal(true).await;
 }
 
-// R15 is required: actual entered parser, actual immutable five-file window,
-// no reader acknowledgment, and natural original task join after cancellation.
-#[tokio::test]
-async fn copy_entered_parser_full_window_retirement_wakes_and_joins_before_deadline() {
+/// A genuine source long enough to overfill the smallest admitted window.
+async fn full_window_request(
+    root: &std::path::Path,
+) -> (
+    Arc<NodeResourceRuntime>,
+    crate::adaptive_resources::runtime::copy_vod::CopyVodRequest,
+) {
     use crate::adaptive_resources::runtime::copy_vod::CopyPipeCommand;
     use crate::adaptive_resources::runtime::finite_vod::SoftwareAvcExecutable;
-    let root = crate::test_tempdir().expect("actual full-window fixture");
     let (runtime, mut request) =
-        NodeResourceRuntime::fixture_actual_copy_request(root.path(), false).await;
+        NodeResourceRuntime::fixture_actual_copy_request(root, false).await;
     // Eight genuine source iterations exceed the valid minimum five-file
     // rolling window even if one complete source GOP makes each segment.
     // This is fixture input creation, not a manufactured fold or native proof.
-    let source = root.path().join("full-window-source.mp4");
+    let source = root.join("full-window-source.mp4");
     crate::testfixtures::run(
         std::process::Command::new(crate::testfixtures::ffmpeg())
             .args(["-y", "-v", "error", "-stream_loop", "7", "-i"])
@@ -2633,7 +2637,7 @@ async fn copy_entered_parser_full_window_retirement_wakes_and_joins_before_deadl
             &hex::encode(request.command.executable().sha256()),
         )
         .expect("same cached executable plan; original SourceCell must verify it"),
-        root.path().to_owned(),
+        root.to_owned(),
         None,
         false,
         crate::transcode::Pacing::unpaced(),
@@ -2658,6 +2662,114 @@ async fn copy_entered_parser_full_window_retirement_wakes_and_joins_before_deadl
     request.output.resident_logical_bytes = 48 * 1024 * 1024;
     request.output.resident_memory_bytes = 8 * 1024 * 1024;
     assert_eq!(request.output.resident_file_objects, 5);
+    (runtime, request)
+}
+
+/// 2026-12-23: a phone's film stopped after 281 s. Segments had taken every
+/// file of the resident window, so the next playlist refresh, which holds its
+/// replacement beside the current playlist for a moment, was refused and the
+/// session was retired with minutes of media ready.
+#[tokio::test]
+async fn copy_playlist_refreshes_while_the_parser_is_held_at_a_full_window() {
+    let root = crate::test_tempdir().expect("actual full-window playlist fixture");
+    let (runtime, request) = full_window_request(root.path()).await;
+    let window = request.output.resident_file_objects;
+    let mut owner = runtime
+        .prepare_copy_vod(request, deadline())
+        .await
+        .expect("actual tight-window R");
+    let preparation = NodeResourceRuntime::fixture_copy_original_preparation(&owner);
+    let output = owner.output();
+    owner
+        .start(deadline())
+        .await
+        .expect("actual original native parser entry");
+    let held = || async {
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            output
+                .producer_progress()
+                .wait_for(|progress| progress.waiting_for_room),
+        )
+        .await
+        .expect("the parser is held at its window")
+        .expect("same live sink");
+    };
+    held().await;
+    let member = output_member(&preparation).await;
+    let published = || async {
+        let bundle = preparation.state.lock().await;
+        let fold = bundle.roles[0].bootstrap[&member].fold().expect("fold");
+        let last = fold
+            .files()
+            .iter()
+            .filter_map(|file| match file.published {
+                Some(v2::scratch::OutputKey::Segment { index }) => Some(index),
+                _ => None,
+            })
+            .max()
+            .expect("a published segment");
+        (last, fold.state().asset.totals.resident_file_objects)
+    };
+    let (last, _) = published().await;
+    assert!(last >= 1, "the window holds more than one segment: {last}");
+    // The first playlist, then the refresh that replaces it.
+    for revision in ["first", "replacement"] {
+        output
+            .commit_served_playlist(0, last, deadline())
+            .await
+            .unwrap_or_else(|error| panic!("{revision} playlist at a full window: {error:?}"));
+        held().await;
+    }
+    assert_eq!(
+        published().await,
+        (last, window - 1),
+        "segments leave exactly the room one playlist replacement needs"
+    );
+    // The window slides: the oldest segment leaves the playlist, then the
+    // disk, and the held parser fills the room it left.
+    output
+        .commit_served_playlist(1, last, deadline())
+        .await
+        .expect("a sliding refresh at a full window");
+    output
+        .retire_segment(0, deadline())
+        .await
+        .expect("the segment no playlist names");
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while published().await.0 == last {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the held parser resumes once a segment is gone");
+    output
+        .commit_served_playlist(1, last + 1, deadline())
+        .await
+        .expect("the resumed segment is served");
+    drop(output);
+    let mut ticket = owner
+        .prepare_retirement(true, deadline())
+        .await
+        .expect("the held original parser closes");
+    drop(owner);
+    drop(preparation);
+    ticket
+        .finish_retirement(deadline())
+        .await
+        .expect("full original refund");
+    assert_eq!(
+        runtime.accounting().expect("refund").used,
+        ResourceVector::default()
+    );
+}
+
+// R15 is required: actual entered parser, actual immutable five-file window,
+// no reader acknowledgment, and natural original task join after cancellation.
+#[tokio::test]
+async fn copy_entered_parser_full_window_retirement_wakes_and_joins_before_deadline() {
+    let root = crate::test_tempdir().expect("actual full-window fixture");
+    let (runtime, request) = full_window_request(root.path()).await;
     let window = request.output.resident_file_objects;
     let mut owner = runtime
         .prepare_copy_vod(request, deadline())
@@ -2719,7 +2831,9 @@ async fn copy_entered_parser_full_window_retirement_wakes_and_joins_before_deadl
             .fold()
             .expect("same acknowledged output state")
             .state();
-        assert_eq!(state.asset.totals.resident_file_objects, window);
+        // Nothing here commits a playlist: the first one and its replacement
+        // keep their room.
+        assert_eq!(state.asset.totals.resident_file_objects, window - 2);
         assert!(
             copy.task.is_some(),
             "same original task retained at full window"
@@ -2727,6 +2841,54 @@ async fn copy_entered_parser_full_window_retirement_wakes_and_joins_before_deadl
         (copy.task_observation, copy.root_member)
     };
     drop(gate); // only the fixture delay leaves; no real window credit is freed.
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        output
+            .producer_progress()
+            .wait_for(|progress| progress.waiting_for_room),
+    )
+    .await
+    .expect("a parser held at its real full window says so")
+    .expect("same live sink");
+    // A client's read takes the slot: that is I/O in flight, not a hold.
+    let member = output_member(&preparation).await;
+    let reader = runtime
+        .prepare_finite_reader(
+            &preparation,
+            0,
+            member,
+            v2::scratch::OutputKey::Init,
+            0,
+            8,
+            8,
+            deadline(),
+        )
+        .await
+        .expect("client reader of the real init");
+    let read = hold_read_in_slot(&reader).await;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        output
+            .producer_progress()
+            .wait_for(|progress| !progress.waiting_for_room),
+    )
+    .await
+    .expect("a slot busy with a read is not a deliberate hold")
+    .expect("same live sink");
+    // That client leaves mid-read and nobody else asks for anything. The held
+    // parser settles the orphaned read itself and is deliberately held again.
+    drop(reader);
+    drop(read);
+    tokio::time::timeout(
+        PROMPT,
+        output
+            .producer_progress()
+            .wait_for(|progress| progress.waiting_for_room),
+    )
+    .await
+    .expect("a departed client cannot leave the parser looking stalled")
+    .expect("same live sink");
+    assert_eq!(slot_pending(&*preparation.state.lock().await, member), 0);
     assert!(
         tokio::time::timeout(
             Duration::from_millis(50),
@@ -3812,6 +3974,196 @@ async fn copy_reader_dropped_mid_read_does_not_stall_a_streaming_reader() {
         .expect("positive close of the streaming reader");
     drop(streaming);
     // The asset stays healthy: fold present, slot free, producer carries on.
+    publish_synced_segment(&runtime, &preparation, member).await;
+    retire_with_retained_aliases(
+        runtime,
+        owner,
+        preparation,
+        false,
+        output,
+        application,
+        false,
+    )
+    .await;
+}
+
+// The publication clock charges a playlist buffer every pass. A client that
+// stops waiting while its read's journal step is still being committed leaves
+// that step unobserved on the asset. The allocation was answered with a state
+// error then, and the clock retired the healthy session on it.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[tokio::test]
+async fn copy_response_allocation_waits_for_the_assets_own_journal_step() {
+    use super::super::bootstrap::readers::ack_observation_fixture::{Gate, Stage};
+    use v2::scratch::OutputKey;
+    let root = crate::test_tempdir().expect("actual allocation fixture");
+    let (runtime, mut owner, preparation) = original(root.path()).await;
+    original_prefix(&runtime, &mut owner, &preparation).await;
+    let member = output_member(&preparation).await;
+    let output = owner.output();
+    let application = owner
+        .take_application_lease(1024)
+        .expect("original lease before closing");
+    let init = publish_synced_init(&runtime, &preparation, member).await;
+    let baseline = reserved_handles(&*preparation.state.lock().await, member);
+    let len = init.len() as u64;
+    // First a client that only stopped waiting, then one that has left.
+    for departed in [false, true] {
+        let client = runtime
+            .prepare_finite_reader(
+                &preparation,
+                0,
+                member,
+                OutputKey::Init,
+                0,
+                len,
+                len,
+                deadline(),
+            )
+            .await
+            .expect("client reader");
+        let gate = Gate::install(client.fixture_lease_id(), Stage::Arm);
+        let mut read = Box::pin(client.next_chunk(deadline()));
+        tokio::select! {
+            result = &mut read => panic!("read returned before its queued step was paused: {}", result.is_ok()),
+            result = tokio::time::timeout(Duration::from_secs(10), gate.reached()) => {
+                result.expect("original read step queued");
+            }
+        }
+        drop(read);
+        drop(gate);
+        assert!(
+            preparation.state.lock().await.roles[0].transition.is_some(),
+            "the read's journal step is left unobserved"
+        );
+        let mut allocation = Box::pin(output.allocate_response_buffer(128, deadline()));
+        let buffer = if departed {
+            // Nobody else will settle it: the allocation does.
+            drop(client);
+            tokio::time::timeout(PROMPT, allocation).await
+        } else {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(250), &mut allocation)
+                    .await
+                    .is_err(),
+                "a pending journal step is waited for, not refused"
+            );
+            let (chunk, buffer) = tokio::join!(
+                client.next_chunk(deadline()),
+                tokio::time::timeout(PROMPT, allocation),
+            );
+            let chunk = chunk.expect("same original read").expect("whole init");
+            assert_eq!(chunk.as_ref(), init);
+            drop(chunk);
+            client.close(deadline()).await.expect("positive close");
+            buffer
+        };
+        drop(
+            buffer
+                .expect("the allocation proceeds promptly")
+                .expect("charged buffer"),
+        );
+        let bundle = preparation.state.lock().await;
+        assert_eq!(slot_pending(&bundle, member), 0, "slot released");
+        assert_eq!(reserved_handles(&bundle, member), baseline, "lease closed");
+    }
+    // The asset stays healthy: the producer carries on.
+    publish_synced_segment(&runtime, &preparation, member).await;
+    retire_with_retained_aliases(
+        runtime,
+        owner,
+        preparation,
+        false,
+        output,
+        application,
+        false,
+    )
+    .await;
+}
+
+// The departed client's queued step can also have FAILED by the time a waiter
+// settles it: it ran under that client's deadline. The waiter resubmits the
+// same command instead of taking the failure for its own, which would end the
+// producer. The real failure here is the journal finding its database locked.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[tokio::test]
+async fn copy_waiter_resubmits_a_departed_clients_failed_journal_step() {
+    use super::super::bootstrap::readers::ack_observation_fixture::{Gate, Stage};
+    use v2::scratch::OutputKey;
+    let root = crate::test_tempdir().expect("actual failed step fixture");
+    let (runtime, mut owner, preparation) = original(root.path()).await;
+    original_prefix(&runtime, &mut owner, &preparation).await;
+    let member = output_member(&preparation).await;
+    let output = owner.output();
+    let application = owner
+        .take_application_lease(1024)
+        .expect("original lease before closing");
+    let init = publish_synced_init(&runtime, &preparation, member).await;
+    let baseline = reserved_handles(&*preparation.state.lock().await, member);
+    let len = init.len() as u64;
+    let client = runtime
+        .prepare_finite_reader(
+            &preparation,
+            0,
+            member,
+            OutputKey::Init,
+            0,
+            len,
+            len / 2,
+            deadline(),
+        )
+        .await
+        .expect("client reader");
+    drop(
+        client
+            .next_chunk(deadline())
+            .await
+            .expect("client opens and reads")
+            .expect("front half"),
+    );
+    let journal =
+        rusqlite::Connection::open(root.path().join("resource-custody/obligations.sqlite3"))
+            .expect("second journal connection");
+    journal
+        .execute_batch("BEGIN IMMEDIATE")
+        .expect("hold the journal's write lock");
+    let gate = Gate::install(client.fixture_lease_id(), Stage::Arm);
+    let mut read = Box::pin(client.next_chunk(deadline()));
+    tokio::select! {
+        result = &mut read => panic!("read returned before its queued step was paused: {}", result.is_ok()),
+        result = tokio::time::timeout(Duration::from_secs(10), gate.reached()) => {
+            result.expect("original read step queued");
+        }
+    }
+    drop(read);
+    drop(gate);
+    drop(client);
+    // The journal gives a locked database at most 250 ms, then fails the step.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    journal.execute_batch("ROLLBACK").expect("release the lock");
+    drop(journal);
+    assert!(
+        preparation.state.lock().await.roles[0].transition.is_some(),
+        "the failed step is still unobserved"
+    );
+    tokio::time::timeout(
+        PROMPT,
+        runtime.settle_copy_segment_slot(&preparation, 0, member, deadline()),
+    )
+    .await
+    .expect("the waiter settles it promptly")
+    .expect("the client's failure is not the waiter's");
+    {
+        let bundle = preparation.state.lock().await;
+        assert_eq!(slot_pending(&bundle, member), 0, "slot released");
+        assert_eq!(reserved_handles(&bundle, member), baseline, "lease closed");
+    }
     publish_synced_segment(&runtime, &preparation, member).await;
     retire_with_retained_aliases(
         runtime,

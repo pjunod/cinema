@@ -1379,3 +1379,216 @@ fn v1_playback_without_file_metadata_protects_new_roots_through_its_window() {
         );
     }
 }
+
+/// Both classes of the preview sweep, on the real catalogue with root keys.
+/// A job a viewer waits for keeps them off its own root, claimed or not, and
+/// queued maintenance keeps them off none.
+#[tokio::test]
+async fn the_preview_sweep_makes_way_only_on_the_root_a_viewer_waits_for() {
+    use super::super::background_jobs_resources::{
+        background_may_continue, register_background_custody, BackgroundSourceOwner,
+    };
+
+    let store = roots_store(
+        &["/media/a", "/media/b"],
+        &[
+            (1, "/media/a/film.mkv"),
+            (2, "/media/b/film.mkv"),
+            (3, "/media/a/other.mkv"),
+            (4, "/media/b/other.mkv"),
+        ],
+    )
+    .await;
+    enqueue_file(&store, 0, 3, false, 1_000).await;
+    enqueue_file(&store, 1, 4, false, 1_000).await;
+
+    let mut readers = Vec::new();
+    for (class, slot, file_id) in [
+        ("scrub-read", 0, 1_i64),
+        ("scrub-read", 1, 2),
+        ("idle-read", 0, 1),
+        ("idle-read", 1, 2),
+    ] {
+        let resource = format!("{class}:node-a:{slot}");
+        sql(
+            &store,
+            &format!("INSERT INTO job_leases(resource,owner_node_id,fence,revision,expires_at_ms,updated_at_ms) VALUES('{resource}','node-a',1,1,60000,1000)"),
+        )
+        .await;
+        let lease = crate::cluster::coordination::Lease {
+            resource,
+            owner_node_id: "node-a".into(),
+            fence: 1,
+            revision: 1,
+            expires_at_unix_ms: 60_000,
+        };
+        let (source_size, source_mtime) = (100, 1);
+        readers.push(if class == "scrub-read" {
+            BackgroundSourceOwner::ReadAttestation {
+                lease,
+                file_id,
+                source_size,
+                source_mtime,
+            }
+        } else {
+            BackgroundSourceOwner::IdleReader {
+                lease,
+                file_id,
+                source_size,
+                source_mtime,
+            }
+        });
+    }
+    // The idle class first: it does not go beside viewer preparation.
+    for reader in [&readers[2], &readers[3]] {
+        let receipt = register_background_custody(&store, reader.clone(), 1_001)
+            .await
+            .expect("idle admission")
+            .expect("queued maintenance refuses nothing");
+        assert!(
+            super::super::background_jobs_resources::release_background_custody(
+                &store, receipt, 1_002
+            )
+            .await
+            .expect("idle release")
+        );
+    }
+    for reader in [&readers[0], &readers[1]] {
+        assert!(register_background_custody(&store, reader.clone(), 1_003)
+            .await
+            .expect("pictures admission")
+            .is_some());
+    }
+
+    let awaited = enqueue_file(&store, 2, 3, true, 1_004).await;
+    sql(
+        &store,
+        &format!("UPDATE background_job_waiters SET consumer_kind='playback_fragment',state='pending',deadline_ms=5000 WHERE job_id='{awaited}'"),
+    )
+    .await;
+    assert!(
+        !background_may_continue(&store, readers[0].clone(), 1_005)
+            .await
+            .expect("pictures authority"),
+        "a viewer waits for this root"
+    );
+    assert!(
+        background_may_continue(&store, readers[1].clone(), 1_005)
+            .await
+            .expect("pictures authority"),
+        "nobody waits for the other root"
+    );
+    assert!(
+        background_may_continue(&store, readers[0].clone(), 5_001)
+            .await
+            .expect("pictures authority"),
+        "the viewer's deadline passed"
+    );
+
+    // The same for an analysis, on the other root.
+    sql(
+        &store,
+        "INSERT INTO analysis_requests(request_id,file_id,source_size,source_mtime,component,video_identity,pipeline_version,requested_generation,force_rebuild,target_node_id,state,fence,not_before_ms,created_at_ms,updated_at_ms)
+         VALUES('awaited-analysis',4,100,1,'fragment_index','video:4:identity','contract:1','generation',0,'node-a','queued',0,0,5001,5001)",
+    )
+    .await;
+    sql(
+        &store,
+        "INSERT INTO background_job_waiters(request_scope,request_id,request_digest,job_id,consumer_kind,consumer_ref,priority,state,receipt_expires_ms,created_at_ms,updated_at_ms,deadline_ms)
+         VALUES('playback-analysis','viewer','digest','awaited-analysis','playback_fragment','awaited-analysis',3,'pending',90000,5001,5001,9000)",
+    )
+    .await;
+    assert!(!background_may_continue(&store, readers[1].clone(), 5_002)
+        .await
+        .expect("pictures authority"));
+    assert!(background_may_continue(&store, readers[0].clone(), 5_002)
+        .await
+        .expect("pictures authority"));
+}
+
+/// The pictures of an opened film are read while its stream is well ahead, and
+/// not while it is not. Everything else keeps waiting for a proven pause.
+#[tokio::test]
+async fn pictures_are_read_beside_a_stream_that_is_well_ahead() {
+    use super::super::background_jobs_resources::{
+        background_may_continue, register_background_custody, release_background_custody,
+        BackgroundSourceOwner,
+    };
+
+    let store = roots_store(&["/media/a"], &[(1, "/media/a/film.mkv")]).await;
+    let reader = |class: &str| {
+        let resource = format!("{class}:node-a:0");
+        let lease = crate::cluster::coordination::Lease {
+            resource: resource.clone(),
+            owner_node_id: "node-a".into(),
+            fence: 1,
+            revision: 1,
+            expires_at_unix_ms: 60_000,
+        };
+        let owner = BackgroundSourceOwner::ReadAttestation {
+            lease,
+            file_id: 1,
+            source_size: 100,
+            source_mtime: 1,
+        };
+        (resource, owner)
+    };
+    let (pictures_lease, pictures) = reader("scrub-read");
+    let (other_lease, other) = reader("subtitle-read-attest");
+    for resource in [pictures_lease, other_lease] {
+        sql(
+            &store,
+            &format!("INSERT INTO job_leases(resource,owner_node_id,fence,revision,expires_at_ms,updated_at_ms) VALUES('{resource}','node-a',1,1,60000,1000)"),
+        )
+        .await;
+    }
+    sql(
+        &store,
+        "INSERT INTO source_leases(lease_id,owner_kind,work_id,fence,node_id,owner_json,resource_keys_json,phase,projection_json,started_at_ms,renewed_at_ms,expires_at_ms)
+         VALUES('stream','playback','stream',1,'node-a','{}',(SELECT json_group_array(resource_key) FROM source_lease_file_resources WHERE file_id=1),'startup','{}',1000,1000,40000)",
+    )
+    .await;
+    let stream = |phase: &str, lead: &str, observed: i64| {
+        format!("UPDATE source_leases SET phase='{phase}',projection_json='{{\"source_quiescent\":false,\"contiguous_lead_ms\":{lead},\"low_ms\":48000,\"high_ms\":80000,\"observed_at_ms\":{observed}}}' WHERE lease_id='stream'")
+    };
+    for (phase, lead, observed, now, may) in [
+        ("startup", "null", 1_000, 1_001, false),
+        ("refill", "null", 1_000, 1_001, false),
+        ("refill", "48000", 1_000, 1_001, false),
+        ("refill", "48001", 1_000, 1_001, true),
+        ("refill", "90000", 1_000, 15_999, true),
+        // Nobody looked for a while, so the buffer may be gone.
+        ("refill", "90000", 1_000, 16_000, false),
+        ("cleanup_pending", "90000", 1_000, 1_001, false),
+        // The stream's server went away without saying that it stopped.
+        ("refill", "90000", 39_999, 40_001, false),
+    ] {
+        let case = format!("{phase}, {lead} ahead, seen {observed}, now {now}");
+        sql(&store, &stream(phase, lead, observed)).await;
+        let registered = register_background_custody(&store, pictures.clone(), now)
+            .await
+            .expect("pictures admission");
+        assert_eq!(registered.is_some(), may, "{case}");
+        assert!(
+            register_background_custody(&store, other.clone(), now)
+                .await
+                .expect("admission")
+                .is_none(),
+            "{case}: no other read"
+        );
+        let Some(registered) = registered else {
+            continue;
+        };
+        // A run that began beside it ends when the buffer runs low.
+        assert!(background_may_continue(&store, pictures.clone(), now)
+            .await
+            .expect("pictures authority"));
+        sql(&store, &stream(phase, "47999", now)).await;
+        assert!(!background_may_continue(&store, pictures.clone(), now)
+            .await
+            .expect("pictures authority"));
+        assert!(release_background_custody(&store, registered, now)
+            .await
+            .expect("release"));
+    }
+}

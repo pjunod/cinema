@@ -398,6 +398,11 @@ commit. A mismatch is refused before the startup-budget checker or replacement
 runs; use the exact revision printed by the target rather than guessing which
 commit a moving tag contains.
 
+On Linux, a server that has started once on a build with the 2026-12-25 custody
+change (a new device number is still the same installation) does not start on an
+older one: roll back only to a commit that contains it. Why:
+[custody record](../docs/performance/ADAPTIVE-RESOURCE-CUSTODY.md#backup-copies-and-moves).
+
 If the registry is unavailable, the tracked `build:` block remains the local
 fallback. Build the checked-out revision with `make docker-up`; it preserves
 the build stamp and does not require the registry to answer. The noirr fleet's
@@ -455,6 +460,14 @@ Exported in the environment (it does not read `deploy/.env`),
 publishes versioned `sha-<12hex>` and `main` images to (see "Pull a prebuilt
 fleet image" above). `build-` tags are separate: a host's own build of a
 commit, not a published image.
+
+### Contained producers (opt-in)
+
+[`container-native-root/`](container-native-root/README.md) lets a
+containerized plurxd run each finite producer in its own cgroup. No default
+install uses it, and it is unproven on real hardware. Read
+[its guide](../docs/performance/ADAPTIVE-PLAYBACK-CONTAINER-ROOT.md) first: it
+loosens two container boundaries and restricts later downgrades.
 
 ### Project name
 
@@ -887,6 +900,11 @@ replace the binary and `sudo systemctl restart plurxd`.
   a path hidden by `ProtectHome=true` visible.
 - **ffmpeg:** uncomment the `PLURX_FFMPEG` line to use a jellyfin-ffmpeg build
   for the best hardware/tone-mapping support.
+- **Database scratch space:** the server puts SQLite's temporary files in the
+  data directory on every platform, because the unit leaves `/tmp` and
+  `/var/tmp` read-only and an upgrade can need room in proportion to the
+  database. To put them on another disk, set `SQLITE_TMPDIR` to a directory the
+  service can write; `TMPDIR` does not move them.
 
 The unit's `ProtectSystem=strict` and `ReadWritePaths=/var/lib/plurx` keep media
 read-only by default. To opt one non-home library into permanent conversion,

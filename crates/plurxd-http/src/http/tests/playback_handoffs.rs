@@ -330,6 +330,15 @@ async fn handoff_token_is_accepted_only_on_its_own_files_playback_routes() {
     assert_ne!(status, StatusCode::UNAUTHORIZED, "subs: {body}");
     assert_ne!(status, StatusCode::FORBIDDEN, "subs: {body}");
 
+    // Its own file's scrub preview tiles, for the player's seek bar.
+    let tiles = format!("/api/v1/files/{}/scrub-previews", seed.file);
+    let (status, body) = call(&app, get(&tiles, Some(&token))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let generation = body["generation"].as_str().expect("a generation");
+    let sheet = format!("{tiles}/{generation}/0");
+    let (status, body) = call(&app, get(&sheet, Some(&token))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "none were made: {body}");
+
     // Another file's routes refuse it, and say why.
     for (request, label) in [
         (
@@ -350,6 +359,20 @@ async fn handoff_token_is_accepted_only_on_its_own_files_playback_routes() {
         (
             get(&format!("/api/v1/files/{other}/direct"), Some(&token)),
             "direct",
+        ),
+        (
+            get(
+                &format!("/api/v1/files/{other}/scrub-previews"),
+                Some(&token),
+            ),
+            "scrub previews",
+        ),
+        (
+            get(
+                &format!("/api/v1/files/{other}/scrub-previews/00112233aabbccdd/0"),
+                Some(&token),
+            ),
+            "scrub preview sheet",
         ),
         (
             get(&format!("/api/v1/files/{other}/subs/0.vtt"), Some(&token)),

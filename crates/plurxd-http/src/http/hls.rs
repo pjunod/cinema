@@ -47,7 +47,7 @@ use crate::transcode::{ClusterReplacementGuard, PlaylistError};
 /// How much of an `init.mp4` this module will ever read into memory.
 ///
 /// Both readers of an initialization segment — the playlist-time `hvcC` sniff
-/// and the Apple High-tier rewrite in `segment` — are bounded by it, and both
+/// and the Dolby Vision record check in `segment` — are bounded by it, and both
 /// hold their delivery tracker to the same figure, so a larger init reports a
 /// skipped inspection rather than a truncated response.
 const INIT_INSPECTION_LIMIT_BYTES: u64 = 1024 * 1024;

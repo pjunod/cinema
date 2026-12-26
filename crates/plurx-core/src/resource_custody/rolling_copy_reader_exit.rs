@@ -109,7 +109,21 @@ pub(super) fn close_previous(
                 proof,
             },
         };
-        transaction::execute(storage, &operation, options.owner.owner_id)?;
+        match transaction::execute(storage, &operation, options.owner.owner_id) {
+            Ok(_) => {}
+            // As in planning_exit: a refusal that certainly did not commit
+            // leaves this job as it was. Only an unknown COMMIT outcome is a
+            // journal fault that aborts startup.
+            Err(error) if error.certainty != CommitCertainty::Unknown => {
+                tracing::warn!(
+                    target: "plurxd::resource_runtime",
+                    %obligation,
+                    %error,
+                    "interrupted rolling copy keeps its readers; their closure was refused"
+                );
+            }
+            Err(error) => return Err(error),
+        }
         snapshot = transaction::snapshot(&storage.connection, &storage.witness)?;
     }
     Ok(snapshot)

@@ -19,6 +19,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import tv.plurx.app.data.Caps
 import tv.plurx.app.data.CreateSessionReq
@@ -29,6 +30,7 @@ import tv.plurx.app.data.LibraryChannelResolved
 import tv.plurx.app.data.LibraryChannelSessionRequest
 import tv.plurx.app.data.Net
 import tv.plurx.app.data.PlurxApi
+import tv.plurx.app.data.Session
 import tv.plurx.app.player.ClientSelection
 import tv.plurx.app.player.CodecPolicy
 import tv.plurx.app.player.DynamicCapabilities
@@ -82,6 +84,8 @@ class LibraryChannelPlayer private constructor(context: Context) {
     private var mediaDurationMs = 0L
 
     init {
+        // The tuned session's lease and control calls name one origin.
+        scope.launch { Session.holdOriginWhile(mutableState.map { it.watching != null }) }
         player.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 playbackControl.playerChanged()

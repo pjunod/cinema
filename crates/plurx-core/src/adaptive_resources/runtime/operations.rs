@@ -263,6 +263,12 @@ pub(crate) enum PreReservationRefusal {
     Draining,
     #[error("original continuous create cutoff elapsed before R admission")]
     ContinuousCutoff,
+    #[cfg(target_os = "linux")]
+    #[error("direct read domain is closing")]
+    DirectReadDomainClosing,
+    #[cfg(target_os = "linux")]
+    #[error("the capacity sample expired before the reservation")]
+    CapacityEvidenceExpired,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1617,6 +1623,7 @@ impl NodeResourceRuntime {
                                 limits: plan.limits,
                                 deadline,
                                 continuous: role.continuous_entry_deadline.as_ref(),
+                                pid_namespace: self.owner.platform_domain.namespace.as_deref(),
                             }),
                             None => None,
                         };
@@ -1647,6 +1654,7 @@ impl NodeResourceRuntime {
                                 limits: plan.limits,
                                 deadline,
                                 continuous: role.continuous_entry_deadline.as_ref(),
+                                pid_namespace: self.owner.platform_domain.namespace.as_deref(),
                             }),
                             None => None,
                         };

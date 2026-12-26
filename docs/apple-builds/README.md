@@ -121,6 +121,7 @@ Previous: [Live TV playback method](245-live-tv-playback-method.md).
 | [Server label names the machine](1204-server-hostname-label.md) | What does Settings call the server you are signed in to? | built |
 | [Remote diagnostics Apple wire](remote-diagnostics-wire.md) | What is added to the Apple report format contract? | built |
 | [Remote diagnostics Apple capture](remote-diagnostics-capture.md) | What changes in native private report capture, share, send and TV approval? | open |
+| [Diagnostic reports name a refused start](1037-native-request-codes.md) | What does a report say about a refused movie, shared or Live TV start? | built |
 | [remote-diagnostics-qualification.md](remote-diagnostics-qualification.md) | Qualifies offline phone ZIP export, native TV local downloads and same-incident relaunch recovery. | built |
 
 Apple growing playlist attachment: [preparation and failover correction](914-growing-playlist-attachment.md) — **built; physical acceptance open**.

@@ -118,6 +118,9 @@ internal class ControllerStallGuard(
         }
     }
 
+    /** No request has begun since this one, though a viewer action may have revoked it. */
+    fun isNewestRequest(version: Long): Boolean = pendingRequest == version
+
     fun defersPredecessorRecovery(recipeReplacementPending: Boolean): Boolean =
         recipeReplacementPending || pendingRequest == requestVersion
 

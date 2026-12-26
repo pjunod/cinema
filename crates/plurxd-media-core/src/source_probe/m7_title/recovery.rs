@@ -195,7 +195,8 @@ impl NativeCompletion {
         {
             return Ok(());
         }
-        let probe = M7SourceProbe::from_probe_json(&context.demand.probe_json).map_err(string)?;
+        let probe = M7SourceProbe::from_probe_json(&context.demand.probe_json)
+            .map_err(super::source_probe_error)?;
         if let Some(stored) = context
             .store
             .dv_m7_receipt(&self.binding, &probe)
@@ -493,6 +494,32 @@ mod tests {
             scanner_digest: &binding.scanner_digest,
             renderer_digest: &binding.renderer_digest,
             encoder_digest: Some(encoder),
+        }
+    }
+
+    /// A receipt that does not decode raises the same `Size` and `Json`
+    /// variants a refused source probe does, and must still be retried.
+    #[tokio::test]
+    async fn an_undecodable_pending_receipt_defers_and_is_never_unsupported() {
+        let root = crate::test_tempdir().unwrap();
+        let (experiment, measurement) = fixture(root.path());
+        let encoder = hex::encode(measurement.custody.windows[0].encoder_sha256);
+        let binding = measurement.custody.clone();
+        let mut sealed = seal(experiment, measurement).await.unwrap();
+        for (encoded, reason) in [
+            ("{".to_owned(), "M7 receipt JSON"),
+            (
+                " ".repeat(plurx_core::transcode::dv_m7_receipt::MAX_RECEIPT_BYTES + 1),
+                "exceeds its size limit",
+            ),
+        ] {
+            sealed.pending_receipt = Some(encoded);
+            let error = sealed.pending(&live(&binding, &encoder)).unwrap_err();
+            assert!(error.contains(reason), "{error}");
+            assert!(matches!(
+                EvaluationError::from(error),
+                EvaluationError::Deferred(_)
+            ));
         }
     }
 

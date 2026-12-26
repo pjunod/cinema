@@ -173,15 +173,12 @@ are rejected before traversal. Windows uses the repository's private-path ACL he
 at creation; Windows compilation and physical ACL acceptance are not claimed
 by this milestone.
 
-Generated certificates retain the exact leaf and key through restart and
-off/on. They last 365 days and never renew silently. If expiry or SAN changes
-require replacement, stop the service, edit stored SANs and any controlling
-environment value, increment the local revision, securely back up and remove
-`https/identity.pem`, then restart. Removing only the identity recreates the
-old SAN coverage. Verify the replacement public fingerprint and explicitly
-re-trust its certificate. Never install or distribute the combined private
-bundle as a public trust certificate; the admin download exports only
-the loaded public chain. Supplied renewals are loaded on restart.
+Generated certificates last 365 days, survive restart and off/on unchanged and
+never renew silently. The names they carry and how to replace one:
+[CLIENT-INGRESS-ORIGINS.md](cluster/CLIENT-INGRESS-ORIGINS.md#the-generated-certificate).
+Never distribute the combined private bundle as a public trust certificate;
+the admin download exports only the loaded public chain. Supplied renewals are
+loaded on restart.
 
 To recover from enabled TLS with broken material, stop the service, set
 `PLURX_HTTPS_ENABLED=false`, and restart using existing HTTP. Repair intent
@@ -918,11 +915,11 @@ endpoints' own gating; a non-admin never sees the tab or its data. The roster is
 read when you open the tab, not on every Settings visit.
 
 The page runs top to bottom: header, **status strip**, an **alert slot** (empty
-when nothing needs action), **Nodes**, **Cluster features**, **Cluster
-settings** beside **Replicated database**, **Maintenance** beside **Backup**,
-and the **Cluster log**. Nothing on it is tabbed or remembered in the browser
-(rows and chips expand in place), and it grows with the roster rather than
-scrolling inside a box.
+when nothing needs action), **Nodes**, **Cluster settings**, **Replicated
+database**, **Cluster features**, **Maintenance**, **Backup** and the **Cluster
+log**, each the full width of the page. Nothing on it is tabbed or remembered in
+the browser. Press a row's name to open it; one with a restart blocker, warning
+or storage fault opens by itself, and closing it holds until that changes.
 
 The header reads `<n> nodes · sampled <age>`; the age is the oldest direct
 sample and moves in place without a fetch. **Refresh** re-reads the roster and
@@ -1031,19 +1028,23 @@ fences, are answered by the server when you act, as a refused-operation alert.
 One list, one **Save**, one request carrying all five switches: Remote media
 placement, Session takeover (under it), Local catalogue reads, Enforce clock
 guard and Shared subtitle tracks. **Transport recovery** is listed as `always
-on`. Each row's chip, such as `3 of 4 checks`, expands to the full description
-and each requirement's status, detail and the server's evidence verbatim. It
-counts only requirements the server reports a status for, and reads `checking…`
-or `checks unavailable` otherwise.
+on`. Pressing a row's name opens the full description and each requirement's
+status, detail and the server's evidence verbatim; only the checkbox changes the
+setting. The row's reading, such as `3 of 4 checks`, counts only requirements the
+server reports a status for, and says `checking…` or `checks unavailable`
+otherwise. **Save** appears once something changed.
 
-Readiness is advisory: a chip never disables a switch or Save, and a Save is
+Readiness is advisory: a check never disables a switch or Save, and a Save is
 never refused for runtime state. Unsaved changes survive repaints and **Refresh**.
 
 #### Replicated database
 
-The store, apart from the machines carrying it: a health pill and a ledger of backend, leader and term, quorum commit against this node's applied
-index, behind-by, last converged, WAL, snapshots, database size, read capacity,
-protocol range and reading age (updated in place).
+The store, apart from the machines carrying it: its health, then leader and
+term, behind-by, last converged, database size, voters and reading age (updated
+in place). **Raft and storage details** holds backend, quorum commit, this node's
+applied index, WAL, snapshots, read capacity and protocol range. It opens by
+itself on a WAL or snapshot fault, not for log entries still being flushed.
+Snapshot errors since the process started are named on its line.
 
 #### Maintenance, Backup and the log
 
@@ -1054,14 +1055,17 @@ candidate node, otherwise the row names the host to open. **Leader election** (m
 force-election dialog: a bounded campaign request, never a quorum override. **Diagnostics** downloads a support bundle or roster snapshot.
 
 **Backup** holds the destination, daily time (UTC) and retention, with its own
-**Save**, a status pill and a readiness chip. The full-width **Cluster log**
-below has a level filter, auto-refresh and Refresh.
+**Save**, a one-line state and its checks. With no destination it is one line,
+`Not scheduled`, with **Set up**. The **Cluster log** has a text filter over the
+lines on screen, a severity choice, auto-refresh, Refresh, three heights, a
+drag handle and **Full window** (Escape closes it). A roster snapshot keeps
+filtered lines.
 
 #### Not clustered and disabled
 
 A machine that is not in a cluster gets a shorter page: a calm sentence, the
-settings, a **Replicated database** ledger that names the backend and says there
-are no peers, Backup and the log. There is no roster, restart verdict or
+settings, a **Replicated database** line that names the backend and says there
+is nothing to replicate, Backup and the log. There is no roster, restart verdict or
 maintenance, because eleven `unknown` rows would read as a failed read rather
 than as an install with no Raft in it. With clustering disabled the page says so
 and nothing more.
@@ -1237,7 +1241,7 @@ redacted all-voter status, cluster log, README, and checksum manifest;
 **Download roster snapshot** captures the current browser roster and loaded log.
 Both are evidence for repair work, not restore artifacts.
 
-The **Cluster log** under the roster holds membership, Hiqlite, and Raft events
+The **Cluster log** at the foot of the page holds membership, Hiqlite, and Raft events
 in its own 2,000-line process-local ring. Those events do not consume the
 general Settings → System log ring; cluster warnings and errors still reach
 stdout/journald so a startup failure remains visible without the web UI.
@@ -1735,6 +1739,9 @@ The reverse order is safe: a learner still on the old binary is refused by the
 same check the moment the voters move ahead of *it*, and the same fix applies —
 move the learner forward. Either way the fix is forward, so keep the voters at
 or ahead of every learner.
+
+The same order covers
+[tables added without a schema bump](cluster/CLIENT-INGRESS-ORIGINS.md#upgrade-order).
 
 ### Measuring page-route latency
 
@@ -2775,7 +2782,9 @@ jq '{follower_loss,leader_loss,three_voter_plus_learner,hls_backend_loss,accepte
 ```
 
 The retained semantic artifact records every attempt, error, and latency from a
-fixed-cadence 64-write workload that continues through node loss. It proves
+fixed-cadence 64-write workload that continues through node loss. If leader
+loss leaves its first write's outcome unknown, that write is repeated once and
+counted in `unknown_outcome_replays`. It proves
 leader recovery inside the accepted 10-second election transition budget,
 lagged learner rotation, a response longer than the connect budget draining
 inside the 75-second ceiling, HLS takeover from a stopped backend with one
@@ -2787,20 +2796,14 @@ deployed; do not infer a tighter absolute SLO from local stopwatch output.
 
 Ready-to-adapt HAProxy, keepalived, and Kubernetes Service/Ingress examples
 live in [`deploy/cluster-routing/`](../deploy/cluster-routing). All three use
-`/readyz`, not `/healthz`, for new traffic. Configure each voter's
-`cluster.artwork_url` as its node-specific public base even when
-`cluster.join_url` names the shared VIP or proxy; `GET /api/v1/cluster/ingress`
-returns the other currently reachable node bases to signed-in native clients as
-bounded media-only failover candidates.
+`/readyz`, not `/healthz`, for new traffic. Set each voter's
+`cluster.artwork_url` to its node-specific base for other nodes, even when
+`cluster.join_url` names the shared VIP or proxy.
 
-**Upgrade note.** Before this release `cluster.artwork_url` was read only by
-other nodes, fetching artwork from each other. It is now handed to every
-signed-in household client. If a voter's value names an address only the
-cluster can reach — a container name, a private interface, a management VLAN —
-change it to that node's real public base before enabling the media pool, or
-clients will spend a failover attempt on an address they cannot resolve. It is
-never given to an unauthenticated caller: `/api/v1/server`, which clients probe
-without a credential to identify an unknown server, does not carry it.
+`GET /api/v1/cluster/ingress` gives signed-in apps the voters they can use when
+one node is down. Set `cluster.client_url` when apps reach a node by another
+name or port than the cluster does:
+[CLIENT-INGRESS-ORIGINS.md](cluster/CLIENT-INGRESS-ORIGINS.md).
 
 Cluster features: [CLUSTER-FEATURE-VISIBILITY.md](cluster/CLUSTER-FEATURE-VISIBILITY.md).
 
@@ -3440,6 +3443,7 @@ membership addresses and token-file paths are intentionally file-only:
 | — | `cluster.advertise_host` | empty | Host or IP placed in committed peer records and the explicit membership-listener opt-in. Leave empty for an ordinary one-voter install; set it on every joining node. A sole voter whose committed address differs from this value performs one crash-recoverable local metadata readdress on restart, then its authenticated heartbeat reconciles the preserved roster row. Once any peer or remote membership exists, changing the advertised host or either listener port is refused until an online membership-reconfiguration path exists |
 | — | `cluster.join_url` | `http://<advertise_host>:<server port>` | Public plurxd base URL a fresh node uses to redeem/finalize its one-time token. Set the HTTPS proxy URL when applicable |
 | — | `cluster.artwork_url` | `http://<advertise_host>:<server port>` | Node-specific public plurxd base peers use to recover local artwork. Set an explicit per-node URL when `join_url` names a shared proxy or load balancer |
+| — | `cluster.client_url` | derived from `advertise_host` | Origin apps use for this node: [CLIENT-INGRESS-ORIGINS](cluster/CLIENT-INGRESS-ORIGINS.md) |
 | — | `cluster.join_token_file` | empty | Owner-only file containing one token on a fresh joining node. Empty bootstraps or reopens; a successful join deletes it |
 | `PLURX_CONFIG` | — | — | Explicit config-file path (must exist if set) |
 | `PLURX_COPY_MEMORY_BUDGET` | — | ⅛ of node memory | Bytes this node's verified copies may hold in plurxd's heap at once (not FFmpeg children; per node). Admission, growth and refusal: [COPY-MEMORY-BUDGET](server/COPY-MEMORY-BUDGET.md) |
@@ -3533,11 +3537,10 @@ host-network companion. The companion fetches the public server identity at
 `http://127.0.0.1:32400`, then publishes that same `_plurx._tcp` service on the
 physical LAN. In cluster mode each Bonjour record has the shared logical `id`
 and name plus its local `node_id`, node-derived hostname, and distinct service
-label. GDM likewise publishes the node id as Plex `Resource-Identifier`, keeps
-the logical id in `Logical-Identifier`, and returns that node id from the Plex
-`/identity` facade. Native `/api/v1/server` continues to expose the logical
-`instance_id` for grouping all voters. A never-joined install keeps the legacy
-single-record bytes. Do not expose UDP 5353 to the internet.
+label. By default GDM and the Plex facade present one server per cluster. For
+the switch that shows each node, what each client sees, and what follows a
+rename, read [CLUSTER-IDENTITY-OPERATIONS.md](cluster/CLUSTER-IDENTITY-OPERATIONS.md).
+Do not expose UDP 5353 to the internet.
 
 The Compose companion shares the host's UTS namespace only to read its
 hostname. On a never-joined install, if the durable server name is the generic
@@ -5096,20 +5099,20 @@ reports an unconfirmed connection. A saved key is not a live provider-authorizat
 check. The page continues checking host setup after it becomes ready so a later
 disconnect appears; stale or failed checks become unconfirmed.
 
-Cluster members share one Cinema identity, library grants and gateway address
-list. Host Tailscale state, listener certificates, the saved account API key and
-provider-invitation cleanup records currently belong to each node. Create external
-invitations through the node where the account key was saved; configuring it on
-one member does not install that key on the other members.
+Cluster members share one Cinema identity, library grants, addresses and
+Tailscale account link. The key stays on the server it was saved on; every
+member shows the same status and can invite other Tailscale accounts, except
+while it is unreachable. If it leaves the cluster, Cinema clears the link
+in about ten minutes; save a key again. Settings lists share records Cinema
+cannot finish. Tailscale state and certificates stay per server.
 
 Linux Compose needs no host component: the container joins Tailscale as its
 own device while sharing is on ([own node](features/SHARING-OWN-NODE.md)).
 Save an API key under Private network and that device signs in by itself and
-has key expiry turned off. In a cluster the key stays on the node it was saved
-on, and that node signs the other nodes' own devices in and turns their expiry
-off over the signed internal route. Only when no node in the cluster holds a
-usable key does a node show the sign-in link (sign in as the key's Tailscale
-user); its device key then keeps Tailscale's expiry, shown in Settings.
+has key expiry turned off; in a cluster the server that keeps the key does this
+for every member. Only with no usable key does a server show the sign-in link
+(sign in as the key's Tailscale user); its device key then keeps Tailscale's
+expiry, shown in Settings.
 `scripts/uninstall-sharing-host` removes an earlier release's host helper.
 **Advanced addresses** supports custom or older setups.
 
@@ -5595,7 +5598,7 @@ curl -s $HOST/metrics | grep plurx_live_tv
 | Metric | Read it as |
 |---|---|
 | `plurx_live_tv_enabled` | the replicated runtime setting, not "is it working" |
-| `plurx_live_tv_device_ready` | whether this node last proved the device |
+| `plurx_live_tv_device_ready` | whether this node proved the device within the last 30 s (freshness of its lineup snapshot, not health: any node may be a channel worker) |
 | `plurx_live_tv_lineup_channels{support="ready"\|"drm_unsupported"}` | how much of the lineup is playable at all |
 | `plurx_live_tv_sessions{state="starting"\|"active"}` | process-local: read it on each node |
 | `plurx_live_tv_starts_total{outcome="created"\|"recovered"\|"failed"}` | a climbing `failed` with a flat `created` is the shape of a device problem |
@@ -6092,21 +6095,14 @@ row in place as history, so without that rule the repaired file would still be
 offered tomorrow and every later press would re-force a library that is already
 indexed. "Nothing left to reopen" is the healthy answer, not an error.
 
+**Failures that cannot run again are left out**; see
+[which ones, and what stops a call](features/JOB-SERVICE.md#failures-that-cannot-run-again).
+
 The generic bulk action excludes **forced generations** on purpose:
 a forced request is somebody's deliberate one-off, not a queue fault to repair.
 The revisioned selected-video repair described below has a separate candidate
 model and can report standalone cluster jobs without folding them into this
 generic request-history action.
-
-The response says what stopped it. `skipped_unavailable` counts rows whose
-successor could not be created: the file changed underneath the request, so its
-identity is no longer reachable and discovery owns it now, or another actor
-inserted a successor between this call's read and its write.
-`stopped_at_headroom` means the active-request table was close enough to its
-4,096-row ceiling that continuing would have started refusing *every other*
-producer — discovery, playback's foreground enqueue, your own single-row Retry —
-so the call stopped early; run it again once the queue has drained.
-`scan_truncated` means more is reopenable than one call reads, so run it again.
 
 A reopen into a paused queue is refused (`409`) rather than silently piling up
 work nothing will claim.

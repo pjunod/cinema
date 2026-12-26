@@ -19,6 +19,7 @@ use plurx_core::metadata::genres::GenreBackfillReport;
 use plurx_core::store::{keys, Store};
 use serde::{Deserialize, Serialize};
 
+use super::activity_shared::SharedPlayback;
 use super::auth::LoginResponse;
 use super::error::ApiError;
 use super::extract::{AdminUser, AuthUser};
@@ -49,6 +50,14 @@ pub struct ServerInfo {
     pub node_id: String,
     /// True when discovery publishes one record per configured cluster node.
     pub cluster_advertisement: bool,
+    /// The `cluster.present_nodes` switch: whether Plex-family clients are
+    /// shown each cluster node rather than the one server they form. It has
+    /// no effect on a server outside a cluster.
+    pub present_nodes: bool,
+    /// The one address people use for the web app (`cluster.public_url`).
+    /// Absent when none is set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub public_url: Option<String>,
     /// Explicit cluster configuration or a persisted network member.
     pub cluster_enabled: bool,
     pub uptime_seconds: u64,
@@ -90,11 +99,17 @@ pub async fn server_info(State(state): State<AppState>) -> Result<Json<ServerInf
     let name = configured_server_name(&state).await?;
     let setup_required = state.store.count_users().await? == 0;
     let android_app = super::web::android_apk_path(&state.system.data_dir).is_some();
-    let display_mode_match = state
+    let settings = state
         .applied
-        .setting(keys::PLAYBACK_DISPLAY_MODE_MATCH)
-        .await?
-        .is_some_and(|value| value.trim() == "1");
+        .setting_values(&[
+            keys::PLAYBACK_DISPLAY_MODE_MATCH,
+            keys::CLUSTER_PRESENT_NODES,
+            keys::CLUSTER_PUBLIC_URL,
+        ])
+        .await?;
+    let setting = |key: &str| settings.get(key).map(String::as_str);
+    let display_mode_match =
+        setting(keys::PLAYBACK_DISPLAY_MODE_MATCH).is_some_and(|value| value.trim() == "1");
     Ok(Json(ServerInfo {
         capability_features: plurx_core::playback::CAPABILITY_FEATURES,
         decoder_compaction_contract: plurx_core::playback::DECODER_COMPACTION_CONTRACT,
@@ -106,6 +121,11 @@ pub async fn server_info(State(state): State<AppState>) -> Result<Json<ServerInf
         instance_id,
         node_id: state.node_id.clone(),
         cluster_advertisement: state.cluster_advertisement,
+        present_nodes: plurx_core::store::stored_switch(
+            setting(keys::CLUSTER_PRESENT_NODES),
+            false,
+        ),
+        public_url: super::public_url::stored(setting(keys::CLUSTER_PUBLIC_URL)),
         cluster_enabled: state
             .cluster
             .deployment_enabled(state.cluster_advertisement),
@@ -139,6 +159,10 @@ pub struct ServerNodeDto {
     /// otherwise the hostname — the LAN picker's rule — and the configured
     /// name only when neither exists. Clients show this as is.
     pub display_name: String,
+    /// Whether this node is a member of a cluster, by the rule that decides
+    /// whether Plex-family clients may be shown it. The web app names the node
+    /// in its header only then.
+    pub cluster_member: bool,
 }
 
 /// GET /api/v1/server/node — any signed-in user.
@@ -156,6 +180,14 @@ pub async fn server_node(
     Ok(Json(ServerNodeDto {
         display_name: plurx_core::config::server_display_name(&name, hostname.as_deref()),
         hostname,
+        cluster_member: crate::discovery::member_node_id(
+            state
+                .cluster
+                .deployment_enabled(state.cluster_advertisement),
+            state.cluster.role().standing,
+            &state.node_id,
+        )
+        .is_some(),
     }))
 }
 
@@ -344,6 +376,8 @@ pub struct ResourceOwnershipDto {
     pub state: &'static str,
     pub scope: &'static str,
     pub unreconciled_custody: Option<bool>,
+    /// Rows of ended work, which `unreconciled_custody` leaves out.
+    pub ended_custody: Option<plurx_core::adaptive_resources::runtime::EndedCustodyDiagnostics>,
     pub accounting: Option<plurx_core::adaptive_resources::LedgerSnapshot>,
     pub history: Option<plurx_core::resource_history::HistoryDiagnostics>,
     pub planning: Option<plurx_core::adaptive_resources::runtime::PlanningOwnershipDiagnostics>,
@@ -360,6 +394,7 @@ impl ResourceOwnershipDto {
                 state: "not_installed",
                 scope,
                 unreconciled_custody: None,
+                ended_custody: None,
                 accounting: None,
                 history: None,
                 planning: None,
@@ -368,6 +403,7 @@ impl ResourceOwnershipDto {
             };
         };
         let unreconciled_custody = Some(runtime.has_unreconciled_custody());
+        let ended_custody = Some(runtime.ended_custody());
         #[cfg(target_os = "linux")]
         let local_direct_service = state.transcode.local_direct_service(Instant::now());
         #[cfg(not(target_os = "linux"))]
@@ -377,6 +413,7 @@ impl ResourceOwnershipDto {
                 state: "available",
                 scope,
                 unreconciled_custody,
+                ended_custody,
                 accounting: Some(accounting),
                 history: runtime.history_diagnostics(),
                 planning: runtime.planning_ownership_diagnostics(),
@@ -387,6 +424,7 @@ impl ResourceOwnershipDto {
                 state: "accounting_unavailable",
                 scope,
                 unreconciled_custody,
+                ended_custody,
                 accounting: None,
                 history: runtime.history_diagnostics(),
                 planning: runtime.planning_ownership_diagnostics(),
@@ -446,6 +484,9 @@ pub struct SystemDto {
     /// different bug from one refused at 2 of 2.
     pub hw_slots_in_use: usize,
     pub hw_slots_max: usize,
+    /// Sessions speech inference holds beside those in use; any other request
+    /// for one takes it back.
+    pub hw_slots_speech: usize,
     /// Blocked-GET admission: what is parked, the ceiling it is against, and
     /// why requests were turned away. Reported for the same reason the
     /// hardware slots are reported as a pair, and then some — see
@@ -636,6 +677,7 @@ pub async fn system_info(
         replication,
         hw_slots_in_use: hw_in_use,
         hw_slots_max: hw_max,
+        hw_slots_speech: state.transcode.admissions().yielding_in_use(),
         blocked_gets: {
             let pool = state.transcode.blocked_get_metrics_handle().snapshot();
             BlockedGetsDto {
@@ -672,6 +714,8 @@ pub async fn system_info(
         info: {
             let mut info = (*state.system).clone();
             info.tone_map.census = Some(tone_map_census_view(&state).await);
+            // Proved after boot when the startup probe failed.
+            info.hdr10_passthrough_vaapi = state.transcode.hdr10_passthrough_vaapi();
             info
         },
     }))
@@ -735,11 +779,11 @@ pub async fn optimize_transcoder(
         ));
     }
     crate::transcoder_optimization::start(
-        state.store,
-        state.node_id,
-        state.runtime_cache_dir,
-        state.system,
-        state.transcode,
+        state.store.clone(),
+        state.node_id.clone(),
+        state.runtime_cache_dir.clone(),
+        state.system.clone(),
+        state.transcode.clone(),
     )
     .await
     .map_err(ApiError::Conflict)?;
@@ -2720,6 +2764,9 @@ pub struct SettingsDto {
     /// On by default; off answers the thumbnail route 404 and runs no
     /// ffmpeg. The Developer tab's readiness rows are advisory.
     pub chapter_thumbnails: bool,
+    /// Make scrub preview sets while this server is idle, for the picture
+    /// shown while a viewer drags the seek bar. On by default.
+    pub scrub_previews: bool,
     /// What the subtitle-source store occupies on this node and what its
     /// producer is doing: the footprint its last sweep measured, its cap, the
     /// ride-alongs running now and the verdicts since this process started.
@@ -2738,6 +2785,10 @@ pub struct SettingsDto {
     /// Off by default: the guard then only measures and reports. The
     /// Developer readiness rows are advisory and never block this switch.
     pub cluster_clock_guard_enforced: bool,
+    /// Show Plex-family clients each cluster node (`cluster.present_nodes`).
+    pub cluster_present_nodes: bool,
+    /// The one address for the web app (`cluster.public_url`); empty for none.
+    pub cluster_public_url: String,
     /// Developer switch: which complete-output preparation a VOD start may
     /// queue — `off` (the default), `copy`, or `copy_and_encoded`.
     pub vod_output_preparation: &'static str,
@@ -3251,6 +3302,10 @@ async fn settings_dto(
             setting(keys::CHAPTER_THUMBNAILS).as_deref(),
             true,
         ),
+        scrub_previews: plurx_core::store::stored_switch(
+            setting(keys::SCRUB_PREVIEWS).as_deref(),
+            true,
+        ),
         subtitle_store: subtitle_store_diagnostics(
             state,
             plurx_core::store::stored_switch(
@@ -3263,6 +3318,12 @@ async fn settings_dto(
         cluster_media_pool_ready,
         cluster_session_takeover_enabled,
         cluster_clock_guard_enforced,
+        cluster_present_nodes: plurx_core::store::stored_switch(
+            setting(keys::CLUSTER_PRESENT_NODES).as_deref(),
+            false,
+        ),
+        cluster_public_url: super::public_url::stored(setting(keys::CLUSTER_PUBLIC_URL).as_deref())
+            .unwrap_or_default(),
         vod_output_preparation,
         vod_rolling_retention: true,
         probe_retry_mins,
@@ -3558,6 +3619,7 @@ pub struct UpdateSettings {
     pub subtitle_cluster_sources: Option<bool>,
     pub subtitle_backfill: Option<bool>,
     pub chapter_thumbnails: Option<bool>,
+    pub scrub_previews: Option<bool>,
     /// Playback language defaults. ISO 639 codes ("eng"); mode is
     /// "auto" | "always" | "off".
     pub default_audio_lang: Option<String>,
@@ -3597,6 +3659,9 @@ pub struct UpdateSettings {
     /// Turn the cluster clock guard's refusals on or off cluster-wide. Never
     /// refused: readiness prerequisites are advisory only.
     pub cluster_clock_guard_enforced: Option<bool>,
+    pub cluster_present_nodes: Option<bool>,
+    /// An http(s) origin, or empty to clear it. Only its form is checked.
+    pub cluster_public_url: Option<String>,
     /// `off`, `copy` or `copy_and_encoded`. Never refused by readiness;
     /// turning it off cancels queued rows of the kinds it no longer admits.
     pub vod_output_preparation: Option<String>,
@@ -3736,6 +3801,7 @@ impl UpdateSettings {
             || self.subtitle_cluster_sources.is_some()
             || self.subtitle_backfill.is_some()
             || self.chapter_thumbnails.is_some()
+            || self.scrub_previews.is_some()
             || self.live_tv_deinterlace_output.is_some()
             || self.default_audio_lang.is_some()
             || self.default_sub_lang.is_some()
@@ -3753,6 +3819,8 @@ impl UpdateSettings {
             || self.cluster_media_pool_enabled.is_some()
             || self.cluster_session_takeover_enabled.is_some()
             || self.cluster_clock_guard_enforced.is_some()
+            || self.cluster_present_nodes.is_some()
+            || self.cluster_public_url.is_some()
             || self.vod_output_preparation.is_some()
             || self.probe_retry_mins.is_some()
             || self.artwork_retry_mins.is_some()
@@ -3825,6 +3893,11 @@ pub async fn update_settings(
             )));
         }
     }
+    let cluster_public_url = req
+        .cluster_public_url
+        .as_deref()
+        .map(super::public_url::parse)
+        .transpose()?;
     // `live_tv_owner_node_id` and `live_tv_fenced_owner` are legacy fields of
     // the single-owner model #537 replaced; both are accepted and ignored: the
     // owner is always this node's id and the attestation is never read.
@@ -4531,6 +4604,12 @@ pub async fn update_settings(
             .put_setting(keys::CHAPTER_THUMBNAILS, if on { "1" } else { "0" })
             .await?;
     }
+    if let Some(on) = req.scrub_previews {
+        state
+            .store
+            .put_setting(keys::SCRUB_PREVIEWS, if on { "1" } else { "0" })
+            .await?;
+    }
     if let Some(name) = server_name {
         state.store.put_setting(keys::SERVER_NAME, name).await?;
     }
@@ -4568,10 +4647,9 @@ pub async fn update_settings(
         state.watched.settings_changed();
     }
     if let Some(on) = req.monarr_watched_sync {
-        state
-            .store
-            .put_setting(keys::MONARR_WATCHED_SYNC, if on { "1" } else { "0" })
-            .await?;
+        // A change also rotates every binge holder ref (the setting epoch is
+        // in each one), in the same write.
+        plurxd_app::binge::put_watch_sync(state.store.as_ref(), on).await?;
     }
     if let Some(on) = req.dv_disk_keep_original {
         state
@@ -4939,6 +5017,18 @@ pub async fn update_settings(
             .put_setting(keys::VOD_OUTPUT_PREPARATION, mode)
             .await?;
     }
+    if let Some(enabled) = req.cluster_present_nodes {
+        state
+            .store
+            .put_setting(keys::CLUSTER_PRESENT_NODES, if enabled { "1" } else { "0" })
+            .await?;
+    }
+    if let Some(url) = &cluster_public_url {
+        state
+            .store
+            .put_setting(keys::CLUSTER_PUBLIC_URL, url)
+            .await?;
+    }
     if let Some(enabled) = req.cluster_clock_guard_enforced {
         state
             .store
@@ -5173,6 +5263,10 @@ pub struct Activity {
     pub detail: Option<String>,
     /// 0–100 when a meaningful percentage exists.
     pub percent: Option<u8>,
+    /// How many viewers or jobs a summary row stands for, so a client can add
+    /// rows up without reading its label. Absent on rows about one thing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub count: Option<usize>,
 }
 
 /// Result of the optional clustered half of an activity read. Ordinary
@@ -5215,6 +5309,9 @@ struct ClusterDelivery {
     /// Viewer's node, worker and path; empty from a peer that predates them.
     #[serde(flatten)]
     route: super::internal_activity::ActivityRoute,
+    /// See [`Delivery::shared`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shared: Option<SharedPlayback>,
 }
 
 impl ClusterDelivery {
@@ -5237,6 +5334,7 @@ impl ClusterDelivery {
             node_id: node_id.to_owned(),
             viewer: delivery.viewer,
             route: delivery.route,
+            shared: delivery.shared,
         }
     }
 
@@ -5244,11 +5342,19 @@ impl ClusterDelivery {
         // A peer's session rows stop by their one-way session id, as local
         // ones do; a sessionless row carries its own handle (or none, from a
         // peer that predates it, which then offers no Stop).
-        let (stop_kind, stop_id) = match (&delivery.stop_id, &delivery.session_id) {
-            (Some(stop_id), _) => (Some("direct"), Some(stop_id.clone())),
-            (None, Some(session_id)) => (Some("session"), Some(session_id.clone())),
-            (None, None) => (None, None),
+        let (stop_kind, stop_id) = match (&delivery.shared, &delivery.stop_id, &delivery.session_id)
+        {
+            (Some(shared), _, _) => (Some("shared"), Some(shared.stop_id.clone())),
+            (None, Some(stop_id), _) => (Some("direct"), Some(stop_id.clone())),
+            (None, None, Some(session_id)) => (Some("session"), Some(session_id.clone())),
+            (None, None, None) => (None, None),
         };
+        let (file_id, item_id) = delivery
+            .shared
+            .as_ref()
+            .map_or((delivery.file_id, delivery.item_id), |shared| {
+                (shared.file_id, shared.item_id)
+            });
         Self {
             stop_kind,
             stop_id,
@@ -5256,8 +5362,8 @@ impl ClusterDelivery {
             method: delivery.method,
             presentation: delivery.presentation,
             user: delivery.user,
-            file_id: delivery.file_id,
-            item_id: delivery.item_id,
+            file_id,
+            item_id,
             title: delivery.title,
             started_unix: delivery.started_unix,
             idle_seconds: delivery.idle_seconds,
@@ -5267,6 +5373,7 @@ impl ClusterDelivery {
             node_id,
             viewer: delivery.viewer,
             route: delivery.route,
+            shared: delivery.shared,
         }
     }
 }
@@ -5524,7 +5631,14 @@ fn source_processed_owner<'a>(
                 if snapshot
                     .source_processed
                     .iter()
-                    .any(|row| row.stop_id == stop_id)
+                    .map(|row| &row.stop_id)
+                    .chain(
+                        snapshot
+                            .deliveries
+                            .iter()
+                            .filter_map(|row| row.shared.as_ref().map(|shared| &shared.stop_id)),
+                    )
+                    .any(|id| id == stop_id)
                     && owner.replace(node_id.as_str()).is_some()
                 {
                     return Err(());
@@ -5719,7 +5833,61 @@ pub(super) async fn local_node_work(state: &AppState) -> super::internal_activit
         offline: json_rows(&offline).unwrap_or_default(),
         scans: scan_rows(state).await.unwrap_or_default(),
         disk_work: Some(disk_work()),
+        output_room_bytes: output_room(state).await,
     }
+}
+
+/// Bytes this node can still give one output preparation, or `None` when it
+/// cannot say.
+async fn output_room(state: &AppState) -> Option<i64> {
+    let stored = state
+        .applied
+        .setting(plurx_core::store::keys::CACHE_MAX_GB)
+        .await
+        .ok()?;
+    state
+        .transcode
+        .observed_output_room(crate::cachekeep::cache_budget(stored.as_deref()))
+}
+
+/// [`output_room`] of each of `nodes` that says. Peers are read once, through
+/// Activity's shared snapshot, and only when one of them is asked about.
+pub(super) async fn output_rooms(
+    state: &AppState,
+    nodes: &std::collections::BTreeSet<String>,
+) -> HashMap<String, i64> {
+    let mut rooms = HashMap::new();
+    if nodes.contains(&state.node_id) {
+        if let Some(room) = output_room(state).await {
+            rooms.insert(state.node_id.clone(), room);
+        }
+    }
+    if nodes.iter().any(|node| *node != state.node_id) {
+        rooms.extend(peer_output_rooms(&peer_activity(state).await, nodes));
+    }
+    rooms
+}
+
+/// The room each peer of `nodes` reported. One that did not answer, or that
+/// predates the field, is left out.
+fn peer_output_rooms(
+    peers: &PeerActivityRead,
+    nodes: &std::collections::BTreeSet<String>,
+) -> HashMap<String, i64> {
+    let PeerActivityRead::Peers(outcomes) = peers else {
+        return HashMap::new();
+    };
+    outcomes
+        .iter()
+        .filter(|(node_id, _)| nodes.contains(node_id))
+        .filter_map(|(node_id, outcome)| {
+            let PeerActivityOutcome::Answered(snapshot) = outcome else {
+                return None;
+            };
+            let room = snapshot.node_work.as_ref()?.output_room_bytes?;
+            Some((node_id.clone(), room))
+        })
+        .collect()
 }
 
 /// GET /api/v1/system/io — how Cinema is using the library disks, in the
@@ -6003,10 +6171,7 @@ pub async fn activity(
             .sum::<usize>(),
         PeerActivityRead::LocalOnly | PeerActivityRead::DirectoryUnavailable => 0,
     };
-    let local = state.transcode.active_sessions().await
-        + state.streams.list().len()
-        + state.direct_plays.list().len();
-    let streams = local.saturating_add(remote);
+    let streams = local_streams(&state).await.saturating_add(remote);
     let live_tv = clustered_live_tv(state.live_tv.activities(), &peers);
     activities.retain(|activity| activity.kind != "live_tv");
     if !live_tv.is_empty() {
@@ -6019,12 +6184,12 @@ pub async fn activity(
             ),
             detail: None,
             percent: None,
+            count: Some(live_tv.len()),
         });
     }
 
-    // The historical local HLS-only summary would double count clustered
-    // streams. Replace it with the complete direct/remux/HLS total while
-    // retaining the established scan -> stream -> background-work ordering.
+    // The local row counts this node only. Replace it with the cluster total
+    // while retaining the established scan -> stream -> background-work order.
     activities.retain(|activity| activity.kind != "stream");
     if streams > 0 {
         let channel_context = crate::http::library_channels::active_contexts(
@@ -6052,6 +6217,7 @@ pub async fn activity(
                 },
                 detail: stream_detail,
                 percent: None,
+                count: Some(streams),
             },
         );
     }
@@ -6063,6 +6229,7 @@ pub async fn activity(
                 label: "Activity incomplete".to_owned(),
                 detail: Some(detail),
                 percent: None,
+                count: None,
             },
         );
     }
@@ -6072,14 +6239,21 @@ pub async fn activity(
 
 /// The header pill's count of durable background jobs running anywhere in
 /// the cluster: one grouped count over the shared queue, the same read the
-/// Background jobs page makes. `None` when nothing runs or the queue cannot
-/// be read; the pill is a hint and must not fail the indicator.
+/// Background jobs page makes. `None` when nothing runs. A queue that cannot
+/// be read must not fail the indicator, but it is not an idle one either, so
+/// it says the picture is incomplete.
 async fn background_jobs_activity(state: &AppState) -> Option<Activity> {
     let counts = match state.store.job_counts(crate::state::clock_ms()).await {
         Ok(counts) => counts,
         Err(error) => {
             tracing::debug!(%error, "background job counts unavailable for the activity pill");
-            return None;
+            return Some(Activity {
+                kind: "cluster_degraded",
+                label: "Activity incomplete".to_owned(),
+                detail: Some("Background jobs could not be counted".to_owned()),
+                percent: None,
+                count: None,
+            });
         }
     };
     running_jobs_activity(&counts)
@@ -6102,6 +6276,7 @@ fn running_jobs_activity(
         },
         detail: None,
         percent: None,
+        count: usize::try_from(running).ok(),
     })
 }
 
@@ -6123,6 +6298,21 @@ fn dvr_activity_detail(recording: &crate::live_tv::dvr::DvrActivity) -> String {
     format!("{} · {minutes} min left", channel.trim())
 }
 
+/// Every stream this node is delivering: HLS sessions, remuxes and direct
+/// plays, the same rows Activity lists as deliveries.
+async fn local_streams(state: &AppState) -> usize {
+    state.transcode.active_sessions().await
+        + state.streams.list().len()
+        + state.direct_plays.list().len()
+        // A shared VOD is already one of the active sessions.
+        + state
+            .transcode
+            .source_shared_activities()
+            .iter()
+            .filter(|row| row.kind != crate::transcode::source_actor::SourceSharedKind::Vod)
+            .count()
+}
+
 async fn local_activity(state: &AppState) -> Result<Vec<Activity>, ApiError> {
     let mut activities = Vec::new();
 
@@ -6135,6 +6325,7 @@ async fn local_activity(state: &AppState) -> Result<Vec<Activity>, ApiError> {
             label: format!("Recording {}", recording.title),
             detail: Some(dvr_activity_detail(&recording)),
             percent: recording.percent,
+            count: None,
         });
     }
 
@@ -6149,6 +6340,7 @@ async fn local_activity(state: &AppState) -> Result<Vec<Activity>, ApiError> {
             },
             detail: None,
             percent: None,
+            count: Some(live_tv.len()),
         });
     }
 
@@ -6197,10 +6389,11 @@ async fn local_activity(state: &AppState) -> Result<Vec<Activity>, ApiError> {
             label,
             detail,
             percent,
+            count: None,
         });
     }
 
-    let streams = state.transcode.active_sessions().await;
+    let streams = local_streams(state).await;
     if streams > 0 {
         let channel_context = crate::http::library_channels::active_contexts(
             &state.transcode.active_session_ids().await,
@@ -6225,6 +6418,7 @@ async fn local_activity(state: &AppState) -> Result<Vec<Activity>, ApiError> {
             },
             detail,
             percent: None,
+            count: Some(streams),
         });
     }
 
@@ -6241,6 +6435,7 @@ async fn local_activity(state: &AppState) -> Result<Vec<Activity>, ApiError> {
             // report a percentage and inventing one would be a lie that reads
             // like a measurement.
             percent: None,
+            count: None,
         });
     }
 
@@ -6273,6 +6468,7 @@ async fn local_activity(state: &AppState) -> Result<Vec<Activity>, ApiError> {
                 ))
             },
             percent: (!sending).then_some(work.percent).flatten(),
+            count: None,
         });
     }
 
@@ -6282,6 +6478,7 @@ async fn local_activity(state: &AppState) -> Result<Vec<Activity>, ApiError> {
             label,
             detail,
             percent: None,
+            count: None,
         });
     }
 
@@ -6318,7 +6515,8 @@ pub struct Delivery {
     pub session_id: Option<String>,
     /// What `POST /activity/streams/stop` takes for this row: `kind` is
     /// `session` (an HLS/VOD session, `stop_id` = `session_id`) or `direct`
-    /// (a direct play or progressive remux, `stop_id` its one-way handle).
+    /// (a direct play or progressive remux, `stop_id` its one-way handle), or
+    /// `shared` (a stream served over a share, `stop_id` = `shared.stop_id`).
     pub stop_kind: Option<&'static str>,
     pub stop_id: Option<String>,
     /// Bytes handed to this client, where anything counts them. Direct play
@@ -6334,9 +6532,89 @@ pub struct Delivery {
     /// (CLUSTER-FEATURE-VISIBILITY.md, "Activity roles").
     #[serde(flatten)]
     pub route: super::internal_activity::ActivityRoute,
+    /// Present when this stream is served over a share, for an administrator.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shared: Option<SharedPlayback>,
 }
 
-/// Everything currently being delivered, from the three places that know.
+/// The parts of a delivery row that a share decides who may see.
+struct SharedParts<'a> {
+    shared: &'a mut Option<SharedPlayback>,
+    user: &'a str,
+    title: &'a str,
+    file_id: &'a mut i64,
+    item_id: &'a mut i64,
+    stop_kind: &'a mut Option<&'static str>,
+    stop_id: &'a mut Option<String>,
+}
+
+trait SharedRow {
+    fn shared_parts(&mut self) -> SharedParts<'_>;
+}
+
+impl SharedRow for Delivery {
+    fn shared_parts(&mut self) -> SharedParts<'_> {
+        SharedParts {
+            shared: &mut self.shared,
+            user: &self.user,
+            title: &self.title,
+            file_id: &mut self.file_id,
+            item_id: &mut self.item_id,
+            stop_kind: &mut self.stop_kind,
+            stop_id: &mut self.stop_id,
+        }
+    }
+}
+
+impl SharedRow for ClusterDelivery {
+    fn shared_parts(&mut self) -> SharedParts<'_> {
+        SharedParts {
+            shared: &mut self.shared,
+            user: &self.user,
+            title: &self.title,
+            file_id: &mut self.file_id,
+            item_id: &mut self.item_id,
+            stop_kind: &mut self.stop_kind,
+            stop_id: &mut self.stop_id,
+        }
+    }
+}
+
+/// Fit the shared rows to their reader. An administrator gets viewer codes
+/// short enough to say aloud; a household reader keeps the row but not which
+/// title, which server, which person, or how to stop it.
+fn finish_shared_rows<T: SharedRow>(mut rows: Vec<T>, admin: bool) -> Vec<T> {
+    if admin {
+        super::activity_shared::show_viewer_codes(
+            rows.iter_mut()
+                .filter_map(|row| row.shared_parts().shared.as_mut()),
+        );
+        return rows;
+    }
+    for row in &mut rows {
+        let row = row.shared_parts();
+        if super::activity_shared::is_shared_row(row.shared.as_ref(), row.user, row.title) {
+            *row.shared = None;
+            *row.file_id = 0;
+            *row.item_id = 0;
+            *row.stop_kind = None;
+            *row.stop_id = None;
+        }
+    }
+    rows
+}
+
+/// The same for the native `sessions` rows, whose ids keep their type.
+fn hide_shared_sessions(sessions: &mut [crate::transcode::SessionInfo]) {
+    for session in sessions {
+        if super::activity_shared::is_shared_row(None, &session.user_name, &session.item_title) {
+            session.file_id = 0;
+            session.item_id = 0;
+        }
+    }
+}
+
+/// Everything currently being delivered, from the places that know.
 ///
 /// Deliberately a join at read time rather than one registry. The two session
 /// registries own exact lifetimes — a reap, a `StreamGuard` drop — and their
@@ -6344,14 +6622,19 @@ pub struct Delivery {
 /// its holders await, `progressive::Streams` a sync one because a `Drop`
 /// deregisters and a `Drop` cannot await. Merging them would have forced one
 /// answer onto the other. Here, in an async handler, both can simply be read.
-async fn deliveries(state: &AppState) -> (Vec<crate::transcode::SessionInfo>, Vec<Delivery>) {
+async fn deliveries(
+    state: &AppState,
+    admin: bool,
+) -> (Vec<crate::transcode::SessionInfo>, Vec<Delivery>) {
     let sessions = state.transcode.list_deliveries().await;
     let sharing_sources = state
         .transcode
         .source_session_ingress(&state.source_http_starts.ingress_nodes());
+    let mut shared = super::activity_shared::local_shared(state, admin).await;
     let mut out: Vec<Delivery> = sessions
         .iter()
         .map(|(s, method)| Delivery {
+            shared: None,
             vod_observation: s.vod_observation.clone(),
             method: method.as_str(),
             presentation: Some(s.presentation),
@@ -6380,6 +6663,36 @@ async fn deliveries(state: &AppState) -> (Vec<crate::transcode::SessionInfo>, Ve
         })
         .collect();
 
+    for row in &mut out {
+        row.shared = row
+            .session_id
+            .as_ref()
+            .and_then(|id| shared.sessions.remove(id));
+        if let Some(shared) = &row.shared {
+            row.stop_kind = Some("shared");
+            row.stop_id = Some(shared.stop_id.clone());
+        }
+    }
+    out.extend(shared.rows.into_iter().map(|(method, row)| Delivery {
+        vod_observation: None,
+        method: method.as_str(),
+        presentation: None,
+        user: row.user,
+        file_id: row.shared.as_ref().map_or(0, |shared| shared.file_id),
+        item_id: row.shared.as_ref().map_or(0, |shared| shared.item_id),
+        title: row.title,
+        started_unix: row.started_unix,
+        idle_seconds: row.idle_seconds,
+        session_id: None,
+        stop_kind: Some("shared"),
+        stop_id: row.shared.as_ref().map(|shared| shared.stop_id.clone()),
+        delivered_bytes: None,
+        delivered_bps: None,
+        viewer: row.viewer,
+        route: row.route,
+        shared: row.shared,
+    }));
+
     // The two routes that hold no session. A remux carries the item id already
     // loaded at stream start, while titles are resolved here so they do not go
     // stale against a rename.
@@ -6387,6 +6700,7 @@ async fn deliveries(state: &AppState) -> (Vec<crate::transcode::SessionInfo>, Ve
     for stream in state.streams.list() {
         out.push(Delivery {
             vod_observation: None,
+            shared: None,
             method: crate::delivery::Method::Remux.as_str(),
             presentation: None,
             user: stream.user_name,
@@ -6413,6 +6727,7 @@ async fn deliveries(state: &AppState) -> (Vec<crate::transcode::SessionInfo>, Ve
     for play in state.direct_plays.list() {
         out.push(Delivery {
             vod_observation: None,
+            shared: None,
             method: crate::delivery::Method::Direct.as_str(),
             presentation: None,
             user: play.user_name,
@@ -6501,7 +6816,7 @@ pub async fn activity_detail(
     let ((sessions, deliveries), peers, hostnames, source_processed, receiver_processed) =
         if replicated {
             let (local, peers, hostnames, source_processed, receiver_processed) = tokio::join!(
-                deliveries(&state),
+                deliveries(&state, user.0.is_admin),
                 peer_activity(&state),
                 node_hostnames(&state, user.0.is_admin),
                 async {
@@ -6528,7 +6843,7 @@ pub async fn activity_detail(
             )
         } else {
             (
-                deliveries(&state).await,
+                deliveries(&state, user.0.is_admin).await,
                 PeerActivityRead::LocalOnly,
                 BTreeMap::new(),
                 if user.0.is_admin {
@@ -6551,6 +6866,10 @@ pub async fn activity_detail(
     };
     // Topology is configuration, not the number of peers answering this read.
     let clustered = replicated;
+    let mut sessions = sessions;
+    if !user.0.is_admin {
+        hide_shared_sessions(&mut sessions);
+    }
     let live_tv = clustered_live_tv(state.live_tv.activities(), &peers);
     let dvr_peers = match &peers {
         PeerActivityRead::Peers(outcomes) => Some(outcomes),
@@ -6558,10 +6877,14 @@ pub async fn activity_detail(
     };
     let dvr = super::dvr::collect_overview(&state, user.0.id, user.0.is_admin, dvr_peers).await;
     let deliveries = if clustered {
-        serde_json::to_value(clustered_deliveries(&state.node_id, deliveries, &peers))
-            .map_err(|error| ApiError::Internal(error.to_string()))?
+        serde_json::to_value(finish_shared_rows(
+            clustered_deliveries(&state.node_id, deliveries, &peers),
+            user.0.is_admin,
+        ))
+        .map_err(|error| ApiError::Internal(error.to_string()))?
     } else {
-        serde_json::to_value(deliveries).map_err(|error| ApiError::Internal(error.to_string()))?
+        serde_json::to_value(finish_shared_rows(deliveries, user.0.is_admin))
+            .map_err(|error| ApiError::Internal(error.to_string()))?
     };
     let offline = offline_work(&state).await?;
     let scans = scan_rows(&state).await?;
@@ -6598,6 +6921,11 @@ pub async fn activity_detail(
         offline: json_rows(&offline)?,
         scans: scans.clone(),
         disk_work: user.0.is_admin.then(disk_work),
+        output_room_bytes: if user.0.is_admin {
+            output_room(&state).await
+        } else {
+            None
+        },
     };
     nodes.insert(
         state.node_id.clone(),
@@ -6879,11 +7207,11 @@ pub async fn stop_session(
         };
     }
     if id.starts_with("source-s-") {
-        match state.transcode.stop_source_processed_session(&id).await {
+        match state.transcode.stop_source_session(&id).await {
             Ok(true) => return Ok(Json(serde_json::json!({ "ok": true }))),
             Err(_) => {
                 return Err(ApiError::ServiceUnavailable(
-                    "Source processed work is still settling".to_owned(),
+                    "the shared stream is still closing".to_owned(),
                 ))
             }
             Ok(false) => {}
@@ -6906,16 +7234,16 @@ pub async fn stop_session(
                 })?;
             return match status {
                 StatusCode::NO_CONTENT => Ok(Json(serde_json::json!({ "ok": true }))),
-                StatusCode::NOT_FOUND => Err(ApiError::NotFound("Source processed session")),
+                StatusCode::NOT_FOUND => Err(ApiError::NotFound("shared stream")),
                 StatusCode::SERVICE_UNAVAILABLE => Err(ApiError::ServiceUnavailable(
-                    "Source processed work is still settling".to_owned(),
+                    "the shared stream is still closing".to_owned(),
                 )),
                 _ => Err(ApiError::Internal(
                     "unexpected Source stop status".to_owned(),
                 )),
             };
         }
-        return Err(ApiError::NotFound("Source processed session"));
+        return Err(ApiError::NotFound("shared stream"));
     }
     stop_hls_session_here(state, &id).await.map(Json)
 }
@@ -7682,7 +8010,7 @@ pub(crate) async fn metrics(
         super::prometheus_http_request_metrics(),
         crate::panics::prometheus_panics(),
         crate::state::fragment_index_validation_prometheus() + &super::browse::detail_projection_prometheus(),
-        crate::subtitle_source::prometheus() + &crate::subtitle_translation::ttfc::prometheus() + &crate::background_jobs::prometheus() + &crate::background_jobs::analysis_reconcile::prometheus() + &crate::state::analysis_completed_prometheus(&state.node_id) + &state.clock.prometheus() + &crate::source_custody::launch_prometheus(),
+        crate::subtitle_source::prometheus() + &crate::subtitle_translation::ttfc::prometheus() + &crate::background_jobs::prometheus() + &crate::background_jobs::analysis_reconcile::prometheus() + &plurxd_media_core::peer_attestation::prometheus() + &crate::state::analysis_completed_prometheus(&state.node_id) + &state.clock.prometheus() + &crate::source_custody::launch_prometheus(),
     );
     let process_metrics =
         process_metrics + &super::shared_source_playback::source_start_refusals_prometheus();
@@ -7746,7 +8074,8 @@ pub(crate) async fn metrics(
         // every scan in this library was written by the build serving it.
         probe_reporter_metrics = crate::ffmpeg::reporter_drift_prometheus(),
         auth_revocation_metrics = super::extract::prometheus_auth_revocations(),
-        login_metrics = super::auth::prometheus_login_attempts(),
+        login_metrics =
+            super::auth::prometheus_login_attempts() + &super::device_sign_ins::prometheus(),
         interlace_metrics = crate::decode_facts::interlace_prometheus(),
         // Node-wide statics, so this reads no lock a live segment GET can
         // hold and no `VodServe` handle that a cluster boot may have replaced.

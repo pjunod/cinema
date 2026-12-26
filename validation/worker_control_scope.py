@@ -3,7 +3,7 @@
 The fast lane's `scope` job asks this (through validation/lane_request.py) and
 publishes the answer as its `worker_control` output. The `worker_control_proof`
 job runs only when it is `true`, so a pull request that cannot change the proof
-never queues on the heavy nonvoter pool, and the `Main promotion gate` requires
+never queues for a heavy-class VM, and the `Main promotion gate` requires
 the proof to succeed exactly when it is `true` (docs/ci/REQUESTED-LANE.md).
 
 This module is the one list of those inputs. validation/source_gate_landing.py

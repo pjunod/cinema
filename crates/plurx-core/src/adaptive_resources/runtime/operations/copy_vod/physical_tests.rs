@@ -676,6 +676,106 @@ async fn actual_entered_sink_can_publish_while_join_holds_only_graph_members() {
     finish_positive(owner, runtime).await;
 }
 
+/// The served playlist writes its own header, so the lead the producer
+/// measured has to survive into every window of it, and the first picture has
+/// to be where captions and native players are told the film starts.
+#[tokio::test]
+async fn selected_copy_serves_its_picture_lead_and_film_zero() {
+    use crate::adaptive_resources::runtime::copy_vod::CopyFile;
+    use crate::fmp4::{FragmentReader, Unit, PICTURE_LEAD_TAG};
+    let root = crate::test_tempdir().expect("fixture root");
+    let (runtime, mut request) = positive_publication_request(root.path()).await;
+    // Room to read a whole segment back.
+    request.output.response_memory_bytes = 5 * 1024 * 1024;
+    let zero = crate::transcode::rolling_copy_film_zero_seconds(request.command.source(), 0.0)
+        .expect("a copy from the start has a film zero");
+    let mut owner = bounded(runtime.prepare_copy_vod(request, deadline()))
+        .await
+        .expect("actual positive copy R");
+    bounded(owner.start(deadline()))
+        .await
+        .expect("entered copy");
+    let produced = bounded(owner.wait_producer_result(deadline()))
+        .await
+        .expect("completed copy");
+    assert!(produced.completed && produced.segments > 0, "{produced:?}");
+    let last = u32::try_from(produced.segments).expect("segment index") - 1;
+    let output = owner.output();
+    let lead = |playlist: &[u8]| {
+        let text = std::str::from_utf8(playlist).expect("playlist text");
+        let leads: Vec<_> = text
+            .lines()
+            .filter_map(|line| line.strip_prefix(PICTURE_LEAD_TAG))
+            .collect();
+        assert_eq!(leads.len(), 1, "exactly one lead: {text}");
+        leads[0].parse::<u32>().expect("lead in milliseconds")
+    };
+    let measured = {
+        let playlist = output
+            .produced_playlist_buffer(deadline())
+            .await
+            .expect("produced playlist")
+            .expect("published");
+        lead(playlist.as_ref())
+    };
+    assert!(measured > 0, "the fixture reorders pictures");
+    // The whole film, then the window left once earlier segments have gone.
+    for first in [0, last] {
+        let served = output
+            .commit_served_playlist(first, last, deadline())
+            .await
+            .expect("served window");
+        assert_eq!(lead(served.as_ref()), measured);
+    }
+    let mut reader = FragmentReader::new();
+    for (file, bound) in [
+        (CopyFile::Init, 64 * 1024),
+        (CopyFile::Segment(0), 4 * 1024 * 1024),
+    ] {
+        let bytes = output
+            .read_all_bounded(file, bound, deadline())
+            .await
+            .expect("read output")
+            .expect("published output");
+        reader.push(bytes.as_ref());
+    }
+    let Some(Unit::Init(init)) = reader.next_unit().expect("init") else {
+        panic!("no init");
+    };
+    let Some(Unit::Fragment(fragment)) = reader.next_unit().expect("fragment") else {
+        panic!("no fragment");
+    };
+    let video = init.video().expect("video");
+    let track = fragment
+        .tracks
+        .iter()
+        .find(|track| track.track_id == video.id)
+        .expect("pictures");
+    let shown = track.base_decode_time as i64 + track.runs[0].samples[0].cto;
+    assert_eq!(shown, i64::from(zero) * i64::from(video.timescale));
+    let earliest = fragment
+        .tracks
+        .iter()
+        .map(|track| {
+            let scale = init
+                .tracks
+                .iter()
+                .find(|known| known.id == track.track_id)
+                .expect("known track")
+                .timescale;
+            track.base_decode_time as f64 / f64::from(scale)
+        })
+        .fold(f64::INFINITY, f64::min);
+    let lead = (f64::from(zero) - earliest) * 1_000.0;
+    assert!(
+        (f64::from(measured) - lead).abs() <= 1.0,
+        "named {measured} ms, the media has {lead}"
+    );
+    drop((fragment, output));
+    bounded(owner.stop_producer(false)).await.expect("joined");
+    finish_positive(owner, runtime).await;
+}
+
 /// The next copy-shaped unknown-peak producer, admitted on the same ledger.
 fn reserve_next_copy(
     runtime: &NodeResourceRuntime,

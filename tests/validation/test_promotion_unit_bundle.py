@@ -41,7 +41,7 @@ class PromotionBundleCase(unittest.TestCase):
             outcomes = [{'lanes': {'rust': {'mode': 'retained-unit-evidence'}},
                          'command_units': {'validation': {}}},
                         {'lanes': {'apple': {'mode': 'retained-unit-evidence'}},
-                         'command_units': {'wal': {}}}]
+                         'command_units': {'operations': {}}}]
         with patch.object(retention, 'verify_identity', return_value=(manifest, {}, 1, [9])), \
                 patch.object(retention, 'attachment_bytes', side_effect=children), \
                 patch.object(retention, 'verify', side_effect=outcomes) as verify:
@@ -59,7 +59,7 @@ class PromotionBundleCase(unittest.TestCase):
         manifest, children, binding = self.fixture()
         result, calls = self.run_bundle(manifest, children, binding)
         self.assertEqual(set(result['lanes']), {'rust', 'apple'})
-        self.assertEqual(set(result['command_units']), {'validation', 'wal'})
+        self.assertEqual(set(result['command_units']), {'validation', 'operations'})
         self.assertEqual(len(result['bundle_proofs']), 2)
         self.assertIs(calls[0].kwargs['objects'].budget, calls[1].kwargs['objects'].budget)
         self.assertIs(calls[0].kwargs['live_logs'], calls[1].kwargs['live_logs'])
@@ -116,8 +116,8 @@ class PromotionBundleCase(unittest.TestCase):
     def test_overlapping_lane_command_jvm_and_failed_child_never_publish_a_union(self):
         cases = [
             [{'lanes': {'rust': {}}, 'command_units': {}}, {'lanes': {'rust': {}}, 'command_units': {}}],
-            [{'lanes': {'rust': {}}, 'command_units': {'wal': {}}},
-             {'lanes': {'apple': {}}, 'command_units': {'wal': {}}}],
+            [{'lanes': {'rust': {}}, 'command_units': {'operations': {}}},
+             {'lanes': {'apple': {}}, 'command_units': {'operations': {}}}],
             [{'lanes': {'android_jvm': {}}, 'command_units': {}},
              {'lanes': {'apple': {}}, 'command_units': {'android_jvm': {}}}],
             [{'lanes': {'rust': {}}, 'command_units': {}}, receipts.ReceiptError('child refused')],

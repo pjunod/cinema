@@ -160,24 +160,23 @@ internal fun preparedSwitchAudioUnderrunRow(
 internal fun preparedSwitchVisibleRow(ms: Long?): String = if (ms == null) "Not measured" else "$ms ms"
 
 /**
- * What a prepared switch measured, as the three strings the ledger shows.
+ * What a prepared switch measured, as the three strings the ledger shows. A
+ * null member is a measurement this switch did not produce; it is never a
+ * string, so no surface can draw it as a reading. Before any switch there is
+ * no reading at all.
+ *
+ * [settled] is false while the window after the commit is still open. A null
+ * member is then pending, not missing (design §2.7).
  *
  * A value object, so the player can hand one to the info panel and to the
  * developer screen without either being able to change it.
  */
 internal data class PreparedSwitchReading(
-    val frames: String,
-    val audio: String,
-    val visibleIn: String,
-) {
-    companion object {
-        val unmeasured = PreparedSwitchReading(
-            frames = "Not measured",
-            audio = "Not measured",
-            visibleIn = "Not measured",
-        )
-    }
-}
+    val frames: String?,
+    val audio: String?,
+    val visibleIn: String?,
+    val settled: Boolean,
+)
 
 /**
  * The recorder the player pushes into.
@@ -311,19 +310,18 @@ internal class PreparedSwitchRecorder {
         )
     }
 
-    /** The three rows, computed on demand. */
-    fun reading(): PreparedSwitchReading {
-        val commit = commitAtMs ?: return PreparedSwitchReading.unmeasured
+    /** The three rows as of [nowMs], computed on demand; null until a switch has committed. */
+    fun reading(nowMs: Long): PreparedSwitchReading? {
+        val commit = commitAtMs ?: return null
         val before = predecessor?.let { series[it] }
         val after = successor?.let { series[it] }
+        val frames = preparedSwitchCounterDelta(
+            before?.frames?.toList() ?: emptyList(),
+            after?.frames?.toList() ?: emptyList(),
+            commit,
+        )
         return PreparedSwitchReading(
-            frames = preparedSwitchFramesRow(
-                preparedSwitchCounterDelta(
-                    before?.frames?.toList() ?: emptyList(),
-                    after?.frames?.toList() ?: emptyList(),
-                    commit,
-                ),
-            ),
+            frames = frames.takeIf { it.count != null }?.let(::preparedSwitchFramesRow),
             audio = preparedSwitchAudioUnderrunRow(
                 preparedSwitchEventCount(
                     (before?.underruns?.toList() ?: emptyList()).filter { it <= commit } +
@@ -331,9 +329,8 @@ internal class PreparedSwitchRecorder {
                     commit,
                 ),
             ),
-            visibleIn = preparedSwitchVisibleRow(
-                preparedSwitchVisibleInMs(tappedAtMs, firstFrameAtMs),
-            ),
+            visibleIn = preparedSwitchVisibleInMs(tappedAtMs, firstFrameAtMs)?.let(::preparedSwitchVisibleRow),
+            settled = nowMs >= commit + PREPARED_SWITCH_WINDOW_MS,
         )
     }
 }

@@ -5931,8 +5931,11 @@ async fn run_departing_voter_never_campaigns_case() -> Result<()> {
     Ok(())
 }
 
-/// M3d: real voter processes must converge on one logical name while exposing
-/// distinct node records through both LAN discovery projections.
+/// M3d: real voter processes must converge on one logical name. By default GDM
+/// presents one shared server and names each node beside it, while Bonjour
+/// keeps one record per node. These harness voters run no HTTP or GDM server,
+/// so this proves the replicated facts and the wire format. `plurxd`'s
+/// `cluster_activity` test drives the served answers of three real daemons.
 async fn prove_cluster_discovery(cluster: &mut ClusterProcesses) -> Result<()> {
     let seeds = ["Living Room", "wrong-node-two", "wrong-node-three"];
     let mut node_ids = BTreeSet::new();
@@ -5962,7 +5965,7 @@ async fn prove_cluster_discovery(cluster: &mut ClusterProcesses) -> Result<()> {
                     || name != "Living Room"
                     || mdns_node_id != node_id
                     || !mdns_name.starts_with("Living Room · ")
-                    || !gdm.contains(&format!("Resource-Identifier: {node_id}\r\n"))
+                    || !gdm.contains(&format!("Resource-Identifier: {INSTANCE_ID}\r\n"))
                     || !gdm.contains(&format!("Logical-Identifier: {INSTANCE_ID}\r\n"))
                     || !gdm.contains(&format!("Node-Identifier: {node_id}\r\n"))
                     || !gdm.contains("Name: Living Room\r\n")
@@ -6145,6 +6148,9 @@ async fn run_learner_membership_case() -> Result<failure_drills::LearnerDrillObs
     /// complete removal. Keeping the identities distinct also proves token
     /// allocation does not reuse a tombstoned node id.
     const PROMOTED: u64 = 5;
+    /// Long enough to outlast every leader-answered read of an open, and well
+    /// inside the bounded wait that has to absorb it.
+    const UPGRADED_VOTER_APPLY_HOLD_MS: u64 = 3_000;
     const CATCHUP_KEY: &str = "learner.catchup";
     const CATCHUP_VALUE: &str = "committed-while-the-learner-was-down";
     const SNAPSHOT_KEY: &str = "cluster.growth.compaction.learner-snapshot";
@@ -6228,14 +6234,15 @@ async fn run_learner_membership_case() -> Result<failure_drills::LearnerDrillObs
     )?;
 
     // Upgrade that node the way an operator does: stop the process, start the
-    // new binary. Quorum survives the restart because two voters remain.
+    // new binary. Quorum survives the restart because two voters remain. Its
+    // replica replays the log while it opens, so hold that replay: its first
+    // heartbeat must wait for the membership tables it reads locally, not fail
+    // because they have not arrived yet.
     cluster.kill(OLD_BINARY_VOTER).await?;
-    cluster
-        .spawn_node(
-            &executable,
-            NodeLaunch::voter(OLD_BINARY_VOTER, cluster_root.clone(), specs[..3].to_vec()),
-        )
-        .await?;
+    let mut upgraded =
+        NodeLaunch::voter(OLD_BINARY_VOTER, cluster_root.clone(), specs[..3].to_vec());
+    upgraded.hold_apply_at_start_ms = UPGRADED_VOTER_APPLY_HOLD_MS;
+    cluster.spawn_node(&executable, upgraded).await?;
     cluster
         .request(OLD_BINARY_VOTER, Request::Open)
         .await?
@@ -7912,6 +7919,7 @@ async fn run_failure_case(
     let mut loss_started = None;
     let mut recovery_millis = None;
     let mut request_errors = 0_u64;
+    let mut unknown_outcome_replays = 0_u64;
     let mut raw_write_latency_millis = Vec::with_capacity(usize::try_from(
         failure_drills::FAILURE_DRILL_WRITE_OPERATIONS,
     )?);
@@ -7919,7 +7927,10 @@ async fn run_failure_case(
     // Keep one fixed-cadence workload running across the process loss. There
     // is deliberately no readiness wait between kill and write 33: the first
     // surviving request absorbs the election, and its acknowledged completion
-    // is the recovery point retained in the artifact.
+    // is the recovery point retained in the artifact. That request can reach
+    // the dead leader's stream before the client sees it close. The client
+    // must not replay a write whose outcome is unknown, so the drill does what
+    // an idempotent caller does: write the same value once more, on record.
     for ordinal in 0..failure_drills::FAILURE_DRILL_WRITE_OPERATIONS {
         if ordinal == failure_drills::FAILURE_DRILL_WRITE_OPERATIONS / 2 {
             loss_started = Some(Instant::now());
@@ -7932,10 +7943,25 @@ async fn run_failure_case(
         };
         let value = format!("failure-drill-{failure_name}-{ordinal:02}");
         let attempt_started = Instant::now();
-        let outcome = cluster
-            .request(request_target, Request::TopologyWrite { ordinal, value })
+        let write = || Request::TopologyWrite {
+            ordinal,
+            value: value.clone(),
+        };
+        let mut outcome = cluster
+            .request(request_target, write())
             .await
             .and_then(Response::require_ok);
+        if let Err(error) = &outcome {
+            let error = format!("{error:#}");
+            if failure_drills::write_outcome_is_unknown(&failure_name, ordinal, &error) {
+                eprintln!("cluster-check: {failure_name} workload write {ordinal} is written once more: {error}");
+                unknown_outcome_replays += 1;
+                outcome = cluster
+                    .request(request_target, write())
+                    .await
+                    .and_then(Response::require_ok);
+            }
+        }
         raw_write_latency_millis.push(u64::try_from(attempt_started.elapsed().as_millis())?);
         if let Err(error) = outcome {
             request_errors = request_errors.saturating_add(1);
@@ -8167,7 +8193,7 @@ async fn run_failure_case(
     }
     cluster.assert_running().await?;
 
-    let request_attempts = u64::try_from(raw_write_latency_millis.len())?;
+    let request_attempts = u64::try_from(raw_write_latency_millis.len())? + unknown_outcome_replays;
     let observation = failure_drills::FailureDrillObservation {
         target: failure_name,
         initial_leader: leader,
@@ -8176,6 +8202,7 @@ async fn run_failure_case(
         write_operations: failure_drills::FAILURE_DRILL_WRITE_OPERATIONS,
         request_attempts,
         request_errors,
+        unknown_outcome_replays,
         raw_write_latency_millis,
         recovery_millis,
         writes_preserved,
@@ -8231,6 +8258,11 @@ pub struct NodeLaunch {
     /// far side only by a `plurx-core` compiled with `cluster-validation`.
     #[serde(default)]
     pub emulate_pre_learner_heartbeat: bool,
+    /// Hold this process's local SQLite apply for this long from its start, so
+    /// its replica is still behind the cluster when its store opens. Zero, the
+    /// default, applies normally.
+    #[serde(default)]
+    pub hold_apply_at_start_ms: u64,
 }
 
 /// A voter launch with no emulation, which is what almost every call site
@@ -8250,6 +8282,7 @@ impl NodeLaunch {
             emulate_p3a_watermark_handler: false,
             role: ClusterRole::Voter,
             emulate_pre_learner_heartbeat: false,
+            hold_apply_at_start_ms: 0,
         }
     }
 
@@ -8696,6 +8729,10 @@ impl Request {
     fn response_timeout(&self) -> Duration {
         match self {
             Self::SeedRecoveryImage { .. } => Duration::from_secs(900),
+            // Bootstrap builds the whole replicated schema. It takes about 4 s
+            // and has taken 11 s on a loaded host, so it is held to the start
+            // limit rather than to an ordinary request's.
+            Self::Bootstrap => START_TIMEOUT,
             Self::ForceCompaction { .. } => COMPACTION_RESPONSE_TIMEOUT,
             Self::WriteWithoutQuorum => WRITE_WITHOUT_QUORUM_RESPONSE_TIMEOUT,
             Self::ShutdownHandoff => SHUTDOWN_HANDOFF_RESPONSE_TIMEOUT,
@@ -9640,6 +9677,7 @@ impl ClusterProcesses {
                 emulate_old_watermark_handler: old_handler_node == Some(node_id),
                 emulate_p3a_watermark_handler: p3a_handler_node == Some(node_id),
                 emulate_pre_learner_heartbeat: pre_learner_heartbeat_node == Some(node_id),
+                hold_apply_at_start_ms: 0,
                 ..NodeLaunch::voter(node_id, root.to_path_buf(), specs.clone())
             };
             nodes.push(Some(NodeProcess::spawn(executable, &launch)?));
@@ -10447,11 +10485,21 @@ pub async fn node(launch: NodeLaunch) -> Result<()> {
         let _ = ServerTlsConfig::server_config_self_signed(&launch.listen_addr).await;
         let admission =
             Arc::new(plurx_core::cluster::membership::StartupMembershipAdmission::default());
+        if launch.hold_apply_at_start_ms > 0 {
+            hiqlite::validation_pause_apply();
+        }
         let client =
             hiqlite::start_node_with_membership_admission(node_config(&launch)?, admission.clone())
                 .await
                 .context("start hiqlite voter")?;
         client.wait_until_healthy_db().await;
+        if launch.hold_apply_at_start_ms > 0 {
+            let hold = Duration::from_millis(launch.hold_apply_at_start_ms);
+            tokio::spawn(async move {
+                tokio::time::sleep(hold).await;
+                hiqlite::validation_resume_apply();
+            });
+        }
         // The original membership phase starts after vendor catch-up and is
         // retained by this same local client. Never replace it on a request.
         admission.install_startup_deadline(TokioInstant::now() + startup_timeout)?;
@@ -10836,6 +10884,7 @@ async fn handle_request(
                 instance_id: INSTANCE_ID,
                 name: &name,
                 node_id: Some(&node_id),
+                present_nodes: false,
             };
             let gdm = String::from_utf8(plurx_compat_plex::gdm::response_for(
                 &advertisement,
@@ -12631,7 +12680,10 @@ async fn membership_manager_with_identity_artwork_url(
             api_address: local.api.clone(),
         },
         "https://shared-join-lb.invalid".to_owned(),
-        artwork_http,
+        plurx_core::cluster::membership::NodeHttpOrigins {
+            artwork: artwork_http,
+            client: None,
+        },
         JoinSecrets {
             raft: RAFT_SECRET.to_owned(),
             api: API_SECRET.to_owned(),

@@ -1505,10 +1505,12 @@ async function reportProgress(fileId, ended, attachedOwner){
   catch(e){ p.lastBeatMs=null; p.lastBeatAt=null; }
 }
 function closePlayer(options={}){
+  if(typeof closeUpNext==="function")closeUpNext(false);
   if(typeof sharedCaptionRetire==="function")sharedCaptionRetire("player closed");
   if(typeof textTranslationRetire==="function")textTranslationRetire(SUBTITLE_TEXT_TRANSLATION);
   if(typeof aiCaptionRetirePlayback==="function")aiCaptionRetirePlayback(options.pageHide===true);
   if(typeof translationRetire==="function")translationRetire("player closed");
+  if(typeof scrubRelease==="function")scrubRelease();
   if(WATCH_CLOSE_PROMISE)return WATCH_CLOSE_PROMISE;
   // Cancellation and first-frame rollback can change the authoritative
   // handle. Capture every bounded owner before any teardown clears it.
@@ -1531,6 +1533,8 @@ function closePlayer(options={}){
   // channel, Watch from start) so the page does not jump; any other close
   // gives the page its space back.
   if(closingWatch?.channelStage&&!options.keepChannelStage)closingWatch.channelStage.remove();
+  const sharedMoved=closingWatch?.sharedBrowser?watchUnmountShared(closingWatch,options.routeLeave):false;
+  const sharedAuth=sharedMoved?AUTH_GENERATION:null;
   const closingGeneration=WATCH_GENERATION;
   const closingRoute=location.hash;
   let settleClose;
@@ -1631,6 +1635,7 @@ function closePlayer(options={}){
   const current=()=>WATCH_CLOSE_PROMISE===closingPromise&&WATCH_GENERATION===closingGeneration&&!WATCH&&location.hash===closingRoute;
   Promise.resolve(finalProgress).then(async()=>{
     if(options.routeLeave||!current())return;
+    if(closingWatch?.shared){if(sharedMoved){if(sharedAuth!==AUTH_GENERATION)return;await viewSharedCatalogue();}if(current())restoreFocus();return;}
     const id=closingWatch?(closingWatch.accepted||(closingWatch.page?exactWireId(closingWatch.page.item):null)):
       (location.hash.startsWith("#/item/")?location.hash.split("/")[2]:null);
     if(id){await viewItem(id,current);if(current())restoreFocus();}
@@ -1784,6 +1789,13 @@ function handlePlayerKeydown(e){
   if(WATCH&&WATCH.mode!=="full"&&!document.getElementById("player").contains(e.target))return;
   if(e.ctrlKey||e.metaKey||e.altKey) return;
   if(/^(INPUT|TEXTAREA|SELECT)$/.test((e.target&&e.target.tagName)||"")) return;
+  // The Up next card's buttons take their own Enter and Space; Back takes the
+  // card down and returns focus to the transport.
+  const upNext=document.getElementById("upnext");
+  if(upNext&&upNext.id==="upnext"&&e.target&&upNext.contains(e.target)){
+    if(playerContractInput(e,"transport")!=="back") return;
+    closeUpNext(true); e.preventDefault(); return true;
+  }
   const state=playerInputState();
   const input=playerContractInput(e,state);
   if(input==null){ playerHotkey(e,state); return; }

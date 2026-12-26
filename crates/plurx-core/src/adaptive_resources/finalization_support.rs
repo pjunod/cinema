@@ -9,7 +9,7 @@
 )]
 use super::*;
 use std::sync::atomic::AtomicBool;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub(super) const FRESH_FOR: Duration = Duration::from_secs(1);
 
@@ -202,7 +202,6 @@ impl State {
         &self,
         profile: FinalizationSupportProfile,
         epoch: u64,
-        now: Instant,
     ) -> Result<ResourceVector, AdmissionRefusal> {
         if self.invalid || self.draining || self.native_overage_fenced {
             return Err(AdmissionRefusal::Unavailable);
@@ -217,7 +216,8 @@ impl State {
             return Err(AdmissionRefusal::TrialAlreadyHeld);
         }
         if !self.capacity_observed_at.is_some_and(|at| {
-            now.checked_duration_since(at)
+            self.evidence_now()
+                .checked_duration_since(at)
                 .is_some_and(|age| age <= FRESH_FOR)
         }) || !matches!(self.cap.memory_bytes, Metric::Known(_))
         {
@@ -283,7 +283,7 @@ impl ResourceLedger {
             .inner
             .lock()
             .map_err(|_| AdmissionRefusal::Unavailable)?;
-        let used = state.support_preflight(profile, epoch, Instant::now())?;
+        let used = state.support_preflight(profile, epoch)?;
         if owner.is_nil() || original.is_nil() {
             return Err(AdmissionRefusal::ReceiptMismatch);
         }

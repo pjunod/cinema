@@ -1,6 +1,6 @@
 # Streaming path map and start times
 
-**Status:** open · **Effort:** E-1632026A9A · **Latest fleet reading:** 2026-12-17
+**Status:** open · **Effort:** E-1632026A9A · **Latest fleet reading:** 2026-12-25
 
 Every path a title can take from Play to a picture, what selects each one, how
 long each takes on the fleet, and which are broken or off their intended path.
@@ -19,6 +19,9 @@ scripts/start-matrix --base http://media1:32400 --days 14
 
 `--save FILE` keeps a reading and its fleet coverage. `--compare FILE` prints
 each path against a saved reading and flags missing nodes on either side.
+Adding `--check` gives a verdict: it exits 1 when a path got slower or a kind of
+start fell back to a worse one, and 2 when the readings cannot tell. It judges
+only groups with enough starts, so compare 14-day readings taken 14 days apart.
 Each start-path change cites the before and expected after readings
 ([AGENTS.md](../../AGENTS.md)).
 
@@ -158,6 +161,22 @@ first-frame report, which limits how far the paired results can be generalized.
 The two paired Apple TV HEVC HDR10 starts reached first frame at 40.051 s
 and 50.179 s.
 
+### 3.5 Seven days to 25 December
+
+359 starts from shipped clients, every node answering.
+
+| Path | Starts | With a first frame | Median | p90 | Over 3 s |
+|---|---|---|---|---|---|
+| Rolling copy | 133 | 75 | 12.5 s | 31.5 s | 72 |
+| Indexed copy | 100 | 78 | 2.9 s | 9.1 s | 37 |
+| Indexed copy, cold start | 16 | 16 | 1.6 s | 3.0 s | 1 |
+| Indexed copy, resume | 60 | 60 | 3.7 s | 10.7 s | 35 |
+| Indexed encode | 47 | 16 | 5.2 s | 11.7 s | 11 |
+| Direct | 19 | 17 | 2.3 s | 6.7 s | 5 |
+
+133 of the 141 rolling starts name `vod_index_pending`: the title had no index
+when it was played. That is still the largest cost by far.
+
 ## 4. Broken or not on the intended path
 
 Ordered by measured cost.
@@ -259,4 +278,4 @@ change deployed; older rolling rows read `not recorded`.
 | First-frame reports from the Linux player | all 15 Linux starts in the initial reading were unobserved |
 | Reports for every Apple start | 13 of 47 native starts with a recorded publication had a pair in the latest reading |
 | Exact index availability when the start was routed | current badge and historical reason can differ |
-| Enforced fleet start-time budget | the benchmark exposes paths over 3 s for review |
+| Enforced fleet start-time budget | `--check` reports a path that got worse, not one that was always over 3 s |

@@ -216,6 +216,7 @@ fn partial_coverage_preserves_legacy_settings_facts_and_reports_the_enabled_poli
 
 fn test_delivery(method: &'static str, started_unix: i64) -> Delivery {
     Delivery {
+        shared: None,
         stop_kind: None,
         stop_id: None,
         vod_observation: None,
@@ -364,6 +365,7 @@ fn clustered_activity_attributes_answered_rows_and_names_missing_nodes() {
                         workers: None,
                         node_id: "node-b".to_owned(),
                         deliveries: vec![ActivityDelivery {
+                            shared: None,
                             stop_id: None,
                             vod_observation: None,
                             method: "direct".to_owned(),
@@ -510,6 +512,42 @@ fn source_processed_stop_selects_only_the_answered_owner() {
     let missing =
         PeerActivityRead::Peers(vec![("source-node".into(), PeerActivityOutcome::TimedOut)].into());
     assert!(source_processed_owner(&missing, &id).is_err());
+}
+
+/// A shared stream with no processed work is in no `source_processed` list;
+/// its Stop still finds the node from the delivery row that names it.
+#[test]
+fn a_shared_streams_stop_finds_its_node_from_the_delivery_row() {
+    let id = format!("source-s-{}", "a".repeat(64));
+    let snapshot: crate::http::internal_activity::ActivitySnapshot =
+        serde_json::from_value(serde_json::json!({
+            "node_id": "source-node",
+            "deliveries": [{
+                "method": "direct", "user": "Shared viewer", "title": "Shared playback",
+                "file_id": 0, "item_id": 0, "started_unix": 100, "idle_seconds": 0,
+                "delivered_bytes": null, "delivered_bps": null,
+                "shared": {
+                    "stop_id": id, "title": "The film", "file_id": 7, "item_id": 9, "recipient_name": "Riley",
+                    "viewer": "3F9A000000000001", "open": true
+                }
+            }]
+        }))
+        .expect("Source activity snapshot");
+    let row = ClusterDelivery::peer(snapshot.deliveries[0].clone(), "source-node".into());
+    assert_eq!(row.stop_kind, Some("shared"));
+    assert_eq!(row.stop_id.as_deref(), Some(id.as_str()));
+    assert_eq!((row.file_id, row.item_id), (7, 9));
+    let member = finish_shared_rows(vec![row], false).remove(0);
+    assert!(member.shared.is_none() && member.stop_kind.is_none() && member.stop_id.is_none());
+    assert_eq!((member.file_id, member.item_id), (0, 0));
+    let peers = PeerActivityRead::Peers(
+        vec![(
+            "source-node".into(),
+            PeerActivityOutcome::Answered(Box::new(snapshot)),
+        )]
+        .into(),
+    );
+    assert_eq!(source_processed_owner(&peers, &id), Ok(Some("source-node")));
 }
 
 #[test]
@@ -2303,6 +2341,7 @@ fn the_header_pill_counts_running_background_jobs_only() {
     .expect("running jobs show");
     assert_eq!(pill.kind, "background_jobs");
     assert_eq!(pill.label, "3 background jobs running");
+    assert_eq!(pill.count, Some(3), "the client adds counts, not labels");
     let one = running_jobs_activity(&[count("probe", "running", 1)]).expect("one");
     assert_eq!(one.label, "1 background job running");
 }
@@ -2380,4 +2419,49 @@ fn recording_pill_names_the_channel_and_time_left_and_nothing_private() {
         super::dvr_activity_detail(&capture(-5)),
         "2.1 Harbour One · 0 min left"
     );
+}
+
+/// Another node's room for an output preparation comes from its Activity
+/// snapshot. A peer that did not answer, or that predates the field, says
+/// nothing, so its queued rows never show a guessed reason.
+#[test]
+fn a_peers_output_room_is_read_from_its_snapshot_and_never_guessed() {
+    use crate::http::internal_activity::{ActivitySnapshot, NodeWork};
+    let answered = |node: &str, room: Option<i64>| {
+        let mut snapshot: ActivitySnapshot =
+            serde_json::from_value(serde_json::json!({"node_id": node, "deliveries": []}))
+                .expect("snapshot");
+        snapshot.node_work = Some(NodeWork {
+            output_room_bytes: room,
+            ..NodeWork::default()
+        });
+        let wire = serde_json::to_value(&snapshot).expect("wire");
+        let decoded: ActivitySnapshot = serde_json::from_value(wire).expect("decode");
+        (
+            node.to_owned(),
+            PeerActivityOutcome::Answered(Box::new(decoded)),
+        )
+    };
+    let peers = PeerActivityRead::Peers(
+        vec![
+            answered("full", Some(0)),
+            answered("older", None),
+            answered("unasked", Some(7)),
+            ("silent".to_owned(), PeerActivityOutcome::TimedOut),
+        ]
+        .into(),
+    );
+    let asked = ["full", "older", "silent"].map(str::to_owned).into();
+    assert_eq!(
+        peer_output_rooms(&peers, &asked),
+        HashMap::from([("full".to_owned(), 0)])
+    );
+    assert!(peer_output_rooms(&PeerActivityRead::DirectoryUnavailable, &asked).is_empty());
+
+    let household = NodeWork {
+        output_room_bytes: Some(1),
+        ..NodeWork::default()
+    }
+    .for_household();
+    assert_eq!(household.output_room_bytes, None, "administrators only");
 }

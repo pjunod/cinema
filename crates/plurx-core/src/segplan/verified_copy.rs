@@ -843,6 +843,17 @@ mod tests {
             let Some(Unit::Fragment(merged)) = reader.next_unit().expect("merged AV") else {
                 panic!("fragment");
             };
+            if index == 0 {
+                let audio = merged.track(audio_id).expect("the first cut has sound");
+                let video = merged
+                    .track(init.video().expect("video").id)
+                    .expect("the first cut has pictures");
+                assert_eq!(
+                    audio.runs[0].data_offset, merged.mdat_payload.start,
+                    "a shared copy's sound leads its pictures"
+                );
+                assert!(video.runs[0].data_offset > audio.runs[0].data_offset);
+            }
             if let Some(audio) = merged.track(audio_id) {
                 audio_ticks += audio.duration();
                 audio_samples += audio.sample_count();

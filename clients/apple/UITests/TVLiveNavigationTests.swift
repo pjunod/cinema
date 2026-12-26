@@ -107,6 +107,61 @@ final class TVLiveNavigationTests: TVNavigationTestCase {
 
     }
 
+    /// Small, Medium and Large resize the picture where it is, on the page;
+    /// Full is the same press as selecting the picture. One tuner session
+    /// carries through all of it.
+    func testPictureSizesResizeInPlaceAndFullOpensFullScreen() throws {
+        let server = try TVNavigationServer()
+        let origin = try server.start()
+        defer { server.stop() }
+        let app = openSignIn(origin: origin)
+        defer { app.terminate() }
+        signInToFixture(in: app)
+        let tab = app.viewerTab("Live TV")
+        reachForSetup(tab, in: app, limit: 8)
+        remote.press(.select)
+        let channel = app.buttons["live-tv-channel-12.1"]
+        reachForSetup(channel, in: app, limit: 8)
+        remote.press(.select)
+        let reveal = app.buttons["live-player-reveal"]
+        XCTAssertTrue(reveal.waitForExistence(timeout: 15), app.debugDescription)
+        remote.press(.menu)
+        assertFocus(channel, in: app, context: "Full screen Back returns to the page with the picture playing")
+        let picture = app.buttons["live-picture"]
+        XCTAssertTrue(picture.waitForExistence(timeout: 5), app.debugDescription)
+
+        var widths: [CGFloat] = []
+        for size in ["small", "medium", "large"] {
+            let control = app.buttons["live-picture-" + size]
+            reachForSetup(control, in: app, limit: 16)
+            remote.press(.select)
+            let chosen = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in control.isSelected }, object: nil)
+            XCTAssertEqual(XCTWaiter.wait(for: [chosen], timeout: 3), .completed, app.debugDescription)
+            assertFocus(control, in: app, context: "Picture \(size) keeps focus after resizing")
+            widths.append(picture.frame.width)
+            XCTAssertFalse(reveal.exists, "A size is a size of the page's picture, not full screen")
+        }
+        XCTAssertLessThan(widths[0], widths[1], "Medium is larger than Small")
+        XCTAssertLessThan(widths[1], widths[2], "Large is larger than Medium")
+
+        let guide = app.buttons["Guide"]
+        reachForSetup(guide, in: app, limit: 16)
+        remote.press(.select)
+        XCTAssertTrue(app.scrollViews["live-guide-grid"].waitForExistence(timeout: 5), app.debugDescription)
+        let medium = app.buttons["live-picture-medium"]
+        XCTAssertTrue(medium.isSelected, "Guide keeps its own size; On now was left at Large")
+        reachForSetup(medium, in: app, limit: 16)
+        assertFocus(medium, in: app, context: "Guide with the picture above the grid")
+
+        let full = app.buttons["live-picture-full"]
+        reachForSetup(full, in: app, limit: 6)
+        assertFocus(full, in: app, context: "Picture Full")
+        remote.press(.select)
+        XCTAssertTrue(reveal.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertEqual(server.requestCount("POST /api/v1/live-tv/channels/news/sessions"), 1,
+                       "Resizing and going full screen never retune")
+    }
+
     func testLiveFullscreenRevealMoreReportAndBackRetainSession() throws {
         let server = try TVNavigationServer(activeDvrRecording: true)
         let origin = try server.start()
