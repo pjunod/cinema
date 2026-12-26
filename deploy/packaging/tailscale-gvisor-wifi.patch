@@ -5,7 +5,7 @@
  // limitations under the License.
  
 +// Modified for Cinema: slow start resumes if the rise in delay that ended it
-+// passes, and a spurious timeout gives its slow start threshold back (RFC 4015).
++// passes.
 +
  package tcp
  
@@ -21,7 +21,7 @@
  )
  
  // cubicState stores the variables related to TCP CUBIC congestion
-@@ -63,9 +70,47 @@
+@@ -63,6 +70,17 @@
  	// RTO.
  	numCongestionEvents int
  
@@ -36,40 +36,10 @@
 +	// delayExitWMax and delayExitWLastMax are WMax and WLastMax from before.
 +	delayExitWMax, delayExitWLastMax float64
 +
-+	// beforeRTO is what to restore if the last timeout proves spurious.
-+	beforeRTO cubicBeforeRTO
-+
  	s *sender
  }
  
-+// cubicBeforeRTO holds the state that HandleRTOExpired changes, except SndCwnd.
-+type cubicBeforeRTO struct {
-+	valid               bool
-+	ssthresh            int
-+	wMax, wLastMax, k   float64
-+	numCongestionEvents int
-+}
-+
-+// undoSpuriousRTO restores the slow start threshold that a spurious timeout
-+// reduced. SndCwnd returns to it by slow start, as in RFC 4015 section 3.2,
-+// so that the restored window is not sent as one burst.
-+//
-+// +checklocks:c.s.ep.mu
-+func (c *cubicState) undoSpuriousRTO() {
-+	b := c.beforeRTO
-+	if !b.valid {
-+		return
-+	}
-+	c.beforeRTO = cubicBeforeRTO{}
-+	c.s.Ssthresh = b.ssthresh
-+	c.WMax, c.WLastMax, c.K = b.wMax, b.wLastMax, b.k
-+	c.numCongestionEvents = b.numCongestionEvents
-+}
-+
- // newCubicCC returns a partially initialized cubic state with the constants
- // beta and c set and t set to current time.
- //
-@@ -124,7 +169,9 @@
+@@ -124,7 +142,9 @@
  // that two detection algorithms run in parallel ('ACK train' and 'Delay
  // increase').  The RFC version includes only the latter algorithm and adds an
  // intermediate phase called Conservative Slow Start, which is not implemented
@@ -80,13 +50,18 @@
  //
  // +checklocks:c.s.ep.mu
  func (c *cubicState) updateHyStart(rtt time.Duration, ackTime tcpip.MonotonicTime) {
-@@ -165,8 +212,41 @@
+@@ -164,9 +184,46 @@
+ 		)
  		if c.CurrRTT >= (c.LastRTT + thresh) {
  			// Triggered HyStart safe exit threshold
++			if c.s.Ssthresh == InitialSsthresh {
++				// The ACK train did not end slow start on this same ACK. If
++				// it did, a lower RTT later must not undo that.
++				c.delayExitRTT = c.LastRTT + thresh
++				c.delayExitRounds = 0
++				c.delayExitWMax, c.delayExitWLastMax = c.WMax, c.WLastMax
++			}
  			c.s.Ssthresh = c.s.SndCwnd
-+			c.delayExitRTT = c.LastRTT + thresh
-+			c.delayExitRounds = 0
-+			c.delayExitWMax, c.delayExitWLastMax = c.WMax, c.WLastMax
 +		}
 +	}
 +}
@@ -122,7 +97,7 @@
  }
  
  // +checklocks:c.s.ep.mu
-@@ -211,7 +291,17 @@
+@@ -211,7 +268,17 @@
  // +checklocks:c.s.ep.mu
  // +checklocksexclude:c.s.rtt.rttMutex
  func (c *cubicState) Update(packetsAcked int, rtt time.Duration, ackTime tcpip.MonotonicTime) {
@@ -141,54 +116,20 @@
  		c.updateHyStart(rtt, ackTime)
  	}
  	if c.s.SndCwnd < c.s.Ssthresh {
-@@ -278,6 +368,9 @@
+@@ -278,6 +345,8 @@
  //
  // +checklocks:c.s.ep.mu
  func (c *cubicState) HandleLossDetected() {
 +	c.delayExitRTT = 0
-+	c.beforeRTO = cubicBeforeRTO{}
 +
  	// See: https://tools.ietf.org/html/rfc8312#section-4.5
  	c.numCongestionEvents++
  	c.T = c.s.ep.stack.Clock().NowMonotonic()
-@@ -292,6 +385,19 @@
+@@ -292,6 +361,7 @@
  //
  // +checklocks:c.s.ep.mu
  func (c *cubicState) HandleRTOExpired() {
 +	c.delayExitRTT = 0
-+	if c.s.SndCwnd > 1 {
-+		// Otherwise this timeout follows another, whose saved state stands.
-+		c.beforeRTO = cubicBeforeRTO{
-+			valid:               true,
-+			ssthresh:            max(c.s.Ssthresh, c.s.SndCwnd),
-+			wMax:                c.WMax,
-+			wLastMax:            c.WLastMax,
-+			k:                   c.K,
-+			numCongestionEvents: c.numCongestionEvents,
-+		}
-+	}
-+
  	// See: https://tools.ietf.org/html/rfc8312#section-4.6
  	c.T = c.s.ep.stack.Clock().NowMonotonic()
  	c.numCongestionEvents = 0
---- a/pkg/tcpip/transport/tcp/snd.go
-+++ b/pkg/tcpip/transport/tcp/snd.go
-@@ -11,6 +11,8 @@
- // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- // See the License for the specific language governing permissions and
- // limitations under the License.
-+
-+// Modified for Cinema: a spurious timeout is undone (RFC 4015).
- 
- package tcp
- 
-@@ -1519,6 +1521,9 @@
- 	// number of timeout recoveries.
- 	if s.state == tcpip.RTORecovery {
- 		s.ep.stack.Stats().TCP.SpuriousRTORecovery.Increment()
-+		if c, ok := s.cc.(*cubicState); ok {
-+			c.undoSpuriousRTO()
-+		}
- 	}
- }
- 

@@ -86,7 +86,6 @@ class TailscaleProgramsTest(unittest.TestCase):
                 (directory / file).write_text(hunks)
             tool().patched(directory)
             tcp = directory / "pkg/tcpip/transport/tcp"
-            self.assertIn("c.undoSpuriousRTO()", (tcp / "snd.go").read_text())
             self.assertIn("c.checkDelayExit(", (tcp / "cubic.go").read_text())
             # A source the patch does not fit, here because it already has it.
             with self.assertRaises(subprocess.CalledProcessError):

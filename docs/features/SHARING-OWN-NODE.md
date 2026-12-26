@@ -297,20 +297,17 @@ Tailscale app reached 114-168. A 71 Mbit/s film stalled. Two causes:
 - A pause longer than the retransmission timeout cut the rate. gVisor saw that
   the timeout was false, but only counted it.
 
-`deploy/packaging/tailscale-gvisor-wifi.patch` lets slow start resume when the
-delay that ended it goes away within 20 round trips, and undoes the second as RFC
-4015 describes. A loss, a timeout, or a sender that runs out of data cancels the
-return, so a real queue or a pause in a film does not trigger it.
+`deploy/packaging/tailscale-gvisor-wifi.patch` fixes the first: slow start resumes
+when the delay that ended it goes away within 20 round trips. A loss, a timeout,
+or a sender that runs out of data cancels the return, so a real queue or a pause
+in a film does not trigger it. The second is left to gVisor (gvisor/gvisor#17022):
+the undo this patch once had could also reverse the response to a real loss.
 
-The same change to current gVisor (gvisor/gvisor#18985) ran 45 alternating pairs
-over that Wi-Fi network, without Tailscale around it: the median went from 74 to
-255 Mbit/s, and it was faster in 42 pairs. Simulations of the patch on Tailscale's
-gVisor (3,040 transfers) found no change on steady links, with deep queues or
-between pauses, and about twice the speed where delay varies. The cost is a longer
-queue there, three times as long at the 95th percentile. At 5 ms round trips the
-gain is small. This form of the patch has not yet carried a film in a built
-Tailscale. An earlier form kept growing while it checked the delay; it slowed some
-steady links and was dropped. `TS_NETSTACK_ENABLE_RACK` made the real link slower.
+Measured with that undo still in place, on current gVisor without Tailscale around
+it (gvisor/gvisor#18985), 45 alternating pairs over that Wi-Fi network went from a
+median of 74 to 255 Mbit/s. The patch as it is now is being measured again, and has
+not yet carried a film in a built Tailscale. The cost is a longer queue where delay
+varies. `TS_NETSTACK_ENABLE_RACK` made the real link slower.
 
 Only the macOS build carries the patch. The Linux packages and the Docker images
 use Tailscale's own programs, which have the same code, so a sender there is

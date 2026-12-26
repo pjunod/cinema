@@ -1059,7 +1059,7 @@ macOS archive carry the `tailscale` and `tailscaled` 1.104.7 programs. The
 images copy them unmodified from Tailscale's multi-arch image pinned by digest
 in the `Dockerfile`; the Linux packages carry Tailscale's own static build
 unmodified; the macOS archive carries a build of the release source, signed with
-Cinema's certificate. That build changes two files of gVisor, the network stack
+Cinema's certificate. That build changes one file of gVisor, the network stack
 Tailscale uses ([patch](deploy/packaging/tailscale-gvisor-wifi.patch); gVisor is
 under the [Apache License 2.0](licenses/gvisor-Apache-2.0.txt), Copyright The
 gVisor Authors). `deploy/packaging/tailscale.json` pins the
