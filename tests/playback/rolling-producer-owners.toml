@@ -3305,7 +3305,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-http/src/http/desktop_control/tests.rs" = 3
 "crates/plurxd-http/src/http/developer.rs" = 6
 # The owner-slot regression test runs the real manager reap_loop as a test task and aborts and joins it.
-"crates/plurxd-http/src/http/direct_start_failure_tests.rs" = 1
+# The slow-trial regression test runs the trial's cleanup as a second test task and joins it.
+"crates/plurxd-http/src/http/direct_start_failure_tests.rs" = 2
 "crates/plurxd-http/src/http/dvr.rs" = 1
 "crates/plurxd-http/src/http/extract.rs" = 3
 "crates/plurxd-http/src/http/fix_match.rs" = 1
@@ -5435,7 +5436,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/developer.rs" = 5
 # direct_start_failure_tests.rs 7 -> 10: the owner-slot regression test bounds each release wait by
 # a 5 s timeout and polls at 5 ms, and lets the spawned reaper start (test-only, no production timer).
-"crates/plurxd-http/src/http/direct_start_failure_tests.rs" = 11
+# 11 -> 14: the capacity-sample regression tests bound and poll one settle, and one trial cleanup takes 1.5 s.
+"crates/plurxd-http/src/http/direct_start_failure_tests.rs" = 14
 # Bound the accepted-platform scheduling hint by the preparation store budget.
 "crates/plurxd-http/src/http/extract.rs" = 2
 "crates/plurxd-http/src/http/file_grants.rs" = 1
