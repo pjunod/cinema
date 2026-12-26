@@ -219,6 +219,38 @@ class Controller internal constructor(
             System.identityHashCode(pipeline), force)
     }
 
+    /**
+     * Reads the decoder's own dropped-frame count. Media3 reports drops in
+     * batches of 50, which a steady loss of a few frames fills too slowly.
+     */
+    private fun sampleFrameDropFinding(positionMs: Long, nowMs: Long) {
+        val counters = runCatching { player.videoDecoderCounters }.getOrNull()
+        counters?.ensureUpdated()
+        val size = player.videoSize
+        val evidence = FrameDropEvidence(
+            // The attached decoder's own proof of a picture. `establishedPlayback`
+            // cannot answer this: a pending reopen clears it over a stream that
+            // is still playing.
+            rendered = (counters?.renderedOutputBufferCount ?: 0) > 0,
+            advancing = presentationForeground && player.isPlaying,
+            changing = playbackIntent.pendingSeek != null || directedChangeOutstanding(directedChange) ||
+                // A prepared successor decodes beside this stream, so drops
+                // then say nothing about the stream alone.
+                preparedPlayer != null || stallGuard.requestPending,
+            runwayMs = player.bufferedPosition - player.currentPosition,
+        )
+        framesKeepDropping = frameDropFinding.observe(
+            // A new session, decoder or raster is a new stream to the viewer.
+            stream = listOf(player, sessionId, progressiveStreamId, counters?.let(System::identityHashCode), size.width, size.height),
+            nowMs = nowMs,
+            positionMs = positionMs,
+            rate = player.playbackParameters.speed,
+            dropped = counters?.droppedBufferCount?.toLong(),
+            playing = evidence.playing,
+            eligible = evidence.eligible,
+        )
+    }
+
     /** One `prepared_seam` beacon. Observation only; nothing reads it back. */
     private fun reportPreparedSeam(
         outcome: String,
@@ -300,7 +332,11 @@ class Controller internal constructor(
                             player.bufferedPosition - player.currentPosition >= 10_000L)) {
                     val evidence = autoDecodePressure.evidence
                     scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
-                        if (noteAutoDecodeFailure(pressure = evidence)) restartAt(realPosition(), "decode-quality")
+                        if (noteAutoDecodeFailure(pressure = evidence)) {
+                            frameDropFinding.autoReopens()
+                            framesKeepDropping = false
+                            restartAt(realPosition(), "decode-quality")
+                        }
                     }
                 }
             }
@@ -413,7 +449,7 @@ class Controller internal constructor(
     private var compatibilityRemuxUsed = false
 
     /** One final H.264 compatibility transcode; failure after that is terminal. */
-    private var compatibilityTranscodeUsed = false
+    private var compatibilityTranscodeUsed = playbackIntent.originalRefused
     /**
      * The media epoch whose missing picture reached the rescue ladder, and the
      * failure raised for it. The epoch, not the player: a reopen keeps the
@@ -430,7 +466,11 @@ class Controller internal constructor(
     private var forceCompatibilityRemux = false
 
     /** Set by the rescue: this playback must re-encode, whatever the plan said. */
-    private var forceCompatibilityTranscode = false
+    private var forceCompatibilityTranscode = playbackIntent.originalRefused
+
+    /** Original is not offered for a title whose own bytes the device refused. */
+    internal var originalRefused: Boolean by mutableStateOf(playbackIntent.originalRefused)
+        private set
 
     /** Once a real frame rendered, a later fault is transport, not capability. */
     private var establishedPlayback = false
@@ -1195,6 +1235,15 @@ class Controller internal constructor(
 
     private fun currentPausedRetirement(): PausedRetirement? =
         pausedRetirement?.takeIf { it.sessionId == sessionId }
+
+    /**
+     * The session this client told the server it was finished with, by
+     * reporting the end of the title. Like [pausedRetirement] it names the
+     * session, so a successor retires it by identity.
+     */
+    @Volatile private var endDemandedSession: String? = null
+
+    private fun sessionEndedByClient(): Boolean = sessionId != null && endDemandedSession == sessionId
     private var activeMediaPath: String? = null
 
     private val playbackTelemetry = ControllerPlaybackTelemetry(
@@ -1375,6 +1424,10 @@ class Controller internal constructor(
     var statusPollingVisible: () -> Boolean = { false }
     var playbackStallCount by mutableIntStateOf(0)
         private set
+    private val frameDropFinding = FrameDropFinding()
+    /** Whether Playback info says that frames keep dropping. */
+    var framesKeepDropping by mutableStateOf(false)
+        private set
     /** Whether a frame has been presented, and the opening's time to first frame. */
     private val firstFrame = FirstFrameRecord()
     val lastTimeToFirstFrameMs: Long?
@@ -1418,7 +1471,8 @@ class Controller internal constructor(
      * wasteful.
      */
     /** Every catalogue this playback adopts passes [autoCandidatesFor]. */
-    private var autoCatalog: List<tv.plurx.app.data.QualityCandidate> = plan.qualityCandidates
+    private var autoCatalog: List<tv.plurx.app.data.QualityCandidate> =
+        autoCandidatesFor(plan.qualityCandidates, forceCompatibilityTranscode)
         set(value) { field = autoCandidatesFor(value, forceCompatibilityTranscode) }
     private var continuousAutoRequest = 0L
     private var continuousAutoEpoch = 0L
@@ -1733,6 +1787,9 @@ class Controller internal constructor(
                 sinkRetryUsed = true
                 // PlayerScreen's ordinary reload asks for a fresh Caps.snapshot
                 // and /decision before attaching its replacement controller.
+                // That decision is for the new output; a refusal recorded for
+                // the old one must not override it.
+                playbackIntent.clearOriginalRefused()
                 replan(realPosition(), "audio-route", playbackIntent.desiredQuality)
                 raiseRecoveryStep(refusal, "Checking the changed audio output.")
             }
@@ -1816,6 +1873,10 @@ class Controller internal constructor(
         val position = realPosition()
         compatibilityTranscodeUsed = true
         forceCompatibilityTranscode = true
+        playbackIntent.noteOriginalRefused()
+        originalRefused = true
+        // "Retry Original" would ask for the bytes just refused.
+        if (retainedQualityRequest == PlaybackQuality.Original) retainedQualityRequest = null
         // The standing Auto candidate names the bytes the device just refused.
         // Re-reading the catalogue drops the copy routes, and the withdrawn
         // candidate leaves the choice of an encoded route to the server.
@@ -1868,6 +1929,27 @@ class Controller internal constructor(
                     detail = "parked at ${parkedAt}ms; Play reopens",
                 )
                 surfaceOwner.logOnly(mediaMutationEpoch, "paused error parked (${error.errorCodeName})")
+                return
+            }
+            // The title ended, this client released its session, and something
+            // moved the player back into it without going through [executeSeek].
+            if (reopensEndedSession(sessionEndedByClient(), mediaCompatibilityFailure)) {
+                // A seek that went to the end never presents, so its target can
+                // outlive it. Where the player was moved to is newer.
+                val staleTarget = playbackIntent.pendingSeek?.targetMs
+                if (staleTarget != null && plan.durationMs > 0 && staleTarget >= plan.durationMs) {
+                    playbackIntent.beginSeek(realPosition(), realPosition())
+                    sampleTargetPresentationDeadline()
+                }
+                val position = positionForPlaybackIntent()
+                playbackTelemetry.report(
+                    event = "playback_ended_session_reopen",
+                    level = "info",
+                    message = error.errorCodeName,
+                    code = error.errorCode,
+                    detail = "position_ms=$position",
+                )
+                restartAt(position, "ended-session")
                 return
             }
             if (error === unreadablePictureFailure) {
@@ -2346,6 +2428,7 @@ class Controller internal constructor(
                 // sample (contract §3.4): no second detector and no second
                 // timer, just the reading the stall tracker already took.
                 sampleSurface(mediaPositionMs, observedAtMs)
+                sampleFrameDropFinding(mediaPositionMs, observedAtMs)
                 if (openStall != null) {
                     autoUpgradeEvidence.bind(autoTransfersByPlayer[player], mediaMutationEpoch, observedAtMs)
                     autoUpgradeEvidence.stalled(observedAtMs)
@@ -2506,6 +2589,7 @@ class Controller internal constructor(
         playbackIntent.noteViewerDestination()
         resetAutoQualityBudgetForViewer()
         val t = targetMs.coerceIn(0, if (plan.durationMs > 0) plan.durationMs else Long.MAX_VALUE)
+        if (staysAtEnd(t)) return
         enqueueSeek { playbackIntent.beginSeek(t, realPosition()) }
     }
 
@@ -2515,10 +2599,26 @@ class Controller internal constructor(
         effectiveProcessingGeneration = null
         playbackIntent.noteViewerDestination()
         resetAutoQualityBudgetForViewer()
+        if (staysAtEnd(realPosition() + deltaMs)) return
         enqueueSeek {
             playbackIntent.beginRelativeSeek(deltaMs, realPosition(), plan.durationMs)
         }
     }
+
+    private fun finishedEndMs(): Long? =
+        finishedTitleEndMs(player.playbackState == Player.STATE_ENDED, realPosition(), plan.durationMs)
+
+    /** Asked of the player and not of the released session: this very seek
+     * would otherwise publish the end, and then find the session released. */
+    private fun staysAtEnd(targetMs: Long): Boolean = !directTransport && !progressiveTransport &&
+        seekStaysAtEnd(finishedEndMs(), playbackIntent.pendingSeek?.targetMs, targetMs)
+
+    /** The title finished and the viewer has not sought back into it. The old
+     * player still reads ended while a seek back opens its new session. */
+    val restsAtEnd: Boolean
+        get() = player.playbackState == Player.STATE_ENDED && playbackIntent.pendingSeek.let { pending ->
+            pending == null || pending.targetMs >= (finishedEndMs() ?: Long.MIN_VALUE)
+        }
 
     private fun enqueueSeek(begin: () -> PlaybackIntent.PendingSeek) {
         if (!playbackControlBootstrapFence.isActive()) return
@@ -2619,9 +2719,10 @@ class Controller internal constructor(
                 armTrackSelections()
             }
             // A cached session holds the whole stream: native seeking, no
-            // session churn. A live one can't be range-sought, so it reopens.
+            // session churn. A live one can't be range-sought, and one this
+            // client ended is gone from the server, so those reopen.
             PlaybackMediaTransport.HlsCopy,
-            PlaybackMediaTransport.HlsTranscode -> if (sessionIsVod) {
+            PlaybackMediaTransport.HlsTranscode -> if (seeksInsideSession(sessionIsVod, sessionEndedByClient())) {
                 progressiveCaptions.ownedMediaMutation { player.seekTo(t) }
                 incumbentPresented = false
                 playbackTelemetry.prepared(attempt)
@@ -4751,6 +4852,7 @@ class Controller internal constructor(
                         }
                 },
                 onGaveUp = ::controlReportingGaveUp,
+                onEndDemanded = { endDemandedSession = claim.sessionId },
             )
         }
     }

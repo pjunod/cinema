@@ -2517,6 +2517,61 @@ impl TranscodeManager {
         self.caps.vaapi_hdr_policy
     }
 
+    /// What the catalogue's whole-title pass proved about this source's layer
+    /// pairing, for the receipts of the windows about to be rendered. It only
+    /// describes the title: a missing, late or unreadable record is unproven
+    /// and never fails a start. The read itself can take up to 250 ms of the
+    /// start's preparation time.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) async fn title_pairing(
+        &self,
+        file: &plurx_core::domain::MediaFile,
+        mode: plurx_core::transcode::dv_processing::DvProcessingMode,
+        video_stream: u32,
+        helper_identity: &str,
+        probe_json: Option<&str>,
+    ) -> plurx_core::transcode::dv_processing::DvTitlePairing {
+        use plurx_core::transcode::dv_processing::{DvProcessingMode, DvTitlePairing};
+        if mode != DvProcessingMode::Fel {
+            return DvTitlePairing::Unproven;
+        }
+        let read = tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            self.store.dv_refit_title(file.id),
+        );
+        let title = match read.await {
+            Ok(Ok(title)) => title,
+            Ok(Err(error)) => {
+                tracing::warn!(target: "plurxd::dv", file_id = file.id, %error,
+                    "title pairing record unavailable");
+                None
+            }
+            Err(_) => {
+                tracing::warn!(target: "plurxd::dv", file_id = file.id,
+                    "title pairing record did not answer in time");
+                None
+            }
+        };
+        let pairing = title.map_or(DvTitlePairing::Unproven, |title| {
+            title.pairing(
+                file.size,
+                file.mtime,
+                i64::from(video_stream),
+                helper_identity,
+                probe_json
+                    .and_then(plurx_core::scan::dv_title::DvTitleStats::from_probe_json)
+                    .filter(|stats| stats.complete)
+                    .map(|stats| stats.decoded_frames),
+            )
+        });
+        // Every FEL route passes here once per recipe, including the native
+        // splice, whose publication path logs no receipt.
+        tracing::info!(target: "plurxd::dv", file_id = file.id,
+            title_pairing = %serde_json::to_string(&pairing).expect("bounded pairing record"),
+            "FEL recipe cites the title's pairing record");
+        pairing
+    }
+
     /// The title's FEL qualification verdict for this renderer and recipe:
     /// `Ok` admits the reconstruction; every other answer is the reason the
     /// play keeps the plain conversion. A missing verdict asks for the title
@@ -4988,7 +5043,9 @@ impl TranscodeManager {
                             return Err("complete-title display-target scan changed during preparation".into());
                         }
                     }
-                    let mut runtime = RuntimeRecipe { adaptive_terminal: std::sync::OnceLock::new(), tools, source, source_offsets, source_frame_probe,
+                    let title_pairing = self.title_pairing(file, mode, retained.0.decode().input_video_stream(),
+                        &tools.refit_helper_identity(), planning.probe_json.as_deref()).await;
+                    let mut runtime = RuntimeRecipe { title_pairing, adaptive_terminal: std::sync::OnceLock::new(), tools, source, source_offsets, source_frame_probe,
                         source_tick, source_origin, native_bl, source_clock, preferences,
                         enhancement_index: plurx_core::scan::dv_layers::enhancement_index(&document),
                         display_target,

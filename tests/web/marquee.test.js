@@ -49,11 +49,22 @@ test("layout, palette, appearance and poster size stay independent; leaving Marq
  assert.equal(e.vars.get("--info"),"#1d5fbf");assert.equal(e.vars.get("--text-3"),"#656a79");
  e.stored.set("plurx_layout","meridian");e.run("applyLayout()");assert.equal(e.root.dataset.theme,"marquee","layout change keeps the palette");
  e.stored.set("plurx_theme","classic");e.run("applyTheme()");
- for(const key of ["--info","--text-3"])assert.equal(e.vars.has(key),false,key+" removed on leaving Marquee");
+ assert.equal(e.vars.has("--text-3"),false,"--text-3 removed on leaving Marquee");
  const classic=engine({plurx_theme:"classic",plurx_appearance:"light"});
  const theme=vars=>new Map([...vars].filter(([key])=>key!=="--poster"));
  assert.deepEqual(theme(e.vars),theme(classic.vars),"Classic light restored exactly");
  e.stored.set("plurx_layout","classic");e.run("applyLayout()");assert.equal(e.root.dataset.layout,"classic");
+});
+test("information is blue in every palette, never a red or amber accent",()=>{
+ // Transcode, Direct Stream and changed values draw in this role; an accent there reads as a fault.
+ const e=engine(),failures=[];
+ for(const id of e.run("Object.keys(THEMES)"))for(const mode of ["dark","light"]){
+  e.stored.set("plurx_theme",id);e.stored.set("plurx_appearance",mode);e.run("applyTheme()");
+  const info=e.vars.get("--info"),[r,g,b]=[1,3,5].map(at=>parseInt(info.slice(at,at+2),16));
+  if(!(b>r&&b>g))failures.push(`${id}/${mode} ${info}`);
+  for(const ground of ["--bg","--panel"])if(e.run(`themeContrast(${JSON.stringify(info)},${JSON.stringify(e.vars.get(ground))})`)<4.5)failures.push(`${id}/${mode} ${info} on ${ground}`);
+ }
+ assert.deepEqual(failures,[]);
 });
 test("every other palette resolves its action role exactly as before",()=>{
  const e=engine();

@@ -258,10 +258,13 @@ mod tests {
         assert!(metrics.contains(&line("grant", "unknown", 1)), "{metrics}");
         assert!(metrics.contains(&line("entry", "unknown", 0)), "{metrics}");
         // A local mint is not a seam; its later expiry is an entry refusal.
+        guard.hold_boottime_for_test();
         let short = guard
             .capture_continuous()
             .expect("healthy local BOOTTIME")
-            .expired_for_test();
+            .deadline_after(Duration::from_millis(20))
+            .expect("live local cutoff");
+        guard.advance_held_boottime_for_test(Duration::from_millis(20));
         assert!(short.entry_remaining().is_err());
         let metrics = guard.prometheus();
         assert!(metrics.contains(&line("grant", "unknown", 1)), "{metrics}");
@@ -1757,15 +1760,6 @@ impl ContinuousClockCapture {
         })
     }
 
-    /// A local cutoff that has passed on every clock: it is the instant of the
-    /// capture itself. A test that minted a short live cutoff and slept past it
-    /// failed when a busy machine let the cutoff pass before the mint did.
-    #[cfg(all(test, target_os = "linux"))]
-    pub(crate) fn expired_for_test(&self) -> ContinuousDeadline {
-        self.deadline(Duration::ZERO, ContinuousMint::Local)
-            .expect("the anchor is its own cutoff")
-    }
-
     /// Local mint: fix a cutoff from the original anchor, validated on local
     /// evidence only. A delayed caller therefore expires instead of receiving
     /// a fresh window. Used by local creates and the worker's CONTROL cutoff.
@@ -1886,7 +1880,7 @@ impl ContinuousDeadline {
     /// BOOTTIME now against the fixed original window, read under the
     /// caller's serialized guard state.
     fn boottime_window(&self) -> Result<Duration, ClockRefusal> {
-        let now = continuous_clock_ns()?;
+        let now = self.capture.guard.boottime_ns()?;
         if now < self.capture.captured_ns {
             return Err(ClockRefusal::LocalDiscontinuity);
         }
@@ -2079,6 +2073,9 @@ pub struct ClusterClockGuard {
     advisory_refusals: [[AtomicU64; 4]; 3],
     /// Continuous create-deadline refusals by seam (grant, entry) and cause.
     continuous_refusals: [[AtomicU64; 4]; 2],
+    /// Held BOOTTIME for tests of this guard's cutoffs; 0 reads the real one.
+    #[cfg(all(test, target_os = "linux"))]
+    held_boottime_ns: AtomicU64,
 }
 
 fn wall_ms() -> Option<i64> {
@@ -2101,6 +2098,8 @@ impl ClusterClockGuard {
             continuous_refusals: std::array::from_fn(|_| {
                 std::array::from_fn(|_| AtomicU64::new(0))
             }),
+            #[cfg(all(test, target_os = "linux"))]
+            held_boottime_ns: AtomicU64::new(0),
             inner: Mutex::new(ClockInner {
                 admission_generation: 0,
                 snapshot: ClockSnapshot {
@@ -2176,7 +2175,7 @@ impl ClusterClockGuard {
         // platform clock resolution gives them equal timestamp/counter data.
         static NEXT_CAPTURE: AtomicU64 = AtomicU64::new(1);
         let monotonic_before = Instant::now();
-        let captured_ns = continuous_clock_ns()?;
+        let captured_ns = self.boottime_ns()?;
         let identity = NEXT_CAPTURE
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 current.checked_add(1)
@@ -2192,7 +2191,7 @@ impl ClusterClockGuard {
         let generation = inner.snapshot.clock_generation;
         let before = Instant::now();
         let decision = Self::continuity(&mut inner, before, wall_ms(), Instant::now());
-        if decision.clock_generation != generation || continuous_clock_ns()? < captured_ns {
+        if decision.clock_generation != generation || self.boottime_ns()? < captured_ns {
             return Err(ClockRefusal::LocalDiscontinuity);
         }
         Ok(ContinuousClockCapture {
@@ -2203,6 +2202,34 @@ impl ClusterClockGuard {
             admission_generation: inner.admission_generation,
             captured_ns,
         })
+    }
+
+    /// BOOTTIME as this guard's captures and cutoffs read it.
+    fn boottime_ns(&self) -> Result<u64, ClockRefusal> {
+        #[cfg(all(test, target_os = "linux"))]
+        {
+            let held = self.held_boottime_ns.load(Ordering::Relaxed);
+            if held != 0 {
+                return Ok(held);
+            }
+        }
+        continuous_clock_ns()
+    }
+
+    /// Stop BOOTTIME for this guard at its current value, so a host pause
+    /// cannot expire a cutoff the test still needs live.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn hold_boottime_for_test(&self) {
+        let now = continuous_clock_ns().expect("actual Linux clock");
+        self.held_boottime_ns.store(now, Ordering::Relaxed);
+    }
+
+    /// Move a held BOOTTIME forward, in place of sleeping past a cutoff.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn advance_held_boottime_for_test(&self, by: Duration) {
+        let by = u64::try_from(by.as_nanos()).expect("test advance fits");
+        let held = self.held_boottime_ns.fetch_add(by, Ordering::Relaxed);
+        assert_ne!(held, 0, "hold BOOTTIME before advancing it");
     }
 
     /// Count a continuous-deadline refusal at its seam; pass the result on.
