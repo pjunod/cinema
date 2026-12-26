@@ -1372,7 +1372,7 @@ private fun PlayerContent(
                 }
             } }
         }
-        qualityOptions(plan.ladder).forEach { option -> result += OwnedTrack("quality", "quality:${option.quality.storageValue}", option.label, preferences.playbackQuality == option.quality) {
+        qualityOptions(plan.ladder, controller.originalRefused).forEach { option -> result += OwnedTrack("quality", "quality:${option.quality.storageValue}", option.label, preferences.playbackQuality == option.quality) {
             vm.setPlaybackQuality(option.quality)
             controller.prepareReplacement(option.quality) { position, quality -> onReload(position, "quality", quality) }
             RemoteOutcome.Applied
@@ -2228,7 +2228,7 @@ private fun PlayerContent(
             )
             PlayerPanel.Settings -> PlayerSettings(
                 vm = vm,
-                qualityOptions = qualityOptions(plan.ladder),
+                qualityOptions = qualityOptions(plan.ladder, controller.originalRefused),
                 retainedQuality = controller.retainedQualityRequest,
                 onApplyWithRestart = controller::applyRetainedQualityWithRestart,
                 audioOffsetMs = controller.audioOffsetMs,
