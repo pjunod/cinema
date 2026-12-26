@@ -1,1 +1,0 @@
-- **2026-12-21 · GPU speech write confinement:** Claude. One Intel host: no added time, outside writes refused. Open: daemon run, other GPUs, no size bound. Review pending. [Plan §9](../features/AI-SUBTITLES-ACCELERATION-PLAN.md).
