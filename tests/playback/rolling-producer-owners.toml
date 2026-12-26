@@ -8343,7 +8343,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurx-core/src/process/rlimit.rs" = 2
 "crates/plurx-core/src/process/spawn_faults.rs" = 1
 # Binge: lexical `.status(` matches are BingeClient::status, the Curator binge_status read. No process.
-"crates/plurxd-app/src/binge_tests.rs" = 5
+"crates/plurxd-app/src/binge_tests.rs" = 6
 "crates/plurxd-app/src/job_manager.rs" = 1
 "crates/plurxd-app/src/sharing_asset_client.rs" = 3
 "crates/plurxd-app/src/sharing_client.rs" = 5
