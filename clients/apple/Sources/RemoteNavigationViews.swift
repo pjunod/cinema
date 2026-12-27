@@ -398,8 +398,11 @@ struct RemoteChoicePanel: View {
                 Text(waiting).font(.system(size: MarqueeTVMetrics.body)).foregroundStyle(Palette.muted).padding(20)
             }
             ForEach(choices) { choice in
+                if let heading = RemoteChoice.heading(before: choice, in: choices) {
+                    EncoreSidePanelHeading(text: heading, first: choice.id == choices.first?.id)
+                }
                 Button { navigation.performPhysicalAction { commit(choice) } } label: {
-                    EncoreSidePanelRow(label: choice.label, detail: choice.detail, selected: choice.selected)
+                    EncoreSidePanelRow(label: choice.label, detail: choice.detail, value: choice.value, selected: choice.selected)
                 }
                 .buttonStyle(EncoreSidePanelRowStyle())
                 .focused($nativeChoice, equals: "choice:" + choice.id)
@@ -407,6 +410,7 @@ struct RemoteChoicePanel: View {
                 .id("choice:" + choice.id)
                 .accessibilityIdentifier("choice:" + choice.id)
                 .accessibilityAddTraits(choice.selected ? .isSelected : [])
+                .accessibilityValue(choice.value ?? "")
                 .remoteControl("choice:" + choice.id, label: choice.label, managesFocus: false, observesPhysicalActivation: false, admission: admission) {
                     commit(choice)
                 }
@@ -511,7 +515,7 @@ struct RemoteChoicePanel: View {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(choice.label).lineLimit(2)
                             if let detail = choice.detail {
-                                Text(detail).font(.system(size: encoreLayout ? 23 : 22, weight: .medium)).foregroundStyle(Palette.muted).lineLimit(2)
+                                Text(detail).font(.system(size: 22, weight: .medium)).foregroundStyle(Palette.muted).lineLimit(2)
                             }
                         }
                         if let value = choice.value {
@@ -703,8 +707,6 @@ private struct RemoteChoicePresentation<Panel: View>: ViewModifier {
                         .ignoresSafeArea()
                 }
             }
-            // Encore draws the panel's margin from the screen's own edge.
-            .ignoresSafeArea(edges: encoreLayout ? .horizontal : [])
             .presentationBackground(.clear)
             .background(RemoteOwnedPresentationProbe(navigation: navigation, token: token, scope: scope))
             .interactiveDismissDisabled()
