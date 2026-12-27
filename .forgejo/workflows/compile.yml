@@ -106,7 +106,9 @@ jobs:
           case "$UNITS_SCOPE" in targeted|workspace) ;; *) exit 1 ;; esac
           # Exactly one of a command and a development check.
           if [ -n "$UNITS" ]; then
-            [ -z "$COMMAND" ] && [ -z "$ARTIFACTS" ]
+            # Not `a && b`: under `set -e` a false `a` there does not stop the job.
+            [ -z "$COMMAND" ]
+            [ -z "$ARTIFACTS" ]
             printf '%s' "$UNITS" | grep -Eqx '[a-z0-9][a-z0-9_-]{0,63}( [a-z0-9][a-z0-9_-]{0,63}){0,39}'
             [ "${#UNITS_FILTER}" -le 2000 ]
             case "$UNITS_FILTER" in *$'\n'*|*$'\r'*) exit 1 ;; esac

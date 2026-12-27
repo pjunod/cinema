@@ -1224,7 +1224,20 @@ class CompileWorkflowContractTests(unittest.TestCase):
         self.assertEqual(sorted(published), self.keys.units)
         # That is safe only while a request cannot be both, and only before the
         # step that fails a check, so a failing check still publishes every receipt.
-        self.assertIn('[ -z "$COMMAND" ] && [ -z "$ARTIFACTS" ]', self.compile)
+        check = self.compile.split("      - name: Check the request\n", 1)[1].split("        run: |\n", 1)[1]
+        check = textwrap.dedent(check.split("\n      - ", 1)[0])
+        request = {"ID": "20261226T000000Z-0123abc-0123ab", "SOURCE": "refs/compile/20261226T000000Z-0123abc-0123ab",
+                   "COMMIT": "a" * 40, "UNITS_SCOPE": "workspace", "UNITS_FILTER": "", "COMMAND": "", "ARTIFACTS": "",
+                   "UNITS": ""}
+        for allowed, asked in ((True, {"UNITS": "plurx-plex"}), (True, {"COMMAND": "true", "ARTIFACTS": "Cargo.toml"}),
+                               (False, {"UNITS": "plurx-plex", "COMMAND": "true"}),
+                               (False, {"UNITS": "plurx-plex", "ARTIFACTS": "Cargo.toml"}),
+                               (False, {"UNITS": "plurx-plex", "COMMAND": "true", "ARTIFACTS": "Cargo.toml"}),
+                               (False, {})):
+            with self.subTest(asked=asked):
+                done = subprocess.run(["bash", "-eo", "pipefail", "-c", check], capture_output=True,
+                                      env={"PATH": os.environ["PATH"], **request, **asked})
+                self.assertEqual(done.returncode == 0, allowed, done.stderr)
         self.assertLess(self.compile.rindex("/upload-artifact@"),
                         self.compile.index("- name: Require every named test to pass"))
         self.assertEqual(self.compile.count("inputs.units_scope == 'workspace' && steps.units.outputs.key_"),
