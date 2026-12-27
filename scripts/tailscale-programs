@@ -71,7 +71,12 @@ def macos(output, work):
     fetch(f"https://go.dev/dl/go{pin['macos']['go']}.darwin-arm64.tar.gz",
           pin["macos"]["go_darwin_arm64_sha256"], archive)
     with tarfile.open(archive) as source:
-        source.extractall(work, filter="data")
+        try:
+            source.extractall(work, filter="data")
+        except TypeError:
+            # A Python without extraction filters (Apple's 3.9). The archive
+            # matched its pinned digest above.
+            source.extractall(work)
     go = work / "go/bin/go"
     # Everything Go writes stays in the task's directory, and it neither
     # reads the user's Go settings nor fetches another toolchain.

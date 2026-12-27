@@ -381,6 +381,9 @@ jobs:
             grep -qx "ExecStart=/usr/lib/plurx-control/plurx-service-launch" /usr/lib/systemd/system/plurxd.service
             test -x /usr/bin/plurx-control
             test -x /usr/lib/plurx-control/plurx-recovery
+            # Without these the install would share only through the host.
+            test -x /usr/lib/plurx/tailscale
+            test -x /usr/lib/plurx/tailscaled
             test -f /etc/plurx/installation.json
             su -s /bin/sh plurx -c "echo \$\$ > /tmp/plurxd-smoke.pid; exec env PLURX_DATA_DIR=/var/lib/plurx PLURX_BIND=127.0.0.1:32400 plurxd run" \
               > /tmp/plurxd.log 2>&1 &
