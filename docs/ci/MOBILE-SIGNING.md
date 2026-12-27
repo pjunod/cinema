@@ -15,3 +15,18 @@ ended an in-flight archive despite the runner's three-hour shutdown timeout.
 Do not add `mobile-release` to a general Apple CI runner to unblock a queue:
 the job then fails at export because that user has no Xcode account. The
 private handoff records each controller's paths and registrations.
+
+## Which platforms publish
+
+A push run compares `main` with the commit in each platform's last upload
+receipt (`PLURX_MOBILE_STATE_DIR`). It publishes a platform only when that
+platform's release inputs differ. Several runs queued behind one change
+therefore upload it once, and a platform whose upload failed goes out with the
+next mobile release. A platform with no receipt on `main`'s history uses the
+push range instead. Do not delete receipts to clean up: the next run would then
+fall back to the push range.
+
+A manual run uses the `base_sha` it is given, whether or not the platform was
+uploaded since. Use one to replace a build that a store accepted and then
+rejected in processing. `main` must have moved past that build first: the
+publisher skips a build number it has already submitted.
