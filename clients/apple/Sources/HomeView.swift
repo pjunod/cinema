@@ -176,7 +176,7 @@ struct HomeView: View {
         #if os(tvOS)
         // Marquee's TV rules for shared components (type floor, white focus);
         // false, the default, for every other layout.
-        .environment(\.marqueeTV, model.layout == .marquee)
+        .environment(\.marqueeTV, model.layout.isMarqueeFamily)
         #endif
         .background(Palette.bg.ignoresSafeArea())
         .task(id: dvrObservationIdentity) {
@@ -363,7 +363,7 @@ private struct HomeDashboard: View {
         // Marquee composes its own Home (Continue Watching first), so the
         // Standard Home choice stays stored and unused while it is selected.
         let activeLayout = model.layout == .meridian ? TvHomeLayout.theater
-            : model.layout == .marquee ? TvHomeLayout.classic
+            : model.layout.isMarqueeFamily ? TvHomeLayout.classic
             : (TvHomeLayout(rawValue: tvHomeLayoutRaw) ?? .classic)
         #else
         let activeLayout = model.layout == .meridian ? TvHomeLayout.theater : .classic
@@ -455,7 +455,7 @@ private struct HomeDashboard: View {
         }
         #if os(tvOS)
         // Marquee rows run past the safe area to the screen edge.
-        .scrollClipDisabled(model.layout == .marquee)
+        .scrollClipDisabled(model.layout.isMarqueeFamily)
         #endif
         .background(Palette.bg.ignoresSafeArea())
         .task(id: featurePresentation.requestedItemID) {
@@ -593,7 +593,7 @@ private struct HomeDashboard: View {
         }
 
         #if os(tvOS)
-        if model.layout == .marquee {
+        if model.layout.isMarqueeFamily {
             MarqueeTVHomeRows(sections: HomeSectionOrder.sections(rows: model.homeRows),
                               continueWatching: continueWatchingItems) { section in
                 homeSection(section)
@@ -782,7 +782,7 @@ enum HomeLayoutPolicy {
     /// The shelf leaves out only what is drawn above it. Marquee's Home starts
     /// with Continue Watching and has no hero, so there the shelf holds it all.
     static func continueWatchingShelfItems(_ items: [Item], layout: ViewerLayout) -> [Item] {
-        guard layout != .marquee else { return items }
+        guard !layout.isMarqueeFamily else { return items }
         return usesFeaturedHero ? Array(items.dropFirst()) : items
     }
 

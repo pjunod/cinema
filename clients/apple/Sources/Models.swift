@@ -294,13 +294,18 @@ enum LibraryGrouping: String, CaseIterable, Identifiable {
 /// Native themes shared with the Android viewer. Web-only catalogue themes can
 /// be added here once their tokens and platform treatment have an Apple port.
 enum ViewerLayout: String, CaseIterable, Identifiable {
-    case standard, meridian, marquee
+    case standard, meridian, marquee, encore
     var id: String { rawValue }
+    /// Marquee and Encore share one shell, one set of colours on accent and one
+    /// television type floor. This is the only place that says so; ask for a
+    /// layout by name only where the two differ.
+    var isMarqueeFamily: Bool { self == .marquee || self == .encore }
     var label: String {
         switch self {
         case .standard: return "Standard"
         case .meridian: return "Meridian"
         case .marquee: return "Marquee"
+        case .encore: return "Encore"
         }
     }
 }

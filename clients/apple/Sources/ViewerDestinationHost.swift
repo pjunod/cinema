@@ -86,7 +86,7 @@ final class ViewerDestinationController: UIViewController {
         #if os(tvOS)
         let rail = layout == .meridian
         let railWidth: CGFloat = expanded ? 232 : 88
-        let barHeight: CGFloat = layout == .marquee ? MarqueeTVMetrics.barHeight : 80
+        let barHeight: CGFloat = layout.isMarqueeFamily ? MarqueeTVMetrics.barHeight : 80
         #else
         let rail = bounds.width >= 600
         let railWidth: CGFloat = layout != .meridian ? 288 : (bounds.width >= 1100 ? 232 : 88)
@@ -230,7 +230,7 @@ struct ViewerNavigationChrome: View {
     private var tabs: [HomeTab] { HomeTab.viewerTabs.filter { $0.isVisible(model.features) } }
     @ViewBuilder var body: some View {
         #if os(tvOS)
-        if model.layout == .marquee {
+        if model.layout.isMarqueeFamily {
             MarqueeTVTopBar(tabs: tabs, selected: navigation.selectedTab, attention: attention, select: select)
                 .environment(\.remoteNavigationScope, navigation.rootScope)
         } else { railOrBar }
@@ -519,7 +519,7 @@ struct SwiftUIViewerDestinationHost: View {
     /// the native tab container (`.sidebarAdaptable`), so it keeps that bar.
     private var marqueeOwnsBar: Bool {
         #if os(tvOS)
-        layout == .marquee
+        layout.isMarqueeFamily
         #else
         false
         #endif
@@ -757,9 +757,9 @@ private final class SwiftUITabChromeState: ObservableObject {
             tabs.setTabBarHidden(configuration.hideBar, animated: false)
         }
         #if os(tvOS)
-        cancelReservedTabBarBand(in: tabs, marquee: configuration.layout == .marquee)
+        cancelReservedTabBarBand(in: tabs, marquee: configuration.layout.isMarqueeFamily)
         #else
-        tintSelectedTab(in: tabs, marquee: configuration.layout == .marquee, accent: configuration.accent)
+        tintSelectedTab(in: tabs, marquee: configuration.layout.isMarqueeFamily, accent: configuration.accent)
         #endif
         let changedExpansion = appliedExpanded.map { $0 != configuration.expanded } ?? false
         let changedFocusRequest = appliedFocusRequest.map { $0 != configuration.chromeFocusRequested } ?? false
