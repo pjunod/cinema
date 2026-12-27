@@ -520,8 +520,8 @@ struct MarqueeTVLandscapeCard: View {
     private var landscapeTitle: String { item.showTitle.flatMap { $0.isEmpty ? nil : $0 } ?? item.title }
     private var landscapeDetail: String {
         if encore {
-            return [EncoreTitleFacts.episodeCode(item) ?? item.year.map(String.init), EncoreTitleFacts.timeLeft(item)]
-                .compactMap { $0 }.joined(separator: " · ")
+            return [EncoreTitleFacts.caption(item), EncoreTitleFacts.timeLeft(item) ?? ""]
+                .filter { !$0.isEmpty }.joined(separator: " · ")
         }
         return [continueWatchingDetail(item), continueWatchingTimeRemaining(item) ?? ""]
             .map { $0.trimmingCharacters(in: .whitespaces) }
@@ -543,7 +543,7 @@ struct MarqueeTVPosterCard: View {
                     .frame(width: width, height: width * 1.5)
                     .clipped()
                     .opacity(item.isOffloaded ? 0.5 : 1)
-                    .encorePosterBadge(item)
+                    .encorePosterMarks(item)
                     .encoreProgressLine(item)
             }
             MarqueeTVCardCopy(title: item.title, detail: encore ? EncoreTitleFacts.caption(item) : cardShelfMetadata(item), width: width, titleSize: MarqueeTVMetrics.secondary)
@@ -918,7 +918,7 @@ struct MarqueeTVInfoSection<Facts: View, Controls: View>: View {
 }
 
 /// A focusable read-only region: white ring, raised fill and shadow on focus.
-private struct MarqueeTVReadingBlockStyle: ButtonStyle {
+struct MarqueeTVReadingBlockStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> Body { Body(configuration: configuration) }
     struct Body: View {
         let configuration: ButtonStyle.Configuration

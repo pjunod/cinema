@@ -60,6 +60,35 @@ enum EncoreTitleFacts {
     }
 }
 
+/// What a poster says at its other top corner: that it has been watched, or
+/// that its files are not on this server.
+struct EncorePosterState: View {
+    let item: Item
+    #if os(tvOS)
+    private let size: CGFloat = 23
+    private let inset: CGFloat = 10
+    #else
+    private let size: CGFloat = 12
+    private let inset: CGFloat = 6
+    #endif
+
+    var body: some View {
+        Group {
+            if item.hasOffloadedLeaves {
+                Text(item.isOffloaded ? "Offloaded" : "\(item.rollup?.offloaded ?? 0) offloaded")
+            } else if item.watch?.watched == true {
+                Image(systemName: "checkmark").accessibilityLabel("Watched")
+            }
+        }
+        .font(.system(size: size, weight: .bold))
+        .lineLimit(1)
+        .foregroundStyle(.white)
+        .padding(.horizontal, inset).padding(.vertical, inset * 0.4)
+        .background(.black.opacity(0.76), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .padding(inset)
+    }
+}
+
 /// The badge on a poster's top trailing corner (contract §3). Drawn on artwork,
 /// so it is light on a dark chip in every appearance.
 struct EncorePosterBadge: View {
@@ -86,10 +115,16 @@ struct EncorePosterBadge: View {
 
 private struct EncorePosterBadgeModifier: ViewModifier {
     @Environment(\.encoreLayout) private var encore
-    let text: String?
+    let item: Item
     func body(content: Content) -> some View {
-        content.overlay(alignment: .topTrailing) {
-            if encore, let text { EncorePosterBadge(text: text) }
+        content.overlay(alignment: .top) {
+            if encore {
+                HStack(alignment: .top, spacing: 0) {
+                    if item.hasOffloadedLeaves || item.watch?.watched == true { EncorePosterState(item: item) }
+                    Spacer(minLength: 0)
+                    if let text = EncoreTitleFacts.posterBadge(item) { EncorePosterBadge(text: text) }
+                }
+            }
         }
     }
 }
@@ -118,8 +153,9 @@ extension View {
     func encoreProgressLine(_ item: Item) -> some View {
         modifier(EncoreProgressLineModifier(fraction: progressFraction(item.watch, runtimeMs: item.runtimeMs)))
     }
-    /// Encore's resolution badge on a poster; nothing under another layout.
-    func encorePosterBadge(_ item: Item) -> some View {
-        modifier(EncorePosterBadgeModifier(text: EncoreTitleFacts.posterBadge(item)))
+    /// Encore's marks on a poster, resolution at the top trailing corner;
+    /// nothing under another layout.
+    func encorePosterMarks(_ item: Item) -> some View {
+        modifier(EncorePosterBadgeModifier(item: item))
     }
 }

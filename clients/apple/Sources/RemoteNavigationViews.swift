@@ -317,6 +317,8 @@ struct RemoteChoicePanel: View {
     let scope: String
     let title: String
     let choices: [RemoteChoice]
+    /// Encore on television: the segments this list is one of.
+    var tabs: EncorePanelTabs? = nil
     var admission: () -> RemoteNavigationCoordinator.Outcome? = { nil }
     @Environment(\.remoteChoiceBackdrop) private var backdrop
     #if os(tvOS)
@@ -326,8 +328,8 @@ struct RemoteChoicePanel: View {
     #else
     /// Over video the card stays clear of the transport row beneath it.
     private var visibleRows: Int { backdrop == .video ? 8 : 11 }
-    @Environment(\.encoreLayout) private var encoreLayout
     #endif
+    @Environment(\.encoreLayout) private var encoreLayout
     var body: some View {
         framedList
         .remoteChoiceFocusScope(focusNamespace)
@@ -343,6 +345,7 @@ struct RemoteChoicePanel: View {
             nativeChoice = key
         }
         .onAppear(perform: enterPanel)
+        .onChange(of: tabs?.selected) { _, _ in navigation.setOrder(scope: scope, keys: panelKeys, columns: 1) }
         .background(RemoteChoiceFocusReadiness(ready: nativePresentationReady).allowsHitTesting(false))
     }
     /// Sized to its content: a short menu is a short card, and only a list
@@ -350,6 +353,48 @@ struct RemoteChoicePanel: View {
     @ViewBuilder
     private var framedList: some View {
         #if os(tvOS)
+        if encoreLayout { encorePanel } else { sidePanel }
+        #else
+        if encoreLayout {
+            // The native sheet or popover is the card; this is its list.
+            EncoreChoiceList(title: title) {
+                ForEach(choices) { choice in choiceRow(choice) }
+            }
+        } else {
+            card
+        }
+        #endif
+    }
+
+    #if os(tvOS)
+    /// Encore has no Close row: Back closes the panel.
+    @ViewBuilder private var encorePanel: some View {
+        let panel = EncoreSidePanel(title: title) {
+            if let tabs { EncoreSidePanelTabs(tabs: tabs, focus: $nativeChoice, admission: admission) }
+        } rows: {
+            if choices.isEmpty, let waiting = tabs?.waiting {
+                Text(waiting).font(.system(size: MarqueeTVMetrics.body)).foregroundStyle(Palette.muted).padding(20)
+            }
+            ForEach(choices) { choice in
+                Button { navigation.performPhysicalAction { commit(choice) } } label: {
+                    EncoreSidePanelRow(label: choice.label, detail: choice.detail, selected: choice.selected)
+                }
+                .buttonStyle(EncoreSidePanelRowStyle())
+                .focused($nativeChoice, equals: "choice:" + choice.id)
+                .remoteChoiceDefaultFocus(choice.selected || (!choices.contains(where: \.selected) && choice.id == choices.first?.id), in: focusNamespace)
+                .id("choice:" + choice.id)
+                .accessibilityIdentifier("choice:" + choice.id)
+                .accessibilityAddTraits(choice.selected ? .isSelected : [])
+                .remoteControl("choice:" + choice.id, label: choice.label, managesFocus: false, observesPhysicalActivation: false, admission: admission) {
+                    commit(choice)
+                }
+            }
+        }
+        // Over a picture the panel is dark whatever the page's appearance is.
+        if backdrop == .video { panel.environment(\.colorScheme, .dark) } else { panel }
+    }
+
+    private var sidePanel: some View {
         Group {
             if choices.count + 1 > visibleRows {
                 ScrollView { list }
@@ -369,17 +414,8 @@ struct RemoteChoicePanel: View {
             RoundedRectangle(cornerRadius: RemoteChoicePanelMetrics.cornerRadius, style: .continuous).stroke(Color.white.opacity(0.08), lineWidth: 1)
         }
         .environment(\.colorScheme, .dark)
-        #else
-        if encoreLayout {
-            // The native sheet or popover is the card; this is its list.
-            EncoreChoiceList(title: title) {
-                ForEach(choices) { choice in choiceRow(choice) }
-            }
-        } else {
-            card
-        }
-        #endif
     }
+    #endif
 
     #if os(iOS)
     private func choiceRow(_ choice: RemoteChoice) -> some View {
@@ -511,17 +547,15 @@ struct RemoteChoicePanel: View {
         #endif
         enterPanel()
     }
-    /// Encore's sheet has no Close row; swiping or tapping outside closes it.
-    private var closeKeys: [String] {
-        #if os(iOS)
-        if encoreLayout { return [] }
-        #endif
-        return ["choice:close"]
+    /// Encore's has no Close row; swiping, tapping outside or Back closes it.
+    private var closeKeys: [String] { encoreLayout ? [] : ["choice:close"] }
+    private var panelKeys: [String] {
+        (tabs?.tabs.map { EncorePanelTabs.key($0.id) } ?? []) + choices.map { "choice:" + $0.id } + closeKeys
     }
     private func enterPanel() {
         navigation.enterChoicePanel(scope: scope,
-                                    keys: choices.map { "choice:" + $0.id } + closeKeys,
-                                    selected: choices.first(where: \.selected).map { "choice:" + $0.id })
+                                    keys: panelKeys,
+                                    selected: (choices.first(where: \.selected) ?? choices.first).map { "choice:" + $0.id })
     }
 }
 
@@ -595,9 +629,8 @@ private struct RemoteChoicePresentation<Panel: View>: ViewModifier {
     @State private var token = UUID()
     @State private var presentedScope: String?
     @State private var modalIdentity: UUID?
-    #else
-    @Environment(\.encoreLayout) private var encoreLayout
     #endif
+    @Environment(\.encoreLayout) private var encoreLayout
     let scope: String
     let backdrop: RemoteChoiceBackdrop
     let onDismiss: () -> Void
@@ -617,11 +650,17 @@ private struct RemoteChoicePresentation<Panel: View>: ViewModifier {
             // One right-hand side panel for every choice, page or video: the
             // covered screen dims and the panel pins to the trailing edge.
             ZStack(alignment: .trailing) {
-                Color.black.opacity(RemoteChoicePanelMetrics.coveredDim).ignoresSafeArea()
-                panel()
-                    .environment(\.remoteChoiceBackdrop, backdrop)
-                    .padding(RemoteChoicePanelMetrics.edgeInset)
-                    .ignoresSafeArea()
+                Color.black.opacity(encoreLayout ? EncoreSidePanelMetrics.dim : RemoteChoicePanelMetrics.coveredDim).ignoresSafeArea()
+                if encoreLayout {
+                    panel()
+                        .environment(\.remoteChoiceBackdrop, backdrop)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
+                } else {
+                    panel()
+                        .environment(\.remoteChoiceBackdrop, backdrop)
+                        .padding(RemoteChoicePanelMetrics.edgeInset)
+                        .ignoresSafeArea()
+                }
             }
             .presentationBackground(.clear)
             .background(RemoteOwnedPresentationProbe(navigation: navigation, token: token, scope: scope))

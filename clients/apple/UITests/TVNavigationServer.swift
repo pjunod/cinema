@@ -194,7 +194,7 @@ final class TVNavigationServer: @unchecked Sendable {
         let url = URLComponents(string: "http://fixture" + target)!
         let path = url.path
         let user: [String: Any] = ["id": 1, "username": "fixture"]
-        if showcase, let body = showcaseResponse(path) { return try! JSONSerialization.data(withJSONObject: body) }
+        if showcase, let body = showcaseResponse(path, query: Dictionary((url.queryItems ?? []).map { ($0.name, $0.value ?? "") }, uniquingKeysWith: { $1 })) { return try! JSONSerialization.data(withJSONObject: body) }
         let value: Any
         switch path {
         case "/api/remote/v1/receivers":
@@ -358,6 +358,11 @@ final class TVNavigationServer: @unchecked Sendable {
     private static let showcaseFilms: [(String, Int, Int)] = [
         ("Harbor of Glass", 2025, 2160), ("The Ninth Orchard", 2024, 1080), ("Paper Lanterns", 2023, 2160), ("Cold Meridian", 2022, 1080),
         ("Salt and Copper", 2021, 720), ("The Quiet Ferry", 2020, 2160), ("North of Ember", 2019, 1080), ("A Field of Clocks", 2018, 2160), ("Winter Radio", 2017, 1080)]
+        + ["Amber Tide", "Bell Weather", "Cartographers", "Driftwood Court", "Evening Post", "Foxglove", "Glasshouse", "Harvest Radio", "Ivory Coastline",
+           "Juniper Hill", "Kestrel", "Low Winter Sun", "Marrow", "Night Ferry", "Open Water", "Quarry Lane", "Red Harbor", "Signal Fires", "Tin Stars",
+           "Undertow", "Vesper", "Wren House", "Yearling", "Zephyr Street"].enumerated().map { ($1, 2000 + $0, $0 % 3 == 0 ? 2160 : 1080) }
+    /// What Home shows of them; the library holds the rest.
+    private static let showcaseRecent = 9
     private static let showcaseSynopsis = "A keeper returns to the lighthouse she left at nineteen, and finds the logbook has been kept in her own hand ever since. As the storm season opens, the town below begins to remember a winter that never happened, and every boat that leaves the harbor comes back a day early."
 
     /// A lit horizon in a colour of its own, so one title's artwork is told
@@ -374,8 +379,10 @@ final class TVNavigationServer: @unchecked Sendable {
             context.cgContext.drawLinearGradient(sky, start: .zero, end: CGPoint(x: size.width, y: size.height), options: [])
             UIColor(hue: hue, saturation: 0.25, brightness: 0.95, alpha: 1).setFill()
             context.cgContext.fillEllipse(in: CGRect(x: size.width * 0.66, y: size.height * 0.2, width: 70, height: 70))
-            UIColor(white: 0.05, alpha: 1).setFill()
-            context.fill(CGRect(x: 0, y: size.height * 0.8, width: size.width, height: size.height * 0.2))
+            for (left, top, shade) in [(-0.3, 0.62, 0.24), (0.35, 0.7, 0.14)] {
+                UIColor(hue: hue, saturation: 0.55, brightness: shade, alpha: 1).setFill()
+                context.cgContext.fillEllipse(in: CGRect(x: size.width * left, y: size.height * top, width: size.width * 1.1, height: size.height))
+            }
         }
     }
 
@@ -416,7 +423,7 @@ final class TVNavigationServer: @unchecked Sendable {
                 file(id + 5000, "feature-1080p.mkv", width: 1920, height: 1080, hdr: nil)]
     }
 
-    private func showcaseResponse(_ path: String) -> [String: Any]? {
+    private func showcaseResponse(_ path: String, query: [String: String]) -> [String: Any]? {
         let show: [String: Any] = ["id": 699, "library_id": 2, "kind": "show", "title": "The Lantern Keepers", "year": 2023, "overview": Self.showcaseSynopsis,
                                    "backdrop": "/api/v1/images/showcase-0-backdrop.png"]
         let season: [String: Any] = ["id": 700, "library_id": 2, "parent_id": 699, "kind": "season", "title": "Season 2", "season_number": 2,
@@ -424,7 +431,17 @@ final class TVNavigationServer: @unchecked Sendable {
         if path == "/api/v1/shared/libraries" { return ["libraries": []] }
         if path == "/api/v1/hubs" {
             return ["continue_watching": [showcaseEpisode(3)] + (0..<4).map(showcaseFilm),
-                    "next_up": [], "recently_added": (0..<Self.showcaseFilms.count).map(showcaseFilm)]
+                    "next_up": [], "recently_added": (0..<Self.showcaseRecent).map(showcaseFilm)]
+        }
+        if path == "/api/v1/libraries/1/items" || path == "/api/v1/search" {
+            var films = Self.showcaseFilms.indices.map(showcaseFilm)
+            if let words = query["q"]?.lowercased() { films = films.filter { ($0["title"] as! String).lowercased().contains(words) } }
+            else {
+                let key = query["sort"] == "year" ? "year" : "title"
+                films.sort { key == "year" ? ($0[key] as! Int) > ($1[key] as! Int) : ($0[key] as! String) < ($1[key] as! String) }
+            }
+            let page = Array(films.dropFirst(Int(query["offset"] ?? "0") ?? 0).prefix(Int(query["limit"] ?? "200") ?? 200))
+            return path.hasSuffix("search") ? ["results": films, "items": films] : ["items": page, "total": films.count]
         }
         guard path.hasPrefix("/api/v1/items/"), let id = Int(path.dropFirst("/api/v1/items/".count)) else { return nil }
         switch id {
