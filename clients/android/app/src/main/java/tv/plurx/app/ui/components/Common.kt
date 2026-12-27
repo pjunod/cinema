@@ -7,6 +7,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.indication
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.layout.Box
@@ -20,6 +21,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -76,7 +78,11 @@ import kotlinx.coroutines.launch
 import tv.plurx.app.ui.FormFactor
 import tv.plurx.app.ui.currentFormFactor
 import tv.plurx.app.ui.EncoreChip
+import tv.plurx.app.ui.EncoreHeading
 import tv.plurx.app.ui.EncoreRow
+import tv.plurx.app.ui.LocalEncoreTouch
+import tv.plurx.app.ui.encoreCorner
+import tv.plurx.app.ui.encoreGap
 import tv.plurx.app.ui.EncoreSettingHeight
 import tv.plurx.app.ui.EncoreSettingScale
 import tv.plurx.app.ui.LocalEncoreTv
@@ -141,6 +147,11 @@ internal fun PosterCard(
     // A caption too narrow for the chip lost its year or episode number to it.
     val captionBadge = resolutionPlacement == PosterResolutionPlacement.BelowArtwork && captions == null && captionHoldsResolution(width)
     val focusRing = tvFocusGradient()
+    // Encore on a phone or a tablet: smaller corners, a larger title, and an answer to a press.
+    val touch = LocalEncoreTouch.current
+    val shape = if (touch) encoreCorner(8.dp) else MaterialTheme.shapes.medium
+    val badgeShape = if (touch) encoreCorner(6.dp) else MaterialTheme.shapes.small
+    val press = remember { MutableInteractionSource() }
     val marqueeFocus = LocalTvFocusStyle.current == TvFocusStyle.Marquee
     val scale by animateFloatAsState(if (focused) posterFocusScale(marqueeFocus) else 1f, label = "poster-scale")
 
@@ -161,23 +172,24 @@ internal fun PosterCard(
             // the ring still lit and centre press still worked. The behaviour
             // that *is* pinned by a test is that the focused card is the node
             // carrying the click — see ShelfFocusTest.
-            .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { onClick() }
+            .clickable(interactionSource = press, indication = null) { onClick() }
     ) {
         Box(
             Modifier
                 .fillMaxWidth()
                 .testTag("poster-artwork")
                 .aspectRatio(if (landscape) 16f / 9f else 2f / 3f)
-                .then(if (focused && marqueeFocus) Modifier.shadow(12.dp, MaterialTheme.shapes.medium, clip = false) else Modifier)
-                .clip(MaterialTheme.shapes.medium)
+                .then(if (focused && marqueeFocus) Modifier.shadow(12.dp, shape, clip = false) else Modifier)
+                .clip(shape)
+                .then(if (touch) Modifier.indication(press, androidx.compose.foundation.LocalIndication.current) else Modifier)
                 .background(SurfaceHi)
                 .then(
                     if (focused && marqueeFocus) {
                         // Marquee (contract §5): white, never amber; the dark outer
                         // edge keeps it visible on a light surface or light artwork.
-                        Modifier.border(4.dp, MarqueeFocusWhite, MaterialTheme.shapes.medium).border(1.dp, MarqueeFocusEdge, MaterialTheme.shapes.medium)
+                        Modifier.border(4.dp, MarqueeFocusWhite, shape).border(1.dp, MarqueeFocusEdge, shape)
                     } else if (focused) {
-                        Modifier.border(2.dp, focusRing, MaterialTheme.shapes.medium)
+                        Modifier.border(2.dp, focusRing, shape)
                     } else {
                         Modifier
                     },
@@ -199,7 +211,7 @@ internal fun PosterCard(
                         .testTag("poster-offloaded")
                         .align(Alignment.BottomStart)
                         .padding(badges.inset)
-                        .background(Color(0xB3000000), MaterialTheme.shapes.small)
+                        .background(Color(0xB3000000), badgeShape)
                         .padding(horizontal = badges.padding, vertical = 2.dp),
                 )
             }
@@ -217,7 +229,7 @@ internal fun PosterCard(
                             style = if (badges.compact) MaterialTheme.typography.labelSmall else LocalTextStyle.current,
                             modifier = Modifier
                                 .testTag("poster-watched")
-                                .background(palette.accentFill, MaterialTheme.shapes.small)
+                                .background(palette.accentFill, badgeShape)
                                 .padding(horizontal = horizontalPadding, vertical = 2.dp),
                         )
                     }
@@ -226,12 +238,13 @@ internal fun PosterCard(
                         Text(
                             overlayResolution,
                             color = Color.White,
+                            fontWeight = if (touch) FontWeight.Bold else null,
                             style = if (badges.compact) MaterialTheme.typography.labelSmall else MaterialTheme.typography.labelMedium,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier
                                 .testTag("poster-resolution-overlay")
-                                .background(Color(0xB3000000), MaterialTheme.shapes.small)
+                                .background(Color(0xB3000000), badgeShape)
                                 .padding(horizontal = horizontalPadding, vertical = if (badges.compact) 2.dp else 3.dp),
                         )
                     }
@@ -240,6 +253,7 @@ internal fun PosterCard(
             item.watch?.let { w ->
                 val pct = progressFraction(w.position_ms, w.duration_ms ?: item.runtime_ms)
                 if (pct > 0f) {
+                    if (touch) Box(Modifier.align(Alignment.BottomStart).fillMaxWidth().height(3.dp).background(Color.White.copy(alpha = 0.25f)))
                     Box(
                         Modifier
                             .align(Alignment.BottomStart)
@@ -252,7 +266,7 @@ internal fun PosterCard(
         }
         Text(
             item.title,
-            style = MaterialTheme.typography.labelMedium,
+            style = if (touch) MaterialTheme.typography.labelLarge else MaterialTheme.typography.labelMedium,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
@@ -376,17 +390,21 @@ internal fun <T> MediaCardRow(
         val index = cards.indexOfFirst { remotePrefix + ":" + key(it) == wanted }
         if (index >= 0) remoteScope.launch { remoteRowState.scrollToItem(index) }
     }
-    Column(Modifier.padding(vertical = 10.dp)) {
+    val touch = LocalEncoreTouch.current
+    Column(if (touch) Modifier.padding(top = 4.dp, bottom = 8.dp) else Modifier.padding(vertical = 10.dp)) {
         androidx.compose.foundation.layout.Row(
-            Modifier.fillMaxWidth().padding(start = side, end = side - 8.dp, bottom = 10.dp),
+            // On touch the heading is as tall as View all is to a finger, with or without it.
+            if (touch) Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(start = side, end = side - 8.dp)
+            else Modifier.fillMaxWidth().padding(start = side, end = side - 8.dp, bottom = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(title, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+            if (touch) EncoreHeading(title, Modifier.weight(1f))
+            else Text(title, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
             if (onViewAll != null) {
                 Text(
                     "View all",
                     // Encore keeps amber for progress and the selected tab.
-                    color = if (LocalEncoreTv.current) Muted else Accent,
+                    color = if (LocalEncoreTv.current || touch) Muted else Accent,
                     style = MaterialTheme.typography.labelLarge,
                     modifier = Modifier
                         .remoteAction("row:" + remoteKey + ":all", "View all " + title) { onViewAll(); RemoteOutcome.Applied }
@@ -398,6 +416,7 @@ internal fun <T> MediaCardRow(
                         }
                         .tvFocusRing(MaterialTheme.shapes.small)
                         .clickable(onClick = onViewAll)
+                        .then(if (touch) Modifier.heightIn(min = 48.dp).wrapContentHeight() else Modifier)
                         .padding(8.dp),
                 )
             }
@@ -458,7 +477,7 @@ internal fun <T> MediaCardRow(
                 }
                 .focusGroup(),
             contentPadding = PaddingValues(horizontal = side),
-            horizontalArrangement = Arrangement.spacedBy(14.dp),
+            horizontalArrangement = Arrangement.spacedBy(if (touch) encoreGap() else 14.dp),
         ) {
             items(cards, key = key) { card ->
                 PosterCard(
@@ -513,7 +532,7 @@ fun <T> ChoicePicker(
 ) {
     var open by remember { mutableStateOf(false) }
     val television = currentFormFactor() == FormFactor.Television
-    if (LocalEncoreTv.current) {
+    if (LocalEncoreTv.current || LocalEncoreTouch.current) {
         val control = modifier.remoteAction("choice:" + label, label) { open = true; RemoteOutcome.Applied }
         if (compact) EncoreChip(label, { open = true }, control, value = chipLabel(value))
         else EncoreRow(label, help, { open = true }, control, value = chipLabel(value), chevron = true, minHeight = EncoreSettingHeight, scale = EncoreSettingScale)

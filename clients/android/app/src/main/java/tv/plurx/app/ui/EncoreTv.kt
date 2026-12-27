@@ -80,6 +80,7 @@ import tv.plurx.app.ui.theme.OnBg
 import tv.plurx.app.ui.theme.Outline
 import tv.plurx.app.ui.theme.Palette
 import tv.plurx.app.ui.theme.Surface as SurfaceColor
+import tv.plurx.app.ui.theme.SurfaceHi
 
 /*
  * What Encore's television pages share (ENCORE-DESIGN-CONTRACT.md §3, §5.1):
@@ -93,6 +94,13 @@ internal val LocalEncoreTv = staticCompositionLocalOf { false }
 
 /** Encore's one edge on a television (contract §3). */
 internal val EncoreTvEdge: Dp = 48.dp
+
+/** Encore's one edge on each device (contract §3). */
+internal fun encoreEdge(container: FormFactor): Dp = when (container) {
+    FormFactor.Compact -> 16.dp
+    FormFactor.Expanded -> 32.dp
+    FormFactor.Television -> EncoreTvEdge
+}
 
 /**
  * The page under the pill, for focus: only Up and Back leave it, and Up goes
@@ -211,21 +219,29 @@ internal fun EncoreButton(
     compact: Boolean = false,
 ) {
     var focused by remember { mutableStateOf(false) }
-    val shape = MaterialTheme.shapes.medium
+    val touch = LocalEncoreTouch.current
+    val shape = if (touch) encoreCorner() else MaterialTheme.shapes.medium
     val ink = encoreInk(focused, if (primary) Palette.onAccent else OnBg)
     Row(
         modifier
             .inFlight(busy)
             .onFocusChanged { focused = it.isFocused }
-            .encoreFocusFill(focused, shape, rest = if (primary) Palette.accentFill else SurfaceColor.copy(alpha = 0.92f), border = if (primary) null else Outline)
+            .encoreFocusFill(focused, shape, rest = if (primary) Palette.accentFill else if (touch) SurfaceHi else SurfaceColor.copy(alpha = 0.92f), border = if (primary) null else Outline)
+            .then(if (touch) Modifier.clip(shape) else Modifier)
             .clickable(role = Role.Button, onClick = onClick)
-            .height(if (compact) 36.dp else 42.dp)
-            .padding(horizontal = if (compact) 15.dp else 20.dp),
+            .height(if (touch) 48.dp else if (compact) 36.dp else 42.dp)
+            .padding(horizontal = if (touch) (if (compact) 8.dp else 16.dp) else if (compact) 15.dp else 20.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = if (touch) Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally) else Arrangement.spacedBy(8.dp),
     ) {
         icon?.let { Icon(it, contentDescription = null, tint = ink, modifier = Modifier.size(if (compact) 15.dp else 18.dp)) }
-        Text(label, color = ink, fontSize = if (compact) 13.sp else 15.sp, fontWeight = if (focused || primary) FontWeight.Bold else FontWeight.SemiBold, maxLines = 1)
+        val weight = if (focused || primary) FontWeight.Bold else FontWeight.SemiBold
+        // A finger's button has the width it is given: long words and large text shrink to it before they are cut.
+        if (touch) Text(
+            label, color = ink, fontWeight = weight, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false),
+            autoSize = TextAutoSize.StepBased(minFontSize = 10.sp, maxFontSize = if (compact) 14.sp else 16.sp, stepSize = 0.5.sp),
+        )
+        else Text(label, color = ink, fontSize = if (compact) 13.sp else 15.sp, fontWeight = weight, maxLines = 1)
     }
 }
 
@@ -258,13 +274,19 @@ internal fun EncoreFactsLine(text: String, facts: List<MediaFact>, modifier: Mod
     }
 }
 
+/** The progress line alone. */
+@Composable
+internal fun EncoreTrack(fraction: Float, modifier: Modifier = Modifier) {
+    Box(modifier.height(4.dp).clip(CircleShape).background(OnBg.copy(alpha = 0.22f))) {
+        Box(Modifier.fillMaxWidth(fraction).fillMaxHeight().background(Accent, CircleShape))
+    }
+}
+
 /** How far in the viewer is, and what is left. */
 @Composable
 internal fun EncoreProgress(fraction: Float, remaining: String?, modifier: Modifier = Modifier) {
     Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        Box(Modifier.width(260.dp).height(4.dp).clip(CircleShape).background(OnBg.copy(alpha = 0.22f))) {
-            Box(Modifier.fillMaxWidth(fraction).fillMaxHeight().background(Accent, CircleShape))
-        }
+        EncoreTrack(fraction, Modifier.width(260.dp))
         remaining?.let { Text(it, color = OnBg, style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"), fontWeight = FontWeight.Medium, maxLines = 1) }
     }
 }

@@ -88,7 +88,7 @@ internal class EncoreTvRig(private val compose: AndroidComposeTestRule<ActivityS
             PlurxTheme {
                 CompositionLocalProvider(
                     LocalTvFocusStyle provides TvFocusStyle.Marquee, LocalEncoreTv provides (encore && !touch), LocalEncoreTouch provides (encore && touch),
-                    LocalPageEdge provides EncoreTvEdge, LocalTabRoot provides true,
+                    LocalPageEdge provides if (touch) encoreEdge(FormFactor.Compact) else EncoreTvEdge, LocalTabRoot provides true,
                 ) {
                     NavHost(nav, "page", encorePageFocus()) {
                         composable("page") { page() }

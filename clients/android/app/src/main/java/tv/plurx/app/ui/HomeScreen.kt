@@ -163,7 +163,10 @@ fun HomeScreen(
     // Encore's television Home: a band over the shelves (EncoreHome.kt).
     val theater = if (preferences.layout == ViewerLayout.Encore && formFactor == FormFactor.Television) rememberEncoreHome() else null
     val side = pageSide()
-    val posterWidth = (preferences.posterSize.widthDp * formFactor.posterScale()).dp
+    // Encore elsewhere: the featured title over the rows (EncoreTouchHome.kt), and stills for what is in progress.
+    val touch = LocalEncoreTouch.current
+    val stills = theater != null || touch
+    val posterWidth = posterWidth(preferences.posterSize)
     // The Binging rail follows its plans while Home is on screen and the app
     // is in the foreground; loadHome() read it on arrival. A poll replaces
     // the rail's data, never its cards' identity, so focus stays put.
@@ -186,9 +189,10 @@ fun HomeScreen(
         }
     }
 
-    Column(Modifier.fillMaxSize().navigationBarsPadding().semantics { testTagsAsResourceId = true }
+    Column(Modifier.fillMaxSize().then(if (touch) Modifier.encorePageSides() else Modifier.navigationBarsPadding()).semantics { testTagsAsResourceId = true }
         .testTag(if (state.hasContent) "plurx-home-ready" else "plurx-home-loading")) {
-        if (marquee && formFactor != FormFactor.Television) Spacer(Modifier.statusBarsPadding().height(8.dp))
+        // A tablet's featured artwork runs under the status bar.
+        if (marquee && formFactor != FormFactor.Television && !(touch && formFactor == FormFactor.Expanded)) Spacer(Modifier.statusBarsPadding().height(8.dp))
         if (!meridian && !marquee) HomeTopBar(
             theme = preferences.theme,
             username = vm.username,
@@ -215,14 +219,13 @@ fun HomeScreen(
             // The band's subject is still on its way: without it, focus would
             // land on a shelf and move when it arrived.
             theater != null && !state.hubsLanded && state.hubs == tv.plurx.app.data.Hubs() && state.error == null -> LoadingBox()
-            theater != null && !state.hasContent && state.error != null -> EncoreMessage(state.error!!, "Try again", vm::loadHome)
+            stills && !state.hasContent && state.error != null -> EncoreMessage(state.error!!, "Try again", vm::loadHome, arrives = !touch)
             !state.hasContent && state.error != null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Text(state.error!!, color = Muted)
             }
             else -> {
                 val collections = homeCollections(state.libraries, state.libraryItems, preferences.homeGrouping)
                 val inProgress = state.hubs.continue_watching
-                val continueShelfItems = if (theater != null) inProgress.drop(1) else continueWatchingShelfItems(inProgress, formFactor)
                 // Every vertical stop on this page, in the order a D-pad walks
                 // them. The "Group by" picker is one of them: it used to sit
                 // between the hub shelves and the library shelves while their
@@ -230,6 +233,7 @@ fun HomeScreen(
                 // way to change the grouping was to have a touchscreen.
                 val sections = remember(state.homeRows) { homeSections(state.homeRows) }
                 val builtIns = sections.filterIsInstance<HomeSection.BuiltIn>().map { it.key }.toSet()
+                val continueShelfItems = if (stills && "continue_watching" in builtIns) inProgress.drop(1) else continueWatchingShelfItems(inProgress, formFactor)
                 val visibleShelfKeys = buildList {
                     sections.forEach { section ->
                         when (section) {
@@ -242,19 +246,19 @@ fun HomeScreen(
                                 "favorites" -> if (state.favorites.isNotEmpty()) add("favorites")
                                 "recently_added" -> if (state.hubs.recently_added.isNotEmpty()) add("recent")
                                 "libraries" -> {
-                                    if (state.libraries.isNotEmpty()) add(GROUPING_KEY)
+                                    if (state.libraries.isNotEmpty() && !touch) add(GROUPING_KEY)
                                     collections.filter { it.items.isNotEmpty() }.forEach { add("collection-${it.title}") }
                                 }
                             }
                         }
                     }
                 }
-                val feature = if (theater == null) null else encoreFeature(
+                val feature = if (!stills) null else encoreFeature(
                     if ("continue_watching" in builtIns) inProgress else emptyList(),
                     if ("recently_added" in builtIns) state.hubs.recently_added else emptyList(),
                 )
                 RemoteOrder(buildList {
-                    if (theater != null) { if (feature != null) listOf(FEATURE_PLAY, FEATURE_DETAILS, FEATURE_START_OVER).forEach { add("home:feature:$it") } }
+                    if (stills) { if (feature != null) listOfNotNull(FEATURE_PLAY, FEATURE_DETAILS, FEATURE_START_OVER.takeUnless { touch }).forEach { add("home:feature:$it") } }
                     else if (meridian) addAll(listOf("meridian:feature:play", "meridian:feature:details")) else if (!marquee) addAll(homeHeaderRemoteKeys(features))
                     sections.forEach { section ->
                         when (section) {
@@ -267,7 +271,7 @@ fun HomeScreen(
                                 "favorites" -> state.favorites.forEach { add("row:Favorites:item:" + it.id) }
                                 "recently_added" -> state.hubs.recently_added.forEach { add("row:Recently added:item:" + it.id) }
                                 "libraries" -> {
-                                    add("choice:Group by")
+                                    if (!touch) add("choice:Group by")
                                     collections.forEach { collection ->
                                         val key = "collection:" + collection.libraries.joinToString(",") { it.id.toString() }
                                         add("row:" + key + ":all"); collection.items.forEach { add("row:" + key + ":item:" + it.id) }
@@ -365,11 +369,11 @@ fun HomeScreen(
                     MediaRow(
                         "Continue watching",
                         continueShelfItems,
-                        if (theater != null) EncoreStillWidth else posterWidth,
-                        landscape = theater != null,
+                        if (touch) encoreStillWidth() else if (theater != null) EncoreStillWidth else posterWidth,
+                        landscape = stills,
                         // A still carries its progress; its resolution is in the band above.
-                        shown = { if (theater != null) it.copy(title = it.show_title ?: it.title, resolution = null) else it },
-                        captions = if (theater != null) ({ listOf(encoreContinueCaption(it)) }) else null,
+                        shown = { if (stills) it.copy(title = it.show_title ?: it.title, resolution = null) else it },
+                        captions = if (stills) ({ listOf(encoreContinueCaption(it)) }) else null,
                         resolutionPlacement = resolutionPlacement,
                         cardModifier = held("continue", "Continue watching", continueShelfItems),
                         revealItem = theater?.reveal("continue"),
@@ -456,7 +460,8 @@ fun HomeScreen(
                     }
                                 }
                                 "libraries" -> {
-                    if (state.libraries.isNotEmpty()) {
+                    // Encore keeps this choice in Settings alone, off the television.
+                    if (state.libraries.isNotEmpty() && !touch) {
                         Shelf(GROUPING_KEY) {
                         Row(
                             Modifier.fillMaxWidth().padding(horizontal = side, vertical = 12.dp),
@@ -539,6 +544,14 @@ fun HomeScreen(
                         onDetails = { feature?.let { onOpenItem(it.item.id) } },
                         content = shelves,
                     )
+                } else if (touch) EncoreTouchHome(refreshing = state.loading, onRefresh = vm::loadHome) {
+                    feature?.let {
+                        EncoreTouchFeature(
+                            it, onPlay = { onPlayFeatured(it.item.id) }, onDetails = { onOpenItem(it.item.id) },
+                            facts = { id -> vm.itemDetail(id).files.firstOrNull { file -> file.available }?.let(::qualityFacts) },
+                        )
+                    }
+                    shelves()
                 } else Column(
                     Modifier
                         .verticalScroll(rememberScrollState())
