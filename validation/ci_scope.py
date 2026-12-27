@@ -304,6 +304,13 @@ RELEASE_BUILD_PATHS = (
     ".forgejo/workflows/rust-toolchain-image.yml",
     # Copied into the runtime-assets stage that package-smoke builds.
     "scripts/build-static-ffprobe",
+    # The image compares its runtime's speech engines with these inputs.
+    "scripts/build-subtitle-engine",
+    "scripts/subtitle-engine-inputs.sh",
+    "scripts/subtitle-engine-manifest.json",
+    "crates/plurxd-media-core/src/subtitle_models/self-test.wav",
+    "licenses/whisper.cpp.LICENSE.txt",
+    "licenses/whisper-models.LICENSE.txt",
     "scripts/ci-buildkit-prune",
     "scripts/release-package-candidate",
     "tests/operations/test_release_publication.py",

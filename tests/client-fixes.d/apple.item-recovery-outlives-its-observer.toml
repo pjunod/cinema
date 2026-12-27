@@ -1,0 +1,27 @@
+# Attaching a replacement cancelled the item-event task its recovery ran in, so
+# a server restart reopened a film at 0:00 and then stopped it.
+[[fixes]]
+id = "apple.item-recovery-outlives-its-observer"
+commits = ["fb166e727fb01b0928b0fa57b3675577b07edd31"]
+source = "clients/apple/Sources/PlayerController.swift"
+source_anchor = "private func runItemRecovery(_ recover: @escaping @MainActor () async -> Void) async {"
+test = "clients/apple/Tests/PlayerOperationOwnershipTests.swift"
+test_anchor = "func testServerRestartReopensAtTheFilmPositionAfterEveryNodeRefusesTheSession() async throws {"
+
+[[fixes]]
+id = "apple.item-recovery-outlives-its-observer.failed-clock"
+supplements = "apple.item-recovery-outlives-its-observer"
+commits = []
+source = "clients/apple/Sources/PlayerController.swift"
+source_anchor = "if self.seekState.pendingMs == nil && !self.isChangingStream && item.status != .failed {"
+test = "clients/apple/Tests/PlayerOperationOwnershipTests.swift"
+test_anchor = "func testAFailedItemsClockIsNotAFilmPosition() async throws {"
+
+[[fixes]]
+id = "apple.item-recovery-outlives-its-observer.gone-poll"
+supplements = "apple.item-recovery-outlives-its-observer"
+commits = []
+source = "clients/apple/Sources/PlayerController.swift"
+source_anchor = "if sessionIsGone { return }"
+test = "clients/apple/Tests/PlayerOperationOwnershipTests.swift"
+test_anchor = "func testStatusPollEndsWhenTheServerSaysTheSessionIsGone() async throws {"
