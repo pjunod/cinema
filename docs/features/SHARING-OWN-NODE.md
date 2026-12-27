@@ -278,14 +278,19 @@ its own files, before any sharing socket can open, and saved in
 
 1. a container: its own node;
 2. the saved choice;
-3. an own node's state: its own node;
+3. an own node's state that is not marked unused: its own node;
 4. a trace of an earlier install (`sharing-host/`, the sharing TLS key, or a
    configured sharing address or interface): the host's Tailscale;
 5. a new install that carries the programs: its own node;
-6. a build without them: the host's Tailscale, with nothing saved.
+6. a build without them: the host's Tailscale, with nothing saved. Its first
+   sharing pass leaves `sharing-host/`, so from then on rule 4 keeps it on the
+   host even when a later build carries the programs.
 
 A choice that cannot be read dials nothing, and Settings asks for it again. So an
 upgrade never moves an existing install, and a new one needs nothing on its host.
+After a switch back to the host, the node's state stays until the owner removes
+the device; `sharing-node/unused` marks it, so that a lost choice does not move
+sharing to the node again.
 
 **Ports and privileges.** Everything is as in Docker, with no root and no second
 service, except WireGuard's UDP port: 41643, which leaves 41641 to the host's
@@ -314,11 +319,27 @@ or a sender that runs out of data cancels the return, so a real queue or a pause
 in a film does not trigger it. The second is left to gVisor (gvisor/gvisor#17022):
 the undo this patch once had could also reverse the response to a real loss.
 
-Measured with that undo still in place, on current gVisor without Tailscale around
-it (gvisor/gvisor#18985), 45 alternating pairs over that Wi-Fi network went from a
-median of 74 to 255 Mbit/s. The patch as it is now is being measured again, and has
-not yet carried a film in a built Tailscale. The cost is a longer queue where delay
-varies. `TS_NETSTACK_ENABLE_RACK` made the real link slower.
+Measured on 2026-12-26 with the same change on current gVisor, without Tailscale
+around it (gvisor/gvisor#18985): 45 alternating pairs over that Wi-Fi network went
+from a median of 85 to 232 Mbit/s, faster in 42 of the 45. Resent segments rose
+from 0.04% to 0.33% and timeouts from 10 to 43 over the 45 runs of each. In
+20,880 simulated transfers, steady links, bursts and outages were unchanged
+(1.000) and links with varying delay were 1.58 times as fast, with about twice the
+queueing delay at the 95th percentile. The patch itself, on the gVisor that
+Tailscale 1.104.7 uses, was simulated the same day over 4,000 transfers: steady
+links, bursts and outages unchanged (1.000), varying delay 1.96 times as fast
+(1.80-2.14) with 2.6 times the queueing delay. An unchanged flow sharing a link
+with a patched one kept 0.996 of its usual share (0.977-1.014) over 120 seeds; the
+first 40 alone gave 0.969 (0.936-1.001), below the 0.95 set beforehand, which is
+why the other 80 were run. The patch has not yet carried a film in a
+built Tailscale. `TS_NETSTACK_ENABLE_RACK` made the real link slower.
+
+A third cause is not fixed here. After a loss, gVisor walks every unacknowledged
+segment for each ACK, so at the larger windows the patch allows, ACKs queue and
+the retransmission timer fires although the resend arrived. gvisor/gvisor#19026
+proposes an index for that. It changed no speed on this Wi-Fi link within the
+noise (+11 Mbit/s, interval -25 to +49), and it is about 1,500 lines of new TCP
+code, so the patch does not carry it until gVisor has reviewed it.
 
 Only the macOS build carries the patch. The Linux packages and the Docker images
 use Tailscale's own programs, which have the same code, so a sender there is
@@ -341,6 +362,14 @@ directory which process answers, and ends it if it is a `tailscaled`.
 A Cinema that already publishes four addresses cannot add the new one, so this
 server stays on the host's Tailscale. Until step 4 the owner can go back with
 nothing lost. After it, going back needs a new device link for each share again.
+Going back is refused when the computer has no Tailscale installed, because
+nothing waits for the host to be ready as step 1 does for the node; a host that
+is installed but signed out is accepted and shows as needing sign-in. A new
+device link replaces one the recipient has not accepted, so Settings asks first.
+The host device's shares in step 4 end on the next cleanup pass of the server
+that keeps the API key, not at the click; they are matched by the device's name
+at that pass, so a device renamed in between keeps its shares until the owner
+ends them in the Tailscale admin console.
 In a cluster, update the server that keeps the API key before switching another:
 an older one cannot create device links.
 
