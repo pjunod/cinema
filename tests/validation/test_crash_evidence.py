@@ -280,6 +280,13 @@ class CoreUnwindTests(unittest.TestCase):
         self.assertEqual(cu.Reader(b"\x78").sleb(), -8)
 
 
+def remote_actions(text):
+    """The remote actions these steps use, with those inside the repository's own actions."""
+    nested = re.findall(r"uses: \./(\.github/actions/[\w-]+)", text)
+    return len(re.findall(r"uses: https?://", text)) + sum(
+        remote_actions((ROOT / action / "action.yml").read_text()) for action in nested)
+
+
 class CrashEvidenceWiringTests(unittest.TestCase):
     def test_each_runner_wraps_its_test_programs(self):
         for runner in ("rust_units.py", "store_shard.py", "fanout/executor.py"):
@@ -298,7 +305,12 @@ class CrashEvidenceWiringTests(unittest.TestCase):
                     self.assertLessEqual(job.count("/upload-artifact@"), 23)
                     # Every remote action shares the guest's 256 MB /run. 26 copies
                     # fit in the verdict; its 27th did not.
-                    self.assertLessEqual(len(re.findall(r"uses: https?://", job)), 26)
+                    self.assertLessEqual(remote_actions(job), 26)
+
+    def test_an_action_inside_a_local_action_is_counted(self):
+        step = "      - uses: ./.github/actions/cargo-cache\n"
+        self.assertEqual(remote_actions(step), 1)
+        self.assertEqual(remote_actions(step + "      - uses: https://example.invalid/a@b\n"), 2)
 
     def test_the_wrapped_jobs_upload_the_backtraces(self):
         for workflow, runner in (("rust-units.yml", "validation.rust_units shard"),
