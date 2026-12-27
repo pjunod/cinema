@@ -280,10 +280,6 @@ struct HomeView: View {
                     #endif
                 }
             }
-            #if os(tvOS)
-            // Contract §4.2: from a tab's root, Back goes to the tabs.
-            .onExitCommand(perform: model.layout == .encore ? { remoteNavigation.focusTabs() } : nil)
-            #endif
             #if os(iOS)
             .toolbar { EncoreProfileToolbarItem(encore: model.layout == .encore && tab == .search, root: tab) }
             #else

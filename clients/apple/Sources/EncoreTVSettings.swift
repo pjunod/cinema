@@ -140,7 +140,7 @@ struct EncoreTVSettingsView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .focusSection()
         .defaultFocus($focus, paneTarget, priority: .userInitiated)
-        .onExitCommand { focus = .category(category) }
+        .tvPageExit { focus = .category(category) }
     }
 
     @ViewBuilder private var rows: some View {
@@ -447,7 +447,7 @@ private struct EncoreTVSettingChoices: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
         }
         .presentationBackground(.clear)
-        .onExitCommand { dismiss() }
+        .tvPageExit { dismiss() }
     }
 }
 

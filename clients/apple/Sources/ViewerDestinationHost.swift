@@ -540,7 +540,7 @@ struct SwiftUIViewerDestinationHost: View {
 
     @StateObject private var nativeChrome = SwiftUITabChromeState()
     #if os(tvOS)
-    @FocusState private var topBarFocused: Bool
+    @EnvironmentObject private var navigation: RemoteNavigationCoordinator
     #endif
     #if os(iOS)
     @AppStorage(EncoreShellMetrics.sidebarKey) private var encoreSidebarOpen = false
@@ -636,14 +636,6 @@ struct SwiftUIViewerDestinationHost: View {
                 if marqueeBar {
                     chrome
                         .frame(width: geometry.size.width, height: MarqueeTVMetrics.barHeight)
-                        #if os(tvOS)
-                        .focused($topBarFocused)
-                        // From another tab, Home; from Home the press leaves the app.
-                        .tvPageExit(selection == .home ? nil : {
-                            selectionChanged(.home)
-                            Task { @MainActor in await Task.yield(); focusTopBar() }
-                        })
-                        #endif
                 }
 
                 #if os(iOS)
@@ -691,7 +683,7 @@ struct SwiftUIViewerDestinationHost: View {
     }
 
     #if os(tvOS)
-    private func focusTopBar() { topBarFocused = true }
+    private func focusTopBar() { navigation.focusTabs() }
     #endif
 
     @ViewBuilder private var nativeTabs: some View {
