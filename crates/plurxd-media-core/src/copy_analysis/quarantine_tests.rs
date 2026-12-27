@@ -1588,5 +1588,8 @@ fn a_charged_copy_step_backs_off_and_a_busy_one_does_not() {
     assert_eq!(retry_delay_ms(request, 60, BASE, MAX, true), MAX);
     for attempts in [1, 5, 60] {
         assert_eq!(retry_delay_ms(request, attempts, BASE, MAX, false), BASE);
+        // A want for the reader lapses after a minute, so a busy source is
+        // back before that whatever interval is configured.
+        assert_eq!(retry_delay_ms(request, attempts, MAX, MAX, false), 20_000);
     }
 }

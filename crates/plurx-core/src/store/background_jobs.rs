@@ -1371,7 +1371,9 @@ pub enum ClaimBlock {
     SourceHolders,
     /// The last node/domain reader is reserved for live demand.
     MaintenanceReader,
-    /// Another group of background work wants the reader and had less of it.
+    /// Another group of background work wants the reader and had less of it,
+    /// or this is output preparation and a read a viewer's start asked for
+    /// wants the reader.
     Turn,
 }
 

@@ -115,12 +115,16 @@ playback does not hold the disk. Two rules are its own:
   do for every request. While the group of §2.1 wants the reader and is the
   least-served, that charge does not refuse it. An index that did not wait,
   such as the next play's right after this one, takes the `analysis` turn, so
-  a row of plays cannot pass over the other groups.
+  a row of plays cannot pass over the other groups. The start of the read
+  deletes the want, so a short read does not leave it to the next play.
 - **Output preparation waits.** Preparation is never charged, so one job after
   another could keep the disk. While a read of this group wants the reader, a
   preparation without a viewer does not start on that disk. Preparation needs
   no turn back: a want is written only while something else reads, and none is
   written while a read of this group runs.
+
+The worker tries again after the busy interval, at most 20 s, so a want does
+not lapse while the request waits.
 
 ## 3. Bounds
 
@@ -128,7 +132,7 @@ playback does not hold the disk. Two rules are its own:
 |---|---|
 | Turn unit | milliseconds of reader time per key |
 | Turn bound | a wanting group gets the next free reader for which it is the least-served; the wait is the longest running hold (a 20-minute slice plus one scene, or one unsliced job) per group ahead of it, plus one poll of at most 30 s |
-| A play's index (§2.2) | for each of its two reads: the hold running when it first asks, then at most one hold for each group level with it, plus one retry of about 7 s. No row of preparations or of one group fits in between |
+| A play's index (§2.2) | for each of its two reads: the hold running when it first asks, then as a rule one hold for each group level with it, plus one retry of about 7 s (20 s at most). A group that starts to wait later without any charge may read until it is level: up to the 30-minute cap plus one hold. Preparations never fit in between. The reads of §2.1 and §2.2 share one place in the round and keep no order among themselves, so with k of them waiting the last may wait k rounds |
 | Idle bound | a free reader is withheld from a ready worker for at most 60 s, when the group it was kept for has stopped asking or cannot use it. That includes a job that needs a second key which stays full, possible only where a root allows fewer readers than its domain |
 | Banked service | no group's charge stays more than 30 minutes above that of the least-served other group that waits. It is enforced for every group at each charge, so a long hold, or a group that starts waiting late, is not repaid with hours of exclusion |
 | Failed start | a start that fails is charged 10 s and any renewals it reached; it renews its want only if a capacity refusal is again its only obstacle |
@@ -153,7 +157,8 @@ text and refuse to start on a difference.
 The generic `source_io` key overlaps every root and is exempt.
 
 **Rolling upgrade.** Older binaries are charged, because the trigger runs for
-any writer. They neither record wants nor obey turns until they are upgraded.
+any writer. They neither record wants nor obey turns until they are upgraded, and their
+output preparation does not wait for a play's index (§2.2).
 A voter installs the tables when it starts on the new binary. A learner that
 starts on it first refuses to open the store until a voter has, as it does for
 the HDR10+ extension.
@@ -166,7 +171,8 @@ the HDR10+ extension.
 - A soundtrack check gets a turn, one at a time, and the other groups keep
   theirs; its worker asks on a full disk, also while its node's slot is taken.
 - A play's index gets the next reader after a preparation and one Dolby Vision
-  job, and a second play's index does not pass over waiting work.
+  job, and a second play's index does not pass over waiting work, also after a
+  short read. A preparation with a viewer of its own does not wait.
 - The verdict and the claim agree on `turn`.
 - A refit past its slice yields only with a new scene kept and another
   group's turn due.

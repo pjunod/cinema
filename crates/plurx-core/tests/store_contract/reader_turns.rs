@@ -671,9 +671,9 @@ async fn a_plays_copy_index_gets_the_next_reader_on_every_backend() {
             .await
             .unwrap_or_else(|| panic!("{backend}: the play's index has the reader"));
 
-        // While it reads, the next play asks for nothing, so once its want
-        // has lapsed neither preparation nor any other work is held back.
-        now += WANT_MS + 1;
+        // The read used up its want, and while it reads the next play asks
+        // for nothing, so even a short read leaves preparation free to go on.
+        now += 1_000;
         assert!(
             !ask(store, &other_play, now).await,
             "{backend}: one at a time"
@@ -737,8 +737,8 @@ async fn plays_indexes_do_not_follow_one_another_past_waiting_work_on_every_back
         assert!(phase.is_some(), "{backend}: the play that waited");
 
         // The next play did not wait in turn, and analysis was just served.
-        now += WANT_MS + 2;
-        assert!(want(store, &more_levels, now).await, "{backend}");
+        // A short read must not leave its want behind to let that play in.
+        now += 1_000;
         assert!(store
             .finish_analysis_source_phase(phase.expect("phase"))
             .await
