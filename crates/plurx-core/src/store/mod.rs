@@ -3891,6 +3891,12 @@ pub trait MediaStore: Send + Sync + 'static {
     /// The artwork file of a movie or show's own logo, for its current TMDB
     /// id. `None` when it has none or has not been asked about.
     async fn title_logo(&self, item_id: i64) -> Result<Option<String>, StoreError>;
+    /// [`Self::title_logo`] for every given item in one statement. Items
+    /// without a logo are absent from the map.
+    async fn title_logos(
+        &self,
+        ids: &[i64],
+    ) -> Result<std::collections::HashMap<i64, String>, StoreError>;
     /// Matched titles whose logo TMDB has not been asked for, newest first,
     /// then those due to be asked again at `now`.
     async fn title_logo_candidates(
@@ -8276,6 +8282,23 @@ impl CatalogueReader {
             return Ok(result);
         }
         self.authority.title_logo(item_id).await
+    }
+
+    pub async fn title_logos(
+        &self,
+        ids: &[i64],
+    ) -> Result<std::collections::HashMap<i64, String>, StoreError> {
+        #[cfg(feature = "hiqlite-store")]
+        {
+            let ids = ids.to_vec();
+            if let Some(result) = self
+                .bounded(move |store| async move { store.local_title_logos(&ids).await })
+                .await
+            {
+                return Ok(result);
+            }
+        }
+        self.authority.title_logos(ids).await
     }
 
     pub async fn get_item_children(&self, parent_id: i64) -> Result<Vec<Item>, StoreError> {

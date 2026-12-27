@@ -604,6 +604,7 @@ const MEDIA_METHODS: &[&str] = &[
     "artwork_filename_is_referenced",
     "referenced_artwork_filenames",
     "title_logo",
+    "title_logos",
     "title_logo_candidates",
     "put_title_logo",
     "forget_title_logo",
@@ -24422,7 +24423,11 @@ fn contract_inventory_matches_every_store_method() {
     // BACKGROUND_JOB_METHODS, covered on both backends by the supersession
     // case in store_contract/dv_refit_jobs.rs.
     // No new trait or supertrait of `Store`.
-    assert_eq!(declared.len(), 721, "review the Store method count");
+    // 721 -> 722: `title_logos` reads the logos of a whole page of titles in
+    // one statement, for Home. Named in MEDIA_METHODS, covered on both
+    // backends by title_logos_follow_the_current_match_and_are_asked_once.
+    // No new trait or supertrait of `Store`.
+    assert_eq!(declared.len(), 722, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
@@ -24525,6 +24530,12 @@ async fn title_logos_follow_the_current_match_and_are_asked_once() {
             "{backend}"
         );
         assert_eq!(store.title_logo(newer).await.expect("read"), None);
+        assert_eq!(
+            store.title_logos(&[newer, older]).await.expect("page read"),
+            std::collections::HashMap::from([(older, file.to_owned())]),
+            "{backend}: only the title that has one"
+        );
+        assert!(store.title_logos(&[]).await.expect("no items").is_empty());
         assert!(due(100, 10).await.is_empty(), "{backend}: both answered");
         assert_eq!(
             ids(&due(100 + ABSENT_RETRY_SECS, 10).await),
@@ -24573,6 +24584,7 @@ async fn title_logos_follow_the_current_match_and_are_asked_once() {
         // and a failure for the new one does not resurrect the file.
         matched(older, 11).await;
         assert_eq!(store.title_logo(older).await.expect("read"), None);
+        assert!(store.title_logos(&[older]).await.expect("read").is_empty());
         assert!(!store
             .artwork_filename_is_referenced(file)
             .await
@@ -35896,6 +35908,7 @@ async fn bounded_catalogue_reader_matches_authority_and_falls_back_exactly_once(
     assert_catalogue_parity!("files for item", files_for_item(10));
     assert_catalogue_parity!("child counts", child_counts(&[10, 20]));
     assert_catalogue_parity!("item max heights", item_max_heights(&[10, 20]));
+    assert_catalogue_parity!("title logos", title_logos(&[10, 20]));
     assert_catalogue_parity!("item media facts", item_media_facts(&[10, 20]));
     assert_catalogue_parity!("media shape", media_shape());
     assert_catalogue_parity!("probe JSON", get_file_probe_json(30));

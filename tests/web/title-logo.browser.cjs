@@ -10,14 +10,14 @@ const svg=body=>`<svg xmlns="http://www.w3.org/2000/svg" ${body}</svg>`;
 const wordmark=ink=>svg(`width="560" height="180"><text x="6" y="130" font-family="Georgia,serif" font-size="104" font-weight="700" fill="${ink}">Salt Road</text>`);
 const art=svg('width="1600" height="900"><rect width="1600" height="900" fill="#2b3a55"/><circle cx="1250" cy="260" r="190" fill="#e8b04a"/>');
 
-async function open(browser,{layout="classic",theme="noirr",mode="dark",logo="white",admin=false,viewport={width:1440,height:900},forced=false,hold=null}={}){
+async function open(browser,{layout="classic",theme="noirr",mode="dark",logo="white",admin=false,viewport={width:1440,height:900},forced=false,hold=null,home=false,title="Salt Road"}={}){
   const page=await browser.newPage({viewport,reducedMotion:"reduce",...(forced?{forcedColors:"active"}:{})});
   page.problems=[];page.on("pageerror",error=>page.problems.push(error.message));
   await page.addInitScript(({layout,theme,mode})=>{
     localStorage.setItem("plurx_token","fixture");localStorage.setItem("plurx_layout",layout);
     localStorage.setItem("plurx_theme",theme);localStorage.setItem("plurx_appearance",mode);
   },{layout,theme,mode});
-  const item={id:1,library_id:1,kind:"movie",title:"Salt Road",year:2026,runtime_ms:6480000,overview,
+  const item={id:1,library_id:1,kind:"movie",title,year:2026,runtime_ms:6480000,overview,
     poster:"/api/v1/images/1-poster.jpg",backdrop:"/api/v1/images/1-backdrop.jpg",...(logo?{logo:`/api/v1/images/1-logo-${logo}.png?v=2`}:{})};
   const files=[{id:101,filename:"Salt Road (2026).mkv",available:true,duration_ms:6480000,video_codec:"hevc",width:3840,height:2160,audio_streams:[],subtitle_streams:[]}];
   await page.route("**/*",async route=>{
@@ -39,16 +39,18 @@ async function open(browser,{layout="classic",theme="noirr",mode="dark",logo="wh
     else if(key==="/me") data={id:1,username:"Viewer",is_admin:admin};
     else if(key==="/libraries") data=[{id:1,name:"Movies",kind:"movies",item_count:1}];
     else if(key==="/items/1") data={item,files,ancestors:[],children:[]};
+    else if(key==="/hubs") data={continue_watching:[{...item,watch:{position_ms:840000,duration_ms:6480000,watched:false}}],next_up:[],recently_added:[]};
+    else if(key==="/home/previews") data={libraries:[]};
     else if(key==="/dvr/reminders/due") data=[];
     return route.fulfill({contentType:"application/json",body:JSON.stringify(data)});
   });
-  await page.goto("http://title-logo.test/#/item/1",{waitUntil:"domcontentloaded"});
-  await page.waitForSelector("#main h1");
+  await page.goto(`http://title-logo.test/#/${home?"":"item/1"}`,{waitUntil:"domcontentloaded"});
+  await page.waitForSelector(home?"#main .th-title":"#main h1");
   return page;
 }
 // What is painted: the logo, or the name. The name is in the page either way.
 const painted=page=>page.evaluate(()=>{
-  const h1=document.querySelector("#main h1"),text=h1.querySelector(".titlelogo-text"),img=h1.querySelector(".titlelogo-img");
+  const h1=document.querySelector("#main h1.th-title")||document.querySelector("#main h1"),text=h1.querySelector(".titlelogo-text"),img=h1.querySelector(".titlelogo-img");
   const visible=element=>!!element&&getComputedStyle(element).display!=="none"&&Number(getComputedStyle(element).opacity)>0;
   return {name:text?visible(text):true,logo:visible(img),heading:h1.textContent.trim()};
 });
@@ -83,6 +85,44 @@ for(const layout of ["classic","catalog","theater","meridian","marquee"]){
     await keep(page,layout);await page.close();
   });
 }
+
+// The title that fronts Home wears the logo its own page does.
+for(const [layout,viewport] of [["theater",{width:1440,height:900}],["theater",{width:390,height:844}],["meridian",{width:1440,height:900}]]){
+  test(`the ${layout} Home hero shows the logo at ${viewport.width} px and nothing moves`,async()=>{
+    let release;const page=await open(browser,{home:true,layout,viewport,theme:layout==="meridian"?layout:"noirr",hold:new Promise(resolve=>{release=resolve;})});
+    await page.evaluate(()=>document.fonts.ready);
+    const before=await painted(page);
+    assert.deepEqual([before.name,before.logo],[true,false],"the name shows while the logo loads");
+    const place=()=>page.evaluate(()=>[...document.querySelectorAll("#main .th-meta,#main .th-desc,#main .th-fg .btnplay")].map(e=>{const r=e.getBoundingClientRect();return [r.x,r.y,r.width,r.height];}));
+    const places=await place();
+    assert.equal(places.length,3);
+    release();await settled(page);
+    const after=await painted(page);
+    assert.deepEqual([after.name,after.logo,after.heading],[false,true,"Salt Road"]);
+    assert.deepEqual(await place(),places);
+    const clear=await page.evaluate(()=>{
+      const box=s=>document.querySelector(s).getBoundingClientRect(),logo=box(".titlelogo-img"),column=box("#main .th-fg");
+      return logo.left>=column.left-1&&logo.right<=column.right+1&&logo.bottom<=box("#main .th-meta").top+1&&logo.top>=box("#main .th-kick").bottom-1;
+    });
+    assert.equal(clear,true,"the logo fits its column and covers nothing");
+    assert.deepEqual(page.problems,[]);
+    await keep(page,`home-${layout}-${viewport.width}`);await page.close();
+  });
+}
+
+test("the Home hero keeps the name without a usable logo, three lines at most",async()=>{
+  const long="The Long and Winding Account of the Salt Road and Everyone Who Ever Walked It ".repeat(4).trim();
+  const heights=[];
+  for(const [name,options] of [["none",{logo:null}],["black",{logo:"black"}]]){
+    const page=await open(browser,{home:true,layout:"theater",title:long,...options});
+    await settled(page);
+    const now=await painted(page);
+    assert.deepEqual([now.name,now.logo],[true,false],name);
+    heights.push(await page.evaluate(()=>document.querySelector("#main .th-title").getBoundingClientRect().height));
+    await keep(page,`home-long-${name}`);await page.close();
+  }
+  assert.ok(Math.abs(heights[0]-heights[1])<2,`clamped alike: ${heights}`);
+});
 
 test("the name stays when the logo cannot be used",async()=>{
   await Promise.all([

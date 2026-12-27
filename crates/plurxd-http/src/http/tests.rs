@@ -2367,6 +2367,7 @@ fn bounded_catalogue_handler_inventory_keeps_reads_and_mutations_separate() {
             "recently_added",
             "child_counts",
             "item_max_heights",
+            "title_logos",
         ],
     );
     // K-04 M2: every watch-state read on the browse path goes through the
@@ -21374,6 +21375,27 @@ async fn item_detail_carries_the_title_logo_when_there_is_one() {
             format!("/api/v1/images/{filename}?v={}", item["updated_at"]),
             "{detail}"
         );
+        // Home names it the same way, so a layout that fronts the page with
+        // this title draws the same picture.
+        let (status, hubs) = call(&app, get("/api/v1/hubs", Some(&admin))).await;
+        assert_eq!(status, StatusCode::OK, "{hubs}");
+        for row in ["continue_watching", "recently_added"] {
+            for card in hubs[row].as_array().expect("row") {
+                if card["id"] == item["id"] {
+                    assert_eq!(card["logo"], item["logo"], "{row}: {hubs}");
+                }
+            }
+        }
+        if kind == ItemKind::Movie {
+            assert!(
+                hubs["recently_added"]
+                    .as_array()
+                    .expect("recent")
+                    .iter()
+                    .any(|card| card["id"] == item_id && card["logo"].is_string()),
+                "{hubs}"
+            );
+        }
     }
 }
 

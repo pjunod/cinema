@@ -1010,6 +1010,34 @@ pub async fn hubs(
         }
     }
 
+    // A layout may front the page with any of these titles, drawn as its own
+    // page draws it. Decoration only, as there: a failed read leaves the names.
+    let titled: Vec<i64> = continue_watching
+        .iter()
+        .chain(recently_added.iter())
+        .filter(|d| matches!(d.kind, ItemKind::Movie | ItemKind::Show))
+        .map(|d| d.id)
+        .collect();
+    if !titled.is_empty() {
+        match state.catalogue.title_logos(&titled).await {
+            Ok(logos) => {
+                // A title in both rows gets its logo in both.
+                for d in continue_watching
+                    .iter_mut()
+                    .chain(recently_added.iter_mut())
+                {
+                    if let Some(filename) = logos.get(&d.id) {
+                        d.logo = plurxd_catalog_http::artwork::image_url(
+                            &Some(filename.clone()),
+                            d.updated_at,
+                        );
+                    }
+                }
+            }
+            Err(error) => tracing::warn!(%error, "title logos for Home failed"),
+        }
+    }
+
     Ok(Json(Hubs {
         continue_watching,
         next_up,
