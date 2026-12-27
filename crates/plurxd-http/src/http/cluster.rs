@@ -656,12 +656,20 @@ mod tests {
         const HOSTNAME: &str = "PLURX_NODE_HOSTNAME";
         if std::env::var(HOSTNAME).as_deref() != Ok(INGRESS_FIXTURE_HOSTNAME) {
             let thread = std::thread::current();
-            let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            // Captured, because the child prints its own `test ... ok` line and
+            // the shard runner counts every such line it sees.
+            let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
                 .args([thread.name().expect("test name"), "--exact", "--nocapture"])
                 .env(HOSTNAME, INGRESS_FIXTURE_HOSTNAME)
-                .status()
+                .output()
                 .expect("named ingress fixture");
-            assert!(status.success(), "named ingress fixture failed: {status}");
+            assert!(
+                child.status.success(),
+                "named ingress fixture failed: {}\n{}\n{}",
+                child.status,
+                String::from_utf8_lossy(&child.stdout),
+                String::from_utf8_lossy(&child.stderr)
+            );
             return;
         }
         // The replicated voter fixture overflows tokio's 2 MiB worker stack in
