@@ -194,6 +194,9 @@ recorded in the delivery ledger. They change no layout's look or structure.
 | Android: a Home refresh whose Watchlist or Favorites request fails empties that row | The row keeps what it had | found in review |
 | Android: Home reloads on every return from a title | Returns reload Home at most every 5 seconds, and the last change still shows | found in review |
 | Android TV: in a right-to-left language a row ends on the wrong side | The end of a row follows the reading direction | found in review |
+| Apple TV on tvOS 17, Marquee and Encore: Back on a tab's first page, and an empty Home, leave nothing focused | The page hands focus to the top bar | found in review |
+| Apple TV on tvOS 17, Marquee: pages draw at Standard's sizes with its focus | Every page knows it is on a Marquee screen | found in review |
+| Apple TV: a Live TV view opened from a paired remote, or Channels in full screen, is not remembered | It is saved like a view opened from the television's remote | found in review |
 
 Anything else the builders find that is a defect rather than a design choice
 is handled the same way and added to this table in the same commit.

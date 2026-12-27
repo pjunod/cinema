@@ -22,7 +22,7 @@ test_anchor = "func testAHomeRowIsReenteredOnTheCardItWasLeftOn() throws {"
 id = "apple.marquee-tv-pill-shadow"
 commits = ["4e402df80f5edf543011c5f451709abb0359acb0"]
 source = "clients/apple/Sources/Marquee.swift"
-source_anchor = "// One picture, or the label casts its own shadow on the fill."
+source_anchor = "// One picture, or the label casts its own shadow on the fill.\n                .compositingGroup()"
 test = "clients/apple/UITests/TVMarqueeNavigationTests.swift"
 test_anchor = "func testAFocusedTabIsEvenlyWhite() throws {"
 
@@ -40,8 +40,8 @@ test_anchor = "func testMarqueeBackReachesItsTopBarThenHome() throws {"
 id = "apple.tv-live-view-remembers-on-now-and-guide"
 commits = ["46dbd7a1df8ba1f6bfe49cfb08b52be9b72a6b3d"]
 source = "clients/apple/Sources/LiveTvView.swift"
-source_anchor = "/// made it the view Live TV opened on from then on."
-test = "clients/apple/UITests/TVEncoreLiveNavigationTests.swift"
+source_anchor = "private func showView(_ view: LiveTvBrowseView) { browse = view; view.persist() }"
+test = "clients/apple/UITests/TVLiveNavigationTests.swift"
 test_anchor = "func testOnNowOpensNextTimeAfterReturningFromRecordings() throws {"
 
 # A full-height Playback info panel pushed the player's controls off screen.
@@ -49,9 +49,9 @@ test_anchor = "func testOnNowOpensNextTimeAfterReturningFromRecordings() throws 
 id = "apple.tv-playback-info-keeps-controls-on-screen"
 commits = ["7737904cabeb9f7debf0b28686a69ca8f7ac7799"]
 source = "clients/apple/Sources/PlaybackInfoHost.swift"
-source_anchor = "// An overlay, so a panel as tall as the screen cannot make the page"
-test = "clients/apple/UITests/TVEncorePlayerNavigationTests.swift"
-test_anchor = "func testMoreOpensOnTheCurrentChoiceAndBackRestoresIt() throws {"
+source_anchor = ".overlay(alignment: .topLeading) {"
+test = "clients/apple/UITests/TVPlaybackNavigationTests.swift"
+test_anchor = "func testPlaybackInfoLeavesTheControlsWhereTheyWere() throws {"
 
 # A launch into an empty Home left nothing focused where the system's tab bar is hidden.
 [[fixes]]
@@ -61,3 +61,33 @@ source = "clients/apple/Sources/HomeView.swift"
 source_anchor = ".task(id: leavesEmptyHome) { if leavesEmptyHome { leaveRootPage?() } }"
 test = "clients/apple/UITests/TVEmptyHomeNavigationTests.swift"
 test_anchor = "func testMarqueeLaunchOnAnEmptyHomeFocusesTheTopBar() throws { try launchOnEmptyHome(.marquee) }"
+
+# On tvOS 17 a tab's page has its own hosting controller and never learned how
+# to hand focus to the top bar, so Back on a first page focused nothing.
+[[fixes]]
+id = "apple.tvos17-back-reaches-top-bar"
+commits = ["ca90069daf0bf5c0f59c2faa45c36415fcb09026"]
+source = "clients/apple/Sources/ViewerDestinationHost.swift"
+source_anchor = '.environment(\.leaveRootPage, layout.isMarqueeFamily && !standardNavigationIsPushed ? focusTopBar : nil))'
+test = "clients/apple/Tests/OlderDestinationHostTests.swift"
+test_anchor = "func testAPageCanHandFocusToTheTopBar() throws {"
+
+# On tvOS 17 Marquee's pages did not know they were on a Marquee screen and
+# drew at Standard's sizes with its focus.
+[[fixes]]
+id = "apple.tvos17-marquee-pages-are-marquee"
+commits = ["52efbfa3033bdf04a446ebd24a4c63c0c58ca915"]
+source = "clients/apple/Sources/ViewerDestinationHost.swift"
+source_anchor = '.environment(\.marqueeTV, layout.isMarqueeFamily)'
+test = "clients/apple/Tests/OlderDestinationHostTests.swift"
+test_anchor = "func testAPageKnowsItIsOnAMarqueeScreen() throws {"
+
+# A view opened from a paired remote, or Channels in full screen, was shown
+# without being saved, so Live TV opened next time on an older view.
+[[fixes]]
+id = "apple.tv-live-view-from-a-paired-remote-is-remembered"
+commits = ["80e6ab1ed94c51cbfe3271ba19b28649481c6148"]
+source = "clients/apple/Sources/LiveTvView.swift"
+source_anchor = "private func showView(_ view: LiveTvBrowseView) { browse = view; view.persist() }"
+test = "clients/apple/Tests/LiveTvRemoteViewTests.swift"
+test_anchor = "func testAViewChosenFromAPairedRemoteIsRemembered() throws {"

@@ -499,3 +499,79 @@ Seen and left: the Live TV browser's status can say "1 channels"; at font
 scale 1.3 one Subtitles help line is cut and `Mark watched` shrinks to fit.
 Not covered: TalkBack, light themes, tablet portrait, foldables,
 three-button navigation, real phones and tablets.
+
+### Adversarial review and its fixes, 2026-12-27
+
+One adversarial review read the whole change at `1adfb38d01`, then the
+touch fixes up to `ef56ad7b8e`. It was asked to break three promises: the
+other layouts are unchanged apart from §7, Encore never chosen means
+nothing new runs, and every shared fix has a test that can fail.
+
+Its blocker was process: the reviewed fingerprints of the Apple project and
+the journey runner in `validation/native_receipts.py` were stale. They are
+re-pinned as the last commit of the change. The lane's Apple job took 55 to
+61 minutes with 41 journeys in its last eleven full runs; the journeys this
+change adds fit its 120 minutes, so the limit stays.
+
+Android, fixed for every layout (each its own commit, test and §7 row):
+Back closes Recordings on a phone folded on a table; Standard keeps its
+Back control on a page that was opened as a tab; a Home refresh that
+cannot read Watchlist or Favorites keeps those rows; returns to Home
+reload it at most every 5 seconds, and a sooner return is answered when
+the time is over rather than dropped; a row's end follows the reading
+direction.
+
+Android, faults this change had brought to other layouts, put back:
+Standard's Live TV page is measured again in full screen and on a folded
+phone; Marquee's phone bar has its width back (only Encore's is capped).
+
+Android, Encore only: a second quick subtitle choice is stored; the
+channel list no longer pulls focus back to the playing channel; a season
+never lists another season's episodes; recording activity takes focus
+whenever it is open; Live TV stays clear of a sideways navigation bar;
+focus stays in a panel when the chosen row goes away; the shared-library
+answer survives a restart; recent searches end with the session and are
+kept only once server and viewer are known; Channels from the tablet rail
+is a tab of its own, so Back goes Home; a television's Next up caption is
+one line; the switcher scrolls to the shown view.
+
+Kept on purpose, in every layout's subtitle defaults: an edit made while a
+save is running stays on screen and is stored, and "saved" shows when only
+the status re-read fails.
+
+Checked, no change needed: after the app is left and reopened, Back still
+closes the open layer first, on a tab and on a pushed page (two new
+tests). Android focused tests after these fixes: 1,716, none failed.
+Without a failing-first proof: the phone bar's width and the recording
+activity's focus.
+
+Apple, fixed for every layout (each its own commit, test and §7 row): on
+tvOS 17, Back on a tab's first page and an empty Home hand focus to the
+top bar, and Marquee's pages know they are Marquee; a Live TV view opened
+from a paired remote, or Channels in full screen, is remembered.
+
+Apple, faults this change had brought to other layouts, put back: the
+guide over the picture reaches the screen's edges, a side panel is not
+clipped, the full-screen controls do not wait for a panel, and a library
+keeps the system's own swipe back.
+
+Apple, Encore only: Encore fits the tvOS 17 and iPadOS 17 container (bar
+over Home, artwork to the edges, the iPad sidebar inset at once); subtitle
+choices are saved one at a time; a season that cannot be read says so and
+Try again asks again; marking an episode watched updates its row and the
+show's Play button; a library letter can be touched twice; a newly
+featured title drops the last one's logo and facts; the player's controls
+end before a panel at its real width; at large text an unwatched title's
+button says so.
+
+Tests: four screen tests that only drew pictures now assert, three journey
+checks that could not fail now can, and journeys no longer get a Live TV
+view they did not ask for. Two journeys cover Standard: the view Live TV
+opens on, and Playback info leaving the player's controls in place. The
+runner's required list is 58 journeys. Three anchors that pointed at
+comments point at code.
+
+Not run: no tvOS 17 or iPadOS 17 runtime is installed. The older container
+was drawn on the current system through a debug switch. There, Live TV in
+full screen fails its journey in Standard as it does on main (controls
+that do not hide, focus lost after a panel); that is not fixed here.
