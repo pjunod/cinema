@@ -721,7 +721,8 @@ final class AuthSessionSafetyTests: XCTestCase {
             entered: { entered.fulfill() })
         try await withModel { model, settings, vault, _, _ in
             let oldBootstrap = Task { await model.retrySavedSession() }
-            await fulfillment(of: [entered], timeout: 3)
+            // Both waits only end a hang: a busy CI Mac took over 3 s to get here.
+            await fulfillment(of: [entered], timeout: 30)
             model.changeServer()
             AuthSessionHTTP.replaceAnswers(["/api/v1/server": .http(200, server),
                 "/api/v1/auth/login": .http(200, #"{"token":"new-bearer","user":{"id":7,"username":"new-viewer"}}"#),
@@ -734,7 +735,7 @@ final class AuthSessionSafetyTests: XCTestCase {
             }
             // Returning from the new Home request before the old response is
             // released proves it did not coalesce behind the old task.
-            await fulfillment(of: [newHomeCompleted], timeout: 3)
+            await fulfillment(of: [newHomeCompleted], timeout: 30)
             XCTAssertEqual(model.phase, .ready)
             XCTAssertFalse(model.homeLoading)
             AuthSessionHTTP.releaseHeld(status: 401, body: "{}")
