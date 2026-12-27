@@ -1,0 +1,9 @@
+# Nothing told the server a prepared switch had reached the screen, so the new
+# session's control was refused until the old one's ten-second drain ran out.
+[[fixes]]
+id = "android.prepared-switch-reports-switched"
+commits = ["c3477e6db84fc9bc6f732a897c4ee5f07ceee65b"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt"
+source_anchor = "if (switched != null) playbackControl.endAfterFinalExchange(vm.viewModelScope, switched) {}"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PreparedControlHandoffTest.kt"
+test_anchor = "fun theControllerReportsTheSwitchBeforeItGivesUpThePredecessorsSelection()"

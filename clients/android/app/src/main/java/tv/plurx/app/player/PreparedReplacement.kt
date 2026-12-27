@@ -989,13 +989,33 @@ internal fun adoptedGrade(
  * field still saying what the player is doing goes on saying it.
  */
 internal fun settlingSnapshot(snapshot: PlaybackControlSnapshot): PlaybackControlSnapshot {
-    if (snapshot.acknowledgement?.state != AcknowledgementState.COMMITTED) return snapshot
+    val state = snapshot.acknowledgement?.state
+    if (state != AcknowledgementState.COMMITTED && state != AcknowledgementState.SWITCHED) return snapshot
     if (snapshot.demand != PlaybackDemand.END) return snapshot
     return snapshot.copy(
         demand = PlaybackDemand.ACTIVE,
         playbackRate = maxOf(PlaybackControlMapping.MIN_ACTIVE_RATE, snapshot.playbackRate),
     )
 }
+
+/**
+ * The last exchange a predecessor is sent once its server accepted [committed]:
+ * the viewer is on the successor, so the predecessor need not run out its drain.
+ *
+ * Until it does, the server keeps the successor's own control channel closed
+ * (`425 owner_transition`) and holds the predecessor's encoder: ten seconds on
+ * every prepared switch.
+ */
+internal fun switchedSnapshot(
+    snapshot: PlaybackControlSnapshot,
+    committed: ActionAcknowledgement,
+): PlaybackControlSnapshot = snapshot.copy(
+    acknowledgement = ActionAcknowledgement(
+        actionId = committed.actionId,
+        state = AcknowledgementState.SWITCHED,
+        firstFrameUnixMs = committed.firstFrameUnixMs,
+    ),
+)
 
 /** The terminal exchange owed after an ending commit is accepted. */
 internal fun endingSnapshotAfterSettlement(

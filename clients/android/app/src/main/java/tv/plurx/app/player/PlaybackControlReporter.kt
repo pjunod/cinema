@@ -452,7 +452,7 @@ data class EffectiveSelection(
 /**
  * How far a prepared replacement got, named by the transaction it belongs to.
  *
- * Exactly five states, and a sixth is a serde error on the server — a `400`
+ * Exactly six states, and a seventh is a serde error on the server — a `400`
  * with no `invalid_field`, because it never reaches the semantic validator.
  * `crates/plurxd-playback/src/playback_control.rs`.
  */
@@ -461,6 +461,12 @@ enum class AcknowledgementState {
     @SerialName("metadata_ready") METADATA_READY,
     @SerialName("buffer_ready") BUFFER_READY,
     @SerialName("committed") COMMITTED,
+    /**
+     * Said once, to the predecessor, after the server accepted the commit: its
+     * drain can end now. A server from before 2026-09 answers `400`, which
+     * costs nothing, because this is the last thing that session is ever sent.
+     */
+    @SerialName("switched") SWITCHED,
     @SerialName("failed") FAILED,
     @SerialName("aborted") ABORTED,
 }
@@ -508,6 +514,7 @@ data class ActionAcknowledgement(
                 ) &&
             (state != AcknowledgementState.BUFFER_READY || bufferedThroughMs != null) &&
             (state != AcknowledgementState.COMMITTED || firstFrameUnixMs != null) &&
+            (state != AcknowledgementState.SWITCHED || firstFrameUnixMs != null) &&
             (state != AcknowledgementState.COMMITTED || committedMediaOriginMs != null)
 }
 
@@ -609,7 +616,8 @@ data class PlaybackControlSnapshot(
      */
     val sendableAcknowledgement: ActionAcknowledgement?
         get() = acknowledgement?.takeUnless {
-            demand == PlaybackDemand.END && it.state == AcknowledgementState.COMMITTED
+            demand == PlaybackDemand.END &&
+                (it.state == AcknowledgementState.COMMITTED || it.state == AcknowledgementState.SWITCHED)
         }
 }
 
@@ -1225,7 +1233,11 @@ class PlaybackControlReporter private constructor(
             capabilities = if (repeats) null else snapshot.capabilities,
             observation = snapshot.observation?.bounded(),
             acknowledgement = snapshot.sendableAcknowledgement,
-            supportedActions = PlaybackControl.SUPPORTED_ACTIONS,
+            // A predecessor being told it is finished with must not start
+            // preparing a further successor for the selection it is sent.
+            supportedActions = if (snapshot.acknowledgement?.state == AcknowledgementState.SWITCHED) {
+                PlaybackControl.SUPPORTED_ACTIONS - PlaybackControl.PREPARE_REPLACEMENT_ACTION
+            } else PlaybackControl.SUPPORTED_ACTIONS,
         )
         return PendingRequest(request, newest)
     }
