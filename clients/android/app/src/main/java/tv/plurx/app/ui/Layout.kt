@@ -48,6 +48,21 @@ fun toolbarScrollsAway(): Boolean = when (currentFormFactor()) {
 val LocalShellStartInset = staticCompositionLocalOf { 0.dp }
 
 /**
+ * The one horizontal edge every page starts its content at, when the layout
+ * names one (ENCORE-DESIGN-CONTRACT.md §3, "One edge"). Null keeps each
+ * page's own margin: [horizontalPadding], and [mediaRowSide] for rows.
+ */
+val LocalPageEdge = staticCompositionLocalOf<Dp?> { null }
+
+@Composable
+@ReadOnlyComposable
+internal fun pageSide(): Dp = LocalPageEdge.current ?: currentFormFactor().horizontalPadding()
+
+@Composable
+@ReadOnlyComposable
+internal fun rowSide(): Dp = LocalPageEdge.current ?: mediaRowSide(currentFormFactor(), LocalShellStartInset.current)
+
+/**
  * The side margin of a [tv.plurx.app.ui.components.MediaRow]. A television may
  * crop the outer 48 dp (UI design reference §3), so rows line up with the
  * screen's title and grid there, unless a side menu already holds them clear.

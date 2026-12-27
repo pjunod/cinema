@@ -148,7 +148,7 @@ internal fun LibraryScreen(
     onPresenceChange: ((tv.plurx.app.data.LibraryPresence) -> Unit)? = null,
 ) {
     val formFactor = currentFormFactor()
-    val side = formFactor.horizontalPadding()
+    val side = pageSide()
     // Retained across configuration changes and process death: a rotation, or
     // coming back from a two-hour film, should not silently reset the grid the
     // viewer set up.

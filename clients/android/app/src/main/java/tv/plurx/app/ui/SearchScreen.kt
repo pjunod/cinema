@@ -58,7 +58,7 @@ fun SearchScreen(
 ) {
     val preferences by vm.preferences.collectAsStateWithLifecycle()
     val formFactor = currentFormFactor()
-    val side = formFactor.horizontalPadding()
+    val side = pageSide()
     val posterWidth = (preferences.posterSize.widthDp * formFactor.posterScale()).dp
     // Retained across rotation and process death: retyping a query on a TV
     // remote because the app was backgrounded is the whole reason this exists.

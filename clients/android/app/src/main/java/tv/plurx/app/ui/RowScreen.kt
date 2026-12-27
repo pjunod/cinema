@@ -53,7 +53,7 @@ fun RowScreen(
 ) {
     val preferences by vm.preferences.collectAsStateWithLifecycle()
     val formFactor = currentFormFactor()
-    val side = formFactor.horizontalPadding()
+    val side = pageSide()
     val posterWidth = (preferences.posterSize.widthDp * formFactor.posterScale()).dp
     // Kept with the page, so coming back from a title shows the same cards at once.
     var shown by rememberEntryPresentation("row:shown", rowId) { mutableStateOf<List<Item>>(emptyList()) }

@@ -36,6 +36,24 @@ are built.
   Home. A page that is not a tab of its own, such as Recordings, belongs to
   the tab that holds it.
 
+### Home (`EncoreHome.kt`, `HomeScreen.kt`)
+
+- **Arrival:** `Resume` on the title in progress, or `Play` on the newest
+  addition when nothing is. With neither, the first card of the first shelf.
+  Home waits for its shelves before choosing, so focus does not move later.
+- **Band actions:** Resume · Details · Start over. Left / Right walk them;
+  Right stops at the last. Down goes to the first shelf. Up goes to the tab
+  pill (System), and Down from the pill returns to the action last used.
+- **Shelves:** Left / Right walk the cards. Up / Down go to the next shelf, on
+  the card it was left on, or the first card on screen if that one has
+  scrolled away. Up from the first shelf goes to `Resume` and the full band.
+  `View all` is reached with Up from its own shelf, and Down returns to the
+  shelf. `Group by` sits between the shelves it groups and the one above.
+- **Band while browsing:** its words follow focus at once. Artwork and the
+  file's facts wait 250 ms; nothing plays.
+- **Select:** a card opens its title page. Resume and Start over play.
+- **Return:** the card, or the band action, that opened the page.
+
 ### Library, `View all` rows and Search (`LibraryScreen.kt`, `RowScreen.kt`, `SearchScreen.kt`)
 
 - **Arrival:** the first poster. While titles load, a library waits on Back,

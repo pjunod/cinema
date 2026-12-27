@@ -213,7 +213,7 @@ internal fun DetailContent(
     val meridian = layout == tv.plurx.app.data.ViewerLayout.Meridian
     val marquee = layout.marqueeFamily
     val formFactor = currentFormFactor()
-    val side = formFactor.horizontalPadding()
+    val side = pageSide()
     val item = detail.item
     val scope = rememberCoroutineScope()
     var startingEpisodeId by remember(item.id) { mutableStateOf<Long?>(null) }

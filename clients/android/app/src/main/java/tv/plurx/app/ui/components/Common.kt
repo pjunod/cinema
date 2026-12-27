@@ -73,9 +73,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.foundation.lazy.rememberLazyListState
 import kotlinx.coroutines.launch
 import tv.plurx.app.ui.FormFactor
-import tv.plurx.app.ui.LocalShellStartInset
 import tv.plurx.app.ui.currentFormFactor
-import tv.plurx.app.ui.mediaRowSide
+import tv.plurx.app.ui.LocalEncoreTv
+import tv.plurx.app.ui.rowSide
 import tv.plurx.app.remote.*
 
 enum class PosterResolutionPlacement {
@@ -296,12 +296,17 @@ fun MediaRow(
     cardModifier: @Composable (Item) -> Modifier = { Modifier },
     /** A card to scroll to when the row is first drawn, by item id. */
     revealItem: Long? = null,
+    /** Lines under each card's title instead of its year; null keeps the year. */
+    captions: ((Item) -> List<String>)? = null,
+    /** The item as its card draws it, when that differs from what it opens. */
+    shown: (Item) -> Item = { it },
     onOpen: (Item) -> Unit,
 ) = MediaCardRow(
     title = title,
     cards = items,
-    item = { it },
+    item = shown,
     key = { it.id.toString() },
+    captions = captions,
     posterWidth = posterWidth,
     resolutionPlacement = resolutionPlacement,
     onViewAll = onViewAll,
@@ -344,7 +349,7 @@ internal fun <T> MediaCardRow(
     onOpen: (T) -> Unit,
 ) {
     if (cards.isEmpty()) return
-    val side = mediaRowSide(currentFormFactor(), LocalShellStartInset.current)
+    val side = rowSide()
     val viewAllFocusRequester = remember { FocusRequester() }
     val remotePrefix = "row:" + remoteKey + ":item"
     val remoteRowState = rememberLazyListState()
@@ -366,7 +371,8 @@ internal fun <T> MediaCardRow(
             if (onViewAll != null) {
                 Text(
                     "View all",
-                    color = Accent,
+                    // Encore keeps amber for progress and the selected tab.
+                    color = if (LocalEncoreTv.current) Muted else Accent,
                     style = MaterialTheme.typography.labelLarge,
                     modifier = Modifier
                         .remoteAction("row:" + remoteKey + ":all", "View all " + title) { onViewAll(); RemoteOutcome.Applied }

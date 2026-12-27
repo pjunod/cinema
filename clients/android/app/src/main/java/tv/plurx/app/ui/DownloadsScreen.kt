@@ -74,7 +74,7 @@ fun DownloadsScreen(
     val otherProfiles = (otherVideos.keys + otherBooks.keys).associateWith { profile ->
         otherVideos[profile].orEmpty() to otherBooks[profile].orEmpty()
     }
-    val side = currentFormFactor().horizontalPadding()
+    val side = pageSide()
     val tabRoot = LocalTabRoot.current
     var profileToDelete by remember { mutableStateOf<Pair<String, Long>?>(null) }
 
