@@ -195,8 +195,9 @@ internal fun EncoreTouchDetail(
         val children = if (id == item.id) detail.children else catchingUnlessCancelled { vm.itemDetail(id) }.getOrNull()?.children
         if (children == null) refused = id !in loaded else loaded = loaded + (id to children.filter { it.kind == "episode" })
     }
-    // A show without seasons lists its episodes as they are.
-    val episodes = season?.let { loaded[it] } ?: detail.children.filter { it.kind == "episode" }.ifEmpty { null }
+    // The page's own episodes: a season's, or those of a show without seasons.
+    // Never under another season's name, while that one loads or when it cannot.
+    val episodes = season?.let { loaded[it] } ?: detail.children.takeIf { season == null || season == item.id }?.filter { it.kind == "episode" }?.ifEmpty { null }
     val others = detail.children.filter { it.kind != "episode" && it.kind != "season" }
 
     // ---- the parts ----
@@ -281,6 +282,9 @@ internal fun EncoreTouchDetail(
                 Text("This season could not be loaded.", color = Muted, style = MaterialTheme.typography.bodyMedium)
                 EncoreButton("Try again", { attempt++ }, compact = true)
             }
+        })
+        if (season != null && episodes == null && season != item.id && !refused) add(DetailPart("loading") {
+            Box(Modifier.fillMaxWidth().padding(vertical = 24.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator(Modifier.size(28.dp).semantics { contentDescription = "Loading episodes" }) }
         })
         episodes?.let { list ->
             val folded = if (!fold || season == null || season in opened) 0 else foldedEpisodes(list)

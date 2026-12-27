@@ -48,6 +48,7 @@ class EncoreTouchDetailTest {
     private val rig by lazy { EncoreTvRig(compose) }
     private val did = mutableListOf<String>()
     private var away = false
+    private var awaySeason: Long? = null
 
     private val show = Item(id = 1, kind = "show", title = "Harbor Lights", overview = "A ledger. ".repeat(60))
     private fun season(number: Int) = Item(id = 1L + number, kind = "season", title = "Season $number", season_number = number, parent_id = 1, rollup = Rollup(leaves = 6, watched = if (number == 1) 6 else 3))
@@ -66,7 +67,7 @@ class EncoreTouchDetailTest {
 
     private fun page(id: Long, fold: WindowFold? = null) {
         val vm = rig.viewModel { name, given ->
-            if (away) error("The server is away")
+            if (away || name == "item" && given[0] == awaySeason) error("The server is away")
             when (name) {
                 "item" -> when (val wanted = given[0] as Long) {
                     1L -> ItemDetail(show, children = listOf(season(1), season(2)))
@@ -144,6 +145,23 @@ class EncoreTouchDetailTest {
         rig.tap("Season 1")
         reach("1. Part 1.1")
         assertTrue(did.isEmpty())
+    }
+
+    /** Another season chosen on a season's own page never lists that page's episodes under its name. */
+    @Test fun aSeasonThatCannotLoadSaysSoAndOffersAnotherTry() {
+        awaySeason = 3L
+        page(2)
+        reach("1. Part 1.1")
+        reach("Season 2")
+        rig.tap("Season 2")
+        rig.await("This season could not be loaded.")
+        assertFalse(rig.shows("Part 1."))
+        awaySeason = null
+        rig.tap("Try again")
+        reach("4. Part 2.4")
+        assertFalse(rig.shows("Part 1."))
+        rig.tap("Play 4. Part 2.4")
+        assertEquals(listOf("play 24 from 25"), did)
     }
 
     @Test fun aLongSynopsisIsClampedUntilItIsTapped() {
