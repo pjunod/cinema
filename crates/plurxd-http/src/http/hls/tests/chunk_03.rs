@@ -312,7 +312,10 @@ async fn a_staged_successor_is_announced_without_moving_the_pointer_and_replays_
     assert_eq!(status, StatusCode::OK);
     let replay = serde_json::from_value::<crate::playback_control::ControlResponseV1>(replay_body)
         .expect("exact replay response");
-    assert_eq!(replay.action, first.action);
+    assert_eq!(
+        replay.action.without_advisory_deadline(),
+        first.action.without_advisory_deadline()
+    );
     assert_eq!(replay.accepted_sequence, first.accepted_sequence);
 
     let mut replay_request = request;
@@ -547,7 +550,10 @@ async fn a_transient_staged_read_failure_does_not_advance_or_rotate_the_action()
     let replay = serde_json::from_value::<crate::playback_control::ControlResponseV1>(body)
         .expect("cached exact replay");
     assert_eq!(replay.accepted_sequence, first.accepted_sequence);
-    assert_eq!(replay.action, first.action);
+    assert_eq!(
+        replay.action.without_advisory_deadline(),
+        first.action.without_advisory_deadline()
+    );
 
     tokio::time::sleep(std::time::Duration::from_millis(260)).await;
     request.sequence = 2;
@@ -579,7 +585,10 @@ async fn a_transient_staged_read_failure_does_not_advance_or_rotate_the_action()
     let recovered = serde_json::from_value::<crate::playback_control::ControlResponseV1>(body)
         .expect("recovered response");
     assert_eq!(recovered.accepted_sequence, 2);
-    assert_eq!(recovered.action, first.action);
+    assert_eq!(
+        recovered.action.without_advisory_deadline(),
+        first.action.without_advisory_deadline()
+    );
 }
 
 #[tokio::test]
@@ -2088,6 +2097,306 @@ async fn prepared_successor_status_serves_staged_and_committed_but_not_ended_med
         }
     ));
     assert_eq!(lookups.load(std::sync::atomic::Ordering::Relaxed), 0);
+}
+
+/// The viewer is watching a committed successor for the whole of its
+/// predecessor's drain, and what they do has to reach it: a pause, another
+/// quality, the end. Before 2026-12-26 every exchange was answered
+/// `425 owner_transition` until the predecessor ended.
+///
+/// Both doors: public ingress, and the owner side of a relayed exchange.
+#[tokio::test]
+async fn a_committed_successor_answers_control_while_its_predecessor_drains() {
+    use crate::playback_control::{ControlRequestV1, PlaybackDemand, QualitySelection};
+
+    let dir = crate::test_tempdir().expect("drain control directory");
+    let playback_id = unique_playback_id("control-during-drain");
+    let (fixture, predecessor_session, predecessor) =
+        staging_fixture_for_playback(dir.path(), &playback_id).await;
+    stage_prepared_successor(
+        &fixture.state,
+        &predecessor_session,
+        &predecessor,
+        &staged_predecessor_recipe(&predecessor),
+        &staged_candidate_request(),
+        Some(&staged_source_file()),
+        AcceptedAsk {
+            platform: None,
+            prepared_proof: None,
+            planning_registration: None,
+            quality_intent: None,
+            planning_cancellation: None,
+            film_time_ms: STAGED_ACCEPTED_FILM_TIME_MS,
+            desired_digest: None,
+        },
+    )
+    .await;
+    let staged = fixture
+        .store
+        .staged_media_session_for_playback(&predecessor.principal, &playback_id)
+        .await
+        .expect("preparation ledger")
+        .expect("staged successor");
+    let successor = fixture
+        .store
+        .media_session_route_by_incarnation(&staged.staged_incarnation_id)
+        .await
+        .expect("successor route lookup")
+        .expect("successor route");
+    let _owner = install_vod_http_session(&fixture, dir.path(), &successor.session_id).await;
+
+    let exchange = |sequence: u64, height: Option<i64>, demand: PlaybackDemand| {
+        let mut request = drain_control_request(successor.incarnation_id.clone(), sequence);
+        request.demand = demand;
+        if let Some(height) = height {
+            request.selection.quality = QualitySelection::Manual { height };
+        }
+        request
+    };
+    let ingress = |request: ControlRequestV1| {
+        super::control::control(
+            State(fixture.state.clone()),
+            AxPath(successor.session_id.clone()),
+            HeaderMap::new(),
+            crate::http::network::RemoteAddress(None),
+            Bytes::from(serde_json::to_vec(&request).expect("control request")),
+        )
+    };
+    let relayed = |request: ControlRequestV1| {
+        crate::http::internal_media_sessions::control_authorized(
+            fixture.state.clone(),
+            crate::playback_control::ControlRelayRequest {
+                session_id: successor.session_id.clone(),
+                generation: successor.incarnation_id.clone(),
+                expected_owner_node_id: fixture.state.node_id.clone(),
+                expected_owner_epoch: 1,
+                deadline_unix_ms: unix_ms().saturating_add(4_000),
+                control: request,
+            },
+        )
+    };
+    // Past `MIN_CONTROL_INTERVAL`, or the next exchange is rate limited.
+    let pause = || tokio::time::sleep(Duration::from_millis(270));
+
+    // Staged and not committed: the predecessor is still what plays.
+    for response in [
+        ingress(exchange(1, None, PlaybackDemand::Active)).await,
+        relayed(exchange(1, None, PlaybackDemand::Active)).await,
+    ] {
+        let (status, body) = control_body(response).await;
+        assert_eq!(status, StatusCode::TOO_EARLY, "{body}");
+        assert_eq!(body["code"], "owner_transition");
+    }
+
+    let now_ms = unix_ms();
+    fixture
+        .store
+        .commit_media_session_preparation(
+            &predecessor.principal,
+            &playback_id,
+            &plurx_core::domain::MediaSessionPreparationCommitRequest {
+                staged_incarnation_id: successor.incarnation_id.clone(),
+                expected_predecessor_owner_node_id: fixture.state.node_id.clone(),
+                expected_predecessor_owner_epoch: predecessor.owner_epoch,
+                now_ms,
+                lease_expires_at_ms: now_ms.saturating_add(60_000),
+                control_receipt: None,
+                expected_desired_revision: None,
+            },
+        )
+        .await
+        .expect("commit successor")
+        .expect("commit wins");
+    let route = |session: String| {
+        let store = fixture.store.clone();
+        async move {
+            store
+                .media_session_route(&session)
+                .await
+                .expect("route read")
+                .expect("route")
+        }
+    };
+    assert_ne!(
+        route(successor.session_id.clone()).await.publication_ready_at_ms,
+        0,
+        "the handoff is unsettled for everything below"
+    );
+    let draining = route(predecessor_session.clone()).await;
+    assert_eq!(draining.state, "active");
+    assert!(draining.drain_deadline_ms.is_some());
+
+    pause().await;
+    let (status, body) =
+        control_body(ingress(exchange(1, None, PlaybackDemand::Active)).await).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    pause().await;
+    let (status, body) =
+        control_body(relayed(exchange(2, None, PlaybackDemand::Hold)).await).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Another quality while the first change is still settling: nothing is
+    // started, and the client is told to keep asking rather than to reopen.
+    pause().await;
+    let (status, body) =
+        control_body(ingress(exchange(3, Some(480), PlaybackDemand::Active)).await).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["delivery"]["preparation"], "staging");
+    assert_eq!(body["action"]["type"], "none", "{body}");
+    assert_eq!(pending_candidate_for_playback(&playback_id), None);
+    // The same exchange again, its first answer lost: not a decline either.
+    pause().await;
+    let (status, body) =
+        control_body(ingress(exchange(3, Some(480), PlaybackDemand::Active)).await).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["delivery"]["preparation"].is_null(), "{body}");
+
+    // What the exemption asks for, one condition at a time.
+    let committed = route(successor.session_id.clone()).await;
+    let admitted = |route: MediaSessionRoute, now_ms: i64| {
+        let store = fixture.store.clone();
+        async move {
+            crate::media_sessions::authorize_control_exchange(store.as_ref(), &route, now_ms)
+                .await
+                .is_ok()
+        }
+    };
+    let now_ms = unix_ms();
+    let with = |change: &dyn Fn(&mut MediaSessionRoute)| {
+        let mut route = committed.clone();
+        change(&mut route);
+        route
+    };
+    assert!(admitted(committed.clone(), now_ms).await);
+    assert!(
+        admitted(
+            with(&|route| route.publication_ready_at_ms = now_ms.saturating_add(300_000)),
+            now_ms,
+        )
+        .await,
+        "an armed handoff is as unsettled as a blocked one"
+    );
+    assert!(!admitted(committed.clone(), committed.lease_expires_at_ms).await);
+    assert!(
+        !admitted(with(&|route| route.response_json = "{}".to_owned()), now_ms).await,
+        "an ordinary replacement carries no prepared marker"
+    );
+    assert!(!admitted(with(&|route| route.owner_epoch += 1), now_ms).await);
+    assert!(!admitted(with(&|route| route.owner_node_id = "other".to_owned()), now_ms).await);
+    assert!(
+        !admitted(
+            with(&|route| route.incarnation_id = predecessor.incarnation_id.clone()),
+            now_ms,
+        )
+        .await,
+        "the playback pointer names another generation"
+    );
+
+    let settled = fixture
+        .store
+        .complete_media_session_handoff(
+            &successor.incarnation_id,
+            &successor.owner_node_id,
+            successor.owner_epoch,
+            plurx_core::domain::MediaSessionProjectionCompletion::PredecessorAcknowledged,
+            unix_ms(),
+        )
+        .await
+        .expect("settle the handoff")
+        .expect("settled");
+    assert_eq!(settled.publication_ready_at_ms, 0);
+    pause().await;
+    let (status, body) =
+        control_body(ingress(exchange(4, Some(480), PlaybackDemand::Active)).await).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["delivery"]["preparation"], "staging",
+        "the same ask is prepared once this session can take a successor"
+    );
+}
+
+/// The end of playback reaches a committed successor mid-drain, and ends only
+/// it: the predecessor still has its own deadline.
+#[tokio::test]
+async fn playback_ends_on_a_committed_successor_while_its_predecessor_drains() {
+    let dir = crate::test_tempdir().expect("drain end directory");
+    let playback_id = unique_playback_id("end-during-drain");
+    let (fixture, predecessor_session, predecessor) =
+        staging_fixture_for_playback(dir.path(), &playback_id).await;
+    stage_prepared_successor(
+        &fixture.state,
+        &predecessor_session,
+        &predecessor,
+        &staged_predecessor_recipe(&predecessor),
+        &staged_candidate_request(),
+        Some(&staged_source_file()),
+        AcceptedAsk {
+            platform: None,
+            prepared_proof: None,
+            planning_registration: None,
+            quality_intent: None,
+            planning_cancellation: None,
+            film_time_ms: STAGED_ACCEPTED_FILM_TIME_MS,
+            desired_digest: None,
+        },
+    )
+    .await;
+    let staged = fixture
+        .store
+        .staged_media_session_for_playback(&predecessor.principal, &playback_id)
+        .await
+        .expect("preparation ledger")
+        .expect("staged successor");
+    let now_ms = unix_ms();
+    let successor = fixture
+        .store
+        .commit_media_session_preparation(
+            &predecessor.principal,
+            &playback_id,
+            &plurx_core::domain::MediaSessionPreparationCommitRequest {
+                staged_incarnation_id: staged.staged_incarnation_id,
+                expected_predecessor_owner_node_id: fixture.state.node_id.clone(),
+                expected_predecessor_owner_epoch: predecessor.owner_epoch,
+                now_ms,
+                lease_expires_at_ms: now_ms.saturating_add(60_000),
+                control_receipt: None,
+                expected_desired_revision: None,
+            },
+        )
+        .await
+        .expect("commit successor")
+        .expect("commit wins")
+        .route;
+    let _owner = install_vod_http_session(&fixture, dir.path(), &successor.session_id).await;
+    let mut request = drain_control_request(successor.incarnation_id.clone(), 1);
+    request.demand = crate::playback_control::PlaybackDemand::End;
+    let (status, body) = control_body(
+        super::control::control(
+            State(fixture.state.clone()),
+            AxPath(successor.session_id.clone()),
+            HeaderMap::new(),
+            crate::http::network::RemoteAddress(None),
+            Bytes::from(serde_json::to_vec(&request).expect("end request")),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let ended = fixture
+        .store
+        .media_session_route(&successor.session_id)
+        .await
+        .expect("successor read")
+        .expect("successor row");
+    assert_ne!(ended.state, "active");
+    let draining = fixture
+        .store
+        .media_session_route(&predecessor_session)
+        .await
+        .expect("predecessor read")
+        .expect("predecessor row");
+    assert_eq!(draining.state, "active");
+    assert!(draining.drain_deadline_ms.is_some());
 }
 
 #[tokio::test]
