@@ -3,7 +3,8 @@
 **Status:** built · **Written:** 2026-12-22 · **Code:**
 `LiveTvAuthority` in `crates/plurxd-media-core/src/live_tv.rs`,
 `owner_resource` in `crates/plurxd-http/src/http/live_tv.rs`,
-`resource` and `hold_resource` in `crates/plurxd-http/src/http/internal_live_tv.rs`
+`resource` and `hold_resource` in `crates/plurxd-http/src/http/internal_live_tv.rs`,
+`relay_read` in `crates/plurxd-http/src/http/internal_media_sessions.rs`
 
 Companion to [PLAYBACK-QUORUM-GAPS-RCA.md](PLAYBACK-QUORUM-GAPS-RCA.md) §4.2,
 which designed this hold for rolling and VOD HLS and left Live TV as a
@@ -50,6 +51,15 @@ because only that node knows whether the session exists.
 When the ingress and the owner lose quorum one after the other, each may hold
 for one grace, 10 s in all. That is the web player's limit for the first byte
 of a playlist or segment, and it retries a timeout.
+
+**Relayed VOD reads.** A rolling or VOD HLS read that an ingress relays to the
+owner is authorized in the same two halves (`relay_read`), around the
+manager's hold instead of Live TV's. The hold and the membership read both
+stay inside the deadline the ingress sent. A membership read that fails, or
+outlasts that deadline, gets 503. Until 2026-12-27 both halves came before the
+hold, so an owner without quorum answered 401 at once and never waited.
+Relayed writes (`Delete`, passive presence) are not held and keep their
+authorization.
 
 **What it covers.** Every request on an *existing* session: playlists, media
 objects, `status` and `keepalive`. `keepalive` differs from VOD's

@@ -13,6 +13,7 @@ use axum::Json;
 use plurx_core::cluster::membership_types::InternalPeerAuth;
 
 use super::hls::processed_upgrade::{self, RemoteUpgradeStart};
+use super::internal_live_tv::require_member;
 use super::peer_transport::exact_auth_from_headers;
 use crate::media_sessions::{
     unix_ms, DurableRouteResolution, RelayRequest, RelayResource, RemoteAbortRequest,
@@ -214,6 +215,7 @@ async fn authenticate_exact_request(
     }
 }
 
+#[cfg(target_os = "linux")]
 async fn authorize_read(
     state: &AppState,
     headers: &HeaderMap,
@@ -1731,37 +1733,85 @@ pub(crate) async fn relay(
     else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let authorization = if request.resource.is_read() {
-        authorize_read(&state, &headers, RELAY_PATH, &body).await
-    } else {
-        authorize(&state, &headers, RELAY_PATH, &body).await
-    };
-    if let Err(status) = authorization {
+    if request.resource.is_read() {
+        return relay_read(&state, &headers, &body, request).await;
+    }
+    if let Err(status) = authorize(&state, &headers, RELAY_PATH, &body).await {
         return status.into_response();
     }
-    relay_authorized(&state, request).await
+    let Some(request_deadline) = relay_deadline(&request) else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    relay_authorized(&state, request, request_deadline).await
 }
 
-async fn relay_authorized(state: &AppState, mut request: RelayRequest) -> Response {
+/// A read is authorized in two halves around the hold for this node's own
+/// loss of quorum. The sender's proof needs no quorum and comes first, so that
+/// only a peer can wait here. That the peer is still a member is a quorum
+/// read, which this node cannot make until it is back.
+async fn relay_read(
+    state: &AppState,
+    headers: &HeaderMap,
+    body: &[u8],
+    request: RelayRequest,
+) -> Response {
+    let Some(auth) = exact_auth_from_headers(headers) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let authentication = state.cluster.authentication();
+    let Ok(Some(peer)) = authentication
+        .admit_read_request(&auth, "POST", RELAY_PATH, body)
+        .await
+    else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Some(request_deadline) = relay_deadline(&request) else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    if let Err(response) = hold_relayed_read(state, request_deadline).await {
+        return response;
+    }
+    let confirmed = tokio::time::timeout_at(
+        tokio::time::Instant::from_std(request_deadline),
+        authentication.confirm_read_peer(peer),
+    )
+    .await
+    .map_or(Err(StatusCode::SERVICE_UNAVAILABLE), require_member);
+    if let Err(status) = confirmed {
+        return status.into_response();
+    }
+    relay_authorized(state, request, request_deadline).await
+}
+
+fn relay_deadline(request: &RelayRequest) -> Option<std::time::Instant> {
+    let now = tokio::time::Instant::now().into_std();
+    Some(now + request.owner_budget_at(unix_ms())?)
+}
+
+async fn hold_relayed_read(
+    state: &AppState,
+    request_deadline: std::time::Instant,
+) -> Result<(), Response> {
+    super::hls::fence::hold_for_outage_resolution(state, Some(request_deadline)).await;
+    if !state.cluster.authority().state().ready {
+        return Err(super::hls::serving_fenced_error().into_response());
+    }
+    if tokio::time::Instant::now().into_std() >= request_deadline {
+        return Err(StatusCode::SERVICE_UNAVAILABLE.into_response());
+    }
+    Ok(())
+}
+
+async fn relay_authorized(
+    state: &AppState,
+    mut request: RelayRequest,
+    request_deadline: std::time::Instant,
+) -> Response {
     // There is no relay capability/version negotiation yet. A legacy sender
     // can supply Range without the newer If-Range proof, so the receiver must
     // independently downgrade every unversioned relay to a full response.
     // Exact authentication was checked against the original wire body above.
     request = sanitize_unversioned_relay(request);
-    let now = tokio::time::Instant::now().into_std();
-    let Some(budget) = request.owner_budget_at(unix_ms()) else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    let request_deadline = now + budget;
-    if request.resource.is_read() {
-        super::hls::fence::hold_for_outage_resolution(state, Some(request_deadline)).await;
-        if !state.cluster.authority().state().ready {
-            return super::hls::serving_fenced_error().into_response();
-        }
-        if tokio::time::Instant::now().into_std() >= request_deadline {
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
-        }
-    }
     let media_resource =
         request.resource.is_read() && !matches!(request.resource, RelayResource::Status);
     let resolution = if media_resource {
@@ -3435,8 +3485,18 @@ mod tests {
             deadline_unix_ms: unix_ms().saturating_add(4_000),
             headers: Default::default(),
         };
+        let run = |request: RelayRequest| {
+            let state = &state;
+            async move {
+                let deadline = relay_deadline(&request).expect("live relay budget");
+                match hold_relayed_read(state, deadline).await {
+                    Ok(()) => relay_authorized(state, request, deadline).await,
+                    Err(response) => response,
+                }
+            }
+        };
         {
-            let read = relay_authorized(&state, request());
+            let read = run(request());
             tokio::pin!(read);
             assert!(
                 futures_util::poll!(read.as_mut()).is_pending(),
@@ -3455,7 +3515,7 @@ mod tests {
         let held_budget = Duration::from_millis(250);
         let wire_budget = allowance + held_budget;
         short_request.deadline_unix_ms = unix_ms().saturating_add(wire_budget.as_millis() as i64);
-        let held_read = relay_authorized(&state, short_request);
+        let held_read = run(short_request);
         tokio::pin!(held_read);
         assert!(futures_util::poll!(held_read.as_mut()).is_pending());
         // Allow for Tokio's millisecond timer rounding without allowing the

@@ -217,7 +217,7 @@ pub(crate) async fn resource(
 /// failed says nothing about the sender: held requests make theirs the moment
 /// quorum is back, when it can still fail, and a player retries a 503 but not
 /// a 401.
-fn require_member<E>(confirmed: Result<bool, E>) -> Result<(), StatusCode> {
+pub(super) fn require_member<E>(confirmed: Result<bool, E>) -> Result<(), StatusCode> {
     match confirmed {
         Ok(true) => Ok(()),
         Ok(false) => Err(StatusCode::UNAUTHORIZED),
