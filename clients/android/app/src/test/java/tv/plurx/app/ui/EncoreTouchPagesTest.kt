@@ -34,6 +34,7 @@ import tv.plurx.app.data.Library
 import tv.plurx.app.data.LibraryPresentation
 import tv.plurx.app.data.Page
 import tv.plurx.app.data.PosterSize
+import tv.plurx.app.data.SearchResponse
 import tv.plurx.app.data.ViewerPreferences
 import tv.plurx.app.data.Watch
 
@@ -151,4 +152,36 @@ class EncoreTouchPagesTest {
         assertEquals(listOf(0, 1, 2, 2, 3), listOf("#", "A", "B", "L", "M").map { libraryJump(titles, it) })
         assertEquals(-1, libraryJump(titles.dropLast(1), "Q"))
     }
+
+    private fun search() {
+        val vm = rig.viewModel { name, given ->
+            if (name == "search") SearchResponse(listOf(film(1, "Night Ferry").copy(year = 2022), film(2, "Nightjar"))) else error("No $name with $given")
+        }
+        rig.host(touch = true) { SearchScreen(vm, onOpenItem = { rig.nav.navigate("detail") }, onBack = {}) }
+    }
+
+    private fun aSearchIsRememberedOnceItFoundSomething() {
+        search()
+        assertFalse("no dead Back on a tab's first page", rig.shows("Back"))
+        rig.type("night")
+        rig.await("2 results")
+        assertTrue(rig.shows("Movie · 2022"))
+        assertFalse(rig.shows("Recent searches"))
+        control("Clear").assertHeightIsAtLeast(48.dp)
+        rig.tap("Night Ferry")
+        rig.await("The title page")
+        rig.back()
+        assertTrue("the results stay", rig.shows("2 results"))
+        rig.tap("Clear")
+        rig.await("Recent searches")
+        rig.tap("night")
+        rig.await("2 results")
+        rig.tap("Clear")
+        rig.tap("Forget")
+        compose.waitUntil(10_000) { org.robolectric.shadows.ShadowLooper.idleMainLooper(); !rig.shows("Recent searches") }
+        assertTrue(rig.shows("Search your library"))
+    }
+
+    @Test fun aPhoneSearchIsRemembered() = aSearchIsRememberedOnceItFoundSomething()
+    @Test @Config(qualifiers = TABLET) fun aTabletSearchIsRemembered() = aSearchIsRememberedOnceItFoundSomething()
 }

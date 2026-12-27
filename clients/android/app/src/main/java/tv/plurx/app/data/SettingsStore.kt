@@ -15,6 +15,9 @@ import kotlinx.serialization.encodeToString
 
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "plurx")
 
+/** How many searches a profile keeps. */
+private const val RECENT_SEARCHES = 8
+
 /**
  * Small persisted state: the last server + token (so the app reconnects
  * silently on launch) and the default audio/subtitle languages. The languages
@@ -234,6 +237,19 @@ class SettingsStore(private val context: Context) {
 
     suspend fun saveLiveTvLayout(storage: String) {
         context.dataStore.edit { it[Keys.LIVE_TV_LAYOUT] = storage }
+    }
+
+    /** What [profile] searched for and found on this device, the latest first. A query is one line. */
+    fun recentSearches(profile: String): Flow<List<String>> =
+        context.dataStore.data.map { p -> p[stringPreferencesKey("recent_searches:$profile")].orEmpty().lines().filter { it.isNotBlank() } }
+
+    /** Puts [query] first; null forgets them all. */
+    suspend fun rememberSearch(profile: String, query: String?) {
+        val key = stringPreferencesKey("recent_searches:$profile")
+        context.dataStore.edit { p ->
+            if (query == null) p.remove(key)
+            else p[key] = (listOf(query) + p[key].orEmpty().lines().filter { it.isNotBlank() && !it.equals(query, ignoreCase = true) }).take(RECENT_SEARCHES).joinToString("\n")
+        }
     }
 
     val liveTvMobileGuide: Flow<String?> = context.dataStore.data.map { it[Keys.LIVE_TV_MOBILE_GUIDE] }
