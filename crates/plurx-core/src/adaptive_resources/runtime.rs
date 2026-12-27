@@ -552,6 +552,7 @@ impl RuntimeOpenError {
             Self::Custody(error) => matches!(
                 error.kind,
                 ErrorKind::Conflict
+                    | ErrorKind::ProducerBusy
                     | ErrorKind::QueueFull
                     | ErrorKind::Deadline
                     | ErrorKind::IdentityMismatch
