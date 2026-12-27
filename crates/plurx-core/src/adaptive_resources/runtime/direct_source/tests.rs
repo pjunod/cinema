@@ -444,7 +444,10 @@ fn restart_closes_only_positive_old_direct_domains_and_validates_close_history()
         }
         assert!(recovered.obligations.is_empty());
         assert_eq!(recovered.total, ResourceVector::default());
-        drop(journal);
+        // Join the journal worker: a plain drop leaves SQLite's last close
+        // racing the reopen below, which could then fail for that reason
+        // instead of the rewritten history.
+        journal.drain().expect("journal worker joined");
         let db =
             rusqlite::Connection::open(root.path().join("resource-custody/obligations.sqlite3"))
                 .unwrap();
@@ -472,14 +475,17 @@ fn restart_closes_only_positive_old_direct_domains_and_validates_close_history()
         drop(db);
         let mut next = super::super::daemon_owner("fixture-node".into(), "fixture-cluster".into());
         next.owner_id = Uuid::new_v4();
-        assert!(
-            crate::resource_custody::CustodyJournal::open(super::super::tests::options(
-                root.path(),
-                next,
-                InstallationContext::Existing,
-            ))
-            .is_err(),
-            "rewritten close history cannot become a valid empty reconstruction"
+        let error = crate::resource_custody::CustodyJournal::open(super::super::tests::options(
+            root.path(),
+            next,
+            InstallationContext::Existing,
+        ))
+        .err()
+        .expect("rewritten close history cannot become a valid empty reconstruction");
+        assert_eq!(
+            error.kind,
+            crate::resource_custody::ErrorKind::UnreadableAuthority,
+            "the rewritten history itself is refused: {error:?}"
         );
     }
 }

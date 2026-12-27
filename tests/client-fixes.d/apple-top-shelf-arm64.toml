@@ -1,0 +1,9 @@
+# App Store Connect refused every tvOS upload: the Top Shelf extension did not
+# list arm64 in UIRequiredDeviceCapabilities.
+[[fixes]]
+id = "apple.top-shelf-declares-arm64"
+commits = ["e7da1a1b47b27938dab566a19e50f87a2e8979f5"]
+source = "clients/apple/project.yml"
+source_anchor = "UIRequiredDeviceCapabilities:"
+test = "tests/validation/test_mobile_versions.py"
+test_anchor = "def test_each_shipped_app_extension_declares_arm64(self):"

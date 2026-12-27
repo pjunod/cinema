@@ -617,6 +617,20 @@ async fn refit_publication_supersedes_and_keeps_old_tables_for_seven_days() {
             table.scenes[0].curves.is_none(),
             "{backend}: identity serves no curves"
         );
+        // A local-replica read: wait, bounded, for the newer row to arrive.
+        let mut title = None;
+        for _ in 0..200 {
+            title = store.dv_refit_title(file.id).await.expect("title row");
+            if title.as_ref() == Some(&second.0) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            title,
+            Some(second.0.clone()),
+            "{backend}: the title row alone is the current one, not the superseded one"
+        );
         let old = by_digest(&store, file.id, &first.0.curve_digest)
             .await
             .expect("the superseded table stays addressable");

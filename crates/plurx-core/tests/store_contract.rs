@@ -857,6 +857,7 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "dv_refit_demands",
     "publish_dv_refit_job",
     "dv_refit_curves",
+    "dv_refit_title",
     "dv_refit_curves_by_digest",
     "rebind_dv_refit",
     "prune_dv_refit",
@@ -24613,19 +24614,24 @@ fn contract_inventory_matches_every_store_method() {
     // SETTINGS_METHODS, covered on both backends by
     // prefixed_settings_are_listed_and_removed_by_key. No new trait or
     // supertrait of `Store`.
-    // 720 -> 724: `note_dv_conversion_held` and `retire_dv_recovery_guard_intent`
+    // 720 -> 721: `dv_refit_title` reads a title's current F+ record without
+    // its scenes, for the pairing record a FEL receipt cites. Named in
+    // BACKGROUND_JOB_METHODS, covered on both backends by the supersession
+    // case in store_contract/dv_refit_jobs.rs.
+    // No new trait or supertrait of `Store`.
+    // 721 -> 725: `note_dv_conversion_held` and `retire_dv_recovery_guard_intent`
     // on `DvConversionStore`, each with its fenced form. Named in
     // DV_CONVERSION_METHODS and FENCED_PUBLICATION_METHODS, covered by
     // dv_conversion_contract_runs_through_dyn_store and its fenced sibling. No
     // new trait or supertrait of `Store`.
-    // 724 -> 727: what the deletion of a film leaves of its unfinished Dolby
+    // 725 -> 728: what the deletion of a film leaves of its unfinished Dolby
     // Vision conversion. `dv_lost_conversions` pages the records that the
     // delete triggers write; `settle_dv_lost_conversion` ends one or says why
     // it cannot be ended yet, and `settle_dv_lost_conversion_fenced` does so
     // under the lease. Covered on both backends by
     // dv_lost_conversions::lost_dv_conversions_are_paged_noted_and_settled_only_under_the_lease.
     // No new trait or supertrait of `Store`.
-    assert_eq!(declared.len(), 727, "review the Store method count");
+    assert_eq!(declared.len(), 728, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
