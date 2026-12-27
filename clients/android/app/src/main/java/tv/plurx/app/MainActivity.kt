@@ -56,6 +56,7 @@ import tv.plurx.app.ui.SharedLibrariesScreen
 import tv.plurx.app.ui.SharedSharingSettingsScreen
 import tv.plurx.app.ui.SettingsScreen
 import tv.plurx.app.ui.components.LoadingBox
+import tv.plurx.app.player.HdrWindowHost
 import tv.plurx.app.ui.theme.PlurxTheme
 import tv.plurx.app.livetv.LiveTvPlayer
 import tv.plurx.app.livetv.LiveTvScreen
@@ -120,7 +121,9 @@ class MainActivity : ComponentActivity() {
             ProvideWindowFold(this) {
                 PlurxTheme(preferences.theme, preferences.appearance) {
                     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-                        AppRoot(vm, reminderChannel, { reminderChannel.value = null }, invitationId, { invitationId.value = null })
+                        HdrWindowHost(window) {
+                            AppRoot(vm, reminderChannel, { reminderChannel.value = null }, invitationId, { invitationId.value = null })
+                        }
                     }
                 }
             }

@@ -1849,6 +1849,11 @@ private fun PlayerContent(
                 applyOutcome(outcome, input)
             },
     ) {
+        HdrPicture(
+            format = rememberVideoFormat(controller::addPlayerListener, controller::removePlayerListener, controller.player) { controller.player.videoFormat },
+            delivered = controller.deliveredRange,
+            shown = !isInPip && blockingFault == null && PlaybackCarry.listen == null,
+        )
         AndroidView(
             factory = {
                 PlayerView(it).apply {
@@ -3468,6 +3473,7 @@ internal fun PlayerScreen(vm: AppViewModel, plan: tv.plurx.app.data.SharedPlayba
         // points at it.
         val surface by controller.surfacePlayer.collectAsStateWithLifecycle()
         val retired by controller.retired.collectAsStateWithLifecycle()
+        HdrPicture(surface)
         Box(Modifier.weight(1f).fillMaxWidth()) {
             AndroidView(factory = { androidx.media3.ui.PlayerView(it).apply { useController = false; player = surface } },
                 update = { view -> if (view.player !== surface) view.player = surface; if (retired != null) controller.collectRetired(view.player) },
