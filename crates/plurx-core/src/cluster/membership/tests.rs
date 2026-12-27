@@ -1071,6 +1071,64 @@ fn sharing_principal_floor_requires_every_current_voter_and_learner() {
     assert!(!sharing_principal_floor_allows(&connection, "[1,2]"));
 }
 
+/// Registration samples its clock before it reads and proposes, so the
+/// member's own next heartbeat can commit first. It still proves the boot.
+#[test]
+fn sharing_ingress_boot_guard_admits_a_heartbeat_committed_after_its_clock_sample() {
+    const BOOT: &str = "sharing_ingress_boot_v1:current";
+    let in_flight = 1000000 + SOURCE_MEMBER_OBSERVATION_MAX_AGE_MS;
+    let connection = sharing_principal_floor_fixture();
+    connection
+        .execute(
+            "INSERT INTO cluster_node_capabilities VALUES ('voter', ?1, 1000000)",
+            [BOOT],
+        )
+        .expect("published boot");
+    let allows = |node: &str, boot: &str| -> bool {
+        connection
+            .query_row(
+                // SQLite numbers these by first appearance; the Store's own
+                // binding reorders them, and this direct query does not.
+                &format!("SELECT {}", current_ingress_boot_predicate(1, 4, 2, 3)),
+                rusqlite::params![node, 880000_i64, 1000000_i64, boot],
+                |row| row.get(0),
+            )
+            .expect("execute production boot predicate")
+    };
+    for (heartbeat, allowed) in [
+        (879999_i64, false),
+        (880000, true),
+        (1000000, true),
+        (1000001, true),
+        (in_flight, true),
+        (in_flight + 1, false),
+    ] {
+        for table in ["cluster_nodes", "cluster_node_capabilities"] {
+            connection
+                .execute(
+                    &format!("UPDATE {table} SET last_seen_at = ?1"),
+                    [heartbeat],
+                )
+                .expect("member heartbeat");
+        }
+        assert_eq!(allows("voter", BOOT), allowed, "heartbeat {heartbeat}");
+    }
+    for table in ["cluster_nodes", "cluster_node_capabilities"] {
+        connection
+            .execute(&format!("UPDATE {table} SET last_seen_at = 1000000"), [])
+            .expect("member heartbeat");
+    }
+    assert!(!allows("voter", "sharing_ingress_boot_v1:replaced"));
+    assert!(!allows("learner", BOOT));
+    for mutation in [
+        "UPDATE cluster_nodes SET last_seen_at = 1000001 WHERE node_id = 'voter'",
+        "UPDATE cluster_nodes SET last_seen_at = 1000000, removed_at = 1000000 WHERE node_id = 'voter'",
+    ] {
+        assert!(connection.execute(mutation, []).expect("member change") == 1);
+        assert!(!allows("voter", BOOT), "{mutation}");
+    }
+}
+
 #[test]
 fn sharing_principal_floor_refuses_stale_future_join_and_orphan_removal() {
     // The write guard binds the clock its caller sampled before proposing. A
