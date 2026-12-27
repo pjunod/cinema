@@ -11,6 +11,10 @@ describes the state on the day it was written, and
 `tests/operations/test_status_pr_claims.py` keeps holding it to the same
 merged-pull-request rule it held in `STATUS.md`.
 
+## 2026-11-11 · Scan removed paths
+
+- **2026-11-11 · Scan removed paths:** Owner Claude (Opus 5.5 build, Sonnet 5.5 review fixes). Cinema side of the contract amendment `removed_paths` on branch `claude/scan-removed-paths`: probe-only `POST /api/v1/scan` reports each removed path `gone`/`unknown`/`present`/`retained`, deletes an item whose last file went, never `path_unreadable` for absence, and the connection test advertises `features`. [Wire](../INTEGRATION.md). plurx-core focused tests pass. plurxd (including its HTTP tests) could not be compiled on the 4 GB host (rustc is killed in type-check), so its changes still need a build and test run on a larger host. Not pushed; no PR yet.
+
 ## 2026-10-19 · Desktop Compose host controls
 
 - **2026-10-19 · desktop Compose host controls:** native installer correction is
