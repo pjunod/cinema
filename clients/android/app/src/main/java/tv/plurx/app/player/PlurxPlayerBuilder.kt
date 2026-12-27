@@ -112,6 +112,7 @@ internal class PlurxPlayerBuilder(private val context: Context, private val role
         continuousSources: ContinuousSourceRegistry? = null,
         continuousOutput: ContinuousOutputEvidence? = null,
         videoDecoderEvidence: VideoDecoderEvidence? = null,
+        tunnelingRefusals: TunnelingRefusals = TunnelingRefusals(),
     ): ExoPlayer {
         require(role != PlayerRole.Offline || dataSource is CacheDataSource.Factory) {
             "Offline playback requires a cache-only data source"
@@ -154,7 +155,11 @@ internal class PlurxPlayerBuilder(private val context: Context, private val role
         }
         val renderers = (if (role in setOf(PlayerRole.Finite, PlayerRole.Successor))
             PreparedFrameRenderersFactory(context, continuousOutput, videoDecoderEvidence,
-                refusesTunneling = context.applicationContext.let { app -> { format -> TunnelingMemory.refuses(app, format) } }) else DefaultRenderersFactory(context))
+                // Each answer asks the system for the present output; a player
+                // that never requests tunnelling has no use for it.
+                refusesTunneling = if (!requestsTunneling(role, isTelevision(context))) null else context.applicationContext.let { app ->
+                    { format -> TunnelingMemory.refuses(app, format, tunnelingRefusals) }
+                }) else DefaultRenderersFactory(context))
             .setEnableDecoderFallback(true)
         val ordinaryLoadControl = playbackLoadControl(
             context,

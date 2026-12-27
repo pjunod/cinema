@@ -996,6 +996,7 @@ class Controller internal constructor(
     /** Tunnelled playback that cannot start falls back to ordinary playback ([TunnelingRecovery]). */
     private val tunneling = TunnelingRecovery(
         remembered = { TunnelingMemory.refused(tunnelingRoute()) },
+        here = builtPlayer.tunnelingRefusals,
         proved = { kind, evidence ->
             val remembered = TunnelingMemory.record(context, tunnelingRoute(), kind)
             playbackTelemetry.report(
@@ -8508,6 +8509,7 @@ class BuiltPlayer internal constructor(
     internal val continuousSources: ContinuousSourceRegistry = ContinuousSourceRegistry(),
     internal val continuousOutput: ContinuousOutputEvidence = ContinuousOutputEvidence(),
     internal val videoDecoderEvidence: VideoDecoderEvidence = VideoDecoderEvidence(),
+    internal val tunnelingRefusals: TunnelingRefusals = TunnelingRefusals(),
 )
 
 @UnstableApi
@@ -8553,6 +8555,7 @@ private fun buildPipeline(context: Context, vm: AppViewModel, role: PlayerRole):
     val continuousSources = ContinuousSourceRegistry()
     val continuousOutput = ContinuousOutputEvidence()
     val videoDecoderEvidence = VideoDecoderEvidence()
+    val tunnelingRefusals = TunnelingRefusals()
     val player = PlurxPlayerBuilder(context, role).build(
         dataSource = Net.dataSourceFactory(),
         audioLanguage = vm.audioLang,
@@ -8560,6 +8563,7 @@ private fun buildPipeline(context: Context, vm: AppViewModel, role: PlayerRole):
         continuousSources = continuousSources,
         continuousOutput = continuousOutput,
         videoDecoderEvidence = videoDecoderEvidence,
+        tunnelingRefusals = tunnelingRefusals,
     )
     player.addAnalyticsListener(object : AnalyticsListener {
         override fun onMediaItemTransition(eventTime: AnalyticsListener.EventTime, mediaItem: MediaItem?, reason: Int) {
@@ -8575,7 +8579,7 @@ private fun buildPipeline(context: Context, vm: AppViewModel, role: PlayerRole):
             autoTransfers.discard(loadEventInfo.uri.toString())
         }
     })
-    return BuiltPlayer(player, progressiveMediaOrigin, autoTransfers, continuousSources, continuousOutput, videoDecoderEvidence)
+    return BuiltPlayer(player, progressiveMediaOrigin, autoTransfers, continuousSources, continuousOutput, videoDecoderEvidence, tunnelingRefusals)
 }
 
 // Keep the pending language choice tied to one of the two supported caption tasks.
