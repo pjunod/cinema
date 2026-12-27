@@ -31,6 +31,28 @@ final class TVEncoreLiveNavigationTests: TVNavigationTestCase {
         app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND hasFocus == true", prefix)).firstMatch
     }
 
+    /// Recordings used to be the only view television remembered, so one visit
+    /// to it made Live TV open there from then on.
+    func testOnNowOpensNextTimeAfterReturningFromRecordings() throws {
+        executionTimeAllowance = 300
+        let server = try TVNavigationServer(homeTitles: true, liveLineup: true)
+        let app = try openLiveTv(server, view: nil)
+        defer { server.stop(); app.terminate() }
+        let onNow = app.buttons["live-view-on-now"], recordings = app.buttons["live-view-recordings"]
+        let row = app.buttons["live-tv-channel-4"], filter = app.buttons["chip:upcoming"]
+        reachForSetup(recordings, in: app, limit: 12)
+        remote.press(.select)
+        XCTAssertTrue(filter.waitForExistence(timeout: 10), app.debugDescription)
+        reachForSetup(onNow, in: app, limit: 8)
+        remote.press(.select)
+        assertFocus(row, in: app, context: "Encore On now after Recordings", timeout: 10)
+        app.terminate()
+        app.launch()
+        enterLiveTv(app)
+        assertFocus(row, in: app, context: "Encore On now opens after a restart", timeout: 15)
+        XCTAssertFalse(filter.exists)
+    }
+
     func testTheSwitcherReachesTheFourViewsAndBackLeavesThem() throws {
         executionTimeAllowance = 300
         let server = try TVNavigationServer(homeTitles: true, liveLineup: true)

@@ -4694,10 +4694,13 @@ struct LiveTvView: View {
             + "#\(tvLayout.rawValue)#\(visibleChannels.map(\.id).joined(separator: ","))"
     }
 
-    /// The viewer chose On now or Guide.
+    /// The viewer chose On now or Guide: go there, and open there next time.
+    /// Only Recordings used to be remembered on television, so one visit to it
+    /// made it the view Live TV opened on from then on.
     private func openView(_ view: LiveTvBrowseView) {
         lastToolbarFocus = view == .guide ? .guide : .channels
         if view == .guide { requestGuideFocus() } else { requestChannelFocus() }
+        browse.persist()
     }
 
     // Neither request clears `focusedControl`. Resigning the toolbar's focus
