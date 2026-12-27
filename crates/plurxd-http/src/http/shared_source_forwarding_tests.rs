@@ -182,7 +182,14 @@ enum ForwardingScenario {
     /// The owner's activation commits but its answer is lost, as a leader
     /// stall past the per-attempt Store bound delivers it.
     ActivationAnswerLost,
+    /// The owner's preparation outlasts the peer liveness window.
+    SlowPreparation,
 }
+
+/// Longer than a peer stays live on one heartbeat.
+const PAST_PEER_LIVENESS: Duration = Duration::from_millis(
+    plurx_core::cluster::timing::membership::NODE_REACHABLE_WINDOW_MS as u64 + 2_000,
+);
 
 /// The production shape across the Source cluster: a web player's range
 /// caps through a receiver that affirms bounded ranges, Dolby Vision relay
@@ -273,6 +280,21 @@ async fn sharing_source_nonowner_range_start_resolves_a_lost_activation_answer()
     Box::pin(actual_nonowner_forwarding(
         fixture_body_budget,
         ForwardingScenario::ActivationAnswerLost,
+        SourceFixtureMode::RangeCopy,
+    ))
+    .await;
+}
+
+/// A Start may take longer than a member stays live on one heartbeat. The
+/// ingress authenticates the owner's reply against the owner's liveness when
+/// it arrives, so the owner must keep heartbeating through the Start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_nonowner_start_outlasts_the_peer_liveness_window() {
+    let fixture_body_budget =
+        crate::transcode::TranscodeManager::source_fixture_body_budget().await;
+    Box::pin(actual_nonowner_forwarding(
+        fixture_body_budget,
+        ForwardingScenario::SlowPreparation,
         SourceFixtureMode::RangeCopy,
     ))
     .await;
@@ -738,10 +760,34 @@ async fn actual_nonowner_forwarding(
         .expect("Start request");
     let mut request = request;
     *request.headers_mut() = worker.headers.clone();
-    let response = sender
-        .send_request(request)
-        .await
-        .expect("actual forwarded Start");
+    let slow = (scenario == ForwardingScenario::SlowPreparation).then(|| {
+        worker
+            .state
+            .source_http_starts
+            .preparation_finished_pause
+            .arm_for("slow_owner_preparation", PAST_PEER_LIVENESS * 2)
+    });
+    // A Start answered before the hold failed early; its own answer says why.
+    let mut held_past_liveness = false;
+    let response = {
+        let mut start = std::pin::pin!(sender.send_request(request));
+        let mut early = None;
+        if let Some(preparation) = &slow {
+            tokio::select! {
+                answer = &mut start => early = Some(answer),
+                held = preparation.reached() => {
+                    tokio::time::sleep(PAST_PEER_LIVENESS).await;
+                    held.release();
+                    held_past_liveness = true;
+                }
+            }
+        }
+        match early {
+            Some(answer) => answer,
+            None => start.await,
+        }
+    }
+    .expect("actual forwarded Start");
     let start_status = response.status();
     let bytes = axum::body::to_bytes(axum::body::Body::new(response.into_body()), 4 * 1024 * 1024)
         .await
@@ -751,6 +797,11 @@ async fn actual_nonowner_forwarding(
         StatusCode::OK,
         "actual forwarded Source Start response: {}",
         String::from_utf8_lossy(&bytes)
+    );
+    assert_eq!(
+        held_past_liveness,
+        slow.is_some(),
+        "a slow Start is answered only after its hold"
     );
     if let Some(request_id) = &lost_answer {
         assert!(
