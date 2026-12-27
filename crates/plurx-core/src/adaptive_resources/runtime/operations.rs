@@ -1442,11 +1442,16 @@ impl NodeResourceRuntime {
             .await;
             match resolved {
                 Ok(Ok(_)) => tracing::info!(operation = %id, "uncertain resource prepare resolved"),
+                Ok(Err(OperationError::Custody(error)))
+                    if error.certainty == CommitCertainty::RolledBack =>
+                {
+                    tracing::warn!(operation = %id, %error, "uncertain resource prepare was refused");
+                }
                 Ok(Err(error)) => {
-                    tracing::warn!(operation = %id, %error, "uncertain resource prepare was not accepted");
+                    tracing::warn!(operation = %id, %error, "uncertain resource prepare stays held");
                 }
                 Err(_) => {
-                    tracing::warn!(operation = %id, "uncertain resource prepare is still unresolved");
+                    tracing::warn!(operation = %id, "uncertain resource prepare stays held");
                 }
             }
         }

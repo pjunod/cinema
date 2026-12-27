@@ -164,7 +164,7 @@ impl CustodyJournal {
     /// The next operation this worker runs gets one uncertain COMMIT.
     #[cfg(all(target_os = "linux", test))]
     pub(crate) fn fail_next_commit_for_test(&self, fault: fixtures::CommitFault) {
-        fixtures::fail_next_commit(self.owner_id, fault);
+        fixtures::fail_next_commit(self.journal_id, fault);
     }
 
     /// Blocking startup only. Keep the returned reconstruction authoritative and
@@ -347,7 +347,7 @@ impl CustodyJournal {
                 let _daemon_lock = daemon_lock;
                 while let Ok(work) = receiver.recv() {
                     #[cfg(all(target_os = "linux", test))]
-                    fixtures::before_run(owner_id, &mut storage);
+                    fixtures::before_run(&mut storage);
                     let result = run(&mut storage, owner_id, &worker_book, &work.operation);
                     // Exact fixture-only delayed acknowledgment, after actual
                     // COMMIT/result storage and after every run() guard drops.

@@ -105,17 +105,18 @@ fn commit_faults() -> &'static Mutex<BTreeMap<Uuid, CommitFault>> {
     static FAULTS: OnceLock<Mutex<BTreeMap<Uuid, CommitFault>>> = OnceLock::new();
     FAULTS.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
-pub(super) fn fail_next_commit(owner: Uuid, fault: CommitFault) {
+/// Keyed by journal: every runtime of one test process shares its owner ID.
+pub(super) fn fail_next_commit(journal: Uuid, fault: CommitFault) {
     commit_faults()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(owner, fault);
+        .insert(journal, fault);
 }
-pub(super) fn before_run(owner: Uuid, storage: &mut storage::Storage) {
+pub(super) fn before_run(storage: &mut storage::Storage) {
     let fault = commit_faults()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .remove(&owner);
+        .remove(&storage.witness.journal_id);
     match fault {
         Some(CommitFault::LostAcknowledgement) => storage.fail_after_commit_once = true,
         Some(CommitFault::NothingStored) => storage.fail_commit_once = true,

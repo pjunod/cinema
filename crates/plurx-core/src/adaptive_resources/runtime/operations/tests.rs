@@ -267,7 +267,15 @@ async fn maintenance_resolves_an_uncertain_prepare_nobody_is_waiting_for() {
     // No caller ever polls this one: its result is still in the receiver.
     drop(prepare(&runtime, vec![plan()], deadline()).expect("queued"));
     let charged = runtime.accounting().expect("charged").used;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while runtime.journal.uncertain_prepares().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the journal records the uncertain commit");
     runtime.maintain_planning_cleanup(deadline()).await;
+    assert!(runtime.journal.uncertain_prepares().is_empty());
     assert_eq!(
         runtime.accounting().expect("still owned").used,
         charged,
