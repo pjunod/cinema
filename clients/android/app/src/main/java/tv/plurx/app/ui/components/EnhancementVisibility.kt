@@ -179,7 +179,7 @@ internal fun PictureRow(
         Text("Picture", style = MaterialTheme.typography.labelLarge, color = Muted)
         Column(
             Modifier.fillMaxWidth()
-                .then(if (expandable) Modifier.clickable { open = !open } else Modifier),
+                .then(if (expandable) (if (tv.plurx.app.ui.LocalEncoreTv.current) Modifier.tvFocusRing(MaterialTheme.shapes.small, focusedScale = 1.01f) else Modifier).clickable { open = !open } else Modifier),
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             Text(picture.now, style = MaterialTheme.typography.bodyMedium, color = OnBg)
