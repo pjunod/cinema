@@ -276,8 +276,8 @@ struct LibraryView: View {
                             .padding(.top, EncoreTVBrowseMetrics.contentGap)
                             .padding(.bottom, 60)
                     } else {
-                        // Around the preamble too: Back on Clear filters or
-                        // Retry left the library.
+                        // Around the preamble too: Back on Clear filters or Retry
+                        // left the library.
                         VStack(alignment: .leading, spacing: 12) {
                             tvPreamble
                             stateContent.padding(.bottom, 36)

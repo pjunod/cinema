@@ -107,3 +107,4 @@ Sections older than those above moved verbatim on 2026-09-24, 2026-09-25, 2026-0
 | 2026-10-19 | Desktop Compose host controls | [docs/features/STATUS-HISTORY.md](../features/STATUS-HISTORY.md) |
 | 2026-10-25 | Progressive subtitle setup repair | [docs/features/STATUS-HISTORY.md](../features/STATUS-HISTORY.md) |
 | 2026-10-26 | Subtitle completion | [docs/features/STATUS-HISTORY.md](../features/STATUS-HISTORY.md) |
+| 2026-12-26 | TV focus faults the shared screens had | [docs/clients/STATUS-HISTORY.md](../clients/STATUS-HISTORY.md) |
