@@ -87,7 +87,11 @@ async fn store(
 pub(crate) async fn forget(state: &AppState, import: &ImportSummary) {
     // Left behind it is inert: its generation never comes back.
     let key = key(import.id, import.assignment_generation);
-    let _ = state.store.delete_settings(&[&key]).await;
+    crate::store_result::observe(
+        crate::store_result::Operation::ForgetShareFirstViewer,
+        crate::store_result::Discard::BestEffort,
+        state.store.delete_settings(&[&key]).await,
+    );
 }
 /// Assign the remembered viewer to every library of an active import.
 pub(crate) async fn assign(
