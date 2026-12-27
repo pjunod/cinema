@@ -52,6 +52,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.flowOf
 import tv.plurx.app.data.Item
 import tv.plurx.app.data.SettingsStore
 import tv.plurx.app.ui.components.LoadingBox
@@ -115,8 +116,9 @@ fun SearchScreen(
     val touch = LocalEncoreTouch.current
     val context = LocalContext.current
     val store = remember(context) { SettingsStore(context) }
-    val profile = "${vm.serverInstanceId}:${vm.currentUserId}"
-    val searched by remember(store, profile) { store.recentSearches(profile) }.collectAsStateWithLifecycle(emptyList())
+    val profile = tv.plurx.app.data.searchProfile(vm.serverInstanceId, vm.currentUserId)
+    fun keep(words: String?) { if (profile != null) vm.viewModelScope.launch { store.rememberSearch(profile, words) } }
+    val searched by remember(store, profile) { profile?.let(store::recentSearches) ?: flowOf(emptyList()) }.collectAsStateWithLifecycle(emptyList())
     val recent = if (touch) searched.filterNot { it.equals(query.trim(), ignoreCase = true) } else emptyList()
     val ahead = if (recent.isEmpty()) 0 else 1
     RemoteOrder((listOfNotNull("search:back".takeUnless { tabRoot }, "search:field", "search:clear") + recent.indices.map { "search:recent:$it" } + results.map { "item:" + it.id }).take(16384)) { key ->
@@ -192,7 +194,7 @@ fun SearchScreen(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("Recent searches", color = Muted, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
                 Box(
-                    Modifier.clickable(role = Role.Button, onClickLabel = "Forget recent searches") { coroutineScope.launch { store.rememberSearch(profile, null) } }.heightIn(min = 48.dp).padding(horizontal = 8.dp),
+                    Modifier.clickable(role = Role.Button, onClickLabel = "Forget recent searches") { keep(null) }.heightIn(min = 48.dp).padding(horizontal = 8.dp),
                     contentAlignment = Alignment.Center,
                 ) { Text("Forget", color = Muted, fontSize = 14.sp, fontWeight = FontWeight.SemiBold) }
             }
@@ -236,7 +238,7 @@ fun SearchScreen(
                     }
                     itemsIndexed(results, key = { _, item -> item.id }) { index, item ->
                         PosterCard(item, modifier = itemFocus.card(item.id, index), width = posterWidth, captions = listOf(searchCaption(item))) {
-                            query.trim().let { words -> vm.viewModelScope.launch { store.rememberSearch(profile, words) } }
+                            keep(query.trim())
                             onOpenItem(item.id)
                         }
                     }

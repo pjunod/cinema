@@ -153,9 +153,12 @@ class EncoreTouchPagesTest {
         assertEquals(-1, libraryJump(titles.dropLast(1), "Q"))
     }
 
-    private fun search() {
+    private fun search(signedIn: Boolean = true) {
         val vm = rig.viewModel { name, given ->
             if (name == "search") SearchResponse(listOf(film(1, "Night Ferry").copy(year = 2022), film(2, "Nightjar"))) else error("No $name with $given")
+        }
+        if (signedIn) mapOf("serverInstanceId" to "cluster-a", "currentUserId" to 1L).forEach { (name, value) ->
+            AppViewModel::class.java.getDeclaredField(name).apply { isAccessible = true }.set(vm, value)
         }
         rig.host(touch = true) { SearchScreen(vm, onOpenItem = { rig.nav.navigate("detail") }, onBack = {}) }
     }
@@ -179,6 +182,19 @@ class EncoreTouchPagesTest {
         rig.tap("Clear")
         rig.tap("Forget")
         compose.waitUntil(10_000) { org.robolectric.shadows.ShadowLooper.idleMainLooper(); !rig.shows("Recent searches") }
+        assertTrue(rig.shows("Search your library"))
+    }
+
+    @Test fun aSearchBeforeTheViewerIsKnownIsNotRemembered() {
+        search(signedIn = false)
+        rig.type("night")
+        rig.await("2 results")
+        rig.tap("Night Ferry")
+        rig.await("The title page")
+        rig.back()
+        rig.tap("Clear")
+        rig.settle()
+        assertFalse(rig.shows("Recent searches"))
         assertTrue(rig.shows("Search your library"))
     }
 
