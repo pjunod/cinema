@@ -1155,11 +1155,10 @@ def discover_routes(base_url, token, args, preferred_library=None, preferred_ite
 API_ID_RE = re.compile(
     r"/(?:\d+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?=/|$)")
 
-# Reads the server paces: how many fit in one capture depends on how long the
-# host took over it, so the golden records only that they happened.
+# The sign-in page polls every two seconds while it is open, so a slow host can
+# fit one more into a capture. The golden records only that it polls.
 SERVER_PACED_POLLS = frozenset({
     "POST /api/v1/auth/device-sign-ins/<id>/poll",
-    "GET /api/v1/auth/device-sign-ins/nearby",
 })
 
 
@@ -1612,7 +1611,7 @@ def stress_cluster_strip_containment(page, name, layout_id):
 
 
 def counted_api_calls(name, route, api_calls):
-    """Keep exact control-plane counts, including route-owned polling reads."""
+    """Keep exact control-plane counts, except the reads named below."""
     counted = {}
     for call in api_calls:
         if call in SERVER_PACED_POLLS:
