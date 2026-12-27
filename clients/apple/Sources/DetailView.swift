@@ -960,7 +960,7 @@ struct DetailView: View {
             guard let seasonPageShow, let show = try? await model.itemDetail(seasonPageShow) else { return }
             siblingSeasons = (show.children ?? []).filter { $0.kind == "season" }
         }
-        .modifier(EncoreSwipeBack(active: encoreLayout))
+        .swipeBack(encoreLayout)
         #endif
         #if os(iOS)
         .toolbar(.hidden, for: .navigationBar)
@@ -4253,11 +4253,6 @@ private extension ItemDetail {
 }
 
 private struct SeasonKey: Hashable { let id: Int?; let attempt: Int; let watched: Int? }
-
-private struct EncoreSwipeBack: ViewModifier {
-    let active: Bool
-    func body(content: Content) -> some View { if active { content.swipeBack() } else { content } }
-}
 
 extension DetailView {
     /// What the page plays and how far into it the viewer is.

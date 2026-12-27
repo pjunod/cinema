@@ -439,8 +439,6 @@ struct RemoteChoicePanel: View {
                 RoundedRectangle(cornerRadius: RemoteChoicePanelMetrics.cornerRadius, style: .continuous).fill(Color.black.opacity(0.45))
             }
         }
-        // A list longer than the panel scrolls inside it, not past its edge.
-        .clipShape(RoundedRectangle(cornerRadius: RemoteChoicePanelMetrics.cornerRadius, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: RemoteChoicePanelMetrics.cornerRadius, style: .continuous).stroke(Color.white.opacity(0.08), lineWidth: 1)
         }

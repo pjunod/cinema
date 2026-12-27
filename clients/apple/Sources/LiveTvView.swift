@@ -6033,7 +6033,7 @@ struct LiveTvView: View {
                         .padding(.horizontal, encoreLayout ? 0 : 20)
                         .frame(height: encoreLayout ? EncoreLiveMetrics.guideOverPictureHeight(rows: LiveTvView.miniGuideRows)
                                : LiveTvView.miniGuideHeight)
-                        .background(Palette.bg.opacity(0.86), ignoresSafeAreaEdges: encoreLayout ? .all : [])
+                        .background(Palette.bg.opacity(0.86))
                     }
                 }
                 .transition(.move(edge: .bottom))
@@ -6085,7 +6085,7 @@ struct LiveTvView: View {
             if await PlaybackControlAutoHide.afterDelay(while: {
                 overlayVisible && !temporaryGuide && !showingInfo && !showingMore
                     && !showingLayout && !showingDvrActivity && detail == nil
-                    && remoteMenu == nil && live.playing && !live.paused
+                    && (remoteMenu == nil || !encoreLayout) && live.playing && !live.paused
             }) { overlayVisible = false }
         }
         #if os(tvOS)
@@ -6145,7 +6145,7 @@ struct LiveTvView: View {
             }
         }
         .onChange(of: showingMore) { _, _ in overlayGeneration &+= 1 }
-        .onChange(of: remoteMenu) { _, _ in overlayGeneration &+= 1 }
+        .onChange(of: remoteMenu) { _, _ in if encoreLayout { overlayGeneration &+= 1 } }
         .onChange(of: showingLayout) { _, _ in overlayGeneration &+= 1 }
         .onChange(of: showingDvrActivity) { _, _ in overlayGeneration &+= 1 }
         .onChange(of: live.paused) { _, _ in overlayGeneration &+= 1 }

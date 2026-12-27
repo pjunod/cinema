@@ -506,6 +506,24 @@ final class EncoreTouchScreensTests: XCTestCase {
         XCTAssertEqual(gesture.flatMap { $0.delegate?.gestureRecognizerShouldBegin?($0) }, true)
     }
 
+    /// The other layouts keep the system's own gesture on a library.
+    func testOnlyEncoreTakesTheSwipeOnALibrary() throws {
+        serveLibrary()
+        for layout in ViewerLayout.allCases where layout != .encore {
+            let model = fixtureModel()
+            model.layout = layout
+            let screen = try show(.libraries, model: model, path: [.collection(Self.library)])
+            var stack: UINavigationController?
+            wait("The library is open under \(layout)") {
+                stack = Self.navigation(under: screen.window.rootViewController, depth: 2)
+                return stack != nil
+            }
+            settle(1)
+            XCTAssertFalse(stack?.interactivePopGestureRecognizer?.delegate is SwipeBack.Controller, "\(layout)")
+            screen.window.isHidden = true
+        }
+    }
+
     private static func navigation(under controller: UIViewController?, depth: Int) -> UINavigationController? {
         guard let controller else { return nil }
         if let navigation = controller as? UINavigationController, navigation.viewControllers.count >= depth { return navigation }

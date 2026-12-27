@@ -451,7 +451,7 @@ struct EncoreSettingsPage<Content: View>: View {
                 .background(Palette.bg)
             }
         }
-        .swipeBack()
+        .swipeBack(true)
     }
 }
 
