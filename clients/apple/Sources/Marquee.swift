@@ -628,8 +628,10 @@ struct MarqueeTVShelf: View {
                 .padding(.top, -24)
                 .padding(.bottom, -24)
             }
-            .defaultFocus(focus, MarqueeCardFocus(shelf: shelf, item: remembered ?? items[0].id), priority: .userInitiated)
             .focusSection()
+            // Outside the section: a default inside it is not asked for when
+            // focus enters from another row.
+            .defaultFocus(focus, MarqueeCardFocus(shelf: shelf, item: remembered ?? items[0].id), priority: .userInitiated)
         }
     }
 }
