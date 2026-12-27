@@ -335,8 +335,11 @@ private fun LiveTvPagingChip(
     onClick: () -> Unit,
     type: LiveTvTypeScale,
 ) {
-    TvTextButton(modifier = Modifier.remoteAction("live-guide-page:" + label, label, enabled) { onClick(); RemoteOutcome.Applied }, onClick = onClick, enabled = enabled, compact = true) {
-        Text(label, style = type.badge)
+    // Three buttons share the channel column. At a button's usual least width
+    // the second was cut short and the third had no width, so a remote could
+    // not reach Later.
+    TvTextButton(modifier = Modifier.width(if (label == "Now") 38.dp else 28.dp).remoteAction("live-guide-page:" + label, label, enabled) { onClick(); RemoteOutcome.Applied }, onClick = onClick, enabled = enabled, compact = true) {
+        Text(label, style = type.badge, maxLines = 1, softWrap = false)
     }
 }
 
@@ -401,6 +404,22 @@ fun LiveTvGuideGrid(
     var preserveAnchorFor by remember { mutableStateOf<LiveTvGuideFocusTarget?>(null) }
     var anchorTime by remember { mutableStateOf(navigationAnchorTime) }
     val pendingRequester = pending?.let { requesters[it] }
+    // The remote's focus is the grid's to move only while the grid holds it.
+    // Read as the layout changes, before a cell that had it has gone.
+    val rowsHoldFocus = remember { booleanArrayOf(false) }
+    val heldFocus = remember(layout) { rowsHoldFocus[0] }
+
+    // The guide opens with focus on a programme: the one it was left on, or
+    // the one being watched. Without this it opened with no focus at all.
+    var arrived by remember { mutableStateOf(false) }
+    LaunchedEffect(dpadNavigation, layout.rows.isEmpty()) {
+        if (!dpadNavigation || arrived || layout.rows.isEmpty()) return@LaunchedEffect
+        arrived = true
+        val target = LiveTvGuideReducer.guideArrival(layout, navigationTarget, navigationAnchorTime, playingChannelId)
+        if (target == navigationTarget) preserveAnchorFor = target
+        focused = target
+        pending = target
+    }
 
     LaunchedEffect(dpadNavigation, navigationTarget, navigationAnchorTime) {
         val restored = navigationTarget ?: return@LaunchedEffect
@@ -419,16 +438,12 @@ fun LiveTvGuideGrid(
             focused = null
             pending = null
         } else if (current.programmeStart != null && row.cells.none { it.programme.start == current.programmeStart }) {
-            val replacement = row.cells.firstOrNull {
-                val at = anchorTime ?: current.programmeStart
-                it.programme.start <= at && at < it.programme.end
-            } ?: row.cells.minByOrNull {
-                kotlin.math.abs((it.programme.start + it.programme.end) / 2 - (anchorTime ?: current.programmeStart))
-            }
-            pending = replacement?.let { LiveTvGuideFocusTarget(row.channel.id, it.programme.start) }
-                ?: LiveTvGuideFocusTarget(row.channel.id)
-            preserveAnchorFor = pending
-            pending?.let { onNavigationState(it, anchorTime) }
+            val replacement = LiveTvGuideReducer.guideCellAt(row, anchorTime ?: current.programmeStart)
+            focused = replacement
+            preserveAnchorFor = replacement
+            // Paging from the header moves the programmes, not the remote.
+            if (heldFocus) pending = replacement
+            onNavigationState(replacement, anchorTime)
         }
     }
     LaunchedEffect(pending, pendingRequester) {
@@ -511,7 +526,7 @@ fun LiveTvGuideGrid(
         // while ANDROID-CLIENT-PARITY.md said it shipped — so the grid gave a
         // viewer no way to tell where the present was in a four-hour window.
         Box(Modifier.weight(1f)) {
-        LazyColumn(state = rows) {
+        LazyColumn(state = rows, modifier = Modifier.onFocusChanged { rowsHoldFocus[0] = it.hasFocus }) {
             items(layout.rows, key = { it.channel.id }) { row ->
                 Row(Modifier.height(dimensions.rowHeight)) {
                     val channelTarget = LiveTvGuideFocusTarget(row.channel.id, channelHeader = true)

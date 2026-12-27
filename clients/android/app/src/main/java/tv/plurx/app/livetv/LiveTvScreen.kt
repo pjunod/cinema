@@ -2360,7 +2360,13 @@ private fun LiveTvOnNowList(
     val listState = androidx.compose.foundation.lazy.rememberLazyListState()
     val requesters = remember { mutableMapOf<String, FocusRequester>() }
     var pendingRequester by remember { mutableStateOf<FocusRequester?>(null) }
+    // The list takes focus when it opens and moves it only while it has it:
+    // turning Favorites on from the toolbar used to throw focus down here.
+    val listHoldsFocus = remember { booleanArrayOf(false) }
+    val heldFocus = remember(channels) { listHoldsFocus[0] }
+    var arrived by remember { mutableStateOf(false) }
     LaunchedEffect(channels, focusedChannelId, pendingRequester) {
+        if (arrived && !heldFocus && !listHoldsFocus[0]) return@LaunchedEffect
         val index = channels.indexOfFirst { it.id == focusedChannelId }
         if (index < 0) return@LaunchedEffect
         val requester = requesters[channels[index].id]
@@ -2368,6 +2374,7 @@ private fun LiveTvOnNowList(
             listState.scrollToItem(index)
         } else {
             requester.requestFocus()
+            arrived = true
         }
     }
     val remoteWork = rememberCoroutineScope()
@@ -2378,7 +2385,7 @@ private fun LiveTvOnNowList(
         val index = channels.indexOfFirst { "live-channel:" + it.id == key }
         if (index >= 0) remoteWork.launch { listState.scrollToItem(index) }
     }
-    LazyColumn(modifier, state = listState, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+    LazyColumn(modifier.onFocusChanged { listHoldsFocus[0] = it.hasFocus }, state = listState, verticalArrangement = Arrangement.spacedBy(2.dp)) {
         items(channels, key = { it.id }) { channel ->
             val requester = remember(channel.id) { FocusRequester() }
             DisposableEffect(channel.id, requester) {
