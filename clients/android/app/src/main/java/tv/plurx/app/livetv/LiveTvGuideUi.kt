@@ -364,6 +364,11 @@ fun LiveTvGuideGrid(
     dpadNavigation: Boolean = false,
     navigationTarget: LiveTvGuideFocusTarget? = null,
     navigationAnchorTime: Long? = null,
+    /** The grid takes focus when it comes on screen ([LiveTvGuideReducer.arrivalFocus]). */
+    focusOnArrival: Boolean = false,
+    /** Arrive on what the playing channel shows now, not on the place last used. */
+    arriveOnPlaying: Boolean = false,
+    onArrivalFocused: () -> Unit = {},
     onNavigationState: (LiveTvGuideFocusTarget, Long?) -> Unit = { _, _ -> },
     onFocus: (LiveTvChannel, LiveTvProgramme?) -> Unit = { _, _ -> },
     onToolbarBoundary: () -> Unit = {},
@@ -412,21 +417,30 @@ fun LiveTvGuideGrid(
         }
     }
 
+    // `focused` starts at the place last used, so nothing above asks for it:
+    // a grid that has just come on screen has to request its own focus.
+    var arriving by remember { mutableStateOf(dpadNavigation && focusOnArrival) }
+    LaunchedEffect(arriving, layout.rows.isEmpty()) {
+        if (!arriving) return@LaunchedEffect
+        val target = LiveTvGuideReducer.arrivalFocus(layout, navigationTarget.takeUnless { arriveOnPlaying }, navigationAnchorTime, playingChannelId)
+            ?: return@LaunchedEffect
+        arriving = false
+        if (target.programmeStart != null && target == navigationTarget) preserveAnchorFor = target
+        focused = target
+        pending = target
+        onArrivalFocused()
+    }
+
     LaunchedEffect(layout) {
         val current = focused ?: return@LaunchedEffect
         val row = layout.rows.firstOrNull { it.channel.id == current.channelId }
         if (row == null) {
             focused = null
             pending = null
-        } else if (current.programmeStart != null && row.cells.none { it.programme.start == current.programmeStart }) {
-            val replacement = row.cells.firstOrNull {
-                val at = anchorTime ?: current.programmeStart
-                it.programme.start <= at && at < it.programme.end
-            } ?: row.cells.minByOrNull {
-                kotlin.math.abs((it.programme.start + it.programme.end) / 2 - (anchorTime ?: current.programmeStart))
-            }
-            pending = replacement?.let { LiveTvGuideFocusTarget(row.channel.id, it.programme.start) }
-                ?: LiveTvGuideFocusTarget(row.channel.id)
+        } else {
+            val kept = LiveTvGuideReducer.keptFocus(row, current, anchorTime)
+            if (kept == current) return@LaunchedEffect
+            pending = kept
             preserveAnchorFor = pending
             pending?.let { onNavigationState(it, anchorTime) }
         }

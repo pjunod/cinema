@@ -189,6 +189,11 @@ fun LiveTvScreen(
     val backFocus = remember { FocusRequester() }
     val formFactor = currentFormFactor()
     val television = formFactor == FormFactor.Television
+    // Full screen replaces the browser, focus and all, so a television's guide
+    // takes focus back when it returns. Not when the viewer opens the guide
+    // from its tab: there the tab keeps focus.
+    var guideTakesFocus by remember { mutableStateOf(false) }
+    if (fullscreen && television) guideTakesFocus = true
     val liveInfo = state.watching?.takeIf { showingInfo || liveStripPinned }?.let { channel ->
         rememberLiveTvPlaybackInfo(channel, state.status, state.statusSession, controller.player, state.paused, state.statusObservedAtMs)
     }
@@ -665,11 +670,13 @@ fun LiveTvScreen(
                 hideProtected = hideProtected,
                 playerSurface = playerSurface,
                 onBrowse = { selected ->
+                    guideTakesFocus = false
                     browse = selected
                     scope.launch { settings.saveLiveTvView(selected.storage) }
                 },
-                onSearch = { search = it },
-                onToggleFavorites = { favoritesOnly = !favoritesOnly },
+                // A list the viewer changes from the toolbar keeps them there.
+                onSearch = { guideTakesFocus = false; search = it },
+                onToggleFavorites = { guideTakesFocus = false; favoritesOnly = !favoritesOnly },
                 onToggleProtected = { hideProtected = !hideProtected },
                 onLayout = { selected ->
                     tvLayout = selected
@@ -690,6 +697,8 @@ fun LiveTvScreen(
                     guideAnchorTime = anchor
                     tvFocusedChannelId = target.channelId
                 },
+                guideTakesFocus = guideTakesFocus,
+                onGuideFocused = { guideTakesFocus = false },
                 onCaptions = { if (television) remoteCaptions = true else showingCaptions = true },
                 onReload = controller::refresh,
                 onClearFilters = {
@@ -708,7 +717,7 @@ fun LiveTvScreen(
                 onLeave = { controller.stop(); onBack() },
                 dvr = dvrState,
                 recordingsOpen = recordingsOpen && television,
-                onRecordings = { recordingsOpen = it },
+                onRecordings = { guideTakesFocus = false; recordingsOpen = it },
                 dvrChip = dvrChip,
                 onDvrChip = { dvrChip = it },
                 onOpenItem = onOpenItem,
@@ -1585,6 +1594,8 @@ private fun WideLiveTvBrowser(
     guideAnchorTime: Long?,
     onFocusedChannel: (LiveTvChannel) -> Unit,
     onGuideNavigation: (LiveTvGuideFocusTarget, Long?) -> Unit,
+    guideTakesFocus: Boolean,
+    onGuideFocused: () -> Unit,
     onCaptions: () -> Unit,
     onReload: () -> Unit,
     onClearFilters: () -> Unit,
@@ -1911,6 +1922,8 @@ private fun WideLiveTvBrowser(
                     guideFocusTarget = guideFocusTarget,
                     guideAnchorTime = guideAnchorTime,
                     onGuideNavigation = onGuideNavigation,
+                    takesFocus = guideTakesFocus,
+                    onTookFocus = onGuideFocused,
                     onFocusedChannel = onFocusedChannel,
                     onToolbarBoundary = { guideFocus.requestFocus() },
                     modifier = Modifier.weight(1f),
@@ -1982,6 +1995,8 @@ private fun WideLiveTvBrowser(
                         guideFocusTarget = guideFocusTarget,
                         guideAnchorTime = guideAnchorTime,
                         onGuideNavigation = onGuideNavigation,
+                        takesFocus = guideTakesFocus,
+                        onTookFocus = onGuideFocused,
                         onFocusedChannel = onFocusedChannel,
                         onToolbarBoundary = { guideFocus.requestFocus() },
                         modifier = Modifier.weight(1f),
@@ -2043,6 +2058,8 @@ private fun WideLiveTvBrowser(
                 guideFocusTarget = guideFocusTarget,
                 guideAnchorTime = guideAnchorTime,
                 onGuideNavigation = onGuideNavigation,
+                takesFocus = guideTakesFocus,
+                onTookFocus = onGuideFocused,
                 onFocusedChannel = onFocusedChannel,
                 onToolbarBoundary = { guideFocus.requestFocus() },
                 modifier = Modifier.weight(1f),
@@ -2261,6 +2278,8 @@ private fun LiveTvTelevisionGrid(
     guideFocusTarget: LiveTvGuideFocusTarget?,
     guideAnchorTime: Long?,
     onGuideNavigation: (LiveTvGuideFocusTarget, Long?) -> Unit,
+    takesFocus: Boolean,
+    onTookFocus: () -> Unit,
     onFocusedChannel: (LiveTvChannel) -> Unit,
     onToolbarBoundary: () -> Unit,
     modifier: Modifier = Modifier,
@@ -2296,6 +2315,8 @@ private fun LiveTvTelevisionGrid(
             dpadNavigation = true,
             navigationTarget = guideFocusTarget,
             navigationAnchorTime = guideAnchorTime,
+            focusOnArrival = takesFocus,
+            onArrivalFocused = onTookFocus,
             onNavigationState = onGuideNavigation,
             onFocus = { channel, _ -> onFocusedChannel(channel) },
             onToolbarBoundary = onToolbarBoundary,
@@ -2609,7 +2630,11 @@ private fun LiveTvOverlay(
     })
     val guideFocus = remember { FocusRequester() }
     val type = LiveTvTypography.current()
-    RequestInitialFocus(if (returnToInfo) infoFocus else guideFocus, enabled = !temporaryGuide && !showingInfo && !moreOpen)
+    // The guide closes to the button that opened it, whatever was opened before it.
+    if (temporaryGuide) returnToInfo = false
+    // Not keyed on More: its menu is a window of its own and hands focus back
+    // to More, which asking again here took away.
+    RequestInitialFocus(if (returnToInfo) infoFocus else guideFocus, enabled = !temporaryGuide)
     Column(
         Modifier
             .fillMaxSize()
@@ -2730,6 +2755,8 @@ private fun LiveTvOverlay(
                             dpadNavigation = true,
                             navigationTarget = guideFocusTarget,
                             navigationAnchorTime = guideAnchorTime,
+                            focusOnArrival = true,
+                            arriveOnPlaying = true,
                             onNavigationState = onGuideNavigation,
                             onToolbarBoundary = { guideFocus.requestFocus() },
                             modifier = Modifier.fillMaxSize(),

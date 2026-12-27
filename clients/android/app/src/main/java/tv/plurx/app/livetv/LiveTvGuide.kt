@@ -363,6 +363,46 @@ object LiveTvGuideReducer {
     }
 
     /**
+     * Where a guide coming on screen puts focus: the place last used, or the
+     * programme standing at its time once the window has moved on; without
+     * one, what the watched channel (else the first) is showing now.
+     */
+    fun arrivalFocus(
+        layout: LiveTvGridLayout,
+        restored: LiveTvGuideFocusTarget?,
+        anchorTime: Long?,
+        watchedChannelId: String?,
+    ): LiveTvGuideFocusTarget? {
+        fun rowOf(id: String?) = layout.rows.firstOrNull { it.channel.id == id }
+        val lastRow = rowOf(restored?.channelId)
+        if (restored != null && lastRow != null) {
+            val start = restored.programmeStart ?: return restored
+            if (lastRow.cells.any { it.programme.start == start }) return restored
+            val at = anchorTime ?: start
+            val standing = lastRow.cells.firstOrNull { it.programme.start <= at && at < it.programme.end }
+                ?: lastRow.cells.minByOrNull { kotlin.math.abs(programmeMidpoint(it.programme) - at) }
+            return LiveTvGuideFocusTarget(lastRow.channel.id, standing?.programme?.start)
+        }
+        val row = rowOf(watchedChannelId) ?: layout.rows.firstOrNull() ?: return null
+        val cell = row.cells.firstOrNull { it.airing } ?: row.cells.firstOrNull()
+        return LiveTvGuideFocusTarget(row.channel.id, cell?.programme?.start)
+    }
+
+    /**
+     * Where focus goes when new guide data removed the tile it was on: the
+     * programme standing at the same time, or for a row that had no programmes
+     * until now, the one on air. The same target when nothing was removed.
+     */
+    fun keptFocus(row: LiveTvGridRow, current: LiveTvGuideFocusTarget, anchorTime: Long?): LiveTvGuideFocusTarget {
+        if (current.channelHeader || row.cells.any { it.programme.start == current.programmeStart }) return current
+        val at = if (current.programmeStart == null) null else anchorTime ?: current.programmeStart
+        val cell = if (at == null) row.cells.firstOrNull { it.airing } ?: row.cells.firstOrNull()
+        else row.cells.firstOrNull { it.programme.start <= at && at < it.programme.end }
+            ?: row.cells.minByOrNull { kotlin.math.abs(programmeMidpoint(it.programme) - at) }
+        return LiveTvGuideFocusTarget(row.channel.id, cell?.programme?.start)
+    }
+
+    /**
      * Resolve one D-pad move by channel/programme identity and UTC time.
      * Vertical movement preserves the original time anchor across short and
      * long programmes instead of repeatedly adopting each cell's midpoint.
