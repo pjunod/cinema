@@ -9864,10 +9864,13 @@ pub mod status {
                 std::future::pending(),
                 Duration::from_millis(1),
             ));
-            tokio::time::timeout(Duration::from_millis(100), task)
-                .await
-                .expect("closed watch must not spin")
-                .expect("observer task");
+            // Counted in scheduler turns: a loop that spins keeps the runtime
+            // busy, so a paused clock would never reach a timeout.
+            for _ in 0..100 {
+                tokio::task::yield_now().await;
+            }
+            assert!(task.is_finished(), "closed watch must not spin");
+            task.await.expect("observer task");
             assert_eq!(metrics.snapshot().errors, 1);
         }
 

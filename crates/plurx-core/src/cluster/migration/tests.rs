@@ -2024,7 +2024,7 @@ async fn an_accepted_join_that_never_answers_is_reported_as_ambiguous() {
     assert!(matches!(error, StoreError::Migration(_)));
     assert!(error.to_string().contains("join_request_ambiguous"));
     assert!(error.to_string().contains("re-run the same staged join"));
-    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(started.elapsed(), TIMEOUT);
     assert_eq!(
         received.load(Ordering::Relaxed),
         1,
