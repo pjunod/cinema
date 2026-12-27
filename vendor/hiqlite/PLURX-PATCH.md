@@ -1,9 +1,9 @@
 # Vendored Hiqlite 0.14.0
 
 This directory is the crates.io `hiqlite` 0.14.0 package, licensed under
-Apache-2.0. Plurx carries forty patches for clustered deployments. An
-upstream release can retire the twelve generic bugs and the one dependency-only
-constraint. Twenty-six patches encode Plurx policies.
+Apache-2.0. Plurx carries forty-one patches for clustered deployments. An
+upstream release can retire the thirteen generic bugs and the one dependency-only
+constraint. Twenty-seven patches encode Plurx policies.
 
 **Owner:** Paul Junod (repository owner). `pending M6` means the generic fix
 still needs a public upstream issue or pull request; it is deliberately not a
@@ -51,6 +51,7 @@ made-up URL and prevents the fork from being declared fully tracked.
 | 38 | Stable SQLite plans on the replicated writer | plurx policy | — | Never; use an upstream writer-only configuration once it provides binding-stable plans and preserves schema invalidation. |
 | 39 | 64 MiB page cache on the replicated writer | plurx policy | — | Never; use an upstream writer-only cache configuration once it exists. |
 | 40 | Stage timing on the slow-apply warning | plurx policy | — | Never; Plurx attributes slow applies from production logs. Retire it once upstream reports prepare, execute and recompile figures per applied entry. |
+| 41 | Settle answers owed by the old leader across a leader handoff | generic bug | pending M6 | Upstream client keeps the old leader's stream until it has answered, instead of failing accepted requests when any one of them is forwarded. |
 
 - `NodeConfig` selects the local node by `Node::id` and rejects duplicate ids.
   Raft ids are durable identities, so a roster such as `1, 3` is valid when an
@@ -744,9 +745,28 @@ patch description remains the historical/local contract; row 19 stays
   Files: `src/store/state_machine/sqlite/apply_stages.rs`,
   `src/store/state_machine/sqlite/mod.rs`, `writer.rs`, `state_machine.rs` and
   `state_machine/apply_diagnostics.rs` beside it, and `src/applied_mark.rs`.
+- A leader change no longer fails the requests the old leader has not answered
+  yet. One refused request used to close the client's stream and fail every
+  other request on it with `LeaderChange`, although the old leader was up and a
+  server answers nothing after it reads a Close. Those writes may have
+  committed, so they could not be replayed either. The stream manager now hands
+  the old socket and its requests to a retired stream and reconnects at once.
+  The retired stream delivers each real answer, so the existing retry replays
+  only a definitive `ForwardToLeader`, and it sends Close when nothing is owed.
+  After four seconds, or when the old socket ends, the remaining requests fail
+  with an explicit unknown outcome and are not replayed. That error is
+  `Connect`, the class Plurx reads as possibly committed. The manager stops and
+  joins its retired streams before it returns. Proxy-mode clients still fail
+  other in-flight requests when one refusal rotates the proxy endpoint. The
+  `answers_owed_by_the_old_leader_survive_a_leader_handoff`,
+  `an_old_leader_that_never_answers_fails_its_requests_at_the_bound`,
+  `an_old_leader_that_dies_fails_its_requests_at_once` and
+  `stopping_the_manager_settles_and_joins_its_retired_streams` tests cover it,
+  and `plurx-cluster-check leader-shutdown` covers it with concurrent writers.
+  Source is `src/client/stream.rs`.
 
 Remove this vendor when both halves of its exit hold. First, the rows an
-upstream release can retire (rows 1, 8, 9, 10, 11, 17, 18, 19, 26, 28, 32, 34 and 36: the
+upstream release can retire (rows 1, 8, 9, 10, 11, 17, 18, 19, 26, 28, 32, 34, 36 and 41: the
 `generic bug` and `dependency-only` kinds) have met their drop conditions in
 releases Plurx has upgraded to. Second, none of the `plurx policy` rows
 (rows 2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 16, 20, 21, 22, 23, 24, 25, 27, 29, 30, 31, 33, 35, 37, 38, 39 and 40)

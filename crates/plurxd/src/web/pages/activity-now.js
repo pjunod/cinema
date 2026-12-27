@@ -268,12 +268,12 @@ function activityAttentionItems(d){
   for(const n of activityNodeFailures(d))items.push({key:"attn:node:"+(n.node_id||"dir"),node:n.node_id||undefined,tone:"bad",t:n.node_id?`${activityNodeName(n.node_id)} did not answer`:"The cluster directory could not be read",s:`${activityNodeStatusText(n.status)}. Streams, recordings and work on ${n.node_id?"it":"other nodes"} may be missing from this page.`,acts:""});
   if(o&&admin){
     const causes=o.causes||[],more=causes.slice(3);
-    for(const c of causes.slice(0,3))items.push({key:`attn:cause:${c.group}:${c.code}`,tone:"bad",at:c.last_ms,t:`${actNum(c.count)} ${activityGroupLabel(c.group).toLowerCase()} ${c.count===1?"job":"jobs"} failed: ${activityCauseTitle(c.code).toLowerCase()}`,s:activityCauseWhere(c),
+    for(const c of causes.slice(0,3))items.push({key:`attn:cause:${c.group}:${c.code}`,tone:activityCauseTone(c,"bad"),at:c.last_ms,t:`${actNum(c.count)} ${activityGroupLabel(c.group).toLowerCase()} ${c.count===1?"job":"jobs"} ${activityCauseInProgress(c)?"being retried":"failed"}: ${activityCauseTitle(c.code).toLowerCase()}`,s:activityCauseWhere(c),
       acts:activityCauseShowButton(c,"Show them",`attn:cause:${c.group}:${c.code}`)+activityCauseRetryButton(c),
       ...(activityCauseRequestOnly(c)?{det:()=>activityCauseRequestsHtml(c)}:{})});
     // The rest are counted, never dropped: each of their groups lists its own
     // causes in Work.
-    if(more.length)items.push({key:"attn:causes-more",tone:"bad",t:`And ${actPlural(more.length,"more cause")}`,s:`${actPlural(more.reduce((n,c)=>n+c.count,0),"failed job")}. Work lists every cause by kind of work.`,
+    if(more.length)items.push({key:"attn:causes-more",tone:more.every(activityCauseInProgress)?"acc":"bad",t:`And ${actPlural(more.length,"more cause")}`,s:`${actPlural(more.reduce((n,c)=>n+c.count,0),"failed job")}. Work lists every cause by kind of work.`,
       acts:[...new Set(more.map(c=>c.group))].map(g=>`<button onclick='activityShowWork(${esc(JSON.stringify(g))},"failed")'>Show ${esc(activityGroupLabel(g).toLowerCase())}</button>`).join("")});
     // Jobs that wait for one server (they can only run there and it takes no
     // work, or it holds what they copy and cannot be reached) are one thing to

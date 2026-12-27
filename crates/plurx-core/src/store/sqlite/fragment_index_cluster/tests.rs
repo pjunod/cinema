@@ -2829,12 +2829,32 @@ async fn a_failure_is_retired_only_when_its_target_moved_on_and_nobody_runs_its_
             .retry_analysis_request_admin("failure", &successor, 20, Some(&live))
             .await
             .expect("retry");
-        assert_eq!(retried.is_some(), actionable, "{case}");
-        // The next case starts from the failure alone.
+        // A retired failure gets no successor: it is settled as superseded.
+        let retried = retried.expect("the successor, or the settled request");
+        assert_eq!(
+            (
+                retried.request_id.as_str(),
+                retried.state.as_str(),
+                retried.last_error_code.as_str()
+            ),
+            if actionable {
+                (successor.as_str(), "queued", "")
+            } else {
+                ("failure", "failed", "pipeline_superseded")
+            },
+            "{case}"
+        );
+        let queued = store.analysis_request(&successor).await.expect("successor");
+        assert_eq!(queued.is_some(), actionable, "{case}");
+        // The next case starts from the failure alone, as it failed.
         store
             .with_conn(move |conn| {
                 conn.execute(
                     "DELETE FROM analysis_requests WHERE request_id <> 'failure'",
+                    [],
+                )?;
+                conn.execute(
+                    "UPDATE analysis_requests SET last_error_code = 'index_source_io' WHERE request_id = 'failure'",
                     [],
                 )
                 .map_err(Into::into)

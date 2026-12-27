@@ -366,6 +366,7 @@ async fn home_and_library_page_reads_do_not_queue_behind_a_held_writer_transacti
     off_the_writer!("files_for_item", store.files_for_item(episode));
     off_the_writer!("child_counts", store.child_counts(&[show, season]));
     off_the_writer!("item_max_heights", store.item_max_heights(&[episode]));
+    off_the_writer!("title_logos", store.title_logos(&[show]));
     off_the_writer!("item_media_facts", store.item_media_facts(&[episode]));
     off_the_writer!("watch_map", store.watch_map(user.id, &[episode]));
     off_the_writer!("watch_rollup", store.watch_rollup(user.id, show));

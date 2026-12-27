@@ -2367,6 +2367,7 @@ fn bounded_catalogue_handler_inventory_keeps_reads_and_mutations_separate() {
             "recently_added",
             "child_counts",
             "item_max_heights",
+            "title_logos",
         ],
     );
     // K-04 M2: every watch-state read on the browse path goes through the
@@ -9998,8 +9999,13 @@ async fn retry_cause_retries_failed_analysis_builds_once() {
     let (_, overview) = call(&app, get("/api/v1/cluster/jobs/overview", Some(&admin))).await;
     let cause = overview_cause(&overview, "analysis", "worker_failed").expect("cause");
     assert_eq!(
-        (&cause["count"], &cause["retry_count"], &cause["retryable"]),
-        (&json!(1), &json!(0), &json!(false)),
+        (
+            &cause["count"],
+            &cause["retry_count"],
+            &cause["retrying"],
+            &cause["retryable"]
+        ),
+        (&json!(1), &json!(0), &json!(1), &json!(false)),
         "being retried: {cause}"
     );
 
@@ -10097,6 +10103,7 @@ async fn retry_cause_reopens_request_only_analysis_failures() {
         (&json!(1), &json!(1), &json!(1), &json!("skip_markers")),
         "{cause}"
     );
+    assert_eq!(cause["retrying"], 0, "{cause}");
     let retry_cause = || {
         post(
             "/api/v1/cluster/jobs/retry-cause",
@@ -10109,7 +10116,11 @@ async fn retry_cause_reopens_request_only_analysis_failures() {
     assert_eq!(body["retried"], 1, "{body}");
     let (_, overview) = call(&app, get("/api/v1/cluster/jobs/overview", Some(&admin))).await;
     let cause = overview_cause(&overview, "analysis", "source_unavailable").expect("cause");
-    assert_eq!(cause["retry_count"], 0, "{cause}");
+    assert_eq!(
+        (&cause["count"], &cause["retry_count"], &cause["retrying"]),
+        (&json!(1), &json!(0), &json!(1)),
+        "its retry is in flight: {cause}"
+    );
     let (status, body) = call(&app, retry_cause()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["retried"], 0, "a second call acts on none: {body}");
@@ -10555,6 +10566,18 @@ async fn retry_acts_on_the_failures_of_a_node_that_does_not_report() {
         .await;
         assert_eq!(status, expected, "{id}: {body}");
     }
+    // The refused one named an engine no node runs: it is settled, durably,
+    // as superseded, and nothing was queued for it.
+    let settled = state
+        .store
+        .analysis_request("retired-one")
+        .await
+        .expect("request")
+        .expect("row");
+    assert_eq!(
+        (settled.state.as_str(), settled.last_error_code.as_str()),
+        ("failed", "pipeline_superseded")
+    );
     let (status, body) = call(
         &app,
         post(
@@ -10566,8 +10589,8 @@ async fn retry_acts_on_the_failures_of_a_node_that_does_not_report() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
-        (&body["retried"], &body["skipped"]),
-        (&json!(1), &json!(0)),
+        (&body["retried"], &body["superseded"], &body["skipped"]),
+        (&json!(1), &json!(0), &json!(0)),
         "{body}"
     );
     // By the work they repeat, not their target: the queue pass a retry kicks
@@ -10672,6 +10695,14 @@ async fn retry_cause_never_recreates_a_dead_analysis_failure() {
 /// queue nothing, and its row stays in the failed history marked settled.
 #[tokio::test]
 async fn a_file_verdict_is_settled_and_never_retried() {
+    // The indexer's refusal of the content, and a video that ends before its
+    // own declared duration on a clean exit.
+    for code in ["unsupported", "source_video_short"] {
+        file_verdict_is_settled_and_never_retried(code).await;
+    }
+}
+
+async fn file_verdict_is_settled_and_never_retried(code: &str) {
     let (app, state) = test_state();
     let admin = setup_admin(&app).await;
     let seeded = seed_content(&state).await;
@@ -10691,26 +10722,20 @@ async fn a_file_verdict_is_settled_and_never_retried() {
     .await
     .expect("identities");
     let digest = crate::fragment_index_cluster::pipeline_digest(&file, &engine, identities[0].0);
-    let verdict = failed_fragment_build_coded(
-        &state,
-        &file,
-        digest,
-        "internal:activity-test",
-        None,
-        "unsupported",
-    )
-    .await;
+    let verdict =
+        failed_fragment_build_coded(&state, &file, digest, "internal:activity-test", None, code)
+            .await;
 
     let (status, overview) = call(&app, get("/api/v1/cluster/jobs/overview", Some(&admin))).await;
     assert_eq!(status, StatusCode::OK, "{overview}");
-    assert_eq!(overview["causes"], json!([]), "{overview}");
+    assert_eq!(overview["causes"], json!([]), "{code}: {overview}");
 
     let (status, body) = call(
         &app,
         post(
             "/api/v1/cluster/jobs/retry-cause",
             Some(&admin),
-            json!({"group": "analysis", "code": "unsupported"}),
+            json!({"group": "analysis", "code": code}),
         ),
     )
     .await;
@@ -10746,7 +10771,7 @@ async fn a_file_verdict_is_settled_and_never_retried() {
     assert_eq!(row["id"], verdict.as_str(), "{list}");
     assert_eq!(
         (&row["settled"], &row["retry_supported"], &row["error_code"]),
-        (&json!(true), &json!(false), &json!("unsupported")),
+        (&json!(true), &json!(false), &json!(code)),
         "{row}"
     );
 }
@@ -15423,6 +15448,22 @@ async fn sharing_pinned_transport_recovers_committed_claim_and_rotation_after_re
         .expect("recover approval");
     let active = load(recipient.clone()).await;
     assert_eq!(active.summary.state, "active");
+    recipient
+        .sharing
+        .refresh_active_import(&recipient, active.clone())
+        .await
+        .expect("first refresh of the approved import");
+    let assigned = recipient
+        .store
+        .sharing_import_assignments(id)
+        .await
+        .expect("viewers")
+        .expect("import")
+        .assignments;
+    assert_eq!(assigned.len(), 1, "whoever accepted watches the library");
+    assert_eq!(assigned[0].library_id.as_str(), seeded.lib.to_string());
+    assert_eq!(assigned[0].user_ids.len(), 1);
+    let active = load(recipient.clone()).await;
     assert!(
         recipient
             .sharing
@@ -15908,6 +15949,14 @@ async fn sharing_http_claim_approval_rotation_and_pending_catalogue_denial() {
             .expect("once-only invitation"),
     ))
     .expect("bounded invitation");
+    let packed = plurx_core::sharing_invitation_pack::pack(
+        &plurx_core::sharing::ConnectionInvitation::parse(&Secret::from_cleartext(
+            created["invitation"].as_str().expect("invitation text"),
+        ))
+        .expect("created invitation"),
+    )
+    .expect("packed invitation");
+    assert_eq!(created["invitation_qr"], packed.expose());
     call(
         &app,
         put(
@@ -21374,6 +21423,33 @@ async fn item_detail_carries_the_title_logo_when_there_is_one() {
             format!("/api/v1/images/{filename}?v={}", item["updated_at"]),
             "{detail}"
         );
+        // Home names it the same way, so a layout that fronts the page with
+        // this title draws the same picture.
+        if kind == ItemKind::Movie {
+            let (status, _) = call(
+                &app,
+                post(
+                    &format!("/api/v1/items/{item_id}/progress"),
+                    Some(&admin),
+                    json!({ "position_ms": 600_000, "duration_ms": 6_000_000 }),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        let (status, hubs) = call(&app, get("/api/v1/hubs", Some(&admin))).await;
+        assert_eq!(status, StatusCode::OK, "{hubs}");
+        if kind == ItemKind::Movie {
+            for row in ["continue_watching", "recently_added"] {
+                let card = hubs[row]
+                    .as_array()
+                    .expect("row")
+                    .iter()
+                    .find(|card| card["id"] == item_id)
+                    .unwrap_or_else(|| panic!("the movie is in {row}: {hubs}"));
+                assert_eq!(card["logo"], item["logo"], "{row}: {hubs}");
+            }
+        }
     }
 }
 

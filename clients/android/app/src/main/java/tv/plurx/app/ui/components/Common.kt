@@ -7,6 +7,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.indication
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.layout.Box
@@ -20,6 +21,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -42,40 +44,58 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.zIndex
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.platform.testTag
 import tv.plurx.app.data.Item
 import tv.plurx.app.data.Session
 import tv.plurx.app.ui.theme.Accent
 import tv.plurx.app.ui.theme.Muted
 import tv.plurx.app.ui.theme.SurfaceHi
+import tv.plurx.app.ui.theme.VideoChrome
 import tv.plurx.app.ui.theme.Outline
 import tv.plurx.app.ui.theme.Palette
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.foundation.lazy.rememberLazyListState
 import kotlinx.coroutines.launch
 import tv.plurx.app.ui.FormFactor
-import tv.plurx.app.ui.LocalShellStartInset
 import tv.plurx.app.ui.currentFormFactor
-import tv.plurx.app.ui.mediaRowSide
+import tv.plurx.app.ui.EncoreChip
+import tv.plurx.app.ui.EncoreHeading
+import tv.plurx.app.ui.EncoreRow
+import tv.plurx.app.ui.LocalEncoreTouch
+import tv.plurx.app.ui.encoreCorner
+import tv.plurx.app.ui.encoreGap
+import tv.plurx.app.ui.EncoreSettingHeight
+import tv.plurx.app.ui.EncoreSettingScale
+import tv.plurx.app.ui.LocalEncoreTv
+import tv.plurx.app.ui.LocalShellStartInset
+import tv.plurx.app.ui.rowSide
 import tv.plurx.app.remote.*
 
 enum class PosterResolutionPlacement {
     ArtworkOverlay,
+    /** Beside the year or episode number where the caption has room, on the artwork otherwise. */
     BelowArtwork,
 }
 
@@ -120,6 +140,8 @@ internal fun PosterCard(
     remoteActivate: (() -> RemoteOutcome)? = null,
     /** Lines in place of the year or episode number under the title (the Binging rail's state lines). */
     captions: List<String>? = null,
+    /** How many lines each of [captions] may take. */
+    captionLines: Int = 2,
     /** The card's companion-remote id after the row's prefix; the item id unless one item has two cards. */
     remoteId: String = item.id.toString(),
     onClick: () -> Unit,
@@ -127,7 +149,14 @@ internal fun PosterCard(
     var focused by remember { mutableStateOf(false) }
     val palette = Palette
     val badges = posterBadgeMetrics(width)
+    // A caption too narrow for the chip lost its year or episode number to it.
+    val captionBadge = resolutionPlacement == PosterResolutionPlacement.BelowArtwork && captions == null && captionHoldsResolution(width)
     val focusRing = tvFocusGradient()
+    // Encore on a phone or a tablet: smaller corners, a larger title, and an answer to a press.
+    val touch = LocalEncoreTouch.current
+    val shape = if (touch) encoreCorner(8.dp) else MaterialTheme.shapes.medium
+    val badgeShape = if (touch) encoreCorner(6.dp) else MaterialTheme.shapes.small
+    val press = remember { MutableInteractionSource() }
     val marqueeFocus = LocalTvFocusStyle.current == TvFocusStyle.Marquee
     val scale by animateFloatAsState(if (focused) posterFocusScale(marqueeFocus) else 1f, label = "poster-scale")
 
@@ -148,23 +177,24 @@ internal fun PosterCard(
             // the ring still lit and centre press still worked. The behaviour
             // that *is* pinned by a test is that the focused card is the node
             // carrying the click — see ShelfFocusTest.
-            .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { onClick() }
+            .clickable(interactionSource = press, indication = null) { onClick() }
     ) {
         Box(
             Modifier
                 .fillMaxWidth()
                 .testTag("poster-artwork")
                 .aspectRatio(if (landscape) 16f / 9f else 2f / 3f)
-                .then(if (focused && marqueeFocus) Modifier.shadow(12.dp, MaterialTheme.shapes.medium, clip = false) else Modifier)
-                .clip(MaterialTheme.shapes.medium)
+                .then(if (focused && marqueeFocus) Modifier.shadow(12.dp, shape, clip = false) else Modifier)
+                .clip(shape)
+                .then(if (touch) Modifier.indication(press, androidx.compose.foundation.LocalIndication.current) else Modifier)
                 .background(SurfaceHi)
                 .then(
                     if (focused && marqueeFocus) {
                         // Marquee (contract §5): white, never amber; the dark outer
                         // edge keeps it visible on a light surface or light artwork.
-                        Modifier.border(4.dp, MarqueeFocusWhite, MaterialTheme.shapes.medium).border(1.dp, MarqueeFocusEdge, MaterialTheme.shapes.medium)
+                        Modifier.border(4.dp, MarqueeFocusWhite, shape).border(1.dp, MarqueeFocusEdge, shape)
                     } else if (focused) {
-                        Modifier.border(2.dp, focusRing, MaterialTheme.shapes.medium)
+                        Modifier.border(2.dp, focusRing, shape)
                     } else {
                         Modifier
                     },
@@ -186,15 +216,11 @@ internal fun PosterCard(
                         .testTag("poster-offloaded")
                         .align(Alignment.BottomStart)
                         .padding(badges.inset)
-                        .background(Color(0xB3000000), MaterialTheme.shapes.small)
+                        .background(Color(0xB3000000), badgeShape)
                         .padding(horizontal = badges.padding, vertical = 2.dp),
                 )
             }
-            val overlayResolution = if (resolutionPlacement == PosterResolutionPlacement.ArtworkOverlay) {
-                item.resolution
-            } else {
-                null
-            }
+            val overlayResolution = if (captionBadge) null else resolutionLabel(null, item.resolution)
             val watched = item.watch?.watched == true
             if (watched || overlayResolution != null) {
                 val horizontalPadding = if (badges.compact) 3.dp else badges.padding
@@ -208,21 +234,22 @@ internal fun PosterCard(
                             style = if (badges.compact) MaterialTheme.typography.labelSmall else LocalTextStyle.current,
                             modifier = Modifier
                                 .testTag("poster-watched")
-                                .background(palette.accentFill, MaterialTheme.shapes.small)
+                                .background(palette.accentFill, badgeShape)
                                 .padding(horizontal = horizontalPadding, vertical = 2.dp),
                         )
                     }
                     if (overlayResolution != null) {
                         Spacer(Modifier.weight(1f))
                         Text(
-                            resolutionLabel(overlayResolution),
+                            overlayResolution,
                             color = Color.White,
+                            fontWeight = if (touch) FontWeight.Bold else null,
                             style = if (badges.compact) MaterialTheme.typography.labelSmall else MaterialTheme.typography.labelMedium,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier
                                 .testTag("poster-resolution-overlay")
-                                .background(Color(0xB3000000), MaterialTheme.shapes.small)
+                                .background(Color(0xB3000000), badgeShape)
                                 .padding(horizontal = horizontalPadding, vertical = if (badges.compact) 2.dp else 3.dp),
                         )
                     }
@@ -231,6 +258,7 @@ internal fun PosterCard(
             item.watch?.let { w ->
                 val pct = progressFraction(w.position_ms, w.duration_ms ?: item.runtime_ms)
                 if (pct > 0f) {
+                    if (touch) Box(Modifier.align(Alignment.BottomStart).fillMaxWidth().height(3.dp).background(VideoChrome.text.copy(alpha = 0.25f)))
                     Box(
                         Modifier
                             .align(Alignment.BottomStart)
@@ -243,7 +271,7 @@ internal fun PosterCard(
         }
         Text(
             item.title,
-            style = MaterialTheme.typography.labelMedium,
+            style = if (touch) MaterialTheme.typography.labelLarge else MaterialTheme.typography.labelMedium,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
@@ -251,7 +279,7 @@ internal fun PosterCard(
         )
         if (captions != null) {
             captions.forEach { caption ->
-                Text(caption, style = MaterialTheme.typography.labelMedium, color = Muted, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(caption, style = MaterialTheme.typography.labelMedium, color = Muted, maxLines = captionLines, overflow = TextOverflow.Ellipsis)
             }
             return@Column
         }
@@ -264,12 +292,13 @@ internal fun PosterCard(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            if (resolutionPlacement == PosterResolutionPlacement.BelowArtwork) item.resolution?.let { height ->
+            if (captionBadge) item.resolution?.let { height ->
                 itemResolutionFact(height)?.let { fact ->
                     MediaFactChip(
                         fact,
                         ground = tv.plurx.app.ui.theme.Bg,
                         Modifier.testTag("poster-resolution-metadata").padding(start = 6.dp),
+                        maxLines = 1,
                     )
                 }
             }
@@ -286,26 +315,41 @@ fun MediaRow(
     onViewAll: (() -> Unit)? = null,
     landscape: Boolean = false,
     rowFocusRequester: FocusRequester? = null,
-    /** Where the screen puts focus on arrival. Unlike [rowFocusRequester] it redirects no key press. */
-    arrivalFocusRequester: FocusRequester? = null,
     previousRowFocusRequester: FocusRequester? = null,
     nextRowFocusRequester: FocusRequester? = null,
     remoteKey: String = title,
+    cardModifier: @Composable (Item) -> Modifier = { Modifier },
+    /** A card to scroll to when the row is first drawn, by item id. */
+    revealItem: Long? = null,
+    /** Puts the revealed card at the start of the row, even when it was in sight. */
+    revealAtStart: Boolean = false,
+    /** The card a remote enters the row on before it has been in it (rows that remember, below). */
+    enterItem: Long? = null,
+    /** Lines under each card's title instead of its year; null keeps the year. */
+    captions: ((Item) -> List<String>)? = null,
+    captionLines: Int = 2,
+    /** The item as its card draws it, when that differs from what it opens. */
+    shown: (Item) -> Item = { it },
     onOpen: (Item) -> Unit,
 ) = MediaCardRow(
     title = title,
     cards = items,
-    item = { it },
+    item = shown,
     key = { it.id.toString() },
+    captions = captions,
+    captionLines = captionLines,
     posterWidth = posterWidth,
     resolutionPlacement = resolutionPlacement,
     onViewAll = onViewAll,
     landscape = landscape,
     rowFocusRequester = rowFocusRequester,
-    arrivalFocusRequester = arrivalFocusRequester,
     previousRowFocusRequester = previousRowFocusRequester,
     nextRowFocusRequester = nextRowFocusRequester,
     remoteKey = remoteKey,
+    cardModifier = cardModifier,
+    revealKey = revealItem?.toString(),
+    revealAtStart = revealAtStart,
+    enterKey = enterItem?.toString(),
     onOpen = onOpen,
 )
 
@@ -327,36 +371,48 @@ internal fun <T> MediaCardRow(
     onViewAll: (() -> Unit)? = null,
     landscape: Boolean = false,
     rowFocusRequester: FocusRequester? = null,
-    /** Where the screen puts focus on arrival. Unlike [rowFocusRequester] it redirects no key press. */
-    arrivalFocusRequester: FocusRequester? = null,
     previousRowFocusRequester: FocusRequester? = null,
     nextRowFocusRequester: FocusRequester? = null,
     remoteKey: String = title,
     /** Lines under each card's title instead of its year; null keeps the year. */
     captions: ((T) -> List<String>)? = null,
-    cardModifier: (T) -> Modifier = { Modifier },
+    captionLines: Int = 2,
+    cardModifier: @Composable (T) -> Modifier = { Modifier },
+    /** A card to scroll to when it is named, by its [key]. */
+    revealKey: String? = null,
+    revealAtStart: Boolean = false,
+    enterKey: String? = null,
     onOpen: (T) -> Unit,
 ) {
     if (cards.isEmpty()) return
-    val side = mediaRowSide(currentFormFactor(), LocalShellStartInset.current)
+    val side = rowSide()
     val viewAllFocusRequester = remember { FocusRequester() }
     val remotePrefix = "row:" + remoteKey + ":item"
     val remoteRowState = rememberLazyListState()
     val remoteScope = rememberCoroutineScope()
+    LaunchedEffect(revealKey) {
+        val index = if (revealKey == null) -1 else cards.indexOfFirst { key(it) == revealKey }
+        if (index >= 0 && revealAtStart || index >= 0 && remoteRowState.layoutInfo.visibleItemsInfo.none { it.index == index }) remoteRowState.scrollToItem(index)
+    }
     RemoteRealizer { wanted ->
         val index = cards.indexOfFirst { remotePrefix + ":" + key(it) == wanted }
         if (index >= 0) remoteScope.launch { remoteRowState.scrollToItem(index) }
     }
-    Column(Modifier.padding(vertical = 10.dp)) {
+    val touch = LocalEncoreTouch.current
+    Column(if (touch) Modifier.padding(top = 4.dp, bottom = 8.dp) else Modifier.padding(vertical = 10.dp)) {
         androidx.compose.foundation.layout.Row(
-            Modifier.fillMaxWidth().padding(start = side, end = side - 8.dp, bottom = 10.dp),
+            // On touch the heading is as tall as View all is to a finger, with or without it.
+            if (touch) Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(start = side, end = side - 8.dp)
+            else Modifier.fillMaxWidth().padding(start = side, end = side - 8.dp, bottom = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(title, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+            if (touch) EncoreHeading(title, Modifier.weight(1f))
+            else Text(title, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
             if (onViewAll != null) {
                 Text(
                     "View all",
-                    color = Accent,
+                    // Encore keeps amber for progress and the selected tab.
+                    color = if (LocalEncoreTv.current || touch) Muted else Accent,
                     style = MaterialTheme.typography.labelLarge,
                     modifier = Modifier
                         .remoteAction("row:" + remoteKey + ":all", "View all " + title) { onViewAll(); RemoteOutcome.Applied }
@@ -368,6 +424,7 @@ internal fun <T> MediaCardRow(
                         }
                         .tvFocusRing(MaterialTheme.shapes.small)
                         .clickable(onClick = onViewAll)
+                        .then(if (touch) Modifier.heightIn(min = 48.dp).wrapContentHeight() else Modifier)
                         .padding(8.dp),
                 )
             }
@@ -402,26 +459,44 @@ internal fun <T> MediaCardRow(
                 nextRowFocusRequester?.let { down = it }
             }
         }
+        // The row holds its last card itself. `focusRestorer` keeps only this
+        // group's direct child, which is the lazy list's own focus target, so
+        // it gave focus back to the list and the list chose a card by position.
+        val remembers = LocalTvFocusStyle.current == TvFocusStyle.Marquee
+        val lastCard = remember { mutableStateOf<FocusRequester?>(null) }
+        val railBeside = LocalShellStartInset.current > 0.dp
+        // A remote's Left and Right are the screen's; a right-to-left row ends at the left.
+        val leftToRight = LocalLayoutDirection.current == LayoutDirection.Ltr
+        val pastLast = if (leftToRight) FocusDirection.Right else FocusDirection.Left
+        val pastFirst = if (leftToRight) FocusDirection.Left else FocusDirection.Right
         CompositionLocalProvider(LocalRemoteItemPrefix provides remotePrefix) {
         LazyRow(
             state = remoteRowState,
             modifier = Modifier
                 .testTag(shelfTestTag(title))
                 .then(rowFocusRequester?.let { Modifier.focusRequester(it) } ?: Modifier)
-                .then(arrivalFocusRequester?.let { Modifier.focusRequester(it) } ?: Modifier)
                 // Marquee asks every row to remember its last-focused card
                 // (design reference §3 rule 5); Standard and Meridian keep the
                 // container's own hand-off unchanged.
-                .then(if (LocalTvFocusStyle.current == TvFocusStyle.Marquee) Modifier.focusRestorer() else Modifier)
+                .focusProperties {
+                    if (remembers) onEnter = { if (requestedFocusDirection != FocusDirection.Enter) lastCard.value?.requestFocus() }
+                    // The row ends at its last card. Android's search by position
+                    // would go on to whatever is furthest right on the page, in
+                    // another section. Only a rail beside the page is past the first.
+                    onExit = {
+                        if (requestedFocusDirection == pastLast || requestedFocusDirection == pastFirst && !railBeside) cancelFocusChange()
+                    }
+                }
                 .focusGroup(),
             contentPadding = PaddingValues(horizontal = side),
-            horizontalArrangement = Arrangement.spacedBy(14.dp),
+            horizontalArrangement = Arrangement.spacedBy(if (touch) encoreGap() else 14.dp),
         ) {
             items(cards, key = key) { card ->
                 PosterCard(
                     item(card),
-                    modifier = cardModifier(card).then(cardFocusOrder),
+                    modifier = cardModifier(card).then(if (remembers) heldAsLast(lastCard, first = key(card) == enterKey) else Modifier).then(cardFocusOrder),
                     captions = captions?.invoke(card),
+                    captionLines = captionLines,
                     remoteId = key(card),
                     width = posterWidth,
                     resolutionPlacement = resolutionPlacement,
@@ -431,6 +506,16 @@ internal fun <T> MediaCardRow(
         }
         }
     }
+}
+
+/** Makes [last] this card while it was the row's last with focus, until it scrolls out of the row. */
+@Composable
+private fun heldAsLast(last: MutableState<FocusRequester?>, first: Boolean): Modifier {
+    val own = remember { FocusRequester() }
+    // [first] stands in until the row has been entered.
+    LaunchedEffect(own, first) { if (first && last.value == null) last.value = own }
+    DisposableEffect(own) { onDispose { if (last.value === own) last.value = null } }
+    return Modifier.focusRequester(own).onFocusChanged { if (it.isFocused) last.value = own }
 }
 
 /** Stable handle on a shelf's scrolling row, for the D-pad focus tests. */
@@ -453,9 +538,22 @@ fun <T> ChoicePicker(
      * remote key, the picker it opens and the choice it makes are the same.
      */
     compact: Boolean = false,
+    /** The value as the chip, or Encore's television row, names it, where the list's own words are longer. */
+    chipLabel: (T) -> String = optionLabel,
+    /** One line saying what the setting does, where the layout has room for it (Encore's television rows). */
+    help: String? = null,
 ) {
     var open by remember { mutableStateOf(false) }
     val television = currentFormFactor() == FormFactor.Television
+    if (LocalEncoreTv.current || LocalEncoreTouch.current) {
+        val control = modifier.remoteAction("choice:" + label, label) { open = true; RemoteOutcome.Applied }
+        if (compact) EncoreChip(label, { open = true }, control, value = chipLabel(value))
+        else EncoreRow(label, help, { open = true }, control, value = chipLabel(value), chevron = true, minHeight = EncoreSettingHeight, scale = EncoreSettingScale)
+        if (open) RemoteChoiceDialog(label, options.mapIndexed { index, option ->
+            RemoteChoice(index.toString(), optionLabel(option), option == value, optionDetail(option)) { onSelect(option); RemoteOutcome.Applied }
+        }) { open = false }
+        return
+    }
     val selectorShape = if (compact) CircleShape else MaterialTheme.shapes.small
     Column(modifier) {
         if (!compact) Text(label, color = Muted, style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(bottom = 6.dp))
@@ -546,13 +644,26 @@ internal fun posterBadgeMetrics(width: Dp): PosterBadgeMetrics =
     if (width < NarrowPosterWidth) PosterBadgeMetrics(compact = true, inset = 3.dp, padding = 4.dp)
     else PosterBadgeMetrics(compact = false, inset = 5.dp, padding = 6.dp)
 
-private fun resolutionLabel(height: Long): String = when {
-    height >= 2160 -> "4K"
-    height >= 1440 -> "1440p"
-    height >= 1080 -> "1080p"
-    height >= 720 -> "720p"
-    else -> "${height}p"
+/**
+ * Whether the line under a poster this wide holds an episode number and the
+ * widest resolution chip side by side. It is asked of the card's size and the
+ * text size, not of one title, so every card in a row puts its badge in the
+ * same place.
+ */
+@Composable
+private fun captionHoldsResolution(width: Dp): Boolean {
+    val measurer = rememberTextMeasurer(cacheSize = 2)
+    val caption = MaterialTheme.typography.labelMedium
+    val chip = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold)
+    val density = LocalDensity.current
+    return remember(measurer, caption, chip, density, width) {
+        val text = measurer.measure("S10 E12", caption).size.width + measurer.measure("1080p", chip).size.width
+        with(density) { text.toDp() } + CaptionChipFrame <= width
+    }
 }
+
+/** The caption chip without its label: gap 6, padding 7 + 7, icon 13, gap 4, and 2 for rounding. */
+private val CaptionChipFrame = 39.dp
 
 private fun progressFraction(positionMs: Long, durationMs: Long?): Float {
     if (durationMs == null || durationMs <= 0) return 0f

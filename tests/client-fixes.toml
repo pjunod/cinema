@@ -1,6 +1,297 @@
 version = 1
 enforce_after = "e8a910f"
 
+# A recognizer that ignored the supplied audio listened to the room, and its
+# silence or speech was taken as the film's captions.
+[[fixes]]
+id = "android.device-captions-unread-audio"
+commits = ["a03ff2fcb521e0cbe87617c3df3a4083cbbaaa0f"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/DeviceRecognition.kt"
+source_anchor = "internal suspend fun deviceRecognition("
+test = "clients/android/app/src/test/java/tv/plurx/app/player/DeviceRecognitionTest.kt"
+test_anchor = "fun anyAnswerWithoutReadingTheAudioRefusesTheRecognizer()"
+
+[[fixes]]
+id = "android.device-captions-recognition-deadline"
+commits = ["ed3be3d1ef991818a6d91a555c7295c0bf43a6be"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/DeviceRecognition.kt"
+source_anchor = "internal const val DEVICE_RECOGNITION_MARGIN_MS"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/DeviceRecognitionTest.kt"
+test_anchor = "fun aProofClipNobodyAnswersIsRefusedEvenThoughItWasRead()"
+
+# An HDR picture on an upright phone was held to SDR brightness where the
+# maker boosts HDR only above a share of the screen (Razr Ultra: half).
+[[fixes]]
+id = "android.hdr-window-upright"
+commits = ["8e461e7f9639197466c8f7e07ee8a7944d948793"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/HdrWindow.kt"
+source_anchor = "internal fun HdrWindowHost("
+test = "clients/android/app/src/test/java/tv/plurx/app/player/HdrWindowTest.kt"
+test_anchor = "fun theWindowIsHdrOnlyWhileAnHdrPictureShows()"
+
+# On a phone, "Get a new code" focused the password field and opened the keyboard over the new code.
+[[fixes]]
+id = "android.new-sign-in-code-stays-visible"
+commits = ["71c47b1f134212e67ed1d1634e95828b97035a68"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/AuthScreens.kt"
+source_anchor = "if (television || input.inputMode == InputMode.Keyboard) focus.moveFocus(FocusDirection.Up)"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/NewSignInCodeButtonTest.kt"
+test_anchor = "fun aTapLeavesTheFormUnfocusedSoNoKeyboardCoversTheNewCode()"
+
+# After a title fell back to a re-encode because the device refused its own bytes, a quality change forgot the refusal and failed again, and the menu still offered Original; the refusal now lasts for the title.
+[[fixes]]
+id = "android.original-after-rescue"
+commits = ["859b9d584da8ed7ad539649d25ca27f8f4da0c59", "5ba6aaacb83733a1382e82af75e701adfe39fafd"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlaybackIntent.kt"
+source_anchor = "fun noteOriginalRefused() {"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackPolicyTest.kt"
+test_anchor = "fun aTitleWhoseOwnBytesTheDeviceRefusedNoLongerOffersOriginal()"
+
+# Every start raises a preparing surface, so Diagnostics drew "Surface: None" and source codes through every healthy play.
+[[fixes]]
+id = "android.playback-info-surface-only-when-present"
+commits = ["c9a9749a1bdcb4a2a8f6f647162e38ca7e3eb4d4"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlayerScreen.kt"
+source_anchor = "internal fun surfaceKindLabel(surface: PlaybackSurface): String? = when (surface) {"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackInfoModelTest.kt"
+test_anchor = "fun theSurfaceGroupExistsOnlyAfterASurfaceEvent()"
+
+# A refusal learned in this playback reached the player after it had begun
+# opening the tunnelled output again; only remembered ones were in the selection.
+[[fixes]]
+id = "android.playback-tunnelling-refusal-before-open"
+commits = ["033455ac600cfd614366bb582d78ccc11e3977d0"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/TunnelingRecovery.kt"
+source_anchor = "return here.refuses(kind) || kind in refused"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/RefusedTunnelingSelectionTest.kt"
+test_anchor = "fun theBuiltPlayerReadsWhatItsOwnPlaybackRefused()"
+
+# Nothing told the server a prepared switch had reached the screen, so the new
+# session's control was refused until the old one's ten-second drain ran out.
+[[fixes]]
+id = "android.prepared-switch-reports-switched"
+commits = ["c3477e6db84fc9bc6f732a897c4ee5f07ceee65b"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt"
+source_anchor = "if (switched != null) playbackControl.endAfterFinalExchange(vm.viewModelScope, switched) {}"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PreparedControlHandoffTest.kt"
+test_anchor = "fun theControllerReportsTheSwitchBeforeItGivesUpThePredecessorsSelection()"
+
+# A remembered refusal reached the player after it had begun opening the
+# tunnelled output, which is the output that hangs the device's audio.
+[[fixes]]
+id = "android.remembered-tunnelling-refusal-before-open"
+commits = ["796c4f4b7bd8df58c4ffbdc6d99b4db34ae6f46e"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PreparedFrameRenderersFactory.kt"
+source_anchor = "return support and RendererCapabilities.TUNNELING_SUPPORT_MASK.inv()"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/RefusedTunnelingSelectionTest.kt"
+test_anchor = "fun aRememberedKindOfSoundIsNeverSelectedTunnelled()"
+
+# A report from the native apps showed a refused start as a bare status, or not at all.
+[[fixes]]
+id = "android.report-names-refused-start"
+commits = ["a7914d5d8882602f4a0380b5dc79a314a0aac1d6"]
+source = "clients/android/app/src/main/java/tv/plurx/app/diagnostics/DiagnosticRequest.kt"
+source_anchor = "fun answered(response: Response, readRefusal: Boolean = true): Response {"
+test = "clients/android/app/src/test/java/tv/plurx/app/diagnostics/DiagnosticRequestTest.kt"
+test_anchor = "@Test fun refusedMovieStartNamesItsRouteAndTypedCode()"
+
+# Seeking back after the end moved the player inside the session the client
+# had just told the server to release; every object answered 410.
+[[fixes]]
+id = "android.seek-after-title-end"
+commits = ["258866ac118d6ba464f574f15e7e0cccb2e318f5"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt"
+source_anchor = "if (seeksInsideSession(sessionIsVod, sessionEndedByClient())) {"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackPolicyTest.kt"
+test_anchor = "fun aSeekAfterTheTitleEndedOpensASessionInsteadOfSeekingTheReleasedOne()"
+
+# Skip Intro was drawn under the Android transport, a guessed 112dp from the
+# bottom (on the seek bar and playback buttons of a phone with two button
+# rows), and vanished with the controls. It now has its own row above the
+# timeline and stays in that place for a while after the controls hide.
+[[fixes]]
+id = "android.skip-chip-clear-of-transport"
+commits = ["81ef1298d7b8e4b46428ae45628dd4494eb4cbfc", "2c418f3db22daa67e5f1805a871b36d34ae24b5c"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlayerScreen.kt"
+source_anchor = "internal fun BoxScope.MarkerChipPlacement(slot: ComposeRect, content: @Composable () -> Unit) {"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/MarkerChipPlacementTest.kt"
+test_anchor = "fun aPhoneWithTwoButtonRows() = check()"
+
+# Apple claimed FLAC decode so the server's lossless rank can keep a TrueHD or
+# DTS-HD MA bed sample-exact, and only the tvOS build, which has the device
+# receipt, declares the layouts it was tested at (effort E-292F8E56AD).
+[[fixes]]
+id = "apple.flac-lossless-receipt-declaration"
+commits = ["fd7cbe0b685c8cb41f9422089d006fe17efe6d98", "1d8567e4dd3cf96799cf4c128b10ff57eed0062e"]
+source = "clients/apple/Sources/Caps.swift"
+source_anchor = "sink(\"flac\", decoded, decodeLimit: 8, tested: tvOS ? [\"5.1(side)\", \"7.1\"] : nil)"
+test = "clients/apple/Tests/AppleClientTests.swift"
+test_anchor = "testAudioSinkClaimIsSpelledAsTheVersionedEvidenceClaim"
+
+# The tvOS build declares a 7.1.4 integer-PCM sink with object_render_layouts
+# so the server's live object render of TrueHD Atmos reaches a 12+ channel
+# route (Bedroom Apple TV receipt, effort E-292F8E56AD), and names it
+# "7.1.4 PCM (object render)", never Dolby Atmos.
+[[fixes]]
+id = "apple.object-render-declaration"
+commits = ["94b10613e42003529b29196b78ce8cef2f10ace0"]
+source = "clients/apple/Sources/Caps.swift"
+source_anchor = "decodeMaxChannels: 16, objectRenderLayouts: [\"7.1.4\"]"
+test = "clients/apple/Tests/AppleClientTests.swift"
+test_anchor = "testAudioSinkClaimFollowsTheRouteAndNeverClaimsPassthrough"
+
+# App Store Connect refused every tvOS upload: the Top Shelf extension did not
+# list arm64 in UIRequiredDeviceCapabilities.
+[[fixes]]
+id = "apple.top-shelf-declares-arm64"
+commits = ["e7da1a1b47b27938dab566a19e50f87a2e8979f5"]
+source = "clients/apple/project.yml"
+source_anchor = "UIRequiredDeviceCapabilities:"
+test = "tests/validation/test_mobile_versions.py"
+test_anchor = "def test_each_shipped_app_extension_declares_arm64(self):"
+
+# AI captions chosen while a title was still opening were refused and never retried, so the title played without captions.
+[[fixes]]
+id = "apple.early-ai-caption-choice"
+commits = ["9b4b8618f704a659cf315e0db185a85361957113"]
+source = "clients/apple/Sources/PlayerController.swift"
+source_anchor = "guard let opening = firstOpen else {"
+test = "clients/apple/Tests/ProgressiveCaptionTests.swift"
+test_anchor = "func testAIChoiceBeforeFirstAttachStartsOnceStreamAttaches("
+
+# Attaching a replacement cancelled the item-event task its recovery ran in, so
+# a server restart reopened a film at 0:00 and then stopped it.
+[[fixes]]
+id = "apple.item-recovery-outlives-its-observer"
+commits = ["fb166e727fb01b0928b0fa57b3675577b07edd31"]
+source = "clients/apple/Sources/PlayerController.swift"
+source_anchor = "private func runItemRecovery(_ recover: @escaping @MainActor () async -> Void) async {"
+test = "clients/apple/Tests/PlayerOperationOwnershipTests.swift"
+test_anchor = "func testServerRestartReopensAtTheFilmPositionAfterEveryNodeRefusesTheSession() async throws {"
+
+[[fixes]]
+id = "apple.item-recovery-outlives-its-observer.failed-clock"
+supplements = "apple.item-recovery-outlives-its-observer"
+commits = []
+source = "clients/apple/Sources/PlayerController.swift"
+source_anchor = "if self.seekState.pendingMs == nil && !self.isChangingStream && item.status != .failed {"
+test = "clients/apple/Tests/PlayerOperationOwnershipTests.swift"
+test_anchor = "func testAFailedItemsClockIsNotAFilmPosition() async throws {"
+
+[[fixes]]
+id = "apple.item-recovery-outlives-its-observer.gone-poll"
+supplements = "apple.item-recovery-outlives-its-observer"
+commits = []
+source = "clients/apple/Sources/PlayerController.swift"
+source_anchor = "if sessionIsGone { return }"
+test = "clients/apple/Tests/PlayerOperationOwnershipTests.swift"
+test_anchor = "func testStatusPollEndsWhenTheServerSaysTheSessionIsGone() async throws {"
+
+# The playback badge and Playback info drew an ordinary transcode as a warning; both now draw it as information.
+[[fixes]]
+id = "apple.transcode-delivery-information"
+commits = ["743e996cbbb87b14185de78c8062aa011bdb1e26"]
+source = "clients/apple/Sources/Marquee.swift"
+source_anchor = "case .directStream, .transcode, .pending: return .info"
+test = "clients/apple/Tests/MarqueeTests.swift"
+test_anchor = "func testPlaybackMethodBadgeReadsTheControllerLabel()"
+
+# The binge screens left out what the mockups say: what a plan waits for and
+# who is watching along on its Home card, and whether an almost-ready episode
+# plays by itself.
+[[fixes]]
+id = "apple.binge-mockup-copy"
+commits = ["2b709a74429d69a19dc204caf479f4747f39c50f"]
+source = "clients/apple/Sources/Binge.swift"
+source_anchor = "func bingeRailLine("
+test = "clients/apple/Tests/BingeTests.swift"
+test_anchor = "func testARailCardSaysWhatThePlanWaitsForAndWhoIsWatchingAlong() throws {"
+
+[[fixes]]
+id = "android.binge-mockup-copy"
+supplements = "apple.binge-mockup-copy"
+commits = []
+source = "clients/android/app/src/main/java/tv/plurx/app/data/Binge.kt"
+source_anchor = "fun bingeRailLine("
+test = "clients/android/app/src/test/java/tv/plurx/app/data/BingeTest.kt"
+test_anchor = "fun aRailCardSaysWhatThePlanWaitsForAndWhoIsWatchingAlong()"
+
+# The Up next card looked only in the library, which learns of an episode when its file is scanned.
+[[fixes]]
+id = "clients.binge-up-next-names-a-downloading-episode"
+commits = ["88cbf7c646f22506288431278cf0fda71a247c66"]
+source = "crates/plurxd/src/web/player/up-next.js"
+source_anchor = "function upNextPlace(status,after,library,shown=null){"
+test = "tests/web/up-next.test.js"
+test_anchor = "at the library's last episode the card names the one still downloading, and plays it when it lands"
+
+# Between an episode's import and its scan the card jumped to the one after it.
+[[fixes]]
+id = "clients.binge-up-next-waits-for-the-scan"
+commits = ["2fb4b87d2aafb51a292772954c0a5ef3df6243de"]
+source = "crates/plurxd/src/web/player/up-next.js"
+source_anchor = "const UP_NEXT_LANDING_POLLS=4;"
+test = "tests/web/up-next.test.js"
+test_anchor = "an episode on disk that is not scanned yet stays on the card until it is"
+
+# A theme change left tab bars, pickers, progress bars and icons already on
+# screen in the old theme's colours: nothing told them to draw again.
+[[fixes]]
+id = "apple.theme-change-repaints-what-is-drawn"
+commits = ["cb215cc1eed214d272e17b6de25276e14b4272cb"]
+source = "clients/apple/Sources/Theme.swift"
+source_anchor = "static let affectsColorAppearance = true"
+test = "clients/apple/Tests/MarqueeTests.swift"
+test_anchor = "func testAShapeAlreadyDrawnIsDrawnAgainForANewTheme() throws {"
+
+# The sharing scanner's sheet could open empty the first time, and the camera
+# was started once with a refusal ignored.
+[[fixes]]
+id = "ios.qr-scanner-first-open"
+commits = ["a25670950cc21100a0079eb60413832ef874f228", "cfe7b2f61429c92721c8e709322c0346a5ca2b35", "154ec907cc05c7be6d45c1a94bb26ca4c4fede65"]
+source = "clients/apple/Sources/AuthViews.swift"
+source_anchor = "let started = await QRCodeScannerStart.run {"
+test = "clients/apple/Tests/SharedSharingManagementTests.swift"
+test_anchor = "func testTheScannerRetriesACameraThatRefusesToStartAtFirst()"
+
+# Android refused a clean saved image of a dense (four-node) invitation when data
+# modules looked like a finder pattern, and the web page drew such a code with
+# uneven modules on a 1x monitor.
+[[fixes]]
+id = "android.sharing-invitation-qr-upload"
+commits = ["342f591f97015c5789eaf597986fb2554616f54f"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/SharedSharingInvitationQR.kt"
+source_anchor = "source to mapOf(DecodeHintType.PURE_BARCODE to true)"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/SharingInvitationQRTest.kt"
+test_anchor = "fun savedFourNodeInvitationsDecodeWhenDataLooksLikeAFinderPattern()"
+
+[[fixes]]
+id = "web.sharing-invitation-qr-whole-pixels"
+commits = ["07a87d61050d8b6d3fa0a4a3f074ab537fd52796"]
+source = "crates/plurxd/src/web/pages/sharing-qr.js"
+source_anchor = 'canvas.style.width=(qr.size+8)*shown+"px";'
+test = "tests/web/sharing-management.test.js"
+test_anchor = 'test("a large invitation shows its dense QR code at four whole pixels a module"'
+
+# An unsettled change reads as one in progress: it blocked the catalogue
+# refresh and the boundary resume, and it would mute the frame-drop finding.
+[[fixes]]
+id = "web.interrupted-quality-change-settles"
+commits = ["c7b67f16d16bbfad76d87ad12abbcb390bac4819"]
+source = "crates/plurxd/src/web/player/directed-change.js"
+source_anchor = "settleDirectedChange(p,change,\"superseded\"); return false;"
+test = "tests/playback/quality-cancellation.test.js"
+test_anchor = "a manual change interrupted by a pause or seek is over once its successor fails"
+
+# The playback badge and Playback info drew an ordinary transcode as a warning, and themes without an information colour used an accent that can be red.
+[[fixes]]
+id = "web.transcode-delivery-information"
+commits = ["1109ea7d3d2a9ab52ab39a0ff33ec3ea1eccb269"]
+source = "crates/plurxd/src/web/player/stats.js"
+source_anchor = '{word:"Transcode",glyph:"info",role:"info"}'
+test = "tests/web/playback-info-panel.test.js"
+test_anchor = 'test("direct play and copies draw one column; the badge'
+
 # A film's raw preview sheets stayed on disk, and in memory, after it ended.
 [[fixes]]
 id = "linux-player.scrub-sheets-removed-at-close"
@@ -1582,7 +1873,7 @@ test_anchor = "fun theChipsScrollSidewaysOnEveryFormFactor()"
 id = "android.tab-press-follows-back-stack"
 commits = ["63cdac4673a83703d3d9c29d9a82136fe6b1ac8e"]
 source = "clients/android/app/src/main/java/tv/plurx/app/ui/PrimaryNavigation.kt"
-source_anchor = "internal fun NavController.navigatePrimary(target: String, primaries: Collection<String>)"
+source_anchor = "internal fun NavController.navigatePrimary(target: String, primaries: Collection<String>, within: String? = null) {"
 test = "clients/android/app/src/test/java/tv/plurx/app/ui/PrimaryNavigationTest.kt"
 test_anchor = "fun homeLeavesSettingsThatWasOpenedOverHome()"
 
@@ -1590,7 +1881,7 @@ test_anchor = "fun homeLeavesSettingsThatWasOpenedOverHome()"
 id = "android.tab-press-keeps-shown-screen"
 commits = ["04b209fe28e2cbd063e331a67dc820f4b835fc39"]
 source = "clients/android/app/src/main/java/tv/plurx/app/ui/PrimaryNavigation.kt"
-source_anchor = "pages().lastOrNull { primaryOf(it.destination.route, primaries) == target }"
+source_anchor = "val at = open.indexOfLast { primaryOf(it.destination.route, primaries) == target }"
 test = "clients/android/app/src/test/java/tv/plurx/app/ui/PrimaryNavigationTest.kt"
 test_anchor = "fun pressingLiveTvOpenedFromHomeKeepsThatScreen()"
 
@@ -4285,7 +4576,7 @@ test_anchor = "a teardown outlives the source that handed it over"
 id = "android.prepared-replacement-identity"
 commits = ["fa01cf77"]
 source = "clients/android/app/src/main/java/tv/plurx/app/player/PreparedReplacement.kt"
-source_anchor = "if (inbound.actionId == actionId) return PreparationOffer.Same"
+source_anchor = "if (inbound.actionId == actionId) {"
 test = "clients/android/app/src/test/java/tv/plurx/app/player/PreparedReplacementTest.kt"
 test_anchor = "a replayed action id after the ladder settled is still the same preparation"
 
@@ -4301,7 +4592,7 @@ test_anchor = "a teardown across an in-flight exchange sends the snapshot it was
 id = "android.prepared-successor-failure-is-retryable"
 commits = ["96a1be44"]
 source = "clients/android/app/src/main/java/tv/plurx/app/player/PreparedReplacement.kt"
-source_anchor = "fun offer(inbound: ControlAction): PreparationOffer {"
+source_anchor = "fun offer(inbound: ControlAction, sentAtMs: Long? = null): PreparationOffer {"
 test = "clients/android/app/src/test/java/tv/plurx/app/player/PreparedReplacementTest.kt"
 test_anchor = "a successor that was never playable does not suppress a later explicit change"
 
@@ -10117,7 +10408,7 @@ test_anchor = "func testLiveFullscreenRevealMoreReportAndBackRetainSession()"
 id = "apple.tv-guide-readable-station-column"
 commits = ["67c0a4d9cb6eb1ab3ef59801ce7dcac0720c60e3"]
 source = "clients/apple/Sources/LiveTvView.swift"
-source_anchor = "#if !os(tvOS)\n                                    LiveTvFormatBadges(channel: row.channel).fixedSize()"
+source_anchor = "#if !os(tvOS)\n                if !encoreTouch { LiveTvFormatBadges(channel: row.channel).fixedSize() }"
 test = "clients/apple/UITests/TVPhysicalNavigationAcceptanceTests.swift"
 test_anchor = "func testPhysicalFullGuideRemainsVisibleAndResponsive()"
 

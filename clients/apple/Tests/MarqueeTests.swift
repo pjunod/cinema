@@ -19,7 +19,7 @@ final class MarqueeTests: XCTestCase {
         XCTAssertEqual(ViewerLayout.marquee.label, "Marquee")
         XCTAssertEqual(ViewerTheme.marquee.label, "Marquee")
         // Existing entries keep their ids, labels and order ahead of Marquee.
-        XCTAssertEqual(ViewerLayout.allCases.map(\.rawValue), ["standard", "meridian", "marquee"])
+        XCTAssertEqual(ViewerLayout.allCases.map(\.rawValue), ["standard", "meridian", "marquee", "encore"])
         XCTAssertEqual(ViewerTheme.allCases.prefix(4).map(\.rawValue), ["classic", "terminal", "noirr", "meridian"])
     }
 
