@@ -26,7 +26,8 @@ jobs:
   resolve:
     if: github.server_url != 'https://github.com'
     name: resolve immutable release source
-    runs-on: [self-hosted, Linux, X64, lab, general]
+    # Buildx needs the host's Docker daemon (see media-runtime.yml, index).
+    runs-on: [self-hosted, Linux, X64, lab, general, high-cpu]
     timeout-minutes: 5
     outputs:
       commit_sha: ${{ steps.release.outputs.commit_sha }}
