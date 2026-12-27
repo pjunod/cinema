@@ -26,11 +26,15 @@ class TVNavigationTestCase: XCTestCase {
         return app
     }
 
-    func openSignIn(origin: String, layout: ViewerLayoutChoice = .standard, posterSize: String? = nil, defaults: [String: String] = [:]) -> XCUIApplication {
+    /// Live TV remembers the view last opened, so one journey's Guide would be
+    /// the next one's arrival. `liveTvView` fixes it; nil opens the saved one.
+    func openSignIn(origin: String, layout: ViewerLayoutChoice = .standard, posterSize: String? = nil,
+                    liveTvView: String? = "list", defaults: [String: String] = [:]) -> XCUIApplication {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launchArguments += ["-plurx.layout", layout.rawValue]
         if let posterSize { app.launchArguments += ["-plurx.posterSize", posterSize] }
+        if let liveTvView { app.launchArguments += ["-plurx.liveTvView", liveTvView] }
         for (key, value) in defaults { app.launchArguments += ["-" + key, value] }
         app.launch()
         let manual = app.buttons["Add server manually"]

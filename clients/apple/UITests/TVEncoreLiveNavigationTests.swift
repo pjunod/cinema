@@ -6,9 +6,8 @@ import XCTest
 final class TVEncoreLiveNavigationTests: TVNavigationTestCase {
     /// `view` fixes the view Live TV opens on; without it the saved one opens.
     private func openLiveTv(_ server: TVNavigationServer, view: String? = "list") throws -> XCUIApplication {
-        var defaults = ["plurx.theme": "marquee"]
-        defaults["plurx.liveTvView"] = view
-        let app = openSignIn(origin: try server.start(), layout: .encore, defaults: defaults)
+        let app = openSignIn(origin: try server.start(), layout: .encore, liveTvView: view,
+                             defaults: ["plurx.theme": "marquee"])
         signInToFixture(in: app)
         enterLiveTv(app)
         return app
