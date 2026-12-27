@@ -106,6 +106,27 @@ fn seed(conn: &Connection, jobs: i64, finished: i64, receipts: i64, attempts: i6
              {NOW}+(i%5-3)*1000 FROM n;"
     ))
     .expect("seed the queue");
+    // The last twenty jobs have no waiter above. Here each waits only for a
+    // prediction that expires in one of the first passes, so a pass that
+    // retires the prediction must also find the job it orphans. Import records
+    // keep some of the other jobs nobody waits for.
+    conn.execute_batch(&format!(
+        "WITH RECURSIVE n(i) AS (VALUES({jobs}-19) UNION ALL SELECT i+1 FROM n WHERE i<{jobs})
+         INSERT INTO background_job_waiters(request_scope,request_id,request_digest,job_id,consumer_kind,
+             consumer_ref,priority,state,receipt_expires_ms,retain_identity,created_at_ms,updated_at_ms)
+         SELECT 'subtitle',printf('guess%06d',i),'digest',printf('job%06d',i),'library',i,1,'pending',
+             {NOW}+9*{DAY},0,1,{NOW} FROM n;
+         WITH RECURSIVE n(i) AS (VALUES({jobs}-19) UNION ALL SELECT i+1 FROM n WHERE i<{jobs})
+         INSERT INTO background_predictions(request_id,file_id,request_json,expires_ms,state,created_at_ms,updated_at_ms)
+         SELECT printf('guess%06d',i),i,'{{}}',{NOW}+(i%5)*700,'pending',1,{NOW} FROM n;
+         INSERT INTO background_predictions(request_id,file_id,request_json,expires_ms,state,created_at_ms,updated_at_ms)
+         VALUES ('forgotten',1,'{{}}',1,'retired',1,{NOW}-8*{DAY});
+         WITH RECURSIVE n(i) AS (VALUES({jobs}*2/3+1) UNION ALL SELECT i+1 FROM n WHERE i<{jobs}-20)
+         INSERT INTO background_job_legacy(legacy_key,kind,snapshot_json,state)
+         SELECT 'import'||i,'fragment_index_build',json_object('cache_key',i),'awaiting_import'
+         FROM n WHERE i%7=0;"
+    ))
+    .expect("seed predictions and import records");
 }
 
 /// The old pass on one database, the new pass on its twin, until both settle.
@@ -140,6 +161,26 @@ fn same_passes(jobs: i64, finished: i64, receipts: i64, attempts: i64, analyzed:
         changed += i32::from(before != expected);
     }
     assert!(changed > 3, "only {changed} passes had work");
+    let count = |sql: &str| -> i64 {
+        second
+            .query_row(sql, [], |row| row.get(0))
+            .expect("count rows")
+    };
+    assert_eq!(
+        count("SELECT count(*) FROM background_predictions WHERE state='pending' OR request_id='forgotten'"),
+        0
+    );
+    let orphaned = count(
+        "SELECT count(*) FROM background_job_waiters waiter JOIN background_jobs job ON job.id=waiter.job_id
+         WHERE waiter.request_scope='subtitle' AND waiter.state='cancelled' AND job.state='cancelled'",
+    );
+    assert!(orphaned > 0, "no job lost its only waiter to a prediction");
+    let kept = count(
+        "SELECT count(*) FROM background_job_legacy import JOIN background_jobs job
+           ON json_extract(job.payload_json,'$.cache_key')=json_extract(import.snapshot_json,'$.cache_key')
+         WHERE job.kind='fragment_index_build' AND job.state='queued'",
+    );
+    assert!(kept > 0, "no import record kept its job");
 }
 
 #[test]

@@ -7179,7 +7179,13 @@ LIMIT 1
             .await?;
         let (command, request) = match due.into_iter().next() {
             Some(request) => (super::background_queue_upkeep::UPKEEP_SQL, request),
-            None => (MAINTENANCE_SQL, request),
+            None => {
+                // Expected only until this replica has applied the install.
+                tracing::warn!(
+                    "queue maintenance command is not installed as committed; using the slower one"
+                );
+                (MAINTENANCE_SQL, request)
+            }
         };
         self.queue_sql(command.to_owned(), request, true, true)
             .await?;

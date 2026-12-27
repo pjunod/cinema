@@ -8,7 +8,7 @@
 //!
 //! The reader only narrows the search. It can lag, so the write repeats every
 //! condition, the order and the page limit for each row: a stale candidate
-//! changes nothing, and a missed one is found by the next pass. A row that
+//! changes nothing, and a missed one is found by a later pass. A row that
 //! becomes due during the pass itself is missed in the same way, except a job
 //! whose last waiter the pass has just settled. So under receipt pressure a
 //! pass may delete newer receipts than a search inside the write would have
@@ -40,7 +40,7 @@ pub(crate) const SCHEMA: &str = include_str!("background_queue_upkeep.sql");
 /// settle rows a later list names, a page each: two before the expired
 /// waiters, one before the orphan jobs and one before the pressure receipts.
 /// Those lists carry that many spare pages. Retired predictions cancel their
-/// waiters without a limit, so a pass can still come up short; the next one
+/// waiters without a limit, so a pass can still come up short; a later one
 /// takes the rest.
 pub(super) const CANDIDATES_SQL: &str = r#"
 SELECT json_object('now_ms', json_extract($1, '$.now_ms'), 'command_id', json_extract($1, '$.command_id'),
