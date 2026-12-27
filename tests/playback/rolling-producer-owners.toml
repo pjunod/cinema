@@ -5816,7 +5816,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/vod/shared.rs" = 6
 "crates/plurxd-media-core/src/vod/startup_prediction.rs" = 3
 # The existing reporting deadline follows the production meter.
-"crates/plurxd-media-core/src/vod/tests/chunk_01.rs" = 7
+"crates/plurxd-media-core/src/vod/tests/chunk_01.rs" = 6
 # The existing opening-observation deadline follows its bounded parser.
 "crates/plurxd-media-core/src/vod/tests/chunk_02.rs" = 22
 "crates/plurxd-media-core/src/vod/tests/chunk_03.rs" = 45
