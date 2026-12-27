@@ -43,7 +43,7 @@ final class RemoteNavigationCoordinator: ObservableObject {
         didSet { refreshViewerNavigationFocusRequest() }
     }
     @Published private(set) var viewerNavigationFocusRequested = false
-    /// Back on one of Encore's television roots: the tabs take focus.
+    /// Back on a tab's first page where the app draws its own tabs: they take focus.
     @Published private(set) var tabFocusRevision = 0
     func focusTabs() { tabFocusRevision += 1 }
     let activity = RemoteNavigationActivity()

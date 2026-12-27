@@ -67,11 +67,28 @@ extension EncoreSidePanel where Tabs == EmptyView {
     }
 }
 
-/// A row of the side panel: what it chooses, a quieter line, and a tick at the
-/// trailing edge on the current choice.
+/// What the rows under it have in common. It takes no focus.
+struct EncoreSidePanelHeading: View {
+    let text: String
+    var first = false
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 25, weight: .semibold))
+            .foregroundStyle(Palette.muted)
+            .lineLimit(1)
+            .accessibilityAddTraits(.isHeader)
+            .padding(.horizontal, 20)
+            .padding(.top, first ? 0 : 20).padding(.bottom, 4)
+    }
+}
+
+/// A row of the side panel: what it chooses, a quieter line, and at the
+/// trailing edge what it is set to and a tick on the current choice.
 struct EncoreSidePanelRow: View {
     let label: String
     var detail: String?
+    var value: String?
     var selected = false
 
     var body: some View {
@@ -88,6 +105,7 @@ struct EncoreSidePanelRow: View {
                 }
             }
             Spacer(minLength: 0)
+            if let value { Text(value).font(.system(size: 25)).opacity(0.72).lineLimit(1) }
             if selected { Image(systemName: "checkmark").font(.system(size: 28, weight: .bold)).accessibilityHidden(true) }
         }
         .padding(.vertical, 12)

@@ -75,6 +75,8 @@ REQUIRED = [
     "TVEncoreLiveNavigationTests/testFullScreenControlsHideOpenMoreAndReturnToTheChannel",
     "TVEncorePlayerNavigationTests/testMoreOpensOnTheCurrentChoiceAndBackRestoresIt",
     "TVLiveNavigationTests/testMarqueeBackReachesItsTopBarThenHome",
+    "TVEmptyHomeNavigationTests/testMarqueeLaunchOnAnEmptyHomeFocusesTheTopBar",
+    "TVEmptyHomeNavigationTests/testEncoreLaunchOnAnEmptyHomeFocusesTheScreen",
     "TVConnectionNavigationTests/testSavedConnectionRecoveryReportAndRetryKeepCredentials",
     "TVConnectionNavigationTests/testSignInCanChooseAnotherServerAndReconnectWithNativeRemote",
 ]
