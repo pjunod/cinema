@@ -129,6 +129,9 @@ import tv.plurx.app.data.SettingsStore
 import tv.plurx.app.reminders.ReminderAlarms
 import tv.plurx.app.ui.components.safeDisplayInsets
 import tv.plurx.app.ui.FormFactor
+import tv.plurx.app.ui.LiveTvSwitcher
+import tv.plurx.app.ui.LiveTvView
+import tv.plurx.app.ui.LocalLiveTvSwitcher
 import tv.plurx.app.ui.currentFormFactor
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -141,6 +144,9 @@ fun LiveTvScreen(
     dvrController: DvrController? = null,
     /** A channel a reminder notification asked for; tuned once, when it arrives. */
     initialChannelId: String? = null,
+    /** A view the shell's switcher asked for from another page; shown once. */
+    requestedView: LiveTvView? = null,
+    onRequestedViewShown: () -> Unit = {},
     onOpenItem: (Long) -> Unit = {},
     onOpenRecording: (String) -> Unit = {},
     onOpenRecordingActivity: () -> Unit = {},
@@ -241,6 +247,17 @@ fun LiveTvScreen(
         dvr?.state ?: MutableStateFlow(DvrScreenState()).asStateFlow()
     }.collectAsStateWithLifecycle()
     var recordingsOpen by remember { mutableStateOf(false) }
+    LaunchedEffect(requestedView) {
+        val wanted = requestedView ?: return@LaunchedEffect
+        recordingsOpen = wanted == LiveTvView.Recordings
+        val view = when (wanted) {
+            LiveTvView.OnNow -> LiveTvBrowseView.List
+            LiveTvView.Guide -> LiveTvBrowseView.Guide
+            else -> null
+        }
+        if (view != null) { browse = view; settings.saveLiveTvView(view.storage) }
+        onRequestedViewShown()
+    }
     var dvrChip by remember { mutableStateOf(DvrChip.Upcoming) }
     var stopRecordingFor by remember { mutableStateOf<Pair<String, String>?>(null) }
     var deleteFileFor by remember { mutableStateOf<String?>(null) }
@@ -1464,6 +1481,18 @@ private fun LiveTvPhoneToolbar(
     }
 }
 
+/** Live TV's view switcher on a page that holds one of its views; that page's Back control where there is none. */
+@Composable
+internal fun LiveTvViewSwitcher(switcher: LiveTvSwitcher, shown: LiveTvView, focus: FocusRequester = remember { FocusRequester() }) {
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        switcher.views.forEach { view ->
+            LiveTvSegment(view.label, view == shown, if (view == shown) Modifier.focusRequester(focus) else Modifier) {
+                if (view != shown) switcher.onView(view)
+            }
+        }
+    }
+}
+
 @Composable
 private fun LiveTvSegment(
     label: String,
@@ -1724,6 +1753,9 @@ private fun WideLiveTvBrowser(
             onBrowse(LiveTvBrowseView.Guide)
         }
         LiveTvSegment("Recordings", recordingsOpen) { onRecordings(true) }
+        LocalLiveTvSwitcher.current?.takeIf { LiveTvView.Channels in it.views }?.let { switcher ->
+            LiveTvSegment(LiveTvView.Channels.label, false) { switcher.onView(LiveTvView.Channels) }
+        }
         // Tabletop drops the status line so the toolbar keeps to one row.
         if (tabletopPicture == null) Text(
             buildString {

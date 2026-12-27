@@ -142,8 +142,10 @@ fun DownloadsScreen(
         LazyColumn(
             Modifier.fillMaxSize(),
             contentPadding = androidx.compose.foundation.layout.PaddingValues(
-                horizontal = side,
-                vertical = 20.dp,
+                start = side,
+                end = side,
+                top = 20.dp,
+                bottom = 20.dp + LocalShellInsets.current.bottom,
             ),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {

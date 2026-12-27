@@ -388,7 +388,7 @@ internal fun LibraryScreen(
                     Text(if (!load.complete) "Still loading — ${load.loadedCount} of ${load.total} titles checked" else if (filter == WatchFilter.Everything) "This library is empty." else "No titles match this filter.", color = Muted)
                 }
             }
-            rows -> LazyColumn(state = rowsState, contentPadding = PaddingValues(bottom = 32.dp)) {
+            rows -> LazyColumn(state = rowsState, contentPadding = PaddingValues(bottom = 32.dp + LocalShellInsets.current.bottom)) {
                 rowItems(groups, key = { it.key }) { group ->
                     MediaRow(
                         title = "${group.label} · ${group.items.size}${if (load.complete) "" else " loaded"}",
@@ -403,7 +403,7 @@ internal fun LibraryScreen(
             else -> LazyVerticalGrid(
                 state = gridState,
                 columns = GridCells.Adaptive(minSize = posterWidth),
-                contentPadding = PaddingValues(start = side, end = side, top = 8.dp, bottom = 32.dp),
+                contentPadding = PaddingValues(start = side, end = side, top = 8.dp, bottom = 32.dp + LocalShellInsets.current.bottom),
                 horizontalArrangement = Arrangement.spacedBy(16.dp),
                 verticalArrangement = Arrangement.spacedBy(22.dp),
             ) {

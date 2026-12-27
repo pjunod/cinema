@@ -236,7 +236,7 @@ fun SettingsScreen(
         Column(
             Modifier.fillMaxSize()
                 .then(if (tabRoot) Modifier.focusRequester(arrivalFocus).focusGroup() else Modifier)
-                .verticalScroll(rememberScrollState()).padding(horizontal = side, vertical = 16.dp),
+                .verticalScroll(rememberScrollState()).padding(horizontal = side, vertical = 16.dp).padding(bottom = LocalShellInsets.current.bottom),
             verticalArrangement = Arrangement.spacedBy(28.dp),
         ) {
             // Playback → Downloads → Appearance → Account → About on every

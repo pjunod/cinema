@@ -582,7 +582,8 @@ fun DvrRecordingsScreen(
     var stopRecordingFor by remember { mutableStateOf<Pair<String, String>?>(null) }
     var deleteFileFor by remember { mutableStateOf<String?>(null) }
     var now by remember { mutableStateOf(System.currentTimeMillis() / 1_000) }
-    val tabRoot = tv.plurx.app.ui.LocalTabRoot.current
+    val switcher = tv.plurx.app.ui.LocalLiveTvSwitcher.current
+    val tabRoot = tv.plurx.app.ui.LocalTabRoot.current || switcher != null
     val arrivalFocus = remember { FocusRequester() }
     RequestInitialFocus(arrivalFocus)
     DisposableEffect(controller) {
@@ -606,6 +607,7 @@ fun DvrRecordingsScreen(
         }
     }
     Column(Modifier.fillMaxSize().padding(16.dp)) {
+        switcher?.let { LiveTvViewSwitcher(it, tv.plurx.app.ui.LiveTvView.Recordings) }
         Row(verticalAlignment = Alignment.CenterVertically) {
             if (!tabRoot) TvTextButton(onClick = onBack, modifier = Modifier.focusRequester(arrivalFocus)) { Text("Back") }
             Text("Recordings", style = MaterialTheme.typography.headlineMedium, modifier = Modifier.weight(1f))

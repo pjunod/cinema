@@ -56,6 +56,16 @@ private fun NavController.pages(): List<NavBackStackEntry> = currentBackStack.va
     .drop(1)
     .filter { it.destination !is NavGraph }
 
+/**
+ * Shows a view that is a page of its own, such as Live TV's Channels: returns
+ * to it if it is already under the current page, else opens it over that page,
+ * so that Back goes to the view before it.
+ */
+internal fun NavController.openView(route: String) {
+    val shown = pages().lastOrNull { primaryOf(it.destination.route, listOf(route)) != null }
+    if (shown == null) navigate(route) else if (shown !== pages().last()) popBackStack(shown.destination.id, inclusive = false)
+}
+
 /** Whether nothing lies under [entry], so popping it would leave the app. */
 internal fun NavController.isTabRoot(entry: NavBackStackEntry): Boolean = pages().firstOrNull()?.id == entry.id
 

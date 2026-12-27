@@ -113,8 +113,14 @@ fun LibraryChannelsScreen(
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            val switcher = tv.plurx.app.ui.LocalLiveTvSwitcher.current
+            if (switcher != null) {
+                // Its own view is where focus arrives, so the page never opens with none.
+                val focus = remember { androidx.compose.ui.focus.FocusRequester() }
+                tv.plurx.app.ui.components.RequestInitialFocus(focus)
+                tv.plurx.app.livetv.LiveTvViewSwitcher(switcher, tv.plurx.app.ui.LiveTvView.Channels, focus)
             // An empty slot keeps the other control at the trailing edge.
-            if (!tv.plurx.app.ui.LocalTabRoot.current) TextButton(onClick = onBack) { Text("Back") } else Box(Modifier)
+            } else if (!tv.plurx.app.ui.LocalTabRoot.current) TextButton(onClick = onBack) { Text("Back") } else Box(Modifier)
             if (!television) {
                 Button(onClick = { creating = true }) { Text("Make a channel") }
             } else {

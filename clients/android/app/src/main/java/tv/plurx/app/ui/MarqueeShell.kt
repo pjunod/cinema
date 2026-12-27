@@ -43,6 +43,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.foundation.focusGroup
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.focusRestorer
@@ -141,19 +142,20 @@ internal fun MarqueeChrome(
     destinations: List<MeridianDestination>,
     onSelect: (MeridianDestination) -> Unit,
     focus: ShellFocus = remember { ShellFocus() },
+    tabs: MarqueeTabs = marqueeTabs(marqueeDestinations(destinations), formFactor),
+    icon: (String) -> ImageVector = ::meridianIcon,
 ) {
     if (!enabled) return
-    val tabs = marqueeTabs(marqueeDestinations(destinations), formFactor)
     when (formFactor) {
-        FormFactor.Compact -> MarqueePhoneBar(tabs, selected, onSelect)
-        FormFactor.Expanded -> MarqueeRail(tabs, selected, onSelect)
+        FormFactor.Compact -> MarqueePhoneBar(tabs, selected, icon, onSelect)
+        FormFactor.Expanded -> MarqueeRail(tabs, selected, icon, onSelect)
         FormFactor.Television -> MarqueeTvTabs(tabs, selected, focus, onSelect)
     }
 }
 
 /* Phone: a floating pill; the selected tab sits on `raised` in accent-text. */
 @Composable
-private fun MarqueePhoneBar(tabs: MarqueeTabs, selected: String, onSelect: (MeridianDestination) -> Unit) {
+private fun MarqueePhoneBar(tabs: MarqueeTabs, selected: String, icon: (String) -> ImageVector, onSelect: (MeridianDestination) -> Unit) {
     var more by rememberSaveable { mutableStateOf(false) }
     Box(Modifier.fillMaxSize()) {
         Row(
@@ -161,6 +163,8 @@ private fun MarqueePhoneBar(tabs: MarqueeTabs, selected: String, onSelect: (Meri
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
                 .padding(start = 16.dp, end = 16.dp, bottom = 12.dp)
+                // A phone on its side: the tabs stay within a thumb's reach of each other.
+                .widthIn(max = 560.dp)
                 .fillMaxWidth()
                 .shadow(12.dp, CircleShape)
                 .background(SurfaceColor, CircleShape)
@@ -170,7 +174,7 @@ private fun MarqueePhoneBar(tabs: MarqueeTabs, selected: String, onSelect: (Meri
                 .testTag("marquee-tabbar"),
         ) {
             tabs.primary.forEach { destination ->
-                MarqueePhoneTab(destination.label, meridianIcon(destination.id), selected == destination.id) { onSelect(destination) }
+                MarqueePhoneTab(destination.label, icon(destination.id), selected == destination.id) { onSelect(destination) }
             }
             if (tabs.overflow.isNotEmpty()) {
                 val active = tabs.overflow.any { it.id == selected }
@@ -179,12 +183,12 @@ private fun MarqueePhoneBar(tabs: MarqueeTabs, selected: String, onSelect: (Meri
         }
     }
     if (more) {
-        MarqueeOverflowSheet(tabs.overflow, selected, onDismiss = { more = false }) { more = false; onSelect(it) }
+        MarqueeOverflowSheet(tabs.overflow, selected, icon, onDismiss = { more = false }) { more = false; onSelect(it) }
     }
 }
 
 @Composable
-private fun androidx.compose.foundation.layout.RowScope.MarqueePhoneTab(label: String, icon: androidx.compose.ui.graphics.vector.ImageVector, active: Boolean, onClick: () -> Unit) {
+private fun androidx.compose.foundation.layout.RowScope.MarqueePhoneTab(label: String, icon: ImageVector, active: Boolean, onClick: () -> Unit) {
     Column(
         Modifier
             .weight(1f)
@@ -202,7 +206,7 @@ private fun androidx.compose.foundation.layout.RowScope.MarqueePhoneTab(label: S
 
 /** The phone's remaining destinations, as a dismissible dialog with focus moved into it. */
 @Composable
-private fun MarqueeOverflowSheet(destinations: List<MeridianDestination>, selected: String, onDismiss: () -> Unit, onSelect: (MeridianDestination) -> Unit) {
+private fun MarqueeOverflowSheet(destinations: List<MeridianDestination>, selected: String, icon: (String) -> ImageVector, onDismiss: () -> Unit, onSelect: (MeridianDestination) -> Unit) {
     androidx.compose.ui.window.Dialog(onDismissRequest = onDismiss) {
         val first = remember { FocusRequester() }
         tv.plurx.app.ui.components.RequestInitialFocus(first)
@@ -222,7 +226,7 @@ private fun MarqueeOverflowSheet(destinations: List<MeridianDestination>, select
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        Icon(meridianIcon(destination.id), null, tint = if (active) Accent else Muted)
+                        Icon(icon(destination.id), null, tint = if (active) Accent else Muted)
                         Text(destination.label, color = if (active) Accent else OnBg)
                     }
                 }
@@ -233,7 +237,7 @@ private fun MarqueeOverflowSheet(destinations: List<MeridianDestination>, select
 
 /* Tablet: a navigation rail (design reference §3, Tablet). */
 @Composable
-private fun MarqueeRail(tabs: MarqueeTabs, selected: String, onSelect: (MeridianDestination) -> Unit) {
+private fun MarqueeRail(tabs: MarqueeTabs, selected: String, icon: (String) -> ImageVector, onSelect: (MeridianDestination) -> Unit) {
     Column(
         Modifier
             .width(MarqueeRailWidth)
@@ -264,7 +268,7 @@ private fun MarqueeRail(tabs: MarqueeTabs, selected: String, onSelect: (Meridian
                 Box(
                     Modifier.width(56.dp).height(32.dp).background(if (active) SurfaceHi else androidx.compose.ui.graphics.Color.Transparent, CircleShape),
                     contentAlignment = Alignment.Center,
-                ) { Icon(meridianIcon(destination.id), null, tint = if (active) Accent else Muted) }
+                ) { Icon(icon(destination.id), null, tint = if (active) Accent else Muted) }
                 Text(destination.label, color = if (active) Accent else Muted, style = MaterialTheme.typography.labelMedium, maxLines = 2, overflow = TextOverflow.Ellipsis, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
             }
         }

@@ -177,7 +177,7 @@ fun SearchScreen(
             else -> LazyVerticalGrid(
                 state = remoteGrid,
                 columns = GridCells.Adaptive(posterWidth),
-                contentPadding = PaddingValues(start = side, end = side, top = 20.dp, bottom = 32.dp),
+                contentPadding = PaddingValues(start = side, end = side, top = 20.dp, bottom = 32.dp + LocalShellInsets.current.bottom),
                 horizontalArrangement = Arrangement.spacedBy(16.dp),
                 verticalArrangement = Arrangement.spacedBy(22.dp),
             ) {

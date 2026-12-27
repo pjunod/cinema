@@ -140,7 +140,7 @@ fun RowScreen(
             else -> LazyVerticalGrid(
                 state = grid,
                 columns = GridCells.Adaptive(minSize = posterWidth),
-                contentPadding = PaddingValues(start = side, end = side, top = 8.dp, bottom = 32.dp),
+                contentPadding = PaddingValues(start = side, end = side, top = 8.dp, bottom = 32.dp + LocalShellInsets.current.bottom),
                 horizontalArrangement = Arrangement.spacedBy(16.dp),
                 verticalArrangement = Arrangement.spacedBy(22.dp),
             ) {

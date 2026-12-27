@@ -309,7 +309,7 @@ fun HomeScreen(
                 Column(
                     Modifier
                         .verticalScroll(rememberScrollState())
-                        .padding(bottom = 32.dp)
+                        .padding(bottom = 32.dp + LocalShellInsets.current.bottom)
                 ) {
                     if (meridian || formFactor == FormFactor.Compact) {
                         ((state.hubs.continue_watching.takeIf { "continue_watching" in builtIns })?.firstOrNull() ?: (state.hubs.recently_added.takeIf { "recently_added" in builtIns })?.firstOrNull())?.let { featured ->
