@@ -151,6 +151,32 @@ class TabRootBackTest {
         assertEquals("home", route)
     }
 
+    /**
+     * The shell's Back follows the activity's lifecycle and a page's its own.
+     * Leaving the app and returning restarts both, and must not put the
+     * shell's in front of the page's.
+     */
+    private fun theNearestLayerClosesFirstAfterAnotherApp(arrive: () -> Unit) {
+        show(ViewerLayout.Encore)
+        arrive()
+        compose.onNode(hasText("Appearance") and hasClickAction()).performSemanticsAction(SemanticsActions.OnClick)
+        compose.waitForIdle()
+        compose.activityRule.scenario.moveToState(androidx.lifecycle.Lifecycle.State.CREATED)
+        compose.activityRule.scenario.moveToState(androidx.lifecycle.Lifecycle.State.RESUMED)
+        compose.waitForIdle()
+        systemBack()
+        assertEquals("settings", route)
+        compose.onNode(hasText("Playback") and hasClickAction()).assertExists()
+        systemBack()
+        assertEquals("home", route)
+    }
+
+    @Test fun aTabsOpenLayerClosesFirstAfterAnotherApp() = theNearestLayerClosesFirstAfterAnotherApp { open("settings") }
+    @Test fun aPushedPagesOpenLayerClosesFirstAfterAnotherApp() = theNearestLayerClosesFirstAfterAnotherApp {
+        compose.runOnIdle { nav.navigate("settings") }
+        compose.waitForIdle()
+    }
+
     @Test @Config(qualifiers = "sw800dp-w1280dp-h800dp-land-xhdpi")
     fun aCategoryBesideItsListIsNotALayer() {
         show(ViewerLayout.Encore)
