@@ -182,3 +182,4 @@ translatedCaptionFailure = { function = "useTranslatedTextCaption", scopes = ["v
 directAudioDecision = { function = "ownsDecision", scopes = ["open", "viewerAction"] }
 directAudioRefusal = { function = "ownsDecision", scopes = ["viewerAction"] }
 directAudioCreate = { function = "open", scopes = ["viewerAction"] }
+displayHDRDecision = { function = "upgradeToDisplayHDR", scopes = ["open"] }

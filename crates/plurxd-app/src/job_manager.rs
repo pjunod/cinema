@@ -538,6 +538,10 @@ pub struct JobManager {
     /// Content jobs this node cannot currently read. These exclusions remain
     /// node-local so another voter can claim the row immediately.
     fragment_index_refusals: Mutex<HashMap<String, i64>>,
+    /// Where the searches for a build and for a subtitle job to ask for a
+    /// reader with stand on each full disk.
+    fragment_reader_search: crate::background_jobs::ReaderSearch,
+    pub(crate) subtitle_reader_search: crate::background_jobs::ReaderSearch,
     /// Copy-video identities this executor found it cannot emit for another
     /// node's fragment-index request, with when it found that. The claim
     /// leaves other nodes' rows naming one of them alone, so an idle node
@@ -1541,8 +1545,15 @@ impl AnalysisRetryPolicy {
 
 /// A census request has no copy recipe yet. Its versioned identity gives it
 /// a stable generation independent of both provisional and canonical recipes.
-/// Advance this when a new census regime must reopen historical requests.
-const HEVC_CENSUS_ANALYSIS_IDENTITY: &str = "hevc-census/v2";
+/// A finished request blocks another of the same generation for good, so the
+/// identity advances with the census reader: a reader that tries inconclusive
+/// films again has to be able to ask for them. Reader 1 asked as `v2`.
+fn hevc_census_analysis_identity() -> String {
+    format!(
+        "hevc-census/v{}",
+        plurx_core::transcode::hevc_census::READER + 1
+    )
+}
 
 /// Why a cluster-job attestation did not produce a usable source.
 ///
@@ -2544,6 +2555,8 @@ impl JobManager {
             producing_title: std::sync::Mutex::new(None),
             pretranscode_refusals: Mutex::new(HashMap::new()),
             fragment_index_refusals: Mutex::new(HashMap::new()),
+            fragment_reader_search: Default::default(),
+            subtitle_reader_search: Default::default(),
             analysis_executor_refusals: std::sync::Mutex::new(HashMap::new()),
             shared_pass_marks: Mutex::new(HashMap::new()),
             last_pretranscode_cache_sweep_ms: AtomicI64::new(0),
@@ -8957,7 +8970,7 @@ impl JobManager {
                         false,
                         "fragment_index",
                         "background",
-                        HEVC_CENSUS_ANALYSIS_IDENTITY,
+                        &hevc_census_analysis_identity(),
                     )
                     .await
                 {
@@ -10282,7 +10295,7 @@ impl JobManager {
                 });
             }
         }
-        if request.video_identity == HEVC_CENSUS_ANALYSIS_IDENTITY
+        if request.video_identity == hevc_census_analysis_identity()
             && request.target_node_id != node_id
         {
             // The verdict is shared. Discovery on the target can now derive
@@ -10796,6 +10809,7 @@ impl JobManager {
                 &node_id,
                 &excluded,
                 &worker.pipeline(),
+                &self.fragment_reader_search,
             )
             .await
             {

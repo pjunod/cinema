@@ -148,6 +148,7 @@ final class AttemptScopesTests: XCTestCase {
         .directAudioDecision: [.open, .viewerAction],
         .directAudioRefusal: [.viewerAction],
         .directAudioCreate: [.viewerAction],
+        .displayHDRDecision: [.open],
     ]
 
     func testEachMigratedFenceComparesExactlyTheFieldsItsConjunctionDid() {
@@ -198,10 +199,10 @@ final class AttemptScopesTests: XCTestCase {
             if fence == .recoveryEvidencePoll || fence == .recoveryEvidenceAfterStagedPoll
                 || fence == .seekTelemetrySupersession || fence == .seekPreparationDestination
                 || fence == .autoInitialLayout || fence == .firstOpenSettled
-                || fence == .mediaNodeRetryVerified
+                || fence == .mediaNodeRetryVerified || fence == .displayHDRDecision
                 || fence == .preparedPipelineRollback {
                 XCTAssertTrue(controller.attemptStillCurrent(captured, fence: fence),
-                              "status sampling, seek telemetry, the initial decision, node retry and prepared rollback must survive a viewer Pause")
+                              "status sampling, seek telemetry, the initial decision, node retry, the display HDR decision and prepared rollback must survive a viewer Pause")
                 XCTAssertNil(controller.lastAttemptStaleDetail)
             } else {
                 XCTAssertFalse(
@@ -267,6 +268,7 @@ final class AttemptScopesTests: XCTestCase {
             .directAudioDecision: .open,
             .directAudioRefusal: .viewerAction,
             .directAudioCreate: .viewerAction,
+            .displayHDRDecision: .open,
         ]
         for fence in AttemptFence.allCases {
             // The intent fences are intentionally scoped to the seek and

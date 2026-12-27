@@ -154,9 +154,9 @@ the controller.
 releases without cancelling an upload. A controller file lock also refuses
 overlapping publishers using this entry point; other apps and manual channel
 runs must honor the same lock or run separately. A queued run publishes the
-latest `origin/main` containing its triggering commit, and includes subsequent
-mobile changes in its selection. The selected revision is passed to the
-private publisher. Rewritten history and non-ancestor baselines are refused
+latest `origin/main` containing its trigger, for the platforms that
+[changed since their last upload](ci/MOBILE-SIGNING.md#which-platforms-publish).
+The publisher gets that revision. Rewritten history and non-ancestor baselines are refused
 when the run selects; the playbook's pre-upload check of main reads
 `pinned-source.git`, which stays at the selection, so it no longer sees later
 merges (they publish in their own run) or a mid-build force-push, which branch

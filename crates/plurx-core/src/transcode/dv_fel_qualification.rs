@@ -284,7 +284,38 @@ pub fn admits(served_mean: f64, dropped_mean: f64, served_p99: f64, dropped_p99:
         && served_p99 <= dropped_p99 + P99_NOISE_TOLERANCE
 }
 
+/// Why a stored verdict refuses a title's reconstruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FelRefusal {
+    /// The renderer cannot reconstruct the title's Dolby Vision metadata.
+    RendererRefused,
+    /// Too few sample windows had picture to measure.
+    TooLittlePicture,
+    /// Measured: the reconstruction does not beat the plain conversion.
+    AddsLessThanItLoses,
+}
+
+/// A stored verdict's answer, without its measurements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FelOutcome {
+    Admitted,
+    Refused(FelRefusal),
+}
+
 impl FelVerdict {
+    /// What this verdict decides for a play of the title.
+    pub fn outcome(&self) -> FelOutcome {
+        if self.admitted {
+            FelOutcome::Admitted
+        } else if self.refused.is_some() {
+            FelOutcome::Refused(FelRefusal::RendererRefused)
+        } else if self.windows.len() < MIN_WINDOWS {
+            FelOutcome::Refused(FelRefusal::TooLittlePicture)
+        } else {
+            FelOutcome::Refused(FelRefusal::AddsLessThanItLoses)
+        }
+    }
+
     /// Pool every window's active-picture samples into one title verdict.
     pub fn from_windows(
         identity: String,
@@ -901,6 +932,10 @@ mod tests {
             text.contains("refuses this title's Dolby Vision metadata (fresh P7 FEL profile)"),
             "{text}"
         );
+        assert_eq!(
+            refused.verdict.outcome(),
+            FelOutcome::Refused(FelRefusal::RendererRefused)
+        );
         let json = serde_json::to_string(&refused.verdict).expect("serialize");
         let back: FelVerdict = serde_json::from_str(&json).expect("round trip");
         assert_eq!(back.refused.as_deref(), Some("fresh P7 FEL profile"));
@@ -1077,6 +1112,10 @@ mod tests {
             "{}",
             no.refusal()
         );
+        assert_eq!(
+            no.outcome(),
+            FelOutcome::Refused(FelRefusal::AddsLessThanItLoses)
+        );
     }
 
     #[test]
@@ -1131,6 +1170,10 @@ mod tests {
             "{}",
             few.refusal()
         );
+        assert_eq!(
+            few.outcome(),
+            FelOutcome::Refused(FelRefusal::TooLittlePicture)
+        );
         let enough = FelVerdict::from_windows(
             "id".into(),
             1,
@@ -1142,6 +1185,7 @@ mod tests {
         )
         .expect("verdict");
         assert!(enough.admitted);
+        assert_eq!(enough.outcome(), FelOutcome::Admitted);
         // No lit window at all is still a stored answer.
         let none = FelVerdict::unmeasurable("id".into(), 1, 2, 3);
         assert!(!none.admitted && none.windows.is_empty());
