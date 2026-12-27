@@ -120,6 +120,15 @@ struct RestartDrainState {
     expires_at_unix_ms: Option<u64>,
     token: Option<PlannedOutageFenceToken>,
     committed: bool,
+    /// The process is going away. Unlike `committed`, ordinary requests still
+    /// finish during the drain; like it, nothing reopens admissions.
+    stopping: bool,
+}
+
+impl RestartDrainState {
+    fn is_final(&self) -> bool {
+        self.committed || self.stopping
+    }
 }
 
 #[derive(Default)]
@@ -331,7 +340,7 @@ impl ServingAuthority {
     pub async fn try_restart_admission(&self) -> Option<RestartAdmission> {
         let mut state = self.restart_drain.state.lock().await;
         expire_restart_drain(&mut state);
-        if state.committed
+        if state.is_final()
             || state.token.is_some()
             || !self
                 .restart_drain
@@ -351,7 +360,7 @@ impl ServingAuthority {
     pub fn try_restart_admission_now(&self) -> Option<RestartAdmission> {
         let mut state = self.restart_drain.state.try_lock().ok()?;
         expire_restart_drain(&mut state);
-        if state.committed
+        if state.is_final()
             || state.token.is_some()
             || !self
                 .restart_drain
@@ -1090,7 +1099,7 @@ impl ServingFence {
     pub async fn try_restart_admission(&self) -> Option<RestartAdmission> {
         let mut state = self.restart_drain.state.lock().await;
         expire_restart_drain(&mut state);
-        if state.committed
+        if state.is_final()
             || state.expires_at.is_some()
             || !self
                 .restart_drain
@@ -1225,7 +1234,7 @@ impl ServingFence {
             .lock()
             .expect("planned-outage release set")
             .is_empty()
-            || state.committed
+            || state.is_final()
             || state.expires_at.is_some()
         {
             return None;
@@ -1273,21 +1282,27 @@ impl ServingFence {
         self.restart_drain.changed.notify_waiters();
     }
 
-    /// A stopping process admits nothing again, however long its drain takes.
-    /// A preparation that is already open keeps its token; its timer must not
-    /// reopen admissions, or a second voter could be cleared to restart while
-    /// this one is still going down.
-    pub async fn fence_until_exit(&self, expires_at_unix_ms: u64) {
-        let token = match self
-            .begin_restart_preparation_until(expires_at_unix_ms)
-            .await
-        {
-            Some(token) => Some(token),
-            None => self.current_planned_outage().await,
-        };
-        if let Some(token) = token {
-            self.retain_planned_outage_preparation_until_cancelled(token);
+    /// A stopping process admits nothing again, however long its drain takes:
+    /// no timer, cancellation or release reopens it, or a second voter could be
+    /// cleared to restart while this one is still going down.
+    pub async fn fence_until_exit(&self) {
+        let mut state = self.restart_drain.state.lock().await;
+        expire_restart_drain(&mut state);
+        if state.token.is_none() {
+            state.token = Some(PlannedOutageFenceToken {
+                owner: PlannedOutageFenceOwner::Restart,
+                generation: self
+                    .restart_drain
+                    .next_generation
+                    .fetch_add(1, Ordering::AcqRel)
+                    .checked_add(1)
+                    .expect("planned-outage fence generation exhausted"),
+            });
         }
+        state.expires_at = None;
+        state.expires_at_unix_ms = None;
+        state.stopping = true;
+        self.restart_drain.changed.notify_waiters();
     }
 
     /// Own the direct restart-cancellation request independently of the exact
@@ -1371,7 +1386,7 @@ impl ServingFence {
         active_sessions: usize,
     ) -> RestartDrainStatus {
         let mut state = self.restart_drain.state.lock().await;
-        if !state.committed && state.token == Some(token) {
+        if !state.is_final() && state.token == Some(token) {
             state.expires_at = None;
             state.expires_at_unix_ms = None;
             state.token = None;
@@ -1395,7 +1410,7 @@ impl ServingFence {
         let restart = state
             .token
             .filter(|token| token.owner == PlannedOutageFenceOwner::Restart);
-        if restart.is_some() {
+        if restart.is_some() && !state.is_final() {
             state.expires_at = None;
             state.expires_at_unix_ms = None;
             state.token = None;
@@ -1792,7 +1807,7 @@ impl ServingFence {
 }
 
 fn expire_restart_drain(state: &mut RestartDrainState) {
-    if !state.committed
+    if !state.is_final()
         && state.expires_at.is_some_and(|expires_at| {
             expires_at <= tokio::time::Instant::now()
                 || state
@@ -1813,7 +1828,7 @@ fn restart_drain_status(
 ) -> RestartDrainStatus {
     let admissions_in_flight = drain.admissions.load(Ordering::Acquire);
     RestartDrainStatus {
-        new_admissions_blocked: state.committed
+        new_admissions_blocked: state.is_final()
             || state.expires_at.is_some()
             || !drain
                 .unresolved_releases
@@ -2640,21 +2655,28 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_stopping_process_stays_fenced_past_every_timer() {
+    async fn a_stopping_process_stays_fenced_past_every_timer_and_cancellation() {
         for prepared_first in [false, true] {
             let fence = ServingFence::local();
+            let mut prepared = None;
             if prepared_first {
-                fence
+                prepared = fence
                     .begin_restart_preparation_until(unix_ms().saturating_add(60_000))
-                    .await
-                    .expect("restart fence token");
+                    .await;
+                assert!(prepared.is_some(), "restart fence token");
             }
-            fence
-                .fence_until_exit(unix_ms().saturating_add(10_000))
-                .await;
+            fence.fence_until_exit().await;
             tokio::time::advance(Duration::from_secs(3_600)).await;
+            if let Some(token) = prepared {
+                fence.cancel_planned_outage_preparation(token, 0).await;
+            }
+            let cancellation = fence.retain_restart_cancellation();
+            fence
+                .cancel_current_restart_preparation(cancellation, 0)
+                .await;
             assert!(fence.restart_drain_status(0).await.new_admissions_blocked);
             assert!(fence.try_restart_admission().await.is_none());
+            assert!(!fence.accepting_new_media().await);
         }
     }
 

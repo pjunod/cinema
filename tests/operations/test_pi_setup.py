@@ -240,7 +240,7 @@ class PiSetupTests(unittest.TestCase):
             self.assertGreaterEqual(len(stops), 2)
             self.assertLess(stops[-1], restore)
 
-    def docker_upgrade_failure(self, replaced):
+    def docker_upgrade_failure(self, *replaced):
         """Fail a Docker upgrade at `make docker-up`; return the Compose commands of its rollback."""
         with self.native_host() as (root, previous, events, service):
             previous.update(runtime='docker', files={})
@@ -256,8 +256,7 @@ class PiSetupTests(unittest.TestCase):
                             '{{.Id}} {{.State.Running}}': containers[command[-1]] + ' true'}[command[3]] + '\n'
                 if command[:2] == ['make', 'docker-up']:
                     self.assertEqual(override.read_text(), 'new override')
-                    if replaced:
-                        containers['plurxd'] = 'new-server'
+                    containers.update({name: 'new' for name in replaced})
                     raise subprocess.CalledProcessError(2, command)
                 if command[:2] == ['git', 'log']:
                     return '1\n'
@@ -275,13 +274,17 @@ class PiSetupTests(unittest.TestCase):
                     setup.install(self.args(command='upgrade', media=[], data_dir=root), previous)
             self.assertEqual(override.read_text(), 'old override')
             self.assertFalse(setup.JOURNAL.exists())
-            return [event[1][2] for event in events if event[0] == 'run' and event[1][:2] == ['docker', 'compose']]
+            return [event[1][2:] for event in events if event[0] == 'run' and event[1][:2] == ['docker', 'compose']]
 
     def test_refused_docker_upgrade_leaves_the_running_server_alone(self):
-        self.assertEqual(self.docker_upgrade_failure(replaced=False), [])
+        self.assertEqual(self.docker_upgrade_failure(), [])
 
     def test_failed_docker_replacement_is_stopped_and_rolled_back(self):
-        self.assertEqual(self.docker_upgrade_failure(replaced=True), ['stop', 'up'])
+        up = ['up', '-d', '--no-build', '--pull', 'never']
+        self.assertEqual(self.docker_upgrade_failure('plurxd'), [['stop'], up])
+        # The server itself was never touched, so it keeps running.
+        self.assertEqual(self.docker_upgrade_failure('plurx-discovery'),
+                         [['stop', 'plurx-discovery'], [*up, '--no-deps', 'plurx-discovery']])
 
     def test_interrupted_first_install_reconciles_new_owned_files_and_preserves_data(self):
         with self.native_host() as (root, previous, events, service):

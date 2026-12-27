@@ -20,8 +20,11 @@ replace-server: NOT replaced. Cinema on this host is unchanged.
 replace-server:   media1 is not ready.
 ```
 
-A yes reserves the restart for two minutes, so two hosts deploying at the same
-moment cannot both go ahead. The script then waits for the new container. If it
+It asks for up to half a minute before it takes no for an answer, because a busy
+voter is often a moment behind. A yes reserves the restart for two minutes, so
+two hosts deploying at the same moment cannot both go ahead. A server that was
+already prepared with `cluster prepare-restart` gets a fresh two minutes, and
+once it is back and ready it gives the reservation up. The script then waits for the new container. If it
 restarts three times, stops or turns unhealthy, the command fails and prints the
 last log lines. Fix or roll back that host before deploying another.
 
@@ -51,8 +54,10 @@ PLURX_REPLACE_ANYWAY=1 make docker-up
   host go ahead.
 - `deploy/pi-setup` undoing its own failed upgrade, on purpose: the server it
   takes away is the one that just failed, and a refusal would leave the host
-  half restored. A refused or failed upgrade that replaced nothing leaves the
-  running server alone.
+  half restored. An upgrade that failed before it replaced the server leaves
+  that server running.
+- Docker servers installed by `deploy/pi-setup`: that image is built standalone
+  today, so it has no cluster to ask.
 - `scripts/plurx-compose-control`, on purpose: it restarts the same image after
   an operator confirms, and replaces nothing.
 - systemd and other supervisors: follow
@@ -67,8 +72,8 @@ deployed needs an answer about that host, so the check has its own verdict
 health is never a reason, because replacing a broken server is how it is fixed.
 
 **Three states protect the gap, in turn.** While the old process is going away
-it holds the cluster's one planned-outage claim and its fence, and shutdown
-keeps that fence closed until the process exits. After that the other voters
+it holds the cluster's one planned-outage claim and its fence. Shutdown closes
+that fence for good: nothing reopens it before the process exits. After that the other voters
 cannot observe it. When the new process answers, it is not ready until it has
 caught up. Each of the three refuses a second voter.
 

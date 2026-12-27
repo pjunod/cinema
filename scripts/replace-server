@@ -34,9 +34,13 @@ ADMISSION_LABEL = "tv.plurx.replacement-admission"
 OVERRIDE_ENV = "PLURX_REPLACE_ANYWAY"
 # `plurxd cluster admit-replacement`
 ADMITTED = 0
+REFUSED = 1
 NO_SERVER = 4
 ASK_TIMEOUT = 90
 POLL_SECONDS = 2
+# A busy voter is briefly behind, and one that just came back is still settling.
+PATIENCE = 30
+ASK_AGAIN_SECONDS = 5
 # One restart can be a host hiccup. Three is a build that cannot start.
 RESTART_LIMIT = 3
 LOG_LINES = "40"
@@ -57,21 +61,24 @@ def container() -> dict | None:
     listed = docker("compose", "ps", "--all", "--quiet", SERVICE)
     if listed.returncode:
         raise RuntimeError(f"docker compose ps failed: {listed.stderr.strip()}")
-    names = listed.stdout.split()
-    if not names:
-        return None
-    inspected = docker("inspect", names[0])
-    if inspected.returncode:
-        return None  # removed between the two calls
-    value = json.loads(inspected.stdout)[0]
-    state = value["State"]
-    return {
-        "id": value["Id"],
-        "status": state["Status"],
-        "health": (state.get("Health") or {}).get("Status"),
-        "restarts": value.get("RestartCount", 0),
-        "labels": value["Config"].get("Labels") or {},
-    }
+    found = []
+    for name in listed.stdout.split():
+        inspected = docker("inspect", name)
+        if inspected.returncode:
+            continue  # removed between the two calls
+        value = json.loads(inspected.stdout)[0]
+        state = value["State"]
+        found.append({
+            "id": value["Id"],
+            "status": state["Status"],
+            "health": (state.get("Health") or {}).get("Status"),
+            "restarts": value.get("RestartCount", 0),
+            "labels": value["Config"].get("Labels") or {},
+        })
+    # While Compose recreates a container there are two, and an interrupted run
+    # leaves the second behind. The one that runs is the server.
+    order = {"running": 0, "restarting": 1}
+    return min(found, key=lambda one: order.get(one["status"], 2), default=None)
 
 
 def may_replace(current: dict | None) -> tuple[bool, bool]:
@@ -87,12 +94,17 @@ def may_replace(current: dict | None) -> tuple[bool, bool]:
         say("the running build is too old to say whether the cluster can spare this server. "
             "Going ahead; deploy the next host only after this one is ready.")
         return True, False
-    try:
-        answer = docker("exec", current["id"], "plurxd", "cluster", "admit-replacement",
-                        timeout=ASK_TIMEOUT)
-        code, words = answer.returncode, (answer.stdout + answer.stderr).strip()
-    except subprocess.TimeoutExpired:
-        code, words = None, "The running server did not answer."
+    give_up = time.monotonic() + PATIENCE
+    while True:
+        try:
+            answer = docker("exec", current["id"], "plurxd", "cluster", "admit-replacement",
+                            timeout=ASK_TIMEOUT)
+            code, words = answer.returncode, (answer.stdout + answer.stderr).strip()
+        except subprocess.TimeoutExpired:
+            code, words = None, "The running server did not answer."
+        if code != REFUSED or time.monotonic() >= give_up:
+            break
+        time.sleep(ASK_AGAIN_SECONDS)
     if code == ADMITTED:
         say(words)
         return True, True
@@ -106,7 +118,7 @@ def may_replace(current: dict | None) -> tuple[bool, bool]:
     say("NOT replaced. Cinema on this host is unchanged.")
     for line in words.splitlines():
         say(f"  {line}")
-    say("Bring the other servers back first, then run this again.")
+    say("Once every other server is ready, run this again.")
     say(f"To replace it regardless, for example when the cluster has already lost its quorum: {OVERRIDE_ENV}=1")
     return False, False
 
@@ -141,8 +153,12 @@ def replace(arguments: list[str], previous: dict | None) -> int:
                 new = container()
             except (RuntimeError, subprocess.TimeoutExpired):
                 new = None
-            # Until the ID changes this is the old server, still stopping.
-            changed = new is not None and (previous is None or new["id"] != previous["id"])
+            # Until the ID changes this is the old server, still stopping. One
+            # that was down and now runs was started again, its count from zero.
+            up_now = ("running", "restarting")
+            changed = new is not None and (
+                previous is None or new["id"] != previous["id"]
+                or (previous["status"] not in up_now and new["status"] in up_now))
             if finished is None and not changed:
                 time.sleep(POLL_SECONDS)
                 continue
@@ -171,17 +187,26 @@ def release_unused(previous: dict) -> None:
     try:
         now = container()
         if now is not None and now["id"] == previous["id"] and now["status"] == "running":
-            docker("exec", previous["id"], "plurxd", "cluster", "admit-replacement", "--release",
-                   timeout=ASK_TIMEOUT)
+            released = docker("exec", previous["id"], "plurxd", "cluster", "admit-replacement",
+                              "--release", timeout=ASK_TIMEOUT)
+            if released.returncode:
+                say("the restart reservation was not released; this server takes no new playback "
+                    "for up to two minutes.")
     except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
         # The reservation runs out by itself; the deploy's own result stands.
         say(f"could not check whether the restart reservation is still needed: {error}")
 
 
 def main(arguments: list[str]) -> int:
+    previous = None
     try:
         previous = container()
         allowed, reserved = may_replace(previous)
+    except KeyboardInterrupt:
+        # The server may already have said yes to a question nobody waits for.
+        if previous is not None and ADMISSION_LABEL in previous["labels"]:
+            release_unused(previous)
+        return 130
     except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
         say(f"NOT replaced: {error}")
         return 1

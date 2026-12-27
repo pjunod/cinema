@@ -18,8 +18,9 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     acquire_planned_outage_preflight, blocker, cancel_restart_owned, collect_current_aggregate,
-    run_serialized_planned_outage_task, wal_is_healthy, ApiError, ClusterNodeObservation,
-    ClusterOperationsAggregate, ObservationState, PlannedOutageOperation, RolloutFinding,
+    release_current_restart_with_retry, run_serialized_planned_outage_task, wal_is_healthy,
+    ApiError, ClusterNodeObservation, ClusterOperationsAggregate, ObservationState,
+    PlannedOutageOperation, RolloutFinding,
 };
 use crate::state::AppState;
 
@@ -231,17 +232,32 @@ pub(crate) async fn admit(state: &AppState) -> ReplacementAnswer {
 
 async fn admit_voter(state: &AppState) -> ReplacementAnswer {
     let operations = state.cluster.operations();
-    // An operator's `cluster prepare-restart` on this node already holds the
-    // claim. Asking again must not be refused by it.
+    // This node is already prepared: by an operator's `cluster prepare-restart`
+    // or an earlier deploy. How long that lasts is unknown here and may be
+    // seconds, so a deploy that may go ahead takes it over with a whole window
+    // of its own. A refusal leaves it as it was.
+    let started = tokio::time::Instant::now();
     let prepared = operations
         .current_outage()
         .await
         .is_some_and(|token| token.is_restart());
     if prepared {
-        return match collect_current_aggregate(state).await {
+        let answer = match collect_current_aggregate(state).await {
             Ok(evidence) => answer_from(&evidence, &state.node_id),
             Err(error) => ReplacementAnswer::refused(vec![error.refusal_text()]),
         };
+        if !answer.admitted {
+            return answer;
+        }
+        if let Err(error) = cancel_restart_owned(state, &state.node_id).await {
+            return ReplacementAnswer::refused(vec![error.refusal_text()]);
+        }
+        if started.elapsed() > CLAIM_TIMEOUT {
+            // Whoever asked may have given up. Reserve nothing for nobody.
+            return ReplacementAnswer::refused(vec![
+                "The cluster took too long to renew this server's restart reservation.".into(),
+            ]);
+        }
     }
     let claimed = tokio::time::timeout(
         CLAIM_TIMEOUT,
@@ -319,6 +335,38 @@ pub(crate) async fn release(state: &AppState) -> ReplacementAnswer {
     match released {
         Ok(_) => ReplacementAnswer::admitted("The restart reservation is released."),
         Err(error) => ReplacementAnswer::refused(vec![error.refusal_text()]),
+    }
+}
+
+/// A restart claim outlives the process that took it. Once this node is back
+/// and ready, the restart it covered is over, and keeping the claim until it
+/// expires would refuse the next host although every voter is healthy.
+pub(crate) async fn end_finished_restart(
+    state: AppState,
+    stop: tokio_util::sync::CancellationToken,
+) {
+    let operations = state.cluster.operations();
+    if !operations.clustered() {
+        return;
+    }
+    while !state.cluster.ready() {
+        tokio::select! {
+            () = stop.cancelled() => return,
+            () = tokio::time::sleep(Duration::from_secs(1)) => {}
+        }
+    }
+    let _operation = operations.claim_outage_cleanup().await;
+    if operations.current_outage().await.is_some() {
+        // This process has already prepared a restart of its own.
+        return;
+    }
+    if let Err(error) =
+        release_current_restart_with_retry(&operations, &state.node_id, &state.shutdown).await
+    {
+        tracing::warn!(
+            ?error,
+            "the restart reservation this server came back from stays until it expires"
+        );
     }
 }
 

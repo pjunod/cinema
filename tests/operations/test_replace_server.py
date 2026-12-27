@@ -5,8 +5,11 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -24,7 +27,7 @@ with open(path + ".calls", "a") as calls:
     calls.write(" ".join(arguments) + "\\n")
 current = world.get("current")
 if arguments[:2] == ["compose", "ps"]:
-    print(current or "")
+    print("\\n".join(world.get("listed", [current or ""])))
 elif arguments[0] == "inspect":
     value = world[arguments[1]]
     print(json.dumps([{"Id": arguments[1], "RestartCount": value.get("restarts", 0),
@@ -33,13 +36,20 @@ elif arguments[0] == "inspect":
 elif arguments[0] == "exec":
     if "--release" in arguments:
         sys.exit(0)
+    if world.get("ask_hangs"):
+        time.sleep(60)
     world[current].update(world.get("after_ask", {}))
+    answers = world.get("answers", [world.get("answer", 0)])
+    world["answers"] = answers[1:] or answers
     json.dump(world, open(path, "w"))
     print(world.get("words", ""), file=sys.stderr)
-    sys.exit(world.get("answer", 0))
+    sys.exit(answers[0])
 elif arguments[:2] == ["compose", "up"]:
     if world.get("up_exit"):
         sys.exit(world["up_exit"])
+    if "after_up" in world:
+        world[current].update(world["after_up"])
+        json.dump(world, open(path, "w"))
     if "new" in world:
         world["current"] = "new"
         json.dump(world, open(path, "w"))
@@ -53,17 +63,30 @@ else:
 
 
 class ReplaceServerCase(unittest.TestCase):
-    def run_script(self, world, **environment):
+    def run_script(self, world, patience=0, interrupt=False, **environment):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "docker").write_text(DOCKER)
             (root / "docker").chmod(0o755)
             (root / "world").write_text(json.dumps(world))
-            result = subprocess.run(
-                [str(SCRIPT), "--no-build", "--pull", "never"],
+            source = SCRIPT.read_text()
+            for line, value in (("PATIENCE = 30", patience), ("ASK_AGAIN_SECONDS = 5", 0.1)):
+                self.assertEqual(source.count(line + "\n"), 1)
+                source = source.replace(line + "\n", f"{line.split()[0]} = {value}\n")
+            (root / "replace-server").write_text(source)
+            started = subprocess.Popen(
+                [sys.executable, str(root / "replace-server"), "--no-build", "--pull", "never"],
                 env={**os.environ, "PATH": f"{root}:{os.environ['PATH']}",
                      "FAKE_DOCKER": str(root / "world"), "PLURX_REPLACE_ANYWAY": "", **environment},
-                text=True, capture_output=True, check=False, timeout=45)
+                text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            if interrupt:
+                asked = root / "world.calls"
+                while not (asked.exists() and "admit-replacement" in asked.read_text()):
+                    self.assertIsNone(started.poll())
+                    time.sleep(0.05)
+                started.send_signal(signal.SIGINT)
+            out, err = started.communicate(timeout=45)
+            result = subprocess.CompletedProcess([], started.returncode, out, err)
             calls = (root / "world.calls").read_text().splitlines()
         up = [call for call in calls if call.startswith("compose up")]
         asked = [call for call in calls if call.endswith("admit-replacement")]
@@ -88,6 +111,32 @@ class ReplaceServerCase(unittest.TestCase):
                 self.assertEqual(up, [])
                 self.assertIn("media1 is not ready.", result.stderr)
                 self.assertIn("PLURX_REPLACE_ANYWAY=1", result.stderr)
+
+    def test_a_passing_refusal_is_asked_again(self):
+        result, up, asked, _ = self.run_script(
+            {"current": "old", "old": {"labels": CLUSTER}, "new": {}, "answers": [1, 1, 0]}, patience=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((len(up), len(asked)), (1, 3))
+        self.assertNotIn("NOT replaced", result.stderr)
+
+    def test_an_interrupted_question_reserves_nothing(self):
+        result, up, _, released = self.run_script(
+            {"current": "old", "old": {"labels": CLUSTER}, "ask_hangs": True}, interrupt=True)
+        self.assertEqual((result.returncode, up, len(released)), (130, [], 1), result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_a_leftover_container_does_not_hide_the_running_server(self):
+        result, up, asked, _ = self.run_script(
+            {"current": "old", "listed": ["leftover", "old"], "answer": 1,
+             "leftover": {"status": "created", "labels": CLUSTER}, "old": {"labels": CLUSTER}})
+        self.assertEqual((result.returncode, up, len(asked)), (1, [], 1))
+
+    def test_a_crash_loop_shows_although_docker_restarted_its_count(self):
+        result, _, _, _ = self.run_script(
+            {"current": "old", "old": {"status": "exited", "restarts": 40, "labels": CLUSTER},
+             "after_up": {"status": "restarting", "health": "starting", "restarts": 3}, "up_waits": True})
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("restarted 3 times", result.stderr)
 
     def test_a_server_that_is_already_down_is_replaced_without_asking(self):
         for old in (None, {"status": "exited"}, {"status": "restarting", "restarts": 40}):

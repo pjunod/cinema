@@ -2311,6 +2311,10 @@ pub async fn boot_observing(
     // Independent of every captured manager/sink/transport graph.
     let capture_owners = Arc::clone(&state.live_tv.capture_owners);
     spawn_background_loops(&state, background_loops.token());
+    tokio::spawn(http::cluster_operations::replacement::end_finished_restart(
+        state.clone(),
+        background_loops.token(),
+    ));
     #[cfg(unix)]
     http::cluster_operations::replacement::socket::start(
         state.clone(),
@@ -2451,11 +2455,7 @@ pub async fn boot_observing(
         // Stop new media starts before waiting for tuner/FFmpeg ownership to
         // settle. The HTTP server remains alive during this short phase so
         // existing close/resource requests can finish normally.
-        let expires = crate::media_sessions::unix_ms()
-            .saturating_add(10_000)
-            .try_into()
-            .unwrap_or(u64::MAX);
-        operations_shutdown.fence_until_exit(expires).await;
+        operations_shutdown.fence_until_exit().await;
         crate::telemetry::drain_for_shutdown(&telemetry_store).await;
         if let Err(error) = live_tv_shutdown.shutdown().await {
             #[cfg(any(target_os = "linux", target_os = "macos"))]

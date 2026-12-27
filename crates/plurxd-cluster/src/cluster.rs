@@ -601,11 +601,8 @@ mod operations {
                 .begin_restart_preparation_until(expires_at_unix_ms)
                 .await
         }
-        pub async fn fence_until_exit(&self, expires_at_unix_ms: u64) {
-            self.cluster
-                .fence
-                .fence_until_exit(expires_at_unix_ms)
-                .await;
+        pub async fn fence_until_exit(&self) {
+            self.cluster.fence.fence_until_exit().await;
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         pub fn native_desktop_outage(&self) -> Option<super::NativeDesktopOutage> {

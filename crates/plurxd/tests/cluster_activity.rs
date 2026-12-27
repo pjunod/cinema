@@ -5295,27 +5295,62 @@ async fn only_one_voter_at_a_time_may_be_replaced() {
     }
 
     // It is fixed, and the rollout goes on.
-    let name = ["node-a", "node-b"][first];
-    let port = cluster.bases[first]
+    restart_voter(&client, root.path(), &mut cluster, first, "fixed").await;
+    wait_admitted(root.path(), &mut cluster, second).await;
+    // Asked again, the server renews its own reservation instead of refusing.
+    let renewed = ask_replacement(root.path(), second, &[]).await;
+    assert_eq!(renewed.0, Some(0), "{renewed:?}");
+    let reserved = Instant::now();
+    let refused = ask_replacement(root.path(), 2, &[]).await;
+    assert_eq!(
+        refused.0,
+        Some(1),
+        "beside a renewed reservation: {refused:?}"
+    );
+
+    // An ordinary deploy: nobody releases the reservation by hand, and the
+    // next host need not wait for it to run out.
+    cluster.daemon(second).terminate();
+    wait_exited(cluster.daemon(second), "the replaced voter").await;
+    restart_voter(&client, root.path(), &mut cluster, second, "replaced").await;
+    wait_admitted(root.path(), &mut cluster, 2).await;
+    assert!(
+        reserved.elapsed() < Duration::from_secs(115),
+        "too slow to tell a released reservation from an expired one"
+    );
+}
+
+async fn restart_voter(
+    client: &reqwest::Client,
+    root: &Path,
+    cluster: &mut ThreeVoters,
+    index: usize,
+    log: &str,
+) {
+    let name = ["node-a", "node-b", "node-c"][index];
+    let port = cluster.bases[index]
         .rsplit(':')
         .next()
         .and_then(|port| port.parse::<u16>().ok())
         .expect("voter port");
-    *cluster.daemon(first) = Daemon::spawn(
-        &root.path().join(format!("{name}.toml")),
-        root.path().join(format!("{name}-fixed.log")),
+    *cluster.daemon(index) = Daemon::spawn(
+        &root.join(format!("{name}.toml")),
+        root.join(format!("{name}-{log}.log")),
         &format!("plurx-{name}"),
     );
-    wait_ready(&client, cluster.daemon(first), port).await;
+    wait_ready(client, cluster.daemon(index), port).await;
+}
+
+async fn wait_admitted(root: &Path, cluster: &mut ThreeVoters, index: usize) {
     let by = Instant::now() + Duration::from_secs(60);
     loop {
-        let answer = ask_replacement(root.path(), second, &[]).await;
+        let answer = ask_replacement(root, index, &[]).await;
         if answer.0 == Some(0) {
-            break;
+            return;
         }
         assert!(
             Instant::now() < by,
-            "still refused after recovery: {answer:?}\n{}",
+            "still refused with every voter ready: {answer:?}\n{}",
             cluster.diagnostics()
         );
         tokio::time::sleep(Duration::from_millis(500)).await;
