@@ -246,7 +246,10 @@ starting points; the device checks settle them.
 - HDR and Dolby Vision, where the output may give no frame to read, and Apple
   TV's frame-rate matching;
 - memory, in the app and in the system's display process, with and without the
-  readings.
+  readings. On the iPhone Air this is done for 35 seconds of 4K at 60 fps SDR and
+  24 fps HDR10: the display process peaked at 373 to 388 MB with the readings and
+  369 to 412 MB without. The long titles above still need it, and so does Apple
+  TV.
 
 Auto's trigger on Apple still waits for dropped frames, so it does not see this
 either. The server also refuses decode evidence that names no dropped frames.
