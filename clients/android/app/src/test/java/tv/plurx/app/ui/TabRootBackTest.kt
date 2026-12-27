@@ -9,12 +9,18 @@ import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.InputModeManager
 import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isFocused
 import androidx.compose.ui.test.isSelected
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.navigation.NavHostController
 import androidx.navigation.compose.rememberNavController
 import androidx.test.core.app.ApplicationProvider
@@ -172,5 +178,28 @@ class TabRootBackTest {
         assertEquals("search", route)
         systemBack()
         assertEquals("home", route)
+    }
+
+    /** GTV-08: Back from Recordings stopped the channel and left Live TV. */
+    private fun recordingsGoBackToTheViewTheyWereOpenedFrom() {
+        open("live-tv")
+        // Not the shell's own tab of the same name.
+        fun view(name: String) = hasText(name) and hasClickAction() and SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button)
+        compose.onNode(view("Recordings")).performSemanticsAction(SemanticsActions.OnClick)
+        compose.onNode(view("Recordings") and isSelected()).assertExists()
+        systemBack()
+        assertEquals("live-tv", primaryOf(route, primaries))
+        compose.onNode(view("On now") and isSelected()).assertExists()
+    }
+
+    @Test @Config(qualifiers = "w960dp-h540dp-land-television-xhdpi")
+    fun aTelevisionsRecordingsGoBackToTheChannelList() {
+        show(ViewerLayout.Marquee)
+        recordingsGoBackToTheViewTheyWereOpenedFrom()
+    }
+
+    @Test fun aPhonesRecordingsGoBackToTheChannelList() {
+        show(ViewerLayout.Standard)
+        recordingsGoBackToTheViewTheyWereOpenedFrom()
     }
 }

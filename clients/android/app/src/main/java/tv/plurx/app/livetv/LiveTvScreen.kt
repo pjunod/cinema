@@ -110,6 +110,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -371,6 +373,11 @@ fun LiveTvScreen(
             else -> fullscreen = false
         }
     }
+
+    // Recordings is a view over the one it was opened from, so Back returns
+    // there; it used to stop the channel and leave Live TV. A tablet shows it
+    // in a sheet, which closes itself.
+    BackHandler(recordingsOpen && !fullscreen && (television || !wideBrowser)) { recordingsOpen = false }
 
     DisposableEffect(componentActivity, canUsePip) {
         val target = componentActivity
@@ -1465,7 +1472,7 @@ private fun LiveTvSegment(
     onClick: () -> Unit,
 ) {
     val television = currentFormFactor() == FormFactor.Television
-    TextButton(onClick = onClick, compact = true, modifier = modifier) {
+    TextButton(onClick = onClick, compact = true, modifier = modifier.semantics { selected = active }) {
         Text(
             label,
             // 13 sp is the phone's segmented-control size; a television row is
