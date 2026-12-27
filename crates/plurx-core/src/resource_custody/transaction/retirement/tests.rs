@@ -220,6 +220,10 @@ fn retained_retirement_is_atomic_and_exact_retry_recovers_lost_ack() {
     let tx = f.source.storage.connection.transaction().unwrap();
     super::super::check_memory_claim_combination(
         &tx,
+        super::super::LiveOwner {
+            id: f.source.owner,
+            extinct_copies: &LiveExtinctCopies::default(),
+        },
         [(
             crate::adaptive_resources::MemoryClaim::UnknownProducerPeak,
             ResourceVector {
