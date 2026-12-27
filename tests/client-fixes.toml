@@ -10117,7 +10117,7 @@ test_anchor = "func testLiveFullscreenRevealMoreReportAndBackRetainSession()"
 id = "apple.tv-guide-readable-station-column"
 commits = ["67c0a4d9cb6eb1ab3ef59801ce7dcac0720c60e3"]
 source = "clients/apple/Sources/LiveTvView.swift"
-source_anchor = "#if !os(tvOS)\n                                    LiveTvFormatBadges(channel: row.channel).fixedSize()"
+source_anchor = "#if !os(tvOS)\n                if !encoreTouch { LiveTvFormatBadges(channel: row.channel).fixedSize() }"
 test = "clients/apple/UITests/TVPhysicalNavigationAcceptanceTests.swift"
 test_anchor = "func testPhysicalFullGuideRemainsVisibleAndResponsive()"
 

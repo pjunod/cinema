@@ -392,11 +392,23 @@ struct EncoreChoiceList<Rows: View>: View {
     }
 }
 
+/// Names a group of choices in the sheet.
+struct EncoreChoiceHeading: View {
+    let text: String
+    var body: some View {
+        Text(text).font(.footnote.weight(.semibold)).foregroundStyle(Palette.muted)
+            .padding(.horizontal, 20).padding(.top, 14).padding(.bottom, 2)
+            .accessibilityAddTraits(.isHeader)
+    }
+}
+
 struct EncoreChoiceRow: View {
     let label: String
     var detail: String?
     let selected: Bool
     var isLast = false
+    /// What the row is set to now: `On`, `Off`, `1080p`.
+    var value: String? = nil
     let action: () -> Void
 
     var body: some View {
@@ -408,6 +420,7 @@ struct EncoreChoiceRow: View {
                 }
                 .multilineTextAlignment(.leading)
                 Spacer(minLength: 12)
+                if let value { Text(value).foregroundStyle(Palette.muted) }
                 if selected {
                     Image(systemName: "checkmark").font(.body.weight(.semibold)).foregroundStyle(Palette.tint)
                         .accessibilityHidden(true)
@@ -426,6 +439,8 @@ struct EncoreChoiceRow: View {
 /// How Encore presents a choice: a bottom sheet on iPhone and in a narrow
 /// window, a popover on the control that opened it on iPad.
 enum EncoreChoicePresentationMetrics {
+    /// Narrower than every phone held upright.
+    static let sheetMinimumWidth: CGFloat = 340
     static let popoverWidth: CGFloat = 320
     static let popoverMaximumHeight: CGFloat = 480
 
@@ -485,7 +500,10 @@ private struct EncoreChoicePresentation<Panel: View>: ViewModifier {
                            height: height > 0 ? min(height, EncoreChoicePresentationMetrics.popoverMaximumHeight) : nil)
         } else {
             measured
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                // A phone on its side fits the sheet to its content, so a short
+                // list needs a width to ask for.
+                .frame(minWidth: EncoreChoicePresentationMetrics.sheetMinimumWidth, maxWidth: .infinity,
+                       maxHeight: .infinity, alignment: .top)
                 // As tall as its rows; the system stops it at the top of the
                 // screen, and a longer list scrolls. A panel of another kind
                 // has no measured height and opens at half.

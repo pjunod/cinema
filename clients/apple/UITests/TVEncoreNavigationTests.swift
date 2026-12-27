@@ -9,7 +9,7 @@ final class TVEncoreNavigationTests: TVNavigationTestCase {
         let server = try TVNavigationServer(homeTitles: true)
         let origin = try server.start()
         defer { server.stop() }
-        let app = openSignIn(origin: origin, layout: .encore)
+        let app = openSignIn(origin: origin, layout: .encore, defaults: ["plurx.liveTvView": "list"])
         defer { app.terminate() }
         signInToFixture(in: app)
         let home = app.viewerTab("Home"), live = app.viewerTab("Live TV")
@@ -33,8 +33,10 @@ final class TVEncoreNavigationTests: TVNavigationTestCase {
         remote.press(.select)
         let channels = app.buttons["live-view-channels"]
         XCTAssertTrue(channels.waitForExistence(timeout: 10), app.debugDescription)
-        // Select already moved focus into the page, onto the view that is open.
-        XCTAssertFalse(live.hasFocus)
+        // Select already moved focus into the page, onto a channel.
+        assertFocus(app.buttons["live-tv-channel-12.1"], in: app, context: "Encore Live TV content", timeout: 15)
+        remote.press(.up)
+        assertFocus(app.buttons["live-view-on-now"], in: app, context: "Encore Up reaches the open view")
         for _ in 0..<4 where !channels.hasFocus { remote.press(.right) }
         assertFocus(channels, in: app, context: "Encore Channels view")
         remote.press(.select)

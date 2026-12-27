@@ -258,7 +258,24 @@ struct RemoteChoice: Identifiable {
     var returnFocus: String? = nil
     /// A second, quieter line under the label (a version's Dolby Vision facts).
     var detail: String? = nil
+    /// The heading this choice stands under. Choices that share one stay
+    /// together; a panel of one kind of choice leaves it out.
+    var section: String? = nil
+    /// What the choice is set to now, at the end of its row: `On`, `Off`.
+    var value: String? = nil
     let choose: () -> Void
+
+    /// The heading to draw above `choice`: only where its section begins.
+    static func heading(before choice: RemoteChoice, in choices: [RemoteChoice]) -> String? {
+        guard let section = choice.section, let at = choices.firstIndex(where: { $0.id == choice.id }) else { return nil }
+        return at > 0 && choices[at - 1].section == section ? nil : section
+    }
+
+    /// The last row of its section draws no line under it.
+    static func endsSection(_ choice: RemoteChoice, in choices: [RemoteChoice]) -> Bool {
+        guard let at = choices.firstIndex(where: { $0.id == choice.id }) else { return true }
+        return at + 1 == choices.count || choices[at + 1].section != choice.section
+    }
 }
 
 enum RemoteChoicePanelMetrics {
@@ -348,6 +365,8 @@ struct RemoteChoicePanel: View {
         .onChange(of: tabs?.selected) { _, _ in navigation.setOrder(scope: scope, keys: panelKeys, columns: 1) }
         .background(RemoteChoiceFocusReadiness(ready: nativePresentationReady).allowsHitTesting(false))
     }
+    private var headingCount: Int { choices.filter { RemoteChoice.heading(before: $0, in: choices) != nil }.count }
+
     /// Sized to its content: a short menu is a short card, and only a list
     /// longer than the card may grow scrolls inside a fixed height.
     @ViewBuilder
@@ -358,7 +377,10 @@ struct RemoteChoicePanel: View {
         if encoreLayout {
             // The native sheet or popover is the card; this is its list.
             EncoreChoiceList(title: title) {
-                ForEach(choices) { choice in choiceRow(choice) }
+                ForEach(choices) { choice in
+                    if let heading = RemoteChoice.heading(before: choice, in: choices) { EncoreChoiceHeading(text: heading) }
+                    choiceRow(choice)
+                }
             }
         } else {
             card
@@ -396,7 +418,7 @@ struct RemoteChoicePanel: View {
 
     private var sidePanel: some View {
         Group {
-            if choices.count + 1 > visibleRows {
+            if choices.count + headingCount + 1 > visibleRows {
                 ScrollView { list }
             } else {
                 list
@@ -410,6 +432,8 @@ struct RemoteChoicePanel: View {
                 RoundedRectangle(cornerRadius: RemoteChoicePanelMetrics.cornerRadius, style: .continuous).fill(Color.black.opacity(0.45))
             }
         }
+        // A list longer than the panel scrolls inside it, not past its edge.
+        .clipShape(RoundedRectangle(cornerRadius: RemoteChoicePanelMetrics.cornerRadius, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: RemoteChoicePanelMetrics.cornerRadius, style: .continuous).stroke(Color.white.opacity(0.08), lineWidth: 1)
         }
@@ -419,7 +443,7 @@ struct RemoteChoicePanel: View {
 
     #if os(iOS)
     private func choiceRow(_ choice: RemoteChoice) -> some View {
-        EncoreChoiceRow(label: choice.label, detail: choice.detail, selected: choice.selected, isLast: choice.id == choices.last?.id) {
+        EncoreChoiceRow(label: choice.label, detail: choice.detail, selected: choice.selected, isLast: RemoteChoice.endsSection(choice, in: choices), value: choice.value) {
             navigation.performPhysicalAction { commit(choice) }
         }
         .focused($nativeChoice, equals: "choice:" + choice.id)
@@ -462,6 +486,18 @@ struct RemoteChoicePanel: View {
                 .foregroundStyle(Palette.onBg)
                 .accessibilityAddTraits(.isHeader)
             ForEach(choices) { choice in
+                if let heading = RemoteChoice.heading(before: choice, in: choices) {
+                    Text(heading)
+                        #if os(tvOS)
+                        .font(.system(size: 23, weight: .semibold))
+                        .padding(.horizontal, 12)
+                        .padding(.top, choice.id == choices.first?.id ? 0 : 18)
+                        #else
+                        .font(.footnote.weight(.semibold))
+                        #endif
+                        .foregroundStyle(Palette.muted)
+                        .accessibilityAddTraits(.isHeader)
+                }
                 Button {
                     navigation.performPhysicalAction { commit(choice) }
                 } label: {
@@ -475,8 +511,12 @@ struct RemoteChoicePanel: View {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(choice.label).lineLimit(2)
                             if let detail = choice.detail {
-                                Text(detail).font(.system(size: 22, weight: .medium)).foregroundStyle(Palette.muted).lineLimit(2)
+                                Text(detail).font(.system(size: encoreLayout ? 23 : 22, weight: .medium)).foregroundStyle(Palette.muted).lineLimit(2)
                             }
+                        }
+                        if let value = choice.value {
+                            Spacer(minLength: 12)
+                            Text(value).font(.system(size: 23, weight: .medium)).opacity(0.7)
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -501,6 +541,7 @@ struct RemoteChoicePanel: View {
                 .buttonStyle(RemoteChoiceRowStyle())
                 .accessibilityIdentifier("choice:" + choice.id)
                 .accessibilityAddTraits(choice.selected ? .isSelected : [])
+                .accessibilityValue(choice.value ?? "")
                 .remoteControl("choice:" + choice.id, label: choice.label, managesFocus: false, observesPhysicalActivation: false, admission: admission) {
                     commit(choice)
                 }
@@ -662,6 +703,8 @@ private struct RemoteChoicePresentation<Panel: View>: ViewModifier {
                         .ignoresSafeArea()
                 }
             }
+            // Encore draws the panel's margin from the screen's own edge.
+            .ignoresSafeArea(edges: encoreLayout ? .horizontal : [])
             .presentationBackground(.clear)
             .background(RemoteOwnedPresentationProbe(navigation: navigation, token: token, scope: scope))
             .interactiveDismissDisabled()

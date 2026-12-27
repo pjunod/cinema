@@ -91,7 +91,7 @@ private struct EncorePagePaddingModifier: ViewModifier {
         #if os(tvOS)
         content.padding(encore ? .vertical : .all)
         #else
-        content.padding()
+        content.padding(encore ? .vertical : .all).padding(.horizontal, encore ? EncoreMetrics.pageMargin : 0)
         #endif
     }
 }
