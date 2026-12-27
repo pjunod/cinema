@@ -1501,6 +1501,13 @@ mod tests {
             "{outcome:?}"
         );
         assert_eq!(continuous.len(), plan.len());
+        assert_eq!(
+            mdat_payload(&continuous[0].1)
+                .windows(7)
+                .any(|bytes| bytes == [0, 0, 0, 3, 0x44, 0x01, 0xc1]),
+            writes_sets,
+            "the first keyframe carries the written set"
+        );
         let videos: Vec<_> = plan
             .entries
             .iter()
