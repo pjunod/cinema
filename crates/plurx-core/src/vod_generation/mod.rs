@@ -1625,7 +1625,6 @@ impl<S: Sink> GenerationRun<'_, S> {
     /// discard to the target entry is unfinished, and otherwise cut it.
     async fn feed_landed(&mut self, mut fragment: Fragment) -> Result<(), Outcome> {
         let video_bytes = self.video_bytes_of(&fragment);
-        let mut placed_at = None;
         let mut film_dts = None;
         if let (Some(bytes), Some(row)) = (video_bytes, self.verify_row) {
             let expected = self
@@ -1648,7 +1647,23 @@ impl<S: Sink> GenerationRun<'_, S> {
                 .and_then(|index| index.rows.get(row));
             film_dts = indexed.map(|row| row.dts);
             self.verify_row = Some(row + 1);
-            placed_at = Some(row);
+            // After the row was verified, because the index weighs what the
+            // pipe emits, and before the first picture is restored: writing
+            // reads the fragment's times back from its bytes, which that
+            // correction does not touch.
+            if self.discard_remaining == 0 {
+                if let (Some(init), Some(index)) = (&self.entry_init, &self.generation.index) {
+                    index
+                        .promotion
+                        .entry_sets
+                        .fill(init, &mut fragment, row)
+                        .map_err(|error| {
+                            Outcome::Failed(Failure::Stream(format!(
+                                "writing the parameter sets in force at index row {row}: {error}"
+                            )))
+                        })?;
+                }
+            }
             if let (Some(segmenter), Some(indexed)) = (self.segmenter.as_ref(), indexed) {
                 if segmenter.copies_audio() {
                     segmenter
@@ -1673,21 +1688,6 @@ impl<S: Sink> GenerationRun<'_, S> {
                 self.check_memory_bound(MemoryPartition::Segment, held, 0)?;
             }
             return Ok(());
-        }
-        // After the row was verified: the index weighs what the pipe emits,
-        // and these bytes are this generation's own.
-        if let (Some(init), Some(index), Some(row)) =
-            (&self.entry_init, &self.generation.index, placed_at)
-        {
-            index
-                .promotion
-                .entry_sets
-                .fill(init, &mut fragment, row)
-                .map_err(|error| {
-                    Outcome::Failed(Failure::Stream(format!(
-                        "writing the parameter sets in force at index row {row}: {error}"
-                    )))
-                })?;
         }
         self.push_to_segmenter(fragment).await?;
         Ok(())

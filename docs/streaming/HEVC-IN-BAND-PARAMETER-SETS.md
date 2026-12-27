@@ -216,11 +216,12 @@ matched the source played through, 0 of 96 after a seek into the bare part.
 
 VOD and rolling copies therefore write the sets in force into those keyframes
 (`fmp4/entry_sets.rs`). "In force" is the last definition of each VPS, SPS and
-PPS id in decode order, starting from the sample entry's. Only a set some
-definition of which differs from the sample entry's is written, only where the
-keyframe does not define it itself, and only into the first sample of a
-fragment, where a segment can start. A film whose sets never change, or whose
-keyframes all carry them, keeps its bytes.
+PPS id in decode order, starting from the sample entry's. A set is written only
+if some definition of it differs from the sample entry's, or if it is read
+against a set that does: a decoder that meets a new VPS drops the SPS and PPS
+it held. It is written only where the keyframe does not define it itself, and
+only into the first sample of a fragment, where a segment can start. A film
+whose sets never change, or whose keyframes all carry them, keeps its bytes.
 
 - **VOD.** The index pass reads the whole film, so it records which sets are
   in force from which row (`PromotionInputs::entry_sets`), including the
@@ -235,7 +236,9 @@ keyframes all carry them, keeps its bytes.
 - **Rolling.** The copy follows the sets as it reads (`HevcActiveSets`). With a
   `varying` census it writes them from the first keyframe; without one, once
   the stream has shown a change, because a title that never repeats its sets
-  usually never changes them.
+  usually never changes them. Without a census, bare keyframes before the first
+  change have already been served without sets, so a seek back to one after
+  playing past the change decodes with the later PPS until the index exists.
 - **Not covered: a rolling start past the last change.** Such a copy never
   reads the definition in force, and the sample entry's may be stale. Only
   reading the film from its start would tell, which is what the index pass

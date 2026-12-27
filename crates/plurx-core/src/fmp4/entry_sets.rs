@@ -11,14 +11,16 @@
 //! every keyframe, and a segment starts at a fragment.
 //!
 //! The rule that keeps constant films byte-identical: a set is written only
-//! where some definition differs from the sample entry's. Everywhere else the
-//! sample entry already says what the bare sample needs.
+//! where some definition of it, or of a set it is read against, differs from
+//! the sample entry's. Everywhere else the sample entry already says what the
+//! bare sample needs.
 
 use super::hdr10_index::append_framed_nal;
 use super::*;
 use crate::hevc_configuration::parameter_set_id;
 use std::collections::{BTreeMap, BTreeSet};
 
+const VPS: u8 = 32;
 const SPS: u8 = 33;
 const PPS: u8 = 34;
 const AUD: u8 = 35;
@@ -57,7 +59,7 @@ impl HevcActiveSets {
             }
         }
         Ok(Self {
-            unconfigured: (32..=PPS)
+            unconfigured: (VPS..=PPS)
                 .filter(|kind| !configured.keys().any(|key| key.0 == *kind))
                 .collect(),
             active: if from_film_start {
@@ -105,10 +107,10 @@ impl HevcActiveSets {
     }
 
     /// Whether a bare sample needs this set written. A PPS is read against its
-    /// SPS, and a redefined SPS drops the PPSs read against the old one.
+    /// SPS and an SPS against its VPS, and a decoder that meets a redefined one
+    /// drops the sets read against the old one.
     fn needed(&self, key: Key) -> bool {
-        self.varying.contains(&key)
-            || (key.0 == PPS && self.varying.iter().any(|varying| varying.0 == SPS))
+        self.varying.contains(&key) || self.varying.iter().any(|varying| varying.0 < key.0)
     }
 
     /// A rolling copy: write the sets in force into this fragment's first
@@ -170,9 +172,14 @@ fn defined_sets(sample: &[u8], length_size: u8) -> BTreeSet<Key> {
         .collect()
 }
 
-/// The fragment's first video sample, if a decoder can start there.
+/// The fragment's first video sample, if a decoder can start there. A sample
+/// whose units do not fill it exactly has no place to write a set, so it is
+/// served as it was read.
 fn entry_sample<'a>(fragment: &'a Fragment, video: &Track) -> Option<&'a [u8]> {
     first_video_sample(fragment, video).filter(|sample| {
+        if visit_length_prefixed_hevc_nals(sample, video.nal_length_size, |_, _| {}).is_err() {
+            return false;
+        }
         length_prefixed_nals(sample, video.nal_length_size)
             .into_iter()
             .filter_map(hevc_nal_type)
@@ -202,9 +209,11 @@ fn write_sets(
 }
 
 fn sample_with_sets(sample: &[u8], length_size: u8, sets: &[&[u8]]) -> Result<Vec<u8>, Fmp4Error> {
-    // After the access unit delimiter, which must come first. A PPS also
-    // follows an SPS the sample carries itself, which it is read against.
+    // After the access unit delimiter, which must come first. An SPS also
+    // follows a VPS the sample carries itself, and a PPS an SPS, which they are
+    // read against.
     let mut start = 0;
+    let mut after_own_vps = 0;
     let mut after_own_sps = 0;
     let mut at = 0;
     let mut slice = false;
@@ -212,25 +221,25 @@ fn sample_with_sets(sample: &[u8], length_size: u8, sets: &[&[u8]]) -> Result<Ve
         at += framed.len();
         match kind {
             Some(AUD) if !slice => start = at,
+            Some(VPS) if !slice => after_own_vps = at,
             Some(SPS) if !slice => after_own_sps = at,
             Some(0..=31) => slice = true,
             _ => {}
         }
     })?;
-    let pps_at = start.max(after_own_sps);
+    let sps_at = start.max(after_own_vps);
+    let pps_at = sps_at.max(after_own_sps);
     let grown: usize = sets.iter().map(|nal| nal.len() + 4).sum();
     let mut out = Vec::with_capacity(sample.len() + grown);
-    let (pps, others): (Vec<&[u8]>, Vec<&[u8]>) =
-        sets.iter().partition(|nal| hevc_nal_type(nal) == Some(PPS));
-    out.extend_from_slice(&sample[..start]);
-    for nal in others {
-        append_framed_nal(&mut out, nal, length_size)?;
+    let mut copied = 0;
+    for (kind, at) in [(VPS, start), (SPS, sps_at), (PPS, pps_at)] {
+        out.extend_from_slice(&sample[copied..at]);
+        copied = at;
+        for nal in sets.iter().filter(|nal| hevc_nal_type(nal) == Some(kind)) {
+            append_framed_nal(&mut out, nal, length_size)?;
+        }
     }
-    out.extend_from_slice(&sample[start..pps_at]);
-    for nal in pps {
-        append_framed_nal(&mut out, nal, length_size)?;
-    }
-    out.extend_from_slice(&sample[pps_at..]);
+    out.extend_from_slice(&sample[copied..]);
     Ok(out)
 }
 

@@ -46,8 +46,9 @@ fn sets_of(init: &Init, fragment: &Fragment) -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// `fragment` with its keyframe carrying `pps`, or no parameter set at all.
-fn entry(init: &Init, fragment: &Fragment, pps: Option<&[u8]>) -> Fragment {
+/// `fragment` with `own` in place of its keyframe's set of that type, or with
+/// no parameter set at all.
+fn entry(init: &Init, fragment: &Fragment, own: Option<&[u8]>) -> Fragment {
     let video = init.video().expect("video");
     let mut out = fragment.clone();
     let mut first = true;
@@ -57,11 +58,11 @@ fn entry(init: &Init, fragment: &Fragment, pps: Option<&[u8]>) -> Fragment {
         }
         let mut bytes = Vec::new();
         for nal in length_prefixed_nals(sample, video.nal_length_size) {
-            match (hevc_nal_type(nal), pps) {
-                (Some(PPS), Some(pps)) => {
-                    append_framed_nal(&mut bytes, pps, video.nal_length_size)?
+            match (hevc_nal_type(nal), own) {
+                (kind, Some(own)) if kind == hevc_nal_type(own) => {
+                    append_framed_nal(&mut bytes, own, video.nal_length_size)?
                 }
-                (Some(32..=PPS), None) => {}
+                (Some(VPS..=PPS), None) => {}
                 _ => append_framed_nal(&mut bytes, nal, video.nal_length_size)?,
             }
         }
@@ -223,4 +224,68 @@ fn sets_follow_the_delimiter_and_the_samples_own_sps() {
         sample_with_sets(&frame(&[sei, slice]), 4, &[vps, sps, pps]).expect("written"),
         frame(&[vps, sps, pps, sei, slice])
     );
+    assert_eq!(
+        sample_with_sets(&frame(&[aud, vps, sei, slice]), 4, &[sps, pps]).expect("written"),
+        frame(&[aud, vps, sps, pps, sei, slice])
+    );
+}
+
+/// A decoder that meets a redefined VPS drops the SPS and PPS it held, which
+/// did not change, so a keyframe that gets the VPS gets them too.
+#[test]
+fn a_changing_vps_brings_the_sets_read_against_it() {
+    let (init, fragment, _) = stream();
+    let first = sets_of(&init, &fragment);
+    let kinds: Vec<_> = first.iter().map(|nal| hevc_nal_type(nal)).collect();
+    assert_eq!(kinds, [Some(VPS), Some(SPS), Some(PPS)]);
+    let mut second = first.clone();
+    second[0] = redefined(&first[0]);
+    let bare = entry(&init, &fragment, None);
+    let own = entry(&init, &fragment, Some(&second[0]));
+    let film = [&fragment, &bare, &own, &bare];
+    let table = scan(&init, &film);
+    let mut rolling = HevcActiveSets::new(&init, true).expect("a readable hvcC");
+    for (row, original) in film.into_iter().enumerate() {
+        let mut planned = original.clone();
+        table.fill(&init, &mut planned, row).expect("filled");
+        let expected = if row < 2 { &first } else { &second };
+        assert_eq!(&sets_of(&init, &planned), expected, "row {row}");
+        let mut rolled = original.clone();
+        rolling.fill(&init, &mut rolled, false).expect("filled");
+        if row > 1 {
+            assert_eq!(&sets_of(&init, &rolled), expected, "row {row}");
+        }
+    }
+}
+
+/// Bytes after a keyframe's last unit played before sets were written, so
+/// they must not end the copy.
+#[test]
+fn a_keyframe_that_cannot_be_written_is_served_as_it_was_read() {
+    let (init, fragment, first) = stream();
+    let video = init.video().expect("video");
+    let mut odd = entry(&init, &fragment, None);
+    let mut opening = true;
+    rewrite_video_samples(&mut odd, &init.tracks, video.id, |sample| {
+        let mut bytes = sample.to_vec();
+        if std::mem::take(&mut opening) {
+            bytes.extend_from_slice(&[0, 0]);
+        }
+        Ok(bytes)
+    })
+    .expect("the keyframe is rewritten");
+    let own = entry(&init, &fragment, Some(&redefined(&first)));
+    let table = scan(
+        &init,
+        &[&fragment, &own, &entry(&init, &fragment, None), &odd],
+    );
+    assert!(!table.is_empty());
+    let mut planned = odd.clone();
+    assert!(!table.fill(&init, &mut planned, 3).expect("served"));
+    assert_eq!(planned.bytes, odd.bytes);
+    let mut rolling = HevcActiveSets::new(&init, true).expect("a readable hvcC");
+    rolling.fill(&init, &mut own.clone(), true).expect("filled");
+    let mut rolled = odd.clone();
+    assert!(!rolling.fill(&init, &mut rolled, true).expect("served"));
+    assert_eq!(rolled.bytes, odd.bytes);
 }

@@ -1334,6 +1334,7 @@ mod tests {
         restarted_copied_audio_materializes_the_continuous_entries(
             testfixtures::source_with_truehd(),
             0,
+            false,
         )
         .await;
     }
@@ -1345,6 +1346,7 @@ mod tests {
         restarted_copied_audio_materializes_the_continuous_entries(
             testfixtures::source_with_truehd(),
             1_000,
+            false,
         )
         .await;
     }
@@ -1357,6 +1359,20 @@ mod tests {
         restarted_copied_audio_materializes_the_continuous_entries(
             testfixtures::source_with_truehd(),
             -500,
+            false,
+        )
+        .await;
+    }
+
+    /// The same with a parameter set written into every keyframe, which reads
+    /// each fragment's times back from its bytes. The first picture's muxer
+    /// stretch must still be undone, or the film's anchor is off by it.
+    #[tokio::test]
+    async fn written_parameter_sets_keep_leading_copied_audio_in_place() {
+        restarted_copied_audio_materializes_the_continuous_entries(
+            testfixtures::source_with_truehd(),
+            -500,
+            true,
         )
         .await;
     }
@@ -1367,6 +1383,7 @@ mod tests {
         restarted_copied_audio_materializes_the_continuous_entries(
             testfixtures::source_with_truehd_at(96_000),
             0,
+            false,
         )
         .await;
     }
@@ -1399,6 +1416,7 @@ mod tests {
     async fn restarted_copied_audio_materializes_the_continuous_entries(
         source: std::path::PathBuf,
         audio_offset_ms: i64,
+        writes_sets: bool,
     ) {
         let mut command = std::process::Command::new(testfixtures::ffmpeg());
         command
@@ -1413,7 +1431,7 @@ mod tests {
                 "frag_keyframe+empty_moov+default_base_moof+delay_moov",
             ])
             .args(["-use_editlist", "0", "-f", "mp4", "pipe:1"]);
-        let index = match index_stream(
+        let mut index = match index_stream(
             std::io::Cursor::new(testfixtures::run(&mut command)),
             SourceIdentity::new(1, 1, "fingerprint"),
             None,
@@ -1424,6 +1442,14 @@ mod tests {
             IndexOutcome::Built(index) => *index,
             other => panic!("the fixture must index: {other:?}"),
         };
+        if writes_sets {
+            // One PPS, in force from the first row. Nothing here decodes it.
+            index.promotion.entry_sets = serde_json::from_value(serde_json::json!({
+                "sets": [[0x44, 0x01, 0xc1]],
+                "from_row": [[0, [0]]],
+            }))
+            .expect("a set table");
+        }
         let policy = CutPolicy::new(1, 1, 48_000_000, 15, index.timescale);
         let plan = plurx_core::segplan::plan_copy(
             &index,
@@ -1453,7 +1479,7 @@ mod tests {
             convert_dolby_vision: false,
             dv_refit: None,
             hdr10plus_copy: None,
-            retain_hevc_parameter_sets: false,
+            retain_hevc_parameter_sets: writes_sets,
             plan: plan.clone(),
             index: Some(index.clone()),
             landing_clock: None,
