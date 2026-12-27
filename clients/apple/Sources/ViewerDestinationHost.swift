@@ -547,6 +547,7 @@ struct ViewerDestinationHost: View {
     private func olderRoot(_ tab: HomeTab) -> AnyView {
         #if os(tvOS)
         AnyView(root(tab)
+            .environment(\.marqueeTV, layout.isMarqueeFamily)
             .environment(\.leaveRootPage, layout.isMarqueeFamily && !standardNavigationIsPushed ? focusTopBar : nil))
         #else
         root(tab)

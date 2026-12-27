@@ -95,5 +95,11 @@ final class OlderDestinationHostTests: XCTestCase {
         XCTAssertNil(try show(.standard, tab: .search).leaveRootPage, "The system's own bar takes it")
     }
 
+    func testAPageKnowsItIsOnAMarqueeScreen() throws {
+        XCTAssertTrue(try show(.marquee).marqueeTV)
+        XCTAssertTrue(try show(.encore).marqueeTV)
+        XCTAssertFalse(try show(.standard).marqueeTV)
+    }
+
     #endif
 }
