@@ -161,7 +161,7 @@ unchanged; no projected key is published as a standard crate receipt.
 | `workflow_dispatch` of `rust-units.yml` on any branch | The same stage against `base` (default `origin/main`). Its receipts count for later PR runs. |
 | Docs-only or client-only PR | The content selector still runs: Rust tests may read those files. It builds nothing when every content key is unchanged. |
 
-The stage is six jobs (names are part of receipt authentication):
+The stage is seven jobs (names are part of receipt authentication):
 
 1. **`Rust units: select`** (any `general` runner, in the `plurx-ci` image like
    every general job — [GENERAL-LANE-IMAGE.md](GENERAL-LANE-IMAGE.md)). Computes
