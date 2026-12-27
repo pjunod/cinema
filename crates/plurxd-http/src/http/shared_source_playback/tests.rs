@@ -1443,6 +1443,15 @@ async fn sharing_source_http_burned_text_h1_h2_and_confirmed_end() {
 /// observation made for the child being spawned.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sharing_source_http_burned_text_start_outlives_one_member_observation() {
+    Box::pin(burned_text_start_past_one_member_observation(false)).await;
+}
+/// The observation made for a late child is a real one: sharing turned off
+/// while the child waited still stops it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_http_burned_text_start_past_one_observation_refuses_sharing_off() {
+    Box::pin(burned_text_start_past_one_member_observation(true)).await;
+}
+async fn burned_text_start_past_one_member_observation(sharing_off: bool) {
     use std::time::Duration;
     if !ffmpeg_can_burn_text().await {
         eprintln!(
@@ -1451,8 +1460,7 @@ async fn sharing_source_http_burned_text_start_outlives_one_member_observation()
         );
         return;
     }
-    let mut fixture = real_source_start_fixture_with(SourceFixtureMode::BurnText, None).await;
-    fixture.keep_fixture_membership_stable().await;
+    let fixture = real_source_start_fixture_with(SourceFixtureMode::BurnText, None).await;
     let hooks = std::sync::Arc::clone(&fixture.state.transcode);
     let hooks = hooks.source_probe_hooks_for_test();
     let mut pause = hooks.pause_before_spawn();
@@ -1487,14 +1495,30 @@ async fn sharing_source_http_burned_text_start_outlives_one_member_observation()
     while crate::state::clock_ms() <= expired_after_ms {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    let earlier_child = hooks.spawned_pid();
+    assert!(earlier_child > 0, "the earlier probe children ran");
+    if sharing_off {
+        fixture
+            .state
+            .store
+            .put_setting(plurx_core::store::keys::SHARING_ENABLED, "false")
+            .await
+            .expect("sharing off while the child waits");
+    }
     assert!(held.is_held(), "the child waited out the observation");
     held.release();
-    let response = starting
-        .await
-        .expect("actual burned Start task")
-        .expect("each probe child spawns under a current member observation");
-    assert_eq!(response.status(), StatusCode::OK);
-    drop(response);
+    let started = starting.await.expect("actual burned Start task");
+    if sharing_off {
+        assert!(started.is_err(), "a revoked start is refused");
+        assert_eq!(
+            hooks.spawned_pid(),
+            earlier_child,
+            "no child spawns once sharing is off"
+        );
+    } else {
+        let response = started.expect("each probe child spawns under a current member observation");
+        assert_eq!(response.status(), StatusCode::OK);
+    }
     fixture.shutdown().await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -2374,23 +2374,20 @@ impl EncodedEngine {
             // loaded media libraries. Probe it for every recipe capture so a
             // newly installed font or rule cannot reuse the old URI identity,
             // then freeze what it found so the producer can see nothing else.
-            let enumeration = match font_render_engine_inner(source_config, execution, root).await {
+            let enumeration = match font_render_engine_inner(
+                source_config,
+                execution,
+                root,
+                &mut charges,
+            )
+            .await
+            {
                 Ok(enumeration) => enumeration,
                 Err(error) => {
                     charges.flush();
                     return Err(error);
                 }
             };
-            charges.add(
-                EngineAttestationKind::Font,
-                EngineAttestationPhase::Spawn,
-                enumeration.spawn_elapsed,
-            );
-            charges.add(
-                EngineAttestationKind::Font,
-                EngineAttestationPhase::Stat,
-                enumeration.stat_elapsed,
-            );
             let fonts = &enumeration.engine;
             let (changed, elapsed) = changed_engine_object(Arc::clone(&fonts.objects)).await;
             charges.add(
@@ -2997,14 +2994,10 @@ async fn fragment_index_engine_with_source(
     )
 }
 
-/// A Fontconfig enumeration with the two costs it incurred kept apart: the
-/// `fc-list`/`fc-conflist` children and the stat loop over what they named.
-/// The caller charges each series once for the whole attestation.
+/// What a Fontconfig enumeration found.
 struct FontEnumeration {
     search_path: Option<std::ffi::OsString>,
     engine: FragmentIndexEngine,
-    spawn_elapsed: Duration,
-    stat_elapsed: Duration,
     /// Every loaded configuration file, in the order `fc-conflist` reports
     /// it: the order each *finished* loading, root last. That is not the
     /// order its rules apply (see `fontenv`), so the freeze only compares it.
@@ -3033,10 +3026,13 @@ pub(crate) async fn font_probe_output(
     }
 }
 
+/// Charges its two costs apart, and whether or not it succeeds: the
+/// `fc-list`/`fc-conflist` children and the stat loop over what they named.
 async fn font_render_engine_inner(
     source_config: Option<&std::path::Path>,
     execution: Option<&dyn CommandOutput>,
     runtime_cache: &std::path::Path,
+    charges: &mut EngineAttestationCharges,
 ) -> Result<FontEnumeration, String> {
     let probe_started = Instant::now();
     let mut digest = Sha256::new();
@@ -3063,9 +3059,19 @@ async fn font_render_engine_inner(
             }
         }
     }
+    let mut charge_spawn = || {
+        charges.add(
+            EngineAttestationKind::Font,
+            EngineAttestationPhase::Spawn,
+            probe_started.elapsed(),
+        );
+    };
     let stdout = font_probe_output(font_list, execution)
         .await
-        .map_err(|error| font_attestation_refused(&format!("fc-list: {error}")))?;
+        .map_err(|error| {
+            charge_spawn();
+            font_attestation_refused(&format!("fc-list: {error}"))
+        })?;
     digest.update((stdout.len() as u64).to_be_bytes());
     digest.update(&stdout);
     let listing = String::from_utf8_lossy(&stdout).into_owned();
@@ -3079,9 +3085,10 @@ async fn font_render_engine_inner(
     fonts.dedup();
     paths.extend(fonts.iter().cloned());
 
-    let stdout = font_probe_output(configuration, execution)
-        .await
-        .map_err(|error| font_attestation_refused(&format!("fc-conflist: {error}")))?;
+    let configured = font_probe_output(configuration, execution).await;
+    charge_spawn();
+    let stdout =
+        configured.map_err(|error| font_attestation_refused(&format!("fc-conflist: {error}")))?;
     // fc-conflist also reports available but inactive rules. Those files are
     // not consumed by this authority and may appear when a build prefix or
     // system inventory changes. Bind only the ordered active rows; their paths
@@ -3099,7 +3106,6 @@ async fn font_render_engine_inner(
         }
     }
     paths.extend(rules.iter().cloned());
-    let spawn_elapsed = probe_started.elapsed();
 
     paths.sort();
     paths.dedup();
@@ -3107,6 +3113,11 @@ async fn font_render_engine_inner(
         return Err(font_attestation_refused("no font inputs discovered"));
     }
     let (versions, stat_elapsed) = font_object_versions(paths).await;
+    charges.add(
+        EngineAttestationKind::Font,
+        EngineAttestationPhase::Stat,
+        stat_elapsed,
+    );
     let objects = versions.objects;
     let mut object_digests = versions.object_digests;
     if let Some(error) = versions.errors.first() {
@@ -3124,8 +3135,6 @@ async fn font_render_engine_inner(
             objects: objects.into(),
             usable: true,
         },
-        spawn_elapsed,
-        stat_elapsed,
         rules,
         fonts,
         listing,

@@ -1779,7 +1779,19 @@ async fn run_authorized_child(
     }
     let generation = match &authority {
         SourceChildAuthority::Preparation(authority) => {
-            authority.authorize_spawn().await?;
+            // Replacing an expired observation is several Store reads. They
+            // only assert, so a cancelled or overdue probe drops them rather
+            // than hold its permit until a slow quorum answers.
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    return Err("Source probe cancelled before spawn".into());
+                }
+                () = tokio::time::sleep_until(deadline.into()) => {
+                    return Err(SourceChildFailure::Deadline);
+                }
+                authorized = authority.authorize_spawn() => authorized?,
+            }
             None
         }
         SourceChildAuthority::Resource(custody) => Some(custody.authorize_work().await?),
