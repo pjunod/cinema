@@ -472,6 +472,41 @@ class PlaybackControlAskTest {
         }
     }
 
+    @Test
+    fun `the end of a title is announced before the server is told, and only then`() = runBlocking {
+        val scope = scope()
+        val session = PlaybackControlSession(scope)
+        val demands = LinkedBlockingQueue<Pair<PlaybackDemand, Int>>()
+        val announced = java.util.concurrent.atomic.AtomicInteger()
+        // Answers nothing useful: the release must be known without an answer.
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val buffer = Buffer()
+            chain.request().body!!.writeTo(buffer)
+            val request = json.decodeFromString<ControlRequest>(buffer.readUtf8())
+            demands.add(request.demand to announced.get())
+            if (request.demand == PlaybackDemand.END) throw java.io.IOException("lost")
+            val body = """{"protocol":"${PlaybackControl.PROTOCOL}","generation":"$GENERATION","control_epoch":7,"accepted_sequence":${request.sequence},"action":{"type":"none"}}"""
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200)
+                .message("OK").body(body.toResponseBody("application/json".toMediaType())).build()
+        }.build()
+        var ended = false
+        try {
+            session.begin(
+                bootstrap(),
+                { observation().let { if (ended) it.copy(isEnded = true, positionMs = it.durationMs) else it } },
+                transport = PlaybackControlTransport("https://cinema.example", client, json),
+                onEndDemanded = { announced.incrementAndGet() },
+            )
+            assertEquals(PlaybackDemand.ACTIVE to 0, demands.poll(5, TimeUnit.SECONDS))
+            ended = true
+            session.reportIntent()
+            assertEquals(PlaybackDemand.END to 1, demands.poll(5, TimeUnit.SECONDS))
+        } finally {
+            session.end()
+            scope.cancel()
+        }
+    }
+
     /**
      * The ask always settles. A stalled viewer waiting on something nothing
      * will resolve is worse than the guess the client would have made.

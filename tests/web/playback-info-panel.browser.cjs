@@ -258,6 +258,43 @@ test("pointer: Info → topic → Overview → strip → Expand → close",async
   }finally{await browser.close();}
 });
 
+test("dropped frames during real playback put the sentence on Overview and Playback health, and focus stays",async()=>{
+  const {browser,page,errors,decisions}=await openPlayer({width:1440,height:810});
+  try{
+    await page.evaluate(()=>{playerActivity();document.getElementById("statsbtn").focus();});
+    await page.keyboard.press("Enter");
+    await page.waitForFunction(()=>document.querySelector('#statsov [data-pi-key="topic:health"]'));
+    await page.waitForFunction(()=>bufferRunway(document.getElementById("video"))>=12);
+    const row=()=>page.evaluate(()=>{const r=document.querySelector('#statsov [data-pi-key="topic:health"]');
+      return {text:r.innerText,label:r.getAttribute("aria-label"),glyphs:r.querySelectorAll(".pi-line svg").length,focused:document.activeElement===r};});
+    assert.doesNotMatch((await row()).text,/Frames keep/);
+    // The browser's own counter, with a steady loss added from here on.
+    await page.evaluate(()=>{const v=document.getElementById("video"),from=performance.now(),real=v.getVideoPlaybackQuality.bind(v);
+      v.getVideoPlaybackQuality=()=>{const q=real();return {totalVideoFrames:q.totalVideoFrames,corruptedVideoFrames:0,
+        droppedVideoFrames:q.droppedVideoFrames+Math.floor((performance.now()-from)/200)};};
+      document.querySelector('#statsov [data-pi-key="topic:health"]').focus();});
+    const asked=decisions.length;
+    await page.waitForFunction(()=>/Frames keep dropping during playback/.test(document.querySelector('#statsov [data-pi-key="topic:health"]').innerText),null,{timeout:15000});
+    const shown=await row();
+    assert.match(shown.text,/s buffered · 0 interruptions/);
+    assert.match(shown.label,/^Playback health, [\d.]+ seconds buffered, 0 interruptions, warning, frames keep dropping during playback$/);
+    assert.deepEqual([shown.glyphs,shown.focused],[1,true],"its own glyph, and the row keeps focus");
+    await shot(page,"finding-overview");
+    await page.keyboard.press("Enter");
+    await page.waitForFunction(()=>PI_PLAYER.page==="health");
+    const health=await page.evaluate(()=>document.querySelector("#statsov .pi-body").innerText);
+    assert.match(health,/^(Warning:\s*)?Frames keep dropping during playback\./);
+    // This title offers no lower quality, so nothing is suggested.
+    assert.doesNotMatch(health,/Try a lower quality/);
+    await page.evaluate(()=>{PLAYER.ladder=[{height:480,total_kbps:2000}];updateStats();});
+    await page.waitForFunction(()=>/Try a lower quality\./.test(document.querySelector("#statsov .pi-body").innerText));
+    await shot(page,"finding-health");
+    assert.equal(await page.evaluate(()=>document.getElementById("video").paused),false);
+    assert.equal(decisions.length,asked,"the sentence never changes the stream");
+    assert.deepEqual(errors,[]);
+  }finally{await browser.close();}
+});
+
 test("under the docking threshold the panel is a sheet and the picture keeps its box",async()=>{
   const {browser,page,errors}=await openPlayer({width:1200,height:760});
   try{

@@ -79,6 +79,7 @@ class PlaybackInfoContractTest {
             "Delivered: Copied from the file, unchanged\nFor the display: This display reports HDR10+ support and can use it"),
         decoder = "c2.android.hevc.decoder",
         stalls = 2,
+        finding = FrameDropReading(lowerQualityOffered = true),
         observedRate = "18 Mb/s",
         streamRate = "12 Mb/s",
         startedIn = "1.2 s",

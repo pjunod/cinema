@@ -1,0 +1,9 @@
+# Seeking back after the end moved the player inside the session the client
+# had just told the server to release; every object answered 410.
+[[fixes]]
+id = "android.seek-after-title-end"
+commits = ["258866ac118d6ba464f574f15e7e0cccb2e318f5"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt"
+source_anchor = "if (seeksInsideSession(sessionIsVod, sessionEndedByClient())) {"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackPolicyTest.kt"
+test_anchor = "fun aSeekAfterTheTitleEndedOpensASessionInsteadOfSeekingTheReleasedOne()"

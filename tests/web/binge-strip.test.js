@@ -176,7 +176,9 @@ test("the consent line is in the start dialog and every opening of the join card
     assertNamed(d.body, d.id);
     assert.match(d.body, /aria-labelledby="binge-(start|join)-label"/, `${d.id}: the Start at picker is a labelled group`);
   }
-  assert.equal(start.title, "Severance");
+  assert.equal(start.title, "Binge Severance");
+  assert.ok(start.body.includes(ctx.esc(COPY["rules.removal"])), "what is removed, before starting");
+  assert.ok(start.body.includes(ctx.esc(COPY["rules.approval_unnamed"])), "who has to approve");
   assert.match(start.body, />Start<\/button>/, "no approver yet: the button reads Start");
   assert.match(start.body, /Keeps 3 episodes ready ahead of each person, and 1 episode behind\./);
   assert.match(ask.body, new RegExp(ctx.esc(COPY.what_comes_back).replace(/[.?*+^$()[\]{}|\\]/g, "\\$&")));
@@ -228,9 +230,12 @@ test("the Home rail draws plans, invitations and open plans, and nothing without
   assert.doesNotMatch(html, /open-47|Shogun/, "nor one on a show they are starting a binge on");
   assert.ok(html.indexOf("Severance") < html.indexOf("Pluribus"), "open plans come after the person's own");
   assert.match(html, /href="#\/item\/100"[\s\S]*Binging · keeping 3 episodes ready[\s\S]*Next S1 E7/);
+  assert.match(html, /Next S1 E7<\/span><span class="s binge-card-line">With sam and guest</, "who else is watching along");
   assert.doesNotMatch(html, /plan-45/, "a plan with no local show has no card");
   assert.ok(html.indexOf("Slow Horses") < html.indexOf("Severance"), "invitations come first");
   assertNamed(html, "rail");
+  const held = {...overview, plans: [{...overview.plans[0], waiting: "group", waiting_for: [3]}]};
+  assert.match(ctx.bingeRailHtml({overview: held, items, people: []}), /binge-card-line">Waiting for sam to catch up</, "what the plan waits for");
   assert.equal(ctx.bingeRailHtml(null), "");
   assert.equal(ctx.bingeRailHtml({overview: {supported: true, plans: [], local: {}}, items: {}, people: []}), "");
 });
