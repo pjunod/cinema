@@ -326,9 +326,9 @@ internal fun encoreMeta(item: Item, durationMs: Long? = item.runtime_ms): String
 internal fun EncoreMessage(message: String, action: String, onAction: () -> Unit, arrives: Boolean = true) {
     val focus = remember { androidx.compose.ui.focus.FocusRequester() }
     tv.plurx.app.ui.components.RequestInitialFocus(focus, enabled = arrives)
-    Box(Modifier.fillMaxSize().padding(horizontal = EncoreTvEdge), contentAlignment = Alignment.Center) {
+    Box(Modifier.fillMaxSize().padding(horizontal = pageSide()).padding(bottom = if (LocalEncoreTouch.current) encoreCovered() else 0.dp), contentAlignment = Alignment.Center) {
         androidx.compose.foundation.layout.Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(16.dp)) {
-            Text(message, color = OnBg, style = MaterialTheme.typography.bodyLarge)
+            Text(message, color = OnBg, style = MaterialTheme.typography.bodyLarge, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
             EncoreButton(action, onAction, modifier = Modifier.focusRequester(focus), primary = true)
         }
     }
@@ -336,7 +336,9 @@ internal fun EncoreMessage(message: String, action: String, onAction: () -> Unit
 
 /** A search field on a television: Select types into it ([tvTextEntry]). */
 @Composable
-internal fun EncoreField(value: String, onValueChange: (String) -> Unit, placeholder: String, modifier: Modifier = Modifier, height: Dp = 44.dp) {
+internal fun EncoreField(value: String, onValueChange: (String) -> Unit, placeholder: String, modifier: Modifier = Modifier, height: Dp = 44.dp, trailing: (@Composable () -> Unit)? = null) {
+    val touch = LocalEncoreTouch.current
+    val shape = if (touch) encoreCorner() else CircleShape
     val entry = tvTextEntry(arrowsLeave = true)
     var focused by remember { mutableStateOf(false) }
     BasicTextField(
@@ -350,8 +352,9 @@ internal fun EncoreField(value: String, onValueChange: (String) -> Unit, placeho
             .semantics { contentDescription = placeholder },
         decorationBox = { field ->
             Row(
-                Modifier.fillMaxWidth().height(height).background(SurfaceColor, CircleShape)
-                    .border(if (focused) 3.dp else 1.dp, if (focused) MarqueeFocusWhite else Outline, CircleShape).padding(horizontal = 18.dp),
+                Modifier.fillMaxWidth().height(height).background(SurfaceColor, shape)
+                    .border(if (!focused) 1.dp else if (touch) 2.dp else 3.dp, if (!focused) Outline else if (touch) Muted else MarqueeFocusWhite, shape)
+                    .padding(start = if (touch) 14.dp else 18.dp, end = if (trailing != null) 2.dp else 18.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
@@ -360,6 +363,7 @@ internal fun EncoreField(value: String, onValueChange: (String) -> Unit, placeho
                     if (value.isEmpty()) Text(placeholder, color = Muted, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     field()
                 }
+                trailing?.invoke()
             }
         },
     )

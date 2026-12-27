@@ -130,6 +130,19 @@ internal fun EncoreStatusShade(scrolled: Boolean) {
     if (scrolled) Box(Modifier.fillMaxWidth().windowInsetsTopHeight(WindowInsets.statusBars).background(Bg.copy(alpha = 0.88f)))
 }
 
+/** What a page is called. */
+@Composable
+internal fun EncorePageTitle(text: String, modifier: Modifier = Modifier) = Text(
+    text, color = OnBg, fontSize = 28.sp, lineHeight = 34.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis,
+    modifier = modifier.semantics { heading() },
+)
+
+/** A control of a page's header: an icon with nothing drawn around it. */
+@Composable
+internal fun EncorePlainIcon(icon: ImageVector, description: String, onClick: () -> Unit, modifier: Modifier = Modifier) = Box(
+    modifier.size(48.dp).clip(CircleShape).clickable(role = Role.Button, onClick = onClick), contentAlignment = Alignment.Center,
+) { Icon(icon, contentDescription = description, tint = OnBg, modifier = Modifier.size(24.dp)) }
+
 /** What a row or a part of a page is called. */
 @Composable
 internal fun EncoreHeading(text: String, modifier: Modifier = Modifier) = Text(

@@ -54,7 +54,8 @@ fun RowScreen(
     val preferences by vm.preferences.collectAsStateWithLifecycle()
     val formFactor = currentFormFactor()
     val side = pageSide()
-    val posterWidth = (preferences.posterSize.widthDp * formFactor.posterScale()).dp
+    val touch = LocalEncoreTouch.current
+    val posterWidth = posterWidth(preferences.posterSize)
     // Kept with the page, so coming back from a title shows the same cards at once.
     var shown by rememberEntryPresentation("row:shown", rowId) { mutableStateOf<List<Item>>(emptyList()) }
     var total by rememberEntryPresentation("row:total", rowId) { mutableStateOf(0) }
@@ -114,7 +115,7 @@ fun RowScreen(
     itemFocus.Arrive(shown.map { it.id }, enabled = television && (direct || (backFocused && backSettled)), complete = !loading) { index ->
         if (grid.layoutInfo.visibleItemsInfo.none { it.index == index }) grid.scrollToItem(index)
     }
-    Column(Modifier.fillMaxSize().navigationBarsPadding()) {
+    Column(Modifier.fillMaxSize().then(if (touch) Modifier.encorePageSides() else Modifier.navigationBarsPadding())) {
         SafeTopRow(Modifier.fillMaxWidth().padding(start = side - 12.dp, end = side, top = 8.dp)) {
             TvIconButton(onClick = onBack, modifier = Modifier.focusRequester(backFocus).onFocusChanged {
                 if (backFocused && backSettled && !it.isFocused) itemFocus.settled = true
@@ -139,10 +140,10 @@ fun RowScreen(
             }
             else -> LazyVerticalGrid(
                 state = grid,
-                columns = GridCells.Adaptive(minSize = posterWidth),
-                contentPadding = PaddingValues(start = side, end = side, top = 8.dp, bottom = 32.dp + LocalShellInsets.current.bottom),
-                horizontalArrangement = Arrangement.spacedBy(16.dp),
-                verticalArrangement = Arrangement.spacedBy(22.dp),
+                columns = if (touch) encoreColumns(preferences.posterSize) else GridCells.Adaptive(minSize = posterWidth),
+                contentPadding = PaddingValues(start = side, end = side, top = 8.dp, bottom = if (touch) 16.dp + encoreCovered() else 32.dp + LocalShellInsets.current.bottom),
+                horizontalArrangement = Arrangement.spacedBy(if (touch) encoreGap() else 16.dp),
+                verticalArrangement = Arrangement.spacedBy(if (touch) 16.dp else 22.dp),
             ) {
                 itemsIndexed(shown, key = { _, item -> item.id }) { index, item -> PosterCard(item, modifier = itemFocus.card(item.id, index), width = posterWidth) { onOpenItem(item.id) } }
             }

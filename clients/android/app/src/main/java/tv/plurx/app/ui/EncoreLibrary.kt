@@ -1,6 +1,16 @@
 package tv.plurx.app.ui
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.drag
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -12,7 +22,19 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.setProgress
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
@@ -30,10 +52,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import tv.plurx.app.data.Item
 import tv.plurx.app.remote.RemoteOutcome
 import tv.plurx.app.remote.remoteAction
 import tv.plurx.app.ui.theme.Muted
 import tv.plurx.app.ui.theme.OnBg
+import tv.plurx.app.ui.theme.Palette
+import kotlin.math.roundToInt
 
 /** What a library holds, in its own words. */
 internal fun libraryNoun(kind: String?, count: Int): String = when (kind) {
@@ -101,16 +126,119 @@ internal fun EncoreLibraryToolbar(
     }
 }
 
+/**
+ * A library's name, its count under it and a search that opens in their
+ * place, on a phone and a tablet (ENCORE-DESIGN-CONTRACT.md §5.2). A null
+ * [query] means the title is not being searched.
+ */
+@Composable
+internal fun EncoreTouchLibraryHeader(
+    title: String,
+    count: String?,
+    onBack: (() -> Unit)?,
+    query: String?,
+    onQuery: (String) -> Unit,
+    onSearch: () -> Unit,
+    onClearSearch: () -> Unit,
+    field: Modifier,
+    /** Beside the title, where the window is wide enough for them. */
+    choices: (@Composable (Modifier) -> Unit)?,
+) {
+    val side = pageSide()
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(start = if (onBack == null) side else side - 12.dp, end = side - 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        onBack?.let { EncorePlainIcon(Icons.AutoMirrored.Filled.ArrowBack, "Back", it, Modifier.remoteAction("library:back", "Back") { it(); RemoteOutcome.Applied }) }
+        if (query != null) {
+            EncoreField(query, onQuery, "Find a title", field.weight(1f).padding(end = if (choices == null) 12.dp else 0.dp), height = 48.dp) {
+                EncorePlainIcon(Icons.Filled.Close, "Close search", onClearSearch)
+            }
+        } else {
+            Column(if (choices == null) Modifier.weight(1f) else Modifier.widthIn(max = 360.dp)) {
+                Text(title, color = OnBg, fontSize = 26.sp, lineHeight = 30.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.semantics { heading() })
+                count?.let { Text(it, color = Muted, fontSize = 13.sp, maxLines = 1) }
+            }
+            EncorePlainIcon(Icons.Filled.Search, "Find a title", onSearch)
+        }
+        choices?.invoke(Modifier.weight(1f).padding(start = 8.dp, end = 12.dp))
+    }
+}
+
+private val JumpLetters = listOf("#") + ('A'..'Z').map { it.toString() }
+
+/** The width the letters take at a grid's end. */
+internal val EncoreScrubberWidth = 33.dp
+
+/**
+ * The first title filed at [letter] or after it, for a list in title order;
+ * -1 when none is that far on.
+ */
+internal fun libraryJump(titles: List<Item>, letter: String): Int {
+    val wanted = JumpLetters.indexOf(letter)
+    return titles.indexOfFirst { JumpLetters.indexOf(libraryLetter(it)) >= wanted }
+}
+
+/**
+ * # and A to Z down the end of a grid: a tap or a drag goes to a letter, and
+ * [current] is where the grid is now. The letters keep one size, as they are
+ * one control; a screen reader steps through them. A window too low for all
+ * of them shows every second or third, and still reaches the rest.
+ */
+@Composable
+internal fun EncoreScrubber(current: String, onLetter: (String) -> Unit, modifier: Modifier = Modifier) {
+    val pick by rememberUpdatedState(onLetter)
+    val at = JumpLetters.indexOf(current).coerceAtLeast(0)
+    BoxWithConstraints(modifier.width(EncoreScrubberWidth), contentAlignment = Alignment.TopCenter) {
+        val pitch = minOf(20.dp, maxHeight / JumpLetters.size)
+        val step = if (pitch >= 14.dp) 1 else if (pitch >= 7.dp) 2 else 3
+        val letterSize = with(LocalDensity.current) { 12.dp.toSp() }
+        Box(
+            Modifier.fillMaxWidth().height(pitch * JumpLetters.size).testTag("library-scrubber")
+                .semantics {
+                    contentDescription = "Jump to a letter"
+                    stateDescription = JumpLetters[at]
+                    progressBarRangeInfo = ProgressBarRangeInfo(at.toFloat(), 0f..(JumpLetters.size - 1).toFloat(), JumpLetters.size - 2)
+                    setProgress { value -> pick(JumpLetters[value.roundToInt().coerceIn(JumpLetters.indices)]); true }
+                }
+                .pointerInput(Unit) {
+                    awaitEachGesture {
+                        var last = -1
+                        fun reach(y: Float) {
+                            val index = (y / size.height * JumpLetters.size).toInt().coerceIn(JumpLetters.indices)
+                            if (index != last) { last = index; pick(JumpLetters[index]) }
+                        }
+                        val down = awaitFirstDown()
+                        down.consume()
+                        reach(down.position.y)
+                        drag(down.id) { it.consume(); reach(it.position.y) }
+                    }
+                },
+        ) {
+            JumpLetters.forEachIndexed { index, letter ->
+                if (index % step != 0 && index != at || index % step == 0 && step > 1 && index != at && kotlin.math.abs(index - at) < step) return@forEachIndexed
+                Box(
+                    Modifier.align(Alignment.TopCenter).offset(y = pitch * index + (pitch - 20.dp) / 2).size(20.dp)
+                        .then(if (index == at) Modifier.background(Palette.accentFill, CircleShape) else Modifier),
+                    contentAlignment = Alignment.Center,
+                ) { Text(letter, color = if (index == at) Palette.onAccent else Muted, fontSize = letterSize, lineHeight = letterSize, fontWeight = FontWeight.SemiBold, modifier = Modifier.clearAndSetSemantics {}) }
+            }
+        }
+    }
+}
+
 /** One entry of the line that jumps to a group of rows: a way through the page, so never amber. */
 @Composable
 internal fun EncoreJump(label: String, onClick: () -> Unit, modifier: Modifier = Modifier) {
+    val target = if (LocalEncoreTouch.current) 48.dp else 32.dp
     var focused by remember { mutableStateOf(false) }
     Box(
         modifier
             .onFocusChanged { focused = it.isFocused }
             .encoreFocusFill(focused, CircleShape)
             .clickable(role = Role.Button, onClick = onClick)
-            .heightIn(min = 32.dp).widthIn(min = 32.dp).padding(horizontal = 10.dp),
+            .heightIn(min = target).widthIn(min = target).padding(horizontal = 10.dp),
         contentAlignment = Alignment.Center,
     ) { Text(label, color = encoreInk(focused, Muted), fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1) }
 }

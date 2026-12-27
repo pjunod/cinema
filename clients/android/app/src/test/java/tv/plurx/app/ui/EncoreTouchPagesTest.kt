@@ -2,14 +2,23 @@ package tv.plurx.app.ui
 
 import android.app.Application
 import androidx.activity.ComponentActivity
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertHeightIsAtLeast
+import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.assertTouchHeightIsEqualTo
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onLast
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.MainScope
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -22,7 +31,10 @@ import org.robolectric.annotation.GraphicsMode
 import tv.plurx.app.data.Hubs
 import tv.plurx.app.data.Item
 import tv.plurx.app.data.Library
+import tv.plurx.app.data.LibraryPresentation
+import tv.plurx.app.data.Page
 import tv.plurx.app.data.PosterSize
+import tv.plurx.app.data.ViewerPreferences
 import tv.plurx.app.data.Watch
 
 private const val PHONE = "w412dp-h892dp-port-xhdpi"
@@ -85,5 +97,58 @@ class EncoreTouchPagesTest {
         rig.asked.clear()
         rig.tap("Try again")
         assertTrue(rig.asked.any { it.first == "hubs" })
+    }
+
+    private val letters = ('A'..'Z').flatMap { letter -> (1..20).map { "$letter film %02d".format(it) } }.mapIndexed { index, title ->
+        Item(id = index + 1L, kind = "movie", title = title, sort_title = title.lowercase(), year = 2020)
+    }
+
+    private fun library(size: PosterSize = PosterSize.Medium) {
+        val pagers = mutableMapOf<String, LibraryPager>()
+        rig.host(touch = true) {
+            LibraryScreen(
+                listOf(1), "Movies", ViewerPreferences(libraryPresentation = LibraryPresentation.Grid, posterSize = size), "movie",
+                { sort -> pagers.getOrPut(sort) { LibraryPager(listOf(1), sort, MainScope()) { _, offset, _ -> Page(letters.drop(offset).take(200), total = letters.size) } } },
+                onOpenItem = { did += "open $it" }, onBack = {}, onPresenceChange = {},
+            )
+        }
+        rig.await("A film 01")
+    }
+
+    /** Posters side by side in the grid's first row. */
+    private fun across() = compose.onAllNodes(hasText("A film", substring = true)).fetchSemanticsNodes().map { it.boundsInRoot }.let { all -> all.count { it.top == all.minOf { card -> card.top } } }
+
+    @Test fun aPhonesLibraryStandsThreePostersAcrossAtMedium() { library(); assertEquals(3, across()) }
+    @Test fun andFourAtSmall() { library(PosterSize.Small); assertEquals(4, across()) }
+    @Test fun andTwoAtLarge() { library(PosterSize.Large); assertEquals(2, across()) }
+    @Test @Config(qualifiers = TABLET) fun aTabletsLibraryUsesItsWidth() { library(); assertTrue("${across()} across", across() >= 7) }
+
+    @Test fun aLibrarysChoicesNameTheirValueAndOpenInASheetWithItTicked() {
+        library()
+        assertTrue(rig.shows("520 movies"))
+        listOf("Sort:", "Show:", "Files:", "View:").forEach { compose.onNode(hasText(it, substring = true) and hasClickAction()).performScrollTo().assertTouchHeightIsEqualTo(48.dp) }
+        compose.onNode(hasText("Show:") and hasClickAction()).performSemanticsAction(SemanticsActions.OnClick)
+        rig.settle()
+        compose.onNode(hasText("Everything") and hasClickAction()).assertIsSelected()
+        rig.tap("Watched")
+        rig.await("No titles match this filter.")
+        assertTrue(rig.shows("Watched"))
+        assertTrue(rig.shows("0 of 520 movies"))
+    }
+
+    @Test fun aLetterIsReachedThoughItsTitlesWereNotLoadedYet() {
+        library()
+        assertFalse(rig.shows("S film"))
+        compose.onNodeWithTag("library-scrubber").performTouchInput { down(Offset(centerX, height * 19.5f / 27)); up() }
+        rig.await("S film 01")
+        assertEquals("S", compose.onNodeWithTag("library-scrubber").fetchSemanticsNode().config[SemanticsProperties.StateDescription])
+        compose.onNodeWithTag("library-scrubber").performSemanticsAction(SemanticsActions.SetProgress) { it(2f) }
+        rig.await("B film 01")
+    }
+
+    @Test fun titlesAreFiledWithoutTheirArticle() {
+        val titles = listOf("9 Lives", "Anchor", "The Long Tide", "Zephyr").map { Item(id = 1, kind = "movie", title = it) }
+        assertEquals(listOf(0, 1, 2, 2, 3), listOf("#", "A", "B", "L", "M").map { libraryJump(titles, it) })
+        assertEquals(-1, libraryJump(titles.dropLast(1), "Q"))
     }
 }
