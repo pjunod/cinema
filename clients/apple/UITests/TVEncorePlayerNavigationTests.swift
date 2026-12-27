@@ -40,6 +40,12 @@ final class TVEncorePlayerNavigationTests: TVNavigationTestCase {
         XCTAssertTrue(playNext.waitForExistence(timeout: 10), app.debugDescription)
         let current = playNext.isSelected ? playNext : stop, other = playNext.isSelected ? stop : playNext
         assertFocus(current, in: app, context: "Encore player More opens on the current choice")
+        for heading in ["When this episode ends", "Help"] {
+            XCTAssertTrue(app.staticTexts[heading].exists, "More has no heading \(heading): \(app.debugDescription)")
+        }
+        XCTAssertLessThanOrEqual(current.frame.maxX, app.frame.maxX - 80, "The panel ends on the safe edge")
+        let keepCopy = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Keep a reusable copy")).firstMatch
+        XCTAssertTrue(["On", "Off"].contains(keepCopy.value as? String ?? ""), "A row says what it is set to: \(keepCopy.debugDescription)")
         remote.press(.menu)
         assertFocus(more, in: app, context: "Encore player Back restores More")
 
