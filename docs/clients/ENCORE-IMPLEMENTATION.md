@@ -575,3 +575,21 @@ Not run: no tvOS 17 or iPadOS 17 runtime is installed. The older container
 was drawn on the current system through a debug switch. There, Live TV in
 full screen fails its journey in Standard as it does on main (controls
 that do not hide, focus lost after a panel); that is not fixed here.
+
+The device walk gained three television steps the review asked for: Next
+up cards stay equally tall under a long episode name; a playing channel
+does not take focus back from a viewer who moved to another row; after
+the Home key in full screen and reopening the app, Back stays in Live TV
+and a second Back goes Home. The walk's server broadcasts two seconds of
+the silent clip as a live channel for them. Rehearsed on an emulator: 169
+steps with the player, 130 without, none failed, and each new step was
+seen to fail with its condition broken. Leaving the app stops the channel,
+so full screen ends by itself and the list says so on return. The run on
+the Hisense follows this commit; its result is in the pull request's
+description. The touch walk was not rerun on the changed seed data.
+
+Seen on the emulator and left: with its screen forced to 1920×1080 the
+live picture in full screen was drawn at 82% (the forced size over the
+real one; the view and surface both measured the whole screen); and once,
+after the emulator's decoder failed, the player crashed while closing in
+`rememberFoldNight`, code this change does not touch.
