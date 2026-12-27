@@ -855,24 +855,10 @@ impl NativeDesktopOutage {
         &self,
         node_id: &str,
     ) -> Result<bool, plurx_core::error::StoreError> {
-        use plurx_core::store::adaptive_resource_attempts::{
-            AdaptiveResourceAttemptStore, AttemptInventoryQuery,
-        };
-
         let sqlite = self.sqlite.upgrade().ok_or_else(|| {
             plurx_core::error::StoreError::Task("native SQLite owner has retired".into())
         })?;
-        // An admitted claim can time out at its caller while the blocking
-        // SQLite worker still owns the write.
-        sqlite.wait_for_pending_operations().await;
-        let page = sqlite
-            .unclosed_adaptive_attempts(&AttemptInventoryQuery {
-                worker_node_id: node_id.to_owned(),
-                after_attempt_id: None,
-                limit: 1,
-            })
-            .await?;
-        Ok(page.entries.is_empty() && page.next_cursor.is_none())
+        sqlite.settled_adaptive_inventory_is_empty(node_id).await
     }
 }
 
