@@ -361,6 +361,8 @@ struct MarqueeTVPillButtonStyle: ButtonStyle {
     var horizontalPadding: CGFloat = 34
     var cornerRadius: CGFloat? = nil
     var restingFill = false
+    /// The current tab's label at rest. Encore writes it in the accent.
+    var selectedInk: Color = Palette.onBg
 
     func makeBody(configuration: Configuration) -> Body {
         Body(configuration: configuration, style: self)
@@ -377,7 +379,7 @@ struct MarqueeTVPillButtonStyle: ButtonStyle {
             let shape = RoundedRectangle(cornerRadius: style.cornerRadius ?? style.height / 2, style: .continuous)
             configuration.label
                 .font(.system(size: MarqueeTVMetrics.body, weight: style.selected || isFocused ? .semibold : .medium))
-                .foregroundStyle(isFocused ? MarqueeTVFocus.ink : (style.selected ? Palette.onBg : (style.restingFill ? Palette.onBg : Palette.muted)))
+                .foregroundStyle(isFocused ? MarqueeTVFocus.ink : (style.selected ? style.selectedInk : (style.restingFill ? Palette.onBg : Palette.muted)))
                 .padding(.horizontal, style.horizontalPadding)
                 .frame(minHeight: style.height)
                 .background {
@@ -414,8 +416,20 @@ struct MarqueeTVTopBar: View {
     let selected: HomeTab
     let attention: Int
     let select: (HomeTab) -> Void
+    @Environment(\.encoreLayout) private var encore
+    @FocusState private var focused: HomeTab?
 
-    var body: some View {
+    private var selectedInk: Color { encore ? Palette.tint : Palette.onBg }
+    /// Encore keeps Recordings inside Live TV, so its count rides there.
+    private var attentionTab: HomeTab { tabs.contains(.recordings) ? .recordings : .liveTv }
+
+    @ViewBuilder var body: some View {
+        // Up from the content lands on the tab the viewer is on (ATV-09).
+        // Marquee still takes the tab nearest above.
+        if encore { bar.defaultFocus($focused, selected, priority: .userInitiated) } else { bar }
+    }
+
+    private var bar: some View {
         ZStack {
             HStack(spacing: 12) {
                 Circle().fill(Palette.accentFill).frame(width: 14, height: 14)
@@ -428,7 +442,8 @@ struct MarqueeTVTopBar: View {
                         .font(.system(size: 30, weight: .medium))
                         .frame(width: 66, height: 66)
                 }
-                .buttonStyle(MarqueeTVPillButtonStyle(selected: selected == .settings, height: 66, horizontalPadding: 0, restingFill: true))
+                .buttonStyle(MarqueeTVPillButtonStyle(selected: selected == .settings, height: 66, horizontalPadding: 0, restingFill: true, selectedInk: selectedInk))
+                .focused($focused, equals: .settings)
                 .accessibilityLabel(HomeTab.settings.title)
                 .accessibilityIdentifier("viewer-tab-" + HomeTab.settings.title)
                 .accessibilityAddTraits(selected == .settings ? .isSelected : [])
@@ -439,7 +454,7 @@ struct MarqueeTVTopBar: View {
                         HStack(spacing: 12) {
                             if tab == .search { Image(systemName: "magnifyingglass") }
                             Text(tab.title).lineLimit(1).fixedSize()
-                            if tab == .recordings && attention > 0 {
+                            if tab == attentionTab && attention > 0 {
                                 Text(String(attention))
                                     .font(.system(size: MarqueeTVMetrics.secondary, weight: .bold))
                                     .padding(.horizontal, 8)
@@ -448,8 +463,9 @@ struct MarqueeTVTopBar: View {
                             }
                         }
                     }
-                    .buttonStyle(MarqueeTVPillButtonStyle(selected: selected == tab, height: 66, horizontalPadding: 30))
-                    .accessibilityLabel(tab == .recordings && attention > 0 ? "Recordings, \(attention) need attention" : tab.title)
+                    .buttonStyle(MarqueeTVPillButtonStyle(selected: selected == tab, height: 66, horizontalPadding: 30, selectedInk: selectedInk))
+                    .focused($focused, equals: tab)
+                    .accessibilityLabel(tab == attentionTab && attention > 0 ? "\(tab.title), \(attention) \(tab == .recordings ? "" : "recordings ")need attention" : tab.title)
                     .accessibilityIdentifier("viewer-tab-" + tab.title)
                     .accessibilityAddTraits(selected == tab ? .isSelected : [])
                 }
@@ -464,6 +480,8 @@ struct MarqueeTVTopBar: View {
         // background so they never run under the wordmark or the pill.
         .background(Palette.bg.ignoresSafeArea(edges: [.top, .horizontal]))
         .focusSection()
+        // Contain, or this name replaces every tab's own.
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("marquee-top-bar")
     }
 }
@@ -673,6 +691,7 @@ struct MarqueeTVDetailLayout<Background: View, Actions: View, Selection: View, N
     @ViewBuilder let notice: Notice
     @ViewBuilder let rows: Rows
     @ViewBuilder let info: Info
+    @Environment(\.pageMargin) private var pageMargin
 
     var body: some View {
         VStack(alignment: .leading, spacing: MarqueeTVMetrics.rowSpacing) {
@@ -689,10 +708,11 @@ struct MarqueeTVDetailLayout<Background: View, Actions: View, Selection: View, N
                         .padding(.leading, -MarqueeTVMetrics.safeArea.leading)
                         .padding(.trailing, -MarqueeTVMetrics.safeArea.trailing)
                 }
-            // The shared rows inset themselves by `screenHPad`; this page already
-            // sits inside the safe area, so take that back to keep one left edge.
+            // The shared rows inset themselves by the page margin; this page
+            // already sits inside the safe area, so take that back to keep one
+            // left edge.
             Group { rows }
-                .padding(.horizontal, -screenHPad)
+                .padding(.horizontal, -pageMargin)
             info
         }
         .frame(maxWidth: .infinity, alignment: .leading)

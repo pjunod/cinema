@@ -326,6 +326,7 @@ struct RemoteChoicePanel: View {
     #else
     /// Over video the card stays clear of the transport row beneath it.
     private var visibleRows: Int { backdrop == .video ? 8 : 11 }
+    @Environment(\.encoreLayout) private var encoreLayout
     #endif
     var body: some View {
         framedList
@@ -369,6 +370,31 @@ struct RemoteChoicePanel: View {
         }
         .environment(\.colorScheme, .dark)
         #else
+        if encoreLayout {
+            // The native sheet or popover is the card; this is its list.
+            EncoreChoiceList(title: title) {
+                ForEach(choices) { choice in choiceRow(choice) }
+            }
+        } else {
+            card
+        }
+        #endif
+    }
+
+    #if os(iOS)
+    private func choiceRow(_ choice: RemoteChoice) -> some View {
+        EncoreChoiceRow(label: choice.label, detail: choice.detail, selected: choice.selected, isLast: choice.id == choices.last?.id) {
+            navigation.performPhysicalAction { commit(choice) }
+        }
+        .focused($nativeChoice, equals: "choice:" + choice.id)
+        .id("choice:" + choice.id)
+        .accessibilityIdentifier("choice:" + choice.id)
+        .remoteControl("choice:" + choice.id, label: choice.label, managesFocus: false, observesPhysicalActivation: false, admission: admission) {
+            commit(choice)
+        }
+    }
+
+    private var card: some View {
         RemoteChoicePanelBounds {
             if choices.count + 1 > visibleRows {
                 ScrollView { list }.frame(maxHeight: CGFloat(visibleRows) * 60 + 110)
@@ -384,8 +410,8 @@ struct RemoteChoicePanel: View {
         .overlay {
             RoundedRectangle(cornerRadius: 24, style: .continuous).stroke(Palette.outline, lineWidth: 1)
         }
-        #endif
     }
+    #endif
     private var list: some View {
         VStack(alignment: .leading, spacing: RemoteChoicePanelMetrics.rowSpacing) {
             Text(title)
@@ -485,9 +511,16 @@ struct RemoteChoicePanel: View {
         #endif
         enterPanel()
     }
+    /// Encore's sheet has no Close row; swiping or tapping outside closes it.
+    private var closeKeys: [String] {
+        #if os(iOS)
+        if encoreLayout { return [] }
+        #endif
+        return ["choice:close"]
+    }
     private func enterPanel() {
         navigation.enterChoicePanel(scope: scope,
-                                    keys: choices.map { "choice:" + $0.id } + ["choice:close"],
+                                    keys: choices.map { "choice:" + $0.id } + closeKeys,
                                     selected: choices.first(where: \.selected).map { "choice:" + $0.id })
     }
 }
@@ -558,9 +591,13 @@ extension EnvironmentValues {
 private struct RemoteChoicePresentation<Panel: View>: ViewModifier {
     @EnvironmentObject private var navigation: RemoteNavigationCoordinator
     @Binding var isPresented: Bool
+    #if os(tvOS)
     @State private var token = UUID()
     @State private var presentedScope: String?
     @State private var modalIdentity: UUID?
+    #else
+    @Environment(\.encoreLayout) private var encoreLayout
+    #endif
     let scope: String
     let backdrop: RemoteChoiceBackdrop
     let onDismiss: () -> Void
@@ -594,7 +631,11 @@ private struct RemoteChoicePresentation<Panel: View>: ViewModifier {
             .modifier(RemoteChoiceExitAdapter(navigation: navigation))
         }
         #else
-        content.overlay { if isPresented { panel() } }
+        content
+            .overlay { if isPresented && !encoreLayout { panel() } }
+            .encoreChoicePresentation(
+                isPresented: Binding(get: { isPresented && encoreLayout }, set: { if !$0 { isPresented = false } }),
+                scope: scope, onDismiss: onDismiss, panel: panel)
         #endif
     }
 }

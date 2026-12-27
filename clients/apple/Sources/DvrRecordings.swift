@@ -706,8 +706,8 @@ struct DvrRecordingsPanel: View {
             ScrollView(.horizontal) {
                 HStack(spacing: 12) {
                     ForEach(DvrRecordingsChip.allCases) { entry in chipButton(entry) }
-                }.padding(12)
-            }.tvNavigationFocusSection()
+                }.encoreRailPadding(12)
+            }.encoreRail().tvNavigationFocusSection()
             #else
             Picker("Recording view", selection: $chip) {
                 ForEach(DvrRecordingsChip.allCases) { entry in
@@ -740,6 +740,7 @@ struct DvrRecordingsPanel: View {
             case .sharedLibraries: SharedLibrariesView()
             case .sharedLibrary(let library, let parent, let title): SharedLibraryItemsView(library: library, parent: parent, title: title)
             case .sharedItem(let reference, let library): SharedLibraryDetailView(reference: reference, library: library)
+            case .page: EmptyView() // Opened by the shell, never from a recording.
             }
         }
         #endif
@@ -1279,7 +1280,7 @@ struct DvrRecordingsRootView: View {
             }
             DvrRecordingsPanel(dvr: dvr, now: now)
         }
-        .padding()
+        .encorePagePadding()
         .background(Palette.bg)
         .navigationTitle("Recordings")
         .task { await dvr.load(origin: model.origin, token: Session.shared.credentials.token) }
@@ -1333,7 +1334,7 @@ struct DvrCaptureActivityView: View {
                     #endif
                 }
             }
-            .padding()
+            .encorePagePadding()
         }
         .background(Palette.bg)
         .navigationTitle("Recording activity")
@@ -1436,7 +1437,7 @@ struct DvrRecordingDetailView: View {
                     Text(message).font(LiveTvType.tertiary).foregroundStyle(Palette.muted)
                 }
             }
-            .padding()
+            .encorePagePadding()
         }
         .background(Palette.bg)
         .navigationTitle("Recording details")

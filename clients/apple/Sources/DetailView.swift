@@ -641,11 +641,25 @@ private extension EnvironmentValues {
 /// growing wider than the compact device that contains it.
 struct DetailBodyFrame<Content: View>: View {
     @Environment(\.detailViewportWidth) private var viewportWidth
+    @Environment(\.encoreLayout) private var encoreLayout
     @ViewBuilder let content: Content
+
+    private var keepsPageEdge: Bool {
+        #if os(tvOS)
+        encoreLayout
+        #else
+        false
+        #endif
+    }
 
     @ViewBuilder
     var body: some View {
-        if let viewportWidth {
+        if keepsPageEdge {
+            // Encore on television has one edge; a centred column has its own.
+            content
+                .frame(maxWidth: DetailLayoutMetrics.maximumBodyWidth, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        } else if let viewportWidth {
             content
                 .frame(
                     width: DetailLayoutMetrics.bodyWidth(in: viewportWidth),
@@ -656,7 +670,7 @@ struct DetailBodyFrame<Content: View>: View {
             content
                 .frame(maxWidth: DetailLayoutMetrics.maximumBodyWidth, alignment: .leading)
                 .frame(maxWidth: .infinity, alignment: .center)
-                .padding(.horizontal, screenHPad)
+                .pageMargin()
         }
     }
 }
@@ -3896,7 +3910,7 @@ extension DetailView {
                     }
                 }
             }
-            .padding(.horizontal, screenHPad)
+            .pageMargin()
             .padding(.bottom, 32)
         }
     }

@@ -16,7 +16,23 @@ final class ViewerDestinationController: UIViewController {
     var accessibilityNavigation = false
     var makeRoot: ((HomeTab) -> AnyView)?
 
-    override func loadView() { view = UIView(); view.backgroundColor = .clear }
+    override func loadView() {
+        #if os(iOS)
+        let root = EncorePageTouches()
+        root.page = { [weak self] point in
+            guard let self, self.layout == .encore, let encore = self.encoreGeometry,
+                  !encore.chromeFrame(in: self.view.bounds.inset(by: self.view.safeAreaInsets)).contains(point) else { return nil }
+            return self.activeHost?.view
+        }
+        view = root
+        #else
+        view = UIView()
+        #endif
+        view.backgroundColor = .clear
+    }
+    #if os(iOS)
+    private var encoreGeometry: EncoreShellGeometry?
+    #endif
     override var shouldAutomaticallyForwardAppearanceMethods: Bool { false }
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
@@ -83,6 +99,22 @@ final class ViewerDestinationController: UIViewController {
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         let bounds = view.bounds.inset(by: view.safeAreaInsets)
+        #if os(iOS)
+        let owner = activeHost
+        if layout == .encore {
+            let encore = EncoreShellGeometry(phone: HomeTab.usesPhoneBar,
+                                             compact: traitCollection.horizontalSizeClass == .compact, width: bounds.width,
+                                             sidebarOpen: UserDefaults.standard.bool(forKey: EncoreShellMetrics.sidebarKey))
+            encoreGeometry = encore
+            header?.view.isHidden = true
+            chrome?.view.frame = bounds
+            owner?.additionalSafeAreaInsets = encore.contentInsets
+            owner?.view.frame = CGRect(x: view.bounds.minX + encore.leading, y: view.bounds.minY,
+                                       width: view.bounds.width - encore.leading, height: view.bounds.height)
+            return
+        }
+        if owner?.additionalSafeAreaInsets != .zero { owner?.additionalSafeAreaInsets = .zero }
+        #endif
         #if os(tvOS)
         let rail = layout == .meridian
         let railWidth: CGFloat = expanded ? 232 : 88
@@ -162,6 +194,8 @@ extension HomeTab {
         switch self {
         case .home: return "Home"
         case .libraries: return "Libraries"
+        case .movies: return "Movies"
+        case .shows: return "Shows"
         case .liveTv: return "Live TV"
         case .recordings: return "Recordings"
         case .libraryChannels: return "Channels"
@@ -174,6 +208,8 @@ extension HomeTab {
         switch self {
         case .home: return "house"
         case .libraries: return "rectangle.stack"
+        case .movies: return "film"
+        case .shows: return "tv.inset.filled"
         case .liveTv: return "tv"
         case .recordings: return "record.circle"
         case .libraryChannels: return "play.rectangle.on.rectangle"
@@ -231,11 +267,14 @@ struct ViewerNavigationChrome: View {
     @ViewBuilder var body: some View {
         #if os(tvOS)
         if model.layout.isMarqueeFamily {
-            MarqueeTVTopBar(tabs: tabs, selected: navigation.selectedTab, attention: attention, select: select)
+            MarqueeTVTopBar(tabs: model.layout == .encore ? model.encoreTelevisionTabs : tabs,
+                            selected: navigation.selectedTab, attention: attention, select: select)
                 .environment(\.remoteNavigationScope, navigation.rootScope)
         } else { railOrBar }
         #else
-        railOrBar
+        if model.layout == .encore {
+            EncoreNavigationChrome(attention: attention, select: select, selectSource: selectSource)
+        } else { railOrBar }
         #endif
     }
 
@@ -499,12 +538,14 @@ struct SwiftUIViewerDestinationHost: View {
 
     @StateObject private var nativeChrome = SwiftUITabChromeState()
     #if os(iOS)
+    @AppStorage(EncoreShellMetrics.sidebarKey) private var encoreSidebarOpen = false
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     /// On a phone's native bar only five destinations have an entry. The
     /// other screens stay in the tab view and keep their state. The rule
     /// follows the device, not the width: a phone keeps its bottom bar in
     /// landscape too, and a tablet squeezed narrow keeps the system's tabs.
     private func offPhoneBar(_ tab: HomeTab) -> Bool {
-        HomeTab.usesPhoneBar && layout != .meridian
+        HomeTab.usesPhoneBar && layout != .meridian && layout != .encore
             && !HomeTab.phoneBar(visible: visibleTabs, selection: selection).contains(tab)
     }
     #endif
@@ -515,13 +556,15 @@ struct SwiftUIViewerDestinationHost: View {
             chromeFocusRequested: layout == .meridian && chromeFocusRequested,
             accent: Palette.tint)
     }
-    /// Marquee draws its own top tab pill on tvOS; on iPhone and iPad it uses
+    /// Marquee and Encore draw their own top tab pill on tvOS; on iPhone and
+    /// iPad Marquee uses
     /// the native tab container (`.sidebarAdaptable`), so it keeps that bar.
     private var marqueeOwnsBar: Bool {
         #if os(tvOS)
         layout.isMarqueeFamily
         #else
-        false
+        // Encore draws its own pill and sidebar on iPhone and iPad.
+        layout == .encore
         #endif
     }
     private var hidesStandardBar: Bool {
@@ -541,14 +584,21 @@ struct SwiftUIViewerDestinationHost: View {
             let barHeight: CGFloat = 80
             #else
             let rail = meridian && geometry.size.width >= 600
-            let railWidth: CGFloat = rail ? (geometry.size.width >= 1100 ? 232 : 88) : 0
+            let encore = layout == .encore ? EncoreShellGeometry(
+                phone: HomeTab.usesPhoneBar, compact: horizontalSizeClass == .compact,
+                width: geometry.size.width, sidebarOpen: encoreSidebarOpen) : nil
+            let railWidth: CGFloat = encore?.leading ?? (rail ? (geometry.size.width >= 1100 ? 232 : 88) : 0)
             let barHeight: CGFloat = accessibilityNavigation ? 96 : 72
             #endif
             let headerHeight: CGFloat = rail ? 64 : 0
             let bottomHeight: CGFloat = meridian && !rail ? barHeight : 0
             // Marquee's top bar is on a destination's root screen only; a
             // pushed screen takes the full height, as Standard's tabs do.
+            #if os(tvOS)
             let marqueeBar = marqueeOwnsBar && !standardNavigationIsPushed
+            #else
+            let marqueeBar = false
+            #endif
             let topHeight: CGFloat = marqueeBar ? MarqueeTVMetrics.barHeight + MarqueeTVMetrics.barGap : 0
 
             // The tab view always occupies the same structural position. Layout
@@ -567,6 +617,15 @@ struct SwiftUIViewerDestinationHost: View {
                         .frame(width: geometry.size.width, height: MarqueeTVMetrics.barHeight)
                 }
 
+                #if os(iOS)
+                if encore != nil {
+                    chrome
+                        .frame(width: geometry.size.width, height: geometry.size.height)
+                        // A keyboard covers the bar, as it does the system's.
+                        .ignoresSafeArea(.keyboard)
+                }
+                #endif
+
                 if meridian {
                     chrome
                         .frame(width: rail ? railWidth : geometry.size.width,
@@ -583,6 +642,11 @@ struct SwiftUIViewerDestinationHost: View {
                         .accessibilityHidden(expanded)
                 }
             }
+            #if os(iOS)
+            .onChange(of: encore?.contentInsets ?? .zero, initial: true) { _, insets in
+                nativeChrome.setContentInsets(insets)
+            }
+            #endif
         }
         .onChange(of: configuration, initial: true) { _, value in nativeChrome.configure(value) }
         .onChange(of: expanded) { wasExpanded, isExpanded in
@@ -618,7 +682,7 @@ struct SwiftUIViewerDestinationHost: View {
                 .badge(tab == .recordings ? recordingsAttention : 0)
                 // Hide only native tab entries; SwiftUI retains their content
                 // state while Meridian supplies its own destination controls.
-                .hidden((layout == .meridian && tab != selection) || offPhoneBar(tab))
+                .hidden(((layout == .meridian || layout == .encore) && tab != selection) || offPhoneBar(tab))
                 #endif
             }
         }
@@ -656,6 +720,8 @@ private final class SwiftUITabChromeState: ObservableObject {
     #if os(iOS)
     private var savedSidebarHidden = true
     private var capturedSidebar = false
+    /// Room Encore's floating chrome takes from every page's safe area.
+    private var contentInsets: UIEdgeInsets = .zero
     /// The accent last set on the native bar; nil until Marquee sets one.
     private var appliedTint: Color?
     #endif
@@ -703,6 +769,17 @@ private final class SwiftUITabChromeState: ObservableObject {
     }
     #endif
 
+    #if os(iOS)
+    /// Set on the tab controller, so pushed pages inherit it and content still
+    /// scrolls behind the chrome. Zero for every other layout.
+    func setContentInsets(_ insets: UIEdgeInsets) {
+        contentInsets = insets
+        scheduleUpdate()
+    }
+    /// Meridian and Encore draw their own sidebar; the system's stays closed.
+    private func ownsSidebar(_ layout: ViewerLayout) -> Bool { layout == .meridian || layout == .encore }
+    #endif
+
     func configure(_ value: SwiftUITabChromeConfiguration) {
         configuration = value
         scheduleUpdate()
@@ -741,7 +818,7 @@ private final class SwiftUITabChromeState: ObservableObject {
     private func apply() {
         guard let tabs, let configuration else { return }
         #if os(iOS)
-        if configuration.layout == .meridian {
+        if ownsSidebar(configuration.layout) {
             // Only Standard's sidebar is the viewer's choice; a controller
             // rediscovered while Meridian already hid it keeps the saved one.
             if appliedLayout == .standard || !capturedSidebar {
@@ -749,9 +826,12 @@ private final class SwiftUITabChromeState: ObservableObject {
                 capturedSidebar = true
             }
             if !tabs.sidebar.isHidden { tabs.sidebar.isHidden = true }
-        } else if appliedLayout == .meridian {
+        } else if let appliedLayout, ownsSidebar(appliedLayout) {
             if tabs.sidebar.isHidden != savedSidebarHidden { tabs.sidebar.isHidden = savedSidebarHidden }
         }
+        #endif
+        #if os(iOS)
+        if tabs.additionalSafeAreaInsets != contentInsets { tabs.additionalSafeAreaInsets = contentInsets }
         #endif
         if tabs.isTabBarHidden != configuration.hideBar {
             tabs.setTabBarHidden(configuration.hideBar, animated: false)

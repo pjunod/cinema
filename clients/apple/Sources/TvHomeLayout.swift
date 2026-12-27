@@ -166,7 +166,7 @@ struct TvTheaterHero: View {
             .padding(.top, 12)
         }
         .frame(maxWidth: 900, alignment: .leading)
-        .padding(.horizontal, screenHPad)
+        .pageMargin()
         .padding(.vertical, 36)
         .frame(maxWidth: .infinity, minHeight: standardTheater ? 540 : 360, alignment: .leading)
         .background {

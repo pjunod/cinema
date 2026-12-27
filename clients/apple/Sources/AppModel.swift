@@ -44,6 +44,10 @@ final class AppModel: ObservableObject {
     @Published var titleActionError: String?
     @Published var comingSoon: [ComingSoonEntry] = []
     @Published var libraries: [Library] = []
+    /// Whether another server's libraries are shared with this viewer. Nil
+    /// until the server has answered; Encore on television then keeps one
+    /// Libraries tab, so nothing is out of reach meanwhile.
+    @Published var hasSharedLibraries: Bool?
     @Published var libraryPreviews: [Int: [Item]] = [:]
     @Published var homeLoading = true
     @Published var homeError: String?

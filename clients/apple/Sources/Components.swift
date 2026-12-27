@@ -810,7 +810,7 @@ struct MediaRow: View {
                     Spacer()
                     #endif
                 }
-                .padding(.horizontal, screenHPad)
+                .pageMargin()
 
                 ScrollViewReader { proxy in
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -856,9 +856,10 @@ struct MediaRow: View {
                             }
                         }
                     }
-                    .padding(.horizontal, screenHPad)
+                    .pageMargin()
 
                 }
+                .encoreRail()
                 .onChange(of: remoteNavigation.focusRequestRevision) { _, _ in
                     guard let shelf = remoteShelf, let key = remoteNavigation.requestedFocus,
                           let id = Self.realizedItemID(key: key, shelf: shelf) else { return }
@@ -972,7 +973,7 @@ struct ComingSoonRow: View {
                     .font(.headline.weight(.semibold))
                     #endif
                     .foregroundColor(Palette.onBg)
-                    .padding(.horizontal, screenHPad)
+                    .pageMargin()
                 ScrollViewReader { proxy in
                 ScrollView(.horizontal, showsIndicators: false) {
                     MediaShelf(spacing: comingSoonSpacing, itemCount: entries.count) {
@@ -989,9 +990,10 @@ struct ComingSoonRow: View {
                             }
                         }
                     }
-                    .padding(.horizontal, screenHPad)
+                    .pageMargin()
 
                 }
+                .encoreRail()
                 .onChange(of: navigation.focusRequestRevision) { _, _ in
                     let key = navigation.requestedFocus
                     let prefix = "shelf:3:comingsoon:"

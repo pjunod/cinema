@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import plurx
 
@@ -45,4 +46,139 @@ final class EncoreTests: XCTestCase {
             XCTAssertEqual(navigation.paths[.home], [.item(7), .item(8)])
         }
     }
+
+    // MARK: Destinations
+
+    private let everything = ServerFeatures.all
+
+    func testTheTelevisionHasMoviesAndShowsForOneLibraryOfEach() {
+        XCTAssertEqual(EncoreNavigation.televisionTabs(libraryKinds: ["show", "movie"], shared: false, features: everything),
+                       [.home, .movies, .shows, .liveTv, .search])
+        XCTAssertEqual(EncoreNavigation.televisionTabs(libraryKinds: ["movie"], shared: false, features: everything),
+                       [.home, .movies, .liveTv, .search])
+    }
+
+    func testAnyOtherOrSharedLibraryMakesOneLibrariesTab() {
+        for kinds in [["movie", "movie", "show"], ["movie", "show", "home"], ["movie", "book"], []] {
+            XCTAssertEqual(EncoreNavigation.televisionTabs(libraryKinds: kinds, shared: false, features: everything),
+                           [.home, .libraries, .liveTv, .search], "\(kinds)")
+        }
+        for shared in [true, nil] {
+            XCTAssertEqual(EncoreNavigation.televisionTabs(libraryKinds: ["movie", "show"], shared: shared, features: everything),
+                           [.home, .libraries, .liveTv, .search])
+        }
+    }
+
+    func testWithoutLiveTVItsOtherViewsStayInReachAndThePillStaysAtFive() {
+        func tabs(recordings: Bool, channels: Bool) -> [HomeTab] {
+            EncoreNavigation.televisionTabs(libraryKinds: ["movie", "show"], shared: false,
+                features: ServerFeatures(liveTv: false, recordings: recordings, sharedLibraries: true, libraryChannels: channels))
+        }
+        XCTAssertEqual(tabs(recordings: false, channels: false), [.home, .movies, .shows, .search])
+        XCTAssertEqual(tabs(recordings: true, channels: false), [.home, .movies, .shows, .recordings, .search])
+        XCTAssertEqual(tabs(recordings: true, channels: true), [.home, .libraries, .recordings, .libraryChannels, .search])
+    }
+
+    func testPhoneAndTabletTabsFollowOnlyWhatTheServerHas() {
+        XCTAssertEqual(EncoreNavigation.phoneTabs(everything), [.home, .libraries, .liveTv, .libraryChannels, .search])
+        XCTAssertEqual(EncoreNavigation.tabletTabs(everything), [.home, .libraries, .liveTv, .libraryChannels])
+        XCTAssertEqual(EncoreNavigation.profileTabs(everything), [.recordings, .downloads, .settings])
+        let plain = ServerFeatures(liveTv: false, recordings: false, sharedLibraries: false, libraryChannels: false)
+        XCTAssertEqual(EncoreNavigation.phoneTabs(plain), [.home, .libraries, .search])
+        XCTAssertEqual(EncoreNavigation.profileTabs(plain), [.downloads, .settings])
+    }
+
+    private func library(_ kind: String) -> LibraryCollection {
+        LibraryCollection(id: "category:" + kind, title: kind, kind: kind, libraries: [])
+    }
+
+    /// Settings is where the layout is chosen, so the pages to keep are the
+    /// ones behind it.
+    func testEnteringEncoreMovesALibraryToItsTabAndLeavingMovesItBack() {
+        let films = library("movie")
+        let before = EncoreNavigation.Placement(tab: .settings, paths: [.libraries: [.collection(films), .item(7)], .home: [.item(1)]])
+        let inside = EncoreNavigation.place(before, tabs: [.home, .movies, .shows, .liveTv, .search], collection: library)
+        XCTAssertEqual(inside.tab, .settings)
+        XCTAssertEqual(inside.paths[.movies], [.item(7)])
+        XCTAssertEqual(inside.paths[.libraries], [])
+        XCTAssertEqual(inside.paths[.home], [.item(1)])
+        let after = EncoreNavigation.place(inside, tabs: nil, collection: library)
+        XCTAssertEqual(after.tab, .settings)
+        XCTAssertEqual(after.paths[.libraries], [.collection(films), .item(7)])
+        XCTAssertNil(after.paths[.movies])
+        XCTAssertEqual(EncoreNavigation.place(after, tabs: nil, collection: library), after, "Settled")
+    }
+
+    func testALibraryTabThatGoesAwayLeavesTheViewerOnTheSamePage() {
+        let on = EncoreNavigation.Placement(tab: .shows, paths: [.shows: [.item(9)], .movies: [.item(7)]])
+        let moved = EncoreNavigation.place(on, tabs: [.home, .libraries, .liveTv, .search], collection: library)
+        XCTAssertEqual(moved.tab, .libraries)
+        XCTAssertEqual(moved.paths[.libraries], [.collection(library("show")), .item(9)])
+    }
+
+    func testRecordingsAndChannelsOpenInsideLiveTV() {
+        let tabs: [HomeTab] = [.home, .movies, .shows, .liveTv, .search]
+        let recordings = EncoreNavigation.place(.init(tab: .recordings, paths: [:]), tabs: tabs, collection: library)
+        XCTAssertEqual(recordings.tab, .liveTv)
+        XCTAssertEqual(recordings.liveView, .recordings)
+        let channels = EncoreNavigation.place(.init(tab: .libraryChannels, paths: [:]), tabs: tabs, collection: library)
+        XCTAssertEqual(channels.liveView, .channels)
+        for tab in [HomeTab.recordings, .libraryChannels] {
+            let elsewhere = EncoreNavigation.Placement(tab: tab, paths: [:])
+            XCTAssertEqual(EncoreNavigation.place(elsewhere, tabs: nil, collection: library), elsewhere, "Other layouts keep their tabs")
+        }
+    }
+
+    func testChannelsIsNeverTheSavedLiveTVView() throws {
+        let name = "EncoreTests.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        LiveTvBrowseView.guide.persist(defaults)
+        LiveTvBrowseView.channels.persist(defaults)
+        XCTAssertEqual(LiveTvBrowseView.persisted(defaults), .guide)
+    }
+
+    // MARK: Page edge
+
+    func testATelevisionPageAddsNothingToTheSafeArea() {
+        #if os(tvOS)
+        XCTAssertEqual(EncoreMetrics.pageMargin, 0)
+        #else
+        XCTAssertEqual(EncoreMetrics.pageMargin, screenHPad)
+        #endif
+        XCTAssertEqual(EnvironmentValues().pageMargin, screenHPad, "Every other layout keeps its margin")
+    }
+
+    #if os(iOS)
+    // MARK: Containers
+
+    func testAPhoneKeepsTheBottomPillAndATabletGetsAPillOrASidebar() {
+        for width in [375.0, 440, 932] {
+            for compact in [true, false] {
+                let phone = EncoreShellGeometry(phone: true, compact: compact, width: width, sidebarOpen: true)
+                XCTAssertEqual(phone.style, .bottomPill)
+                XCTAssertEqual(phone.contentInsets.bottom, EncoreShellMetrics.bottomInset)
+                XCTAssertEqual(phone.leading, 0)
+            }
+        }
+        XCTAssertEqual(EncoreShellGeometry(phone: false, compact: true, width: 507, sidebarOpen: true).style, .bottomPill)
+        XCTAssertEqual(EncoreShellGeometry(phone: false, compact: false, width: 678, sidebarOpen: true).style, .topPill)
+        XCTAssertEqual(EncoreShellGeometry(phone: false, compact: false, width: 834, sidebarOpen: false).style, .topPill)
+        let sidebar = EncoreShellGeometry(phone: false, compact: false, width: 834, sidebarOpen: true)
+        XCTAssertEqual(sidebar.style, .sidebar)
+        XCTAssertEqual(sidebar.leading, EncoreShellMetrics.sidebarWidth)
+        XCTAssertEqual(sidebar.contentInsets, .zero)
+    }
+
+    func testAPopoverPointsAtTheControlThatOpenedIt() {
+        let page = CGRect(x: 272, y: 0, width: 900, height: 800)
+        let opener = CGRect(x: 600, y: 100, width: 80, height: 44)
+        XCTAssertEqual(EncoreChoicePresentationMetrics.anchor(opener: opener, presenter: page),
+                       CGRect(x: 328, y: 100, width: 80, height: 44))
+        XCTAssertEqual(EncoreChoicePresentationMetrics.anchor(opener: nil, presenter: page).midX, 450.5)
+        XCTAssertFalse(EncoreChoicePresentationMetrics.isPopover(phone: true, compact: false))
+        XCTAssertFalse(EncoreChoicePresentationMetrics.isPopover(phone: false, compact: true))
+        XCTAssertTrue(EncoreChoicePresentationMetrics.isPopover(phone: false, compact: false))
+    }
+    #endif
 }

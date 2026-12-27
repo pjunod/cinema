@@ -368,7 +368,7 @@ struct CustomRowRail: View {
                     .font(.headline.weight(.semibold))
                     #endif
                     .foregroundColor(Palette.onBg)
-                    .padding(.horizontal, screenHPad)
+                    .pageMargin()
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(alignment: .top, spacing: spacing) {
                         ForEach(body_.items) { item in
@@ -388,8 +388,9 @@ struct CustomRowRail: View {
                             .accessibilityIdentifier("custom-row-see-all-\(rowId)")
                         }
                     }
-                    .padding(.horizontal, screenHPad)
+                    .pageMargin()
                 }
+                .encoreRail()
             }
             .padding(.vertical, 10)
             .tvNavigationFocusSection()
@@ -440,10 +441,11 @@ struct CustomRowGrid: View {
                     .onAppear { if item.id == items.last?.id { Task { await loadMore() } } }
                 }
             }
-            .padding(.horizontal, screenHPad)
+            .pageMargin()
             if loading { ProgressView().padding() }
             if failed { Text("Couldn't load this row").foregroundStyle(Palette.muted).padding() }
         }
+        .encorePageScroll()
         .background(Palette.bg.ignoresSafeArea())
         .navigationTitle(title)
         .onTitleChange { items = items.applyingReaderState(of: $0) }

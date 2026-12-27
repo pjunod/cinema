@@ -24,7 +24,7 @@ struct SearchView: View {
                 TextField("Search movies, shows, and episodes", text: $query,
                           prompt: Text("Search movies, shows, and episodes").foregroundColor(Palette.muted))
                     .foregroundStyle(Palette.onBg)
-                    .padding(.horizontal, screenHPad)
+                    .pageMargin()
                     .padding(.top, 8)
                     .remoteControl("search:field", label: "Search") {}
                 #endif
@@ -36,17 +36,18 @@ struct SearchView: View {
                             .shelfActionButtonStyle()
                             .accessibilityIdentifier("search:retry")
                             .remoteControl("search:retry", label: "Retry search") { retryGeneration += 1 }
-                    }.padding(.horizontal, screenHPad)
+                    }.pageMargin()
                 }
                 if searching {
                     ProgressView("Searching…").tint(Palette.accent)
-                        .padding(.horizontal, screenHPad)
+                        .pageMargin()
                 }
                 ScrollView {
                     searchContent
-                    .padding(.horizontal, screenHPad)
+                    .pageMargin()
                     .padding(.bottom, 36)
                 }
+                .encorePageScroll()
             }
         .background(Palette.bg.ignoresSafeArea())
         .navigationTitle("Search")
