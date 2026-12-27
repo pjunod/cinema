@@ -19,6 +19,9 @@ final class TVNavigationServer: @unchecked Sendable {
     /// A lineup that looks like one: twelve stations with formats, synopses
     /// and programmes of different lengths. `news` is the one that tunes.
     private let liveLineup: Bool
+    /// Home's title is an episode that plays, with two audio tracks, two
+    /// subtitles and a quality ladder.
+    private let playableEpisode: Bool
     private var failHome = false
     private var failConnection = false
     func setHomeFailure(_ value: Bool) { queue.sync { failHome = value } }
@@ -33,9 +36,10 @@ final class TVNavigationServer: @unchecked Sendable {
     // Stay beyond the 240-second native case budget, including authentication and focus setup.
     private let channelProgrammeDurationMs: Int64 = 600_000
 
+    var requests: [String] { queue.sync { requestCounts.keys.sorted() } }
     func requestCount(_ path: String) -> Int { queue.sync { requestCounts[path, default: 0] } }
 
-    init(itemCount: Int = 416, includeShows: Bool = false, failSearch: Bool = false, playableTitles: Bool = false, playableShared: Bool = false, homeTitles: Bool = false, guideChannelCount: Int = 2, activeDvrRecording: Bool = false, titleBackdrop: Bool = false, titleLogo: Bool = false, liveLineup: Bool = false) throws {
+    init(itemCount: Int = 416, includeShows: Bool = false, failSearch: Bool = false, playableTitles: Bool = false, playableShared: Bool = false, homeTitles: Bool = false, guideChannelCount: Int = 2, activeDvrRecording: Bool = false, titleBackdrop: Bool = false, titleLogo: Bool = false, liveLineup: Bool = false, playableEpisode: Bool = false) throws {
         self.itemCount = itemCount
         self.includeShows = includeShows
         self.failSearch = failSearch
@@ -46,6 +50,7 @@ final class TVNavigationServer: @unchecked Sendable {
         self.titleBackdrop = titleBackdrop
         self.titleLogo = titleLogo
         self.liveLineup = liveLineup
+        self.playableEpisode = playableEpisode
         self.activeDvrRecording = activeDvrRecording
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
@@ -198,7 +203,9 @@ final class TVNavigationServer: @unchecked Sendable {
         case "/api/v1/ai-subtitles/preferences": value = ["language": "eng", "mode": "auto"]
         case "/api/v1/server": value = ["name": "Library fixture", "instance_id": "library-fixture"]
         case "/api/v1/hubs":
-            value = ["recently_added": homeTitles ? [["id": 1, "library_id": 1, "kind": "movie", "title": "A Movie 0"]] : []]
+            value = ["recently_added": playableEpisode
+                ? [["id": 10003, "library_id": 2, "kind": "episode", "title": "The Crossing", "show_title": "Harbor Lights", "season_number": 2, "episode_number": 4]]
+                : homeTitles ? [["id": 1, "library_id": 1, "kind": "movie", "title": "A Movie 0"]] : []]
         case "/api/v1/libraries":
             var libraries: [[String: Any]] = [["id": 1, "name": "Movies", "kind": "movie"]]
             if includeShows { libraries.append(["id": 2, "name": "Shows", "kind": "show"]) }
@@ -220,6 +227,10 @@ final class TVNavigationServer: @unchecked Sendable {
             value = ["item": ["id": 10002, "library_id": 2, "kind": "season", "title": "Fixture season"],
                      "files": [], "children": [["id": 10003, "library_id": 2, "kind": "episode",
                                                    "title": "Fixture episode", "season_number": 1, "episode_number": 1]]]
+        case "/api/v1/items/10003" where playableEpisode:
+            value = ["item": ["id": 10003, "library_id": 2, "kind": "episode", "title": "The Crossing", "show_title": "Harbor Lights",
+                              "season_number": 2, "episode_number": 4, "overview": "A synthetic episode."],
+                     "files": [["id": 2, "filename": "crossing.mp4", "duration_ms": 120000, "container": "mp4", "video_codec": "h264", "width": 3840, "height": 2160]]]
         case "/api/v1/items/10003":
             value = ["item": ["id": 10003, "library_id": 2, "kind": "episode", "title": "Fixture episode",
                               "overview": "Synthetic episode information without starting playback."], "files": []]
@@ -321,6 +332,17 @@ final class TVNavigationServer: @unchecked Sendable {
                      "starts_at_ms": epoch - 1000, "ends_at_ms": epoch + channelProgrammeDurationMs - 1000, "item_id": 1, "file_id": 1,
                      "position_ms": 1000, "capabilities": ["join_schedule": true, "watch_from_start": true,
                                                           "seek_while_following": false, "record": false]]
+        case "/api/v1/files/2/decision":
+            value = ["file_id": 2, "method": "direct_play", "play_url": "/fixture.mp4",
+                     "delivery": ["mode": "direct", "url": "/fixture.mp4"],
+                     "source": ["container": "mp4", "hdr": "sdr", "width": 3840, "height": 2160],
+                     "audio": [["index": 1, "codec": "aac", "channels": 6, "language": "eng", "title": "Surround", "default": true],
+                               ["index": 2, "codec": "aac", "channels": 2, "language": "fre", "title": "Stereo", "default": false]],
+                     "subtitles": [["index": 3, "codec": "subrip", "language": "eng", "default": false, "forced": false, "text": true, "native": true],
+                                   ["index": 4, "codec": "subrip", "language": "spa", "default": false, "forced": false, "text": true, "native": true]],
+                     "ladder": [["height": 1080, "total_kbps": 8000, "peak_kbps": 10000], ["height": 720, "total_kbps": 4000, "peak_kbps": 6000]]]
+        case "/api/v1/files/2/hls/sessions":
+            value = ["session_id": "fixture-episode", "playlist_url": "/fixture.mp4", "vod": true, "height": 2160, "duration_ms": 120000]
         case "/api/v1/files/1/decision":
             value = ["file_id": 1, "method": "direct_play", "play_url": "/fixture.mp4"]
         case "/api/v1/library-channels/fixture-channel/sessions":

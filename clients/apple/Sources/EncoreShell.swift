@@ -392,11 +392,23 @@ struct EncoreChoiceList<Rows: View>: View {
     }
 }
 
+/// Names a group of choices in the sheet.
+struct EncoreChoiceHeading: View {
+    let text: String
+    var body: some View {
+        Text(text).font(.footnote.weight(.semibold)).foregroundStyle(Palette.muted)
+            .padding(.horizontal, 20).padding(.top, 14).padding(.bottom, 2)
+            .accessibilityAddTraits(.isHeader)
+    }
+}
+
 struct EncoreChoiceRow: View {
     let label: String
     var detail: String?
     let selected: Bool
     var isLast = false
+    /// What the row is set to now: `On`, `Off`, `1080p`.
+    var value: String? = nil
     let action: () -> Void
 
     var body: some View {
@@ -408,6 +420,7 @@ struct EncoreChoiceRow: View {
                 }
                 .multilineTextAlignment(.leading)
                 Spacer(minLength: 12)
+                if let value { Text(value).foregroundStyle(Palette.muted) }
                 if selected {
                     Image(systemName: "checkmark").font(.body.weight(.semibold)).foregroundStyle(Palette.tint)
                         .accessibilityHidden(true)

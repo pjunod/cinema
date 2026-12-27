@@ -270,6 +270,12 @@ struct RemoteChoice: Identifiable {
         guard let section = choice.section, let at = choices.firstIndex(where: { $0.id == choice.id }) else { return nil }
         return at > 0 && choices[at - 1].section == section ? nil : section
     }
+
+    /// The last row of its section draws no line under it.
+    static func endsSection(_ choice: RemoteChoice, in choices: [RemoteChoice]) -> Bool {
+        guard let at = choices.firstIndex(where: { $0.id == choice.id }) else { return true }
+        return at + 1 == choices.count || choices[at + 1].section != choice.section
+    }
 }
 
 enum RemoteChoicePanelMetrics {
@@ -337,8 +343,8 @@ struct RemoteChoicePanel: View {
     #else
     /// Over video the card stays clear of the transport row beneath it.
     private var visibleRows: Int { backdrop == .video ? 8 : 11 }
-    @Environment(\.encoreLayout) private var encoreLayout
     #endif
+    @Environment(\.encoreLayout) private var encoreLayout
     var body: some View {
         framedList
         .remoteChoiceFocusScope(focusNamespace)
@@ -388,7 +394,10 @@ struct RemoteChoicePanel: View {
         if encoreLayout {
             // The native sheet or popover is the card; this is its list.
             EncoreChoiceList(title: title) {
-                ForEach(choices) { choice in choiceRow(choice) }
+                ForEach(choices) { choice in
+                    if let heading = RemoteChoice.heading(before: choice, in: choices) { EncoreChoiceHeading(text: heading) }
+                    choiceRow(choice)
+                }
             }
         } else {
             card
@@ -398,7 +407,7 @@ struct RemoteChoicePanel: View {
 
     #if os(iOS)
     private func choiceRow(_ choice: RemoteChoice) -> some View {
-        EncoreChoiceRow(label: choice.label, detail: choice.detail, selected: choice.selected, isLast: choice.id == choices.last?.id) {
+        EncoreChoiceRow(label: choice.label, detail: choice.detail, selected: choice.selected, isLast: RemoteChoice.endsSection(choice, in: choices), value: choice.value) {
             navigation.performPhysicalAction { commit(choice) }
         }
         .focused($nativeChoice, equals: "choice:" + choice.id)
@@ -466,7 +475,7 @@ struct RemoteChoicePanel: View {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(choice.label).lineLimit(2)
                             if let detail = choice.detail {
-                                Text(detail).font(.system(size: 22, weight: .medium)).foregroundStyle(Palette.muted).lineLimit(2)
+                                Text(detail).font(.system(size: encoreLayout ? 23 : 22, weight: .medium)).foregroundStyle(Palette.muted).lineLimit(2)
                             }
                         }
                         if let value = choice.value {
@@ -627,9 +636,8 @@ private struct RemoteChoicePresentation<Panel: View>: ViewModifier {
     @State private var token = UUID()
     @State private var presentedScope: String?
     @State private var modalIdentity: UUID?
-    #else
-    @Environment(\.encoreLayout) private var encoreLayout
     #endif
+    @Environment(\.encoreLayout) private var encoreLayout
     let scope: String
     let backdrop: RemoteChoiceBackdrop
     let onDismiss: () -> Void
@@ -655,6 +663,8 @@ private struct RemoteChoicePresentation<Panel: View>: ViewModifier {
                     .padding(RemoteChoicePanelMetrics.edgeInset)
                     .ignoresSafeArea()
             }
+            // Encore draws the panel's margin from the screen's own edge.
+            .ignoresSafeArea(edges: encoreLayout ? .horizontal : [])
             .presentationBackground(.clear)
             .background(RemoteOwnedPresentationProbe(navigation: navigation, token: token, scope: scope))
             .interactiveDismissDisabled()
