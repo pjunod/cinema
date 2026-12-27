@@ -8,7 +8,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
@@ -68,7 +67,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
@@ -526,7 +524,7 @@ private fun TouchEpisodeRow(episode: Item, still: Dp, side: Dp, state: String, s
                 modifier = Modifier.padding(6.dp).size(22.dp).background(Palette.accentFill, CircleShape).padding(4.dp),
             )
             episodeProgress(episode)?.let { fraction ->
-                Box(Modifier.align(Alignment.BottomStart).fillMaxWidth().height(4.dp).background(Color.White.copy(alpha = 0.25f))) {
+                Box(Modifier.align(Alignment.BottomStart).fillMaxWidth().height(4.dp).background(VideoChrome.text.copy(alpha = 0.25f))) {
                     Box(Modifier.fillMaxWidth(fraction).fillMaxHeight().background(Accent))
                 }
             }

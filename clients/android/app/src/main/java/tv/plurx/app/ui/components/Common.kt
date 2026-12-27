@@ -66,6 +66,7 @@ import tv.plurx.app.data.Session
 import tv.plurx.app.ui.theme.Accent
 import tv.plurx.app.ui.theme.Muted
 import tv.plurx.app.ui.theme.SurfaceHi
+import tv.plurx.app.ui.theme.VideoChrome
 import tv.plurx.app.ui.theme.Outline
 import tv.plurx.app.ui.theme.Palette
 import androidx.compose.runtime.CompositionLocalProvider
@@ -253,7 +254,7 @@ internal fun PosterCard(
             item.watch?.let { w ->
                 val pct = progressFraction(w.position_ms, w.duration_ms ?: item.runtime_ms)
                 if (pct > 0f) {
-                    if (touch) Box(Modifier.align(Alignment.BottomStart).fillMaxWidth().height(3.dp).background(Color.White.copy(alpha = 0.25f)))
+                    if (touch) Box(Modifier.align(Alignment.BottomStart).fillMaxWidth().height(3.dp).background(VideoChrome.text.copy(alpha = 0.25f)))
                     Box(
                         Modifier
                             .align(Alignment.BottomStart)
