@@ -690,7 +690,7 @@ internal fun MainNav(
             }
         }
         composable("remote-devices") { entry -> ViewerPage(nav, entry) { RemoteDeviceSettings(remote) { back(entry) } } }
-        composable("settings-diagnostics") { entry -> ViewerPage(nav, entry, behindBar = true) { EncoreDiagnostics(vm.origin) } }
+        composable("settings-diagnostics") { entry -> ViewerPage(nav, entry, behindBar = true) { EncoreDiagnostics(vm.origin) { back(entry) } } }
         composable("live-tv-settings") { entry ->
             ViewerPage(nav, entry) {
             LiveTvSettingsScreen(origin = vm.origin, onBack = { back(entry) })

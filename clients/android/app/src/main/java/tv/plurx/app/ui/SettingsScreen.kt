@@ -82,6 +82,7 @@ fun SettingsScreen(
     onOpenDiagnostics: () -> Unit = {},
 ) {
     val encoreTv = LocalEncoreTv.current
+    val encore = encoreTv || LocalEncoreTouch.current
     val preferences by vm.preferences.collectAsStateWithLifecycle()
     val offlineRecords by vm.offlineRecords.collectAsStateWithLifecycle()
     val offlineBookRecords by vm.offlineBookRecords.collectAsStateWithLifecycle()
@@ -91,7 +92,7 @@ fun SettingsScreen(
     var confirmingSignOut by rememberEntryPresentation("settings:confirmingSignOut") { mutableStateOf(false) }
     var diagnosticSignOutConfirmation by rememberEntryPresentation("settings:diagnosticSignOutConfirmation") { mutableStateOf(false) }
     val diagnosticState by tv.plurx.app.diagnostics.DiagnosticRuntime.state.collectAsStateWithLifecycle()
-    if (diagnosticSignOutConfirmation && !encoreTv) {
+    if (diagnosticSignOutConfirmation && !encore) {
         AlertDialog(onDismissRequest={ diagnosticSignOutConfirmation=false },title={ Text("Clear pending local reports and sign out?") },
             text={ Text("Unsubmitted local captures and support credentials are cleared on sign-out. Export or finish a report first to keep it. Submitted reports remain at support.") },
             confirmButton={ TextButton(onClick={ diagnosticSignOutConfirmation=false; vm.logout() }) { Text("Clear local reports and sign out") } },
@@ -115,7 +116,7 @@ fun SettingsScreen(
         it.serverInstanceId == vm.serverInstanceId && it.userId == vm.currentUserId
     }
 
-    if (confirmingSignOut && !encoreTv) {
+    if (confirmingSignOut && !encore) {
         AlertDialog(
             onDismissRequest = { confirmingSignOut = false },
             title = { Text("Keep this profile's downloads?") },
@@ -141,16 +142,17 @@ fun SettingsScreen(
         else if (currentProfileHasDownloads) confirmingSignOut = true
         else vm.logout()
     }
-    if (encoreTv) {
-        EncoreSettings(
+    if (encore) {
+        val state = SettingsState(
             vm = vm, preferences = preferences,
             audio = audio, onAudio = { audio = it; vm.setLanguages(it.first, vm.subLang) },
             liveTvLayout = TvLiveLayout.fromStorage(liveTvLayoutValue),
             onLiveTvLayout = { selected -> settingsScope.launch { deviceSettings.saveLiveTvLayout(selected.storageValue) } },
             profileStatus = profileStatus,
             onOpenLiveTvSettings = onOpenLiveTvSettings, onOpenSharing = onOpenSharing, onOpenRemotes = onOpenRemotes,
-            onOpenDiagnostics = onOpenDiagnostics, onSignOut = signOut,
+            onOpenDiagnostics = onOpenDiagnostics, onApproveDevice = { approvingDevice = true }, onSignOut = signOut,
         )
+        if (encoreTv) EncoreSettings(state) else EncoreTouchSettings(state, onBack.takeUnless { LocalTabRoot.current })
         if (diagnosticSignOutConfirmation) EncoreQuestion(
             "Clear pending local reports?",
             "Unsubmitted local captures and support credentials are cleared on sign-out. Export or finish a report first to keep it. Submitted reports remain at support.",

@@ -47,6 +47,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import tv.plurx.app.BuildConfig
 import tv.plurx.app.data.Appearance
+import tv.plurx.app.livetv.LiveTvAdminState
+import tv.plurx.app.data.OfflineQuality
+import tv.plurx.app.data.OfflineNetwork
+import tv.plurx.app.data.CloseBehaviour
 import tv.plurx.app.data.HdrDisplayPeak
 import tv.plurx.app.data.HomeGrouping
 import tv.plurx.app.data.PlaybackQuality
@@ -89,7 +93,7 @@ internal enum class SettingsCategory(val label: String) {
 }
 
 /** The rows of the pane on screen, by name, and the one the remote was last on. */
-private class PaneFocus(private val last: () -> String?, private val onRow: (String) -> Unit) {
+internal class PaneFocus(private val last: () -> String?, private val onRow: (String) -> Unit) {
     private val rows = linkedMapOf<String, FocusRequester>()
 
     /** Goes on a row, first in its modifier. */
@@ -97,28 +101,34 @@ private class PaneFocus(private val last: () -> String?, private val onRow: (Str
     fun row(name: String): Modifier {
         val requester = remember { FocusRequester() }
         DisposableEffect(name) { rows[name] = requester; onDispose { rows.remove(name, requester) } }
-        return Modifier.focusRequester(requester).onFocusChanged { if (it.isFocused) onRow(name) }
+        // On touch a row paints its own ground: the hairlines are the card showing between two rows.
+        return (if (LocalEncoreTouch.current) Modifier.background(SurfaceColor) else Modifier).focusRequester(requester).onFocusChanged { if (it.isFocused) onRow(name) }
     }
 
     /** Onto the row last used, or the pane's first. False when it has none. */
     fun enter(): Boolean = (rows[last()] ?: rows.values.firstOrNull())?.let { runCatching { it.requestFocus() }.isSuccess } ?: false
 }
 
+/** What Settings shows and where its rows lead. */
+internal class SettingsState(
+    val vm: AppViewModel,
+    val preferences: ViewerPreferences,
+    val audio: Pair<String, String>,
+    val onAudio: (Pair<String, String>) -> Unit,
+    val liveTvLayout: TvLiveLayout,
+    val onLiveTvLayout: (TvLiveLayout) -> Unit,
+    val profileStatus: String,
+    val onOpenLiveTvSettings: () -> Unit,
+    val onOpenSharing: () -> Unit,
+    val onOpenRemotes: () -> Unit,
+    val onOpenDiagnostics: () -> Unit,
+    val onApproveDevice: () -> Unit,
+    val onSignOut: () -> Unit,
+)
+
 @Composable
-internal fun EncoreSettings(
-    vm: AppViewModel,
-    preferences: ViewerPreferences,
-    audio: Pair<String, String>,
-    onAudio: (Pair<String, String>) -> Unit,
-    liveTvLayout: TvLiveLayout,
-    onLiveTvLayout: (TvLiveLayout) -> Unit,
-    profileStatus: String,
-    onOpenLiveTvSettings: () -> Unit,
-    onOpenSharing: () -> Unit,
-    onOpenRemotes: () -> Unit,
-    onOpenDiagnostics: () -> Unit,
-    onSignOut: () -> Unit,
-) {
+internal fun EncoreSettings(state: SettingsState) {
+    val vm = state.vm
     var category by rememberSaveable { mutableStateOf(SettingsCategory.Playback) }
     // Saved with the page: a row that opened another page takes focus back.
     var row by rememberSaveable { mutableStateOf<String?>(null) }
@@ -157,72 +167,124 @@ internal fun EncoreSettings(
                     Modifier.fillMaxWidth().background(SurfaceColor, MaterialTheme.shapes.large).border(1.dp, Outline, MaterialTheme.shapes.large)
                         .verticalScroll(rememberScrollState()).padding(6.dp),
                 ) {
-                    when (category) {
-                        SettingsCategory.Playback -> {
-                            Choice(pane, "Quality", "The most a title may use on this TV", preferences.playbackQuality, PlaybackQuality.entries, { it.label }, vm::setPlaybackQuality)
-                            Choice(pane, "HDR display peak", "Auto uses what the display reports", preferences.hdrDisplayPeak, HdrDisplayPeak.entries, { it.label }, vm::setHdrDisplayPeak, short = { it.label.substringBefore(" (") })
-                            Choice(pane, "Audio language", "When a title has more than one", audio, LANGS, { it.second }, onAudio)
-                            Toggle(pane, "Autoplay next episode", "Starts the next one when an episode ends", preferences.autoplayNext, vm::setAutoplayNext)
-                            Toggle(pane, "Skip intros and credits", "Moves past them without asking", preferences.autoSkip, vm::setAutoSkip)
-                            Toggle(pane, "Prepared replacement", "Changes quality without stopping the picture", preferences.preparedReplacement, vm::setPreparedReplacement)
-                            cadence.saved?.let { saved ->
-                                Toggle(pane, LiveTvSettingsCard.DisplayCadence.title, "Asks the TV for the title's own frame rate", saved.playback_display_mode_match) { if (!cadence.busy) cadence.write(LiveTvSettingsChange.DisplayModeMatch(it)) }
-                            }
-                        }
-                        SettingsCategory.Subtitles -> SubtitlesPane(pane, subtitles, preferences.subtitleReadiness, vm::setSubtitleReadiness)
-                        SettingsCategory.Appearance -> {
-                            Choice(pane, "Layout", "How Cinema is arranged on this TV", preferences.layout, ViewerLayout.entries, { it.label }, vm::setLayout)
-                            Choice(pane, "Theme", "Colours", preferences.theme, ThemeId.entries, { it.label }, vm::setTheme)
-                            Choice(pane, "Appearance", "Light or dark", preferences.appearance, Appearance.entries, { it.label }, vm::setAppearance)
-                            Choice(pane, "Poster size", "Applies to rows and libraries", preferences.posterSize, PosterSize.entries, { it.label }, vm::setPosterSize)
-                            Choice(pane, "Home layout", "How Home groups its rows", preferences.homeGrouping, HomeGrouping.entries, { it.label }, vm::setHomeGrouping)
-                        }
-                        SettingsCategory.LiveTv -> {
-                            Choice(pane, "Live TV layout", "Where the guide sits while a channel plays", liveTvLayout, TvLiveLayout.offered, { it.label }, onLiveTvLayout)
-                            Opens(pane, "Tuner, guide and recording", "On/off, tuner, guide, recording and Library channels. For administrators", onOpenLiveTvSettings)
-                        }
-                        SettingsCategory.Sharing -> Opens(pane, "Shared libraries", "Libraries shared with this server, and their status", onOpenSharing)
-                        SettingsCategory.Account -> {
-                            SettingFact("Signed in as", vm.username ?: "\u2014")
-                            SettingFact("Server", serverSettingsLabel(vm.serverName, vm.serverHostname) ?: vm.origin)
-                            Opens(pane, "Remotes and devices", "Cinema remotes, paired screens and background invitations", onOpenRemotes)
-                            Opens(pane, "Change server", "Connects this TV to another Cinema server", vm::changeServer)
-                            Opens(pane, "Sign out", "Ends this profile's session on this TV", onSignOut)
-                        }
-                        SettingsCategory.Help -> {
-                            Opens(pane, "Report a problem", "Saves a private report to send to support or finish on a phone") { openDiagnosticReport("other", null, null) }
-                            Opens(pane, "Diagnostics", "What playback, the display and captions can do on this TV", onOpenDiagnostics)
-                        }
-                        SettingsCategory.About -> {
-                            SettingFact("App version", appVersionLabel(BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE))
-                            SettingFact("Release startup profile", null, profileStatus)
-                        }
-                    }
+                    SettingsPane(state, category, pane, subtitles, cadence)
                 }
             }
         }
     }
 }
 
+/** The settings of one [category]; Encore's touch pages draw the same rows in cards. */
+@Composable
+internal fun SettingsPane(state: SettingsState, category: SettingsCategory, pane: PaneFocus, subtitles: SubtitleDefaults, cadence: LiveTvAdminState) {
+    val vm = state.vm
+    val preferences = state.preferences
+    val touch = LocalEncoreTouch.current
+    val device = if (touch) "this device" else "this TV"
+    when (category) {
+        SettingsCategory.Playback -> {
+            SettingsGroup("Picture and sound") {
+                Choice(pane, "Quality", "The most a title may use on $device", preferences.playbackQuality, PlaybackQuality.entries, { it.label }, vm::setPlaybackQuality)
+                Choice(pane, "HDR display peak", "Auto uses what the display reports", preferences.hdrDisplayPeak, HdrDisplayPeak.entries, { it.label }, vm::setHdrDisplayPeak, short = { it.label.substringBefore(" (") })
+                Choice(pane, "Audio language", "When a title has more than one", state.audio, LANGS, { it.second }, state.onAudio)
+            }
+            SettingsGroup("While you watch") {
+                Toggle(pane, "Autoplay next episode", "Starts the next one when an episode ends", preferences.autoplayNext, vm::setAutoplayNext)
+                Toggle(pane, "Skip intros and credits", "Moves past them without asking", preferences.autoSkip, vm::setAutoSkip)
+                // A foldable only: Stop keeps what closing always did.
+                if (touch && hasHinge(LocalContext.current)) Choice(pane, "When you close the phone", "What a playing title does", preferences.closeBehaviour, CloseBehaviour.entries, { it.label }, vm::setCloseBehaviour)
+                Toggle(pane, "Prepared replacement", "Changes quality without stopping the picture", preferences.preparedReplacement, vm::setPreparedReplacement)
+                cadence.saved?.let { saved ->
+                    Toggle(pane, LiveTvSettingsCard.DisplayCadence.title, "Asks the TV for the title's own frame rate", saved.playback_display_mode_match) { if (!cadence.busy) cadence.write(LiveTvSettingsChange.DisplayModeMatch(it)) }
+                }
+            }
+            if (touch) SettingsGroup("Downloads") {
+                Choice(pane, "Download quality", "For new downloads on this device", preferences.offlineQuality, OfflineQuality.entries, { it.label }, vm::setOfflineQuality, short = { it.label.substringBefore(" \u00B7") })
+                Choice(pane, "Download over", "The networks a download may use", preferences.offlineNetwork, OfflineNetwork.entries, { it.label }, vm::setOfflineNetwork)
+            }
+        }
+        SettingsCategory.Subtitles -> SubtitlesPane(pane, subtitles, preferences.subtitleReadiness, vm::setSubtitleReadiness)
+        SettingsCategory.Appearance -> {
+            SettingsGroup("Look") {
+                Choice(pane, "Layout", "How Cinema is arranged on $device", preferences.layout, ViewerLayout.entries, { it.label }, vm::setLayout)
+                Choice(pane, "Theme", "Colours", preferences.theme, ThemeId.entries, { it.label }, vm::setTheme)
+                if (touch) TouchSegments(pane, "Appearance", "Light or dark", preferences.appearance, listOf(Appearance.Dark, Appearance.Light, Appearance.System), { if (it == Appearance.System) "System" else it.label }, vm::setAppearance)
+                else Choice(pane, "Appearance", "Light or dark", preferences.appearance, Appearance.entries, { it.label }, vm::setAppearance)
+                if (touch) Choice(pane, "Home layout", "How Home groups its rows", preferences.homeGrouping, HomeGrouping.entries, { it.label }, vm::setHomeGrouping)
+            }
+            SettingsGroup("Posters") {
+                if (touch) {
+                    TouchSegments(pane, "Poster size", "Applies to rows and libraries", preferences.posterSize, PosterSize.entries, { it.label }, vm::setPosterSize)
+                    PosterPreview(vm, pane)
+                } else {
+                    Choice(pane, "Poster size", "Applies to rows and libraries", preferences.posterSize, PosterSize.entries, { it.label }, vm::setPosterSize)
+                    Choice(pane, "Home layout", "How Home groups its rows", preferences.homeGrouping, HomeGrouping.entries, { it.label }, vm::setHomeGrouping)
+                }
+            }
+        }
+        SettingsCategory.LiveTv -> SettingsGroup(null) {
+            if (!touch) Choice(pane, "Live TV layout", "Where the guide sits while a channel plays", state.liveTvLayout, TvLiveLayout.offered, { it.label }, state.onLiveTvLayout)
+            Opens(pane, "Tuner, guide and recording", "On/off, tuner, guide, recording and Library channels. For administrators", state.onOpenLiveTvSettings)
+        }
+        SettingsCategory.Sharing -> SettingsGroup(null) { Opens(pane, "Shared libraries", "Libraries shared with this server, and their status", state.onOpenSharing) }
+        SettingsCategory.Account -> {
+            SettingsGroup("Profile") {
+                SettingFact("Signed in as", vm.username ?: "\u2014")
+                SettingFact("Server", serverSettingsLabel(vm.serverName, vm.serverHostname) ?: vm.origin)
+            }
+            SettingsGroup("Devices") {
+                if (touch) {
+                    Opens(pane, "Sign in another device", "With the code or the picture it shows", state.onApproveDevice)
+                    Toggle(pane, "Offer to sign in nearby devices", "Tells you when one near you is waiting", preferences.nearbySignIn, vm::setNearbySignIn)
+                }
+                Opens(pane, "Remotes and devices", "Cinema remotes, paired screens and background invitations", state.onOpenRemotes)
+            }
+            SettingsGroup("Session") {
+                Opens(pane, "Change server", "Connects $device to another Cinema server", vm::changeServer)
+                Opens(pane, "Sign out", "Ends this profile's session on $device", state.onSignOut)
+            }
+        }
+        SettingsCategory.Help -> SettingsGroup(null) {
+            Opens(pane, "Report a problem", if (touch) "Saves a private report to send to support" else "Saves a private report to send to support or finish on a phone") { openDiagnosticReport("other", null, null) }
+            Opens(pane, "Diagnostics", "What playback, the display and captions can do on $device", state.onOpenDiagnostics)
+        }
+        SettingsCategory.About -> SettingsGroup(null) {
+            SettingFact("App version", appVersionLabel(BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE))
+            SettingFact("Release startup profile", null, state.profileStatus)
+        }
+    }
+}
+
+/** Rows that belong together. A television's pane is one card; on touch each group is, under its [title]. */
+@Composable
+private fun SettingsGroup(title: String?, rows: @Composable ColumnScope.() -> Unit) {
+    if (LocalEncoreTouch.current) TouchSettingsCard(title, rows) else Column(content = rows)
+}
+
 @Composable
 private fun SubtitlesPane(pane: PaneFocus, state: SubtitleDefaults, readiness: SubtitleReadiness, onReadiness: (SubtitleReadiness) -> Unit) {
-    state.prefs?.let { value ->
-        Choice(pane, "Show subtitles", "On your account, on every device", SubtitleModes.firstOrNull { it.first == value.mode } ?: SubtitleModes.first(), SubtitleModes, { it.second }, { state.choose(value.copy(mode = it.first)) }, short = { it.second.substringBefore(" \u00B7") })
-        val languages = subtitleLanguages(value.language)
-        Choice(pane, "Subtitle language", "On your account, on every device", languages.first { it.first == value.language }, languages, { it.second }, { state.choose(value.copy(language = it.first)) })
+    SettingsGroup("Your account and this device") {
+        state.prefs?.let { value ->
+            Choice(pane, "Show subtitles", "On your account, on every device", SubtitleModes.firstOrNull { it.first == value.mode } ?: SubtitleModes.first(), SubtitleModes, { it.second }, { state.choose(value.copy(mode = it.first)) }, short = { it.second.substringBefore(" \u00B7") })
+            val languages = subtitleLanguages(value.language)
+            Choice(pane, "Subtitle language", "On your account, on every device", languages.first { it.first == value.language }, languages, { it.second }, { state.choose(value.copy(language = it.first)) })
+        }
+        Choice(pane, "Subtitle switching", "Instant prepares subtitles from the first frame", readiness, SubtitleReadiness.entries, { it.label }, onReadiness)
     }
-    Choice(pane, "Subtitle switching", "Instant prepares subtitles from the first frame", readiness, SubtitleReadiness.entries, { it.label }, onReadiness)
     state.settings?.let { value ->
-        Text("When a title has no English subtitles", color = Muted, style = MaterialTheme.typography.labelLarge, modifier = Modifier.padding(start = 16.dp, top = 14.dp, bottom = 4.dp))
-        Toggle(pane, "Download a match", "Looks for subtitles made for this file", value.download_match) { state.choose(value.copy(download_match = it)) }
-        Toggle(pane, "Translate its other subtitles", "From another language to English", value.translate_text) { state.choose(value.copy(translate_text = it)) }
-        Toggle(pane, "Create them from the audio", "Your servers listen and write them", value.from_audio) { state.choose(value.copy(from_audio = it)) }
-        Toggle(pane, "Also ahead of time for new titles", "Before anyone presses Play", value.ahead_of_time) { state.choose(value.copy(ahead_of_time = it)) }
-        Choice(pane, "Who can start AI subtitles", null, SubtitleAudiences.firstOrNull { it.first == value.who } ?: SubtitleAudiences.first(), SubtitleAudiences, { it.second }, { state.choose(value.copy(who = it.first)) })
-        Choice(
-            pane, "AI quality", value.readiness?.summary?.let { "Ready on ${it.ready} of ${it.nodes} servers" },
-            SubtitleQualities.firstOrNull { it.first == value.quality } ?: SubtitleQualities[1], SubtitleQualities, { it.second }, { state.choose(value.copy(quality = it.first)) },
-        )
+        val missing = "When a title has no English subtitles"
+        if (!LocalEncoreTouch.current) Text(missing, color = Muted, style = MaterialTheme.typography.labelLarge, modifier = Modifier.padding(start = 16.dp, top = 14.dp, bottom = 4.dp))
+        SettingsGroup(missing) {
+            Toggle(pane, "Download a match", "Looks for subtitles made for this file", value.download_match) { state.choose(value.copy(download_match = it)) }
+            Toggle(pane, "Translate its other subtitles", "From another language to English", value.translate_text) { state.choose(value.copy(translate_text = it)) }
+            Toggle(pane, "Create them from the audio", "Your servers listen and write them", value.from_audio) { state.choose(value.copy(from_audio = it)) }
+            Toggle(pane, "Also ahead of time for new titles", "Before anyone presses Play", value.ahead_of_time) { state.choose(value.copy(ahead_of_time = it)) }
+            Choice(pane, "Who can start AI subtitles", null, SubtitleAudiences.firstOrNull { it.first == value.who } ?: SubtitleAudiences.first(), SubtitleAudiences, { it.second }, { state.choose(value.copy(who = it.first)) })
+            Choice(
+                pane, "AI quality", value.readiness?.summary?.let { "Ready on ${it.ready} of ${it.nodes} servers" },
+                SubtitleQualities.firstOrNull { it.first == value.quality } ?: SubtitleQualities[1], SubtitleQualities, { it.second }, { state.choose(value.copy(quality = it.first)) },
+            )
+        }
     }
     // A choice that applied needs no words; one that did not says why.
     if (state.status.isNotEmpty() && !state.applied) Text(state.status, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(16.dp))
@@ -259,7 +321,8 @@ private fun <T> Choice(
 
 @Composable
 private fun Toggle(pane: PaneFocus, label: String, help: String, checked: Boolean, onChange: (Boolean) -> Unit) =
-    EncoreRow(label, help, { onChange(!checked) }, pane.row(label), value = if (checked) "On" else "Off", minHeight = EncoreSettingHeight, scale = EncoreSettingScale)
+    if (LocalEncoreTouch.current) TouchToggle(label, help, checked, onChange, pane.row(label))
+    else EncoreRow(label, help, { onChange(!checked) }, pane.row(label), value = if (checked) "On" else "Off", minHeight = EncoreSettingHeight, scale = EncoreSettingScale)
 
 @Composable
 private fun Opens(pane: PaneFocus, label: String, help: String, onOpen: () -> Unit) =
@@ -268,7 +331,7 @@ private fun Opens(pane: PaneFocus, label: String, help: String, onOpen: () -> Un
 /** Something Settings states and nobody sets. */
 @Composable
 private fun SettingFact(label: String, value: String?, detail: String? = null) {
-    Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+    Row(Modifier.fillMaxWidth().background(SurfaceColor).padding(horizontal = 14.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         Column(Modifier.weight(1f)) {
             Text(label, color = OnBg, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
             detail?.let { Text(it, color = Muted, fontSize = 13.sp, lineHeight = 17.sp) }
@@ -285,25 +348,35 @@ internal fun EncoreQuestion(title: String, explanation: String, answers: List<Pa
     }), onClose)
 }
 
-/** What playback, the display and captions can do on this television. Nothing here is a setting. */
+/** What playback, the display and captions can do on this device. Nothing here is a setting. */
 @Composable
-internal fun EncoreDiagnostics(origin: String) {
+internal fun EncoreDiagnostics(origin: String, onBack: () -> Unit = {}) {
     val cadence = rememberLiveTvAdminState(origin, LiveTvAdminSurface.Playback)
     LaunchedEffect(cadence) { cadence.load() }
     val arrival = remember { FocusRequester() }
-    RequestInitialFocus(arrival)
-    Column(
+    val touch = LocalEncoreTouch.current
+    if (!touch) RequestInitialFocus(arrival)
+    if (touch) TouchSettingsPage("Diagnostics", onBack) { DiagnosticFacts(cadence, Modifier) }
+    else Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(start = EncoreTvEdge, end = EncoreTvEdge, top = 4.dp, bottom = 27.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Text("Diagnostics", color = OnBg, fontSize = 22.sp, lineHeight = 27.sp, fontWeight = FontWeight.Bold)
-        @Composable fun section(title: String, first: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) = EncoreReadable(first) {
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) { Text(title, color = Muted, style = MaterialTheme.typography.labelLarge); content() }
-        }
-        section("Refresh rate matching", arrival.let { Modifier.focusRequester(it) }) { DisplayCadenceDetails(cadence) }
-        Text("Prepared replacement", color = OnBg, style = MaterialTheme.typography.titleMedium)
-        PreparedReplacementFacts(isTelevision(LocalContext.current)) { block -> EncoreReadable { block() } }
-        Text("On-device captions", color = OnBg, style = MaterialTheme.typography.titleMedium)
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) { DeviceCaptionDeveloperRows() }
+        DiagnosticFacts(cadence, Modifier.focusRequester(arrival))
     }
+}
+
+@Composable
+private fun ColumnScope.DiagnosticFacts(cadence: LiveTvAdminState, first: Modifier) {
+    @Composable fun section(title: String, first: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) = EncoreReadable(first) {
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) { Text(title, color = Muted, style = MaterialTheme.typography.labelLarge); content() }
+    }
+    if (LocalEncoreTouch.current) {
+        Text("Refresh rate matching", color = OnBg, style = MaterialTheme.typography.titleMedium)
+        EncoreReadable { DisplayCadenceDetails(cadence) }
+    } else section("Refresh rate matching", first) { DisplayCadenceDetails(cadence) }
+    Text("Prepared replacement", color = OnBg, style = MaterialTheme.typography.titleMedium)
+    PreparedReplacementFacts(isTelevision(LocalContext.current)) { block -> EncoreReadable { block() } }
+    Text("On-device captions", color = OnBg, style = MaterialTheme.typography.titleMedium)
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) { DeviceCaptionDeveloperRows() }
 }
