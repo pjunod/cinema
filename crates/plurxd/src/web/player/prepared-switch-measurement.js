@@ -432,6 +432,7 @@ function freePreparedReplacement(p,state){
   resumePreparedIncumbentLoad(p,state);
   p.prepared=null;
   markPreparedSettlement(p,state.actionId);
+  if(state.deadline) clearPreparedDeadline(state);
   const spare=preparedVideoElement();
   state.restorePreparedFrameRate?.();
   state.restorePreparedFrameRate=null;
