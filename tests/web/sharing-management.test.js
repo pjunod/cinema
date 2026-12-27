@@ -912,7 +912,7 @@ test("pairing approval uses the typed inline code, an exact generation and no re
  assert.equal(h.requests.some(r=>r.options.method==="POST"),false,"a wrong code sends nothing");
  vm.runInContext("sharingApproveText('"+grant+"','0123 4567 89AB cdef')",h.c);await vm.runInContext("sharingApprove(0)",h.c);await settle(h);
  const posts=h.requests.filter(r=>r.options.method==="POST");assert.equal(posts.length,1);assert.equal(posts[0].path,"/api/v1/sharing/exports/"+grant+"/approve");assert.equal(posts[0].options.body,'{"expected_mutation_generation":9007199254740993,"pairing_code":"0123456789abcdef"}');
- assert.equal(h.m.state().editor,null);assert.equal(h.m.state().flash,"Pairing approved. They choose who can watch on their own Cinema.");
+ assert.equal(h.m.state().editor,null);assert.equal(h.m.state().flash,"Pairing approved. Whoever accepted it becomes a viewer, and can add others on their own Cinema.");
 });
 
 test("delete confirms inline then sends one exact DELETE per share kind without retry",async()=>{
@@ -1099,10 +1099,25 @@ test("a read worker's refusal of a change is readable",async()=>{
 });
 
 test("a refused or failing key is never reported as not set up",async()=>{
- for(const [patch,text] of [[{observation_error:"sharing_network_authorization_required"},/Tailscale refused the saved API key\. It may have expired\./],[{last_error:"sharing_network_unavailable"},/Removing ended Tailscale shares is failing/]]){
+ for(const [patch,text] of [[{observation_error:"sharing_network_authorization_required"},/Tailscale refused the saved API key\. It may have expired\./]]){
   const html=(await clusterPage([nodeRow("node-a","alpha")],clusterStatus("node-a",{configured:false,holder_reachable:false,...patch}))).element.innerHTML;
   assert.match(accountRow(html),text);assert.doesNotMatch(html,/Not set up\./);
  }
+});
+test("ended shares that stay at Tailscale have their own row with its answer, never an invitation problem",async()=>{
+ const cleanupRow=html=>html.match(/<li[^>]*>(?:(?!<\/li>).)*Removing ended shares(?:(?!<\/li>).)*<\/li>/)?.[0];
+ const page=async patch=>(await clusterPage([nodeRow("node-a","alpha")],clusterStatus("node-a",patch))).element.innerHTML;
+ let html=await page({last_error:"sharing_network_unavailable",last_error_status:400n,last_error_message:"invalid <invite>."});
+ assert.match(cleanupRow(html),/“invalid &lt;invite>” \(HTTP 400\)\. New invitations are not affected/);
+ assert.match(accountRow(html),/Ready · your Tailscale account is linked/);assert.match(html,/Removing ended shares needs attention\./);
+ html=await page({last_error:"sharing_network_authorization_required",last_error_status:403n,last_error_message:"not yours"});
+ assert.match(cleanupRow(html),/“not yours” \(HTTP 403\)/);assert.doesNotMatch(cleanupRow(html),/saved API key/);
+ html=await page({last_error:"sharing_network_authorization_required",last_error_status:401n});assert.match(cleanupRow(html),/refused the saved API key/);
+ html=await page({last_error:"sharing_authority_unavailable"});assert.match(cleanupRow(html),/\(sharing authority unavailable\)/);
+ html=await page({configured:false,holder_node_id:null,holder_reachable:false,last_error:"sharing_network_authorization_required"});
+ assert.match(cleanupRow(html),/needs a Tailscale API key to remove them\..*Link account/);assert.match(accountRow(html),/Not set up\./);
+ html=await page({observation_error:"sharing_network_authorization_required",last_error:"sharing_network_authorization_required"});
+ assert.equal(cleanupRow(html),undefined);assert.match(accountRow(html),/refused the saved API key/);
 });
 test("an unreachable key keeper is named on create, discard and status without asking to link an account",async()=>{
  const stranded=[{invitation_id:id,created_at_ms:null,tailnet:null,devices:[]}];

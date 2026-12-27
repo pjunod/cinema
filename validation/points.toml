@@ -2391,6 +2391,7 @@ paths = [
   "crates/plurx-core/src/sharing_dns.rs",
   "crates/plurxd-http/src/sharing.rs",
   "crates/plurxd-http/src/sharing_diagnosis.rs",
+  "crates/plurxd-http/src/sharing_first_viewer.rs",
   "crates/plurxd-http/src/sharing_handoff.rs",
   "crates/plurxd-http/src/sharing_handoff/device_tests.rs",
   "crates/plurxd-http/src/sharing_host.rs",

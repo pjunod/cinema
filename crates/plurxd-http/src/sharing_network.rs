@@ -39,6 +39,7 @@ const AUTHORITY: &str = "sharing_authority_unavailable";
 const STORAGE: &str = "sharing_network_storage_unavailable";
 const UNAVAILABLE: &str = "sharing_network_unavailable";
 const INVALID_RESPONSE: &str = "sharing_network_invalid_response";
+const UNANSWERED: &str = "sharing_network_outcome_unknown";
 /// The designated key holder did not answer; the cluster does have one.
 pub(crate) const HOLDER_UNREACHABLE: &str = "sharing_network_holder_unreachable";
 /// When an issue stops asking for further shares. A share already asked for
@@ -82,6 +83,15 @@ pub(crate) struct Refused {
     status: Option<u16>,
     /// The method and path with every ID replaced.
     route: String,
+    /// Tailscale's own explanation, bounded and with every ID replaced.
+    message: Option<String>,
+}
+/// What the last pass over the share records failed on, as a page shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Problem {
+    pub code: &'static str,
+    pub status: Option<u16>,
+    pub message: Option<String>,
 }
 /// A failed pass over the share records, with the provider refusal behind it.
 #[derive(Debug)]
@@ -135,31 +145,6 @@ impl Account {
             login: tokio::sync::OnceCell::new(),
         }
     }
-    /// Whether the key's own user owns this device. Only then is the device's
-    /// list of invites known to be complete for this key: another user of the
-    /// same tailnet might be shown fewer.
-    async fn owns(&self, rows: &[Device], device: &str) -> bool {
-        let Some(user) = find_device(rows, device)
-            .filter(|d| !d.is_external && d.tags.as_ref().is_none_or(Vec::is_empty))
-            .and_then(|d| d.user.as_deref())
-        else {
-            return false;
-        };
-        let login = self
-            .login
-            .get_or_init(|| async { accept::key_login(self).await.ok() });
-        login
-            .await
-            .as_deref()
-            .is_some_and(|login| login.eq_ignore_ascii_case(user))
-    }
-    /// Whether `code` concerns the one share asked about, so that others may
-    /// still go through: not the key as a whole, a rate limit or an outage.
-    fn refused_one_share(&self, code: &'static str) -> bool {
-        let status = self.failed(code).refused.and_then(|r| r.status);
-        code == INVALID_RESPONSE
-            || status.is_some_and(|s| (400..500).contains(&s) && !matches!(s, 401 | 429))
-    }
     /// The refusal behind `code`, when the control API gave it.
     fn failed(&self, code: &'static str) -> Failed {
         let refused = self.refused.lock().expect("refusal").clone();
@@ -168,6 +153,68 @@ impl Account {
             refused: refused.filter(|refused| refused.code == code),
         }
     }
+    /// Whether `code`, just returned, concerns the account, this server or an
+    /// outage rather than the one share asked about: nothing else would go
+    /// better.
+    fn stops(&self, code: &'static str) -> bool {
+        code != INVALID_RESPONSE
+            && matches!(
+                self.failed(code).refused.and_then(|refused| refused.status),
+                None | Some(401 | 429 | 500..)
+            )
+    }
+    /// Whether the key's own user owns this device of the listing `rows`. Only
+    /// then is the device's list of invites taken as complete: another user of
+    /// the tailnet might be shown fewer.
+    ///
+    /// An unknown owner is `false`; an answer that [`Self::stops`] a pass is
+    /// an error.
+    async fn owns(&self, rows: &[Device], device: &str) -> Result<bool> {
+        let Some(user) = find_device(rows, device)
+            .filter(|d| !d.is_external && d.tags.as_ref().is_none_or(Vec::is_empty))
+            .and_then(|d| d.user.as_deref())
+        else {
+            return Ok(false);
+        };
+        let login = self.login.get_or_try_init(|| async {
+            if let Ok(login) = accept::key_login(self).await {
+                return Ok(Some(login));
+            }
+            let refused = self.refused.lock().expect("refusal").clone();
+            match refused.map(|refused| refused.code) {
+                Some(code) if self.stops(code) => Err(code),
+                _ => Ok(None),
+            }
+        });
+        let login = login.await?.as_deref();
+        Ok(login.is_some_and(|login| login.eq_ignore_ascii_case(user)))
+    }
+}
+/// The provider's `message`, fit for the page: one bounded line
+/// without the key, the IDs in `path`, or any other long number.
+fn explanation(body: &[u8], account: &Account, path: &str) -> Option<String> {
+    let body: Value = serde_json::from_slice(body).ok()?;
+    let mut message = body.get("message")?.as_str()?.trim().to_owned();
+    let ids = path.split('/').filter(|part| {
+        // The collection names have no digit; every ID does.
+        part.bytes().any(|b| b.is_ascii_digit())
+    });
+    for secret in ids.chain([account.token.expose()]) {
+        message = message.replace(secret, "#");
+    }
+    let mut text = String::new();
+    let mut digits = 0;
+    for c in message.chars().take(200) {
+        digits = if c.is_ascii_digit() { digits + 1 } else { 0 };
+        text.push(if c.is_control() { ' ' } else { c });
+        if digits == 5 {
+            text.truncate(text.len() - 5);
+            text.push('#');
+        } else if digits > 5 {
+            text.pop();
+        }
+    }
+    (!text.is_empty()).then_some(text)
 }
 /// The path with its IDs replaced, for logs.
 fn route_template(path: &str) -> String {
@@ -189,11 +236,12 @@ async fn request(
     let route = format!("{method} {}", route_template(path));
     exchange(account, method, path, body)
         .await
-        .map_err(|(code, status)| {
+        .map_err(|(code, status, message)| {
             *account.refused.lock().expect("refusal") = Some(Refused {
                 code,
                 status,
                 route,
+                message,
             });
             code
         })
@@ -203,10 +251,9 @@ async fn exchange(
     method: reqwest::Method,
     path: &str,
     body: Option<Value>,
-) -> std::result::Result<Value, (&'static str, Option<u16>)> {
-    let reads = method == reqwest::Method::GET;
+) -> std::result::Result<Value, (&'static str, Option<u16>, Option<String>)> {
     let mut req = client()
-        .map_err(|code| (code, None))?
+        .map_err(|code| (code, None, None))?
         .request(method, format!("{}{path}", account.api))
         .bearer_auth(account.token.expose());
     if let Some(body) = body {
@@ -215,9 +262,16 @@ async fn exchange(
     let mut reply = req
         .send()
         .await
-        .map_err(|_| ("sharing_network_outcome_unknown", None))?;
+        .map_err(|_| ("sharing_network_outcome_unknown", None, None))?;
     let status = Some(reply.status().as_u16());
     if !reply.status().is_success() {
+        let mut body = Vec::new();
+        while let Ok(Some(chunk)) = reply.chunk().await {
+            if body.len() + chunk.len() > 8 * 1024 {
+                break;
+            }
+            body.extend_from_slice(&chunk);
+        }
         return Err((
             match reply.status().as_u16() {
                 401 | 403 => UNAUTHORIZED,
@@ -226,24 +280,25 @@ async fn exchange(
                 _ => "sharing_network_unavailable",
             },
             status,
+            explanation(&body, account, path),
         ));
     }
     let mut bytes = zeroize::Zeroizing::new(Vec::new());
     while let Some(chunk) = reply
         .chunk()
         .await
-        .map_err(|_| ("sharing_network_outcome_unknown", status))?
+        .map_err(|_| ("sharing_network_outcome_unknown", status, None))?
     {
         if bytes.len().saturating_add(chunk.len()) > LIMIT {
-            return Err((INVALID_RESPONSE, status));
+            return Err((INVALID_RESPONSE, status, None));
         }
         bytes.extend_from_slice(&chunk);
     }
-    // Only an action may answer with nothing: a blank listing is no listing.
-    if bytes.is_empty() && !reads {
-        return Ok(Value::Null);
+    if bytes.is_empty() {
+        // Not `null`, which an API may use for an empty list.
+        return Ok(json!({}));
     }
-    serde_json::from_slice(&bytes).map_err(|_| (INVALID_RESPONSE, status))
+    serde_json::from_slice(&bytes).map_err(|_| (INVALID_RESPONSE, status, None))
 }
 fn authorization_path(state: &AppState) -> Result<PathBuf> {
     Ok(directory(state)?.join("authorization.json"))
@@ -332,7 +387,7 @@ fn join_key(reply: &Value) -> Result<Secret> {
         reply
             .get("key")
             .and_then(Value::as_str)
-            .ok_or(INVALID_RESPONSE)?,
+            .ok_or("sharing_network_invalid_response")?,
     )
 }
 /// A Tailscale auth key in its only accepted form, wherever it came from:
@@ -347,7 +402,7 @@ pub(crate) fn auth_key(key: &str) -> Result<Secret> {
                     .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
         })
         .map(Secret::from_cleartext)
-        .ok_or(INVALID_RESPONSE)
+        .ok_or("sharing_network_invalid_response")
 }
 /// Whether this node holds the usable saved API key that acts for this
 /// server: then it acts for the cluster's other nodes (`sharing_handoff`).
@@ -372,7 +427,7 @@ pub(crate) async fn device_match(
     hostname: &str,
 ) -> Result<DeviceMatch> {
     if !good_id(device) {
-        return Err(INVALID_RESPONSE);
+        return Err("sharing_network_invalid_response");
     }
     let account = account(state).await?;
     Ok(classify_device(&devices(&account).await?, device, hostname))
@@ -390,7 +445,7 @@ fn classify_device(rows: &[Device], device: &str, hostname: &str) -> DeviceMatch
 /// `device` is the node's own stable ID, from its own status.
 pub(crate) async fn disable_key_expiry(state: &AppState, device: &str) -> Result<()> {
     if !good_id(device) {
-        return Err(INVALID_RESPONSE);
+        return Err("sharing_network_invalid_response");
     }
     let account = account(state).await?;
     request(
@@ -406,7 +461,7 @@ pub(crate) async fn disable_key_expiry(state: &AppState, device: &str) -> Result
 /// device is reported as `sharing_network_not_found`.
 pub(crate) async fn delete_device(state: &AppState, device: &str) -> Result<()> {
     if !good_id(device) {
-        return Err(INVALID_RESPONSE);
+        return Err("sharing_network_invalid_response");
     }
     let account = account(state).await?;
     request(
@@ -439,11 +494,14 @@ struct Device {
 /// The complete device listing of the key's tailnet; never a partial one.
 async fn devices(account: &Account) -> Result<Vec<Device>> {
     let raw = request(account, reqwest::Method::GET, "tailnet/-/devices", None).await?;
-    let rows: Vec<Device> =
-        serde_json::from_value(raw.get("devices").cloned().ok_or(INVALID_RESPONSE)?)
-            .map_err(|_| INVALID_RESPONSE)?;
+    let rows: Vec<Device> = serde_json::from_value(
+        raw.get("devices")
+            .cloned()
+            .ok_or("sharing_network_invalid_response")?,
+    )
+    .map_err(|_| "sharing_network_invalid_response")?;
     if rows.len() > 10000 {
-        return Err(INVALID_RESPONSE);
+        return Err("sharing_network_invalid_response");
     }
     Ok(rows)
 }
@@ -518,8 +576,8 @@ pub(crate) async fn authorization(state: &AppState, value: Secret) -> Result<()>
     crate::sharing_handoff::forget_status(state).await;
     Ok(())
 }
-/// Check that a new key reaches every share still open, and return its
-/// tailnet. `current` is the account status with the key it replaces.
+/// Check that the key being saved reaches every share still open, and return
+/// its tailnet. `current` is the status under the key it replaces.
 async fn reaches_open_shares(
     state: &AppState,
     account: &Account,
@@ -559,9 +617,10 @@ async fn reaches_open_shares(
             if find_device(&owned, &share.device).is_none() {
                 continue;
             }
-            // Someone ended this share at Tailscale.
-            let Some(record) = read_invite(account, &owned, share).await? else {
-                continue;
+            let record = match invite(account, &owned, share).await? {
+                Invite::Open(record) => record,
+                Invite::Ended => continue,
+                Invite::Unproven => return Err(UNAVAILABLE),
             };
             if record.get("id").and_then(Value::as_str) != Some(share.id.as_str()) {
                 return Err("sharing_network_account_mismatch");
@@ -625,6 +684,9 @@ pub(crate) struct AccountStatus {
     pub pending_cleanup: Option<usize>,
     pub unknown_outcomes: Option<usize>,
     pub last_error: Option<String>,
+    /// The HTTP status and explanation Tailscale gave with `last_error`.
+    pub last_error_status: Option<u16>,
+    pub last_error_message: Option<String>,
     pub tailnet: Option<String>,
     pub observed_at_ms: Option<i64>,
     pub observation_error: Option<String>,
@@ -637,8 +699,9 @@ pub(crate) struct AccountStatus {
 pub(crate) enum Reason {
     /// Its device belongs to another tailnet, or to an unknown one.
     OtherAccount,
-    /// Tailscale never answered whether it created a share for a device that
-    /// still exists.
+    /// Whether Tailscale still has a share of a device that exists cannot be
+    /// told: it never answered the creation, or neither shows the invite to
+    /// this key nor proves that it is gone.
     UnknownOutcome,
     /// The stored record cannot be decoded.
     Unreadable,
@@ -678,11 +741,13 @@ pub(crate) async fn account_status(state: &AppState) -> AccountStatus {
         .expect("network share observation")
         .clone();
     let swept = swept(state);
-    let cleanup_error = *state
+    let cleanup_error = state
         .sharing
         .network_invite_error
         .lock()
-        .expect("network cleanup observation");
+        .expect("network cleanup observation")
+        .clone()
+        .filter(|_| records.is_ok());
     let known = records.as_ref().ok().map(|records| &records.jobs);
     let mut stranded: Vec<Stranded> = known
         .into_iter()
@@ -720,8 +785,10 @@ pub(crate) async fn account_status(state: &AppState) -> AccountStatus {
             .as_ref()
             .err()
             .copied()
-            .or(cleanup_error)
+            .or(cleanup_error.as_ref().map(|problem| problem.code))
             .map(str::to_owned),
+        last_error_status: cleanup_error.as_ref().and_then(|problem| problem.status),
+        last_error_message: cleanup_error.and_then(|problem| problem.message),
         tailnet: configured
             .then(|| observation.tailnet.or_else(|| authorized_tailnet(state)))
             .flatten(),
@@ -1415,16 +1482,16 @@ fn created_invite(value: Value) -> Result<(String, String)> {
         allow_exit_node: bool,
     }
     let mut rows: Vec<CreatedInvite> =
-        serde_json::from_value(value).map_err(|_| INVALID_RESPONSE)?;
+        serde_json::from_value(value).map_err(|_| "sharing_network_invalid_response")?;
     if rows.len() != 1 {
-        return Err(INVALID_RESPONSE);
+        return Err("sharing_network_invalid_response");
     }
     let row = rows.remove(0);
     if !good_id(&row.id) || row.multi_use || row.allow_exit_node {
-        return Err(INVALID_RESPONSE);
+        return Err("sharing_network_invalid_response");
     }
     plurx_core::sharing::validate_network_invite_url(&row.invite_url)
-        .map_err(|_| INVALID_RESPONSE)?;
+        .map_err(|_| "sharing_network_invalid_response")?;
     Ok((row.id, row.invite_url))
 }
 
@@ -1719,7 +1786,9 @@ async fn finish(
             reachable.push((job, ended));
         }
     }
-    let mut failed = None;
+    // One share Tailscale will not end never keeps the others.
+    let mut failure = None;
+    let mut unanswered = false;
     for (mut job, ended) in reachable {
         let learned = job.tailnet.is_none() && tailnet.is_some();
         if learned {
@@ -1737,37 +1806,143 @@ async fn finish(
             save(state, &mut job).await?;
         }
         let mut index = 0;
+        let mut unproven = 0;
         while index < job.shares.len() {
             match end_share(state, account, rows, &job.shares[index]).await {
-                Ok(true) => {
+                Ok(Fate::Over) => {
                     job.shares.remove(index);
                     save(state, &mut job).await?;
                 }
-                Ok(false) => index += 1,
-                // Tailscale refused this one share: the others still end.
-                Err(code) if account.refused_one_share(code) => {
-                    failed.get_or_insert_with(|| {
-                        let refused = account.refused.lock().expect("refusal").clone();
-                        tracing::debug!(invitation_id = %job.invitation, code, "a Tailscale device share could not be ended");
-                        (code, refused)
-                    });
+                Ok(Fate::Needed) => index += 1,
+                Ok(Fate::Unproven) => {
+                    unproven += 1;
                     index += 1;
                 }
-                Err(code) => return Err(code),
+                // One lost answer may be this share's; a second is the network.
+                Err(code) if account.stops(code) && (unanswered || code != UNANSWERED) => {
+                    return Err(code);
+                }
+                Err(code) => {
+                    unanswered |= code == UNANSWERED;
+                    failure = Some((code, account.failed(code).refused));
+                    index += 1;
+                }
             }
         }
         if job.finished() {
             remove(state, &job).await?;
-        } else if let Some(reason) = job.unfinishable(rows, tailnet.as_deref()) {
+        } else if let Some(reason) = job
+            .unfinishable(rows, tailnet.as_deref())
+            .or((unproven > 0 && unproven == job.shares.len()).then_some(Reason::UnknownOutcome))
+        {
             left.insert(job.invitation, (reason, job.names_in(rows)));
         }
     }
-    let Some((code, refused)) = failed else {
-        return Ok(());
+    match failure {
+        Some((code, refused)) => {
+            *account.refused.lock().expect("refusal") = refused;
+            Err(code)
+        }
+        None => Ok(()),
+    }
+}
+/// What became of a share that should end.
+enum Fate {
+    Over,
+    /// Something else relies on it.
+    Needed,
+    /// See [`Invite::Unproven`].
+    Unproven,
+}
+/// End one share at Tailscale.
+async fn end_share(
+    state: &AppState,
+    account: &Account,
+    rows: &[Device],
+    share: &Share,
+) -> Result<Fate> {
+    let record = match invite(account, rows, share).await? {
+        Invite::Open(record) => record,
+        Invite::Ended => return Ok(Fate::Over),
+        Invite::Unproven => return Ok(Fate::Unproven),
     };
-    // Report the refusal that failed, not a later one that meant "gone".
-    *account.refused.lock().expect("refusal") = refused;
-    Err(code)
+    if retain_other_authority(state, account, share, &record).await? {
+        return Ok(Fate::Needed);
+    }
+    let path = format!("device-invites/{}", share.id);
+    match request(account, reqwest::Method::DELETE, &path, None).await {
+        Ok(_) | Err("sharing_network_not_found") => Ok(Fate::Over),
+        Err(code) => Err(code),
+    }
+}
+/// The invites of one device. Tailscale lists all of them, unpaged.
+async fn device_invites(account: &Account, device: &str) -> Result<Vec<(String, Value)>> {
+    let path = format!("device/{device}/device-invites");
+    let raw = request(account, reqwest::Method::GET, &path, None).await?;
+    let none = Vec::new();
+    let rows = match &raw {
+        Value::Null => &none,
+        raw => raw.as_array().ok_or(INVALID_RESPONSE)?,
+    };
+    rows.iter()
+        .map(|row| {
+            let id = row.get("id").and_then(Value::as_str);
+            let id = id.filter(|id| good_id(id)).ok_or(INVALID_RESPONSE)?;
+            Ok((id.to_owned(), row.clone()))
+        })
+        .collect()
+}
+/// What Tailscale has on a share.
+enum Invite {
+    Open(Value),
+    Ended,
+    /// This key is not shown the invite, which does not prove that it is gone.
+    Unproven,
+}
+/// Look up the share of a device in the listing `rows`. Tailscale refused some
+/// ended invites with an undocumented 400 instead of 404, which alone proves
+/// nothing: the device's own list then decides, for a key whose user owns the
+/// device.
+async fn invite(account: &Account, rows: &[Device], share: &Share) -> Result<Invite> {
+    let path = format!("device-invites/{}", share.id);
+    let code = match request(account, reqwest::Method::GET, &path, None).await {
+        Ok(record) => return Ok(Invite::Open(record)),
+        Err("sharing_network_not_found") => return Ok(Invite::Ended),
+        Err(code) => code,
+    };
+    let refused = account.failed(code).refused;
+    let Some(refused) = refused.filter(|refused| refused.status == Some(400)) else {
+        return Err(code);
+    };
+    let invites = device_invites(account, &share.device).await?;
+    let found = invites.into_iter().find(|(id, _)| *id == share.id);
+    if let Some((_, record)) = found {
+        return Ok(Invite::Open(record));
+    }
+    let ended = account.owns(rows, &share.device).await?;
+    // Not the message itself, which may name a device or an account.
+    let said = refused.message.as_deref().unwrap_or("");
+    let said = said.to_ascii_lowercase();
+    tracing::info!(
+        ended,
+        said_invalid_invite = said.contains("invalid invite"),
+        "Tailscale refused a share's invite with 400 and does not list it for its device"
+    );
+    if ended {
+        return Ok(Invite::Ended);
+    }
+    // The refusal of the invite itself is what stands.
+    *account.refused.lock().expect("refusal") = Some(refused);
+    Ok(Invite::Unproven)
+}
+/// Whether no share of this record can be shown to exist or to have ended.
+async fn all_unproven(account: &Account, rows: &[Device], job: &Job) -> Result<bool> {
+    for share in &job.shares {
+        if !matches!(invite(account, rows, share).await?, Invite::Unproven) {
+            return Ok(false);
+        }
+    }
+    Ok(!job.shares.is_empty())
 }
 async fn remove(state: &AppState, job: &Job) -> Result<()> {
     state
@@ -1805,6 +1980,7 @@ pub(crate) async fn discard_here(state: &AppState, invitation: Uuid) -> Result<(
         if job
             .unfinishable(&rows, tailnet_in(&rows).as_deref())
             .is_none()
+            && !all_unproven(&account, &rows, &job).await?
         {
             return Err("sharing_network_not_stranded");
         }
@@ -1830,16 +2006,22 @@ pub(crate) async fn discard_here(state: &AppState, invitation: Uuid) -> Result<(
 /// Record what a pass ended with, and log it once when it changes.
 fn record_outcome(state: &AppState, result: std::result::Result<(), Failed>) {
     let failed = result.err();
-    let error = failed.as_ref().map(|failed| failed.code);
+    let error = failed.as_ref().map(|failed| Problem {
+        code: failed.code,
+        status: failed.refused.as_ref().and_then(|r| r.status),
+        message: failed.refused.as_ref().and_then(|r| r.message.clone()),
+    });
     let previous = std::mem::replace(
         &mut *state
             .sharing
             .network_invite_error
             .lock()
             .expect("network cleanup observation"),
-        error,
+        error.clone(),
     );
-    if previous == error {
+    // The message may name a device or an account, so only the page gets it.
+    let logged = |problem: &Option<Problem>| problem.as_ref().map(|p| (p.code, p.status));
+    if logged(&previous) == logged(&error) {
         return;
     }
     match failed {
@@ -1850,7 +2032,7 @@ fn record_outcome(state: &AppState, result: std::result::Result<(), Failed>) {
             "Tailscale share cleanup failed; retrying every 30 s"
         ),
         None => tracing::info!(
-            previous = previous.unwrap_or(""),
+            previous = previous.map_or("", |problem| problem.code),
             "Tailscale share cleanup recovered"
         ),
     }
@@ -1988,76 +2170,6 @@ fn accepted_user(record: &Value) -> Option<String> {
         .map(str::to_owned)
         .or_else(|| value.as_u64().map(|n| n.to_string()))
 }
-/// Every invite of one device. Tailscale answers `null` when it has none.
-async fn device_invites(account: &Account, device: &str) -> Result<Vec<(String, Value)>> {
-    let path = format!("device/{device}/device-invites");
-    let rows = match request(account, reqwest::Method::GET, &path, None).await? {
-        Value::Null => Some(Vec::new()),
-        Value::Array(rows) => rows
-            .into_iter()
-            .map(|row| {
-                let id = row["id"].as_str().filter(|id| good_id(id))?.to_owned();
-                Some((id, row))
-            })
-            .collect(),
-        _ => None,
-    };
-    rows.ok_or_else(|| {
-        *account.refused.lock().expect("refusal") = Some(Refused {
-            code: INVALID_RESPONSE,
-            status: Some(200),
-            route: format!("GET {}", route_template(&path)),
-        });
-        INVALID_RESPONSE
-    })
-}
-/// Read the invite of a share whose device is in the listing `rows`, or
-/// `None` when the invite no longer exists.
-///
-/// Tailscale answers 404 for such an invite, but a user-owned key gets 400
-/// "invalid invite". A 400 can mean other things, so the device's own list of
-/// invites decides, and only for a key whose user owns the device.
-async fn read_invite(account: &Account, rows: &[Device], share: &Share) -> Result<Option<Value>> {
-    let path = format!("device-invites/{}", share.id);
-    let code = match request(account, reqwest::Method::GET, &path, None).await {
-        Ok(record) => return Ok(Some(record)),
-        Err("sharing_network_not_found") => return Ok(None),
-        Err(code) => code,
-    };
-    let refused = account.failed(code).refused;
-    if refused.as_ref().and_then(|r| r.status) != Some(400) {
-        return Err(code);
-    }
-    let listed = device_invites(account, &share.device).await?;
-    if let Some((_, record)) = listed.into_iter().find(|(id, _)| *id == share.id) {
-        return Ok(Some(record));
-    }
-    if account.owns(rows, &share.device).await {
-        return Ok(None);
-    }
-    *account.refused.lock().expect("refusal") = refused;
-    Err(code)
-}
-/// End one share, and say whether it is over: `false` keeps it, because the
-/// same user still needs the device for another share.
-async fn end_share(
-    state: &AppState,
-    account: &Account,
-    rows: &[Device],
-    share: &Share,
-) -> Result<bool> {
-    let Some(record) = read_invite(account, rows, share).await? else {
-        return Ok(true);
-    };
-    if retain_other_authority(state, account, share, &record).await? {
-        return Ok(false);
-    }
-    let path = format!("device-invites/{}", share.id);
-    match request(account, reqwest::Method::DELETE, &path, None).await {
-        Ok(_) | Err("sharing_network_not_found") => Ok(true),
-        Err(code) => Err(code),
-    }
-}
 async fn retain_other_authority(
     state: &AppState,
     account: &Account,
@@ -2067,8 +2179,8 @@ async fn retain_other_authority(
     let Some(user) = accepted_user(record) else {
         return Ok(false);
     };
-    for (id, other) in device_invites(account, &share.device).await? {
-        if id == share.id || accepted_user(&other).as_ref() != Some(&user) {
+    for (id, other) in &device_invites(account, &share.device).await? {
+        if *id == share.id || accepted_user(other).as_ref() != Some(&user) {
             continue;
         }
         let owner = state
