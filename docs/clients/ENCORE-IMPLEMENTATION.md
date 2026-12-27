@@ -424,3 +424,26 @@ The clips are silent. No Local Network alert appeared.
 
 Not covered there: the journeys of the other layouts beyond those listed,
 playback of real media, a real server, and sound.
+
+### Combined Apple code, 2026-12-27
+
+After the Apple TV, Live TV and iPhone and iPad branches met, on the
+simulator: 27 of 27 Apple TV journeys (the seven classes above and
+`TVEmptyHomeNavigationTests`), 587 Apple TV unit tests, 605 on iPhone and
+166 on iPad, none failed. `PhonePlayerTapTests` gained
+`testEncoreHomeTitleAndSettingsAnswerToTaps`: it opens a title from Home,
+checks the tick under Audio, Subtitles and Version, changes Download quality
+in Settings, sees the row show it and puts it back. Its shared sign-in
+helper now also finds Settings through Encore's profile button.
+
+- Encore's side panel on Apple TV shows a choice's headings and values
+  again and sits on the safe edge; the first merge had dropped them.
+- Back from a tab's first page has one handler; the two branches had each
+  added one.
+- Marquee: a launch into an empty Home left nothing focused. The top bar
+  now takes focus. Encore was not affected.
+- iPad has unit tests only, no tap-through.
+
+After the merge with main (which changed the binge-watching code), the
+whole unit suites ran again on the simulator: 1,746 tests on iPhone and
+1,724 on Apple TV, none failed.
