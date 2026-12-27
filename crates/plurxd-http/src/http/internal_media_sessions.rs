@@ -13,7 +13,6 @@ use axum::Json;
 use plurx_core::cluster::membership_types::InternalPeerAuth;
 
 use super::hls::processed_upgrade::{self, RemoteUpgradeStart};
-use super::internal_live_tv::require_member;
 use super::peer_transport::exact_auth_from_headers;
 use crate::media_sessions::{
     unix_ms, DurableRouteResolution, RelayRequest, RelayResource, RemoteAbortRequest,
@@ -1775,10 +1774,14 @@ async fn relay_read(
         tokio::time::Instant::from_std(request_deadline),
         authentication.confirm_read_peer(peer),
     )
-    .await
-    .map_or(Err(StatusCode::SERVICE_UNAVAILABLE), require_member);
-    if let Err(status) = confirmed {
-        return status.into_response();
+    .await;
+    match confirmed {
+        Ok(Ok(true)) => {}
+        Ok(Ok(false)) => return StatusCode::UNAUTHORIZED.into_response(),
+        // A read that failed or ran out of time says nothing about the
+        // sender. This node cannot prove its authority, so it answers as it
+        // does while fenced, which a player retries.
+        Ok(Err(_)) | Err(_) => return super::hls::serving_fenced_error().into_response(),
     }
     relay_authorized(state, request, request_deadline).await
 }

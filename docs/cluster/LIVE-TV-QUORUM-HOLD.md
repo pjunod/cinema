@@ -41,8 +41,9 @@ and single-use nonce are checked on arrival and need no quorum, so only a peer
 can wait. That the peer is still a committed member is a quorum read, so it is
 made after authority returns and before anything is answered. Asking for it
 first would refuse the request the wait is for. A sender that is not a member
-gets 401. A membership read that fails gets 503, which the player retries for a
-playlist or segment.
+gets 401, though one removed with its key intact can wait first. The age is
+not judged again after the wait: the nonce is already spent. A membership read
+that fails gets 503, which the player retries for a playlist or segment.
 
 A request whose capability is malformed, or names this node as owner but no
 session running on it, is refused at once. One that names another node is held,
@@ -55,9 +56,12 @@ of a playlist or segment, and it retries a timeout.
 **Relayed VOD reads.** A rolling or VOD HLS read that an ingress relays to the
 owner is authorized in the same two halves (`relay_read`), around the
 manager's hold instead of Live TV's. The hold and the membership read both
-stay inside the deadline the ingress sent. A membership read that fails, or
-outlasts that deadline, gets 503. Until 2026-12-27 both halves came before the
-hold, so an owner without quorum answered 401 at once and never waited.
+stay inside the deadline the ingress sent, less 2 s for clock skew, so a
+status read with a 5 s budget waits about 3 s at most. A membership read that
+fails, or outlasts that deadline, gets the same retryable `serving_fenced` 503
+as a loss longer than the grace. Until 2026-12-27 both halves came before the
+hold, so once the sender's one-second membership proof had lapsed, an owner
+without quorum answered 401 at once and never waited.
 Relayed writes (`Delete`, passive presence) are not held and keep their
 authorization.
 

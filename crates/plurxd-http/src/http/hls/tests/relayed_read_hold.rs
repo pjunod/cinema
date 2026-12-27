@@ -158,8 +158,8 @@ mod relayed_read_hold_tests {
         let owner_root = crate::test_tempdir().expect("owner root");
         let session = uuid::Uuid::new_v4().to_string();
         let mut owner =
-            HlsDeliveryFixture::publish_without_process(owner_root.path(), &session).await;
-        owner.mark_started().await;
+            HlsDeliveryFixture::publish_without_process(owner_root.path(), "rolling-unused").await;
+        install_vod_http_session(&owner, owner_root.path(), &session).await;
         owner.state.node_id = learner.identity.node_id.clone();
         owner.state.replace_membership(owner_membership.clone());
         owner.state.media_sessions = crate::media_sessions::MediaSessionCoordinator::new(
@@ -184,12 +184,22 @@ mod relayed_read_hold_tests {
             let (status, body) = answer(peer.read()).await;
             assert_eq!(status, StatusCode::OK, "a healthy relay is served: {body}");
 
-            // A loss shorter than the grace: held, then served.
+            // A loss shorter than the grace: held, then served. The playlist
+            // takes the media route, the status read the other one.
             peer.fence(false).await;
+            let playlist = peer.send(RelayResource::Playlist {
+                native: None,
+                subtitle: None,
+                acquisition_start_ms: None,
+            });
             let read = peer.held_read().await;
+            assert!(!playlist.is_finished(), "a media read waits as well");
             peer.fence(true).await;
             let (status, body) = answer(read).await;
             assert_eq!(status, StatusCode::OK, "served after recovery: {body}");
+            let (status, body) = answer(playlist).await;
+            assert_eq!(status, StatusCode::OK, "served after recovery: {body}");
+            assert!(body.starts_with("#EXTM3U"), "{body}");
 
             // A sender removed while its read is held is refused, although
             // its signature was good and its nonce fresh on arrival.
@@ -220,26 +230,30 @@ mod relayed_read_hold_tests {
             .expect("membership is unreadable without the voter");
             peer.fence(false).await;
             let read = peer.held_read().await;
-            // A write is not held: it needs the quorum it arrives without.
-            let write = tokio::time::timeout(
-                Duration::from_millis(1_000),
-                answer(peer.send(RelayResource::Delete)),
-            )
-            .await
-            .expect("a relayed write is never held");
-            assert_eq!(write.0, StatusCode::UNAUTHORIZED);
-
             // Authority is back but the membership read still fails. That
             // says nothing about the sender, so the answer is retryable.
             peer.fence(true).await;
             let (status, body) = answer(read).await;
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-            assert!(!body.contains("serving_fenced"), "past the hold: {body}");
+            assert!(body.contains("serving_fenced"), "{body}");
 
             // A loss longer than the grace: held, then refused as fenced.
             tokio::time::sleep(crate::serving_fence::SERVING_FENCE_SESSION_GRACE).await;
+            // Writes are not held: a hold would end in the read's 503, and
+            // they keep the 401 of a proof that needs quorum on arrival.
             peer.fence(false).await;
             let read = peer.held_read().await;
+            for write in [
+                RelayResource::Delete,
+                RelayResource::PassivePresence {
+                    user: "user".into(),
+                    player: "player".into(),
+                    request: "request".into(),
+                },
+            ] {
+                let (status, body) = answer(peer.send(write)).await;
+                assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+            }
             let (status, body) = answer(read).await;
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
             assert!(body.contains("serving_fenced"), "{body}");
