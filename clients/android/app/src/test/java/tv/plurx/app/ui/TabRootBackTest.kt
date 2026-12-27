@@ -134,6 +134,33 @@ class TabRootBackTest {
     @Test fun aPhoneTabGoesHomeInEncore() = backGoesHomeFromEveryTab(ViewerLayout.Encore)
     @Test fun aRootLeftBehindByALayoutChangeGoesHomeInStandard() = backGoesHomeFromEveryTab(ViewerLayout.Standard)
 
+    @Test @Config(qualifiers = "sw800dp-w1280dp-h800dp-land-xhdpi")
+    fun aTabletTabGoesHomeInEncore() = backGoesHomeFromEveryTab(ViewerLayout.Encore)
+
+    /** The nearest layer first: a category of Encore's Settings is one on a phone, and not beside its list. */
+    @Test fun anOpenCategoryClosesBeforeSettingsIsLeft() {
+        show(ViewerLayout.Encore)
+        open("settings")
+        compose.onNode(hasText("Appearance") and hasClickAction()).performSemanticsAction(SemanticsActions.OnClick)
+        compose.waitForIdle()
+        assertEquals("the category has its own Back", 1, compose.onAllNodesWithContentDescription("Back").fetchSemanticsNodes().size)
+        systemBack()
+        assertEquals("settings", route)
+        compose.onNode(hasText("Playback") and hasClickAction()).assertExists()
+        systemBack()
+        assertEquals("home", route)
+    }
+
+    @Test @Config(qualifiers = "sw800dp-w1280dp-h800dp-land-xhdpi")
+    fun aCategoryBesideItsListIsNotALayer() {
+        show(ViewerLayout.Encore)
+        open("settings")
+        compose.onNode(hasText("Appearance") and hasClickAction()).performSemanticsAction(SemanticsActions.OnClick)
+        compose.waitForIdle()
+        systemBack()
+        assertEquals("home", route)
+    }
+
     @Test fun aPageOpenedOverHomeKeepsItsBackControl() {
         show(ViewerLayout.Standard)
         compose.runOnIdle { nav.navigate("settings") }

@@ -402,7 +402,7 @@ internal fun MainNav(
         tv.plurx.app.ui.LocalLiveTvSwitcher provides liveTvSwitcher,
         tv.plurx.app.ui.LocalEncoreTv provides (encore && television),
         tv.plurx.app.ui.LocalEncoreTouch provides (encore && !television),
-        tv.plurx.app.ui.LocalPageEdge provides if (encore && television) tv.plurx.app.ui.EncoreTvEdge else null,
+        tv.plurx.app.ui.LocalPageEdge provides if (encore) tv.plurx.app.ui.encoreEdge(container) else null,
     ) {
     // Always this wrapper, so changing layout does not rebuild the pages under it.
     MaterialTheme(MaterialTheme.colorScheme, if (encore && television) tv.plurx.app.ui.encoreShapes(MaterialTheme.shapes) else MaterialTheme.shapes, if (encore && television) tv.plurx.app.ui.encoreType(MaterialTheme.typography) else MaterialTheme.typography) {
@@ -690,7 +690,7 @@ internal fun MainNav(
             }
         }
         composable("remote-devices") { entry -> ViewerPage(nav, entry) { RemoteDeviceSettings(remote) { back(entry) } } }
-        composable("settings-diagnostics") { entry -> ViewerPage(nav, entry, behindBar = true) { EncoreDiagnostics(vm.origin) } }
+        composable("settings-diagnostics") { entry -> ViewerPage(nav, entry, behindBar = true) { EncoreDiagnostics(vm.origin) { back(entry) } } }
         composable("live-tv-settings") { entry ->
             ViewerPage(nav, entry) {
             LiveTvSettingsScreen(origin = vm.origin, onBack = { back(entry) })
@@ -793,7 +793,7 @@ internal fun MainNav(
     MeridianChrome(chromeVisible && meridian, formFactor, selectedPrimary, destinations, home.libraries,
         onSelect = ::selectPrimary, onLibrary = { selectSource(it.id.toString(), it.name) }, focus = shellFocus)
     if (encore) MarqueeChrome(chromeVisible, container, selectedPrimary, destinations, onSelect = ::selectPrimary, focus = shellFocus,
-        tabs = tv.plurx.app.ui.encoreTabs(destinations, container), icon = ::encoreIcon)
+        tabs = tv.plurx.app.ui.encoreTabs(destinations, container), icon = ::encoreIcon, fade = true)
     else MarqueeChrome(chromeVisible && marquee, formFactor, selectedPrimary, destinations, onSelect = ::selectPrimary, focus = shellFocus)
     }
     val requestedInvitation by invitationId.collectAsStateWithLifecycle()

@@ -70,6 +70,12 @@ internal fun rowSide(): Dp = LocalPageEdge.current ?: mediaRowSide(currentFormFa
 internal fun mediaRowSide(formFactor: FormFactor, shellStart: Dp): Dp =
     if (formFactor == FormFactor.Television && shellStart < 48.dp) formFactor.horizontalPadding() else 20.dp
 
+/** How wide a poster is in a row on this screen, and at least how wide in a grid. */
+@Composable
+@ReadOnlyComposable
+internal fun posterWidth(size: tv.plurx.app.data.PosterSize): Dp =
+    (size.widthDp * (if (LocalEncoreTouch.current) encorePosterScale() else currentFormFactor().posterScale())).dp
+
 /**
  * Poster widths are phone sizes; this fits them to each screen. A television
  * reports a 960x540 dp canvas (a phone is 800+ dp tall), so phone-sized

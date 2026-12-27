@@ -30,6 +30,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -51,6 +52,7 @@ import androidx.compose.ui.window.DialogWindowProvider
 import tv.plurx.app.ui.components.RequestInitialFocus
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.LaunchedEffect
@@ -168,6 +170,8 @@ internal fun LibraryScreen(
     val landscape = kind == "home"
     LaunchedEffect(preferences.libraryPresentation) { presentation = preferences.libraryPresentation }
     var shown by remember(pager) { mutableStateOf<List<Item>>(emptyList()) }
+    // The loaded titles [shown] was chosen from: it follows them a moment later.
+    var shownFrom by remember(pager) { mutableStateOf<List<Item>>(emptyList(), androidx.compose.runtime.referentialEqualityPolicy()) }
     // In Rows a card's place is its place in the groups, read top to bottom.
     val shownIds = remember(shown, groups, rows) { if (rows) groups.flatMap { group -> group.items.map { it.id } } else shown.map { it.id } }
     val shownAt = remember(shownIds) { shownIds.withIndex().associate { (index, id) -> id to index } }
@@ -200,11 +204,13 @@ internal fun LibraryScreen(
             .mapLatest { (snapshot, selected) ->
                 withContext(Dispatchers.Default) {
                     val titles = snapshot.filter { matchesFilter(it, selected.first) && it.title.contains(selected.second, ignoreCase = true) }
-                    titles to libraryGroups(titles, sort)
+                    Triple(snapshot, titles, libraryGroups(titles, sort))
                 }
-            }.collectLatest { (titles, grouped) -> shown = titles; groups = grouped; filtered = true }
+            }.collectLatest { (snapshot, titles, grouped) -> shown = titles; groups = grouped; shownFrom = snapshot; filtered = true }
     }
-    val posterWidth = (preferences.posterSize.widthDp * formFactor.posterScale()).dp
+    val touch = LocalEncoreTouch.current
+    val encore = touch || LocalEncoreTv.current
+    val posterWidth = posterWidth(preferences.posterSize)
     val rowWidth = if (landscape) posterWidth * 1.6f else posterWidth
     val retry: () -> Unit = { scope.launch { pager.ensure(if (rows || filter != WatchFilter.Everything || query.isNotBlank()) Int.MAX_VALUE else shown.size + 40) } }
 
@@ -257,6 +263,7 @@ internal fun LibraryScreen(
     // Other titles start under a whole toolbar: a short result could not scroll it back.
     LaunchedEffect(rows, filter) { collapse.show() }
 
+    val count = if (load.error == null && load.decided.isNotEmpty()) libraryCount(shown.size, load.total, kind, whole = filter == WatchFilter.Everything && query.isBlank(), complete = load.complete) else null
     val choices: @Composable () -> Unit = {
         ChoicePicker(
             label = "Sort",
@@ -284,6 +291,13 @@ internal fun LibraryScreen(
             compact = true,
             chipLabel = { if (it == WatchFilter.Everything) "All" else it.label },
         )
+        val view: @Composable () -> Unit = {
+            ChoicePicker("View", presentation, LibraryPresentation.entries, { it.label }, {
+                presentation = it; onPresentationChange(it)
+            }, compact = true)
+        }
+        // A phone's row shows three of these; Files is the one least often changed.
+        if (touch) view()
         if (onPresenceChange != null) {
             ChoicePicker(
                 label = "Files",
@@ -295,9 +309,7 @@ internal fun LibraryScreen(
                 chipLabel = { if (it == tv.plurx.app.data.LibraryPresence.Everything) "All" else it.label },
             )
         }
-        ChoicePicker("View", presentation, LibraryPresentation.entries, { it.label }, {
-            presentation = it; onPresentationChange(it)
-        }, compact = true)
+        if (!touch) view()
     }
 
     // One toolbar — Back, title and count, search, then the choices as chips
@@ -318,15 +330,26 @@ internal fun LibraryScreen(
     Column(
         Modifier
             .fillMaxSize()
+            .then(if (touch) Modifier.encorePageSides() else Modifier)
             .windowInsetsPadding(safeDisplayInsets().only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
-            .navigationBarsPadding()
+            .then(if (touch) Modifier else Modifier.navigationBarsPadding())
             .then(if (scrollsAway) Modifier.nestedScroll(collapse) else Modifier),
     ) {
         CollapsingLibraryToolbar(collapse, hold = !scrollsAway || searching || shown.isEmpty() || load.error != null) {
         Column(Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (LocalEncoreTv.current) EncoreLibraryToolbar(
+            if (touch) EncoreTouchLibraryHeader(
                 title = title,
-                count = if (load.error == null && load.decided.isNotEmpty()) libraryCount(shown.size, load.total, kind, whole = filter == WatchFilter.Everything && query.isBlank(), complete = load.complete) else null,
+                count = count,
+                onBack = onBack.takeUnless { tabRoot },
+                query = query.takeIf { searching },
+                onQuery = { query = it },
+                onSearch = { searching = true },
+                onClearSearch = { query = ""; searching = false },
+                field = Modifier.focusRequester(searchFocus),
+                choices = chipRow.takeUnless { compact },
+            ) else if (LocalEncoreTv.current) EncoreLibraryToolbar(
+                title = title,
+                count = count,
                 onBack = onBack.takeUnless { tabRoot },
                 query = query.takeIf { searching },
                 onQuery = { query = it },
@@ -382,18 +405,20 @@ internal fun LibraryScreen(
                     rowItems(groups, key = { it.key }) { group ->
                         val jump = { jumpGroup = group.key; scope.launch { rowsState.animateScrollToItem(groups.indexOfFirst { it.key == group.key }) }; Unit }
                         val chosen = Modifier.semantics { selected = jumpGroup == group.key }
-                        if (LocalEncoreTv.current) EncoreJump(group.label, jump, chosen)
+                        if (encore) EncoreJump(group.label, jump, chosen)
                         else TextButton(onClick = jump, modifier = chosen) { Text(group.label) }
                     }
                 }
             }
             // Encore says it once, in the page, when there is nothing else to show.
-            LibraryLoadError(load.error.takeUnless { LocalEncoreTv.current && load.decided.isEmpty() }, Modifier.padding(horizontal = side), retry)
+            LibraryLoadError(load.error.takeUnless { encore && load.decided.isEmpty() }, Modifier.padding(horizontal = side), retry)
         }
         }
+        // What the last row has to clear: Encore's page runs behind the bar and the system's own.
+        val foot = if (touch) 16.dp + encoreCovered() else 32.dp + LocalShellInsets.current.bottom
         when {
             load.loadedCount == 0 && !load.complete && load.error == null -> LoadingBox()
-            load.error != null && load.decided.isEmpty() -> if (LocalEncoreTv.current) EncoreMessage(load.error.orEmpty(), "Try again", retry) else {
+            load.error != null && load.decided.isEmpty() -> if (encore) EncoreMessage(load.error.orEmpty(), "Try again", retry, arrives = !touch) else {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Text(load.error.orEmpty(), color = MaterialTheme.colorScheme.error)
                 }
@@ -403,7 +428,7 @@ internal fun LibraryScreen(
                     Text(if (!load.complete) "Still loading — ${load.loadedCount} of ${load.total} titles checked" else if (filter == WatchFilter.Everything) "This library is empty." else "No titles match this filter.", color = Muted)
                 }
             }
-            rows -> LazyColumn(state = rowsState, contentPadding = PaddingValues(bottom = 32.dp + LocalShellInsets.current.bottom)) {
+            rows -> LazyColumn(state = rowsState, contentPadding = PaddingValues(bottom = foot)) {
                 rowItems(groups, key = { it.key }) { group ->
                     MediaRow(
                         title = "${group.label} · ${group.items.size}${if (load.complete) "" else " loaded"}",
@@ -415,15 +440,42 @@ internal fun LibraryScreen(
                     )
                 }
             }
-            else -> LazyVerticalGrid(
-                state = gridState,
-                columns = GridCells.Adaptive(minSize = posterWidth),
-                contentPadding = PaddingValues(start = side, end = side, top = if (LocalEncoreTv.current) 14.dp else 8.dp, bottom = 32.dp + LocalShellInsets.current.bottom),
-                horizontalArrangement = Arrangement.spacedBy(16.dp),
-                verticalArrangement = Arrangement.spacedBy(22.dp),
-            ) {
-                itemsIndexed(shown, key = { _, item -> item.id }) { index, item ->
-                    PosterCard(item, modifier = itemFocus.card(item.id, index), width = posterWidth) { onOpenItem(item.id) }
+            else -> Box(Modifier.fillMaxSize()) {
+                // In title order the letters run down the end of an Encore grid, off the television.
+                val letters = touch && sort == "title"
+                LazyVerticalGrid(
+                    state = gridState,
+                    columns = if (touch) encoreColumns(preferences.posterSize) else GridCells.Adaptive(minSize = posterWidth),
+                    contentPadding = PaddingValues(start = side, end = if (letters) maxOf(side, EncoreScrubberWidth) else side, top = if (LocalEncoreTv.current) 14.dp else 8.dp, bottom = foot),
+                    horizontalArrangement = Arrangement.spacedBy(if (touch) encoreGap() else 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(if (touch) 16.dp else 22.dp),
+                ) {
+                    itemsIndexed(shown, key = { _, item -> item.id }) { index, item ->
+                        PosterCard(item, modifier = itemFocus.card(item.id, index), width = posterWidth) { onOpenItem(item.id) }
+                    }
+                }
+                if (letters) {
+                    var wanted by remember(pager) { mutableStateOf<String?>(null) }
+                    // Titles arrive as they are scrolled to, so a letter further on is loaded up to first.
+                    LaunchedEffect(wanted, shownFrom, load) {
+                        val letter = wanted ?: return@LaunchedEffect
+                        val index = libraryJump(shown, letter)
+                        if (index < 0 && shownFrom !== load.decided) return@LaunchedEffect
+                        if (index < 0 && !load.complete && load.error == null) { pager.ensure(load.decided.size + 200); return@LaunchedEffect }
+                        gridState.scrollToItem(if (index >= 0) index else shown.lastIndex)
+                        wanted = null
+                    }
+                    val here by remember(pager) { derivedStateOf { shown.getOrNull(gridState.firstVisibleItemIndex)?.let(::libraryLetter) ?: "#" } }
+                    var chosen by remember(pager) { mutableStateOf<String?>(null) }
+                    LaunchedEffect(gridState) {
+                        snapshotFlow { gridState.isScrollInProgress }.collect { if (it && wanted == null) chosen = null }
+                    }
+                    EncoreScrubber(
+                        // A letter that was asked for stays marked until the grid is moved by hand:
+                        // the last ones share a screen, and none of them can come to its top.
+                        chosen ?: here, { chosen = it; wanted = it },
+                        Modifier.align(Alignment.TopEnd).padding(top = 8.dp, bottom = 8.dp + encoreCovered()).fillMaxHeight(),
+                    )
                 }
             }
         }
@@ -478,9 +530,9 @@ internal fun LibraryScreen(
                 }
                 CompositionLocalProvider(LocalRemoteItemPrefix provides prefix) {
                     LazyVerticalGrid(
-                        columns = GridCells.Adaptive(rowWidth), state = expandedGrid,
+                        columns = if (touch && !landscape) encoreColumns(preferences.posterSize) else GridCells.Adaptive(rowWidth), state = expandedGrid,
                         contentPadding = PaddingValues(side),
-                        horizontalArrangement = Arrangement.spacedBy(16.dp), verticalArrangement = Arrangement.spacedBy(22.dp),
+                        horizontalArrangement = Arrangement.spacedBy(if (touch) encoreGap() else 16.dp), verticalArrangement = Arrangement.spacedBy(if (touch) 16.dp else 22.dp),
                     ) {
                         items(currentItems, key = { it.id }) { item -> PosterCard(item, width = rowWidth, landscape = landscape,
                             remoteEnabled = owned && item.id in semanticIds,
@@ -501,7 +553,7 @@ private fun LibraryLoadError(error: String?, modifier: Modifier, retry: () -> Un
     if (error != null) {
         Row(modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text("Incomplete library: $error", color = MaterialTheme.colorScheme.error, modifier = Modifier.weight(1f))
-            if (LocalEncoreTv.current) EncoreChip("Try again", retry) else TextButton(onClick = retry) { Text("Retry") }
+            if (LocalEncoreTv.current || LocalEncoreTouch.current) EncoreChip("Try again", retry) else TextButton(onClick = retry) { Text("Retry") }
         }
     }
 }
