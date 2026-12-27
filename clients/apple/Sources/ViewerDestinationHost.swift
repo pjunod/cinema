@@ -489,6 +489,10 @@ struct RecordingAttentionBadge: UIViewRepresentable {
 
 /// Native SwiftUI tabs own destination and presentation identity. Older systems
 /// retain the existing custom container.
+///
+/// That container puts each root and the bar in a hosting controller of its
+/// own, which takes none of the environment set around this host: whatever
+/// they read must be set on them here or by the caller.
 struct ViewerDestinationHost: View {
     let selection: HomeTab
     let layout: ViewerLayout
@@ -503,9 +507,25 @@ struct ViewerDestinationHost: View {
     let root: (HomeTab) -> AnyView
     let chrome: AnyView
     let header: AnyView
+    #if os(tvOS)
+    @EnvironmentObject private var navigation: RemoteNavigationCoordinator
+    #endif
+
+    #if DEBUG
+    /// Draws a current system in the older systems' container, for the tests:
+    /// no simulator of those systems need be installed.
+    static let olderContainerKey = "plurx.testOlderDestinationHost"
+    #endif
+    private var usesOlderContainer: Bool {
+        #if DEBUG
+        UserDefaults.standard.bool(forKey: Self.olderContainerKey)
+        #else
+        false
+        #endif
+    }
 
     var body: some View {
-        if #available(iOS 18.0, tvOS 18.0, *) {
+        if #available(iOS 18.0, tvOS 18.0, *), !usesOlderContainer {
             SwiftUIViewerDestinationHost(selection: selection, layout: layout,
                 expanded: expanded, chromeFocusRequested: chromeFocusRequested,
                 accessibilityNavigation: accessibilityNavigation,
@@ -516,8 +536,21 @@ struct ViewerDestinationHost: View {
             LegacyViewerDestinationHost(selection: selection, layout: layout,
                 expanded: expanded, chromeFocusRequested: chromeFocusRequested,
                 accessibilityNavigation: accessibilityNavigation,
-                panelDismissed: panelDismissed, root: root, chrome: chrome, header: header)
+                panelDismissed: panelDismissed, root: olderRoot, chrome: chrome, header: header)
         }
+    }
+
+    #if os(tvOS)
+    private func focusTopBar() { navigation.focusTabs() }
+    #endif
+
+    private func olderRoot(_ tab: HomeTab) -> AnyView {
+        #if os(tvOS)
+        AnyView(root(tab)
+            .environment(\.leaveRootPage, layout.isMarqueeFamily && !standardNavigationIsPushed ? focusTopBar : nil))
+        #else
+        root(tab)
+        #endif
     }
 }
 
