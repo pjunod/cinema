@@ -1,6 +1,7 @@
 #if os(tvOS) || os(iOS)
 import Network
 import Foundation
+import UIKit
 
 final class TVNavigationServer: @unchecked Sendable {
     private let listener: NWListener
@@ -16,6 +17,8 @@ final class TVNavigationServer: @unchecked Sendable {
     private let guideChannelCount: Int
     private let titleBackdrop: Bool
     private let titleLogo: Bool
+    /// A Home with titles in progress, a season of episodes and real files.
+    private let showcase: Bool
     private var failHome = false
     private var failConnection = false
     func setHomeFailure(_ value: Bool) { queue.sync { failHome = value } }
@@ -32,7 +35,7 @@ final class TVNavigationServer: @unchecked Sendable {
 
     func requestCount(_ path: String) -> Int { queue.sync { requestCounts[path, default: 0] } }
 
-    init(itemCount: Int = 416, includeShows: Bool = false, failSearch: Bool = false, playableTitles: Bool = false, playableShared: Bool = false, homeTitles: Bool = false, guideChannelCount: Int = 2, activeDvrRecording: Bool = false, titleBackdrop: Bool = false, titleLogo: Bool = false) throws {
+    init(itemCount: Int = 416, includeShows: Bool = false, failSearch: Bool = false, playableTitles: Bool = false, playableShared: Bool = false, homeTitles: Bool = false, guideChannelCount: Int = 2, activeDvrRecording: Bool = false, titleBackdrop: Bool = false, titleLogo: Bool = false, showcase: Bool = false) throws {
         self.itemCount = itemCount
         self.includeShows = includeShows
         self.failSearch = failSearch
@@ -42,6 +45,7 @@ final class TVNavigationServer: @unchecked Sendable {
         self.guideChannelCount = guideChannelCount
         self.titleBackdrop = titleBackdrop
         self.titleLogo = titleLogo
+        self.showcase = showcase
         self.activeDvrRecording = activeDvrRecording
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
@@ -104,6 +108,13 @@ final class TVNavigationServer: @unchecked Sendable {
                 let name = String(plainPath.split(separator: "/").last!.dropLast(4))
                 let asset = Bundle(for: TVNavigationServer.self).url(forResource: name, withExtension: "png")!
                 let body = try! Data(contentsOf: asset)
+                var response = Data("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n".utf8)
+                response.append(body)
+                connection.send(content: response, completion: .contentProcessed { _ in connection.cancel() })
+                return
+            }
+            if self.showcase, plainPath.hasPrefix("/api/v1/images/showcase-") {
+                let body = Self.showcaseImage(plainPath)
                 var response = Data("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n".utf8)
                 response.append(body)
                 connection.send(content: response, completion: .contentProcessed { _ in connection.cancel() })
@@ -183,6 +194,7 @@ final class TVNavigationServer: @unchecked Sendable {
         let url = URLComponents(string: "http://fixture" + target)!
         let path = url.path
         let user: [String: Any] = ["id": 1, "username": "fixture"]
+        if showcase, let body = showcaseResponse(path, query: Dictionary((url.queryItems ?? []).map { ($0.name, $0.value ?? "") }, uniquingKeysWith: { $1 })) { return try! JSONSerialization.data(withJSONObject: body) }
         let value: Any
         switch path {
         case "/api/remote/v1/receivers":
@@ -338,6 +350,109 @@ final class TVNavigationServer: @unchecked Sendable {
         default: value = [:]
         }
         return try! JSONSerialization.data(withJSONObject: path == "/api/v1/items/1" ? withTitleArtwork(value) : value)
+    }
+
+    // MARK: Showcase titles: a series in progress, films, and their files
+
+    private static let showcaseEpisodes = ["The Lamp Room", "Low Water", "A Second Keeper", "The Crossing", "Fog Signal", "Slack Tide", "The Long Beam"]
+    private static let showcaseFilms: [(String, Int, Int)] = [
+        ("Harbor of Glass", 2025, 2160), ("The Ninth Orchard", 2024, 1080), ("Paper Lanterns", 2023, 2160), ("Cold Meridian", 2022, 1080),
+        ("Salt and Copper", 2021, 720), ("The Quiet Ferry", 2020, 2160), ("North of Ember", 2019, 1080), ("A Field of Clocks", 2018, 2160), ("Winter Radio", 2017, 1080)]
+        + ["Amber Tide", "Bell Weather", "Cartographers", "Driftwood Court", "Evening Post", "Foxglove", "Glasshouse", "Harvest Radio", "Ivory Coastline",
+           "Juniper Hill", "Kestrel", "Low Winter Sun", "Marrow", "Night Ferry", "Open Water", "Quarry Lane", "Red Harbor", "Signal Fires", "Tin Stars",
+           "Undertow", "Vesper", "Wren House", "Yearling", "Zephyr Street"].enumerated().map { ($1, 2000 + $0, $0 % 3 == 0 ? 2160 : 1080) }
+    /// What Home shows of them; the library holds the rest.
+    private static let showcaseRecent = 9
+    private static let showcaseSynopsis = "A keeper returns to the lighthouse she left at nineteen, and finds the logbook has been kept in her own hand ever since. As the storm season opens, the town below begins to remember a winter that never happened, and every boat that leaves the harbor comes back a day early."
+
+    /// A lit horizon in a colour of its own, so one title's artwork is told
+    /// from another's in a screenshot.
+    private static func showcaseImage(_ path: String) -> Data {
+        let index = path.split(separator: "-").dropFirst().first.flatMap { Int($0) } ?? 0
+        let size = path.contains("poster") ? CGSize(width: 400, height: 600) : CGSize(width: 960, height: 540)
+        let hue = CGFloat((index * 37) % 100) / 100
+        let format = UIGraphicsImageRendererFormat(); format.scale = 1
+        return UIGraphicsImageRenderer(size: size, format: format).pngData { context in
+            let colours = [UIColor(hue: hue, saturation: 0.6, brightness: 0.16, alpha: 1).cgColor,
+                           UIColor(hue: hue, saturation: 0.5, brightness: 0.62, alpha: 1).cgColor]
+            let sky = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colours as CFArray, locations: [0, 1])!
+            context.cgContext.drawLinearGradient(sky, start: .zero, end: CGPoint(x: size.width, y: size.height), options: [])
+            UIColor(hue: hue, saturation: 0.25, brightness: 0.95, alpha: 1).setFill()
+            context.cgContext.fillEllipse(in: CGRect(x: size.width * 0.66, y: size.height * 0.2, width: 70, height: 70))
+            for (left, top, shade) in [(-0.3, 0.62, 0.24), (0.35, 0.7, 0.14)] {
+                UIColor(hue: hue, saturation: 0.55, brightness: shade, alpha: 1).setFill()
+                context.cgContext.fillEllipse(in: CGRect(x: size.width * left, y: size.height * top, width: size.width * 1.1, height: size.height))
+            }
+        }
+    }
+
+    private func showcaseEpisode(_ index: Int) -> [String: Any] {
+        let duration = 3_120_000
+        let position = index < 3 ? 0 : index == 3 ? 1_680_000 : 0
+        return ["id": 701 + index, "library_id": 2, "parent_id": 700, "kind": "episode", "title": Self.showcaseEpisodes[index],
+                "show_title": "The Lantern Keepers", "season_number": 2, "episode_number": index + 1, "year": 2024,
+                "runtime_ms": duration, "resolution": 2160, "overview": Self.showcaseSynopsis,
+                "backdrop": "/api/v1/images/showcase-0-backdrop.png",
+                "watch": ["watched": index < 3, "position_ms": position, "duration_ms": duration]]
+    }
+
+    private func showcaseFilm(_ index: Int) -> [String: Any] {
+        let (title, year, resolution) = Self.showcaseFilms[index]
+        return ["id": 801 + index, "library_id": 1, "kind": "movie", "title": title, "year": year, "resolution": resolution,
+                "runtime_ms": 6_900_000 + index * 420_000, "overview": Self.showcaseSynopsis,
+                "backdrop": "/api/v1/images/showcase-\(index + 1)-backdrop.png", "poster": "/api/v1/images/showcase-\(index + 1)-poster.png",
+                "watch": ["watched": false, "position_ms": index < 4 ? 1_500_000 * (index + 1) : 0, "duration_ms": 6_900_000 + index * 420_000]]
+    }
+
+    private func showcaseFiles(id: Int, durationMs: Int) -> [[String: Any]] {
+        func file(_ id: Int, _ name: String, width: Int, height: Int, hdr: String?) -> [String: Any] {
+            var value: [String: Any] = [
+                "id": id, "filename": name, "duration_ms": durationMs, "container": "mkv", "video_codec": "hevc", "width": width, "height": height,
+                "size": 18_400_000_000,
+                "audio_streams": [
+                    ["index": 0, "codec": "eac3", "channels": 6, "language": "eng", "default": true],
+                    ["index": 1, "codec": "aac", "channels": 2, "language": "spa", "default": false],
+                    ["index": 2, "codec": "aac", "channels": 2, "language": "eng", "title": "Commentary", "default": false]],
+                "subtitle_streams": [
+                    ["index": 0, "codec": "subrip", "language": "eng", "default": false, "forced": false, "text": true],
+                    ["index": 1, "codec": "subrip", "language": "spa", "default": false, "forced": false, "text": true]]]
+            if let hdr { value["hdr"] = hdr }
+            return value
+        }
+        return [file(id, "feature-2160p.mkv", width: 3840, height: 2160, hdr: "hdr10"),
+                file(id + 5000, "feature-1080p.mkv", width: 1920, height: 1080, hdr: nil)]
+    }
+
+    private func showcaseResponse(_ path: String, query: [String: String]) -> [String: Any]? {
+        let show: [String: Any] = ["id": 699, "library_id": 2, "kind": "show", "title": "The Lantern Keepers", "year": 2023, "overview": Self.showcaseSynopsis,
+                                   "backdrop": "/api/v1/images/showcase-0-backdrop.png"]
+        let season: [String: Any] = ["id": 700, "library_id": 2, "parent_id": 699, "kind": "season", "title": "Season 2", "season_number": 2,
+                                     "child_count": Self.showcaseEpisodes.count]
+        if path == "/api/v1/shared/libraries" { return ["libraries": []] }
+        if path == "/api/v1/hubs" {
+            return ["continue_watching": [showcaseEpisode(3)] + (0..<4).map(showcaseFilm),
+                    "next_up": [], "recently_added": (0..<Self.showcaseRecent).map(showcaseFilm)]
+        }
+        if path == "/api/v1/libraries/1/items" || path == "/api/v1/search" {
+            var films = Self.showcaseFilms.indices.map(showcaseFilm)
+            if let words = query["q"]?.lowercased() { films = films.filter { ($0["title"] as! String).lowercased().contains(words) } }
+            else {
+                let key = query["sort"] == "year" ? "year" : "title"
+                films.sort { key == "year" ? ($0[key] as! Int) > ($1[key] as! Int) : ($0[key] as! String) < ($1[key] as! String) }
+            }
+            let page = Array(films.dropFirst(Int(query["offset"] ?? "0") ?? 0).prefix(Int(query["limit"] ?? "200") ?? 200))
+            return path.hasSuffix("search") ? ["results": films, "items": films] : ["items": page, "total": films.count]
+        }
+        guard path.hasPrefix("/api/v1/items/"), let id = Int(path.dropFirst("/api/v1/items/".count)) else { return nil }
+        switch id {
+        case 699: return ["item": show, "files": [], "children": [season]]
+        case 700: return ["item": season, "files": [], "children": Self.showcaseEpisodes.indices.map(showcaseEpisode), "ancestors": [show]]
+        case 701..<(701 + Self.showcaseEpisodes.count):
+            return ["item": showcaseEpisode(id - 701), "files": showcaseFiles(id: id, durationMs: 3_120_000), "ancestors": [show, season]]
+        case 801..<(801 + Self.showcaseFilms.count):
+            return ["item": showcaseFilm(id - 801), "files": showcaseFiles(id: id, durationMs: 6_900_000 + (id - 801) * 420_000)]
+        default: return nil
+        }
     }
 
     private func withTitleArtwork(_ value: Any) -> Any {

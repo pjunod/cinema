@@ -141,10 +141,21 @@ final class EncoreShellTests: XCTestCase {
             let shell = try show(tab, model: model)
             if let view { shell.navigation.requestedLiveView = view; settle(1) }
             try snapshot(shell, "edge-" + name)
-            // Home opens with its first card focused, whose ring reaches past
-            // the edge by design; its heading is above the ring.
-            let band = tab == .home ? 190..<236 : 172..<960
-            XCTAssertEqual(try leftEdge(of: shell.window, rows: band), 80, accuracy: 3, name)
+            if tab == .home {
+                // Artwork fills the top of Home, so its edge is read from the
+                // copy on it and from the first row's heading.
+                let frames = shell.probe.frames()
+                for part in ["home:eyebrow", "title:shelf:0"] {
+                    XCTAssertEqual(try XCTUnwrap(frames[part], part).minX, 80, accuracy: 1, part)
+                }
+                let artwork = try XCTUnwrap(frames["home:artwork"])
+                XCTAssertEqual(artwork, CGRect(x: 0, y: 0, width: 1920, height: EncoreTVHomeMetrics.fullArtwork))
+            } else if let part = ["search": "search:line", "settings": "settings:categories"][name] {
+                // Focus is on the control at the edge, and grows past it.
+                XCTAssertEqual(try XCTUnwrap(shell.probe.frames()[part], part).minX, 80, accuracy: 1, part)
+            } else {
+                XCTAssertEqual(try leftEdge(of: shell.window, rows: 172..<960), 80, accuracy: 3, name)
+            }
             shell.window.isHidden = true
         }
     }

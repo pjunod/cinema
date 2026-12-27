@@ -86,10 +86,19 @@ enum LandscapeAccentPanelMetrics {
 struct PosterCard: View {
     /// Set on Marquee tvOS screens: no copy there is under 23 pt.
     @Environment(\.marqueeTV) private var marqueeTV
+    @Environment(\.encoreLayout) private var encoreLayout
     let item: Item
     var width: CGFloat = shelfPosterWidth
 
-    var body: some View {
+    @ViewBuilder var body: some View {
+        #if os(tvOS)
+        if encoreLayout { MarqueeTVPosterCard(item: item, width: width) } else { card }
+        #else
+        card
+        #endif
+    }
+
+    private var card: some View {
         VStack(alignment: .leading, spacing: 5) {
             ZStack(alignment: .bottomLeading) {
                 AuthImage(
@@ -221,8 +230,17 @@ struct LandscapeCard: View {
     var width: CGFloat = shelfLandscapeWidth
     var reservesEpisodeSubtitleLine = false
     var copyStyle: LandscapeCardCopyStyle = .plain
+    @Environment(\.encoreLayout) private var encoreLayout
 
-    var body: some View {
+    @ViewBuilder var body: some View {
+        #if os(tvOS)
+        if encoreLayout { MarqueeTVLandscapeCard(item: item, width: width) } else { card }
+        #else
+        card
+        #endif
+    }
+
+    private var card: some View {
         VStack(alignment: .leading, spacing: 5) {
             ZStack(alignment: .bottom) {
                 AuthImage(
@@ -612,27 +630,55 @@ struct TVReadableInformation: View {
         return regions
     }
     private var regions: [String] { Self.readingRegions(text) }
-    private var keys: [String] { regions.indices.map { "info:paragraph:\($0)" } + ["info:close"] }
+    private var keys: [String] { regions.indices.map { "info:paragraph:\($0)" } + (sidePanel ? [] : ["info:close"]) }
+    @Environment(\.encoreLayout) private var encoreLayout
+    /// Encore's television panels have no Close row: Back closes them.
+    private var sidePanel: Bool {
+        #if os(tvOS)
+        encoreLayout
+        #else
+        false
+        #endif
+    }
 
-    var body: some View {
+    @ViewBuilder var body: some View {
+        #if os(tvOS)
+        if sidePanel {
+            EncoreSidePanel(title: title) { paragraphs }
+                .remoteScope(scope)
+                .onAppear(perform: enter)
+        } else { card }
+        #else
+        card
+        #endif
+    }
+
+    private func enter() {
+        navigation.setOrder(scope: scope, keys: keys, columns: 1)
+        if let first = keys.first { navigation.focusControl(scope: scope, key: first) }
+    }
+
+    private var paragraphs: some View {
+        ForEach(Array(regions.enumerated()), id: \.offset) { index, region in
+            // A native button supplies the focus environment to
+            // its style. This reading target has no activation;
+            // VoiceOver still describes it as static text.
+            Button {} label: { Text(region).font(.body).fixedSize(horizontal: false, vertical: true) }
+                .buttonStyle(TVReadableParagraphStyle())
+                .accessibilityRemoveTraits(.isButton)
+                .accessibilityAddTraits(.isStaticText)
+                .id("info:paragraph:\(index)")
+                .accessibilityIdentifier("info:paragraph:\(index)")
+                .remoteControl("info:paragraph:\(index)", label: "Synopsis part \(index + 1)") {}
+        }
+    }
+
+    private var card: some View {
         VStack(alignment: .leading, spacing: 24) {
             Text(title).font(.title.bold())
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 24) {
-                        ForEach(Array(regions.enumerated()), id: \.offset) { index, region in
-                            // A native button supplies the focus environment to
-                            // its style. This reading target has no activation;
-                            // VoiceOver still describes it as static text.
-                            Button {} label: { Text(region).font(.body).fixedSize(horizontal: false, vertical: true) }
-                                .buttonStyle(TVReadableParagraphStyle())
-                                .accessibilityRemoveTraits(.isButton)
-                                .accessibilityAddTraits(.isStaticText)
-                                .id("info:paragraph:\(index)")
-                                .accessibilityIdentifier("info:paragraph:\(index)")
-                                .remoteControl("info:paragraph:\(index)", label: "Synopsis part \(index + 1)") {}
-                        }
-                    }
+                    LazyVStack(alignment: .leading, spacing: 24) { paragraphs }
                     // Keep the focus stroke inside the scroll viewport even
                     // when the first or last reading region is at its edge.
                     .padding(8)
@@ -651,10 +697,7 @@ struct TVReadableInformation: View {
         .frame(maxWidth: 1100, maxHeight: 800)
         .background(Palette.surface)
         .remoteScope(scope)
-        .onAppear {
-            navigation.setOrder(scope: scope, keys: keys, columns: 1)
-            if let first = keys.first { navigation.focusControl(scope: scope, key: first) }
-        }
+        .onAppear(perform: enter)
     }
 }
 
@@ -1151,7 +1194,7 @@ func cardShelfMetadata(_ item: Item) -> String {
     return parts.joined(separator: "  ")
 }
 
-private func shortDate(_ raw: String) -> String {
+func shortDate(_ raw: String) -> String {
     let datePart = String(raw.prefix(10))
     let parser = DateFormatter()
     parser.locale = Locale(identifier: "en_US_POSIX")

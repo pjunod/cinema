@@ -26,11 +26,12 @@ class TVNavigationTestCase: XCTestCase {
         return app
     }
 
-    func openSignIn(origin: String, layout: ViewerLayoutChoice = .standard, posterSize: String? = nil) -> XCUIApplication {
+    func openSignIn(origin: String, layout: ViewerLayoutChoice = .standard, posterSize: String? = nil, theme: String? = nil) -> XCUIApplication {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launchArguments += ["-plurx.layout", layout.rawValue]
         if let posterSize { app.launchArguments += ["-plurx.posterSize", posterSize] }
+        if let theme { app.launchArguments += ["-plurx.theme", theme] }
         app.launch()
         let manual = app.buttons["Add server manually"]
         let change = app.buttons["Use a different server"]

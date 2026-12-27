@@ -30,7 +30,8 @@ struct LibraryView: View {
     /// so two people sharing an Apple TV keep their own choice.
     @AppStorage("plurx.libraryPresenceByUser") private var presenceByUser = ""
     @State private var query = ""
-    @AppStorage("plurx.libraryPresentation") private var presentation = "rows"
+    /// Empty until the viewer chooses: each layout has its own first view.
+    @AppStorage("plurx.libraryPresentation") private var chosenPresentation = ""
     @State private var expandedGroup: String?
     @State private var selectedGroup: String?
     @State private var choiceMenu: String?
@@ -48,7 +49,20 @@ struct LibraryView: View {
         _sort = State(initialValue: collection.supportsRecordedSort ? .recorded : .title)
     }
 
+    private var encoreTV: Bool {
+        #if os(tvOS)
+        encoreLayout
+        #else
+        false
+        #endif
+    }
+    private var presentation: String { chosenPresentation.isEmpty ? (encoreTV ? "grid" : "rows") : chosenPresentation }
     private var rows: Bool { presentation != "grid" }
+    /// Encore's grid fills the page with whole columns; the other layouts fit
+    /// what they can of a fixed width.
+    private var posterWidth: CGFloat { encoreTV ? EncoreTVGrid.width(model.posterSize) : model.posterSize.posterWidth }
+    private var landscapeWidth: CGFloat { encoreTV ? EncoreTVGrid.landscapeWidth(model.posterSize) : model.posterSize.landscapeWidth }
+    private var cardSpacing: CGFloat { encoreTV ? EncoreTVGrid.spacing : 18 }
 
     private var items: [Item] { state.items }
     private var visibleItems: [Item] { state.visibleItems }
@@ -59,14 +73,31 @@ struct LibraryView: View {
     private var complete: Bool { state.complete }
     @State private var gridColumns = 1
     @State private var visibleIndices: Set<Int> = []
-
+    /// The open panel's segment, when it has more than one.
+    @State private var panelPart: String?
+    #if os(tvOS)
+    @FocusState private var focusedItem: Int?
+    @State private var arrived = false
+    @State private var typing = false
+    private var bookmarkedItem: Int? { contentBookmark.flatMap { Int($0.dropFirst(5)) } ?? visibleItems.first?.id }
+    /// Opening a library lands on its first title. A viewer who has already
+    /// moved, or is coming back to one, is left where they are.
+    private func arrive() {
+        guard encoreTV, !arrived, remoteNavigation.activeScope == remoteScope else { return }
+        arrived = true
+        updateRemoteOrder()
+        if remoteNavigation.focusedKey?.hasPrefix("item:") != true, let id = bookmarkedItem {
+            remoteNavigation.focusControl(scope: remoteScope, key: "item:\(id)")
+        }
+    }
+    #endif
 
     private var sorts: [LibrarySort] {
         LibrarySort.allCases.filter { $0 != .recorded || collection.supportsRecordedSort }
     }
 
     private var columns: [GridItem] {
-        [GridItem(.adaptive(minimum: model.posterSize.posterWidth), spacing: 18, alignment: .top)]
+        encoreTV ? EncoreTVGrid.columns(model.posterSize) : [GridItem(.adaptive(minimum: model.posterSize.posterWidth), spacing: 18, alignment: .top)]
     }
 
     private var searchPrompt: Text? {
@@ -91,7 +122,7 @@ struct LibraryView: View {
 
     var body: some View {
         ScrollViewReader { proxy in
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: encoreTV ? 0 : 12) {
                 #if !os(tvOS)
                 libraryHeader(proxy: proxy)
                 #endif
@@ -100,7 +131,7 @@ struct LibraryView: View {
                 // and the title filter on the right. It replaces the stacked
                 // title, counter, field and letter index that cost about
                 // 460 pt before the first poster.
-                tvToolbar
+                Group { if encoreTV { encoreToolbar } else { tvToolbar } }
                     .remoteContentReturn(to: toolbarReturn ?? contentBookmark ?? visibleItems.first.map { "item:\($0.id)" }) { toolbarReturn = nil }
                 #endif
                 ScrollView {
@@ -114,12 +145,20 @@ struct LibraryView: View {
                         // an incomplete load) remain; the one-line header
                         // above is short enough that a whole poster card,
                         // title and metadata still fit under it.
+                        if encoreTV {
+                            // Encore's Back leaves the page (contract §4.2).
+                            encorePreamble
+                            stateContent
+                                .padding(.top, EncoreTVBrowseMetrics.contentGap)
+                                .padding(.bottom, 60)
+                        } else {
                         tvPreamble
                         stateContent.padding(.bottom, 36)
                             .remoteContentBack(to: "library:view") {
                                 // Where Back left the content; Down returns there.
                                 toolbarReturn = contentBookmark
                             }
+                        }
                     }
                     #else
                     stateContent.padding(.bottom, 36)
@@ -139,6 +178,10 @@ struct LibraryView: View {
             .pageMargin()
             .background(Palette.bg.ignoresSafeArea())
             #if os(tvOS)
+            // One section for the whole page: Down from the tabs returns to the
+            // title the viewer was on, not to whichever control is overhead.
+            .modifier(EncoreTVPageEntry(focus: $focusedItem, target: bookmarkedItem))
+            .onChange(of: visibleItems.isEmpty, initial: true) { _, empty in if !empty { arrive() } }
             .navigationTitle("")
             #else
             .navigationTitle(collection.title)
@@ -149,7 +192,7 @@ struct LibraryView: View {
             #endif
             .remoteChoicePresentation(isPresented: Binding(get: { choiceMenu != nil }, set: { if !$0 { choiceMenu = nil } }), scope: remoteScope + ":" + (choiceMenu ?? "view")) {
                 if let menu = choiceMenu {
-                    RemoteChoicePanel(scope: remoteScope + ":" + menu, title: menu.capitalized, choices: choices(for: menu))
+                    RemoteChoicePanel(scope: remoteScope + ":" + menu, title: panelTitle(menu), choices: choices(for: panelPart ?? menu), tabs: panelTabs(menu))
                 }
             }
             .onAppear {
@@ -301,6 +344,15 @@ struct LibraryView: View {
 
     @ViewBuilder
     private var stateContent: some View {
+        #if os(tvOS)
+        if encoreTV && visibleItems.isEmpty { encoreEmpty } else { loadedContent }
+        #else
+        loadedContent
+        #endif
+    }
+
+    @ViewBuilder
+    private var loadedContent: some View {
         if loading && items.isEmpty {
             ProgressView().tint(Palette.accent)
                 .frame(maxWidth: .infinity).padding(.top, 80)
@@ -329,12 +381,12 @@ struct LibraryView: View {
                         // next row's posters instead of a right-hand button.
                         HStack(alignment: .firstTextBaseline, spacing: 14) {
                             Text(group.label)
-                                .font(.system(size: 30, weight: .semibold))
+                                .font(.system(size: encoreTV ? MarqueeTVMetrics.section : 30, weight: .semibold))
                                 .foregroundStyle(Palette.onBg)
                                 .accessibilityAddTraits(.isHeader)
                                 .accessibilityIdentifier("library-group-heading-\(group.id)")
                             Text("\(group.items.count)\(complete ? "" : " loaded")")
-                                .font(.system(size: 22, weight: .medium))
+                                .font(.system(size: MarqueeTVType.size(22, marquee: encoreTV), weight: .medium))
                                 .foregroundStyle(Palette.muted)
                         }
                         .padding(.horizontal, tvRowInset)
@@ -354,26 +406,29 @@ struct LibraryView: View {
                         #endif
                         ScrollViewReader { rowProxy in
                         ScrollView(.horizontal) {
-                            LazyHStack(alignment: .top, spacing: 18) {
+                            LazyHStack(alignment: .top, spacing: cardSpacing) {
                                 ForEach(rowItems(group)) { item in
                                     NavigationLink(value: Route.item(item.id)) {
                                         if collection.supportsRecordedSort {
-                                            LandscapeCard(item: item, width: model.posterSize.landscapeWidth)
+                                            LandscapeCard(item: item, width: landscapeWidth)
                                         } else {
-                                            PosterCard(item: item, width: model.posterSize.posterWidth)
+                                            PosterCard(item: item, width: posterWidth)
                                         }
                                     }
                                     .posterButtonStyle()
                                     .titleQuickActions(item)
                                     .id(item.id)
                                     .accessibilityIdentifier("item:\(item.id)")
+                                    #if os(tvOS)
+                                    .focused($focusedItem, equals: item.id)
+                                    #endif
                                     .remoteControl("item:\(item.id)", label: item.title) { remoteNavigation.navigate(to: .item(item.id)) }
                                 }
                                 #if os(tvOS)
                                 if group.items.count > Self.tvRowCap {
                                 Button { expandedGroup = group.id } label: {
                                     LibraryGroupAllTile(count: group.items.count,
-                                                        width: collection.supportsRecordedSort ? model.posterSize.landscapeWidth : model.posterSize.posterWidth,
+                                                        width: collection.supportsRecordedSort ? landscapeWidth : posterWidth,
                                                         landscape: collection.supportsRecordedSort)
                                 }
                                 .posterButtonStyle()
@@ -409,18 +464,18 @@ struct LibraryView: View {
                 }
             }
         } else {
-            LazyVGrid(columns: columns, alignment: .leading, spacing: 24) {
+            LazyVGrid(columns: columns, alignment: .leading, spacing: encoreTV ? EncoreTVGrid.rowSpacing : 24) {
                 ForEach(Array(visibleItems.enumerated()), id: \.element.id) { index, item in
                     NavigationLink(value: Route.item(item.id)) {
-                        PosterCard(
-                            item: item,
-                            width: model.posterSize.posterWidth
-                        )
+                        PosterCard(item: item, width: posterWidth)
                     }
                     .posterButtonStyle()
                     .titleQuickActions(item)
                     .id(item.id)
                     .accessibilityIdentifier("item:\(item.id)")
+                    #if os(tvOS)
+                    .focused($focusedItem, equals: item.id)
+                    #endif
                     .remoteControl("item:\(item.id)", label: item.title) { remoteNavigation.navigate(to: .item(item.id)) }
                     .onAppear {
                         visibleIndices.insert(index)
@@ -431,7 +486,7 @@ struct LibraryView: View {
             }
             .onGeometryChange(for: Int.self) { geometry in
                 LibraryGridPrefetch.columns(width: Double(geometry.size.width),
-                                            minimumWidth: Double(model.posterSize.posterWidth), spacing: 18)
+                                            minimumWidth: Double(posterWidth), spacing: Double(cardSpacing))
             } action: { columns in
                 gridColumns = columns
                 if let last = visibleIndices.max() {
@@ -456,10 +511,23 @@ struct LibraryView: View {
     private var remoteKeys: [String] { ["library:view", "library:sort", "library:filter", "library:files", "library:jump", "library:search"] + (rows ? state.groups.flatMap { ["group:\($0.id)"] + $0.items.map { "item:\($0.id)" } } : visibleItems.map { "item:\($0.id)" }) }
     #endif
     private func updateRemoteOrder() {
+        #if os(tvOS)
+        if encoreTV {
+            // Titles first: the first key is where a switched-to page puts focus,
+            // so nothing is offered until there is something worth landing on.
+            let tools = ["library:search", "library:sort", "library:filter", "library:files", "library:view"]
+            let titles = remoteKeys.filter { $0.hasPrefix("item:") || $0.hasPrefix("group:") }
+            if titles.isEmpty && loading { return }
+            let empty = titles.isEmpty ? ["library:recover"] : []
+            remoteNavigation.setOrder(scope: remoteScope, keys: empty + titles + tools, columns: rows ? 1 : gridColumns)
+            return
+        }
+        #endif
         remoteNavigation.setOrder(scope: remoteScope, keys: remoteKeys, columns: rows ? 1 : gridColumns)
     }
     private func openChoices(_ menu: String) {
         let scope = remoteScope + ":" + menu
+        panelPart = nil
         remoteNavigation.openModal(scope: scope, opener: "library:" + menu) { choiceMenu = nil }
         if remoteNavigation.activeScope == scope { choiceMenu = menu }
     }
@@ -472,6 +540,77 @@ struct LibraryView: View {
     }
 
     #if os(tvOS)
+    /// Encore's: what the library is, then controls that name what they hold.
+    private var encoreToolbar: some View {
+        EncoreTVToolbar(title: collection.title, count: encoreCount) {
+            let search = { typing = true }
+            Button(action: search) {
+                HStack(spacing: 12) {
+                    Image(systemName: "magnifyingglass")
+                    if !query.isEmpty { Text(query).lineLimit(1).frame(maxWidth: 220).fixedSize() }
+                }
+            }
+            .buttonStyle(EncoreTVChipStyle(round: query.isEmpty))
+            .accessibilityLabel("Find a title in this library")
+            .accessibilityValue(query)
+            .accessibilityIdentifier("library:search")
+            .remoteControl("library:search", label: "Find a title", activate: search)
+            ForEach(["sort", "filter", "files", "view"], id: \.self) { menu in
+                Button { openChoices(menu) } label: { EncoreTVValueLabel(name: menu == "filter" ? "Show" : menu.capitalized, value: encoreValue(menu)) }
+                    .buttonStyle(EncoreTVChipStyle())
+                    .accessibilityIdentifier("library:" + menu)
+                    .remoteControl("library:" + menu, label: menu.capitalized) { openChoices(menu) }
+            }
+        }
+        .encoreTVKeyboard(isPresented: $typing, text: $query, prompt: "Find a title in this library")
+    }
+    private var encoreCount: String? {
+        guard total > 0 || complete else { return nil }
+        return EncoreLibraryCount.text(kind: collection.kind, total: complete ? items.count : total, shown: visibleItems.count,
+                                       filtered: filter != .all || !query.isEmpty, complete: complete)
+    }
+    private func encoreValue(_ menu: String) -> String {
+        switch menu {
+        case "sort": return sort == .title ? "Title" : sort.label
+        case "filter": return filter == .all ? "All" : filter.label
+        case "files": return presence == .everything ? "All" : presence.label
+        default: return presentation.capitalized
+        }
+    }
+    /// The page is short of titles: a failed or partial load, said once above
+    /// whatever did arrive.
+    @ViewBuilder private var encorePreamble: some View {
+        if let error, !items.isEmpty {
+            HStack(spacing: 24) {
+                Text("Incomplete library: \(error)")
+                    .font(.system(size: MarqueeTVMetrics.secondary, weight: .medium))
+                    .foregroundStyle(Palette.muted)
+                Button("Retry") { Task { await state.retry() } }.buttonStyle(EncoreTVChipStyle())
+            }
+            .padding(.top, 24)
+        }
+    }
+    @ViewBuilder private var encoreEmpty: some View {
+        let filtered = filter != .all || !query.isEmpty
+        if loading && items.isEmpty || !complete && error == nil {
+            ProgressView().tint(Palette.accent).frame(maxWidth: .infinity).padding(.top, 240)
+        } else if let error, items.isEmpty {
+            EncoreTVMessage(symbol: "exclamationmark.triangle", title: "Couldn't load \(collection.title)", detail: error,
+                            button: "Try again", key: "library:recover") { Task { await state.retry() } }
+                .padding(.top, 140)
+        } else if filtered {
+            EncoreTVMessage(symbol: "rectangle.stack", title: "No matching titles", detail: "Nothing here fits what you are showing.",
+                            button: "Show everything", key: "library:recover") { filter = .all; query = "" }
+                .padding(.top, 140)
+        } else {
+            EncoreTVMessage(symbol: "rectangle.stack", title: "This library is empty", detail: presence == .everything ? nil : "Some titles may not be \(presence.label.lowercased()).",
+                            button: presence == .everything ? "Check again" : "Show all files", key: "library:recover") {
+                if presence == .everything { Task { await load() } } else { setPresence(.everything) }
+            }
+            .padding(.top, 140)
+        }
+    }
+
     /// The page's one header line: title and count, then the compact tools
     /// (each naming its current value) and the in-library title filter.
     private var tvToolbar: some View {
@@ -522,6 +661,32 @@ struct LibraryView: View {
         .focusSection()
     }
     #endif
+    private func panelTitle(_ menu: String) -> String {
+        guard encoreTV else { return menu.capitalized }
+        return menu == "filter" ? "Show" : menu.capitalized
+    }
+    /// Encore folds the two choices without a chip of their own into the panel
+    /// they belong to: jumping follows the sort, and poster size is a view.
+    private func panelTabs(_ menu: String) -> EncorePanelTabs? {
+        guard encoreTV, menu == "sort" || menu == "view" else { return nil }
+        let second = menu == "sort" ? EncorePanelTabs.Tab(id: "jump", label: "Jump to") : .init(id: "size", label: "Poster size")
+        return EncorePanelTabs(tabs: [.init(id: menu, label: menu == "sort" ? "Sort by" : "Layout"), second],
+                               selected: panelPart ?? menu,
+                               waiting: preparingJump ? "Loading index…" : nil) { part in
+            panelPart = part == menu ? nil : part
+            if part == "jump" { loadJumpGroups() }
+        }
+    }
+    private func loadJumpGroups() {
+        guard !preparingJump else { return }
+        preparingJump = true
+        let identity = "\(loadKey):\(filter):\(query)"
+        Task {
+            let groups = await state.groupsForJump()
+            preparingJump = false
+            if identity == "\(loadKey):\(filter):\(query)" { jumpGroups = groups }
+        }
+    }
     private func prepareJump() {
         guard !preparingJump else { return }
         preparingJump = true
@@ -551,10 +716,13 @@ struct LibraryView: View {
             }
         }
         case "view": return ["rows", "grid"].map { value in
-            RemoteChoice(id: value, label: value.capitalized, selected: presentation == value) { presentation = value }
+            RemoteChoice(id: value, label: value.capitalized, selected: presentation == value) { chosenPresentation = value }
         }
         case "sort": return sorts.map { option in
             RemoteChoice(id: option.rawValue, label: option.label, selected: sort == option) { sort = option }
+        }
+        case "size": return PosterSize.allCases.map { size in
+            RemoteChoice(id: size.rawValue, label: size.label, selected: model.posterSize == size) { model.setPosterSize(size) }
         }
         case "files": return LibraryPresence.allCases.map { option in
             RemoteChoice(id: option.rawValue, label: option.label, selected: presence == option) { setPresence(option) }
@@ -611,12 +779,20 @@ private struct LibraryGroupView: View {
     @State private var toolsOwnedFocus = false
     @State private var contentOwnedFocus = false
     @State private var returningToTools = false
+    @Environment(\.encoreLayout) private var encoreLayout
+    private var encoreTV: Bool {
+        #if os(tvOS)
+        encoreLayout
+        #else
+        false
+        #endif
+    }
     private var remoteScope: String { parentScope + ":group:" + groupID }
     private var items: [Item] { state.groups.first { $0.id == groupID }?.items ?? [] }
     private func updateOrder() {
         var keys: [String] = []
         #if os(tvOS)
-        keys.append("group:tools")
+        if !encoreLayout { keys.append("group:tools") }
         #endif
         keys += (state.error == nil ? [] : ["group:retry"]) + items.map { "item:\($0.id)" }
         navigation.setOrder(scope: remoteScope, keys: keys, columns: 1)
@@ -626,6 +802,7 @@ private struct LibraryGroupView: View {
         ScrollViewReader { proxy in
             HStack(alignment: .top, spacing: 32) {
                 #if os(tvOS)
+                if !encoreLayout {
                 VStack(alignment: .leading, spacing: 22) {
                     Text("Library tools").font(.system(size: 22, weight: .medium)).foregroundStyle(Palette.muted)
                     Button("Library tools") { returningToTools = true; dismiss() }
@@ -638,6 +815,7 @@ private struct LibraryGroupView: View {
                 .frame(width: 240)
                 .frame(maxHeight: .infinity, alignment: .top)
                 .focusSection()
+                }
                 #endif
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
@@ -646,19 +824,22 @@ private struct LibraryGroupView: View {
                         .accessibilityAddTraits(.isHeader)
                     #endif
                     Text("\(items.count)\(state.complete ? " items" : " loaded · library still loading")")
+                        .font(encoreTV ? .system(size: 23, weight: .medium) : nil)
                         .foregroundColor(Palette.muted)
                     if let error = state.error {
                         Text("Incomplete library: \(error)")
                         Button("Retry") { Task { await state.retry() } }
                             .remoteControl("group:retry", label: "Retry loading library") { Task { await state.retry() } }
                     }
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: landscape ? model.posterSize.landscapeWidth : model.posterSize.posterWidth), spacing: 18)], spacing: 24) {
+                    LazyVGrid(columns: encoreTV ? EncoreTVGrid.columns(model.posterSize, landscape: landscape)
+                              : [GridItem(.adaptive(minimum: landscape ? model.posterSize.landscapeWidth : model.posterSize.posterWidth), spacing: 18)],
+                              alignment: encoreTV ? .leading : .center, spacing: encoreTV ? EncoreTVGrid.rowSpacing : 24) {
                         ForEach(items) { item in
                             NavigationLink(value: Route.item(item.id)) {
                                 if landscape {
-                                    LandscapeCard(item: item, width: model.posterSize.landscapeWidth)
+                                    LandscapeCard(item: item, width: encoreTV ? EncoreTVGrid.landscapeWidth(model.posterSize) : model.posterSize.landscapeWidth)
                                 } else {
-                                    PosterCard(item: item, width: model.posterSize.posterWidth)
+                                    PosterCard(item: item, width: encoreTV ? EncoreTVGrid.width(model.posterSize) : model.posterSize.posterWidth)
                                 }
                             }.posterButtonStyle()
                                 .titleQuickActions(item)
@@ -701,7 +882,7 @@ private struct LibraryGroupView: View {
             guard let saved = bookmark else { return }
             bookmark = TVLibraryNavigation.survivingBookmark(saved, previous: previous, current: current)
             if navigation.activeScope == remoteScope, contentOwnedFocus, !current.contains(saved) {
-                navigation.focusControl(scope: remoteScope, key: bookmark.map { "item:\($0)" } ?? "group:tools")
+                navigation.focusControl(scope: remoteScope, key: bookmark.map { "item:\($0)" } ?? (encoreLayout ? "group:retry" : "group:tools"))
             }
             #endif
         }
@@ -749,18 +930,25 @@ private struct LibraryGroupAllTile: View {
     let count: Int
     let width: CGFloat
     let landscape: Bool
-    var body: some View {
-        RoundedRectangle(cornerRadius: landscape ? 11 : 10, style: .continuous)
-            .fill(Palette.surfaceHi)
-            .frame(width: width, height: landscape ? width * 9 / 16 : width * 1.5)
-            .overlay {
+    @Environment(\.encoreLayout) private var encoreLayout
+    @ViewBuilder var body: some View {
+        let height = landscape ? width * 9 / 16 : width * 1.5
+        if encoreLayout {
+            MarqueeTVArtwork(width: width, height: height, radius: landscape ? 12 : 8) { face }
+        } else {
+            RoundedRectangle(cornerRadius: landscape ? 11 : 10, style: .continuous)
+                .fill(Palette.surfaceHi)
+                .frame(width: width, height: height)
+                .overlay { face }
+        }
+    }
+    private var face: some View {
                 HStack(spacing: 12) {
                     Text("All \(count)")
                     Image(systemName: "chevron.right")
                 }
                 .font(.system(size: 26, weight: .medium))
                 .foregroundStyle(Palette.onBg)
-            }
     }
 }
 #endif

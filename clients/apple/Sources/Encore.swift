@@ -36,8 +36,6 @@ enum EncoreMetrics {
         screenHPad
         #endif
     }()
-    /// What a system list on television insets its rows by.
-    static let listInset: CGFloat = 20
 }
 
 private struct PageMarginModifier: ViewModifier {

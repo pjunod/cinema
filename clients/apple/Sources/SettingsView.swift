@@ -16,6 +16,11 @@ private let languages: [Lang] = [
 ]
 private let subtitleLanguages: [Lang] = [Lang(id: "off", name: "Off")] + languages
 
+/// The audio languages Settings offers, for a layout that draws its own rows.
+enum SettingsLanguage {
+    static var audio: [(id: String, name: String)] { languages.map { ($0.id, $0.name) } }
+}
+
 enum AppBuildInfo {
     static func label(version: String?, build: String?) -> String {
         let version = version?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -333,7 +338,9 @@ struct SettingsView: View {
 
     @ViewBuilder var body: some View {
         #if os(tvOS)
-        if category == nil {
+        if category == nil, encoreLayout {
+            EncoreTVSettingsView()
+        } else if category == nil {
             HStack(alignment: .top, spacing: 28) {
                 List(TVSettingsCategory.allCases) { entry in
                     Button { selectedCategory = entry } label: {
@@ -349,9 +356,6 @@ struct SettingsView: View {
                     .buttonStyle(TVReadableButtonStyle(prominent: false))
                 }
                 .frame(width: 360)
-                // A list insets its rows by 20; Encore's column starts on the
-                // page's edge like everything else.
-                .padding(.leading, encoreLayout ? -EncoreMetrics.listInset : 0)
                 .focusScope(categoryFocus)
                 .focusSection()
                 .tvSettingsCategoryEntry { contentEntryRequest += 1 }
@@ -761,7 +765,7 @@ private extension View {
     }
 }
 
-private struct PGSAppearanceSettings: View {
+struct PGSAppearanceSettings: View {
     @AppStorage(PGSAppearance.sizeKey) private var size = 100
     @AppStorage(PGSAppearance.liftKey) private var lift = 0
     @AppStorage(PGSAppearance.brightnessKey) private var brightness = 100

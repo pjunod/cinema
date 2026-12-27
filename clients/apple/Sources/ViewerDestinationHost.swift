@@ -135,7 +135,8 @@ final class ViewerDestinationController: UIViewController {
         } else {
             #if os(tvOS)
             chrome?.view.frame = CGRect(x: bounds.minX, y: bounds.minY, width: bounds.width, height: barHeight)
-            activeHost?.view.frame = CGRect(x: bounds.minX, y: bounds.minY + barHeight, width: bounds.width, height: bounds.height - barHeight)
+            let top = layout == .encore && activeTab == .home ? 0 : barHeight
+            activeHost?.view.frame = CGRect(x: bounds.minX, y: bounds.minY + top, width: bounds.width, height: bounds.height - top)
             #else
             chrome?.view.frame = CGRect(x: bounds.minX, y: bounds.maxY - barHeight, width: bounds.width, height: barHeight)
             activeHost?.view.frame = CGRect(x: bounds.minX, y: bounds.minY, width: bounds.width, height: bounds.height - barHeight)
@@ -268,7 +269,8 @@ struct ViewerNavigationChrome: View {
         #if os(tvOS)
         if model.layout.isMarqueeFamily {
             MarqueeTVTopBar(tabs: model.layout == .encore ? model.encoreTelevisionTabs : tabs,
-                            selected: navigation.selectedTab, attention: attention, select: select)
+                            selected: navigation.selectedTab, attention: attention, select: select,
+                            focusRequest: navigation.tabFocusRevision, goHome: { navigation.selectedTab = .home })
                 .environment(\.remoteNavigationScope, navigation.rootScope)
         } else { railOrBar }
         #else
@@ -567,6 +569,15 @@ struct SwiftUIViewerDestinationHost: View {
         layout == .encore
         #endif
     }
+    /// Encore's Home fills the top of the screen with artwork, so its page
+    /// starts there and keeps its own controls below the bar.
+    private var pageRunsUnderBar: Bool {
+        #if os(tvOS)
+        layout == .encore && selection == .home
+        #else
+        false
+        #endif
+    }
     private var hidesStandardBar: Bool {
         #if os(tvOS)
         standardNavigationIsPushed
@@ -599,7 +610,7 @@ struct SwiftUIViewerDestinationHost: View {
             #else
             let marqueeBar = false
             #endif
-            let topHeight: CGFloat = marqueeBar ? MarqueeTVMetrics.barHeight + MarqueeTVMetrics.barGap : 0
+            let topHeight: CGFloat = marqueeBar && !pageRunsUnderBar ? MarqueeTVMetrics.barHeight + MarqueeTVMetrics.barGap : 0
 
             // The tab view always occupies the same structural position. Layout
             // changes alter its bounds, never its type, identity, or parent.
