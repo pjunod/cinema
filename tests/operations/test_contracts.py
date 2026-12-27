@@ -2581,7 +2581,7 @@ assert.equal(context.ACT_TIMER, null);
         coverage_input = (
             "      measure_coverage:\n"
             "        type: boolean\n"
-            "        description: Measure Rust coverage during a fresh full promotion qualification\n"
+            "        description: Measure Rust coverage during a fresh full qualification of main\n"
             "        required: false\n"
             "        default: false\n"
         )
