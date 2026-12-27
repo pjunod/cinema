@@ -17,8 +17,15 @@ drains.
 > status, while its exact live preparation ledger authorizes playlist and
 > segment reads for the second player. After commit removes that ledger, the
 > server requires both the durable prepared marker and the exact current
-> playback pointer to keep media readable during predecessor drain; neither
-> condition grants control authority.
+> playback pointer to keep media readable during predecessor drain. Since
+> 2026-12-26 the same two conditions let the successor answer its control
+> exchanges during that drain; before, every one was refused with `425` until
+> the predecessor ended. A staged successor still answers `425`. A further
+> quality change made before the drain settles is answered
+> `preparation: "staging"` and is prepared once it has: keep asking, within
+> your ordinary bound. `none` is not answered in that time; where the server
+> has nothing to say yet the field is absent, which is never a decline. A reopen in that time is refused with
+> `503 media_session_handoff_pending`.
 > A VOD successor's `media_origin_ms` remains `0`; the accepted film position
 > is its `start_seconds`. Clients still echo the offered origin on commit, but
 > must not add the resume point to VOD media time a second time.

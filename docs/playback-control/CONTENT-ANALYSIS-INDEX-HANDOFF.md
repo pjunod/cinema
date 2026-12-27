@@ -405,7 +405,8 @@ that was N full bitstream passes over the same file for one artifact.
 because the `(cache_key, target)` job is already terminal used to map to
 `queue_full_or_busy` with an *uncharged* retry — an infinite loop at two
 claims per tick per node, because a terminal job is still terminal next tick.
-It now settles the request as `job_terminal`.
+It now settles the request, with the terminal job's own error code
+(`job_terminal` only when that job recorded none).
 
 **Done (M5.2): one request per identity.** Background discovery now issues one
 request for each copy-video identity a file lacks, rather than one request that

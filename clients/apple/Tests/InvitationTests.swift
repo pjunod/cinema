@@ -249,7 +249,13 @@ private final class InvitationHeaderOnce: @unchecked Sendable {
 private final class InvitationHeaderServer: @unchecked Sendable {
     private let listener: NWListener
     private let queue = DispatchQueue(label: "cinema.invitation.headers.fixture")
-    init() throws { listener = try NWListener(using: .tcp, on: .any) }
+    init() throws {
+        // On every interface, another local process that opens this port on
+        // 127.0.0.1 would be sent these connections and answer them.
+        let parameters = NWParameters.tcp
+        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        listener = try NWListener(using: parameters)
+    }
     func start() async throws -> UInt16 {
         try await withCheckedThrowingContinuation { continuation in
             let once = InvitationHeaderOnce()

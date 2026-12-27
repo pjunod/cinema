@@ -483,6 +483,14 @@ struct ControlAction: Codable, Equatable {
     /// leniently by `PlaybackEnhancement`, so a malformed or newer value shows
     /// nothing and never makes the action a protocol violation.
     var enhancement: PlaybackEnhancement? = nil
+    /// `prepare` only, and optional: how many milliseconds were left on the
+    /// staging's server deadline when the server built THIS response. Relative
+    /// for the reason `revisitAfterMs` is — the two clocks are not
+    /// synchronised — and rendered per response, so a replay carries what is
+    /// left, not what was first offered. Absent means no deadline is known
+    /// (an older server or relay), and the client behaves as it always has.
+    /// `PreparedReversibleDeadline` turns it into a local bound.
+    var expiresInMs: UInt64? = nil
     var processedTransition: ProcessedCandidateTransition? = nil
 }
 
@@ -618,6 +626,11 @@ struct PreparedReplacementAction: Equatable {
     let control: ControlBootstrap?
     /// The successor's own enhancement answer; nil when the server sent none.
     let enhancement: PlaybackEnhancement?
+    /// The remaining server deadline this response carried, if any. It
+    /// describes the response, not the staging: a replay of the same
+    /// `action_id` carries a smaller one. Never compared to decide identity —
+    /// every rule here keys a staging by `actionId`.
+    let expiresInMs: UInt64?
     let processedTransition: ProcessedCandidateTransition?
 
     /// `/api/v1/hls/{sessionId}/index.m3u8` or `.../master.m3u8`, and nothing
@@ -665,6 +678,7 @@ struct PreparedReplacementAction: Equatable {
         self.effectiveSelection = effectiveSelection
         self.control = action.control
         self.enhancement = action.enhancement
+        self.expiresInMs = action.expiresInMs
         self.processedTransition = action.processedTransition
     }
 }
@@ -818,6 +832,11 @@ actor PlaybackControlReporter {
         var failure: String?
         /// Local-only viewer intent that produced this request.
         let capture: PlaybackControlCapture
+        /// When THIS attempt at the request was sent, on the sleep-inclusive
+        /// clock. A `prepare` deadline is measured from here, not from the
+        /// answer's arrival, so transit and queueing are charged to this
+        /// client and never past the server's own deadline.
+        var sentAt: ContinuousClock.Instant
         var intentGeneration: Int { capture.intentGeneration }
     }
 
@@ -833,6 +852,9 @@ actor PlaybackControlReporter {
     private let send: Send
     private let sleep: Sleep
     private let now: @Sendable () -> Int
+    /// Sleep-inclusive, unlike `now`'s callers' uptime clocks, because the
+    /// server's preparation deadline keeps running while this device sleeps.
+    private let deadlineNow: @Sendable () -> ContinuousClock.Instant
     private let onExchange: @Sendable (Exchange) -> Void
 
     private(set) var sequence = 0
@@ -860,6 +882,7 @@ actor PlaybackControlReporter {
         send: @escaping Send,
         sleep: @escaping Sleep,
         now: @escaping @Sendable () -> Int,
+        deadlineNow: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now },
         onExchange: @escaping @Sendable (Exchange) -> Void = { _ in }
     ) {
         guard bootstrap.isValid, PlaybackControl.isUUID(clientInstanceId) else { return nil }
@@ -870,6 +893,7 @@ actor PlaybackControlReporter {
         self.send = send
         self.sleep = sleep
         self.now = now
+        self.deadlineNow = deadlineNow
         self.onExchange = onExchange
     }
 
@@ -1107,6 +1131,7 @@ actor PlaybackControlReporter {
         let request = pendingRequest.request
         nextAllowedAt = 0
         lastStartedAt = now()
+        let sentAt = deadlineNow()
         inFlight = true
         defer { inFlight = false }
         do {
@@ -1133,7 +1158,8 @@ actor PlaybackControlReporter {
                 request: request,
                 response: response,
                 failure: nil,
-                capture: pendingRequest.capture
+                capture: pendingRequest.capture,
+                sentAt: sentAt
             ))
             if finishing,
                pendingRequest.capture.snapshot.demand == .end,
@@ -1156,7 +1182,7 @@ actor PlaybackControlReporter {
             else if response.action.type == "terminal" { stopForTerminal(pendingRequest.capture) }
         } catch {
             if stopped { return }
-            handle(failure: error, for: pendingRequest)
+            handle(failure: error, for: pendingRequest, sentAt: sentAt)
         }
     }
 
@@ -1216,7 +1242,7 @@ actor PlaybackControlReporter {
         }
     }
 
-    private func handle(failure: Error, for pendingRequest: PendingRequest) {
+    private func handle(failure: Error, for pendingRequest: PendingRequest, sentAt: ContinuousClock.Instant) {
         let request = pendingRequest.request
         if let transport = failure as? ControlTransportError, transport.canceled { return }
         onExchange(
@@ -1224,7 +1250,8 @@ actor PlaybackControlReporter {
                 request: request,
                 response: nil,
                 failure: describe(failure),
-                capture: pendingRequest.capture
+                capture: pendingRequest.capture,
+                sentAt: sentAt
             )
         )
         if failure is ControlProtocolError {

@@ -823,7 +823,7 @@ async fn serve_derivative(
                 record_request(ArtworkRoute::User, ArtworkOutcome::Capacity);
                 return Err(artwork_capacity_error());
             }
-            LocalArtworkRead::Missing => {
+            LocalArtworkRead::Missing | LocalArtworkRead::Unreadable => {
                 let artwork = state.cluster.artwork();
                 match fetch_and_materialize(
                     &state.artwork_fetch,
@@ -1355,7 +1355,7 @@ where
             quarantine_corrupt_artwork(coordinator, artwork_dir, filename, identity).await;
         }
         LocalArtworkRead::Capacity => return Err(ArtworkCapacity),
-        LocalArtworkRead::Missing => {}
+        LocalArtworkRead::Missing | LocalArtworkRead::Unreadable => {}
     }
     let permit = coordinator.peer_permit().ok_or(ArtworkCapacity)?;
     let Some(client) = coordinator.client() else {
@@ -1409,7 +1409,9 @@ async fn serve_local_artwork(
             Err(ApiError::NotFound("image"))
         }
         LocalArtworkRead::Capacity => Err(artwork_capacity_error()),
-        LocalArtworkRead::Missing => Err(ApiError::NotFound("image")),
+        LocalArtworkRead::Missing | LocalArtworkRead::Unreadable => {
+            Err(ApiError::NotFound("image"))
+        }
     }
 }
 
@@ -1422,24 +1424,46 @@ enum LocalArtworkRead {
     Verified(AdmittedArtworkBytes),
     Corrupt(ArtworkFileIdentity),
     Capacity,
+    /// No artwork file is there.
     Missing,
+    /// The file could not be opened or read (permissions, descriptors, disk
+    /// I/O): no evidence that this node does not hold it.
+    Unreadable,
 }
 
 async fn open_local_artwork(path: std::path::PathBuf) -> Option<OpenedLocalArtwork> {
+    try_open_local_artwork(path).await.ok().flatten()
+}
+
+/// `None` when no artwork file is there; an error when that could not be told.
+async fn try_open_local_artwork(
+    path: std::path::PathBuf,
+) -> std::io::Result<Option<OpenedLocalArtwork>> {
     tokio::task::spawn_blocking(move || {
-        let file = plurx_core::fs_secure::open_read_nofollow_blocking(&path).ok()?;
-        let metadata = file.metadata().ok()?;
+        let file = match plurx_core::fs_secure::open_read_nofollow_blocking(&path) {
+            Ok(file) => file,
+            // A link in the file's place is not the artwork either.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) || error.raw_os_error() == Some(libc::ELOOP) =>
+            {
+                return Ok(None)
+            }
+            Err(error) => return Err(error),
+        };
+        let metadata = file.metadata()?;
         if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_ARTWORK_BYTES {
-            return None;
+            return Ok(None);
         }
-        Some(OpenedLocalArtwork {
+        Ok(Some(OpenedLocalArtwork {
             identity: artwork_file_identity(&metadata),
             file,
-        })
+        }))
     })
     .await
-    .ok()
-    .flatten()
+    .map_err(std::io::Error::other)?
 }
 
 async fn read_verified_local_artwork(
@@ -1447,33 +1471,44 @@ async fn read_verified_local_artwork(
     path: std::path::PathBuf,
     filename: &str,
 ) -> LocalArtworkRead {
-    let Some(opened) = open_local_artwork(path).await else {
-        return LocalArtworkRead::Missing;
+    let opened = match try_open_local_artwork(path).await {
+        Ok(Some(opened)) => opened,
+        Ok(None) => return LocalArtworkRead::Missing,
+        Err(error) => {
+            tracing::warn!(filename, %error, "local artwork could not be opened");
+            return LocalArtworkRead::Unreadable;
+        }
     };
     let identity = opened.identity;
     let Some(permit) = coordinator.local_permit(identity.bytes).await else {
         return LocalArtworkRead::Capacity;
     };
     let cached = coordinator.verified_digest(filename, identity).await;
-    let Some((bytes, digest)) = tokio::task::spawn_blocking(move || {
+    let read = tokio::task::spawn_blocking(move || {
         use std::io::Read;
 
         let mut file = opened.file;
         let mut bytes = Vec::with_capacity(identity.bytes as usize);
         (&mut file)
             .take(identity.bytes.saturating_add(1))
-            .read_to_end(&mut bytes)
-            .ok()?;
+            .read_to_end(&mut bytes)?;
         if bytes.len() as u64 != identity.bytes {
-            return None;
+            return Ok(None);
         }
         let digest = cached.unwrap_or_else(|| Sha256::digest(&bytes).into());
-        Some((bytes, digest))
+        Ok::<_, std::io::Error>(Some((bytes, digest)))
     })
     .await
-    .ok()
-    .flatten() else {
-        return LocalArtworkRead::Missing;
+    .map_err(std::io::Error::other)
+    .and_then(|read| read);
+    let (bytes, digest) = match read {
+        Ok(Some(read)) => read,
+        // Replaced while it was read.
+        Ok(None) => return LocalArtworkRead::Missing,
+        Err(error) => {
+            tracing::warn!(filename, %error, "local artwork could not be read");
+            return LocalArtworkRead::Unreadable;
+        }
     };
 
     #[cfg(test)]
@@ -1778,14 +1813,17 @@ async fn fetch_peer_artwork_checked(
 /// How one peer answered a request for artwork.
 enum PeerAnswer {
     Bytes(Vec<u8>),
-    /// It answered, and what it sent is not the artwork asked for.
+    /// It answered that it does not have the artwork (not found), or what
+    /// it sent is not the artwork asked for.
     Without,
-    /// No answer: the request or its body failed in transport.
+    /// No answer about the artwork: the request or its body failed in
+    /// transport, or the peer refused the request for a reason of its own
+    /// (authentication, capacity, an error: any status but not found).
     Silent,
 }
 
 /// What a race over the peers found: the artwork, or the peers (by base URL)
-/// that gave no answer at all, including those the race deadline cut off. A
+/// that gave no answer about it, including those the race deadline cut off. A
 /// peer that answered without the artwork is not among them.
 #[derive(Debug, Default)]
 struct PeerArtwork {
@@ -1828,13 +1866,20 @@ async fn fetch_peer_artwork_answers(
                 .send()
                 .await
             {
-                Ok(response) if response.status().is_success() => response,
-                Ok(_) => return (peer, PeerAnswer::Without),
+                Ok(response) => response,
                 Err(error) => {
                     tracing::debug!(peer, %error, "artwork peer request failed");
                     return (peer, PeerAnswer::Silent);
                 }
             };
+            let answered = response.status();
+            if answered == reqwest::StatusCode::NOT_FOUND {
+                return (peer, PeerAnswer::Without);
+            }
+            if !answered.is_success() {
+                tracing::debug!(peer, %answered, "artwork peer refused the request");
+                return (peer, PeerAnswer::Silent);
+            }
             if response
                 .content_length()
                 .is_some_and(|length| length > MAX_ARTWORK_BYTES)
@@ -3337,7 +3382,7 @@ async fn jellyfin_artwork_pass(state: &AppState) -> bool {
         .await
         {
             LocalArtworkRead::Verified(bytes) => Some(bytes),
-            LocalArtworkRead::Missing => {
+            LocalArtworkRead::Missing | LocalArtworkRead::Unreadable => {
                 let artwork = state.cluster.artwork();
                 fetch_and_materialize(
                     &state.artwork_fetch,

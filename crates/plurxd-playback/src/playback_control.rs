@@ -1960,6 +1960,19 @@ pub enum ControlAction {
         /// The PQ base candidate grade cannot distinguish HDR10 from P81.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         delivered_dolby_vision_profile: Option<u8>,
+        /// How long the server will still keep this preparation, in
+        /// milliseconds from when this response was built. Relative, like
+        /// `Hold.revisit_after_ms`, because client and server clocks are not
+        /// synchronised.
+        ///
+        /// Never stored: the action held for re-announcement and exact replay
+        /// carries `None`, and [`ControlState::render_prepare_deadline`] fills
+        /// it from the preparation's immutable deadline each time a response is
+        /// built, so a delayed retry never reports the original full lifetime.
+        /// Advisory: a client that sees no value keeps whatever deadline it
+        /// already holds, or none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_in_ms: Option<u64>,
         /// The successor's `delivered_hdr10plus`, from the same StartResponse:
         /// a label attribute of its HDR10 grade, so a switch does not drop
         /// HDR10+ from the badge. Absent is no answer.
@@ -2042,6 +2055,7 @@ impl PreparedSuccessorAction {
             effective_selection: Box::new(self.effective_selection),
             enhancement: self.enhancement.map(Box::new),
             delivered_dolby_vision_profile: self.delivered_dolby_vision_profile,
+            expires_in_ms: None,
             delivered_hdr10plus: self.delivered_hdr10plus,
             processed_transition: self.processed_transition,
         }
@@ -2049,6 +2063,16 @@ impl PreparedSuccessorAction {
 }
 
 impl ControlAction {
+    /// This action with any advisory `expires_in_ms` removed: what may be kept
+    /// and served again later, when that number would no longer be true.
+    pub fn without_advisory_deadline(&self) -> Self {
+        let mut action = self.clone();
+        if let Self::Prepare { expires_in_ms, .. } = &mut action {
+            *expires_in_ms = None;
+        }
+        action
+    }
+
     /// The one action a passive client is always safe to receive.
     pub fn is_passive(&self) -> bool {
         matches!(self, Self::None)
@@ -4340,7 +4364,7 @@ impl ControlState {
             return Ok((
                 ControlDisposition::Replay,
                 self.last_sequence,
-                self.prior_action.clone(),
+                self.render_prepare_deadline(&self.prior_action, now_unix_ms),
                 client_platform,
                 self.prior_action_suppressed,
             ));
@@ -4465,10 +4489,44 @@ impl ControlState {
         Ok((
             ControlDisposition::Accepted,
             self.last_sequence,
-            self.prior_action.clone(),
+            self.render_prepare_deadline(&self.prior_action, now_unix_ms),
             client_platform,
             self.prior_action_suppressed,
         ))
+    }
+
+    /// The action as it goes on the wire now: a `Prepare` gains the time left
+    /// before its preparation's immutable deadline, measured at `now_unix_ms`.
+    ///
+    /// The deadline comes from the binding that minted the action. When that
+    /// binding is gone (the preparation committed, expired or was replaced), a
+    /// replayed `Prepare` reports zero, so a client still staging it withdraws
+    /// at once; a client already committing ignores it (commit settlement owns
+    /// that phase). Every other action passes through unchanged.
+    pub(crate) fn render_prepare_deadline(
+        &self,
+        action: &ControlAction,
+        now_unix_ms: i64,
+    ) -> ControlAction {
+        let mut action = action.clone();
+        if let ControlAction::Prepare {
+            action_id,
+            expires_in_ms,
+            ..
+        } = &mut action
+        {
+            let deadline_ms = self
+                .prepared_action
+                .as_ref()
+                .filter(|binding| {
+                    matches!(&binding.action, ControlAction::Prepare { action_id: bound, .. } if bound == action_id)
+                })
+                .map(|binding| binding.successor.deadline_ms);
+            *expires_in_ms = Some(deadline_ms.map_or(0, |deadline_ms| {
+                u64::try_from(deadline_ms.saturating_sub(now_unix_ms)).unwrap_or(0)
+            }));
+        }
+        action
     }
 
     /// Record an acknowledgement only when it names the Prepare returned for
@@ -4751,6 +4809,21 @@ impl ControlState {
         }
         self.dispatched_digest = Some(desired_digest.to_owned());
         true
+    }
+
+    /// Take back a dispatch the caller could not act on yet, so that a later
+    /// exchange still naming this ask dispatches it.
+    ///
+    /// For a session whose own publication handoff is unsettled: nothing is
+    /// staged on it until that settles, and an ask answered once and then
+    /// remembered as dispatched would never be staged. An ask the viewer has
+    /// already replaced is left alone.
+    pub fn defer_preparation_ask(&mut self, desired_digest: &str) {
+        if self.dispatched_digest.as_deref() == Some(desired_digest) {
+            // Not `None`: that is a session which has accepted no exchange,
+            // and would take the next ask as the one it was created for.
+            self.dispatched_digest = Some(String::new());
+        }
     }
 
     /// Record that a successor has been staged.
@@ -5108,7 +5181,7 @@ impl ControlState {
             (
                 ControlDisposition::Replay,
                 self.last_sequence,
-                self.prior_action.clone(),
+                self.render_prepare_deadline(&self.prior_action, unix_ms()),
                 client_platform,
                 self.prior_action_suppressed,
             )
@@ -9145,6 +9218,10 @@ enum RollingControlCommand {
     /// suppresses is a redundant repeat of it. A dropped command costs one
     /// extra write on the next exchange, which is why it carries no reply.
     RecordDesiredPersisted { digest: String },
+    /// [`ControlState::defer_preparation_ask`]. No reply: a dropped command
+    /// costs a prepared switch for one ask, which is then declined once the
+    /// handoff settles.
+    DeferPreparationAsk { digest: String },
     StagePreparation {
         staged_incarnation_id: String,
         predecessor_incarnation_id: String,
@@ -9309,7 +9386,7 @@ impl RollingControlCommand {
             Self::ApplyProducerFlow { .. } => Some(19),
             Self::SettleProducerFlowSignal { .. } => Some(20),
             Self::StagePreparation { .. } => Some(21),
-            Self::RecordDesiredPersisted { .. } => None,
+            Self::RecordDesiredPersisted { .. } | Self::DeferPreparationAsk { .. } => None,
             #[cfg(target_os = "linux")]
             Self::PreparationRequirement { .. } => None,
             Self::MayCommitPreparation { .. }
@@ -13464,6 +13541,9 @@ impl RollingControlActor {
                 RollingControlCommand::RecordDesiredPersisted { digest } => {
                     self.control.record_desired_persisted(&digest);
                 }
+                RollingControlCommand::DeferPreparationAsk { digest } => {
+                    self.control.defer_preparation_ask(&digest);
+                }
                 RollingControlCommand::StagePreparation {
                     staged_incarnation_id,
                     predecessor_incarnation_id,
@@ -15285,6 +15365,20 @@ impl RollingControlHandle {
             .enqueue_command_factory(|| {
                 (
                     RollingControlCommand::RecordDesiredPersisted {
+                        digest: digest.to_owned(),
+                    },
+                    (),
+                )
+            })
+            .await;
+    }
+
+    /// Leave this ask to a later exchange.
+    pub async fn defer_preparation_ask(&self, digest: &str) {
+        let _ = self
+            .enqueue_command_factory(|| {
+                (
+                    RollingControlCommand::DeferPreparationAsk {
                         digest: digest.to_owned(),
                     },
                     (),
