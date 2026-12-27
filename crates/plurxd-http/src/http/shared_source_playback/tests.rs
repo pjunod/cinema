@@ -88,8 +88,7 @@ pub(super) async fn actual_resource_request(
 async fn sharing_source_finished_responses_leave_a_keep_alive_connection_usable() {
     use std::time::{Duration, Instant};
     for h2 in [false, true] {
-        let mut fixture = real_source_start_fixture_with(SourceFixtureMode::RangeCopy, None).await;
-        fixture.keep_fixture_membership_stable().await;
+        let fixture = real_source_start_fixture_with(SourceFixtureMode::RangeCopy, None).await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("listener");
@@ -203,7 +202,8 @@ async fn sharing_source_finished_responses_leave_a_keep_alive_connection_usable(
             tokio::spawn(async move { drop(driver.await) })
         };
         // Past both former bounds: 32 monitors on a connection, 64 open bodies.
-        for round in 0..80 {
+        let (mut round, mut refused) = (0, 0);
+        while round < 80 {
             let mut status = axum::http::Request::builder()
                 .method("POST")
                 .uri(format!("{sessions}/{request}/status"))
@@ -223,10 +223,43 @@ async fn sharing_source_finished_responses_leave_a_keep_alive_connection_usable(
                 sender.send_request(status).await
             }
             .unwrap_or_else(|error| panic!("h2={h2} response {round}: {error}"));
-            assert_eq!(response.status(), StatusCode::OK, "h2={h2} Status {round}");
-            axum::body::to_bytes(axum::body::Body::new(response.into_body()), 4 * 1024 * 1024)
+            let held = actor.source_body_count_for_test();
+            let code = response.status();
+            let answer = axum::body::Body::new(response.into_body());
+            let answer = axum::body::to_bytes(answer, 4 * 1024 * 1024)
                 .await
                 .expect("whole Status");
+            if code == StatusCode::OK
+                && super::super::decode_source_start_response(&answer, &fixture.reference).is_ok()
+            {
+                (round, refused) = (round + 1, 0);
+                continue;
+            }
+            // A runner that stalls past a Store bound is told so, by the code
+            // of the read that missed it or by a Status without the session's
+            // response, and a receiver asks again. A full body table is told
+            // the same way, so the finished responses must hold no place, now
+            // or once settled, and a refusal that does not pass is a failure.
+            let unanswered = serde_json::from_slice::<Value>(&answer).is_ok_and(|answer| {
+                code == StatusCode::OK
+                    || code == StatusCode::SERVICE_UNAVAILABLE
+                        && [
+                            "sharing_source_retry",
+                            "sharing_authority_unavailable",
+                            "sharing_body_authority_unavailable",
+                            "sharing_playback_authority_unavailable",
+                        ]
+                        .iter()
+                        .any(|known| answer["code"] == *known)
+            });
+            let answer = String::from_utf8_lossy(&answer);
+            assert!(unanswered, "h2={h2} Status {round}: {code} {answer}");
+            assert!(held < 32, "h2={h2} Status {round}: {held} bodies held");
+            // The first answered Status is what gives the connection its owner.
+            settled_to(0, usize::from(round > 0)).await;
+            refused += 1;
+            assert!(refused < 10, "h2={h2} Status {round}: {code} {answer}");
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
         settled_to(0, 1).await;
         assert_eq!(actor.settlement_status(), None, "the session is live");
@@ -380,8 +413,7 @@ async fn actual_source_initialization_interleave(assertion_case: InitializationA
     use plurx_core::store::sharing_source_ingress_custody::pause_source_ingress_initialization_for_fixture;
     use std::time::{Duration, Instant};
 
-    let mut fixture = real_source_start_fixture_with(SourceFixtureMode::NativeCopy, None).await;
-    fixture.keep_fixture_membership_stable().await;
+    let fixture = real_source_start_fixture_with(SourceFixtureMode::NativeCopy, None).await;
     let mut recipe: Value =
         serde_json::from_slice(&fixture.request).expect("complete native recipe");
     let request_id = recipe["session"]["request_id"]
@@ -1213,8 +1245,7 @@ async fn sharing_source_http_growing_split_reads_a_committed_pair() {
 }
 
 async fn actual_source_split_delivery(mode: SourceFixtureMode) {
-    let mut fixture = real_source_start_fixture_with(mode, None).await;
-    fixture.keep_fixture_membership_stable().await;
+    let fixture = real_source_start_fixture_with(mode, None).await;
     let start = fixture_start(
         axum::extract::State((*fixture.state).clone()),
         fixture.headers.clone(),
@@ -1503,9 +1534,8 @@ async fn sharing_source_http_offers_a_processed_upgrade_only_to_an_affirming_rec
         PROCESSED_UPGRADE_RECEIVER_HEADER, PROCESSED_UPGRADE_RECEIVER_HEADER_VALUE,
     };
 
-    let mut fixture =
+    let fixture =
         real_source_start_fixture_with(SourceFixtureMode::DolbyVisionUnaffirmed, None).await;
-    fixture.keep_fixture_membership_stable().await;
     fixture
         .state
         .store
@@ -1678,7 +1708,6 @@ async fn refused_claim_settles_end_and_frees_its_registry_slot(affirm_stage: boo
                 .expect("affirmation header"),
         );
     }
-    fixture.keep_fixture_membership_stable().await;
     let pause = fixture
         .state
         .source_http_starts
@@ -1833,9 +1862,8 @@ async fn sharing_source_http_range_dolby_vision_converted_start_status_playlist_
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sharing_source_auto_profile7_copy_head_is_judged_by_the_source_not_the_rung() {
     use super::super::hls::{prepare_source_playback, CreateSession};
-    let mut fixture =
+    let fixture =
         real_source_start_fixture_with(SourceFixtureMode::RangeDolbyVisionScanned4k, None).await;
-    fixture.keep_fixture_membership_stable().await;
     let mut recipe: Value = serde_json::from_slice(&fixture.request).expect("recipe");
     let session = recipe["session"].as_object_mut().expect("session");
     session.remove("height");
@@ -2012,8 +2040,7 @@ fn publication_refusals_answer_by_their_persistence() {
 async fn sharing_source_live_refusals_retry_while_they_pass_and_end_only_when_the_copy_does() {
     use crate::transcode::source_actor::GROWING_LEASE_TIMEOUT_MS_FOR_TEST;
     use std::time::{Duration, Instant};
-    let mut fixture = real_source_start_fixture_with(SourceFixtureMode::RangeCopy, None).await;
-    fixture.keep_fixture_membership_stable().await;
+    let fixture = real_source_start_fixture_with(SourceFixtureMode::RangeCopy, None).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("listener");
@@ -2402,8 +2429,7 @@ async fn set_ledger_unreadable(fixture: &RealSourceStartFixture, unreadable: boo
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sharing_source_unanswerable_store_passes_within_the_confirmed_lease_and_ends_past_it() {
     use std::time::Duration;
-    let mut fixture = real_source_start_fixture_with(SourceFixtureMode::RangeCopy, None).await;
-    fixture.keep_fixture_membership_stable().await;
+    let fixture = real_source_start_fixture_with(SourceFixtureMode::RangeCopy, None).await;
     let session = LiveSourceSession::start(&fixture, false).await;
     session
         .assert_live(&fixture, "Status of the live copy")
@@ -2460,8 +2486,7 @@ async fn sharing_source_unanswerable_store_passes_within_the_confirmed_lease_and
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sharing_source_a_stuck_producer_retires_its_owner_and_a_slow_one_does_not() {
     use std::time::Duration;
-    let mut fixture = real_source_start_fixture_with(SourceFixtureMode::RangeCopy, None).await;
-    fixture.keep_fixture_membership_stable().await;
+    let fixture = real_source_start_fixture_with(SourceFixtureMode::RangeCopy, None).await;
     let session = LiveSourceSession::start(&fixture, false).await;
     session
         .assert_live(&fixture, "Status of the live copy")
@@ -2498,8 +2523,7 @@ async fn sharing_source_a_stuck_producer_retires_its_owner_and_a_slow_one_does_n
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sharing_source_a_real_copy_charges_what_it_holds() {
     use std::time::Duration;
-    let mut fixture = real_source_start_fixture_with(SourceFixtureMode::RangeCopy, None).await;
-    fixture.keep_fixture_membership_stable().await;
+    let fixture = real_source_start_fixture_with(SourceFixtureMode::RangeCopy, None).await;
     let session = LiveSourceSession::start(&fixture, false).await;
     session
         .assert_live(&fixture, "Status of the live copy")
@@ -2540,8 +2564,7 @@ async fn sharing_source_a_real_copy_charges_what_it_holds() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sharing_source_a_finished_copys_segment_deadline_is_not_a_stall() {
     use std::time::{Duration, Instant};
-    let mut fixture = real_source_start_fixture_with(SourceFixtureMode::RangeCopy, None).await;
-    fixture.keep_fixture_membership_stable().await;
+    let fixture = real_source_start_fixture_with(SourceFixtureMode::RangeCopy, None).await;
     let session = LiveSourceSession::start(&fixture, false).await;
     session
         .assert_live(&fixture, "Status of the live copy")
@@ -2581,8 +2604,7 @@ async fn sharing_source_a_finished_copys_segment_deadline_is_not_a_stall() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sharing_source_a_real_copy_mirrors_its_progress_and_applies_a_reanchor() {
     use std::time::Duration;
-    let mut fixture = real_source_start_fixture_with(SourceFixtureMode::RangeCopy, None).await;
-    fixture.keep_fixture_membership_stable().await;
+    let fixture = real_source_start_fixture_with(SourceFixtureMode::RangeCopy, None).await;
     let session = LiveSourceSession::start(&fixture, false).await;
     session
         .assert_live(&fixture, "Status of the live copy")
@@ -2629,8 +2651,7 @@ async fn sharing_source_a_real_copy_mirrors_its_progress_and_applies_a_reanchor(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sharing_source_direct_status_retries_what_passes_and_retires_over_what_does_not() {
     use std::time::{Duration, Instant};
-    let mut fixture = real_source_start_fixture_with(SourceFixtureMode::Direct, None).await;
-    fixture.keep_fixture_membership_stable().await;
+    let fixture = real_source_start_fixture_with(SourceFixtureMode::Direct, None).await;
     let session = LiveSourceSession::start(&fixture, true).await;
     session
         .assert_live(&fixture, "Status of the direct session")
@@ -2736,8 +2757,7 @@ async fn sharing_source_http_a_measurement_recorded_mid_session_keeps_the_receiv
     .await;
 }
 async fn actual_source_range_delivery_with(mode: SourceFixtureMode, graft_mid_session: bool) {
-    let mut fixture = real_source_start_fixture_with(mode, None).await;
-    fixture.keep_fixture_membership_stable().await;
+    let fixture = real_source_start_fixture_with(mode, None).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("listener");
@@ -2945,8 +2965,7 @@ async fn actual_source_range_delivery_with(mode: SourceFixtureMode, graft_mid_se
 async fn sharing_receiver_consumes_the_range_copy_start_the_source_published() {
     use crate::sharing_client::{PeerConnection, SourcePeerLineage, SourcePeerSession, StartRetry};
     use std::time::Duration;
-    let mut fixture = real_source_start_fixture_with(SourceFixtureMode::RangeCopy, None).await;
-    fixture.keep_fixture_membership_stable().await;
+    let fixture = real_source_start_fixture_with(SourceFixtureMode::RangeCopy, None).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("listener");
@@ -3324,9 +3343,8 @@ async fn sharing_source_http_profile5_encoded_to_sdr_h1_h2_and_confirmed_end() {
 async fn source_profile5_refuted_proof_plans_like_local_and_spawns_no_second_probe() {
     use axum::response::IntoResponse;
     use std::sync::atomic::Ordering;
-    let mut fixture =
+    let fixture =
         real_source_start_fixture_with(SourceFixtureMode::DolbyVisionProfile5Encoded, None).await;
-    fixture.keep_fixture_membership_stable().await;
     let hooks = fixture.state.transcode.test_hooks();
     hooks
         .dovi_pixel_proof_script
@@ -3567,16 +3585,13 @@ fn delivered_rpus(init: &[u8], segment: &[u8]) -> Vec<Vec<Vec<u8>>> {
 }
 async fn actual_source_resource_delivery(mode: SourceFixtureMode) {
     use std::time::{Duration, Instant};
-    let mut fixture = real_source_start_fixture_with(mode, None).await;
+    let fixture = real_source_start_fixture_with(mode, None).await;
     let native = matches!(
         mode,
         SourceFixtureMode::NativeCopy
             | SourceFixtureMode::NativeEncoded
             | SourceFixtureMode::NativeHdr10Copy
     );
-    // Real resource requests exercise a stable committed roster. Membership
-    // changes are exercised by the separate authority and retirement tests.
-    fixture.keep_fixture_membership_stable().await;
     let dolby_vision = matches!(
         mode,
         SourceFixtureMode::DolbyVisionPreserved | SourceFixtureMode::DolbyVisionConverted
@@ -3794,7 +3809,9 @@ async fn actual_source_resource_delivery(mode: SourceFixtureMode) {
                 .state
                 .cluster
                 .test_membership()
-                .validation_force_heartbeat()
+                // Always commits, and in order with the periodic heartbeat, so
+                // an older one cannot land after it.
+                .publish_ingress_custody_boot()
                 .await
                 .expect("commit real same-member heartbeat");
             propose.send(()).expect("release the guarded proposal");
@@ -5083,8 +5100,7 @@ async fn sharing_source_end_after_owner_restart_settles_the_superseded_incarnati
 }
 async fn actual_source_end_after_owner_restart() {
     use std::time::Duration;
-    let mut fixture = real_source_start_fixture().await;
-    fixture.keep_fixture_membership_stable().await;
+    let fixture = real_source_start_fixture().await;
     let serve = |state: crate::state::AppState| async move {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -6438,7 +6454,7 @@ async fn sharing_source_http_budgeted_start_answers_not_yet_and_rejoins_the_same
 }
 async fn actual_source_budgeted_start() {
     use std::time::{Duration, Instant};
-    let mut fixture = real_source_start_fixture_with(SourceFixtureMode::ColdCopy, None).await;
+    let fixture = real_source_start_fixture_with(SourceFixtureMode::ColdCopy, None).await;
     // Occupied software capacity: the Source cannot publish until released.
     let hold = fixture
         .state
@@ -6735,7 +6751,6 @@ async fn actual_source_budgeted_start() {
         .transcode
         .test_hold_source_software_capacity()
         .expect("software capacity occupied again");
-    fixture.keep_fixture_membership_stable().await;
     // The Start that publishes: told "not yet" on its 4 s clock while
     // capacity is held (inside the 5 s admission queue), its entry and
     // incarnation retained.

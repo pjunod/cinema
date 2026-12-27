@@ -145,13 +145,14 @@ neither group.
 
 | Job | Why |
 |---|---|
-| `media-runtime.yml` `index`, `media-runtime-public.yml` `copy`, `publish-release.yml` `resolve` | Their subject is the runner host's Docker daemon (manifest push, registry copy, buildx inspect). A job container is given no daemon socket. |
+| `media-runtime-public.yml` `copy` | Its subject is the runner host's Docker daemon (registry copy). A job container is given no daemon socket. |
 | `rust-audit.yml` `workspace`, `fuzz`, `scheduled` | `cargo audit`; the image has no cargo-audit. |
 | `ci-image.yml` probe job | It runs the image that workflow has just published, before any lane pins it. |
 | `validation-nightly.yml` `ffmpeg8-pacing` | Already in a container, `ubuntu:26.04`, because it asserts that distribution's FFmpeg 8 ([VALIDATION.md](../VALIDATION.md)). |
 
-The `[…, general, high-cpu]` jobs (image builds and release packaging) are a
-different label set and are not part of this rule.
+The `[…, general, high-cpu]` jobs (image builds, release packaging, and the
+`index` and `resolve` jobs that use Buildx) are a different label set and are
+not part of this rule.
 
 ## Timeouts
 

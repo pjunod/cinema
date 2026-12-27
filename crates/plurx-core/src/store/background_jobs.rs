@@ -41,7 +41,7 @@ use super::background_jobs_observation::{
 };
 pub use super::background_jobs_observation::{
     BackgroundJobMetrics, JobAttemptObservation, JobCount, JobLabel, NodeJobCompletions,
-    SourceIoHolder, JOB_METRIC_KINDS, JOB_METRIC_SLOTS, JOB_METRIC_STATES,
+    SourceIoHolder, ARTWORK_NOT_HELD, JOB_METRIC_KINDS, JOB_METRIC_SLOTS, JOB_METRIC_STATES,
     JOB_PROCESSING_WINDOW_MS, SOURCE_LEASE_KINDS,
 };
 pub use super::background_jobs_offline::JoinOfflineJob;
@@ -1523,14 +1523,20 @@ fn wanted_job_keys_sql() -> String {
 }
 
 /// At most [`WAITING_JOBS_PER_KEY`] queued jobs of `$1.kind` for each key that
-/// kind has to wait on, for [`BackgroundJobStore::jobs_waiting_for_reader`].
+/// kind has to wait on, for [`BackgroundJobStore::jobs_waiting_for_reader`]:
+/// oldest first from the key's cursor in `$1.after`, then round to the ones
+/// before it.
 fn waiting_jobs_sql() -> String {
     let now = "json_extract($1,'$.now_ms')";
     format!(
         "WITH {wanted}
         SELECT json_object('key',wanted_key,'job',{JOB_JSON}) AS result_json FROM (
           SELECT background_jobs.*,wanted.resource_key AS wanted_key,
-            ROW_NUMBER() OVER (PARTITION BY wanted.resource_key ORDER BY created_at_ms,id) AS nth
+            ROW_NUMBER() OVER (PARTITION BY wanted.resource_key ORDER BY
+              EXISTS(SELECT 1 FROM json_each($1,'$.after') cursor WHERE cursor.key=wanted.resource_key
+                AND (background_jobs.created_at_ms,background_jobs.id)
+                  <(json_extract(cursor.value,'$.created_at_ms'),json_extract(cursor.value,'$.id'))),
+              created_at_ms,id) AS nth
           FROM wanted CROSS JOIN background_jobs
           WHERE kind=json_extract($1,'$.kind') AND payload_version=1 AND state='queued'
             AND EXISTS (SELECT 1 FROM background_job_required_resources required
@@ -1553,8 +1559,17 @@ fn waiting_jobs_sql() -> String {
     )
 }
 
-/// Jobs one key offers to [`BackgroundJobStore::jobs_waiting_for_reader`].
-const WAITING_JOBS_PER_KEY: usize = 8;
+/// Jobs one key offers to [`BackgroundJobStore::jobs_waiting_for_reader`] in
+/// one call. The caller checks each against its node, so this bounds a pass.
+pub const WAITING_JOBS_PER_KEY: usize = 128;
+
+/// Where a key's next [`BackgroundJobStore::jobs_waiting_for_reader`] starts:
+/// at this job, or the first one after it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReaderWaitCursor {
+    pub created_at_ms: i64,
+    pub id: String,
+}
 
 /// A queued job and a key with no reader for it.
 #[derive(Debug, Clone, Deserialize)]
@@ -4674,14 +4689,16 @@ pub trait BackgroundJobStore: Send + Sync {
         now_ms: i64,
     ) -> Result<bool, StoreError>;
     /// Queued jobs of `kind` that wait for a reader and whose group has no
-    /// fresh want, a few for each key: the caller picks one this node can
+    /// fresh want, a page for each key: the caller picks one this node can
     /// execute and passes it to [`Self::want_reader_for_jobs`]. This
-    /// process's own rows, and none while nothing is contended.
+    /// process's own rows, and none while nothing is contended. `after` names
+    /// the job each key's page starts at; a page goes round past the newest.
     async fn jobs_waiting_for_reader(
         &self,
         kind: JobKind,
         node_id: &str,
         now_ms: i64,
+        after: &std::collections::BTreeMap<String, ReaderWaitCursor>,
     ) -> Result<Vec<ReaderWait>, StoreError>;
     /// [`Self::want_reader_for_jobs`] for the analysis requests this node's
     /// claim would take. Asked after a claim that found none.
@@ -7857,13 +7874,16 @@ LIMIT 1
         kind: JobKind,
         node_id: &str,
         now_ms: i64,
+        after: &std::collections::BTreeMap<String, ReaderWaitCursor>,
     ) -> Result<Vec<ReaderWait>, StoreError> {
         if !identifier(node_id) || now_ms < 0 {
             return Err(invalid("invalid reader wait query"));
         }
         self.queue_sql(
             waiting_jobs_sql(),
-            encode(&serde_json::json!({"kind": kind, "node_id": node_id, "now_ms": now_ms}))?,
+            encode(&serde_json::json!({
+                "kind": kind, "node_id": node_id, "now_ms": now_ms, "after": after,
+            }))?,
             false,
             false,
         )

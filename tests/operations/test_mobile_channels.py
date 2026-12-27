@@ -127,6 +127,68 @@ class MobileChannelsCase(unittest.TestCase):
         self.assertEqual(subprocess.check_output(["git", "-C", str(pin), "rev-parse", "main"], text=True).strip(), head)
         self.assertEqual(variables["mobile_release_expected_commits"], {"cinema": head})
 
+    def receipt(self, platform: str, build: int, commit: str) -> None:
+        state = self.root / "state"
+        state.mkdir(exist_ok=True)
+        (state / f"cinema-tv.plurx.app-{platform}-track-1.0.0-{build}.json").write_text(json.dumps({
+            "app": "cinema", "platform": platform, "build": str(build), "commit": commit, "outcome": "uploaded",
+        }))
+
+    def published(self, base: str, head: str) -> list[str]:
+        """Release a push and record its uploads as the controller would."""
+        capture = self.root / "command.json"
+        capture.unlink(missing_ok=True)
+        with patch.dict(os.environ, {"GITHUB_EVENT_NAME": "push"}), contextlib.redirect_stdout(io.StringIO()):
+            release(base, head)
+        if not capture.exists():
+            return []
+        variables = json.loads(json.loads(capture.read_text())[-1])
+        commit = variables["mobile_release_expected_commits"]["cinema"]
+        for platform in variables["mobile_release_channels_platforms"]:
+            self.receipt(platform, int(self.run_git("rev-list", "--count", commit)), commit)
+        return variables["mobile_release_channels_platforms"]
+
+    def test_runs_queued_behind_one_change_upload_it_once(self) -> None:
+        start = self.commit("scripts/build-number", "#!/usr/bin/env python3\n")
+        android = self.commit("clients/android/app/src/main/One.kt")
+        apple = self.commit("clients/apple/Sources/Player.swift")
+        # The Android push ran late, so it already published the Apple change.
+        self.assertEqual(self.published(start, android), ["ios", "tvos", "android"])
+        self.commit("crates/server.rs")
+        self.assertEqual(self.published(android, apple), [])
+        later = self.commit("clients/android/app/src/main/Two.kt")
+        self.assertEqual(self.published(start, later), ["android"])
+
+    def test_a_failed_upload_goes_out_with_the_next_mobile_release(self) -> None:
+        start = self.commit("scripts/build-number", "#!/usr/bin/env python3\n")
+        for platform in ("ios", "tvos", "android"):
+            self.receipt(platform, 2, start)
+        apple = self.commit("clients/apple/Sources/Player.swift")
+        with patch.dict(os.environ, {"PLAY_EXIT": "9"}), self.assertRaises(subprocess.CalledProcessError):
+            self.published(start, apple)
+        # iOS got through before the failure; tvOS did not.
+        self.receipt("ios", 3, apple[:10])
+        android = self.commit("clients/android/app/src/main/One.kt")
+        self.assertEqual(self.published(apple, android), ["tvos", "android"])
+
+    def test_an_upload_from_outside_main_does_not_count_as_published(self) -> None:
+        start = self.commit("scripts/build-number", "#!/usr/bin/env python3\n")
+        self.run_git("switch", "-q", "-c", "side")
+        self.receipt("ios", 99, self.commit("clients/apple/Sources/Player.swift"))
+        self.run_git("switch", "-q", "main")
+        apple = self.commit("clients/apple/Sources/Player.swift", "main's own")
+        self.assertEqual(self.published(start, apple), ["ios", "tvos"])
+
+    def test_manual_recovery_uses_its_own_baseline_despite_a_receipt(self) -> None:
+        start = self.commit("scripts/build-number", "#!/usr/bin/env python3\n")
+        apple = self.commit("clients/apple/Sources/Player.swift")
+        self.assertEqual(self.published(start, apple), ["ios", "tvos"])
+        (self.root / "command.json").unlink()
+        with patch.dict(os.environ, {"GITHUB_EVENT_NAME": "workflow_dispatch"}):
+            release(start, apple)
+        command = json.loads((self.root / "command.json").read_text())
+        self.assertEqual(json.loads(command[-1])["mobile_release_channels_platforms"], ["ios", "tvos"])
+
     def test_store_failure_is_not_reported_as_success(self) -> None:
         head = self.bump("android", 2)
         with patch.dict(os.environ, {"PLAY_EXIT": "9"}):
