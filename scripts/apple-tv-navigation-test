@@ -62,6 +62,7 @@ REQUIRED = [
     "TVHomeNavigationTests/testForegroundRefreshRetainsHomeContentAndRetryRecovers",
     "TVHomeNavigationTests/testTitlePageShowsTheLogoInPlaceOfTheTitle",
     "TVMeridianNavigationTests/testPanelOwnsNativeFocusAndBackPreservesLibraryRoute",
+    "TVEncoreNavigationTests/testTheTopBarAndTheLiveTVViewsFollowTheRemote",
     "TVConnectionNavigationTests/testSavedConnectionRecoveryReportAndRetryKeepCredentials",
     "TVConnectionNavigationTests/testSignInCanChooseAnotherServerAndReconnectWithNativeRemote",
 ]

@@ -128,3 +128,34 @@ Android fixes. 406 focused JVM tests pass
   is a phone's. Screens are captured from the production navigation host in
   Robolectric until a television is used for the final walk.
 
+### Apple stage 1, 2026-12-26
+
+Layout choice, navigation containers, the single tvOS page edge, Encore's
+choice sheet and popover, and the contract's §7 Apple fix. Focused suites
+pass on the iPhone, iPad and Apple TV simulators (214, 214 and 228 tests);
+`TVEncoreNavigationTests` drives the tvOS shell with the remote and is now a
+required journey in `scripts/apple-tv-navigation-test`. Nothing has run on a
+device.
+
+- `ViewerLayout.isMarqueeFamily` is the one predicate for what Encore shares
+  with Marquee. Encore's tabs and routing are `EncoreNavigation` in
+  `Sources/Encore.swift`; the iOS chrome is `Sources/EncoreShell.swift`.
+- The tvOS margin drift (ATV-03) comes from shared code adding 64, 24 and
+  28 + 12 pt to a safe area that already insets 80 pt. Encore's pages take
+  the edge from `.pageMargin()` and `EncoreMetrics`; the other layouts are
+  not moved.
+- With Live TV off, Recordings and library channels keep their own tvOS
+  tabs, and `Movies` and `Shows` fold into `Libraries` if that would pass
+  five. Until the shared-library answer arrives the pill shows `Libraries`.
+- A phone's tabs never change while you navigate; a tab whose feature the
+  server lacks is not shown. A compact-width iPad window gets the phone's
+  bottom pill.
+- Opening Channels inside Live TV releases the tuner, as leaving the Live TV
+  tab already did.
+- One change reaches Marquee: the tvOS top bar's accessibility name no
+  longer replaces each tab's own identifier. Nothing visible changes.
+- Seen in shared code and not changed: the make-a-channel event is received
+  only if the Channels page already exists; the item page hides the
+  navigation bar, so swipe-back may not work (IOS-09, for the iPhone stage);
+  other layouts' choice panels never report dismissal on iOS.
+
