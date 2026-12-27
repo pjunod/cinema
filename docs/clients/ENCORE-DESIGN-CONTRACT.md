@@ -189,6 +189,11 @@ recorded in the delivery ledger. They change no layout's look or structure.
 | Android phone: the guide's channel picker and Grid button are 25 dp high and reach into the first programme | 48 dp high, clear of the programme | found on an emulator |
 | Android: one scheduled channel is counted as "1 scheduled channels" | "1 scheduled channel" | found on an emulator |
 | Android tablet: the guide's preview says "FOCUSED" above a touched programme | The word is kept for a television | found on an emulator |
+| Android phone folded on a table: Back with Recordings open leaves Live TV | Back closes Recordings | found in review |
+| Android, Standard: a page opened as a tab in another layout has no Back control | Standard always draws Back | found in review |
+| Android: a Home refresh whose Watchlist or Favorites request fails empties that row | The row keeps what it had | found in review |
+| Android: Home reloads on every return from a title | Returns reload Home at most every 5 seconds, and the last change still shows | found in review |
+| Android TV: in a right-to-left language a row ends on the wrong side | The end of a row follows the reading direction | found in review |
 
 Anything else the builders find that is a defect rather than a design choice
 is handled the same way and added to this table in the same commit.

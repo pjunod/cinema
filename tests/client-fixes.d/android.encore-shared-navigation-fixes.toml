@@ -135,3 +135,50 @@ source = "clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvScreen.kt"
 source_anchor = '(if (currentFormFactor() == FormFactor.Television) "FOCUSED · " else "") + "${channel.guide_number} ${channel.guide_name}" +'
 test = "clients/android/app/src/test/java/tv/plurx/app/livetv/LiveTvTouchGuideTest.kt"
 test_anchor = '@Config(qualifiers = "w1280dp-h800dp-land-xhdpi") @Test fun aTabletsGuideDoesNotSpeakOfFocus() {'
+
+# With Recordings open on a phone folded on a table, Back left Live TV instead
+# of closing Recordings.
+[[fixes]]
+id = "android.tabletop-recordings-close-with-back"
+commits = ["8d4e1584b56a97552c393a5d53de16df5e1b5878"]
+source = "clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvScreen.kt"
+source_anchor = "BackHandler(recordingsOpen && (!fullscreen || tabletop) && (television || encoreTouch || !wideBrowser)) { recordingsOpen = false }"
+test = "clients/android/app/src/test/java/tv/plurx/app/livetv/LiveTvFoldTest.kt"
+test_anchor = "@Test fun backFromRecordingsOnTheTableReturnsToTheChannels() {"
+
+# A page opened as a tab kept no Back control after the layout was changed to
+# Standard, which has no tabs to return by.
+[[fixes]]
+id = "android.standard-keeps-back-on-a-left-over-tab-page"
+commits = ["056d3c5f83b7ce40b75aeabfd5efa6e2ce0859aa"]
+source = "clients/android/app/src/main/java/tv/plurx/app/MainActivity.kt"
+source_anchor = "val root = remember(entry.id) { nav.isTabRoot(entry) } && tv.plurx.app.ui.LocalShellTabs.current"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/TabRootBackTest.kt"
+test_anchor = "@Test fun aRootLeftBehindOnAPhoneHasItsBackControlInStandard() = aRootLeftBehindByALayoutChangeHasItsBackControl()"
+
+# A Home refresh whose Watchlist or Favorites request failed emptied that row.
+[[fixes]]
+id = "android.home-refresh-keeps-lists-that-do-not-answer"
+commits = ["46f02f8a15df13f8cd74092a20bcccd04b2529f4"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/AppViewModel.kt"
+source_anchor = "watchlist = watching ?: _home.value.watchlist,"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/HomeRefreshTest.kt"
+test_anchor = "@Test fun aListThatDoesNotAnswerKeepsItsRow() {"
+
+# Stepping in and out of titles reloaded Home on every return.
+[[fixes]]
+id = "android.home-refresh-is-spaced"
+commits = ["48a2e0a180d34eec6b2c92b6b6d1b173fe1d91d8"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/HomeScreen.kt"
+source_anchor = "if (looked) vm.refreshHome()"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/HomeRefreshTest.kt"
+test_anchor = "@Test fun steppingInAndOutOfTitlesAsksOnceAndStillShowsTheLastChange() {"
+
+# In a right-to-left language the shelf-end rule stopped focus at the wrong end.
+[[fixes]]
+id = "android.shelf-end-follows-reading-direction"
+commits = ["2ef4984459d26acfaaa90ec772508045f2a59ddb"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/components/Common.kt"
+source_anchor = "if (requestedFocusDirection == pastLast || requestedFocusDirection == pastFirst && !railBeside) cancelFocusChange()"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/components/ShelfEndFocusTest.kt"
+test_anchor = "@Test fun aRightToLeftRowIsLeftForTheRailAndEndsAtItsLastCard() {"
