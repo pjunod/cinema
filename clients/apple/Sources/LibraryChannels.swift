@@ -889,6 +889,8 @@ struct LibraryChannelLayoutTool: View {
 struct LibraryChannelsView: View {
     /// Raised by Live TV when this view should take focus as it opens.
     var focusRequest = 0
+    /// Drawn as a view of Live TV, whose title and profile button it keeps.
+    var embedded = false
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var channelNavigation: RemoteNavigationCoordinator
     @Environment(\.encoreLayout) private var encoreLayout
@@ -970,13 +972,13 @@ struct LibraryChannelsView: View {
         #if os(tvOS)
         .buttonStyle(TVReadableButtonStyle(prominent: false))
         #endif
-        .navigationTitle("Library channels")
+        .navigationTitle(embedded ? "Live TV" : "Library channels")
         .toolbar {
             #if os(iOS)
             ToolbarItem(placement: .primaryAction) {
                 Button { creating = true } label: { Label("Make a channel", systemImage: "plus") }
             }
-            EncoreProfileToolbarItem(encore: encoreLayout, root: .libraryChannels)
+            EncoreProfileToolbarItem(encore: encoreLayout && !embedded, root: .libraryChannels)
             #endif
         }
         .sheet(isPresented: $creating, onDismiss: { creationSeed = nil }) {

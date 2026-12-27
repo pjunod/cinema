@@ -60,5 +60,19 @@ final class EncorePlayerLiveTests: XCTestCase {
         XCTAssertEqual(widths, widths.sorted())
         XCTAssertEqual(widths.last, 940)
     }
+    #else
+    func testTheTabletListKeepsItsDrawnWidthBesideALargePicture() {
+        XCTAssertEqual(EncoreLiveTouchMetrics.pictureWidth(.large, contentWidth: 1130, guide: false), 746)
+        for guide in [false, true] {
+            let widths = [LiveTvPictureSize.small, .medium, .large].map { EncoreLiveTouchMetrics.pictureWidth($0, contentWidth: 1130, guide: guide) }
+            XCTAssertEqual(widths, widths.sorted())
+        }
+    }
+
+    func testAStationWithoutALogoIsItsInitials() {
+        XCTAssertEqual(EncoreLiveInitials.text("Harbor One"), "HO")
+        XCTAssertEqual(EncoreLiveInitials.text("KQED"), "KQ")
+        XCTAssertEqual(EncoreLiveInitials.text(""), "")
+    }
     #endif
 }

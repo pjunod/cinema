@@ -717,15 +717,28 @@ struct DvrRecordingsPanel: View {
                 }.encoreRailPadding(12)
             }.encoreRail().tvNavigationFocusSection()
             #else
-            Picker("Recording view", selection: $chip) {
-                ForEach(DvrRecordingsChip.allCases) { entry in
-                    Text(entry.label).tag(entry)
+            if encore {
+                // The same row of names as on the television.
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 4) {
+                        ForEach(DvrRecordingsChip.allCases) { entry in
+                            Button(entry.label) { chip = entry }
+                                .buttonStyle(EncoreLiveTouchSegmentStyle(active: chip == entry, compact: true))
+                                .accessibilityAddTraits(chip == entry ? .isSelected : [])
+                        }
+                    }
                 }
+            } else {
+                Picker("Recording view", selection: $chip) {
+                    ForEach(DvrRecordingsChip.allCases) { entry in
+                        Text(entry.label).tag(entry)
+                    }
+                }
+                .pickerStyle(.menu)
+                .frame(minHeight: 44)
+                .tint(Palette.tint)
+                .accessibilityLabel("Recording view")
             }
-            .pickerStyle(.menu)
-            .frame(minHeight: 44)
-            .tint(Palette.tint)
-            .accessibilityLabel("Recording view")
             #endif
             if let summary { Text(summary).font(LiveTvType.tertiary).foregroundStyle(Palette.muted) }
             if let serverLine = serverLine { Text(serverLine).font(LiveTvType.tertiary).foregroundStyle(Palette.muted) }
