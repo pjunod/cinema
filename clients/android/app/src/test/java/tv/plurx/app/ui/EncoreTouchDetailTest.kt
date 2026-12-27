@@ -7,6 +7,7 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertHeightIsAtLeast
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
@@ -162,6 +163,13 @@ class EncoreTouchDetailTest {
         assertFalse(rig.shows("Part 1."))
         rig.tap("Play 4. Part 2.4")
         assertEquals(listOf("play 24 from 25"), did)
+    }
+
+    /** 360 dp high: the picture used to fill it, with the title and Play below the fold. */
+    @Test @Config(qualifiers = "w780dp-h360dp-land-xhdpi") fun aLowPhoneOnItsSideOpensOnTheTitleAndItsActions() {
+        page(24)
+        val play = control("Resume S2 · E4 · 25 min left").getUnclippedBoundsInRoot()
+        assertTrue("$play", play.bottom <= 360.dp - 72.dp)
     }
 
     @Test fun aLongSynopsisIsClampedUntilItIsTapped() {

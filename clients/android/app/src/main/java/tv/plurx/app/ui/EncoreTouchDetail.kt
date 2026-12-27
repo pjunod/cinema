@@ -325,7 +325,8 @@ internal fun EncoreTouchDetail(
         // What stands beside the title is its episodes, or, for a film, what it is about.
         val about = panes && below.isEmpty()
         val firstWidth = split?.firstWidth ?: (maxWidth * 0.463f)
-        val art = if (panes) minOf(396.dp, maxHeight * 0.5f) else if (maxWidth > 600.dp) 360.dp else 312.dp
+        // Half the height at most: on a phone on its side the title and its actions come before more picture.
+        val art = minOf(if (panes) 396.dp else if (maxWidth > 600.dp) 360.dp else 312.dp, maxHeight * 0.5f)
 
         RemoteOrder((buildList {
             add("detail:back"); add("detail:more")
