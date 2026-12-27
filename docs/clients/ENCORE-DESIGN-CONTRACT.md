@@ -186,6 +186,9 @@ recorded in the delivery ledger. They change no layout's look or structure.
 | Apple TV: only Recordings is remembered as the Live TV view | On now and Guide are remembered too | found while building |
 | Apple TV: opening Playback info pushes the player's controls off the bottom of the screen | The controls stay on screen beside Playback info | found while building |
 | Apple TV, Marquee: launching into an empty Home leaves nothing focused | The top bar takes focus | found while building |
+| Android phone: the guide's channel picker and Grid button are 25 dp high and reach into the first programme | 48 dp high, clear of the programme | found on an emulator |
+| Android: one scheduled channel is counted as "1 scheduled channels" | "1 scheduled channel" | found on an emulator |
+| Android tablet: the guide's preview says "FOCUSED" above a touched programme | The word is kept for a television | found on an emulator |
 
 Anything else the builders find that is a defect rather than a design choice
 is handled the same way and added to this table in the same commit.

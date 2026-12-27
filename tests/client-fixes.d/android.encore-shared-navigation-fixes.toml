@@ -107,3 +107,31 @@ source = "clients/android/app/src/main/java/tv/plurx/app/ui/HomeScreen.kt"
 source_anchor = "if (looked) vm.loadHome()"
 test = "clients/android/app/src/test/java/tv/plurx/app/ui/HomeRefreshTest.kt"
 test_anchor = "fun standardHomeShowsWhatWasWatchedSince()"
+
+# The phone guide's channel picker and Grid button were 25 dp high and their
+# touch area reached into the first programme.
+[[fixes]]
+id = "android.phone-guide-buttons-have-room"
+commits = ["7245541d2381ad0e15e9db2ce9bfe81fee0da532"]
+source = "clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvScreen.kt"
+source_anchor = "Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 12.dp),"
+test = "clients/android/app/src/test/java/tv/plurx/app/livetv/LiveTvTouchGuideTest.kt"
+test_anchor = "@Test fun thePhoneGuidesButtonsHaveRoomForAFingerAboveTheFirstProgramme() {"
+
+# One scheduled channel was counted as "1 scheduled channels".
+[[fixes]]
+id = "android.one-scheduled-channel-is-singular"
+commits = ["2e3f1a3e8734f3f262751abb42902b3004882b71"]
+source = "clients/android/app/src/main/java/tv/plurx/app/librarychannels/LibraryChannelPlayer.kt"
+source_anchor = '"$count scheduled ${if (count == 1) "channel" else "channels"} · guide times come from the server"'
+test = "clients/android/app/src/test/java/tv/plurx/app/librarychannels/LibraryChannelMessageTest.kt"
+test_anchor = "@Test fun oneScheduledChannelIsNotCountedAsSeveral() {"
+
+# A tablet's guide preview said "FOCUSED" above the programme that was touched.
+[[fixes]]
+id = "android.touch-guide-does-not-speak-of-focus"
+commits = ["ddc44783c649336beeb117bc7f06af46a1bb6330"]
+source = "clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvScreen.kt"
+source_anchor = '(if (currentFormFactor() == FormFactor.Television) "FOCUSED · " else "") + "${channel.guide_number} ${channel.guide_name}" +'
+test = "clients/android/app/src/test/java/tv/plurx/app/livetv/LiveTvTouchGuideTest.kt"
+test_anchor = '@Config(qualifiers = "w1280dp-h800dp-land-xhdpi") @Test fun aTabletsGuideDoesNotSpeakOfFocus() {'

@@ -447,3 +447,55 @@ helper now also finds Settings through Encore's profile button.
 After the merge with main (which changed the binge-watching code), the
 whole unit suites ran again on the simulator: 1,746 tests on iPhone and
 1,724 on Apple TV, none failed.
+
+### Phone and tablet walk on emulators, 2026-12-27
+
+`EncoreDeviceWalkTest` gained a touch path that opens every Encore phone
+and tablet page, with the real insets, a display cutout and the keyboard.
+It ran on an API 37 phone emulator (1080×2400, gesture navigation), the
+same phone at font scale 1.3 and a landscape tablet emulator (1280×800 dp).
+It checks that nothing interactive sits under the status bar, the cutout or
+the gesture bar, that the last row clears the floating bar, that touch
+targets are at least 48 dp, that Search stays above the keyboard and that
+Back from every destination returns Home.
+
+First runs: 156 steps on the phone, 112 on the tablet and 147 at large
+text, with the defects below failing. After the fixes: 158, 114 and 158
+steps, none failed or skipped.
+
+Fixed from the walk, for every layout (each its own commit and test): the
+phone guide's channel picker and Grid button are 48 dp high and clear of
+the first programme; one scheduled channel is counted as one; a touched
+guide programme no longer says "FOCUSED".
+
+Fixed from the walk, Encore only:
+
+- The sheet's handle is drawn only; the sheet closes by Back, a tap beside
+  it or a drag.
+- Segments keep equal widths while their labels fit, then give longer
+  labels more room, then scroll to the selected one, so no label is cut at
+  large text.
+- Channels opened from the Live TV switcher keeps Live TV selected on phone
+  and tablet. Opened from the tablet's rail or the phone's More it is a
+  page of its own. The page has no amber buttons.
+- The strip behind the clock is opaque; the pinned Back and More circles
+  are darker with a hairline.
+- `Tags…` takes the sheet's row style; Downloads matches the other pages; a
+  file without sound reads "Subtitles off · 180p".
+- A Next up card names the show, then the season and episode, then the
+  episode title. On a television the last two share a line.
+
+Differences from the drawings that stay:
+
+- A library opens in the view it was last left in; the A–Z strip appears in
+  Grid. A fourth chip, Files, is kept.
+- Title pages keep their rating chips, and the track line names the codec
+  ("English DD+") where the drawing says "English 5.1".
+- Phone Live TV has a heading with Search and More and no picture until a
+  channel plays.
+- Search counts "results" where the drawing says "titles".
+
+Seen and left: the Live TV browser's status can say "1 channels"; at font
+scale 1.3 one Subtitles help line is cut and `Mark watched` shrinks to fit.
+Not covered: TalkBack, light themes, tablet portrait, foldables,
+three-button navigation, real phones and tablets.
