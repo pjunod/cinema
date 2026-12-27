@@ -528,6 +528,7 @@ fn only_one_jobs_reconciliation_failure_may_retain_custody_and_serve() {
         ErrorKind::IdentityMismatch,
         ErrorKind::InvalidCommand,
         ErrorKind::Conflict,
+        ErrorKind::ProducerBusy,
         ErrorKind::Exhausted,
         ErrorKind::QueueFull,
         ErrorKind::Deadline,
@@ -537,6 +538,7 @@ fn only_one_jobs_reconciliation_failure_may_retain_custody_and_serve() {
         // Exhaustive on purpose: a new kind must choose a side here.
         let retained = match kind {
             ErrorKind::Conflict
+            | ErrorKind::ProducerBusy
             | ErrorKind::QueueFull
             | ErrorKind::Deadline
             | ErrorKind::IdentityMismatch => true,
