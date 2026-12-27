@@ -9,6 +9,7 @@ import kotlinx.serialization.json.*
 import java.util.UUID
 
 import tv.plurx.app.data.SentStream
+import tv.plurx.app.player.HdrPicture
 import tv.plurx.app.player.InfoPage
 import tv.plurx.app.player.InfoPhase
 import tv.plurx.app.player.LiveReadings
@@ -2819,6 +2820,7 @@ private fun LiveTvPlayerSurface(
     captionInsets: androidx.compose.foundation.layout.PaddingValues = androidx.compose.foundation.layout.PaddingValues(),
 ) {
     val state by controller.state.collectAsStateWithLifecycle()
+    HdrPicture(controller.player)
     AndroidView(
         factory = { context ->
             PlayerView(context).apply {

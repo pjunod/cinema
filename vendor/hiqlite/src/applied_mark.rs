@@ -60,7 +60,7 @@ pub(crate) struct AppliedMark {
     schema_version: AtomicI64,
     /// Patch 40: stage timing of the entry the writer last applied.
     pub(crate) stages: crate::store::state_machine::sqlite::apply_stages::ApplyStages,
-    /// Patch 42: read cuts pinned at entries that insert into one table.
+    /// Patch 43: read cuts pinned at entries that insert into one table.
     pub(crate) cuts: crate::applied_cut::AppliedCuts,
 }
 

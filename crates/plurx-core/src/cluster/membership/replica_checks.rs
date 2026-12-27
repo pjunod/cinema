@@ -8,7 +8,7 @@ use crate::cluster::replica_check::{
     StoredCheck, StoredResult,
 };
 
-/// An insert here makes every node pin its database (Hiqlite patch 42).
+/// An insert here makes every node pin its database (Hiqlite patch 43).
 pub(crate) const REPLICA_CHECK_TABLE: &str = "cluster_replica_checks";
 
 const TICK: Duration = Duration::from_secs(5 * 60);

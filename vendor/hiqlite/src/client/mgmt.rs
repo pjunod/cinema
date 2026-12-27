@@ -478,7 +478,7 @@ impl Client {
         Ok(state.raft_db.applied_mark.handle())
     }
 
-    /// Plurx patch 42: receive this node's read cuts, one per committed insert
+    /// Plurx patch 43: receive this node's read cuts, one per committed insert
     /// into `NodeConfig::applied_cut_table`. A new receiver replaces the last
     /// one. Remote clients return an error; there is no HTTP fallback.
     #[cfg(feature = "sqlite")]
