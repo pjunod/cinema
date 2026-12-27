@@ -90,6 +90,9 @@ class AudioOutputReleasesTest {
         val firstSink = first.watch(sink())
         first.looper.run { firstSink.start(); firstSink.handleBuffer(samples(), 0, 1) }
         assertEquals(1, releases.held(first.looper))
+        // A seek lets the output go; the next sample opens another.
+        first.looper.run { firstSink.flush(); firstSink.handleBuffer(samples(), 0, 1) }
+        eventually("the seek's old output is released") { releases.held(first.looper) == 1 }
         close(first.looper, firstSink)
         eventually("the closed player's output is released") { releases.held(first.looper) == 0 }
         eventually("and its thread ends with it") { !first.looper.thread.isAlive }
@@ -126,12 +129,14 @@ class AudioOutputReleasesTest {
         // The seek before this one, and the film before this one.
         releases.opened(player)
         releases.opened(earlier)
-        releases.closed(earlier)
+        releases.lettingGo(earlier)
+        // It opened another since, which it is using.
+        releases.opened(earlier)
         val waiting = async { releases.awaitReleased(player) }
         advanceTimeBy(2_000)
         releases.released(player)
         runCurrent()
-        assertFalse("the closed player still holds one", waiting.isCompleted)
+        assertFalse("the earlier film's first output is not released", waiting.isCompleted)
         releases.released(earlier)
         runCurrent()
         assertTrue(waiting.isCompleted)

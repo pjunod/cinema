@@ -310,16 +310,9 @@ Policy, each rule with its reason:
     HLS window's offset. Media3's `onAudioPositionAdvancing` is not the
     evidence; it also fires for a playhead that never moves.
   - A failed open does not always become a failed playback. Media3 reports
-    it (`onAudioSinkError`), waits for every earlier output to be released,
-    retries for about 0.2 s and then throws. Media3 1.10.1 lowers its count of
-    outstanding releases on the closing player's own thread, which has ended by
-    then, so after one closed player the retry never came and the next player
-    buffered for good. `PlaybackThread` keeps each player's thread until its
-    last output is released. The app's own time starts there too
-    (`AudioOutputReleases`, at most 3 s): the AM9 Pro holds a tunnelled output
-    for 2 s when a seek takes its picture away, and refuses a new one
-    meanwhile, which is not a sound it cannot play. An
-    open still failing 500 ms after that, with no track opened and no
+    it (`onAudioSinkError`), retries for about 0.2 s and then throws. An open
+    still failing 500 ms after earlier outputs are released
+    ([why](ANDROID-TUNNELLED-START-THAT-BREAKS-THE-OUTPUT.md)), no track opened and no
     attempt begun since (`openStillFailing`), is handed to this same ladder
     as `ERROR_CODE_AUDIO_TRACK_INIT_FAILED`, tunnelled or not. A playback
     Media3 does fail ends that wait first (`playbackFailed`).

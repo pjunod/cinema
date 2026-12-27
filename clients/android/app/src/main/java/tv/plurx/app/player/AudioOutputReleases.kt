@@ -30,7 +30,7 @@ internal const val SOUND_OUTPUT_RELEASE_LIMIT_MS = 3_000L
  * Players are known by their playback looper. Any thread.
  */
 internal class AudioOutputReleases {
-    private class Outputs(var held: Int = 0, var closed: Boolean = false)
+    private class Outputs(var held: Int = 0, var releasing: Int = 0)
 
     private val players = mutableMapOf<Looper, Outputs>()
     private val changes = MutableStateFlow(0L)
@@ -40,11 +40,12 @@ internal class AudioOutputReleases {
     fun released(player: Looper) = change {
         val outputs = players[player] ?: return@change
         outputs.held--
+        if (outputs.releasing > 0) outputs.releasing--
         if (outputs.held <= 0) players.remove(player)
     }
 
-    /** [player] was closed: whatever it still holds is on its way out. */
-    fun closed(player: Looper) = change { players[player]?.closed = true }
+    /** [player] sought, stopped or closed: whatever it holds now is on its way out. */
+    fun lettingGo(player: Looper) = change { players[player]?.let { it.releasing = it.held } }
 
     fun held(player: Looper): Int = synchronized(players) { players[player]?.held ?: 0 }
 
@@ -55,11 +56,11 @@ internal class AudioOutputReleases {
 
     /**
      * Asked about a [player] whose sound track failed to open: it has no
-     * output in use, so everything it holds is being released, as is
-     * everything a closed player holds. Another player's is its own.
+     * output in use, so everything it holds is being released. Another
+     * player's output counts once that player has let go of it.
      */
     private fun outstanding(player: Looper): Boolean = synchronized(players) {
-        players.any { (looper, outputs) -> looper === player || outputs.closed }
+        players.any { (looper, outputs) -> looper === player || outputs.releasing > 0 }
     }
 
     /** Waits for the releases [player]'s next open depends on, at most [limitMs]. */
@@ -104,11 +105,20 @@ internal class PlaybackThread(private val releases: AudioOutputReleases = AudioO
             ),
         )
 
+        override fun flush() {
+            super.flush()
+            releases.lettingGo(looper)
+        }
+
+        override fun reset() {
+            super.reset()
+            releases.lettingGo(looper)
+        }
+
         // Media3 resets a renderer, which lets go of its output, before this.
         override fun release() {
             super.release()
             closed = true
-            releases.closed(looper)
             endWhenReleased()
         }
     }
