@@ -333,7 +333,7 @@ internal fun MainNav(
     }
     LaunchedEffect(route, destinations) {
         val primary = tv.plurx.app.ui.primaryOf(route, destinations.map { it.route })
-        val tab = if (encore) tv.plurx.app.ui.encoreTabOf(route, destinations) else destinations.firstOrNull { it.route == primary }
+        val tab = if (encore) tv.plurx.app.ui.encoreTabOf(route, destinations, nav.isOver("live-tv")) else destinations.firstOrNull { it.route == primary }
         tab?.let { selectedPrimary = it.id }
     }
     // Live TV's switcher asks for one of its views from the Channels page.

@@ -96,6 +96,12 @@ internal fun encoreFeature(continueWatching: List<Item>, recentlyAdded: List<Ite
 internal fun encoreContinueCaption(item: Item): String =
     listOfNotNull(encoreEpisodeNumber(item), encoreRemaining(item)).joinToString(" · ").ifEmpty { encoreMeta(item) }
 
+/** Under a Next up card, whose title is its show: "S2 · E4" and the episode's own name, on one line or two. */
+internal fun encoreNextCaptions(item: Item, lines: Int): List<String> {
+    val parts = if (item.kind == "episode") listOfNotNull(encoreEpisodeNumber(item), item.title.takeIf { item.show_title != null }) else emptyList()
+    return parts.ifEmpty { listOf(encoreMeta(item)) }.let { if (lines == 1) listOf(it.joinToString(" · ")) else it }
+}
+
 /** What the band describes when it is not the featured title: a card and its row. */
 private data class BandCard(val eyebrow: String, val item: Item)
 

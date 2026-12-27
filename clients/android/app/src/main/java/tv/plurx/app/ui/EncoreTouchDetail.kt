@@ -321,7 +321,8 @@ internal fun EncoreTouchDetail(
         // What stands beside the title is its episodes, or, for a film, what it is about.
         val about = panes && below.isEmpty()
         val firstWidth = split?.firstWidth ?: (maxWidth * 0.463f)
-        val art = if (panes) minOf(396.dp, maxHeight * 0.5f) else if (maxWidth > 600.dp) 360.dp else 312.dp
+        // On a phone held sideways the title starts just under Back, so Play is clear of the floating bar.
+        val art = if (panes && maxHeight < 480.dp) 156.dp else if (panes) minOf(396.dp, maxHeight * 0.5f) else if (maxWidth > 600.dp) 360.dp else 312.dp
 
         RemoteOrder((buildList {
             add("detail:back"); add("detail:more")
@@ -434,7 +435,9 @@ private fun TouchArtwork(art: String?, height: Dp) {
 
 @Composable
 private fun PinnedIcon(icon: ImageVector, description: String, onClick: () -> Unit, modifier: Modifier = Modifier) = Box(
-    modifier.size(48.dp).clip(CircleShape).background(VideoChrome.background.copy(alpha = 0.62f)).clickable(role = Role.Button, onClick = onClick),
+    modifier.size(48.dp).clip(CircleShape).background(VideoChrome.background.copy(alpha = 0.72f))
+        // A hairline, so the circle is there over dark artwork and a scrolled page too.
+        .border(1.dp, VideoChrome.text.copy(alpha = 0.3f), CircleShape).clickable(role = Role.Button, onClick = onClick),
     contentAlignment = Alignment.Center,
 ) { Icon(icon, contentDescription = description, tint = VideoChrome.text, modifier = Modifier.size(24.dp)) }
 
@@ -467,7 +470,13 @@ private fun BoxScope.PinnedBar(list: LazyListState, onBack: () -> Unit, onMore: 
 
 // ---- the rows ----
 
-/** What Play would use now, "English Atmos · Subtitles off · 4K", and the way to change it. */
+/** "English Atmos · Subtitles off · 4K"; a file without sound says nothing about it. */
+internal fun encoreSelectionLine(selection: Triple<String, String, String>): String {
+    val (audio, subtitles, version) = selection
+    return listOfNotNull(audio.replace(" · ", " ").takeIf { it != "None" }, "Subtitles ${if (subtitles == "Off") "off" else subtitles}", version.takeIf { it.isNotBlank() }).joinToString(" · ")
+}
+
+/** What Play would use now, and the way to change it. */
 @Composable
 private fun TouchSelectionLine(selection: Triple<String, String, String>, onOpen: () -> Unit) {
     val (audio, subtitles, version) = selection
@@ -475,12 +484,12 @@ private fun TouchSelectionLine(selection: Triple<String, String, String>, onOpen
         Modifier.fillMaxWidth().clip(encoreCorner()).border(1.dp, Outline, encoreCorner())
             .remoteAction("detail:selection", "Audio, subtitles and version") { onOpen(); RemoteOutcome.Applied }
             .clickable(role = Role.Button, onClick = onOpen)
-            .semantics { contentDescription = "Audio $audio. Subtitles $subtitles. Version $version. Change audio, subtitles or version" }
+            .semantics { contentDescription = "${if (audio == "None") "No audio" else "Audio $audio"}. Subtitles $subtitles. Version $version. Change audio, subtitles or version" }
             .heightIn(min = 48.dp).padding(start = 14.dp, end = 10.dp, top = 6.dp, bottom = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
-            listOf(audio.replace(" · ", " "), "Subtitles ${if (subtitles == "Off") "off" else subtitles}", version).joinToString(" · "),
+            encoreSelectionLine(selection),
             color = OnBg, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f),
         )
         Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = Muted, modifier = Modifier.size(20.dp))

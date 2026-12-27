@@ -87,12 +87,15 @@ internal fun encoreTabs(destinations: List<MeridianDestination>, container: Form
 
 /**
  * The tab a page without its own tab belongs to: a page that was a tab before
- * a layout or library change, or a view inside Live TV.
+ * a layout or library change, or a view inside Live TV. A view opened from
+ * Live TV's own switcher stays inside it ([overLiveTv]), whether or not it is
+ * also a destination here (contract §4.1).
  */
-internal fun encoreTabOf(route: String?, destinations: List<MeridianDestination>): MeridianDestination? {
+internal fun encoreTabOf(route: String?, destinations: List<MeridianDestination>, overLiveTv: Boolean = false): MeridianDestination? {
+    val views = listOf("live-tv", "recordings", "library-channels")
+    if (overLiveTv && primaryOf(route, views) != null) destinations.firstOrNull { it.id == "live-tv" }?.let { return it }
     val own = primaryOf(route, destinations.map { it.route })
     destinations.firstOrNull { it.route == own }?.let { return it }
-    val views = listOf("live-tv", "recordings", "library-channels")
     val libraries = listOf("libraries", "shared-libraries", MOVIES_ROUTE, SHOWS_ROUTE)
     return when {
         primaryOf(route, views) != null -> destinations.firstOrNull { it.id in views }
