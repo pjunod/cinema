@@ -153,7 +153,11 @@ pub enum IndexFailureCode {
     IndexProbeTimeout,
     IndexSourceIo,
     IndexProcessFailed,
+    /// The video ended before its declared duration, on reads nothing vouched
+    /// for: the file or the run could be the cause.
     IndexVideoShortfall,
+    /// The same on reads the pass vouches for: a verdict about the file.
+    SourceVideoShort,
     IndexCompletionUnverified,
     IndexOutputMalformed,
     IndexRetryWindowExpired,
@@ -168,6 +172,7 @@ impl IndexFailureCode {
             Self::IndexSourceIo => "index_source_io",
             Self::IndexProcessFailed => "index_process_failed",
             Self::IndexVideoShortfall => "index_video_shortfall",
+            Self::SourceVideoShort => "source_video_short",
             Self::IndexCompletionUnverified => "index_completion_unverified",
             Self::IndexOutputMalformed => "index_output_malformed",
             Self::IndexRetryWindowExpired => "index_retry_window_expired",
@@ -182,6 +187,7 @@ impl IndexFailureCode {
             "index_source_io" => Self::IndexSourceIo,
             "index_process_failed" => Self::IndexProcessFailed,
             "index_video_shortfall" => Self::IndexVideoShortfall,
+            "source_video_short" => Self::SourceVideoShort,
             "index_completion_unverified" => Self::IndexCompletionUnverified,
             "index_output_malformed" => Self::IndexOutputMalformed,
             "index_retry_window_expired" => Self::IndexRetryWindowExpired,

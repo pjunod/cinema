@@ -4650,6 +4650,18 @@ fn sibling_pipe() -> std::io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd
 /// was read to its end and every unit of it parsed. A short or unreadable reader is no evidence about the source
 /// either way, so it fails the pass as transient and is never stored as a
 /// refusal.
+///
+/// A video shortfall (`index_video_shortfall`) that passes the same evidence
+/// becomes `source_video_short`, a verdict about the file: the selected video
+/// ends before its own declared duration. One that is still here came from a
+/// child that exited successfully (any other exit has replaced it), and it
+/// stands only when the damaged-read scan reached the end of stderr and saw
+/// no fault, and an HEVC pass's tap was read whole. A damaged read can stop
+/// the video early too, so with one observed the pass failed as a built
+/// index would, and without the scan nothing vouches for the reads. A tap the
+/// scan refused for anything but the source's own configuration (a truncated
+/// stream, a parser limit) vouches for nothing either: the plain shortfall
+/// stays, which is not a verdict.
 fn finish_header_scans(
     outcomes: &mut [IndexOutcome],
     hevc: bool,
@@ -4657,9 +4669,13 @@ fn finish_header_scans(
     evidence: Option<HevcEvidence>,
     expectation: &VideoCompletionExpectation,
 ) {
+    let shortfall = |outcome: &IndexOutcome| {
+        matches!(outcome, IndexOutcome::Failed(failure)
+            if failure.code == IndexFailureCode::IndexVideoShortfall)
+    };
     if !outcomes
         .iter()
-        .any(|outcome| matches!(outcome, IndexOutcome::Built(_)))
+        .any(|outcome| matches!(outcome, IndexOutcome::Built(_)) || shortfall(outcome))
     {
         return;
     }
@@ -4668,43 +4684,72 @@ fn finish_header_scans(
     // FFmpeg's own messages for it are matched in the stderr scan instead.
     let fault = faults.as_ref().and_then(|faults| faults.fault());
     let version = || expectation.source_object_version.clone();
+    let tap_unsound = matches!(&evidence, Some(Ok(scan))
+        if scan.refusal().is_some() && !scan.refused_configuration());
     let proof = match evidence {
         Some(Ok(scan)) => Ok(scan.finish(version(), expectation.stream_index)),
         Some(Err(error)) => Err(error.to_string()),
         None => Err("the pass ended before its HEVC source tap reader did".to_owned()),
     };
     for outcome in outcomes {
-        if let IndexOutcome::Built(index) = outcome {
-            if let Some(fault) = fault {
-                *outcome = IndexOutcome::Failed(Box::new(IndexFailure::new(
+        let (rows, short) = match &*outcome {
+            IndexOutcome::Built(index) => (index.rows.len(), false),
+            IndexOutcome::Failed(failure)
+                if failure.code == IndexFailureCode::IndexVideoShortfall =>
+            {
+                (failure.rows, true)
+            }
+            _ => continue,
+        };
+        if let Some(fault) = fault {
+            *outcome = IndexOutcome::Failed(Box::new(IndexFailure::new(
+                IndexFailureCode::IndexProcessFailed,
+                format!(
+                    "ffmpeg reported a damaged source packet ({fault}); the index is incomplete"
+                ),
+                rows,
+            )));
+        } else if (hevc || short) && faults.is_none() {
+            *outcome = IndexOutcome::Failed(Box::new(
+                IndexFailure::new(
                     IndexFailureCode::IndexProcessFailed,
-                    format!("ffmpeg reported a damaged source packet ({fault}); the index is incomplete"),
-                    index.rows.len(),
-                )));
-            } else if hevc && faults.is_none() {
-                *outcome = IndexOutcome::Failed(Box::new(
-                    IndexFailure::new(
-                        IndexFailureCode::IndexProcessFailed,
-                        "the damaged-read scan did not reach stderr EOF; no proof can be published",
-                        index.rows.len(),
-                    )
-                    .transient(true),
-                ));
-            } else if hevc {
-                match &proof {
-                    Ok(proof) => index.promotion.hevc_configuration = Some(proof.clone()),
-                    Err(reason) => {
-                        *outcome = IndexOutcome::Failed(Box::new(
-                            IndexFailure::new(
-                                IndexFailureCode::IndexProcessFailed,
-                                format!("{reason}; no HEVC proof can be published"),
-                                index.rows.len(),
-                            )
-                            .transient(true),
-                        ));
-                    }
+                    if short {
+                        "the damaged-read scan did not reach stderr EOF; a video shortfall cannot be told from a failed read"
+                    } else {
+                        "the damaged-read scan did not reach stderr EOF; no proof can be published"
+                    },
+                    rows,
+                )
+                .transient(true),
+            ));
+        } else if hevc {
+            match (&proof, &mut *outcome) {
+                (Ok(proof), IndexOutcome::Built(index)) => {
+                    index.promotion.hevc_configuration = Some(proof.clone());
+                }
+                (Ok(_), IndexOutcome::Failed(failure)) if !tap_unsound => {
+                    failure.code = IndexFailureCode::SourceVideoShort;
+                }
+                (Ok(_), _) => {}
+                (Err(reason), _) => {
+                    *outcome = IndexOutcome::Failed(Box::new(
+                        IndexFailure::new(
+                            IndexFailureCode::IndexProcessFailed,
+                            if short {
+                                format!(
+                                    "{reason}; a video shortfall cannot be told from a failed read"
+                                )
+                            } else {
+                                format!("{reason}; no HEVC proof can be published")
+                            },
+                            rows,
+                        )
+                        .transient(true),
+                    ));
                 }
             }
+        } else if let IndexOutcome::Failed(failure) = outcome {
+            failure.code = IndexFailureCode::SourceVideoShort;
         }
     }
 }
