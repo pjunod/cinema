@@ -10,6 +10,7 @@ use plurx_core::store::background_jobs_resources::StorageDomainMapping;
 use plurx_core::store::reader_turns::{AnalysisClaimant, SLICE_MS, WANT_MS, WANT_REFRESH_MS};
 use plurx_core::store::{AnalysisClaimMode, AnalysisViewerInterest, NewAnalysisRequest, Store};
 use sha2::Digest as _;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 const NODE: &str = "node-a";
@@ -207,7 +208,12 @@ async fn kinds_of_background_work_take_turns_at_a_full_disk_on_every_backend() {
         );
         let waiting = |now_ms: i64| async move {
             store
-                .jobs_waiting_for_reader(JobKind::FragmentIndexBuild, NODE, now_ms)
+                .jobs_waiting_for_reader(
+                    JobKind::FragmentIndexBuild,
+                    NODE,
+                    now_ms,
+                    &BTreeMap::new(),
+                )
                 .await
                 .expect("waiting jobs")
                 .into_iter()
@@ -287,6 +293,68 @@ async fn kinds_of_background_work_take_turns_at_a_full_disk_on_every_backend() {
     .await;
 }
 
+/// A page of waiting jobs is bounded, so a caller that can make none of its
+/// jobs has to reach the ones behind it: the page starts where the caller
+/// says and goes round, and leaves no queued job out for good.
+#[tokio::test]
+async fn a_search_for_a_waiting_job_reaches_the_whole_queue_on_every_backend() {
+    for_each_backend(|store, backend| async move {
+        let disk = film(&store, "waiting-pages").await;
+        let store = store.as_ref();
+        let running = queue(store, JobKind::DvLevelsScan, disk, START).await;
+        let mut builds = Vec::new();
+        for _ in 0..WAITING_JOBS_PER_KEY + 3 {
+            builds.push(queue(store, JobKind::FragmentIndexBuild, disk, START).await);
+        }
+        // All were queued at one time, so their ids order them.
+        builds.sort_unstable();
+        claim(store, &running, START).await.expect("reader");
+        let page = |from: Option<String>| async move {
+            let rows = store
+                .jobs_waiting_for_reader(JobKind::FragmentIndexBuild, NODE, START, &BTreeMap::new())
+                .await
+                .expect("first page");
+            let keys = rows.iter().map(|row| row.key.clone());
+            let after = keys
+                .filter_map(|key| {
+                    let id = from.clone()?;
+                    Some((
+                        key,
+                        ReaderWaitCursor {
+                            created_at_ms: START,
+                            id,
+                        },
+                    ))
+                })
+                .collect::<BTreeMap<_, _>>();
+            let rows = store
+                .jobs_waiting_for_reader(JobKind::FragmentIndexBuild, NODE, START, &after)
+                .await
+                .expect("page");
+            let key = rows.first().expect("rows").key.clone();
+            rows.into_iter()
+                .filter(|row| row.key == key)
+                .map(|row| row.job.id)
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            page(None).await,
+            builds[..WAITING_JOBS_PER_KEY],
+            "{backend}: the oldest first"
+        );
+        let last = WAITING_JOBS_PER_KEY - 1;
+        let mut round = builds[last..].to_vec();
+        round.extend_from_slice(&builds[..WAITING_JOBS_PER_KEY - round.len()]);
+        assert_eq!(
+            page(Some(builds[last].clone())).await,
+            round,
+            "{backend}: from the cursor, then round"
+        );
+    })
+    .await;
+}
+
 /// Soundtrack checks ask under a group that is never charged: they get the
 /// next reader, one at a time, and leave the other groups' turns as they were.
 #[tokio::test]
@@ -302,7 +370,12 @@ async fn a_soundtrack_check_gets_a_turn_at_a_full_disk_on_every_backend() {
         let not_due = queue(store, JobKind::AudioPacketPrepare, disk, i64::MAX / 2).await;
         let waiting = |now_ms: i64| async move {
             store
-                .jobs_waiting_for_reader(JobKind::AudioPacketPrepare, NODE, now_ms)
+                .jobs_waiting_for_reader(
+                    JobKind::AudioPacketPrepare,
+                    NODE,
+                    now_ms,
+                    &BTreeMap::new(),
+                )
                 .await
                 .expect("waiting checks")
                 .into_iter()

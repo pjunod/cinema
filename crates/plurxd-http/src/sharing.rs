@@ -95,7 +95,7 @@ pub(crate) struct SharingManager {
     pub(crate) receiver_starts: crate::http::shared_receiver_playback::ReceiverStartRegistry,
     pub key: Arc<CredentialKey>,
     pub network: SharingNetworkConfig,
-    pub(crate) network_invite_error: Mutex<Option<&'static str>>,
+    pub(crate) network_invite_error: Mutex<Option<crate::sharing_network::Problem>>,
     pub(crate) network_invite_lock: tokio::sync::Mutex<()>,
     /// What the Tailscale control API last said about this node's device
     /// shares; an observation for operators, never authority.
@@ -1354,6 +1354,17 @@ impl SharingManager {
         }
         if grant.state != "active" {
             return Err(PeerError::Unavailable);
+        }
+        // Retried on the next refresh; the connection itself is fine.
+        if let Err(error) = crate::sharing_first_viewer::assign(
+            state,
+            &import.summary,
+            &mut peer,
+            &credentials.credential,
+        )
+        .await
+        {
+            tracing::debug!(import_id = %import.summary.id, code = crate::http::sharing::peer_error_code(&error), "a share's first viewer is not assigned yet; retrying");
         }
         let manifest: PeerEndpointManifest = peer.endpoints(&credentials.credential).await?;
         if manifest.server_id != source.server_id

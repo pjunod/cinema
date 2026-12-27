@@ -625,6 +625,12 @@ async fn measure_held(
             (source, Some(input))
         }
     };
+    if let Some(input) = &input {
+        // Every sample seeks more than once, and each seek discards what was
+        // read past the last one. At the full window that alone spent the
+        // ceiling on ordinary films.
+        input.bound_read_ahead();
+    }
     let result = async {
         // Ordinary background index work keeps its read quota. The Source
         // rehearsal uses the Source census's time and per-sample output
@@ -1104,6 +1110,81 @@ mod tests {
         assert_eq!(index.verdict, hevc_census::Verdict::Varying);
         assert_eq!(index.verdict, playback.verdict);
         assert_eq!((index.size, index.mtime), (playback.size, playback.mtime));
+    }
+
+    /// Seven samples of an ordinary film once cost over 128 MiB of issued
+    /// reads, most of it dropped at the next seek, so every index run of it
+    /// ended inconclusive at the read ceiling. The film here is 50 MB.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_brokered_census_does_not_pay_for_what_its_seeks_discard() {
+        #[derive(Default)]
+        struct Issued(std::sync::atomic::AtomicU64);
+        #[async_trait::async_trait]
+        impl crate::source_budget::SourceBudget for Issued {
+            async fn allowance(&self, want: usize) -> Result<usize, String> {
+                self.0
+                    .fetch_add(want as u64, std::sync::atomic::Ordering::SeqCst);
+                Ok(want)
+            }
+        }
+
+        let temp = crate::test_tempdir().expect("tempdir");
+        let (_, changing) = changing_pps_fixture(temp.path());
+        // Uncompressed sound spaces the keyframes 12 MB apart, as a film's
+        // own bitrate does.
+        let path = temp.path().join("spaced.mkv");
+        let mut mux = Command::new(testfixtures::ffmpeg());
+        mux.args(["-y", "-v", "error", "-i"])
+            .arg(&changing)
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=channel_layout=7.1:sample_rate=384000",
+                "-map",
+                "0:v",
+                "-map",
+                "1:a",
+                "-c:v",
+                "copy",
+                "-c:a",
+                "pcm_s32le",
+                "-t",
+                "4",
+            ])
+            .arg(&path);
+        testfixtures::run(&mut mux);
+        let mut file = hevc_file(&path, 4_000);
+        assert!(file.size > 40_000_000, "{} bytes", file.size);
+        file.mtime = std::fs::metadata(&path)
+            .and_then(|metadata| metadata.modified())
+            .expect("source mtime")
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("source epoch")
+            .as_secs() as i64;
+
+        let issued = Arc::new(Issued::default());
+        let mut samples = 0;
+        let mut observer = |_: f64, _: &[u8]| samples += 1;
+        let run = measure_held(
+            &file,
+            plurx_core::process::ChildWork::background("HEVC census read test"),
+            None,
+            CensusRead::Background,
+            Some(RehearsalRead {
+                budget: issued.clone(),
+                observer: &mut observer,
+            }),
+        )
+        .await
+        .expect("held source")
+        .expect("finished run");
+        assert_eq!(run.census.verdict, hevc_census::Verdict::Varying);
+        assert_eq!(samples, 7);
+        let issued = issued.0.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(issued > 0, "the census read through its budget");
+        assert!(issued < 40 * 1024 * 1024, "{issued} bytes issued");
     }
 
     #[tokio::test]
