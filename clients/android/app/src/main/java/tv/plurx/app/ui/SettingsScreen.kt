@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.focusGroup
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.Icon
@@ -132,16 +133,17 @@ fun SettingsScreen(
     }
 
     // This screen arrived with focus nowhere, so a television's first D-pad
-    // press was spent finding a stop instead of moving between them. Back is
-    // the one control that is always composed here.
-    val backFocus = remember { FocusRequester() }
-    RequestInitialFocus(backFocus)
+    // press was spent finding a stop instead of moving between them. A tab's
+    // first page draws no Back: focus goes to its first setting.
+    val tabRoot = LocalTabRoot.current
+    val arrivalFocus = remember { FocusRequester() }
+    RequestInitialFocus(arrivalFocus)
 
     Column(Modifier.fillMaxSize().navigationBarsPadding()) {
         SafeTopRow(
-            Modifier.fillMaxWidth().padding(start = side - 12.dp, end = side, top = 8.dp),
+            Modifier.fillMaxWidth().padding(start = if (tabRoot) side else side - 12.dp, end = side, top = 8.dp),
         ) {
-            TvIconButton(onClick = onBack, modifier = Modifier.focusRequester(backFocus)) {
+            if (!tabRoot) TvIconButton(onClick = onBack, modifier = Modifier.focusRequester(arrivalFocus)) {
                 Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
             }
             Text("Settings", style = MaterialTheme.typography.titleLarge)
@@ -232,7 +234,9 @@ fun SettingsScreen(
         }
 
         Column(
-            Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = side, vertical = 16.dp),
+            Modifier.fillMaxSize()
+                .then(if (tabRoot) Modifier.focusRequester(arrivalFocus).focusGroup() else Modifier)
+                .verticalScroll(rememberScrollState()).padding(horizontal = side, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(28.dp),
         ) {
             // Playback → Downloads → Appearance → Account → About on every

@@ -1241,10 +1241,12 @@ private fun LiveTvPhoneTopBar(
         Modifier.fillMaxWidth().height(64.dp).padding(horizontal = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        TextButton(onClick = onBack, modifier = Modifier.focusRequester(backFocus)) { Text("Back") }
-        Text("Live TV", style = MaterialTheme.typography.titleMedium)
+        // A tab's first page has nowhere to go back to; its first control is Search.
+        val tabRoot = tv.plurx.app.ui.LocalTabRoot.current
+        if (!tabRoot) TextButton(onClick = onBack, modifier = Modifier.focusRequester(backFocus)) { Text("Back") }
+        Text("Live TV", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(start = if (tabRoot) 12.dp else 0.dp))
         Spacer(Modifier.weight(1f))
-        TvIconButton(onClick = onSearch) {
+        TvIconButton(onClick = onSearch, modifier = if (tabRoot) Modifier.focusRequester(backFocus) else Modifier) {
             Icon(Icons.Filled.Search, contentDescription = "Search channels")
         }
         Box {
@@ -1692,8 +1694,9 @@ private fun WideLiveTvBrowser(
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         // Leaving and stopping are basic controls, so they lead the row
-        // rather than closing out the More menu.
-        TextButton(onClick = onLeave, compact = true, modifier = Modifier.testTag("live-tv-leave")) {
+        // rather than closing out the More menu. Opened from the shell's
+        // navigation there is no page to leave to: Stop still leads.
+        if (!tv.plurx.app.ui.LocalTabRoot.current) TextButton(onClick = onLeave, compact = true, modifier = Modifier.testTag("live-tv-leave")) {
             Text("‹ Leave", style = type.primary)
         }
         if (state.playing) {

@@ -71,7 +71,7 @@ fun SharedLibrariesScreen(onBack: () -> Unit) {
     BackHandler(enabled = stack.size > 1) { back() }
     CompositionLocalProvider(LocalRemoteScope provides ownerScope) {
     Column(Modifier.fillMaxSize().windowInsetsPadding(safeDisplayInsets()).padding(20.dp)) {
-        TextButton(modifier = Modifier.remoteAction("shared:back", "Back") { back(); RemoteOutcome.Applied }, onClick = { back() }) { Text("Back") }
+        if (stack.size > 1 || !LocalTabRoot.current) TextButton(modifier = Modifier.remoteAction("shared:back", "Back") { back(); RemoteOutcome.Applied }, onClick = { back() }) { Text("Back") }
         when (val route = stack.last()) {
             SharedBrowseRoute.Sources -> SharedSourceGroups(onLibrary = { row -> push(SharedBrowseRoute.Library(row)) }, onContinue = { reference, row -> push(SharedBrowseRoute.Detail(reference, row)) })
             is SharedBrowseRoute.Library -> key(route) { SharedLibraryItems(route) { reference -> push(SharedBrowseRoute.Detail(reference, route.row)) } }
@@ -102,7 +102,7 @@ private fun SharedSourceGroups(onLibrary: (SharedLibraryRow) -> Boolean, onConti
     val groupKeys = remember { mutableStateMapOf<String, List<String>>() }
     SideEffect { val currentSources = groups.take(16384).map { it.first().identity.sourceId }.toSet(); groupKeys.keys.filter { it !in currentSources }.forEach { groupKeys.remove(it) } }
     val sourceList = androidx.compose.foundation.lazy.rememberLazyListState()
-    RemoteOrder((listOf("shared:back") + groups.flatMap { group -> groupKeys[group.first().identity.sourceId].orEmpty() + ("shared-source:" + group.first().identity.sourceId) } + "shared:sources-refresh").distinct().take(16384)) { key ->
+    RemoteOrder((listOfNotNull("shared:back".takeUnless { LocalTabRoot.current }) + groups.flatMap { group -> groupKeys[group.first().identity.sourceId].orEmpty() + ("shared-source:" + group.first().identity.sourceId) } + "shared:sources-refresh").distinct().take(16384)) { key ->
         val index = groups.indexOfFirst { group -> key == "shared-source:" + group.first().identity.sourceId || key in groupKeys[group.first().identity.sourceId].orEmpty() }
         val offset = 2 + (if (loading) 1 else 0) + (if (error != null) 1 else 0)
         val target = if (index >= 0) offset + index else if (key == "shared:sources-refresh") offset + groups.size + (if (!loading && error == null && assignments.isEmpty()) 1 else 0) else null

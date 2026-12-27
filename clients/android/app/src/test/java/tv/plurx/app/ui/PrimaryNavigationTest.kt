@@ -104,6 +104,21 @@ class PrimaryNavigationTest {
     }
 
     @Test
+    fun backFromATabRootGoesToHomesOwnPage() {
+        val nav = controller()
+        nav.navigate("detail")
+        nav.navigatePrimary("search", primaries)
+        assertEquals(true, nav.isTabRoot(nav.currentBackStackEntry!!))
+        assertEquals(true, nav.backToHome(primaries))
+        // Not the page that was open over Home when the viewer left it.
+        assertEquals("home", nav.route)
+        assertEquals(false, nav.backToHome(primaries))
+        // The tab that was left still has its pages.
+        nav.navigate("detail")
+        assertEquals(false, nav.isTabRoot(nav.currentBackStackEntry!!))
+    }
+
+    @Test
     fun primaryOfCountsQueryRoutesAsTheirTab() {
         val tabs = listOf("live-tv", "library-channels", "settings")
         assertEquals("live-tv", primaryOf("live-tv?channel={channel}", tabs))

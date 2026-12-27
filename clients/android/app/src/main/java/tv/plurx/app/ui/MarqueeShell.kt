@@ -140,13 +140,14 @@ internal fun MarqueeChrome(
     selected: String,
     destinations: List<MeridianDestination>,
     onSelect: (MeridianDestination) -> Unit,
+    focus: ShellFocus = remember { ShellFocus() },
 ) {
     if (!enabled) return
     val tabs = marqueeTabs(marqueeDestinations(destinations), formFactor)
     when (formFactor) {
         FormFactor.Compact -> MarqueePhoneBar(tabs, selected, onSelect)
         FormFactor.Expanded -> MarqueeRail(tabs, selected, onSelect)
-        FormFactor.Television -> MarqueeTvTabs(tabs, selected, onSelect)
+        FormFactor.Television -> MarqueeTvTabs(tabs, selected, focus, onSelect)
     }
 }
 
@@ -270,6 +271,10 @@ private fun MarqueeRail(tabs: MarqueeTabs, selected: String, onSelect: (Meridian
     }
 }
 
+/** Where Back enters the bar: the current destination, or the first tab when that has none here. */
+internal fun tvFocusHolder(tabs: MarqueeTabs, selected: String): String? =
+    (tabs.primary + listOfNotNull(tabs.trailing)).firstOrNull { it.id == selected }?.id ?: tabs.primary.firstOrNull()?.id
+
 /*
  * Android TV top tab pill — focus map (design reference §3, rules 1–8):
  *
@@ -285,20 +290,24 @@ private fun MarqueeRail(tabs: MarqueeTabs, selected: String, onSelect: (Meridian
  *   tab fully into view.
  * - Down from any tab or Settings returns to the screen below.
  * - Select opens the destination; focus alone never navigates.
- * - Back is never consumed here: it goes to the NavHost, which pops the
- *   current route or leaves the app from a root, so the pill is not a trap.
+ * - Back leaves the page while one is open; from a tab's first page it comes
+ *   here, to the current destination, and from here it goes Home. Only Home
+ *   leaves the app ([ShellFocus], MainNav's `back`), so the pill is no trap.
  * - Focus is a white (text-colour) fill with background-colour ink, scale
  *   1.05 and a shadow; selection is `raised` with accent-text. Amber never
  *   marks focus.
  */
 @Composable
-private fun MarqueeTvTabs(tabs: MarqueeTabs, selected: String, onSelect: (MeridianDestination) -> Unit) {
+private fun MarqueeTvTabs(tabs: MarqueeTabs, selected: String, focus: ShellFocus, onSelect: (MeridianDestination) -> Unit) {
     val selectedTab = remember { FocusRequester() }
+    val holder = tvFocusHolder(tabs, selected)
+    androidx.compose.runtime.DisposableEffect(focus) { onDispose { focus.focused = false } }
     Row(
         Modifier
             .fillMaxWidth()
             .padding(start = MarqueeTvSide, end = MarqueeTvSide, top = MarqueeTvTop)
             .height(MarqueeTvPillHeight)
+            .onFocusChanged { focus.focused = it.hasFocus }
             .testTag("marquee-tv-tabs"),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -319,14 +328,19 @@ private fun MarqueeTvTabs(tabs: MarqueeTabs, selected: String, onSelect: (Meridi
                     MarqueeTvTab(
                         label = destination.label,
                         active = active,
-                        modifier = if (active) Modifier.focusRequester(selectedTab) else Modifier,
+                        modifier = Modifier
+                            .then(if (active) Modifier.focusRequester(selectedTab) else Modifier)
+                            .then(if (destination.id == holder) Modifier.focusRequester(focus.selected) else Modifier),
                     ) { onSelect(destination) }
                 }
             }
         }
         Box(Modifier.width(140.dp), contentAlignment = Alignment.CenterEnd) {
             tabs.trailing?.let { settings ->
-                MarqueeTvSettings(active = selected == settings.id) { onSelect(settings) }
+                MarqueeTvSettings(
+                    active = selected == settings.id,
+                    modifier = if (settings.id == holder) Modifier.focusRequester(focus.selected) else Modifier,
+                ) { onSelect(settings) }
             }
         }
     }
@@ -363,10 +377,10 @@ private fun MarqueeTvTab(label: String, active: Boolean, modifier: Modifier = Mo
 }
 
 @Composable
-private fun MarqueeTvSettings(active: Boolean, onClick: () -> Unit) {
+private fun MarqueeTvSettings(active: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
     var focused by remember { mutableStateOf(false) }
     Box(
-        Modifier
+        modifier
             .size(48.dp)
             .onFocusChanged { focused = it.isFocused }
             .scale(if (focused) 1.05f else 1f)

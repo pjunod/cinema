@@ -1,6 +1,9 @@
 package tv.plurx.app
 
 import tv.plurx.app.ui.navigatePrimary
+import tv.plurx.app.ui.isTabRoot
+import tv.plurx.app.ui.backToHome
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.ui.unit.dp
@@ -264,6 +267,18 @@ internal fun MainNav(
         }
     }
 
+    val shellFocus = remember { tv.plurx.app.ui.ShellFocus() }
+    // One Back for the system, a page's own control and the companion remote:
+    // leave the page, then from a tab root go to the shell's navigation (a
+    // television only: touch has no focus to move), then Home.
+    fun back(entry: androidx.navigation.NavBackStackEntry): Boolean = when {
+        nav.currentBackStackEntry?.id != entry.id -> false
+        nav.popBackStackFrom(entry) -> true
+        nav.currentDestination?.route == tv.plurx.app.ui.HOME_ROUTE -> false
+        formFactor == FormFactor.Television && shellFocus.take() -> true
+        else -> nav.backToHome(destinations.map { it.route })
+    }
+
     val context = LocalContext.current
     val remote = remember(context) { RemoteRuntime.get(context) }
     val invitations = remember(context) { tv.plurx.app.invitations.InvitationRuntime.get(context) }
@@ -276,7 +291,9 @@ internal fun MainNav(
     val category = tv.plurx.app.remote.RemoteRoutes.category(route)
     val selectHome by androidx.compose.runtime.rememberUpdatedState({
         if (primaryShell) selectPrimary(MeridianDestination("home", "Home", "home"))
-        else nav.navigate("home") { popUpTo("home") { inclusive = true }; launchSingleTop = true }
+        // Everything above the viewer graph, not "home" itself: after a layout
+        // change a tab root can be the bottom page, with no Home under it.
+        else nav.navigate("home") { popUpTo(nav.graph.startDestinationId); launchSingleTop = true }
     })
     val profileIdentity = Triple(vm.identityOrigin, vm.currentUserId, vm.serverInstanceId)
     var previousProfile by remember { mutableStateOf(profileIdentity) }
@@ -297,7 +314,7 @@ internal fun MainNav(
     }
     DisposableEffect(entryScope, category) {
         val entry = currentEntry
-        remoteNavigation.enter(entryScope, category) { entry != null && nav.popBackStackFrom(entry) }
+        remoteNavigation.enter(entryScope, category) { entry != null && back(entry) }
         onDispose { remoteNavigation.releaseScope(entryScope) }
     }
     DisposableEffect(remoteNavigation) {
@@ -332,6 +349,11 @@ internal fun MainNav(
         nav.navigate("live-tv?channel=${Uri.encode(channel)}") { launchSingleTop = true }
         onReminderChannelUsed()
     }
+    // Composed before the NavHost, so a page's own Back handling and the
+    // NavHost's pop both come first; this answers only where they end.
+    BackHandler(enabled = currentEntry?.let { nav.isTabRoot(it) && it.destination.route != tv.plurx.app.ui.HOME_ROUTE } == true) {
+        currentEntry?.let(::back)
+    }
     Box(Modifier.fillMaxSize().onGloballyPositioned { remoteNavigation.viewport = it.boundsInWindow() }) {
     CompositionLocalProvider(LocalRemoteClient provides remote, LocalRemoteNavigation provides remoteNavigation, LocalRemoteScope provides entryScope, tv.plurx.app.ui.LocalImmersiveChrome provides immersive) {
     val chromeVisible = tv.plurx.app.ui.shellChromeVisible(primaryShell, immersive.active, route, remoteNavigation.route)
@@ -360,7 +382,7 @@ internal fun MainNav(
             )
         }
         composable("home") { entry ->
-            CompositionLocalProvider(LocalRemoteScope provides entry.id) {
+            ViewerPage(nav, entry) {
             HomeScreen(
                 vm = vm,
                 onOpenItem = { id -> nav.navigate("detail/$id") },
@@ -396,13 +418,13 @@ internal fun MainNav(
                 navArgument("name") { type = NavType.StringType },
             ),
         ) { entry ->
-            CompositionLocalProvider(LocalRemoteScope provides entry.id) {
+            ViewerPage(nav, entry) {
             LibraryScreen(
                 vm = vm,
                 libraryIds = entry.arguments!!.getString("ids").orEmpty().split(',').mapNotNull(String::toLongOrNull),
                 title = entry.arguments!!.getString("name").orEmpty(),
                 onOpenItem = { id -> nav.navigate("detail/$id") },
-                onBack = { nav.popBackStackFrom(entry) },
+                onBack = { back(entry) },
             )
             }
         }
@@ -413,22 +435,22 @@ internal fun MainNav(
                 navArgument("name") { type = NavType.StringType },
             ),
         ) { entry ->
-            CompositionLocalProvider(LocalRemoteScope provides entry.id) {
+            ViewerPage(nav, entry) {
             RowScreen(
                 vm = vm,
                 rowId = entry.arguments!!.getLong("id"),
                 title = entry.arguments!!.getString("name").orEmpty(),
                 onOpenItem = { id -> nav.navigate("detail/$id") },
-                onBack = { nav.popBackStackFrom(entry) },
+                onBack = { back(entry) },
             )
             }
         }
         composable("search") { entry ->
-            CompositionLocalProvider(LocalRemoteScope provides entry.id) {
+            ViewerPage(nav, entry) {
             SearchScreen(
                 vm = vm,
                 onOpenItem = { id -> nav.navigate("detail/$id") },
-                onBack = { nav.popBackStackFrom(entry) },
+                onBack = { back(entry) },
             )
             }
         }
@@ -436,7 +458,7 @@ internal fun MainNav(
             "detail/{id}",
             arguments = listOf(navArgument("id") { type = NavType.LongType }),
         ) { entry ->
-            CompositionLocalProvider(LocalRemoteScope provides entry.id) {
+            ViewerPage(nav, entry) {
             DetailScreen(
                 vm = vm,
                 itemId = entry.arguments!!.getLong("id"),
@@ -450,7 +472,7 @@ internal fun MainNav(
                 onMakeChannel = { item ->
                     nav.navigate("library-channels?seedId=${item.id}&seedKind=${Uri.encode(item.kind)}&seedTitle=${Uri.encode(item.title)}")
                 },
-                onBack = { nav.popBackStackFrom(entry) },
+                onBack = { back(entry) },
             )
             }
         }
@@ -461,7 +483,7 @@ internal fun MainNav(
                 navArgument("fileId") { type = NavType.LongType },
             ),
         ) { entry ->
-            CompositionLocalProvider(LocalRemoteScope provides entry.id) {
+            ViewerPage(nav, entry) {
             ReaderScreen(
                 itemId = entry.arguments!!.getLong("itemId"),
                 fileId = entry.arguments!!.getLong("fileId"),
@@ -476,7 +498,7 @@ internal fun MainNav(
                 navArgument("expectedSize") { type = NavType.LongType },
             ),
         ) { entry ->
-            CompositionLocalProvider(LocalRemoteScope provides entry.id) {
+            ViewerPage(nav, entry) {
             PdfReaderScreen(
                 fileId = entry.arguments!!.getLong("fileId"),
                 expectedSize = entry.arguments!!.getLong("expectedSize"),
@@ -488,29 +510,29 @@ internal fun MainNav(
             "photo/{id}",
             arguments = listOf(navArgument("id") { type = NavType.LongType }),
         ) { entry ->
-            CompositionLocalProvider(LocalRemoteScope provides entry.id) {
+            ViewerPage(nav, entry) {
             PhotoScreen(
                 itemId = entry.arguments!!.getLong("id"),
-                onBack = { nav.popBackStackFrom(entry) },
+                onBack = { back(entry) },
             )
             }
         }
         composable("shared-libraries") { entry ->
-            CompositionLocalProvider(LocalRemoteScope provides entry.id) {
-            SharedLibrariesScreen(onBack = { nav.popBackStackFrom(entry) })
+            ViewerPage(nav, entry) {
+            SharedLibrariesScreen(onBack = { back(entry) })
             }
         }
         composable("sharing-settings") { entry ->
-            CompositionLocalProvider(LocalRemoteScope provides entry.id) {
-            SharedSharingSettingsScreen(onBack = { nav.popBackStackFrom(entry) },
+            ViewerPage(nav, entry) {
+            SharedSharingSettingsScreen(onBack = { back(entry) },
                 onLibraries = { nav.navigate("shared-libraries") })
             }
         }
         composable("settings") { entry ->
-            CompositionLocalProvider(LocalRemoteScope provides entry.id) {
+            ViewerPage(nav, entry) {
             SettingsScreen(
                 vm = vm,
-                onBack = { nav.popBackStackFrom(entry) },
+                onBack = { back(entry) },
                 onOpenLiveTvSettings = { nav.navigate("live-tv-settings") },
                 onOpenSharing = { nav.navigate("sharing-settings") },
                 onOpenRemotes = { nav.navigate("remote-devices") },
@@ -527,7 +549,7 @@ internal fun MainNav(
                 },
             ),
         ) { entry ->
-            CompositionLocalProvider(LocalRemoteScope provides entry.id) {
+            ViewerPage(nav, entry) {
             // Its player keeps what it tuned for one origin. A later change of
             // node is followed by the client, not by loading the page again.
             val liveOrigin = remember(vm.identityOrigin, token) { vm.origin }
@@ -538,18 +560,18 @@ internal fun MainNav(
                 onOpenItem = { id -> nav.navigate("detail/$id") },
                 onOpenRecording = { id -> nav.navigate("recording/${Uri.encode(id)}") },
                 onOpenRecordingActivity = { nav.navigate("recording-activity") },
-                onBack = { nav.popBackStackFrom(entry) },
+                onBack = { back(entry) },
             )
             }
         }
         composable("recordings") { entry ->
-            CompositionLocalProvider(LocalRemoteScope provides entry.id) {
+            ViewerPage(nav, entry) {
             DvrRecordingsScreen(
                 controller = dvr,
                 onOpenItem = { id -> nav.navigate("detail/$id") },
                 onOpenRecording = { id -> nav.navigate("recording/${Uri.encode(id)}") },
                 onOpenActivity = { nav.navigate("recording-activity") },
-                onBack = { nav.popBackStackFrom(entry) },
+                onBack = { back(entry) },
             )
             }
         }
@@ -557,21 +579,21 @@ internal fun MainNav(
             "recording/{id}",
             arguments = listOf(navArgument("id") { type = NavType.StringType }),
         ) { entry ->
-            CompositionLocalProvider(LocalRemoteScope provides entry.id) {
+            ViewerPage(nav, entry) {
             DvrRecordingDetailScreen(
                 controller = dvr,
                 recordingId = entry.arguments?.getString("id").orEmpty(),
                 onOpenItem = { id -> nav.navigate("detail/$id") },
-                onBack = { nav.popBackStackFrom(entry) },
+                onBack = { back(entry) },
             )
             }
         }
         composable("recording-activity") { entry ->
-            CompositionLocalProvider(LocalRemoteScope provides entry.id) {
+            ViewerPage(nav, entry) {
             DvrCaptureActivityScreen(
                 controller = dvr,
                 onOpenRecording = { id -> nav.navigate("recording/${Uri.encode(id)}") },
-                onBack = { nav.popBackStackFrom(entry) },
+                onBack = { back(entry) },
             )
             }
         }
@@ -583,7 +605,7 @@ internal fun MainNav(
                 navArgument("seedTitle") { type = NavType.StringType; nullable = true },
             ),
         ) { entry ->
-            CompositionLocalProvider(LocalRemoteScope provides entry.id) {
+            ViewerPage(nav, entry) {
             LibraryChannelsScreen(
                 vm = vm,
                 seedItemId = entry.arguments?.getLong("seedId")?.takeIf { it > 0 },
@@ -592,23 +614,23 @@ internal fun MainNav(
                 onWatchFromStart = { itemId, fileId, channelId ->
                     nav.navigate("player/$itemId/$fileId/0?returnChannel=${Uri.encode(channelId)}")
                 },
-                onBack = { nav.popBackStackFrom(entry) },
+                onBack = { back(entry) },
             )
             }
         }
-        composable("remote-devices") { entry -> RemoteDeviceSettings(remote) { nav.popBackStackFrom(entry) } }
+        composable("remote-devices") { entry -> RemoteDeviceSettings(remote) { back(entry) } }
         composable("live-tv-settings") { entry ->
-            CompositionLocalProvider(LocalRemoteScope provides entry.id) {
-            LiveTvSettingsScreen(origin = vm.origin, onBack = { nav.popBackStackFrom(entry) })
+            ViewerPage(nav, entry) {
+            LiveTvSettingsScreen(origin = vm.origin, onBack = { back(entry) })
             }
         }
         composable("downloads") { entry ->
-            CompositionLocalProvider(LocalRemoteScope provides entry.id) {
+            ViewerPage(nav, entry) {
             DownloadsScreen(
                 vm = vm,
                 onPlay = { id -> nav.navigate("offline/$id") },
                 onRead = { id -> nav.navigate("offline-book/$id") },
-                onBack = { nav.popBackStackFrom(entry) },
+                onBack = { back(entry) },
             )
             }
         }
@@ -616,7 +638,7 @@ internal fun MainNav(
             "offline-book/{id}",
             arguments = listOf(navArgument("id") { type = NavType.StringType }),
         ) { entry ->
-            CompositionLocalProvider(LocalRemoteScope provides entry.id) {
+            ViewerPage(nav, entry) {
             OfflineBookReaderScreen(
                 bookId = entry.arguments!!.getString("id").orEmpty(),
                 onExit = { nav.popBackStackFrom(entry) },
@@ -627,7 +649,7 @@ internal fun MainNav(
             "offline/{id}",
             arguments = listOf(navArgument("id") { type = NavType.StringType }),
         ) { entry ->
-            CompositionLocalProvider(LocalRemoteScope provides entry.id) {
+            ViewerPage(nav, entry) {
             OfflinePlayerScreen(
                 downloadId = entry.arguments!!.getString("id").orEmpty(),
                 onExit = { nav.popBackStackFrom(entry) },
@@ -667,7 +689,7 @@ internal fun MainNav(
                 },
             ),
         ) { entry ->
-            CompositionLocalProvider(LocalRemoteScope provides entry.id) {
+            ViewerPage(nav, entry) {
             val a = entry.arguments!!
             PlayerScreen(
                 vm = vm,
@@ -697,8 +719,8 @@ internal fun MainNav(
     }
     }
     MeridianChrome(chromeVisible && meridian, formFactor, selectedPrimary, destinations, home.libraries,
-        onSelect = ::selectPrimary, onLibrary = { selectSource(it.id.toString(), it.name) })
-    MarqueeChrome(chromeVisible && marquee, formFactor, selectedPrimary, destinations, onSelect = ::selectPrimary)
+        onSelect = ::selectPrimary, onLibrary = { selectSource(it.id.toString(), it.name) }, focus = shellFocus)
+    MarqueeChrome(chromeVisible && marquee, formFactor, selectedPrimary, destinations, onSelect = ::selectPrimary, focus = shellFocus)
     }
     val requestedInvitation by invitationId.collectAsStateWithLifecycle()
     requestedInvitation?.let { invitation ->
@@ -711,4 +733,12 @@ internal fun MainNav(
     if (!tv.plurx.app.player.isTelevision(context)) NearbySignInOverlay(vm, preferences.nearbySignIn)
     }
     }
+}
+
+/** One page of the graph: its companion-remote scope, and whether it is a tab's first page. */
+@Composable
+private fun ViewerPage(nav: androidx.navigation.NavController, entry: androidx.navigation.NavBackStackEntry, content: @Composable () -> Unit) {
+    // Held for the page's life: on its way out it is no longer on the stack to ask.
+    val root = remember(entry.id) { nav.isTabRoot(entry) }
+    CompositionLocalProvider(LocalRemoteScope provides entry.id, tv.plurx.app.ui.LocalTabRoot provides root, content = content)
 }

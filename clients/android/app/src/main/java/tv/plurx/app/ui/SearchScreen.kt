@@ -66,6 +66,7 @@ fun SearchScreen(
     var results by rememberEntryPresentation("search:results") { mutableStateOf<List<Item>>(emptyList()) }
     var loading by rememberEntryPresentation("search:loading") { mutableStateOf(false) }
     var error by rememberEntryPresentation("search:error") { mutableStateOf<String?>(null) }
+    val tabRoot = LocalTabRoot.current
     val remoteNavigation = LocalRemoteNavigation.current
     val remoteScope = LocalRemoteScope.current
     val textNonce = remember(remoteScope) { UUID.randomUUID().toString() }
@@ -75,7 +76,7 @@ fun SearchScreen(
         remoteNavigation?.search(remoteScope, textNonce) { query = it }
         onDispose { remoteNavigation?.clearSearch(remoteScope, textNonce) }
     }
-    RemoteOrder((listOf("search:back", "search:field", "search:clear") + results.map { "item:" + it.id }).take(16384)) { key ->
+    RemoteOrder((listOfNotNull("search:back".takeUnless { tabRoot }, "search:field", "search:clear") + results.map { "item:" + it.id }).take(16384)) { key ->
         val index = results.indexOfFirst { "item:" + it.id == key }
         if (index >= 0) coroutineScope.launch { remoteGrid.scrollToItem(index) }
     }
@@ -116,9 +117,9 @@ fun SearchScreen(
 
     Column(Modifier.fillMaxSize().navigationBarsPadding().imePadding()) {
         SafeTopRow(
-            Modifier.fillMaxWidth().padding(start = side - 12.dp, end = side, top = 8.dp),
+            Modifier.fillMaxWidth().padding(start = if (tabRoot) side else side - 12.dp, end = side, top = 8.dp),
         ) {
-            TvIconButton(onClick = onBack, modifier = Modifier.remoteAction("search:back", "Back") { onBack(); RemoteOutcome.Applied }) {
+            if (!tabRoot) TvIconButton(onClick = onBack, modifier = Modifier.remoteAction("search:back", "Back") { onBack(); RemoteOutcome.Applied }) {
                 Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
             }
             // The TV field, not a bare OutlinedTextField: on a television a

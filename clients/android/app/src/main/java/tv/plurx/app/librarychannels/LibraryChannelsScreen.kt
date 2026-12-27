@@ -11,7 +11,6 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.CancellationException
-import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -98,7 +97,6 @@ fun LibraryChannelsScreen(
     var creating by remember(seedItemId) { mutableStateOf(seedItemId != null) }
     var tvLayout by rememberSaveable { mutableStateOf("guide_preview") }
     var focusedProgrammeId by rememberSaveable { mutableStateOf<String?>(null) }
-    BackHandler(onBack = onBack)
 
     // A change of node is followed by the client, not by loading again.
     LaunchedEffect(vm.identityOrigin) {
@@ -115,7 +113,8 @@ fun LibraryChannelsScreen(
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            TextButton(onClick = onBack) { Text("Back") }
+            // An empty slot keeps the other control at the trailing edge.
+            if (!tv.plurx.app.ui.LocalTabRoot.current) TextButton(onClick = onBack) { Text("Back") } else Box(Modifier)
             if (!television) {
                 Button(onClick = { creating = true }) { Text("Make a channel") }
             } else {
