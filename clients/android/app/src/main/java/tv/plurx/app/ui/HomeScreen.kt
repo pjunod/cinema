@@ -176,7 +176,7 @@ fun HomeScreen(
     var looked by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(lifecycle) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            if (looked) vm.loadHome()
+            if (looked) vm.refreshHome()
             looked = true
         }
     }

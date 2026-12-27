@@ -58,6 +58,29 @@ class HomeRefreshTest {
     @Test @Config(qualifiers = TELEVISION) fun aTelevisionsStandardHomeShowsWhatWasWatchedSince() = returns(ViewerLayout.Standard, touch = false)
     @Test @Config(qualifiers = TELEVISION) fun aTelevisionsEncoreHomeShowsWhatWasWatchedSince() = returns(ViewerLayout.Encore, touch = false)
 
+    @Test fun steppingInAndOutOfTitlesAsksOnceAndStillShowsTheLastChange() {
+        var title = "Harbor"
+        fun hubs() = Hubs(recently_added = listOf(Item(id = 1, kind = "movie", title = title)))
+        val vm = rig.viewModel(ViewerLayout.Standard) { name, _ ->
+            when (name) { "hubs" -> hubs(); "libraries" -> emptyList<Any>(); else -> error(name) }
+        }
+        rig.home(vm, HomeState(loading = false, hubsLanded = true, hubs = hubs()))
+        home(vm, ViewerLayout.Standard)
+        fun loads() = rig.asked.count { it.first == "hubs" }
+        leaveAndReturn()
+        assertEquals("the first return asks at once", 1, loads())
+        repeat(3) { leaveAndReturn() }
+        title = "Tide"
+        leaveAndReturn()
+        assertEquals("the others wait", 1, loads())
+        org.robolectric.shadows.ShadowLooper.idleMainLooper(HOME_REFRESH_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
+        rig.settle()
+        assertEquals("and are one", 2, loads())
+        assertEquals("Tide", vm.home.value.hubs.recently_added.single().title)
+        org.robolectric.shadows.ShadowLooper.idleMainLooper(HOME_REFRESH_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
+        assertEquals("with nothing left waiting", 2, loads())
+    }
+
     @Test fun aListThatDoesNotAnswerKeepsItsRow() {
         val vm = rig.viewModel(ViewerLayout.Standard) { name, _ ->
             when (name) { "hubs" -> Hubs(); "libraries" -> emptyList<Any>(); else -> error(name) }

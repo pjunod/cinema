@@ -326,6 +326,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** One dashboard load at a time — a refresh replaces the one in flight. */
     private var homeJob: Job? = null
+    /** A return to Home that waits its turn ([refreshHome]). */
+    private var homeReturn: Job? = null
+    private var homeAskedAt: Long? = null
     private var featuresJob: Job? = null
 
     private val originMoves = Session.observeOriginMoves {
@@ -757,6 +760,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * refresh leaves the previous content up with an error beside it.
      */
     fun loadHome() {
+        homeReturn?.cancel()
+        homeAskedAt = SystemClock.elapsedRealtime()
         loadFeatures()
         homeJob?.cancel()
         _home.value = _home.value.copy(loading = true, error = null)
@@ -818,6 +823,24 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     _home.value = _home.value.copy(loading = false, error = e.message ?: "Failed to load")
                 }
             }
+        }
+    }
+
+    /**
+     * Home is on screen again. One load asks for eight things and every
+     * library's newest, so they are at least [HOME_REFRESH_MS] apart: a return
+     * sooner than that is answered once, when the time is over. It is not
+     * dropped, because what changed may have changed since the last one.
+     */
+    fun refreshHome() {
+        val wait = homeAskedAt?.let { it + HOME_REFRESH_MS - SystemClock.elapsedRealtime() } ?: 0
+        if (wait <= 0) return loadHome()
+        if (homeReturn?.isActive == true) return
+        val signedIn = Session.token
+        homeReturn = viewModelScope.launch {
+            delay(wait)
+            homeReturn = null
+            if (Session.token == signedIn) loadHome()
         }
     }
 
@@ -1957,6 +1980,9 @@ internal fun acceptHlsSessionPresentation(started: HlsStart): HlsStart = started
  * already on screen: its last node, the saved list, then this network.
  */
 private const val LAUNCH_VALIDATION_TIMEOUT_MS = 60_000L
+
+/** Long enough that stepping in and out of titles is one load, short enough to go unnoticed after a player. */
+internal const val HOME_REFRESH_MS = 5_000L
 
 /** Apply a capability response only to the authenticated profile that fetched it. */
 internal suspend fun refreshAuthenticatedServerInfo(
