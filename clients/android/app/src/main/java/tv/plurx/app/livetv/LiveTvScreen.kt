@@ -2944,6 +2944,8 @@ private fun LiveTvOverlay(
     }
     val encore = LocalEncoreTv.current
     val guideFocus = remember { FocusRequester() }
+    val pagingFocus = remember { FocusRequester() }
+    val closeFocus = remember { FocusRequester() }
     val guideGrid: @Composable (Modifier) -> Unit = { at ->
         BoxWithConstraints(at) {
             val dimensions = if (encore || LocalEncoreTouch.current) encoreGuideDimensions(maxWidth) else LiveTvGridMetrics.forTelevision(maxWidth)
@@ -2985,7 +2987,8 @@ private fun LiveTvOverlay(
                 navigationTarget = guideFocusTarget,
                 navigationAnchorTime = guideAnchorTime,
                 onNavigationState = onGuideNavigation,
-                onToolbarBoundary = { if (!encore) guideFocus.requestFocus() },
+                pagingFocus = pagingFocus,
+                abovePaging = closeFocus.takeUnless { encore },
                 modifier = Modifier.fillMaxSize(),
             )
         }
@@ -3097,7 +3100,7 @@ private fun LiveTvOverlay(
                             overflow = TextOverflow.Ellipsis,
                         )
                         Spacer(Modifier.weight(1f))
-                        TextButton(modifier = Modifier.remoteAction("live-guide:close", "Close guide") { onClosePanel(); RemoteOutcome.Applied }, onClick = onClosePanel, compact = true) {
+                        TextButton(modifier = Modifier.focusRequester(closeFocus).focusProperties { down = pagingFocus; left = pagingFocus }.remoteAction("live-guide:close", "Close guide") { onClosePanel(); RemoteOutcome.Applied }, onClick = onClosePanel, compact = true) {
                             Text("Close", style = type.primary)
                         }
                     }

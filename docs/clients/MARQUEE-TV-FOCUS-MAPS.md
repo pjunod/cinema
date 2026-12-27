@@ -17,8 +17,9 @@ map per TV screen. Marquee's own screens carry theirs beside the code:
 | Library grid, player, Live TV | below | below |
 
 The screens below are shared with Standard and Meridian, so their focus is the
-same in those three. Encore has [its own maps](ENCORE-TV-FOCUS-MAPS.md). "System" means the code sets nothing and the platform's
-focus engine decides; those moves need a remote to confirm.
+same in those three. Encore has [its own maps](ENCORE-TV-FOCUS-MAPS.md).
+"System" means the code sets nothing and the platform's focus engine decides;
+those moves need a remote to confirm.
 
 ## 1. tvOS
 
@@ -107,9 +108,11 @@ focus engine decides; those moves need a remote to confirm.
   · Favorites · Search · Layout · More.
 - **Guide:** the app routes the arrows; Up from the first row goes to the Guide
   button. A future programme's details open on Close.
-- **Full screen:** arrives on Guide; opened straight into the guide, on what
-  the watched channel shows now. More returns to More. Back closes a panel, then hides the
+- **Full screen:** arrives on Guide; opened straight into the guide, as
+  Guide above. More returns to More. Back closes a panel, then hides the
   overlay, then returns to the page.
+- **Full-screen guide:** Up from the first row goes to the paging (‹ · Now · ›),
+  then to Close. Down goes back the same way, to the programme left.
 
 ## 3. Leads checked with a remote
 
@@ -129,10 +132,7 @@ fix was kept, and the same remote tests were run on the merged code.
 | Android guide | Coming back from full screen requests no focus | 5 | Reproduced, nothing had focus; **fixed** by the Encore change |
 | Android full screen | Closing More lands on Guide, not More | 5 | Reproduced; **fixed** |
 | Android full screen | Opening straight into the guide requests no focus | 1 | Reproduced, nothing had focus; **fixed** by the Encore change |
-| Android full-screen guide | Its Close and paging chips look unreachable from the grid | 2 | **Not reproduced**: Up from the first row reaches Guide, Left from there the paging chips, and Up or Right from those Close. A test now holds this |
+| Android full-screen guide | Its Close and paging chips look unreachable from the grid | 2 | Not reproduced at `d2c1d4fc7`, but reproduced on 2026-12-27 once Encore had narrowed the paging chips; **fixed**: Up from the first row goes to the paging, then to Close |
 | tvOS Libraries, grid, Live TV | No default focus is set, so the start is System | 1 | Reproduced on Libraries (Shared with you or Group by), on Live TV (the On now button) and in a library in Rows (View); **fixed**. **Not reproduced** in the grid, which starts on the first title |
 | tvOS library | Back on Clear filters or Retry leaves the library in one press | 3 | Reproduced for both; **fixed** |
 | tvOS Settings | Small text on the focused row is hard to read in Standard and Meridian | — | Reproduced, 2.2:1 on the help line; **fixed**, 13.6:1 or better in both |
-
-Seen on the way and not changed: in the Android full-screen guide, Up from the
-first row goes to the Guide button, which is drawn below the grid (rule 7).

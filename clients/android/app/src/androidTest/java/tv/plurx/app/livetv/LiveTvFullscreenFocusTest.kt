@@ -18,7 +18,6 @@ import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.AfterClass
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
@@ -197,7 +196,7 @@ class LiveTvFullscreenFocusTest {
         remote.awaitFocus("the full-screen guide arrives on what is on now") { it.contains("News 0") }
     }
 
-    @Test fun openingStraightIntoTheGuideIgnoresTheCellLastUsedOnThePage() {
+    @Test fun openingStraightIntoTheGuideReturnsToTheCellLastUsedOnThePage() {
         watchNews()
         openGuidePage()
         rest(buttons("Films 0").onFirst())
@@ -208,20 +207,25 @@ class LiveTvFullscreenFocusTest {
         rest(buttons("Guide").onLast())
         remote.select()
         assertInFullscreen()
-        remote.awaitFocus("the full-screen guide arrives on the watched channel") { it.contains("News 0") }
+        remote.awaitFocus("the full-screen guide arrives on the programme last used") { it.contains("Films 0") }
     }
 
     @Test fun theFullScreenGuidesCloseAndPagingAreReachableWithTheArrows() {
         openFullscreenGuide()
         rest(buttons("News 0").onFirst())
-        // Every control the arrows can reach, by walking from each one found.
-        val seen = mutableListOf(remote.focused())
-        remote.up(); seen += remote.focused()
-        repeat(5) { remote.left(); seen += remote.focused() }
-        repeat(6) { remote.right(); seen += remote.focused() }
-        remote.up(); seen += remote.focused()
-        repeat(4) { remote.right(); seen += remote.focused() }
-        for (name in listOf("‹", "Now", "›", "Close")) assertTrue("$name is reachable; the arrows reached $seen", name in seen)
+        remote.up()
+        remote.awaitFocus("Up from the first row reaches the paging above it") { it == "Now" }
+        remote.left()
+        remote.awaitFocus("Left reaches Earlier") { it == "‹" }
+        remote.right(); remote.right()
+        remote.awaitFocus("Right reaches Later") { it == "›" }
+        remote.down()
+        remote.awaitFocus("Down returns to the programme") { it.contains("News 0") }
+        remote.up(); remote.up()
+        remote.awaitFocus("Up from the paging reaches Close") { it == "Close" }
+        remote.down()
+        remote.awaitFocus("Down from Close returns to the paging") { it == "Now" }
+        remote.right(); remote.right()
         remote.awaitFocus("Close is where the walk ends") { it == "Close" }
         remote.select()
         compose.waitUntil(5_000) { !shown("Films 0") }
