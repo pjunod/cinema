@@ -14,6 +14,10 @@ final class EncoreSubtitleSettings: ObservableObject {
     /// Nil for anyone but an administrator.
     @Published private(set) var server: AISubtitleSettings?
     @Published private(set) var problem: String?
+    /// The last defaults the server is known to hold.
+    private var savedPreferences: AISubtitlePreferences?
+    private var wantedPreferences: AISubtitlePreferences?
+    private var savingPreferences = false
     private var saving = false
     private var serverChanged = false
 
@@ -27,24 +31,33 @@ final class EncoreSubtitleSettings: ObservableObject {
         do {
             let api = Self.api(model)
             let reply: CaptionHTTPReply<AISubtitlePreferences> = try await api.caption("ai-subtitles/preferences")
-            preferences = reply.value
+            if !savingPreferences { preferences = reply.value; savedPreferences = reply.value }
             if try await api.me().isAdmin == true { try await loadServer(api) }
             problem = nil
         } catch { if !Task.isCancelled { problem = error.localizedDescription } }
     }
 
+    /// One save at a time, and the newest choice last: a reply to an older one
+    /// never replaces what was chosen since. A choice that cannot be saved
+    /// goes back to what the server holds.
     func choose(_ value: AISubtitlePreferences, model: AppModel) async {
-        let previous = preferences
         preferences = value
-        do {
-            let reply: CaptionHTTPReply<AISubtitlePreferences> = try await Self.api(model).caption(
-                "ai-subtitles/preferences", method: "PUT", body: value.body)
-            preferences = reply.value
-            model.setLanguages(audio: model.audioLang, sub: reply.value.mode == "off" ? "off" : reply.value.language)
-            problem = nil
-        } catch {
-            preferences = previous
-            problem = "Not saved: \(error.localizedDescription)"
+        wantedPreferences = value
+        guard !savingPreferences else { return }
+        savingPreferences = true
+        defer { savingPreferences = false }
+        while let next = wantedPreferences {
+            wantedPreferences = nil
+            do {
+                let reply: CaptionHTTPReply<AISubtitlePreferences> = try await Self.api(model).caption(
+                    "ai-subtitles/preferences", method: "PUT", body: next.body)
+                savedPreferences = reply.value
+                model.setLanguages(audio: model.audioLang, sub: reply.value.mode == "off" ? "off" : reply.value.language)
+                if wantedPreferences == nil { preferences = reply.value; problem = nil }
+            } catch where wantedPreferences == nil {
+                preferences = savedPreferences
+                problem = "Not saved: \(error.localizedDescription)"
+            } catch { /* A newer choice is waiting, and says how it went. */ }
         }
     }
 
