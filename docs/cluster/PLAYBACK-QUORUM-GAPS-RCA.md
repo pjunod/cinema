@@ -388,6 +388,10 @@ retry.
    session retired), the existing rejection for that state is returned.
    Control handlers never take this path.
 
+3. **At the relay receiver, for the owner's own loss,** between the two
+   halves of the peer read's authorization:
+   [LIVE-TV-QUORUM-HOLD.md](LIVE-TV-QUORUM-HOLD.md), "Relayed VOD reads".
+
 **What a held request may do after `Recovered`.** It behaves exactly like a
 request that arrived just after recovery:
 

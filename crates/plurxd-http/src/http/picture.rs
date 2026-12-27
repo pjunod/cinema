@@ -18,6 +18,7 @@ use plurx_core::playback::picture::{
 };
 use plurx_core::playback::{Decision, DeviceCaps};
 use plurx_core::store::background_jobs::{JobKind, JobState};
+use plurx_core::transcode::dv_fel_qualification::FelOutcome;
 
 use crate::state::AppState;
 
@@ -124,13 +125,13 @@ pub(crate) async fn picture_for_decision(
 }
 
 #[cfg(target_os = "linux")]
-async fn stored_fel_verdict(state: &AppState, file: &MediaFile, probe: &str) -> Option<bool> {
+async fn stored_fel_verdict(state: &AppState, file: &MediaFile, probe: &str) -> Option<FelOutcome> {
     state.transcode.native_fel_stored_verdict(file, probe).await
 }
 
 /// Hosts other than Linux never upgrade to Full FEL.
 #[cfg(not(target_os = "linux"))]
-async fn stored_fel_verdict(_: &AppState, _: &MediaFile, _: &str) -> Option<bool> {
+async fn stored_fel_verdict(_: &AppState, _: &MediaFile, _: &str) -> Option<FelOutcome> {
     None
 }
 

@@ -1137,6 +1137,7 @@ fn a_live_extinction_fact_exempts_only_this_owners_untrialed_rolling_copy() {
         let live = LiveOwner {
             id: if own { owner } else { Uuid::new_v4() },
             extinct_copies: &extinct_copies,
+            ended: &storage.ended_obligations,
         };
         let tx = storage.connection.transaction().unwrap();
         let incoming = [(MemoryClaim::UnknownProducerPeak, resources)];

@@ -1122,11 +1122,12 @@ final class PlaybackControlSessionTests: XCTestCase {
             publish: { session.reportEvidence() }
         )
         _ = await staging.value
-        guard case .offered(let action) = step else {
+        guard case .offered(let action, let sentAt) = step else {
             session.end()
             return XCTFail("the offer arrived on a later exchange and should have been taken, got \(step)")
         }
         XCTAssertEqual(action.actionId, "9f8e7d6c-5b4a-4938-8271-605f4e3d2c1b")
+        XCTAssertNotNil(sentAt, "the waiter can win the race with onPreparedReplacement, so it carries the send instant itself")
         XCTAssertEqual(session.latestPreparation, "offered")
         session.end()
     }

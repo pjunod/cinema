@@ -735,6 +735,7 @@ mod tests {
     #[test]
     fn positively_attributed_projection_never_releases_another_users_events_or_arbitrary_text() {
         let recorder = Recorder::default();
+        let since_ms = unix_ms();
         for user in [1, 2] {
             let raw = PlaybackEvent {
                 id: 0,
@@ -767,8 +768,8 @@ mod tests {
         let scope = PeerScope {
             user_id: 1,
             generation: "internal".into(),
-            since_ms: unix_ms() - 1000,
-            until_ms: unix_ms() + 1000,
+            since_ms,
+            until_ms: unix_ms(),
             correlation: None,
         };
         let result = recorder.local(&scope).expect("own projection");

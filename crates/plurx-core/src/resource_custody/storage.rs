@@ -66,6 +66,9 @@ pub(super) struct Storage {
     pub connection: Connection,
     pub witness: Witness,
     pub live_extinct_copies: super::LiveExtinctCopies,
+    /// Earlier daemons' obligations that hold nothing any more, as proven by
+    /// this open (`ended_processes`). Never written to the journal.
+    pub ended_obligations: std::collections::BTreeSet<Uuid>,
     #[cfg(test)]
     pub fail_after_commit_once: bool,
     #[cfg(unix)]
@@ -670,6 +673,7 @@ impl Storage {
             connection,
             witness,
             live_extinct_copies: super::LiveExtinctCopies::default(),
+            ended_obligations: Default::default(),
             #[cfg(test)]
             fail_after_commit_once: false,
             guard,
