@@ -257,3 +257,38 @@ has run on an Apple TV.
   (Standard) failed once and passed three repeats on a loaded machine; the
   view it reads was refactored here, so it is rerun before review.
 
+### Android Live TV, guide and player, 2026-12-26
+
+Encore's Live TV (On now, Guide, Recordings, Channels), full-screen Live TV
+and the player on television; Live TV and the track sheet on phones and
+tablets. A 1508-test focused JVM run had two failures: a rail test that the
+new switcher made ambiguous (updated) and a caption timing test that passed
+on rerun under load. Nothing here has run on a device yet; the picture is
+black in JVM captures.
+
+- Shared pieces for touch: `ui/EncoreTouch.kt` (`LocalEncoreTouch`,
+  `EncoreSegments`, `EncoreIconButton`, `EncoreSheet`, `encoreCovered()`).
+  `EncorePanel` and `RemoteChoiceDialog` become bottom sheets on touch with
+  no change at the call site. `TracksPanel` and `encoreSelection` are shared
+  by the title page and the player.
+- Shared defects fixed for every layout: a row's ends hold focus (seen on
+  the television walk); Live TV's guide opens with focus on the programme
+  being watched and Favorites keeps focus. Under Encore, Down from the pill
+  now reaches the page.
+- Television Live TV: the Layout choice is gone from Live TV and Channels;
+  Stop is a button in On now and in full screen; the picture does not take
+  focus; `Earlier` is dimmed but reachable; Search keeps the shared dialog;
+  selecting a programme opens a panel on Watch or Record.
+- Television player: the panel's third tab is `Quality`, not `Version`,
+  because the player cannot switch files; a download shows `Report a
+  problem` in place of `More`; sound sync is step rows in `More`; the
+  playback information panel is unchanged.
+- Phones and tablets: tapping the channel already playing goes full screen;
+  the tablet guide keeps the shared preview above Encore's tiles; the phone
+  guide keeps the shared one-channel schedule; the player's problem report
+  moved into `More` (AND-23); the phone and tablet transport itself is
+  still the shared one. On a tablet, Recordings and Channels are in both the
+  rail and the switcher.
+- The library's jump letters are drawn in the quiet text colour on
+  television.
+
