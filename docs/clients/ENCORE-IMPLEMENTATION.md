@@ -306,3 +306,32 @@ Not shown by the stand-in server: a live channel's picture, a recording in
 the list, real artwork. While a title loads the player shows the shared
 loading line with client and server timings; Encore does not change it.
 
+### Apple Live TV and player, 2026-12-26
+
+Encore's Live TV (On now, Guide, Recordings, Channels), full-screen Live TV
+and the player with its More panel on Apple TV; Live TV and the player on
+iPhone and iPad. Simulator only; the fixture video is black, so no capture
+shows controls over a picture. New files: `Sources/EncoreLive.swift`,
+`EncoreLiveTouch.swift`, `EncorePlayer.swift`.
+
+- Shared defects fixed for every layout that has them: Back on a tab's
+  first page reaches the top bar on screen (Marquee and Encore); On now and
+  Guide are remembered as the Live TV view on Apple TV; Playback info no
+  longer pushes the player's controls off screen.
+- Choice lists can group rows under headings and show a row's value
+  (`EncoreChoiceHeading`, `EncoreChoiceRow.value`).
+- The details under the picture describe the watched channel, or the
+  focused one when nothing plays. Encore ignores the stored Apple TV Live TV
+  layout; picture size is in More, and on the picture on iPad.
+- On Apple TV, Audio, Subtitles and Quality stay their own buttons as
+  drawn and More holds the rest; on touch, Audio, Subtitles and Info are
+  named and More holds the rest. `When this episode ends` appears only for
+  episodes.
+- The iPad switcher shows three views because Channels is in its top bar;
+  iPhone shows four. Full-screen touch Live TV has no channel strip: Guide
+  covers it. Encore does not show the `N channels. DRM-protected…` line.
+- Recordings and Channels sit in Live TV's frame on Apple TV but keep their
+  existing row structure.
+- Journeys start on the On now view (`-plurx.liveTvView`), because Live TV
+  remembers the last view.
+

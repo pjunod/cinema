@@ -25,3 +25,30 @@ source = "clients/apple/Sources/Marquee.swift"
 source_anchor = "// One picture, or the label casts its own shadow on the fill."
 test = "clients/apple/UITests/TVMarqueeNavigationTests.swift"
 test_anchor = "func testAFocusedTabIsEvenlyWhite() throws {"
+
+# Menu on a tab's first page focused the hidden native tab bar.
+[[fixes]]
+id = "apple.tv-root-back-reaches-visible-top-bar"
+commits = ["25a75efbd654dad781a9983c5beb3695a9d9958c"]
+source = "clients/apple/Sources/ViewerDestinationHost.swift"
+source_anchor = ".environment(\\.leaveRootPage, marqueeBar ? focusTopBar : nil)"
+test = "clients/apple/UITests/TVLiveNavigationTests.swift"
+test_anchor = "func testMarqueeBackReachesItsTopBarThenHome() throws {"
+
+# Only Recordings was remembered as the Live TV view on Apple TV.
+[[fixes]]
+id = "apple.tv-live-view-remembers-on-now-and-guide"
+commits = ["46dbd7a1df8ba1f6bfe49cfb08b52be9b72a6b3d"]
+source = "clients/apple/Sources/LiveTvView.swift"
+source_anchor = "/// made it the view Live TV opened on from then on."
+test = "clients/apple/UITests/TVEncoreLiveNavigationTests.swift"
+test_anchor = "func testOnNowOpensNextTimeAfterReturningFromRecordings() throws {"
+
+# A full-height Playback info panel pushed the player's controls off screen.
+[[fixes]]
+id = "apple.tv-playback-info-keeps-controls-on-screen"
+commits = ["7737904cabeb9f7debf0b28686a69ca8f7ac7799"]
+source = "clients/apple/Sources/PlaybackInfoHost.swift"
+source_anchor = "// An overlay, so a panel as tall as the screen cannot make the page"
+test = "clients/apple/UITests/TVEncorePlayerNavigationTests.swift"
+test_anchor = "func testMoreOpensOnTheCurrentChoiceAndBackRestoresIt() throws {"
