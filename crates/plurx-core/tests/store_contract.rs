@@ -995,6 +995,7 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "jobs_waiting_for_reader",
     "want_reader_for_jobs",
     "want_reader_for_analysis",
+    "want_reader_for_analysis_coordination",
     "reader_turn_is_over",
     "explain_job_claim",
     "claim_artifact_job",
@@ -24422,7 +24423,12 @@ fn contract_inventory_matches_every_store_method() {
     // BACKGROUND_JOB_METHODS, covered on both backends by the supersession
     // case in store_contract/dv_refit_jobs.rs.
     // No new trait or supertrait of `Store`.
-    assert_eq!(declared.len(), 721, "review the Store method count");
+    // 721 -> 722: `want_reader_for_analysis_coordination` asks for a reader
+    // for the copy index a viewer's start wants. Named in
+    // BACKGROUND_JOB_METHODS, covered on both backends by
+    // reader_turns::a_plays_copy_index_gets_the_next_reader_on_every_backend.
+    // No new trait or supertrait of `Store`.
+    assert_eq!(declared.len(), 722, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"

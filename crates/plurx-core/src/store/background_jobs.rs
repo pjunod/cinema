@@ -1188,14 +1188,17 @@ macro_rules! claim_maintenance_admission {
 }
 
 /// Kinds of background work take turns at a full root or domain
-/// (`reader_turns`). Work with live demand ignores them.
+/// (`reader_turns`), and output preparation gives way to a read a viewer's
+/// start waits for. Work with live demand ignores both.
 macro_rules! claim_turn_admission {
     ($job:literal) => { concat!(
         "NOT EXISTS (SELECT 1 FROM background_job_required_resources required WHERE required.job_id=", $job,
-        " AND ",
+        " AND (",
         super::reader_turns::claim_reader_turn!("required.resource_key",
             super::reader_turns::reader_turn_group!("background_jobs.kind"), "json_extract($1,'$.now_ms')"),
-        " AND NOT ",
+        " OR ",
+        super::reader_turns::output_waits_for_start!("background_jobs.kind", "required.resource_key", "json_extract($1,'$.now_ms')"),
+        ") AND NOT ",
         live_job_interest!($job, "0", "json_extract($1,'$.now_ms')", current), ")") };
 }
 
@@ -1492,7 +1495,7 @@ fn wanted_job_keys_sql() -> String {
           AND NOT {live} AND {admissible}",
         joins = super::reader_turns::starts_uncharged_wait(key, group, now),
         soundtracks = super::reader_turns::SOUNDTRACK_GROUP,
-        checking = super::reader_turns::soundtrack_check_reads(key, now),
+        checking = super::reader_turns::start_read_holds(key, now),
         blocked = super::reader_turns::blocked_key(key, group, "json_extract($1,'$.node_id')", now),
         stale = super::reader_turns::want_is_stale(key, group, now),
         live = live_job_interest!("background_jobs.id", "0", "json_extract($1,'$.now_ms')", current),
@@ -4663,6 +4666,13 @@ pub trait BackgroundJobStore: Send + Sync {
     async fn want_reader_for_analysis(
         &self,
         claimant: super::reader_turns::AnalysisClaimant,
+    ) -> Result<bool, StoreError>;
+    /// [`Self::want_reader_for_jobs`] for a claimed copy coordinator whose
+    /// physical phase was refused: a viewer's start asked for its index.
+    async fn want_reader_for_analysis_coordination(
+        &self,
+        claim: super::analysis_coordination::AnalysisCoordinationClaim,
+        now_ms: i64,
     ) -> Result<bool, StoreError>;
     /// Whether a running job has used up its turn at a contended reader.
     async fn reader_turn_is_over(&self, job_id: &str, now_ms: i64) -> Result<bool, StoreError>;
@@ -7846,6 +7856,14 @@ LIMIT 1
         claimant: super::reader_turns::AnalysisClaimant,
     ) -> Result<bool, StoreError> {
         super::reader_turns::want_for_analysis(self, claimant).await
+    }
+
+    async fn want_reader_for_analysis_coordination(
+        &self,
+        claim: super::analysis_coordination::AnalysisCoordinationClaim,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        super::reader_turns::want_for_coordination(self, claim, now_ms).await
     }
 
     async fn reader_turn_is_over(&self, job_id: &str, now_ms: i64) -> Result<bool, StoreError> {

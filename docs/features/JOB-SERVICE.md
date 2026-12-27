@@ -109,7 +109,8 @@ A failed or refused copy step (`copy_quarantine_retry`, `copy_gap_fill_retry`,
 waits the analysis backoff before its next one: the base interval doubled per
 attempt spent, with jitter, up to the cap (5 seconds and 5 minutes by default).
 A source that was only busy (`copy_index_busy`) is not charged and waits the
-base interval.
+base interval. While other background work holds its reader, it asks for the
+reader's next turn ([READER-TURNS-BUILD.md](../server/READER-TURNS-BUILD.md) §2.2).
 
 The `analysis/reopen` response says what stopped it.
 `skipped_unavailable` counts rows whose

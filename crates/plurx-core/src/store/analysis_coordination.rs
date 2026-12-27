@@ -64,7 +64,7 @@ pub struct AnalysisCoordinationClaim {
     pub fence: i64,
 }
 impl AnalysisCoordinationClaim {
-    fn valid(&self) -> bool {
+    pub(super) fn valid(&self) -> bool {
         super::fragment_index_cluster::analysis_request_id_is_valid(&self.request_id)
             && identifier(&self.node_id)
             && self.fence > 0
@@ -136,7 +136,7 @@ fn source_match(role: &str) -> String {
     .collect::<Vec<_>>()
     .join(" AND ")
 }
-fn owned_request() -> &'static str {
+pub(super) fn owned_request() -> &'static str {
     "request.request_id=json_extract($1,'$.claim.request_id') AND request.owner_node_id=json_extract($1,'$.claim.node_id') AND request.fence=json_extract($1,'$.claim.fence') AND request.state='running' AND request.cancel_requested=0 AND request.lease_expires_ms>json_extract($1,'$.now_ms') AND NOT EXISTS(SELECT 1 FROM settings WHERE key='internal.cluster_job_owner_removed.'||request.owner_node_id)"
 }
 const OBSERVATION: &str = "SELECT json_object('request_id',request_id,'source',json_object('file_id',file_id,'source_size',source_size,'source_mtime',source_mtime,'origin_node_id',origin_node_id,'object_version',object_version,'video_identity',video_identity,'contract_version',contract_version,'requested_generation',requested_generation),'phase_sequence',phase_sequence,'active_custody_id',active_custody_id,'physical_node_id',physical_node_id,'physical_fence',physical_fence) AS result_json FROM analysis_coordination_roles";
@@ -294,7 +294,7 @@ pub(super) async fn begin_phase<T: QueueSql>(
     let body = encode(
         &serde_json::json!({"claim":claim,"source":source,"expected_sequence":expected_sequence,"custody_id":lease_id,"now_ms":now_ms,"owner":owner,"owner_key":owner_key}),
     )?;
-    let capacity = super::fragment_index_cluster::analysis_source_capacity_clause(
+    let capacity = super::fragment_index_cluster::coordination_source_capacity_clause(
         "json_extract($1,'$.now_ms')",
         "json_extract($1,'$.claim.node_id')",
     );

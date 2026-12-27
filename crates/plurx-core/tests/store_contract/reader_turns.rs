@@ -1,6 +1,10 @@
 //! Reader turns (`docs/server/READER-TURNS-BUILD.md`), on both backends:
 //! kinds of background work share the readers of a full disk.
 use super::{for_each_backend, seed_file, set_storage_domains};
+use plurx_core::domain::PretranscodeRequirements;
+use plurx_core::store::analysis_coordination::{
+    AnalysisCoordinationClaim, AnalysisCoordinationSource, AnalysisPhysicalPhase,
+};
 use plurx_core::store::background_jobs::*;
 use plurx_core::store::background_jobs_resources::StorageDomainMapping;
 use plurx_core::store::reader_turns::{AnalysisClaimant, SLICE_MS, WANT_MS, WANT_REFRESH_MS};
@@ -63,6 +67,25 @@ async fn queue(store: &dyn Store, kind: JobKind, file_id: i64, not_before_ms: i6
             demand_key: format!("{:x}", sha2::Sha256::digest(id.as_bytes())),
             contract: "{}".into(),
             target_node_id: NODE.into(),
+        },
+        JobKind::TranscodePrepare => JobPayload::TranscodePrepare {
+            file_id,
+            source_generation: format!("source:{file_id}"),
+            source_size: 10_000,
+            source_mtime: 1,
+            recipe_key: format!("{:x}", sha2::Sha256::digest(id.as_bytes())),
+            target_height: 720,
+            policy_generation: "policy:1".into(),
+            requirements: PretranscodeRequirements {
+                version: 1,
+                decoder: "h264".into(),
+                acceptable_encoder_families: vec!["software".into()],
+                output_contract: "hls-v1".into(),
+                tone_map: false,
+                output_grade: "sdr".into(),
+                scratch_bytes: 1_024,
+            },
+            reason: "recent".into(),
         },
         other => panic!("{other:?} is not in this test"),
     };
@@ -513,6 +536,220 @@ async fn analysis_requests_take_turns_and_a_viewer_does_not_wait_on_every_backen
                 .expect("claim")
                 .is_some(),
             "{backend}: a viewer does not wait for background turns"
+        );
+    })
+    .await;
+}
+
+/// The copy index a viewer's play asked `node` for, claimed by its worker.
+async fn played(
+    store: &dyn Store,
+    file_id: i64,
+    node: &str,
+) -> (AnalysisCoordinationClaim, AnalysisCoordinationSource) {
+    let file = store.get_file(file_id).await.expect("file").expect("file");
+    let source = AnalysisCoordinationSource {
+        file_id,
+        source_size: file.size,
+        source_mtime: file.mtime,
+        origin_node_id: node.into(),
+        object_version: "object-version-1".into(),
+        video_identity: "0123456789abcdef".into(),
+        contract_version: 1,
+        requested_generation: uuid::Uuid::new_v4().to_string(),
+    };
+    let request_id = uuid::Uuid::new_v4().to_string();
+    store
+        .enqueue_analysis_request(&NewAnalysisRequest {
+            request_id: request_id.clone(),
+            file_id,
+            source_size: file.size,
+            source_mtime: file.mtime,
+            component: "fragment_index".into(),
+            pipeline_version: source.pipeline_marker(),
+            video_identity: source.video_marker(),
+            requested_generation: source.requested_generation.clone(),
+            priority: "normal".into(),
+            trigger: "background".into(),
+            force_rebuild: false,
+            target_node_id: node.into(),
+            not_before_ms: START,
+            created_at_ms: START,
+        })
+        .await
+        .expect("request");
+    store
+        .establish_analysis_coordination(&request_id, source.clone(), START)
+        .await
+        .expect("establish")
+        .expect("role");
+    let claim = store
+        .claim_analysis_coordination(
+            &request_id,
+            source.clone(),
+            node,
+            0,
+            START,
+            START + 100_000_000,
+        )
+        .await
+        .expect("claim")
+        .expect("coordinator");
+    (claim, source)
+}
+
+async fn begin(
+    store: &dyn Store,
+    (claim, source): &(AnalysisCoordinationClaim, AnalysisCoordinationSource),
+    now_ms: i64,
+) -> Option<AnalysisPhysicalPhase> {
+    store
+        .begin_analysis_source_phase(claim.clone(), source.clone(), 0, now_ms)
+        .await
+        .expect("begin")
+}
+
+async fn ask(
+    store: &dyn Store,
+    (claim, _): &(AnalysisCoordinationClaim, AnalysisCoordinationSource),
+    now_ms: i64,
+) -> bool {
+    store
+        .want_reader_for_analysis_coordination(claim.clone(), now_ms)
+        .await
+        .expect("ask")
+}
+
+/// Production, 2026-12-26: indexes that plays asked for were refused up to
+/// 3,944 times in 31 hours while the disk's one reader went from preparation
+/// to subtitles to Dolby Vision.
+#[tokio::test]
+async fn a_plays_copy_index_gets_the_next_reader_on_every_backend() {
+    for_each_backend(|store, backend| async move {
+        let disk = film(&store, "played-turns").await;
+        let store = store.as_ref();
+        let output = queue(store, JobKind::TranscodePrepare, disk, START).await;
+        let more_output = queue(store, JobKind::TranscodePrepare, disk, START).await;
+        let index = queue(store, JobKind::FragmentIndexBuild, disk, START).await;
+        let levels = queue(store, JobKind::DvLevelsScan, disk, START).await;
+        let more_levels = queue(store, JobKind::DvLevelsScan, disk, START).await;
+        let play = played(store, disk, NODE).await;
+        let other_play = played(store, disk, "node-b").await;
+
+        assert!(!ask(store, &play, START).await, "{backend}: a free reader");
+        let token = claim(store, &output, START).await.expect("reader");
+        assert!(begin(store, &play, START).await.is_none(), "{backend}");
+        assert!(ask(store, &play, START).await, "{backend}");
+        assert!(!ask(store, &other_play, START).await, "{backend}: once");
+        release(store, token, START + 1).await;
+
+        // Preparation never asks and is never charged, so only this keeps
+        // one preparation from following another for ever.
+        assert!(
+            claim(store, &more_output, START + 2).await.is_none(),
+            "{backend}: preparation gives way to the play's index"
+        );
+        // Dolby Vision has waited as long. It goes first at most once.
+        let mut token = claim(store, &levels, START + 2).await.expect("level");
+        let mut now = START + 2;
+        for _ in 0..3 {
+            now += WANT_REFRESH_MS;
+            assert!(ask(store, &play, now).await, "{backend}: {now}");
+            assert!(want(store, &index, now).await, "{backend}: {now}");
+            token = renew(store, token, now).await;
+        }
+        release(store, token, now).await;
+        assert!(
+            claim(store, &more_levels, now + 1).await.is_none(),
+            "{backend}: the group that just read waits"
+        );
+        assert!(
+            claim(store, &more_output, now + 1).await.is_none(),
+            "{backend}: preparation still waits"
+        );
+        let phase = begin(store, &play, now + 1)
+            .await
+            .unwrap_or_else(|| panic!("{backend}: the play's index has the reader"));
+
+        // While it reads, the next play asks for nothing, so once its want
+        // has lapsed neither preparation nor any other work is held back.
+        now += WANT_MS + 1;
+        assert!(
+            !ask(store, &other_play, now).await,
+            "{backend}: one at a time"
+        );
+        assert!(store
+            .finish_analysis_source_phase(phase)
+            .await
+            .expect("end"));
+        assert!(
+            claim(store, &more_output, now + 1).await.is_some(),
+            "{backend}: preparation goes on"
+        );
+    })
+    .await;
+}
+
+/// The lease of a play's index is charged to the analysis group. That must
+/// neither cost a play that waited its turn, nor let one play's index follow
+/// another past the groups that wait.
+#[tokio::test]
+async fn plays_indexes_do_not_follow_one_another_past_waiting_work_on_every_backend() {
+    for_each_backend(|store, backend| async move {
+        let disk = film(&store, "played-in-a-row").await;
+        let store = store.as_ref();
+        let build = queue(store, JobKind::FragmentIndexBuild, disk, START).await;
+        let levels = queue(store, JobKind::DvLevelsScan, disk, START).await;
+        let first = played(store, disk, NODE).await;
+        let second = played(store, disk, "node-b").await;
+
+        // Index builds read for a minute while Dolby Vision waits.
+        let mut token = claim(store, &build, START).await.expect("reader");
+        let mut now = START;
+        for _ in 0..3 {
+            assert!(want(store, &levels, now).await, "{backend}: {now}");
+            now += WANT_REFRESH_MS;
+            token = renew(store, token, now).await;
+        }
+        assert!(want(store, &levels, now).await, "{backend}");
+        release(store, token, now).await;
+        assert!(
+            begin(store, &first, now + 1).await.is_none(),
+            "{backend}: a free reader kept for Dolby Vision"
+        );
+        let token = claim(store, &levels, now + 2).await.expect("its turn");
+        // The play joins level with what Dolby Vision had read before this.
+        assert!(ask(store, &first, now + 3).await, "{backend}");
+        now += WANT_REFRESH_MS + 3;
+        let token = renew(store, token, now).await;
+        let more_levels = queue(store, JobKind::DvLevelsScan, disk, START).await;
+        let more_builds = queue(store, JobKind::FragmentIndexBuild, disk, START).await;
+        assert!(want(store, &more_builds, now).await, "{backend}");
+        assert!(want(store, &more_levels, now).await, "{backend}");
+        release(store, token, now).await;
+        // Dolby Vision waits and has read less than the index builds, so the
+        // analysis group's own turn would refuse this.
+        assert!(
+            claim(store, &more_builds, now + 1).await.is_none(),
+            "{backend}: the builds were charged more"
+        );
+        let phase = begin(store, &first, now + 1).await;
+        assert!(phase.is_some(), "{backend}: the play that waited");
+
+        // The next play did not wait in turn, and analysis was just served.
+        now += WANT_MS + 2;
+        assert!(want(store, &more_levels, now).await, "{backend}");
+        assert!(store
+            .finish_analysis_source_phase(phase.expect("phase"))
+            .await
+            .expect("end"));
+        assert!(
+            begin(store, &second, now + 1).await.is_none(),
+            "{backend}: Dolby Vision is owed the reader"
+        );
+        assert!(
+            claim(store, &more_levels, now + 1).await.is_some(),
+            "{backend}: and gets it"
         );
     })
     .await;

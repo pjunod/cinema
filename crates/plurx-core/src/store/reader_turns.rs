@@ -53,7 +53,8 @@ pub(crate) use reader_turn_group;
 /// The group a job kind records its wants for: [`reader_turn_group!`], and
 /// [`SOUNDTRACK_GROUP`] for the whole-file soundtrack checks a viewer's start
 /// queued. That group is not in the installed triggers, so it is never
-/// charged, and its claims are never refused.
+/// charged, and the checks' claims are never refused. The copy index a
+/// viewer's start asked for joins it ([`want_for_coordination`]).
 macro_rules! reader_want_group {
     ($kind:literal) => {
         concat!(
@@ -67,7 +68,9 @@ macro_rules! reader_want_group {
 }
 pub(crate) use reader_want_group;
 
-/// The uncharged group of the soundtrack checks, as an SQL literal.
+/// The uncharged group of the whole-file reads a viewer's start asked for
+/// (soundtrack checks and copy indexes), as an SQL literal. The name is in
+/// stored rows and older binaries, so it stays.
 pub(crate) const SOUNDTRACK_GROUP: &str = "'soundtracks'";
 
 /// It is another group's turn on `$key`: that group wants it and was charged
@@ -100,6 +103,38 @@ pub(crate) fn other_groups_turn(key: &str, group: &str, now: &str) -> String {
         key = key,
         group = group,
         now = now
+    )
+}
+
+/// Output preparation has no turns of its own and learns of work only when a
+/// reader is free, so one preparation after another could keep a disk from a
+/// read a viewer's start asked for. It leaves `$key` alone while such a read
+/// wants it. `$kind` and `$now` are SQL expressions.
+macro_rules! output_waits_for_start {
+    ($kind:literal, $key:literal, $now:literal) => {
+        concat!(
+            "(",
+            $kind,
+            " IN ('transcode_prepare','encoded_output_prepare','copy_output_prepare','artifact_hydrate','artifact_verify') AND ",
+            $key,
+            " LIKE 'source_io:%' AND EXISTS(SELECT 1 FROM reader_turn_wants start_read WHERE start_read.resource_key=",
+            $key,
+            " AND start_read.grp='soundtracks' AND start_read.wanted_at_ms>",
+            $now,
+            "-60000))"
+        )
+    };
+}
+pub(crate) use output_waits_for_start;
+
+/// It is the turn of a read a viewer's start asked for on `key`: one wants
+/// the reader, and no other waiting group was served less.
+pub(crate) fn start_reads_turn(key: &str, now: &str) -> String {
+    format!(
+        "(EXISTS(SELECT 1 FROM reader_turn_wants start_read WHERE start_read.resource_key={key}
+            AND start_read.grp={SOUNDTRACK_GROUP} AND start_read.wanted_at_ms>{now}-{WANT_MS})
+          AND NOT {})",
+        other_groups_turn(key, SOUNDTRACK_GROUP, now)
     )
 }
 
@@ -271,14 +306,17 @@ pub(crate) fn wanted_keys_cte(group: &str, node: &str, now: &str) -> String {
     )
 }
 
-/// A soundtrack check reads from `key` now. Another does not ask for the
-/// reader meanwhile, so nothing is kept for it when the first one ends. It
-/// may still take a free reader first, as output preparation always could.
-pub(crate) fn soundtrack_check_reads(key: &str, now: &str) -> String {
+/// A read a viewer's start asked for (a soundtrack check or a copy index)
+/// holds `key` now. Another does not ask for the reader meanwhile, so nothing
+/// is kept for it when the first one ends. It may still take a free reader
+/// first, as output preparation always could.
+pub(crate) fn start_read_holds(key: &str, now: &str) -> String {
     format!(
         "EXISTS(SELECT 1 FROM source_leases held,json_each(held.resource_keys_json) held_key
-          WHERE held_key.value={key} AND held.owner_kind='job' AND held.expires_at_ms>{now}
-            AND {}={SOUNDTRACK_GROUP})",
+          WHERE held_key.value={key} AND held.expires_at_ms>{now}
+            AND ((held.owner_kind='job' AND {}={SOUNDTRACK_GROUP})
+              OR (held.owner_kind='analysis' AND EXISTS(SELECT 1 FROM analysis_requests reading
+                WHERE reading.request_id=held.work_id AND reading.pipeline_version LIKE 'coordination-contract:%'))))",
         reader_want_group!("json_extract(held.owner_json,'$.job_kind')"),
     )
 }
@@ -448,6 +486,44 @@ pub(super) async fn want_for_analysis<T: QueueSql + ?Sized>(
         wanted_analysis_keys_sql(&claimant),
         &request,
         claimant.now_ms,
+    )
+    .await
+}
+
+/// Record that a claimed copy coordinator could read its source but for taken
+/// readers. A viewer's start asked for that index, so it waits in the group of
+/// the soundtrack checks and under their rules. Nothing is recorded while
+/// playback holds one of its keys: a reader would not help then.
+pub(super) async fn want_for_coordination<T: QueueSql + ?Sized>(
+    store: &T,
+    claim: super::analysis_coordination::AnalysisCoordinationClaim,
+    now_ms: i64,
+) -> Result<bool, StoreError> {
+    if !claim.valid() || now_ms < 0 {
+        return Err(StoreError::Task("invalid reader want".into()));
+    }
+    let now = "json_extract($1,'$.now_ms')";
+    let node = "json_extract($1,'$.claim.node_id')";
+    let key = "required.resource_key";
+    let sql = format!(
+        "SELECT DISTINCT json_object('key',{key},'grp',{SOUNDTRACK_GROUP},'joins',{joins}) AS result_json
+        FROM analysis_requests request JOIN analysis_required_resources required ON required.request_id=request.request_id
+        WHERE {owned} AND request.pipeline_version LIKE 'coordination-contract:%'
+          AND {blocked} AND {stale} AND NOT {reading}
+          AND NOT EXISTS (SELECT 1 FROM analysis_required_resources needed
+            WHERE needed.request_id=request.request_id AND {foreground})",
+        joins = starts_uncharged_wait(key, SOUNDTRACK_GROUP, now),
+        owned = super::analysis_coordination::owned_request(),
+        blocked = blocked_key(key, SOUNDTRACK_GROUP, node, now),
+        stale = want_is_stale(key, SOUNDTRACK_GROUP, now),
+        reading = start_read_holds(key, now),
+        foreground = super::source_leases::foreground_window("needed.resource_key", now),
+    );
+    record(
+        store,
+        sql,
+        &serde_json::json!({"claim": claim, "now_ms": now_ms}),
+        now_ms,
     )
     .await
 }

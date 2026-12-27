@@ -41,7 +41,8 @@ translation).
 The other groups are neither charged nor refused. Library scans have a turn
 mechanism of their own (`dispatch_turn_*`). Output preparation learns of work
 only when a reader is already free, so it could not ask for its turn, and it
-keeps today's first-come rule, except for its soundtrack checks (§2.1). A probe of a new file takes seconds and may
+keeps today's first-come rule, except for its soundtrack checks (§2.1) and
+while a read of §2.1 or §2.2 waits. A probe of a new file takes seconds and may
 already interrupt Dolby Vision work, so it is outside too.
 
 1. **Want.** A worker that is ready to run, and whose due work is refused only
@@ -96,12 +97,38 @@ are therefore on the asking side:
 A check is not sliced, so it holds the reader for one read of the file, within
 the job's own wall limit.
 
+### 2.2 The copy index a play asked for
+
+A play whose title has no copy index asks for one under a coordination request
+(`local-play…`). Its worker claims the request without a reader and then asks
+for the reader, once for the read that fills the index and once for the
+whole-file check. Until 2026-12-26 it recorded no want, so every reader that
+freed went to work that had asked. Measured that day with nobody watching: 12
+such requests on two domains of one reader, refused up to 3,944 times in 31
+hours, while the reader passed from output preparation to subtitles.
+
+It now asks in the group of §2.1, under the same rules (level, one at a time
+across both kinds of read and all nodes), whenever the reader is refused and
+playback does not hold the disk. Two rules are its own:
+
+- **Its turn.** The lease is charged to `analysis`, as the installed triggers
+  do for every request. While the group of §2.1 wants the reader and is the
+  least-served, that charge does not refuse it. An index that did not wait,
+  such as the next play's right after this one, takes the `analysis` turn, so
+  a row of plays cannot pass over the other groups.
+- **Output preparation waits.** Preparation is never charged, so one job after
+  another could keep the disk. While a read of this group wants the reader, a
+  preparation without a viewer does not start on that disk. Preparation needs
+  no turn back: a want is written only while something else reads, and none is
+  written while a read of this group runs.
+
 ## 3. Bounds
 
 | Bound | Value |
 |---|---|
 | Turn unit | milliseconds of reader time per key |
 | Turn bound | a wanting group gets the next free reader for which it is the least-served; the wait is the longest running hold (a 20-minute slice plus one scene, or one unsliced job) per group ahead of it, plus one poll of at most 30 s |
+| A play's index (§2.2) | for each of its two reads: the hold running when it first asks, then at most one hold for each group level with it, plus one retry of about 7 s. No row of preparations or of one group fits in between |
 | Idle bound | a free reader is withheld from a ready worker for at most 60 s, when the group it was kept for has stopped asking or cannot use it. That includes a job that needs a second key which stays full, possible only where a root allows fewer readers than its domain |
 | Banked service | no group's charge stays more than 30 minutes above that of the least-served other group that waits. It is enforced for every group at each charge, so a long hold, or a group that starts waiting late, is not repaid with hours of exclusion |
 | Failed start | a start that fails is charged 10 s and any renewals it reached; it renews its want only if a capacity refusal is again its only obstacle |
@@ -138,6 +165,8 @@ the HDR10+ extension.
   second key; no want from paused or not-due work.
 - A soundtrack check gets a turn, one at a time, and the other groups keep
   theirs; its worker asks on a full disk, also while its node's slot is taken.
+- A play's index gets the next reader after a preparation and one Dolby Vision
+  job, and a second play's index does not pass over waiting work.
 - The verdict and the claim agree on `turn`.
 - A refit past its slice yields only with a new scene kept and another
   group's turn due.
