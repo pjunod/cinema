@@ -1536,13 +1536,15 @@ fn head_window(audio_start_ms: i64, duration_ms: i64, playhead_ms: i64) -> Optio
     (end - begin >= 5_000).then_some((begin, end))
 }
 
-/// Whether a failed provisional head condemns the GPU engine that ran it.
-/// Unusable output does not: detection still judges that on its own evidence.
+/// Whether a failed provisional head condemns the GPU engine that ran it: only
+/// a crash does. The head's limit is a quarter of a range's, so a healthy but
+/// slow GPU can miss it, and a recorded timeout would keep that GPU out of use
+/// until the server restarts. Detection still judges a timeout, or unusable
+/// output, on its own evidence.
 #[cfg(unix)]
 fn head_failure_is_the_accelerators(device: RecognizerDevice, error: &StoreError) -> bool {
     device != RecognizerDevice::Cpu
-        && matches!(error, StoreError::Task(reason)
-            if matches!(reason.as_str(), "inference_failed" | "inference_timeout"))
+        && matches!(error, StoreError::Task(reason) if reason == "inference_failed")
 }
 
 /// Detect the language of the speech at the playhead and caption it in the
@@ -1797,8 +1799,8 @@ pub(crate) async fn detect_spoken_language(
         match head {
             Ok(Some((language, head))) => return Ok(SpokenLanguage { language, head }),
             Ok(None) => {}
-            // A GPU engine that hung or crashed here would do so again in
-            // detection. Mark it now, so the retry starts on the CPU.
+            // A GPU engine that crashed here would do so again in detection.
+            // Mark it now, so the retry starts on the CPU.
             Err(error) if head_failure_is_the_accelerators(engine.device, &error) => {
                 return Err(execution.translation.attempt_error(
                     engine,
@@ -2544,20 +2546,17 @@ mod tests {
     use std::io::Write;
 
     #[test]
-    fn a_gpu_that_hangs_on_the_provisional_head_is_not_tried_again() {
-        for reason in ["inference_failed", "inference_timeout"] {
-            let failed = |device| head_failure_is_the_accelerators(device, &failure(reason));
-            assert!(failed(RecognizerDevice::Vulkan));
-            assert!(failed(RecognizerDevice::Metal));
-            // The CPU engine has nothing to fall back to.
-            assert!(!failed(RecognizerDevice::Cpu));
+    fn only_a_crash_on_the_provisional_head_takes_a_gpu_out_of_use() {
+        let condemned = |device, reason| head_failure_is_the_accelerators(device, &failure(reason));
+        for device in [RecognizerDevice::Vulkan, RecognizerDevice::Metal] {
+            assert!(condemned(device, "inference_failed"));
+            // A slow GPU misses the head's short limit and is still healthy.
+            for reason in ["inference_timeout", "output_invalid", "output_too_large"] {
+                assert!(!condemned(device, reason), "{reason}");
+            }
         }
-        for reason in ["output_invalid", "output_too_large", "source_changed"] {
-            assert!(!head_failure_is_the_accelerators(
-                RecognizerDevice::Vulkan,
-                &failure(reason)
-            ));
-        }
+        // The CPU engine has nothing to fall back to.
+        assert!(!condemned(RecognizerDevice::Cpu, "inference_failed"));
     }
 
     #[cfg(unix)]
