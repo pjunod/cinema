@@ -5,6 +5,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import tv.plurx.app.data.AudioStream
 import tv.plurx.app.data.AudioTrack
 import tv.plurx.app.data.DynamicRange
 import tv.plurx.app.data.HdrType
@@ -204,8 +205,9 @@ class MediaFactsTest {
             index = 0,
             codec = "eac3",
             channels = 8,
-            title = "Dolby Atmos",
+            title = "English",
             default = true,
+            object_audio = "eac3_joc",
         )
 
         val facts = playerMediaFacts(file, audio)
@@ -215,6 +217,25 @@ class MediaFactsTest {
             listOf(MediaFactKind.Resolution, MediaFactKind.DynamicRange, MediaFactKind.Audio),
             facts.map { it.kind },
         )
+    }
+
+    @Test
+    fun objectAudioIsTheServersProbeFactAndNeverTheTitle() {
+        assertEquals("ATMOS" to "Dolby Atmos", audioMark("truehd", "truehd_atmos"))
+        assertEquals("ATMOS" to "Dolby Atmos", audioMark("eac3", "eac3_joc"))
+        assertEquals("DTS:X" to "DTS:X", audioMark("dts", "dts_x"))
+        assertEquals("TRUEHD" to "Dolby TrueHD", audioMark("truehd", "none"))
+        val titled = MediaFileDto(
+            id = 1, filename = "f.mkv",
+            audio_streams = listOf(
+                AudioStream(index = 0, codec = "dts", channels = 8, title = "Dolby Atmos", object_audio = "none"),
+                AudioStream(index = 1, codec = "truehd", channels = 8, title = null, object_audio = "truehd_atmos"),
+            ),
+        )
+        assertEquals(listOf("Atmos", "7.1"), qualityFacts(titled).map { it.label })
+        // A server that does not say leaves the codec's own name.
+        val unknown = titled.copy(audio_streams = listOf(AudioStream(index = 0, codec = "truehd", channels = 8, title = "Atmos")))
+        assertEquals(listOf("TrueHD", "7.1"), qualityFacts(unknown).map { it.label })
     }
 
     @Test

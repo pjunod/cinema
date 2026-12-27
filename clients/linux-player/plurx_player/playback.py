@@ -535,6 +535,8 @@ class Playback:
                     action = delivery.get("action") if isinstance(delivery, dict) else None
                     if (isinstance(action, dict) and action.get("kind") == "copy" and action.get("codec") == muxed_codec
                             and created.get("playlist_url")):
+                        # The track `delivered_audio` was answered for (badges.audio_facts).
+                        created["opened_audio"] = self.audio
                         return created
                     # Older servers can accept the transport but encode the
                     # soundtrack. Reuse their ordinary split selection.
@@ -554,6 +556,8 @@ class Playback:
         if status not in (200, 201) or not isinstance(created, dict) \
                 or not created.get("session_id") or not created.get("playlist_url"):
             raise PlaybackError(f"plurx could not start the stream: {error_text(created, f'HTTP {status}')}")
+        # The track `delivered_audio` was answered for (badges.audio_facts).
+        created["opened_audio"] = self.audio
         return created
 
     def delete_session(self, session):
@@ -579,7 +583,7 @@ class Playback:
         the overlay's request fence: a renderer line arriving mid-request must
         not. Unchanged facts are not re-sent.
         """
-        value = video_facts(self.decision, self.session, self.mapper, self.physical_target_nits)
+        value = video_facts(self.decision, self.session, self.mapper, self.physical_target_nits, self.audio)
         if value == self._video_published:
             return
         try:
@@ -883,6 +887,7 @@ class Playback:
         self.audio = source
         self.observed_split_audio = source
         self.mpv.set("user-data/cinema-audio-rendition", f"a{source}")
+        self.publish_video()
 
     def position_ms(self):
         """mpv time plus the session origin; the last known value when mpv has none."""

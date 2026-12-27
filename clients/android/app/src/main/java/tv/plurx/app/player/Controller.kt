@@ -3203,6 +3203,12 @@ class Controller internal constructor(
     var confirmedSplitAudio by mutableStateOf<Long?>(null)
         private set
 
+    /** [confirmedSplitAudio] where the master offers a choice. A single
+     *  soundtrack is what the server sends for the selected track, and can be
+     *  another track of the same program, so it is no switch. */
+    var switchedSplitAudio by mutableStateOf<Long?>(null)
+        private set
+
     private fun splitAudioOptions(
         tracks: Tracks = player.currentTracks,
         owner: ExoPlayer = player,
@@ -3217,8 +3223,10 @@ class Controller internal constructor(
     }
 
     private fun confirmSplitAudio(tracks: Tracks) {
-        val observed = splitAudioOptions(tracks)?.singleOrNull { it.selected }
+        val options = splitAudioOptions(tracks)
+        val observed = options?.singleOrNull { it.selected }
         confirmedSplitAudio = observed?.sourceIndex
+        switchedSplitAudio = switchedSplitAudio(options)
         val pending = pendingSplitAudio ?: return
         if (player !== pending.player || sessionId != pending.session || mediaMutationEpoch != pending.epoch ||
             pending.authorization != Session.playbackAuthorization().generation ||

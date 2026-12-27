@@ -3,8 +3,8 @@
 //! watch state can be attached per user.
 
 use plurx_core::domain::{
-    AudioStream, InProgressItem, Item, ItemKind, LeafOffload, Library, MediaFile, ReadingState,
-    RecentItem, SubtitleStream, User, WatchRollup, WatchState,
+    AudioStream, InProgressItem, Item, ItemKind, LeafOffload, Library, MediaFile, ObjectAudio,
+    ReadingState, RecentItem, SubtitleStream, User, WatchRollup, WatchState,
 };
 use plurx_core::mediafacts::MediaFacts;
 use plurx_core::tracks::{
@@ -355,6 +355,26 @@ pub fn in_progress_dto(item: InProgressItem) -> ItemDto {
         .with_watch(Some(item.state))
 }
 
+/// A source soundtrack plus the object audio its probed profile states, so
+/// every client marks Atmos and DTS:X from one classification.
+#[derive(Serialize)]
+pub struct FileAudioDto {
+    #[serde(flatten)]
+    stream: AudioStream,
+    /// Absent when the probe did not say: unknown, not "no objects".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    object_audio: Option<ObjectAudio>,
+}
+
+impl From<AudioStream> for FileAudioDto {
+    fn from(stream: AudioStream) -> Self {
+        Self {
+            object_audio: stream.object_audio(),
+            stream,
+        }
+    }
+}
+
 #[derive(Serialize)]
 pub struct FileSubtitleDto {
     #[serde(flatten)]
@@ -430,7 +450,7 @@ pub struct FileDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dv_levels: Option<DvLevelsDto>,
     pub bitrate: Option<i64>,
-    pub audio_streams: Vec<AudioStream>,
+    pub audio_streams: Vec<FileAudioDto>,
     pub subtitle_streams: Vec<FileSubtitleDto>,
     /// The server's cold-start track outcome for this file. This is computed
     /// from stored stream facts and the same pure policy playback uses; clients
@@ -687,7 +707,11 @@ impl FileDto {
             dv_facts: plurx_core::playback::hdr_devices::dv_facts_line(&f.dolby_vision, None),
             dv_levels: None,
             bitrate: f.bitrate,
-            audio_streams: f.audio_streams,
+            audio_streams: f
+                .audio_streams
+                .into_iter()
+                .map(FileAudioDto::from)
+                .collect(),
             subtitle_streams,
             playback_defaults,
             vod_index_status: None,
