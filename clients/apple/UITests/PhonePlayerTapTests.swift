@@ -52,9 +52,15 @@ final class PhonePlayerTapTests: XCTestCase {
         app.launch()
         defer { app.terminate() }
         signIn(app, origin: origin)
-        // The system's offer to save the fixture password can arrive late.
+        // The system's offer to save the fixture password can arrive late, and
+        // it misses a tap that lands while it is still sliding in.
         let notNow = app.buttons["Not Now"]
-        if notNow.waitForExistence(timeout: 8) { notNow.tap() }
+        if notNow.waitForExistence(timeout: 8) {
+            for _ in 0..<4 where notNow.exists {
+                notNow.tap()
+                _ = notNow.waitForNonExistence(timeout: 3)
+            }
+        }
         XCTAssertTrue(app.staticTexts["cinema"].waitForExistence(timeout: 20), app.debugDescription)
         let live = app.viewerTab("Live TV")
         XCTAssertTrue(live.waitForExistence(timeout: 20), app.debugDescription)
@@ -302,9 +308,15 @@ final class PhonePlayerTapTests: XCTestCase {
         let app = launchEncore()
         defer { app.terminate() }
         signIn(app, origin: origin)
-        // The system's offer to save the fixture password can arrive late.
+        // The system's offer to save the fixture password can arrive late, and
+        // it misses a tap that lands while it is still sliding in.
         let notNow = app.buttons["Not Now"]
-        if notNow.waitForExistence(timeout: 8) { notNow.tap() }
+        if notNow.waitForExistence(timeout: 8) {
+            for _ in 0..<4 where notNow.exists {
+                notNow.tap()
+                _ = notNow.waitForNonExistence(timeout: 3)
+            }
+        }
         XCTAssertTrue(app.buttons["theater-play"].waitForExistence(timeout: 20), app.debugDescription)
         // Until that sheet has left, it takes the taps meant for the page.
         expect("The password sheet leaves", app) { !notNow.exists && app.buttons["theater-play"].isHittable }
