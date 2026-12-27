@@ -1510,6 +1510,13 @@ async fn a_demand_refused_a_reader_asks_for_the_next_turn() {
         },
     )
     .expect("a local user's own playback");
+    // One background reader, so the holder below fills the disk.
+    fixture
+        .context
+        .store
+        .put_setting("jobs.source_readers_per_root", "1")
+        .await
+        .expect("setting");
     let disk = format!("source_io:root/1/{}", hex::encode_upper("/films"));
     let holds = |kind: &str| {
         let sql = fixture.sql();
