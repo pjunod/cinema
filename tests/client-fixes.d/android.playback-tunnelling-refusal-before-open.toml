@@ -1,0 +1,9 @@
+# A refusal learned in this playback reached the player after it had begun
+# opening the tunnelled output again; only remembered ones were in the selection.
+[[fixes]]
+id = "android.playback-tunnelling-refusal-before-open"
+commits = ["033455ac600cfd614366bb582d78ccc11e3977d0"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/TunnelingRecovery.kt"
+source_anchor = "return here.refuses(kind) || kind in refused"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/RefusedTunnelingSelectionTest.kt"
+test_anchor = "fun theBuiltPlayerReadsWhatItsOwnPlaybackRefused()"

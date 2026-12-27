@@ -431,6 +431,12 @@ class PlaybackControlSession(
         onEffectiveSelection: (EffectiveSelection) -> Unit = {},
         /** The reporter stopped for good. A fact to record, never a surface. */
         onGaveUp: (String) -> Unit = {},
+        /**
+         * `demand: end` is about to be sent, on which the server releases the
+         * session. Called before the send and not on its answer: a lost answer
+         * can still be a released session.
+         */
+        onEndDemanded: () -> Unit = {},
     ) {
         end()
         this.observe = observe
@@ -461,7 +467,10 @@ class PlaybackControlSession(
             clientInstanceId = clientInstanceId,
             owner = owner,
             capture = { latest.get()?.takeIf { it.owner == owner } },
-            send = { path, request -> transport.send(path, request, linkReceipt()) },
+            send = { path, request ->
+                if (request.demand == PlaybackDemand.END) onEndDemanded()
+                transport.send(path, request, linkReceipt())
+            },
             pace = { kotlinx.coroutines.delay(it) },
             now = { System.currentTimeMillis() },
             // The return path. Until now this defaulted to a no-op, so the

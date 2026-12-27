@@ -4307,6 +4307,12 @@ pub trait BackgroundJobStore: Send + Sync {
         &self,
         file_id: i64,
     ) -> Result<Option<super::dv_refit_jobs::RefitCurveTable>, StoreError>;
+    /// The title row of the file's current F+ table, without its scenes: a
+    /// non-authoritative read, from this node's replica where it has one.
+    async fn dv_refit_title(
+        &self,
+        file_id: i64,
+    ) -> Result<Option<super::dv_refit_jobs::RefitTitle>, StoreError>;
     /// One of the file's F+ curve tables by digest: the current one, or one
     /// superseded within the last seven days.
     async fn dv_refit_curves_by_digest(
@@ -6042,6 +6048,12 @@ LIMIT 1
         file_id: i64,
     ) -> Result<Option<super::dv_refit_jobs::RefitCurveTable>, StoreError> {
         super::dv_refit_jobs::curves(self, file_id).await
+    }
+    async fn dv_refit_title(
+        &self,
+        file_id: i64,
+    ) -> Result<Option<super::dv_refit_jobs::RefitTitle>, StoreError> {
+        super::dv_refit_jobs::title(self, file_id).await
     }
     async fn dv_refit_curves_by_digest(
         &self,

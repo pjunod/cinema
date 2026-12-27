@@ -128,6 +128,8 @@ pub(crate) struct ObservedCopySegment {
 }
 pub(crate) enum CopyMuxEvent {
     Init {
+        /// The canonical output's init before promotion, for the seal.
+        raw_canonical: Arc<Init>,
         canonical: Arc<Init>,
         av: Arc<Init>,
     },
@@ -753,8 +755,13 @@ impl ObservedCopyMux {
             )
             .map_err(|error| format!("copy_kernel_init:{error:?}"))?,
         );
+        let raw_canonical = Arc::new(normalizers.raw_canonical_init().clone());
         self.normalizers = Some(normalizers);
-        events.push(CopyMuxEvent::Init { canonical, av });
+        events.push(CopyMuxEvent::Init {
+            raw_canonical,
+            canonical,
+            av,
+        });
         Ok(())
     }
     fn pair(&mut self, events: &mut Vec<CopyMuxEvent>) -> Result<(), String> {

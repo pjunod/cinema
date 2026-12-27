@@ -840,6 +840,7 @@ assert.equal(context.ACT_TIMER, null);
         (stubs / "python3").write_text(
             "#!/bin/sh\n"
             'case "$*" in\n'
+            '  *"shared-image turn"*|*"shared-image settle"*) ;;\n'
             '  *"shared-image pull"*) printf "%s" "${STUB_SHARED_IMAGE:-}" ;;\n'
             f'  *"shared-image push"*) printf "%s" "$PLURX_IMAGE" > "{directory / "shared-image-push-ran"}" ;;\n'
             f'  *docker-hardware*) printf "%s" "$3" > "{directory / 'hardware-output-path'}"; '
@@ -1020,6 +1021,11 @@ assert.equal(context.ACT_TIMER, null);
             rollout.rindex("replace-server --no-build"),
             rollout.index("shared-image push"),
         )
+        # Hosts started together go one at a time: the turn covers the lookup,
+        # the build and the push, and a cluster member's return to health.
+        self.assertLess(rollout.index("shared-image turn --pid"), pull)
+        self.assertGreater(
+            rollout.index("shared-image settle"), rollout.index("shared-image push"))
 
         code, _, derive_marker, proof_marker, up_marker, image_marker = (
             self._run_rollout_recipe(
@@ -2598,7 +2604,7 @@ assert.equal(context.ACT_TIMER, null);
         coverage_input = (
             "      measure_coverage:\n"
             "        type: boolean\n"
-            "        description: Measure Rust coverage during a fresh full promotion qualification\n"
+            "        description: Measure Rust coverage during a fresh full qualification of main\n"
             "        required: false\n"
             "        default: false\n"
         )

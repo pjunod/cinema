@@ -197,3 +197,15 @@ things would change that, and neither is in this script:
   58 GiB cache disk is nothing once about 7 GiB is in use: runs 20133, 19876,
   19669 and 19490 each said `Cargo compiler cache: none`. The lanes do not
   use it, by policy.
+
+  A trial of it from 2026-12-24 to 26 found it not worth a larger disk. With
+  every cacheable output present, a `plurxd-http` check built in 4 min 20 s
+  instead of 12 min 29 s, and a `plurx-core` one in 3 min 12 s instead of
+  4 min 6 s (run 21278); test programs are binaries, which sccache does not
+  store. But the hits are rare. Replaying the 98 unit checks of
+  2026-12-22 to 26 by their sources, one cache shared by every machine would
+  have had `plurx-core` for 31 of the 92 that build it and saved about 91 s a
+  check; with checks spread at random over three disks, 14 of 92 and about
+  37 s. These are generous estimates: nothing is evicted, and changes to
+  tests, docs and `Cargo.lock` count as no change. They leave out crates from
+  outside the workspace, about 45 s more when the lane target is empty.
