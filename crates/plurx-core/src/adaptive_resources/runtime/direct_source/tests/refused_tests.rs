@@ -226,18 +226,21 @@ async fn a_refused_source_leaves_the_other_sources_of_its_domain_open() {
     assert_nothing_held(&runtime);
 }
 
-/// The journal stored the prepare, but the open came too late or for an older
-/// capacity epoch. The source may not open, yet it must still be able to end.
-async fn a_stored_but_inadmissible_source_retires(open_by: Instant, epoch_moves: bool, id: i64) {
+/// The journal stored the prepare, but the open came too late, for an older
+/// capacity epoch or during a drain. The source may not open, yet it must
+/// still be able to end.
+async fn a_stored_but_inadmissible_source_retires(
+    open_by: Instant,
+    id: i64,
+    before_open: impl FnOnce(&NodeResourceRuntime),
+) {
     let root = crate::test_tempdir().unwrap();
     let path = root.path().join("source");
     std::fs::write(&path, b"original source").unwrap();
     let runtime = actual_runtime(root.path());
     let late = play(&runtime, &path, id);
     let charged = runtime.accounting().unwrap().used;
-    if epoch_moves {
-        runtime.update_capacity(2, Metric::Known(charged)).unwrap();
-    }
+    before_open(&runtime);
     assert!(late.owner.open(open_by).await.is_err());
     assert_eq!(
         runtime.accounting().unwrap().used,
@@ -251,18 +254,31 @@ async fn a_stored_but_inadmissible_source_retires(open_by: Instant, epoch_moves:
 
 #[tokio::test]
 async fn a_source_whose_open_deadline_passed_while_its_prepare_committed_retires() {
-    a_stored_but_inadmissible_source_retires(Instant::now(), false, 50).await;
+    a_stored_but_inadmissible_source_retires(Instant::now(), 50, |_| {}).await;
 }
 
 #[tokio::test]
 async fn a_source_prepared_under_an_older_capacity_epoch_retires() {
-    a_stored_but_inadmissible_source_retires(deadline(), true, 51).await;
+    a_stored_but_inadmissible_source_retires(deadline(), 51, move_capacity_epoch).await;
+}
+
+#[tokio::test]
+async fn a_source_that_did_not_open_before_a_drain_retires() {
+    a_stored_but_inadmissible_source_retires(deadline(), 54, |runtime| {
+        runtime.begin_drain().unwrap();
+    })
+    .await;
+}
+
+fn move_capacity_epoch(runtime: &NodeResourceRuntime) {
+    let used = runtime.accounting().unwrap().used;
+    runtime.update_capacity(2, Metric::Known(used)).unwrap();
 }
 
 /// The first source's prepare carries the read domain the others read through,
-/// so its late open must not cancel that domain or return its charge.
+/// so its refused open must not cancel that domain or return its charge.
 #[tokio::test]
-async fn a_late_first_source_leaves_the_shared_read_domain_to_the_others() {
+async fn an_inadmissible_first_source_leaves_the_shared_read_domain_to_the_others() {
     let root = crate::test_tempdir().unwrap();
     let path = root.path().join("source");
     std::fs::write(&path, b"original source").unwrap();
@@ -273,7 +289,12 @@ async fn a_late_first_source_leaves_the_shared_read_domain_to_the_others() {
     let domain_cpu = runtime.accounting().unwrap().used.cpu_ns_per_second;
     assert!(domain_cpu > 0);
 
-    assert!(late.owner.open(Instant::now()).await.is_err());
+    move_capacity_epoch(&runtime);
+    assert!(late.owner.open(deadline()).await.is_err());
+    assert_eq!(
+        runtime.accounting().unwrap().used.cpu_ns_per_second,
+        domain_cpu
+    );
     let mut ticket = late.retire().await;
     ticket.finish_retirement(deadline()).await.unwrap();
     assert_eq!(
