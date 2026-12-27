@@ -27,8 +27,10 @@ upload, using the same release-input paths as
 between two runs go out as one build.
 Apple source, resources or project metadata select iOS and tvOS TestFlight;
 Android release source or build metadata select Google Play **internal testing**.
-Docs, native test changes and server changes alone upload nothing. Build numbers are derived (`scripts/build-number`), so a tree with that
-script selects platforms by changed paths alone; an older tree skips a
+The reader files and the test clip that the apps bundle from `crates/` select
+the platforms that ship them. Docs, native test changes and other server
+changes upload nothing. Build numbers are derived (`scripts/build-number`), so
+a tree with that script selects platforms by changed paths alone; an older tree skips a
 platform whose client paths changed after its last counter commit. The
 controller guard applies the same rules.
 
@@ -163,8 +165,10 @@ when the run selects; the playbook's pre-upload check of main reads
 merges (the next run publishes them) or a mid-build force-push, which branch
 protection on `main` forbids. Successful upload receipts let retries skip
 version/build/platform/track combinations already submitted. The receipt is
-not a live store query: after a crash between store acceptance and receipt
-writing, inspect the store before retrying.
+not a live store query. If a run dies between store acceptance and receipt
+writing, the next scheduled run uploads that platform once more under a newer
+number, or fails on the duplicate if `main` has not moved. A failure that
+persists, such as expired signing, is tried again every six hours until fixed.
 
 Use Forgejo's **Run workflow** action on **mobile beta channels**, from
 `main`, to publish without waiting for the next scheduled run. Leave `base_sha`

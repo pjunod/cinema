@@ -8,11 +8,13 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
 
+from validation.mobile_versions import APPLE_RELEASE_FILES, BUNDLED_RELEASE_FILES
 from validation.mobile_channels import (
     changed_platforms,
     main,
@@ -21,6 +23,8 @@ from validation.mobile_channels import (
     releasable_platforms,
     release,
 )
+
+ROOT = Path(__file__).resolve().parents[2]
 
 
 class MobileChannelsCase(unittest.TestCase):
@@ -85,7 +89,7 @@ class MobileChannelsCase(unittest.TestCase):
             platforms = releasable_platforms(self.source, head, changed_platforms(self.source, base, head))
         return platforms, err.getvalue()
 
-    def test_scope_uses_complete_push_range_and_ignores_tests_and_docs(self) -> None:
+    def test_selection_uses_the_complete_range_and_ignores_tests_and_docs(self) -> None:
         self.commit("clients/apple/Sources/Shared/Player.swift")
         self.commit("clients/android/app/src/main/AndroidManifest.xml")
         head = self.commit("docs/PUBLISHING.md")
@@ -102,10 +106,28 @@ class MobileChannelsCase(unittest.TestCase):
         self.assertEqual(platforms_for_paths(("clients/apple/project.yml",)), ["ios", "tvos"])
         self.assertEqual(platforms_for_paths(("clients/android/app/build.gradle.kts",)), ["android"])
 
-    def test_first_push_selects_only_existing_mobile_sources_and_invalid_revision_fails(self) -> None:
-        self.assertEqual(changed_platforms(self.source, "0" * 40, self.base, initial_push=True), [])
+    def test_files_bundled_from_outside_the_clients_select_the_platforms_that_ship_them(self) -> None:
+        project = (ROOT / "clients/apple/project.yml").read_text().split("\nschemes:\n")[0]
+        blocks = dict(re.findall(r"(?ms)^  (plurx-\w+):\n(.*?)(?=^  \S|\Z)", project))
+        shipped: dict[str, set[str]] = {}
+        for target, platform in (("plurx-iOS", "ios"), ("plurx-tvOS", "tvos"), ("plurx-tvOSTopShelf", "tvos")):
+            for path in re.findall(r"- path: \.\./\.\./(\S+)", blocks[target]):
+                shipped.setdefault(path, set()).add(platform)
+            entitlements = re.search(r"CODE_SIGN_ENTITLEMENTS: (\S+)", blocks[target])
+            self.assertIn(f"clients/apple/{entitlements[1]}", APPLE_RELEASE_FILES)
+        gradle = (ROOT / "clients/android/app/build.gradle.kts").read_text()
+        for folder, names in re.findall(
+            r'sourceDirectory\.set\(layout\.projectDirectory\.dir\("\.\./\.\./\.\./([^"]+)"\)\)\s+'
+            r"assetNames\.set\(listOf\(([^)]*)\)\)", gradle):
+            for name in re.findall(r'"([^"]+)"', names):
+                shipped.setdefault(f"{folder}/{name}", set()).add("android")
+        self.assertEqual(shipped, {path: set(platforms) for path, platforms in BUNDLED_RELEASE_FILES.items()})
+        self.assertEqual(platforms_for_paths(("crates/plurxd/src/web/reader.js",)), ["ios", "android"])
+
+    def test_first_upload_selects_only_existing_mobile_sources_and_invalid_revision_fails(self) -> None:
+        self.assertEqual(changed_platforms(self.source, "0" * 40, self.base, first_upload=True), [])
         head = self.commit("clients/apple/Sources/Shared/Player.swift")
-        self.assertEqual(changed_platforms(self.source, "0" * 40, head, initial_push=True), ["ios", "tvos"])
+        self.assertEqual(changed_platforms(self.source, "0" * 40, head, first_upload=True), ["ios", "tvos"])
         with self.assertRaises(ValueError):
             changed_platforms(self.source, "--option", self.base)
 
@@ -237,6 +259,20 @@ class MobileChannelsCase(unittest.TestCase):
                 "validation.mobile_channels.release") as run:
                 self.assertEqual(main(), 0)
                 run.assert_called_once_with("", head)
+
+    def test_the_workflow_passes_the_baseline_the_publisher_reads(self) -> None:
+        workflow = (ROOT / ".forgejo/workflows/mobile-channels.yml").read_text()
+        wiring = dict(re.findall(r"(?m)^          (MOBILE_\w+): \$\{\{ (\S+) \}\}$", workflow))
+        self.assertEqual(wiring["MOBILE_BASE"], "inputs.base_sha")
+        self.assertEqual(wiring["MOBILE_SHA"], "github.sha")
+        self.assertIn('    - cron: "41 */6 * * *"\n', workflow)
+        self.assertNotIn("  push:", workflow)
+        with patch.dict(os.environ, {
+            "GITHUB_REF": "refs/heads/main", "GITHUB_EVENT_NAME": "workflow_dispatch",
+            "MOBILE_BASE": self.base, "MOBILE_SHA": self.base,
+        }), patch("sys.argv", ["mobile_channels", "release"]), patch("validation.mobile_channels.release") as run:
+            self.assertEqual(main(), 0)
+            run.assert_called_once_with(self.base, self.base)
 
     def test_non_ancestor_baseline_never_invokes_the_publisher(self) -> None:
         other = self.commit("clients/apple/project.yml")

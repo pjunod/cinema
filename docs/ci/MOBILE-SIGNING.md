@@ -26,7 +26,7 @@ next run. A platform with no receipt on `main`'s history is published if its
 sources exist, so do not delete receipts to clean up: the next run would
 upload an unchanged app.
 
-A manual run given a `base_sha` compares with that instead, whether or not the platform was
-uploaded since. Use one to replace a build that a store accepted and then
+A manual run given a `base_sha` compares with that instead, whether or not the
+platform was uploaded since. Use one to replace a build that a store accepted and then
 rejected in processing. `main` must have moved past that build first: the
 publisher skips a build number it has already submitted.

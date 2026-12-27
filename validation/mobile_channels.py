@@ -16,6 +16,7 @@ from validation.mobile_versions import (
     ANDROID_RELEASE_PATHS,
     APPLE_RELEASE_FILES,
     APPLE_RELEASE_PATHS,
+    BUNDLED_RELEASE_FILES,
 )
 
 
@@ -129,24 +130,26 @@ def require_first_parent_guard(ansible: Path) -> None:
 
 
 def platforms_for_paths(paths: tuple[str, ...]) -> list[str]:
-    platforms = []
-    if any(p in APPLE_RELEASE_FILES or p.startswith(APPLE_RELEASE_PATHS) for p in paths):
-        platforms.extend(("ios", "tvos"))
-    if any(p in ANDROID_RELEASE_FILES or p.startswith(ANDROID_RELEASE_PATHS) for p in paths):
-        platforms.append("android")
-    return platforms
+    selected: set[str] = set()
+    for path in paths:
+        if path in APPLE_RELEASE_FILES or path.startswith(APPLE_RELEASE_PATHS):
+            selected.update(("ios", "tvos"))
+        if path in ANDROID_RELEASE_FILES or path.startswith(ANDROID_RELEASE_PATHS):
+            selected.add("android")
+        selected.update(BUNDLED_RELEASE_FILES.get(path, ()))
+    return [platform for platform in ("ios", "tvos", "android") if platform in selected]
 
 
 def git(root: Path, *args: str) -> str:
     return subprocess.check_output(["git", "-C", str(root), *args], text=True).strip()
 
 
-def changed_platforms(root: Path, base: str, head: str, *, initial_push: bool = False) -> list[str]:
+def changed_platforms(root: Path, base: str, head: str, *, first_upload: bool = False) -> list[str]:
     for revision in (base, head):
         if not re.fullmatch(r"[0-9a-f]{40}", revision):
-            raise ValueError("push revisions must be full commit SHAs")
-    if base == "0" * 40 and not initial_push:
-        raise ValueError("recovery requires a real ancestor commit; the zero SHA is only valid for an initial push")
+            raise ValueError("the baseline and head must be full commit SHAs")
+    if base == "0" * 40 and not first_upload:
+        raise ValueError("recovery requires a real ancestor commit; the zero SHA is only valid for a first upload")
     if base != "0" * 40:
         subprocess.run(["git", "-C", str(root), "merge-base", "--is-ancestor", base, head], check=True)
     # NUL separation preserves whitespace; both old and new names of a rename
@@ -188,7 +191,7 @@ def unpublished_platforms(source: Path, state: Path, head: str) -> list[str]:
     platforms = []
     for platform in ("ios", "tvos", "android"):
         uploaded = last_uploaded_commit(source, state, platform, head)
-        if platform in changed_platforms(source, uploaded or "0" * 40, head, initial_push=uploaded is None):
+        if platform in changed_platforms(source, uploaded or "0" * 40, head, first_upload=uploaded is None):
             platforms.append(platform)
         elif uploaded:
             print(f"Cinema {platform}: nothing changed since the upload of {uploaded}.", flush=True)
