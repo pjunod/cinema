@@ -15,15 +15,16 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isFocused
 import androidx.compose.ui.test.isRoot
 import androidx.compose.ui.test.junit4.AndroidComposeTestRule
 import androidx.compose.ui.test.onLast
-import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.pressKey
+import androidx.compose.ui.text.AnnotatedString
 import androidx.navigation.NavHostController
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -76,7 +77,7 @@ internal class EncoreTvRig(private val compose: AndroidComposeTestRule<ActivityS
     }
 
     /** [page] as a tab's first page, under a "detail" page it can open. */
-    fun host(page: @Composable () -> Unit) {
+    fun host(encore: Boolean = true, page: @Composable () -> Unit) {
         // A television is never in touch mode, in any of its windows.
         InstrumentationRegistry.getInstrumentation().setInTouchMode(false)
         compose.setContent {
@@ -85,7 +86,7 @@ internal class EncoreTvRig(private val compose: AndroidComposeTestRule<ActivityS
             nav = rememberNavController()
             PlurxTheme {
                 CompositionLocalProvider(
-                    LocalTvFocusStyle provides TvFocusStyle.Marquee, LocalEncoreTv provides true,
+                    LocalTvFocusStyle provides TvFocusStyle.Marquee, LocalEncoreTv provides encore,
                     LocalPageEdge provides EncoreTvEdge, LocalTabRoot provides true,
                 ) {
                     NavHost(nav, "page", EncorePageFocus) {
@@ -120,7 +121,13 @@ internal class EncoreTvRig(private val compose: AndroidComposeTestRule<ActivityS
     fun shows(text: String): Boolean =
         compose.onAllNodes(hasText(text, substring = true) or hasContentDescription(text, substring = true)).fetchSemanticsNodes().isNotEmpty()
 
-    fun focus(text: String) { compose.onNodeWithText(text).performSemanticsAction(SemanticsActions.RequestFocus); settle() }
+    /** Puts [text] in the page's text field, as a keyboard would. */
+    fun type(text: String) { compose.onNode(hasSetTextAction()).performSemanticsAction(SemanticsActions.SetText) { it(AnnotatedString(text)) }; settle() }
+
+    /** Whether focus is on a text field. */
+    val typing: Boolean get() = compose.onAllNodes(isFocused() and hasSetTextAction()).fetchSemanticsNodes().isNotEmpty()
+
+    fun focus(text: String) { compose.onNode(hasText(text) or hasContentDescription(text)).performSemanticsAction(SemanticsActions.RequestFocus); settle() }
 
     /** Back as the front window hears it. */
     fun pressBack() { compose.runOnIdle { (org.robolectric.shadows.ShadowDialog.getLatestDialog()?.takeIf { it.isShowing } as? androidx.activity.ComponentDialog)?.onBackPressedDispatcher?.onBackPressed() ?: compose.activity.onBackPressedDispatcher.onBackPressed() }; settle() }

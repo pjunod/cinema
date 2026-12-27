@@ -126,6 +126,12 @@ fun SearchScreen(
     // and taking over the screen on arrival is not this change's business.
     val searchFieldFocus = remember { FocusRequester() }
     val television = formFactor == FormFactor.Television
+    // Clear goes away with the query. On a television focus moves first, or the
+    // system hands it to whatever is nearest. A phone's field would open the keyboard.
+    val clear = {
+        if (television) runCatching { searchFieldFocus.requestFocus() }
+        query = ""
+    }
     val direct = remember { television && itemFocus.returning && answered == query && results.isNotEmpty() }
     RequestInitialFocus(searchFieldFocus, enabled = television && !direct)
     itemFocus.Arrive(results.map { it.id }, enabled = direct) { index ->
@@ -157,7 +163,7 @@ fun SearchScreen(
             // takes Select to begin editing, so a button nested under that
             // preview handler needs two presses to answer one.
             if (query.isNotEmpty()) {
-                TvIconButton(onClick = { query = "" }, modifier = Modifier.remoteAction("search:clear", "Clear search") { query = ""; RemoteOutcome.Applied }) {
+                TvIconButton(onClick = clear, modifier = Modifier.remoteAction("search:clear", "Clear search") { clear(); RemoteOutcome.Applied }) {
                     Icon(Icons.Filled.Close, contentDescription = "Clear")
                 }
             }
