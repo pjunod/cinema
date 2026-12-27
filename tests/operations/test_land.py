@@ -1199,12 +1199,13 @@ class PartialCloneCase(unittest.TestCase):
         self.assertTrue(seen, "the read never reached the other host")
         self.assertEqual([sent for sent in seen if sent], [])
 
-    def test_a_failed_download_is_reported_instead_of_a_broken_pipe(self):
+    def test_a_failed_download_is_reported_with_what_git_said(self):
         url, _ = self.server()
         self.promise(url)
         code, err = self.run_land(url)
         self.assertEqual(code, 2)
         self.assertIn(self.path, err)
+        self.assertIn("from promisor remote", err)
 
     def test_closing_a_reader_whose_git_died_does_not_raise(self):
         reader = history._CatFile(self.repo.root)
@@ -1214,7 +1215,8 @@ class PartialCloneCase(unittest.TestCase):
         process.wait()
         process.stdin.write(b"left unsent")
         reader.close()
-        self.assertTrue(process.stdout.closed)
+        self.assertTrue(process.stdin.closed and process.stdout.closed)
+        self.assertIsNone(reader._process)
 
     def test_the_token_joins_the_git_settings_already_in_the_environment(self):
         forge = landing.Forge("http://forge.example", "owner/repo", "sekrit-token")

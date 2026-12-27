@@ -832,6 +832,7 @@ class _CatFile:
     def __init__(self, root: Path) -> None:
         self.root = root
         self._process: subprocess.Popen | None = None
+        self._stderr = None
         self._cache: dict[str, str | None] = {}
         self._ids: dict[str, str] = {}
         self._by_id: dict[str, str] = {}
@@ -845,16 +846,18 @@ class _CatFile:
             return self._cache[name]
         try:
             if self._process is None:
+                # A file, not a pipe: nobody drains it while Git answers.
+                self._stderr = tempfile.TemporaryFile("a+b")
                 self._process = subprocess.Popen(
                     ("git", "cat-file", "--batch"), cwd=self.root, env=_git_env(),
-                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self._stderr,
                 )
             assert self._process.stdin is not None and self._process.stdout is not None
             self._process.stdin.write(name.encode("utf-8") + b"\n")
             self._process.stdin.flush()
             header = self._process.stdout.readline().decode("utf-8", "replace").split()
             if not header:
-                raise HistoryError(f"git cat-file stopped answering at {name!r}")
+                raise HistoryError(f"git cat-file stopped answering at {name!r}{self._why()}")
             if len(header) != 3 or header[-1] in ("missing", "ambiguous"):
                 text = None
             else:
@@ -866,9 +869,18 @@ class _CatFile:
                     text = self._by_id.setdefault(header[0], data.decode("utf-8", "replace"))
                     self._ids[name] = header[0]
         except (OSError, ValueError) as exc:
-            raise HistoryError(f"cannot read {name!r} from git: {exc}") from exc
+            raise HistoryError(f"cannot read {name!r} from git: {exc}{self._why()}") from exc
         self._cache[name] = text
         return text
+
+    def _why(self) -> str:
+        """What Git last said on stderr, without any login in a URL it names."""
+
+        if self._stderr is None:
+            return ""
+        self._stderr.seek(0)
+        said = self._stderr.read().decode("utf-8", "replace").strip().splitlines()[-3:]
+        return f" ({re.sub('//[^/@ ]*@', '//', '; '.join(said))})" if said else ""
 
     def blob_id(self, name: str) -> str | None:
         """The blob a name resolves to, or None when it names no blob."""
@@ -885,6 +897,9 @@ class _CatFile:
                         stream.close()
             self._process.wait()
             self._process = None
+        if self._stderr is not None:
+            self._stderr.close()
+            self._stderr = None
 
 
 class Files:
