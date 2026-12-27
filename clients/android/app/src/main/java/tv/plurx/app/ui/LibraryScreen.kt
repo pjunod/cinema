@@ -273,6 +273,7 @@ internal fun LibraryScreen(
             },
             onSelect = { sort = it },
             compact = true,
+            chipLabel = { when (it) { "title" -> "Title"; "added" -> "Recently added"; "recorded" -> "Date recorded"; "year" -> "Year"; else -> "Resolution" } },
         )
         ChoicePicker(
             label = "Show",
@@ -281,6 +282,7 @@ internal fun LibraryScreen(
             optionLabel = { it.label },
             onSelect = { filter = it },
             compact = true,
+            chipLabel = { if (it == WatchFilter.Everything) "All" else it.label },
         )
         if (onPresenceChange != null) {
             ChoicePicker(
@@ -290,6 +292,7 @@ internal fun LibraryScreen(
                 optionLabel = { it.label },
                 onSelect = onPresenceChange,
                 compact = true,
+                chipLabel = { if (it == tv.plurx.app.data.LibraryPresence.Everything) "All" else it.label },
             )
         }
         ChoicePicker("View", presentation, LibraryPresentation.entries, { it.label }, {
@@ -321,7 +324,18 @@ internal fun LibraryScreen(
     ) {
         CollapsingLibraryToolbar(collapse, hold = !scrollsAway || searching || shown.isEmpty() || load.error != null) {
         Column(Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(
+            if (LocalEncoreTv.current) EncoreLibraryToolbar(
+                title = title,
+                count = if (load.error == null && load.decided.isNotEmpty()) libraryCount(shown.size, load.total, kind, whole = filter == WatchFilter.Everything && query.isBlank(), complete = load.complete) else null,
+                onBack = onBack.takeUnless { tabRoot },
+                query = query.takeIf { searching },
+                onQuery = { query = it },
+                onSearch = { searching = true },
+                onClearSearch = { query = ""; searching = false; itemFocus.settled = true },
+                arrival = arrivalStop,
+                field = Modifier.focusRequester(searchFocus),
+                choices = choices,
+            ) else Row(
                 Modifier.fillMaxWidth().padding(start = if (tabRoot) side else side - 12.dp, end = side),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -373,12 +387,13 @@ internal fun LibraryScreen(
                     }
                 }
             }
-            LibraryLoadError(load.error, Modifier.padding(horizontal = side), retry)
+            // Encore says it once, in the page, when there is nothing else to show.
+            LibraryLoadError(load.error.takeUnless { LocalEncoreTv.current && load.decided.isEmpty() }, Modifier.padding(horizontal = side), retry)
         }
         }
         when {
             load.loadedCount == 0 && !load.complete && load.error == null -> LoadingBox()
-            load.error != null && load.decided.isEmpty() -> {
+            load.error != null && load.decided.isEmpty() -> if (LocalEncoreTv.current) EncoreMessage(load.error.orEmpty(), "Try again", retry) else {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Text(load.error.orEmpty(), color = MaterialTheme.colorScheme.error)
                 }
@@ -403,7 +418,7 @@ internal fun LibraryScreen(
             else -> LazyVerticalGrid(
                 state = gridState,
                 columns = GridCells.Adaptive(minSize = posterWidth),
-                contentPadding = PaddingValues(start = side, end = side, top = 8.dp, bottom = 32.dp + LocalShellInsets.current.bottom),
+                contentPadding = PaddingValues(start = side, end = side, top = if (LocalEncoreTv.current) 14.dp else 8.dp, bottom = 32.dp + LocalShellInsets.current.bottom),
                 horizontalArrangement = Arrangement.spacedBy(16.dp),
                 verticalArrangement = Arrangement.spacedBy(22.dp),
             ) {
@@ -486,7 +501,7 @@ private fun LibraryLoadError(error: String?, modifier: Modifier, retry: () -> Un
     if (error != null) {
         Row(modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text("Incomplete library: $error", color = MaterialTheme.colorScheme.error, modifier = Modifier.weight(1f))
-            TextButton(onClick = retry) { Text("Retry") }
+            if (LocalEncoreTv.current) EncoreChip("Try again", retry) else TextButton(onClick = retry) { Text("Retry") }
         }
     }
 }

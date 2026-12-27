@@ -391,10 +391,7 @@ internal fun AuthTextField(
     trailingIcon: (@Composable () -> Unit)? = null,
     downFocus: FocusRequester? = null,
 ) {
-    val television = currentFormFactor() == FormFactor.Television
-    var editing by remember { mutableStateOf(false) }
-    var activationInProgress by remember { mutableStateOf(false) }
-
+    val entry = tvTextEntry(downFocus)
     OutlinedTextField(
         value = value,
         onValueChange = onValueChange,
@@ -404,8 +401,25 @@ internal fun AuthTextField(
         leadingIcon = leadingIcon,
         trailingIcon = trailingIcon,
         visualTransformation = visualTransformation,
-        keyboardOptions = keyboardOptions.copy(showKeyboardOnFocus = !television || editing),
-        modifier = modifier
+        keyboardOptions = keyboardOptions.copy(showKeyboardOnFocus = entry.showKeyboard),
+        modifier = modifier.then(entry.modifier),
+    )
+}
+
+/** [showKeyboard] is false on a television until Select; [modifier] goes on the field. */
+internal class TvTextEntry(val showKeyboard: Boolean, val modifier: Modifier)
+
+/**
+ * How a television types: a field with focus is a stop like any other, Select
+ * enters editing and opens the keyboard, and Select again belongs to the field.
+ * Physical keys for text fields are decoded here only.
+ */
+@Composable
+internal fun tvTextEntry(downFocus: FocusRequester? = null): TvTextEntry {
+    val television = currentFormFactor() == FormFactor.Television
+    var editing by remember { mutableStateOf(false) }
+    var activationInProgress by remember { mutableStateOf(false) }
+    return TvTextEntry(!television || editing, Modifier
             .semantics { authTextEditing = editing }
             .onFocusChanged { focus ->
                 if (!focus.isFocused) {
@@ -442,8 +456,7 @@ internal fun AuthTextField(
                     }
                     else -> false
                 }
-            },
-    )
+            })
 }
 
 private fun KeyEvent.isTvSelectKey(): Boolean =

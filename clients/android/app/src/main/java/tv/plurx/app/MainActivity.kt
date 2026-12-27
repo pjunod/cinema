@@ -404,7 +404,7 @@ internal fun MainNav(
     ) {
     // Always this wrapper, so changing layout does not rebuild the pages under it.
     MaterialTheme(MaterialTheme.colorScheme, if (encore && television) tv.plurx.app.ui.encoreShapes(MaterialTheme.shapes) else MaterialTheme.shapes, MaterialTheme.typography) {
-    NavHost(navController = nav, startDestination = "viewer", modifier = if (encore) Modifier.padding(start = shellStart) else if (marquee) Modifier.padding(
+    NavHost(navController = nav, startDestination = "viewer", modifier = if (encore) Modifier.padding(start = shellStart).then(if (television) tv.plurx.app.ui.EncorePageFocus else Modifier) else if (marquee) Modifier.padding(
         start = shellStart, top = marqueeInsets.top, bottom = marqueeInsets.bottom,
     ).then(if (chromeVisible && formFactor == FormFactor.Compact) Modifier.navigationBarsPadding() else Modifier) else Modifier.padding(
         start = shellStart,

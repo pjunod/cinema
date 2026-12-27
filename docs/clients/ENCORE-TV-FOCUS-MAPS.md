@@ -54,15 +54,44 @@ are built.
 - **Select:** a card opens its title page. Resume and Start over play.
 - **Return:** the card, or the band action, that opened the page.
 
-### Library, `View all` rows and Search (`LibraryScreen.kt`, `RowScreen.kt`, `SearchScreen.kt`)
+### Library (`EncoreLibrary.kt`, `LibraryScreen.kt`)
 
-- **Arrival:** the first poster. While titles load, a library waits on Back,
-  or on Find a title when it is a tab's first page; a `View all` page waits on
-  Back. Moving off that control first ends the arrival. Search arrives on its
-  field.
+- **Arrival:** the first poster. While titles load, focus waits on Find a
+  title, or on Back when the library is not a tab. Moving off that control
+  first ends the arrival. A library that cannot load arrives on `Try again`.
+- **Toolbar:** Find a title · Sort · Show · Files · View. Left / Right walk
+  it and stop at both ends. Down enters the posters (System). Up goes to the
+  tab pill (System).
+- **Find a title:** opens a field in the title's place and takes focus to it.
+  Select types; until then Left and Right leave the field. The same control,
+  now Close search, closes it and keeps focus.
+- **Posters:** System. Up from the top row reaches the toolbar.
 - **Return:** the poster that was opened, scrolled into view. If it has gone,
-  the one now in its place. Search keeps its results; a new query forgets the
-  poster.
+  the one now in its place.
+
+### Side panel (`EncorePanel.kt`)
+
+Every Encore picker on a television: Sort, Show, Files, View, Group by, a
+setting's value, and the title page's tracks.
+
+- **Arrival:** the ticked current choice.
+- **Moves:** Up / Down walk the choices.
+- **Panels with several lists** (`Audio · Subtitles · Version`): Left / Right
+  move to the next list, on its ticked choice, and stop at both ends. Up from
+  the first choice reaches the current list's name; Left / Right there change
+  the list, and Down returns to its ticked choice. A list with nothing in it
+  says so and holds focus on its name.
+- **Select:** makes the choice. A plain list then closes; a panel with several
+  lists stays open.
+- **Back:** closes the panel, once, from anywhere in it.
+- **Return:** the control that opened it.
+
+### `View all` rows and Search (`RowScreen.kt`, `SearchScreen.kt`)
+
+- **Arrival:** a `View all` page arrives on its first poster, and waits on
+  Back while it loads. Search arrives on its field.
+- **Return:** the poster that was opened. Search keeps its results; a new
+  query forgets the poster.
 - **Moves:** System.
 
 ### Live TV's views (`LiveTvScreen.kt`, `LibraryChannelsScreen.kt`, `DvrUi.kt`)

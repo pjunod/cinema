@@ -30,6 +30,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.rules.ActivityScenarioRule
+import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.robolectric.shadows.ShadowLooper
 import tv.plurx.app.data.PlurxApi
@@ -76,6 +77,8 @@ internal class EncoreTvRig(private val compose: AndroidComposeTestRule<ActivityS
 
     /** [page] as a tab's first page, under a "detail" page it can open. */
     fun host(page: @Composable () -> Unit) {
+        // A television is never in touch mode, in any of its windows.
+        InstrumentationRegistry.getInstrumentation().setInTouchMode(false)
         compose.setContent {
             input = LocalInputModeManager.current
             SideEffect { input.requestInputMode(InputMode.Keyboard) }
@@ -85,7 +88,7 @@ internal class EncoreTvRig(private val compose: AndroidComposeTestRule<ActivityS
                     LocalTvFocusStyle provides TvFocusStyle.Marquee, LocalEncoreTv provides true,
                     LocalPageEdge provides EncoreTvEdge, LocalTabRoot provides true,
                 ) {
-                    NavHost(nav, "page") {
+                    NavHost(nav, "page", EncorePageFocus) {
                         composable("page") { page() }
                         composable("detail") { androidx.compose.material3.Text("The title page") }
                     }
@@ -107,8 +110,8 @@ internal class EncoreTvRig(private val compose: AndroidComposeTestRule<ActivityS
         settle()
     }
 
-    /** The words on the one focused control. */
-    val focused: String get() = compose.onAllNodes(isFocused()).fetchSemanticsNodes().joinToString("+") { node ->
+    /** The words on the focused control; under an open panel, the panel's. */
+    val focused: String get() = compose.onAllNodes(isFocused()).fetchSemanticsNodes().takeLast(1).joinToString { node ->
         node.config.getOrNull(SemanticsProperties.Text)?.joinToString(" ") { it.text }
             ?: node.config.getOrNull(SemanticsProperties.ContentDescription)?.joinToString(" ").orEmpty()
     }
@@ -118,6 +121,9 @@ internal class EncoreTvRig(private val compose: AndroidComposeTestRule<ActivityS
         compose.onAllNodes(hasText(text, substring = true) or hasContentDescription(text, substring = true)).fetchSemanticsNodes().isNotEmpty()
 
     fun focus(text: String) { compose.onNodeWithText(text).performSemanticsAction(SemanticsActions.RequestFocus); settle() }
+
+    /** Back as the front window hears it. */
+    fun pressBack() { compose.runOnIdle { (org.robolectric.shadows.ShadowDialog.getLatestDialog()?.takeIf { it.isShowing } as? androidx.activity.ComponentDialog)?.onBackPressedDispatcher?.onBackPressed() ?: compose.activity.onBackPressedDispatcher.onBackPressed() }; settle() }
 
     fun back() { compose.runOnIdle { nav.popBackStack() }; settle() }
 }

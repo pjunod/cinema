@@ -248,11 +248,7 @@ internal fun EncoreHome(
                         modifier = Modifier
                             .focusRequester(state.actions.getValue(name))
                             .onFocusChanged { if (it.isFocused) state.onAction(name) }
-                            .focusProperties {
-                                below?.let { down = it }
-                                // Nothing further right on this line; the shell's Settings is above it.
-                                if (name == (if (resumes) FEATURE_START_OVER else FEATURE_DETAILS)) right = FocusRequester.Cancel
-                            }
+                            .focusProperties { below?.let { down = it } }
                             .remoteAction("home:feature:$name", label) { press(); RemoteOutcome.Applied },
                     )
                     // Down from the pill reaches the action last used, not the one below the tab.

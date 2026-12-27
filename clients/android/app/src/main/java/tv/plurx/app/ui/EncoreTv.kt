@@ -7,6 +7,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -22,7 +23,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.TextAutoSize
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
@@ -38,15 +43,26 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.FocusDirection
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -82,6 +98,15 @@ internal val LocalEncoreTv = staticCompositionLocalOf { false }
 
 /** Encore's one edge on a television (contract §3). */
 internal val EncoreTvEdge: Dp = 48.dp
+
+/**
+ * The page under the pill, for focus: only Up and Back leave it. Android's
+ * search by position would otherwise take Right from the last control on a
+ * line to the shell's Settings, which is above it.
+ */
+internal val EncorePageFocus: Modifier = Modifier
+    .focusProperties { onExit = { if (requestedFocusDirection == FocusDirection.Left || requestedFocusDirection == FocusDirection.Right) cancelFocusChange() } }
+    .focusGroup()
 
 /** How far the full-bleed artwork reaches down the screen before it has faded into the page. */
 internal val EncoreArtworkHeight: Dp = 400.dp
@@ -249,4 +274,43 @@ internal fun EncoreMessage(message: String, action: String, onAction: () -> Unit
             EncoreButton(action, onAction, modifier = Modifier.focusRequester(focus), primary = true)
         }
     }
+}
+
+/** A search field on a television: Select types into it ([tvTextEntry]). */
+@Composable
+internal fun EncoreField(value: String, onValueChange: (String) -> Unit, placeholder: String, modifier: Modifier = Modifier, height: Dp = 44.dp) {
+    val entry = tvTextEntry()
+    val focus = LocalFocusManager.current
+    var focused by remember { mutableStateOf(false) }
+    BasicTextField(
+        value = value,
+        onValueChange = onValueChange,
+        singleLine = true,
+        textStyle = MaterialTheme.typography.bodyLarge.copy(color = OnBg),
+        cursorBrush = SolidColor(OnBg),
+        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search, showKeyboardOnFocus = entry.showKeyboard),
+        modifier = modifier.onFocusChanged { focused = it.isFocused }.then(entry.modifier)
+            // Until Select opens it the field is one stop: arrows leave it
+            // rather than move a cursor nobody sees.
+            .onPreviewKeyEvent { event ->
+                val way = when (event.key) { Key.DirectionLeft -> FocusDirection.Left; Key.DirectionRight -> FocusDirection.Right; else -> null }
+                if (entry.showKeyboard || way == null) false
+                else { if (event.type == KeyEventType.KeyDown) focus.moveFocus(way); true }
+            }
+            .semantics { contentDescription = placeholder },
+        decorationBox = { field ->
+            Row(
+                Modifier.fillMaxWidth().height(height).background(SurfaceColor, CircleShape)
+                    .border(if (focused) 3.dp else 1.dp, if (focused) MarqueeFocusWhite else Outline, CircleShape).padding(horizontal = 18.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Icon(Icons.Filled.Search, contentDescription = null, tint = OnBg, modifier = Modifier.size(18.dp))
+                Box(Modifier.weight(1f)) {
+                    if (value.isEmpty()) Text(placeholder, color = Muted, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    field()
+                }
+            }
+        },
+    )
 }
