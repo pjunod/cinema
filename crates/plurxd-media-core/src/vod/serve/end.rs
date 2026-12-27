@@ -677,6 +677,20 @@ impl VodServe {
         true
     }
 
+    /// Leave this ask to a later exchange; whether this engine owns the session.
+    pub(crate) async fn defer_preparation_ask(&self, session_id: &str, digest: &str) -> bool {
+        let sessions = self.shared.sessions.lock().await;
+        let Some(session) = sessions.get(session_id) else {
+            return false;
+        };
+        session
+            .control
+            .lock()
+            .expect("control lock")
+            .defer_preparation_ask(digest);
+        true
+    }
+
     /// Signalled when a collected finite close waits for application owners
     /// and when it retires.
     #[cfg(target_os = "linux")]
