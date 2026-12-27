@@ -1,8 +1,10 @@
 package tv.plurx.app.ui
 
+import android.accessibilityservice.AccessibilityService
 import android.app.Application
 import android.app.Instrumentation
 import android.app.UiAutomation
+import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
@@ -31,6 +33,7 @@ import tv.plurx.app.data.SettingsStore
 import tv.plurx.app.data.ThemeId
 import tv.plurx.app.data.ViewerLayout
 import tv.plurx.app.data.ViewerPreferences
+import tv.plurx.app.livetv.LiveTvPlayer
 import tv.plurx.app.player.isTelevision
 import tv.plurx.app.remote.RemoteAction
 import tv.plurx.app.remote.RemoteNavigationCoordinator
@@ -49,14 +52,20 @@ import java.util.concurrent.TimeUnit
  * run it. Build with `-PplurxIsolatedBudgetProbe=true`, so that it runs in
  * `tv.plurx.app.capabilityprobe` beside the viewer's own app, and pass
  * - `-e encoreWalk true` to run it;
- * - `-e encoreWalkPlayer true` to also play the bundled silent clip. Without
- *   it the walk never opens a play control and the fixture refuses to play;
+ * - `-e encoreWalkPlayer true` to also play the bundled silent clip and, on a
+ *   television, to watch a channel, move about beside it, and leave the app
+ *   from full screen with the Home key and come back. Without it the walk never
+ *   opens a play control and the fixture refuses to play;
  * - `-e encoreWalkRehearseTv true` to rehearse the television path on a phone
  *   emulator.
  *
  * It asserts only what the navigation contract fixes (ENCORE-DESIGN-CONTRACT.md
  * §4.2): the activity survives, Back from a tab's first page reaches the pill
  * and then Home, and a title page gives focus back to the card that opened it.
+ * On a television it also asserts that a long episode name leaves the Next up
+ * cards equally tall, that a playing channel does not take focus back from a
+ * viewer who has moved on, and what Back does after the app was left and
+ * reopened in full screen.
  * By touch it also asserts what only a real screen can show ([checkPage],
  * [checkEnd]): nothing to tap under the system bars or the cutout, nothing
  * left under the floating bar, and nothing too small for a finger.
@@ -104,6 +113,7 @@ class EncoreDeviceWalkTest {
                 if (rehearsal != null || isTelevision(context)) instrumentation.setInTouchMode(false)
                 ActivityScenario.launch(MainActivity::class.java).use { scenario ->
                     scenario.onActivity { activity = it }
+                    val opened = activity
                     val television = isTelevision(activity)
                     note("form: ${if (television) "television" else "touch"}${if (rehearsal != null) " (rehearsed)" else ""}, " +
                         "leanback feature ${context.packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)}, player step $mayPlay")
@@ -114,6 +124,8 @@ class EncoreDeviceWalkTest {
                         broken += ended.message!!
                         note("STOPPED ${ended.message}")
                     }
+                    // One opened again after a Back had closed the first.
+                    if (activity !== opened) { onMain { activity.finish() }; waitFor(5_000) { activity.isDestroyed } }
                     note("not in the fixture: ${fixture.unanswered.joinToString().ifEmpty { "nothing asked for" }}")
                 }
             }
@@ -142,6 +154,7 @@ class EncoreDeviceWalkTest {
             press("home-down-2", KeyEvent.KEYCODE_DPAD_DOWN)
             press("home-right-1", KeyEvent.KEYCODE_DPAD_RIGHT)
             press("home-right-2", KeyEvent.KEYCODE_DPAD_RIGHT)
+            nextUpIsOneLine()
             climbToPill("home")
         }
         section("pill") {
@@ -231,7 +244,8 @@ class EncoreDeviceWalkTest {
                 expect("a second Back from $tab goes Home") { atHome() }
             }
         }
-        // Last, so that a player that will not close costs nothing else.
+        if (mayPlay) section("live-focus") { channelsKeepFocus() }
+        // Near the end, so that a player that will not close costs little else.
         if (mayPlay) section("player") {
             // Through Search, which finds the title whatever order a library draws its posters in.
             val root = openTab("Search") ?: return@section
@@ -239,6 +253,137 @@ class EncoreDeviceWalkTest {
             closeKeyboard("player")
             if (moveTo("player-to-title") { EncoreWalkFixture.PLAYER_TITLE in it.label && !it.editable }) openCardAndReturn("player-title", root, ::player)
         }
+        // Last: it leaves the app, and Back may close it.
+        if (mayPlay) section("live-away") { awayFromFullScreen() }
+    }
+
+    /** One of the row's episodes has a name far too long for a card, and one a name that fits. Both cards are as tall. */
+    private fun nextUpIsOneLine() {
+        step("home-next-up-captions", "none")
+        fun cards() = screen().nodes.filter { node -> "shelf-Next up" in node.tags && node.tappable && node.onScreen && EncoreWalkFixture.NEXT_SHOWS.any { it in node.label } }
+        note("Next up: ${cards().joinToString("; ")}")
+        expect("all three Next up cards are on screen, the long name among them") { cards().size == 3 && cards().any { EncoreWalkFixture.LONG_TITLE in it.label } }
+        expect("the Next up cards are equally tall") { cards().map { it.frame.height }.distinct().size == 1 }
+    }
+
+    private fun channelRow(name: String) = { node: WalkNode -> name in node.label && node.role == Role.Button && !node.inPill }
+
+    /** From Home to Live TV's first page and [name] in its list, started and playing. */
+    private fun watchChannel(name: String): Boolean {
+        if (!atHome()) openTab("Home")
+        openTab("Live TV") ?: return false.also { fail("Live TV did not open") }
+        val first = EncoreWalkFixture.CHANNELS.first()
+        if (!waitFor(5_000) { focus()?.let(channelRow(first)) == true }) return false.also { fail("Live TV did not open on $first in its list; focus is on ${screen().description}") }
+        if (!moveTo("$part-to-channel", accept = channelRow(name))) return false.also { fail("focus did not reach $name") }
+        select("$part-tune", playing = true)
+        if (!waitFor(30_000, ::livePlaying)) return false.also { fail("$name did not start: ${onMain { LiveTvPlayer.get(context).state.value.message }}") }
+        step("$part-playing", "none")
+        return true
+    }
+    private fun livePlaying(): Boolean = onMain { LiveTvPlayer.get(context).let { it.state.value.playing && it.player?.isPlaying == true } }
+
+    /**
+     * The page itself puts focus on its first channel as it opens. Coming back
+     * to that one is where focus was once thrown down to the playing channel.
+     */
+    private fun channelsKeepFocus() {
+        val channels = EncoreWalkFixture.CHANNELS
+        if (!watchChannel(channels[4])) return
+        fun moveAndWait(name: String, key: Int, presses: Int, target: String) {
+            repeat(presses) { send(key); settle() }
+            SystemClock.sleep(2_000)
+            step(name, "${KeyEvent.keyCodeToString(key).removePrefix("KEYCODE_")} x$presses, then 2 s")
+            expect("focus stays on $target while ${channels[4]} plays") { livePlaying() && focus()?.let(channelRow(target)) == true }
+        }
+        moveAndWait("live-focus-first-channel", KeyEvent.KEYCODE_DPAD_UP, 4, channels[0])
+        moveAndWait("live-focus-third-channel", KeyEvent.KEYCODE_DPAD_DOWN, 2, channels[2])
+    }
+
+    /** Full screen hides the pill and Live TV's views. */
+    private fun fullScreen() = screen().nodes.let { nodes -> nodes.isNotEmpty() && nodes.none { it.inPill || it.label == LiveTvView.OnNow.label } }
+
+    /** The Home key in full screen, the app opened again, then Back, Back. */
+    private fun awayFromFullScreen() {
+        if (!watchChannel(EncoreWalkFixture.CHANNELS[1])) return
+        // Select on the channel that is playing.
+        select("live-away-full-screen", playing = true)
+        if (!waitFor(5_000, ::fullScreen)) return fail("Select on the playing channel did not open full screen")
+        // Its controls hide by themselves, and until then they are the first thing a Back closes.
+        SystemClock.sleep(5_000)
+        step("live-away-controls-hidden", "none")
+        note("the picture in full screen: ${picture()}")
+        val live = scope()
+        if (!leaveWithHomeAndReturn()) return
+        settle()
+        note("back in the app: full screen ${fullScreen()}, playing ${livePlaying()}, television ${isTelevision(activity)}")
+        step("live-away-returned", "HOME, then the app again")
+        expect("the app comes back to Live TV") { scope() == live }
+        if (fullScreen()) SystemClock.sleep(5_000)
+        if (!backInApp("live-away-back-1")) return
+        expect("one Back after coming back leaves Live TV showing, out of full screen") { scope() == live && !atHome() && !fullScreen() }
+        if (!atHome() && !backInApp("live-away-back-2")) return
+        expect("a second Back goes Home") { atHome() }
+        expect("on Home nothing is left for Back to close, so only there it leaves the app") { atHome() && !onMain { activity.onBackPressedDispatcher.hasEnabledCallbacks() } }
+    }
+
+    /** Where the page puts the picture, and the size of the surface the film is drawn to. A screenshot on a television may leave it black. */
+    private fun picture(): String = onMain {
+        fun surface(view: View): android.view.SurfaceView? = view as? android.view.SurfaceView
+            ?: (view as? ViewGroup)?.let { group -> (0 until group.childCount).firstNotNullOfOrNull { surface(group.getChildAt(it)) } }
+        val window = activity.window.decorView
+        surface(window)?.let { view ->
+            val at = IntArray(2).also(view::getLocationInWindow)
+            "view ${view.width}x${view.height} at ${at[0]},${at[1]}, surface ${view.holder.surfaceFrame.width()}x${view.holder.surfaceFrame.height()}, window ${window.width}x${window.height}"
+        } ?: "no surface"
+    }
+
+    private fun resumed() = activity.lifecycle.currentState == Lifecycle.State.RESUMED
+
+    /** Back where it may wrongly leave the app: that is recorded, and the app is brought back. */
+    private fun backInApp(name: String): Boolean {
+        send(KeyEvent.KEYCODE_BACK)
+        SystemClock.sleep(1_500)
+        if (!waitFor(3_000, ::resumed)) {
+            fail("$name left the app")
+            returnToApp()
+            return false
+        }
+        step(name, "BACK")
+        return true
+    }
+
+    /** The device's launcher shows for a moment. Whatever happens, the app is in front again afterwards. */
+    private fun leaveWithHomeAndReturn(): Boolean {
+        requireActivity()
+        var left = false
+        try {
+            automation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
+            left = waitFor(10_000) { !activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) }
+            note("the Home key sent the app to the background: $left")
+            SystemClock.sleep(2_000)
+        } finally {
+            returnToApp()
+        }
+        if (!left) fail("the Home key did not send the app to the background")
+        return left && resumed()
+    }
+
+    /**
+     * As a launcher does it: the intent the app was started with, which brings
+     * its task forward as it was. An app that was closed is opened anew.
+     */
+    private fun returnToApp() {
+        for (attempt in 1..3) {
+            val again = Intent(activity.intent).setFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+            if (activity.isFinishing || activity.isDestroyed) {
+                activity = instrumentation.startActivitySync(again) as MainActivity
+                waitFor(20_000) { resumed() && screen().nodes.any { it.inPill } }
+                return note("the app had been closed; it is open again, resumed ${resumed()}")
+            }
+            context.startActivity(again)
+            if (waitFor(10_000) { resumed() && scopeIsQuiet() }) return note("the same activity is in front again")
+        }
+        note("the app did not come back to the front")
     }
 
     /**
