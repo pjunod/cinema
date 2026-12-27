@@ -951,6 +951,7 @@ impl CanonicalObserver {
             return Err("copy_inspection_incomplete".into());
         }
         Ok(AnalysisCopyRows {
+            raw_init: Arc::new(established.normalizer.raw_init().clone()),
             init: Arc::new(established.normalizer.canonical_init().clone()),
             source_origin: self.source_origin.ok_or("copy_clock_unknown")?,
             canonical_title_start: 0,

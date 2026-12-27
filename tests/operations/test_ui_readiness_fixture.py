@@ -115,20 +115,6 @@ class UiReadinessFixtureCase(unittest.TestCase):
                 self.assertEqual(problems, [])
                 self.assertEqual(json.loads(intercepted.fulfill.call_args.kwargs['body']), expected)
 
-    def test_device_sign_in_polls_do_not_depend_on_the_run(self):
-        path, count = self.harness['api_path'], self.harness['counted_api_calls']
-        base = '/api/v1/auth/device-sign-ins'
-        first = path(f'{base}/50c9dbda-694d-4adf-81ea-f1fe930583cf/poll')
-        self.assertEqual(first, f'{base}/<id>/poll')
-        self.assertEqual(first, path(f'{base}/89b3f391-0d38-4e70-9c26-f247021a6301/poll'))
-        self.assertEqual(path('/api/v1/libraries/3/items'), '/api/v1/libraries/<id>/items')
-        self.assertEqual(path(f'{base}/nearby'), f'{base}/nearby')
-        once = [f'POST {base}', f'POST {first}', f'GET {base}/nearby']
-        slow = once + [f'POST {first}'] * 3 + [f'GET {base}/nearby']
-        self.assertEqual(count('auth', {}, once), count('auth', {}, slow))
-        # Only the repeating polls: a second request is still a finding.
-        self.assertEqual(count('auth', {}, [f'POST {base}'] * 2), {f'POST {base}': 2})
-
     def test_http_and_json_failures_are_preserved_and_mark_capture_failed(self):
         for status, document in [(503, self.response()), (200, {'items': []})]:
             response = Mock(status=status)

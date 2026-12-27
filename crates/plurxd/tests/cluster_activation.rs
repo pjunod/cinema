@@ -548,7 +548,10 @@ fn run_to_completion_with_failpoint(root: &std::path::Path, failpoint: &str) -> 
         .spawn()
         .expect("run shutdown failpoint regression");
 
-    wait_bounded(child, Duration::from_secs(60))
+    // Migration, hardware probing and the drain all happen inside this bound.
+    // It only has to end a child that never will: a busy CI host spent 54 s
+    // on the first two alone.
+    wait_bounded(child, Duration::from_secs(180))
 }
 
 /// M2 treats configured cluster hosts as future M3 membership input.

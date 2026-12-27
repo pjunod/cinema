@@ -414,6 +414,8 @@ function route(server,url,method,body,h){
   if(p==="/cluster/jobs/drain"&&method==="POST"){setGroupState(server,body,"draining");return ok({ok:true});}
   if(p==="/server")return ok({name:"Cinema",setup_required:false});
   if(p==="/me")return ok(admin());
+  // Every signed-in page asks for nearby sign-ins; no poll_after ends the asking.
+  if(p==="/auth/device-sign-ins/nearby")return ok({requests:[]});
   if(p==="/libraries")return ok([{id:1,name:"Movies",kind:"movies",scan_interval_mins:60,last_scan_at:Math.floor(Date.now()/1000)-22*60},{id:2,name:"TV Shows",kind:"shows",scan_interval_mins:0,last_scan_at:null}]);
   if(p==="/dvr/reminders/due")return ok([]);
   if(p==="/features")return ok({});

@@ -136,6 +136,8 @@ internal data class PlaybackInfoDetails(
     val decoder: String? = null,
     /** Total buffering interruptions; null when this player does not count them. */
     val stalls: Int? = null,
+    /** Frames keep dropping; null when nothing was found, which is no claim that playback is fine. */
+    val finding: FrameDropReading? = null,
     val observedRate: String? = null,
     val streamRate: String? = null,
     val startedIn: String? = null,
@@ -241,6 +243,7 @@ internal fun playbackInfoRows(details: PlaybackInfoDetails): List<InfoRow> {
         "player_state" -> details.phase.word to null
         "decoder" -> details.decoder to null
         "stalls" -> details.stalls?.coerceAtLeast(0)?.toString() to null
+        "finding" -> details.finding?.let { "${FrameDropReading.SENTENCE}." } to details.finding?.suggestion
         "subtitles" -> details.subtitles to details.subtitlesShownBy
         // Reserved: no measurement exists. Listed under Data availability, never drawn.
         "source_read" -> null to null
@@ -329,6 +332,10 @@ internal sealed interface InfoLine {
         val status: InfoStatus? = null,
         val previous: String? = null,
         override val fields: List<String> = emptyList(),
+        /** A warning on a line of its own under the reading. */
+        val finding: String? = null,
+        /** The line a television keeps room for, so that [finding] never moves another row. */
+        val findingSpace: String? = null,
         /** False when the topic's page does not exist: the row is drawn but opens nothing (§4). */
         val opens: Boolean = true,
     ) : InfoLine
@@ -356,6 +363,8 @@ internal sealed interface InfoLine {
         val text: String,
         val status: InfoStatus? = null,
         override val fields: List<String> = emptyList(),
+        /** A second sentence under [text]. */
+        val note: String? = null,
     ) : InfoLine
 }
 
@@ -366,6 +375,8 @@ internal data class InfoGroup(
     val columns: List<String> = emptyList(),
     val provenance: String? = null,
     val note: String? = null,
+    /** Drawn above the title. Part of the group, so a television gains no focus stop. */
+    val lead: InfoLine.Statement? = null,
 )
 
 internal data class InfoPageContent(val page: InfoPage, val groups: List<InfoGroup>)
@@ -463,6 +474,10 @@ internal fun buildPlaybackInfo(details: PlaybackInfoDetails): PlaybackInfo {
             v("encoder")?.let { InfoLine.Pair("Encoder", it, fields = listOf("encoder")) },
             v("encode_speed")?.let { InfoLine.Pair("Encode speed", it, n("encode_speed"), fields = listOf("encode_speed")) },
         ).takeIf { it.isNotEmpty() }?.let { add(InfoGroup("Server", it)) }
+        // The finding opens the page, above the first group (amendment §1).
+        v("finding")?.takeIf { isNotEmpty() }?.let {
+            set(0, first().copy(lead = InfoLine.Statement(it, InfoStatus("Warning", InfoGlyph.Warning, InfoTone.Warn), listOf("finding"), n("finding"))))
+        }
     }
 
     // Live TV.
@@ -524,7 +539,9 @@ internal fun buildPlaybackInfo(details: PlaybackInfoDetails): PlaybackInfo {
                 InfoLine.Topic(
                     InfoPage.Health, "Playback health", reading,
                     status = if (buffering) InfoStatus("Buffering", InfoGlyph.Warning, InfoTone.Warn) else null,
-                    fields = listOf("client_loaded", "stalls"),
+                    finding = v("finding")?.let { FrameDropReading.SENTENCE },
+                    findingSpace = FrameDropReading.SENTENCE.takeIf { "finding" in byId },
+                    fields = listOf("client_loaded", "stalls", "finding"),
                 ),
             )
         }

@@ -538,6 +538,25 @@ class OperationsContractCase(unittest.TestCase):
             },
         )
 
+    def test_ui_baseline_records_a_device_sign_in_the_same_way_on_every_visit(self):
+        contract = runpy.run_path(
+            str(ROOT / "scripts/ui-baseline"), run_name="ui_baseline_request_contract"
+        )
+        path, counted = contract["api_path"], contract["counted_api_calls"]
+        begin = "POST " + path("/api/v1/auth/device-sign-ins")
+        near = "GET " + path("/api/v1/auth/device-sign-ins/nearby")
+        # A new request ID each time, and as many polls as the host had time for.
+        seen = [
+            counted("auth", {}, [begin] + ["POST " + path(f"/api/v1/auth/device-sign-ins/{job}/poll")] * polls
+                    + [near] * polls)
+            for job, polls in (("c6bccfd0-4bf9-41c5-a0e3-ca9b9b05178c", 1),
+                               ("c89b4174-7820-4237-8c93-378f77fed29c", 3))
+        ]
+        self.assertEqual(seen[0], seen[1])
+        self.assertEqual(seen[0], {begin: 1, near: 1, "POST /api/v1/auth/device-sign-ins/<id>/poll": 1})
+        # Only a whole UUID segment is an ID; a word in the same place is a route.
+        self.assertEqual(path("/api/v1/auth/device-sign-ins/claim"), "/api/v1/auth/device-sign-ins/claim")
+
     def test_ui_baseline_pins_vod_index_status_before_seeding_libraries(self):
         script = read("scripts/ui-baseline")
         seed = script.index("    def seed(self):")
@@ -840,6 +859,7 @@ assert.equal(context.ACT_TIMER, null);
         (stubs / "python3").write_text(
             "#!/bin/sh\n"
             'case "$*" in\n'
+            '  *"shared-image turn"*|*"shared-image settle"*) ;;\n'
             '  *"shared-image pull"*) printf "%s" "${STUB_SHARED_IMAGE:-}" ;;\n'
             f'  *"shared-image push"*) printf "%s" "$PLURX_IMAGE" > "{directory / "shared-image-push-ran"}" ;;\n'
             f'  *docker-hardware*) printf "%s" "$3" > "{directory / 'hardware-output-path'}"; '
@@ -1003,6 +1023,11 @@ assert.equal(context.ACT_TIMER, null);
             rollout.index("docker compose up -d --build"),
             rollout.index("shared-image push"),
         )
+        # Hosts started together go one at a time: the turn covers the lookup,
+        # the build and the push, and a cluster member's return to health.
+        self.assertLess(rollout.index("shared-image turn --pid"), pull)
+        self.assertGreater(
+            rollout.index("shared-image settle"), rollout.index("shared-image push"))
 
         code, _, derive_marker, proof_marker, up_marker, image_marker = (
             self._run_rollout_recipe(
@@ -2581,7 +2606,7 @@ assert.equal(context.ACT_TIMER, null);
         coverage_input = (
             "      measure_coverage:\n"
             "        type: boolean\n"
-            "        description: Measure Rust coverage during a fresh full promotion qualification\n"
+            "        description: Measure Rust coverage during a fresh full qualification of main\n"
             "        required: false\n"
             "        default: false\n"
         )
@@ -5955,9 +5980,9 @@ assert.equal(context.ACT_TIMER, null);
         # image; a job of the light label class runs in a one-job VM sized
         # from its own container, so it declares one of the class's tiers
         # (FIRECRACKER_LABEL_CLASSES.md in noirr/ci-fleet; tiers from measured
-        # peaks): 3 vCPUs and 7 GiB for the preflights and the jobs that
-        # compile or fuzz, 3 and 4 GiB for paperwork and landing, 2 and 2 GiB
-        # for the rest. Never swap: the VM has none, and ci-fleet's catalog
+        # peaks): 3 vCPUs and 7 GiB for the jobs that compile or fuzz, 3
+        # and 4 GiB for the preflights, the web checks, paperwork and landing,
+        # 2 and 2 GiB for the rest. Never swap: the VM has none, and ci-fleet's catalog
         # refuses it.
         self.assertEqual(
             "--memory 3072m --memory-swap 3072m --cpus 3 --cpuset-cpus 0-2 --pids-limit 4096",
@@ -6169,7 +6194,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("        shell: bash\n", publish)
         probe = image_jobs["probe"]
         self.assertIn("      image: ${{ needs.publish.outputs.image }}\n", probe)
-        self.assertIn("      options: --memory 7g --cpus 3 --pids-limit 4096\n", probe)  # the preflights' light-class tier
+        self.assertIn("      options: --memory 7g --cpus 3 --pids-limit 4096\n", probe)  # the light class's largest tier
         self.assertIn("    defaults:\n      run:\n        shell: bash\n", probe)
         self.assertIn("          fetch-depth: 0\n", probe)
         self.assertIn("python3 scripts/provision-hiqlite-upstream", probe)

@@ -5163,7 +5163,7 @@ fn hex(bytes: impl AsRef<[u8]>) -> String {
 mod tests;
 
 #[cfg(all(test, unix))]
-mod copy_ride_tests;
+pub(crate) mod copy_ride_tests;
 
 #[cfg(test)]
 mod equality_tests;

@@ -588,6 +588,17 @@ async fn head_and_gap_equal_the_whole_title(stop: CancellationToken) -> Result<(
     assert_eq!(title.timescale(), timescale);
     assert_eq!(title.init_contract_sha256(), init_contract);
 
+    // A seal promotes the muxer's own init whichever observation established
+    // the set, so an index pass must hand over the one a generation does.
+    let ride = crate::fragindex::copy_ride_tests::pass(&file, cache.path(), true)
+        .await
+        .copy_ride
+        .expect("the index pass observes this title");
+    let unpromoted = |rows: &AnalysisCopyRows| {
+        plurx_core::fmp4::copy_video_init_contract_sha256(&rows.raw_init).expect("raw contract")
+    };
+    assert_eq!(unpromoted(&ride.rows), unpromoted(&whole));
+
     // The head: an Analysis generation from the title start, retired once a
     // later row is verified, which leaves the rows a viewer who stopped
     // watching would have left.
@@ -620,6 +631,7 @@ async fn head_and_gap_equal_the_whole_title(stop: CancellationToken) -> Result<(
         ),
         range_id: uuid::Uuid::new_v4(),
         range_epoch: 1,
+        raw_init: Arc::clone(&head.raw_init),
         init: Arc::clone(&head.init),
         checkpoint: Arc::new(CopyRangeCheckpoint {
             manifest_path: "local-gap-fixture.json".into(),
@@ -685,6 +697,7 @@ async fn head_and_gap_equal_the_whole_title(stop: CancellationToken) -> Result<(
     let mut differing = whole.rows.clone();
     differing[0].bytes += 1;
     let contradiction = AnalysisCopyRows {
+        raw_init: Arc::clone(&whole.raw_init),
         init: Arc::clone(&whole.init),
         source_origin: whole.source_origin,
         canonical_title_start: whole.canonical_title_start,
