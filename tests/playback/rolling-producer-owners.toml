@@ -8223,7 +8223,7 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 "crates/plurxd-media-core/src/hdr10plus_rolling.rs" = 1
 # PR2808 in-band parameter sets: +2 test-only FFmpeg commands, a fixture
 # remux and the copy index pipe; the test waits for each to exit.
-"crates/plurxd-media-core/src/hevc_census.rs" = 9
+"crates/plurxd-media-core/src/hevc_census.rs" = 10
 "crates/plurxd-media-core/src/live_tv.rs" = 2
 "crates/plurxd-media-core/src/live_tv/atsc_audio_tests.rs" = 3
 "crates/plurxd-media-core/src/live_tv/caption_probe.rs" = 5
