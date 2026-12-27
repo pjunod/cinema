@@ -1,0 +1,392 @@
+import SwiftUI
+
+// Encore's Live TV pieces: the sizes, styles and small views its four pages
+// share. `LiveTvView`, `DvrRecordingsPanel` and `LibraryChannelsView` keep the
+// state, the focus rules and every playback path; they draw with these when
+// the layout is Encore.
+
+/// The picture's facts as pills: `1080i` and `5.1`, not a codec list.
+enum EncoreLiveFormat {
+    static func pills(_ channel: LiveTvChannel) -> [String] {
+        var pills: [String] = []
+        if let height = channel.sourceFormat?.videoHeight {
+            let scan = switch channel.sourceFormat?.scan {
+            case "progressive": "p"
+            case "interlaced": "i"
+            default: ""
+            }
+            pills.append(scan.isEmpty ? channel.pictureClass ?? "\(height)" : "\(height)\(scan)")
+        } else if let picture = channel.pictureClass {
+            pills.append(picture)
+        }
+        if let layout = channel.sourceFormat?.audioLayout {
+            pills.append(["mono": "Mono", "stereo": "Stereo"][layout] ?? layout)
+        }
+        return pills
+    }
+}
+
+enum EncoreLiveText {
+    static func minutesLeft(_ programme: LiveTvProgramme, now: Int) -> String? {
+        programme.end > now ? "\(max(1, (programme.end - now + 59) / 60)) min left" : nil
+    }
+    /// `Harbor One · 7:00 PM – 8:00 PM`
+    static func line(_ channel: LiveTvChannel, _ programme: LiveTvProgramme?) -> String {
+        [channel.guideName, programme.map { "\(liveTvTime($0.start)) – \(liveTvTime($0.end))" }]
+            .compactMap { $0 }.joined(separator: " · ")
+    }
+}
+
+/// The views that lie over Live TV rather than beside it. Back leaves them for
+/// the view they were opened from (contract §4.2).
+enum EncoreLiveViews {
+    static func back(from view: LiveTvBrowseView, openedFrom: LiveTvBrowseView?) -> LiveTvBrowseView? {
+        switch view {
+        case .list, .guide: return nil
+        case .recordings, .channels:
+            if let openedFrom, openedFrom == .guide { return .guide }
+            return .list
+        }
+    }
+}
+
+#if os(tvOS)
+enum EncoreLiveMetrics {
+    static let headerHeight: CGFloat = 64
+    static let segmentHeight: CGFloat = 52
+    static let headerGap: CGFloat = 28
+    static let headerFont = Font.system(size: 25, weight: .semibold)
+    static let secondary = Font.system(size: MarqueeTVMetrics.secondary, weight: .medium)
+    static let rowHeight: CGFloat = 104
+    static let rowGap: CGFloat = 12
+    static let radius: CGFloat = 12
+    static let columnGap: CGFloat = 60
+    /// Room for a focused row to grow and cast its shadow inside a scroll view.
+    static let focusRoom: CGFloat = 40
+    static let actionHeight: CGFloat = 64
+
+    /// The guide: a cell row with its gap, and the channel column.
+    static let guideRowHeight: Double = 112
+    static let guideChannelColumn: Double = 264
+    static let guidePagingHeight: CGFloat = 60
+    static let guideTimeHeight: CGFloat = 48
+    static let guideHeaderHeight: CGFloat = guidePagingHeight + 16 + guideTimeHeight
+
+    /// How much of the page On now's picture takes. Large is the drawing; the
+    /// smaller sizes give their width to the list.
+    static func pictureWidth(_ size: LiveTvPictureSize, contentWidth: Double) -> Double {
+        let share = switch size {
+        case .small: 0.34
+        case .medium: 0.44
+        case .large: 0.534
+        }
+        return (contentWidth * share).rounded()
+    }
+
+    static func guideDimensions(contentWidth: Double) -> LiveTvGridDimensions {
+        LiveTvGridDimensions(slotWidth: max(120, (contentWidth - guideChannelColumn) / Double(LiveTvGridMetrics.visibleSlots)),
+                             rowHeight: guideRowHeight, channelColumnWidth: guideChannelColumn)
+    }
+}
+
+/// The capsule that holds the four view names.
+struct EncoreLiveSwitcher<Segments: View>: View {
+    @ViewBuilder let segments: Segments
+    var body: some View {
+        HStack(spacing: 4) { segments }
+            .padding(6)
+            .background(Palette.surface, in: Capsule())
+            .overlay { Capsule().stroke(Palette.outline, lineWidth: 1) }
+            .accessibilityElement(children: .contain)
+    }
+}
+
+extension View {
+    /// One name in the switcher: filled and amber when its view is open, solid
+    /// white when focused.
+    func encoreLiveSegment(active: Bool) -> some View {
+        buttonStyle(MarqueeTVPillButtonStyle(selected: active, height: EncoreLiveMetrics.segmentHeight,
+                                             horizontalPadding: 26, selectedInk: Palette.tint))
+            .focusEffectDisabled()
+            .accessibilityAddTraits(active ? .isSelected : [])
+    }
+
+    /// An outlined capsule at the end of the header, or above the guide.
+    func encoreLiveTool(active: Bool = false, height: CGFloat = EncoreLiveMetrics.headerHeight) -> some View {
+        buttonStyle(EncoreLiveToolStyle(active: active, height: height)).focusEffectDisabled()
+    }
+
+    func encoreLiveAction(primary: Bool = false) -> some View {
+        buttonStyle(EncoreLiveActionStyle(primary: primary)).focusEffectDisabled()
+    }
+}
+
+/// The white plate every focused control on these pages turns into.
+private struct EncoreLivePlate<S: InsettableShape>: ViewModifier {
+    let shape: S
+    let resting: Color
+    let ink: Color
+    var outline: Color = .clear
+    var lift: CGFloat = 1.05
+    var anchor: UnitPoint = .center
+    let pressed: Bool
+    @Environment(\.isFocused) private var isFocused
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func body(content: Content) -> some View {
+        content
+            .foregroundStyle(isFocused ? MarqueeTVFocus.ink : ink)
+            .background(isFocused ? MarqueeTVFocus.fill : resting, in: shape)
+            .overlay { shape.strokeBorder(isFocused ? .clear : outline, lineWidth: 2) }
+            .contentShape(shape)
+            // One layer, so the shadow is the plate's and not each letter's.
+            .compositingGroup()
+            .scaleEffect(reduceMotion ? 1 : (isFocused ? lift : (pressed ? 0.98 : 1)), anchor: anchor)
+            .shadow(color: .black.opacity(isFocused ? 0.45 : 0), radius: 18, y: 8)
+            .opacity(isEnabled ? 1 : 0.45)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isFocused)
+            .remoteNativeFocus(isFocused)
+    }
+}
+
+private struct EncoreLiveToolStyle: ButtonStyle {
+    let active: Bool
+    let height: CGFloat
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(EncoreLiveMetrics.headerFont)
+            .lineLimit(1).fixedSize()
+            .padding(.horizontal, 28)
+            .frame(height: height)
+            .modifier(EncoreLivePlate(shape: Capsule(), resting: active ? Palette.surfaceHi : .clear,
+                                      ink: active ? Palette.tint : Palette.onBg, outline: Palette.outline,
+                                      pressed: configuration.isPressed))
+    }
+}
+
+struct EncoreLiveActionStyle: ButtonStyle {
+    var primary = false
+    var height = EncoreLiveMetrics.actionHeight
+    var font = EncoreLiveMetrics.headerFont
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(font)
+            .lineLimit(1).fixedSize()
+            .padding(.horizontal, 28)
+            .frame(minWidth: height, minHeight: height)
+            .modifier(EncoreLivePlate(shape: RoundedRectangle(cornerRadius: EncoreLiveMetrics.radius, style: .continuous),
+                                      resting: primary ? Palette.accentFill : Palette.surface,
+                                      ink: primary ? Palette.onAccent : Palette.onBg,
+                                      outline: primary ? .clear : Palette.outline, pressed: configuration.isPressed))
+    }
+}
+
+/// A row's own title: no plate until it is focused, so a card is one card.
+struct EncoreLiveTitleStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .padding(.horizontal, 16).padding(.vertical, 10)
+            .modifier(EncoreLivePlate(shape: RoundedRectangle(cornerRadius: EncoreLiveMetrics.radius, style: .continuous),
+                                      resting: .clear, ink: Palette.onBg, lift: 1.01, pressed: configuration.isPressed))
+    }
+}
+
+/// One channel of On now: number, what is on, and how far through it is.
+struct EncoreLiveChannelRow: View {
+    let channel: LiveTvChannel
+    let airing: LiveTvAiring
+    let watching: Bool
+    @Environment(\.liveTvRowFocused) private var focused
+
+    var body: some View {
+        let ink = focused ? MarqueeTVFocus.ink : Palette.onBg
+        let quiet = focused ? MarqueeTVFocus.ink.opacity(0.72) : Palette.muted
+        HStack(spacing: 20) {
+            Text(channel.guideNumber)
+                .font(.system(size: MarqueeTVMetrics.body, weight: .semibold))
+                .foregroundStyle(watching && !focused ? Palette.tint : ink)
+                .lineLimit(1).minimumScaleFactor(0.8)
+                .frame(width: 72, alignment: .leading)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(channel.watchable ? (airing.now?.title ?? channel.guideName) : channel.guideName)
+                    .font(.system(size: MarqueeTVMetrics.body, weight: .semibold))
+                    .foregroundStyle(ink).lineLimit(1)
+                Text(channel.watchable
+                     ? (airing.now == nil ? "No programme information" : EncoreLiveText.line(channel, airing.now))
+                     : "Protected · not playable")
+                    .font(EncoreLiveMetrics.secondary).foregroundStyle(quiet).lineLimit(1)
+                if channel.watchable, let progress = airing.progress {
+                    LiveTvProgressLine(value: progress, height: 4,
+                                       track: focused ? MarqueeTVFocus.ink.opacity(0.16) : Palette.outline)
+                        .padding(.top, 4)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if watching {
+                Label("Watching", systemImage: "tv").font(EncoreLiveMetrics.secondary.weight(.semibold))
+                    .foregroundStyle(focused ? MarqueeTVFocus.ink : Palette.tint).fixedSize()
+            }
+            if channel.favorite {
+                Image(systemName: "star.fill").font(EncoreLiveMetrics.secondary).foregroundStyle(quiet)
+                    .accessibilityLabel("Favorite")
+            }
+            if !channel.watchable {
+                Image(systemName: "lock").font(EncoreLiveMetrics.secondary).foregroundStyle(quiet)
+                    .accessibilityHidden(true)
+            }
+        }
+        .padding(.horizontal, 24)
+        .frame(height: EncoreLiveMetrics.rowHeight)
+        .opacity(Palette.rowOpacity(available: channel.watchable, faded: 0.55))
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(watching ? [.isSelected] : [])
+    }
+}
+
+struct EncoreLiveRowStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View { Row(configuration: configuration) }
+    private struct Row: View {
+        let configuration: ButtonStyle.Configuration
+        @Environment(\.isFocused) private var isFocused
+        var body: some View {
+            configuration.label
+                .environment(\.liveTvRowFocused, isFocused)
+                .modifier(EncoreLivePlate(shape: RoundedRectangle(cornerRadius: EncoreLiveMetrics.radius, style: .continuous),
+                                          resting: Palette.surface, ink: Palette.onBg, lift: 1.05, anchor: .leading,
+                                          pressed: configuration.isPressed))
+        }
+    }
+}
+
+/// The picture on the page: a white ring, never an amber one.
+struct EncoreLivePictureStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View { Picture(configuration: configuration) }
+    private struct Picture: View {
+        let configuration: ButtonStyle.Configuration
+        @Environment(\.isFocused) private var isFocused
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+        var body: some View {
+            let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+            configuration.label
+                .clipShape(shape)
+                .overlay { shape.stroke(isFocused ? MarqueeTVFocus.fill : .clear, lineWidth: MarqueeTVMetrics.ringWidth).padding(-4) }
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: isFocused)
+                .remoteNativeFocus(isFocused)
+        }
+    }
+}
+
+/// What is on, under the picture: title and facts, time left, one line of
+/// synopsis, then the actions.
+struct EncoreLiveProgramme<Actions: View>: View {
+    let channel: LiveTvChannel?
+    let programme: LiveTvProgramme?
+    let live: Bool
+    let now: Int
+    /// A recording that runs on this channel, in words.
+    let recording: String?
+    @ViewBuilder let actions: Actions
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 20) {
+                Text(programme?.title ?? channel?.guideName ?? "Live TV")
+                    .font(.system(size: MarqueeTVMetrics.section, weight: .bold))
+                    .foregroundStyle(Palette.onBg).lineLimit(1)
+                if let channel { MarqueePillRow(pills: (live ? ["LIVE"] : []) + EncoreLiveFormat.pills(channel)).layoutPriority(1) }
+                Spacer(minLength: 0)
+                if let left = programme.flatMap({ EncoreLiveText.minutesLeft($0, now: now) }) {
+                    Text(left).font(EncoreLiveMetrics.secondary).foregroundStyle(Palette.muted).fixedSize()
+                }
+            }
+            if let recording {
+                Label(recording, systemImage: "record.circle.fill")
+                    .font(EncoreLiveMetrics.secondary).foregroundStyle(Palette.onBg).lineLimit(1)
+            }
+            if let synopsis = programme?.synopsis {
+                Text(synopsis).font(EncoreLiveMetrics.secondary).foregroundStyle(Palette.onBg.opacity(0.85))
+                    .lineLimit(1)
+            }
+            HStack(spacing: 16) { actions }.padding(.top, 4)
+        }
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+    }
+}
+
+/// One programme in Encore's guide. The channel being watched keeps its amber
+/// bar in the channel column; the focused cell is the only white one.
+struct EncoreGuideCell: View {
+    let title: String
+    let detail: String?
+    let width: CGFloat
+    let airing: Bool
+    /// How far through it is, while it is on.
+    let progress: Double?
+
+    @Environment(\.liveTvRowFocused) private var focused
+
+    var body: some View {
+        HStack(spacing: 12) {
+            if focused && airing && width > 220 { Image(systemName: "play.fill").font(.system(size: 23)) }
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title).font(.system(size: 25, weight: .semibold)).lineLimit(1)
+                if let detail, width > 200 {
+                    Text(detail).font(EncoreLiveMetrics.secondary).lineLimit(1)
+                        .foregroundStyle(focused ? MarqueeTVFocus.ink.opacity(0.72) : Palette.muted)
+                }
+            }
+        }
+        .padding(.horizontal, 18)
+        .frame(width: width, height: CGFloat(EncoreLiveMetrics.guideRowHeight) - 8, alignment: .leading)
+        .overlay(alignment: .bottomLeading) {
+            if let progress {
+                Rectangle().fill(Palette.accent).frame(width: width * min(max(progress, 0), 1), height: 5)
+            }
+        }
+    }
+}
+
+struct EncoreGuideCellStyle: ButtonStyle {
+    var airing = false
+    /// The channel column has no plate of its own until it is focused.
+    var plain = false
+    func makeBody(configuration: Configuration) -> some View { Cell(configuration: configuration, style: self) }
+    private struct Cell: View {
+        let configuration: ButtonStyle.Configuration
+        let style: EncoreGuideCellStyle
+        @Environment(\.isFocused) private var isFocused
+        var body: some View {
+            let shape = RoundedRectangle(cornerRadius: EncoreLiveMetrics.radius, style: .continuous)
+            configuration.label
+                .environment(\.liveTvRowFocused, isFocused)
+                .clipShape(shape)
+                .modifier(EncoreLivePlate(shape: shape, resting: style.plain ? .clear : (style.airing ? Palette.surfaceHi : Palette.surface),
+                                          ink: Palette.onBg, lift: 1, pressed: configuration.isPressed))
+        }
+    }
+}
+
+/// The channel at the head of a guide row.
+struct EncoreGuideChannel: View {
+    let channel: LiveTvChannel
+    let watching: Bool
+    @Environment(\.liveTvRowFocused) private var focused
+
+    var body: some View {
+        HStack(spacing: 14) {
+            Capsule().fill(watching ? Palette.accent : .clear).frame(width: 6, height: 56)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(channel.guideNumber).font(EncoreLiveMetrics.secondary.weight(.semibold))
+                    .foregroundStyle(focused ? MarqueeTVFocus.ink.opacity(0.72) : (watching ? Palette.tint : Palette.muted))
+                Text(channel.guideName).font(.system(size: 25, weight: .semibold)).lineLimit(1)
+            }
+            Spacer(minLength: 0)
+        }
+        .frame(width: CGFloat(EncoreLiveMetrics.guideChannelColumn) - 12,
+               height: CGFloat(EncoreLiveMetrics.guideRowHeight) - 8, alignment: .leading)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(watching ? .isSelected : [])
+    }
+}
+#endif
