@@ -8,13 +8,15 @@ const EAGER: ScanLimits = ScanLimits {
 };
 
 fn database(sql: &str) -> rusqlite::Connection {
-    let connection = rusqlite::Connection::open_in_memory().unwrap();
-    connection.execute_batch(sql).unwrap();
+    let connection = rusqlite::Connection::open_in_memory().expect("replica check fixture");
+    connection
+        .execute_batch(sql)
+        .expect("replica check fixture");
     connection
 }
 
 fn digest(connection: &rusqlite::Connection) -> ReplicaDigest {
-    digest_replica(connection, EAGER, &|| false).unwrap()
+    digest_replica(connection, EAGER, &|| false).expect("replica check fixture")
 }
 
 const BASE: &str = "CREATE TABLE jobs (id TEXT PRIMARY KEY, state, fence);
@@ -36,7 +38,7 @@ fn what_each_node_keeps_for_itself_is_not_compared() {
              DELETE FROM jobs WHERE id = 'a'; INSERT INTO jobs VALUES ('a', 'queued', 0);
              INSERT INTO words (words) VALUES ('optimize'); ANALYZE;",
         )
-        .unwrap();
+        .expect("replica check fixture");
     let compared = digest(&one);
     assert_eq!(
         compared,
@@ -75,7 +77,9 @@ fn every_kind_of_difference_changes_its_own_table_only() {
         ("CREATE INDEX jobs_state ON jobs(state)", "sqlite_schema"),
     ] {
         let changed = database(BASE);
-        changed.execute_batch(change).unwrap();
+        changed
+            .execute_batch(change)
+            .expect("replica check fixture");
         let changed = digest(&changed);
         let differing = base
             .keys()
@@ -87,15 +91,15 @@ fn every_kind_of_difference_changes_its_own_table_only() {
 
 #[test]
 fn a_scan_gives_up_at_each_of_its_limits() {
-    let root = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().expect("replica check fixture");
     let path = root.path().join("live.db");
-    let writer = rusqlite::Connection::open(&path).unwrap();
+    let writer = rusqlite::Connection::open(&path).expect("replica check fixture");
     writer
         .execute_batch(
             "PRAGMA journal_mode=WAL; CREATE TABLE t (v); INSERT INTO t VALUES (1), (2);",
         )
-        .unwrap();
-    let reader = rusqlite::Connection::open(&path).unwrap();
+        .expect("replica check fixture");
+    let reader = rusqlite::Connection::open(&path).expect("replica check fixture");
     assert!(matches!(
         digest_replica(&reader, EAGER, &|| true),
         Err(ScanError::Stopped)
@@ -116,7 +120,7 @@ fn a_scan_gives_up_at_each_of_its_limits() {
     let grow = || {
         writer
             .execute("INSERT INTO t VALUES (zeroblob(65536))", [])
-            .unwrap();
+            .expect("replica check fixture");
         false
     };
     assert!(matches!(
@@ -179,7 +183,7 @@ fn a_differing_learner_or_voter_is_named_with_its_tables() {
             ("learner", answer(9, &[("jobs", 5, "k"), ("extra", 0, "")])),
         ],
     )];
-    let report = latest_report(&checks, &members, 1).unwrap();
+    let report = latest_report(&checks, &members, 1).expect("replica check fixture");
     assert_eq!(report.state, ReplicaCheckState::Complete);
     assert_eq!(report.applied_index, Some(9));
     assert!(report.undecided_tables.is_empty());
@@ -219,9 +223,9 @@ fn an_answer_from_another_entry_is_missing_not_different() {
             ("c", answer(12, &[("jobs", 3, "later")])),
         ],
     )];
-    let running = latest_report(&checks, &members, SETTLE_MS - 1).unwrap();
+    let running = latest_report(&checks, &members, SETTLE_MS - 1).expect("replica check fixture");
     assert_eq!(running.state, ReplicaCheckState::Running);
-    let settled = latest_report(&checks, &members, SETTLE_MS).unwrap();
+    let settled = latest_report(&checks, &members, SETTLE_MS).expect("replica check fixture");
     assert_eq!(settled.state, ReplicaCheckState::Incomplete);
     assert_eq!(settled.missing_nodes, ["c"]);
     assert!(settled.mismatches.is_empty());
@@ -238,7 +242,7 @@ fn voters_without_a_majority_name_the_table_and_no_node() {
             ("b", answer(9, &[("files", 4, "f"), ("jobs", 3, "x")])),
         ],
     )];
-    let report = latest_report(&checks, &members, 1).unwrap();
+    let report = latest_report(&checks, &members, 1).expect("replica check fixture");
     assert_eq!(report.undecided_tables, ["jobs"]);
     assert!(report.mismatches.is_empty());
 }
@@ -248,7 +252,7 @@ fn a_running_check_does_not_hide_the_last_settled_one() {
     let members = [member("a", true), member("b", true)];
     let agreed = [("a", answer(9, SAME)), ("b", answer(9, SAME))];
     let checks = [check(2, 100, &[]), check(1, 0, &agreed)];
-    let report = latest_report(&checks, &members, 200).unwrap();
+    let report = latest_report(&checks, &members, 200).expect("replica check fixture");
     assert_eq!(
         (report.check_id, report.state),
         (1, ReplicaCheckState::Complete)
@@ -263,6 +267,6 @@ fn a_running_check_does_not_hide_the_last_settled_one() {
             ..member("c", true)
         },
     ];
-    let report = latest_report(&checks, &stopped, 200).unwrap();
+    let report = latest_report(&checks, &stopped, 200).expect("replica check fixture");
     assert_eq!(report.state, ReplicaCheckState::Complete);
 }
