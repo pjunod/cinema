@@ -785,6 +785,11 @@ async fn a_direct_play_the_journal_refused_gives_its_owner_slot_back() {
             )
             .await;
         assert!(refused.is_err(), "the charge cannot be stored");
+        assert_eq!(
+            node.state.transcode.fixture_local_direct_custody(),
+            (1, 0),
+            "the play was refused after it took its owner slot"
+        );
         journal
             .execute_batch("ROLLBACK")
             .expect("the disk recovers");
