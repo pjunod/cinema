@@ -1,0 +1,8 @@
+# The arrows could not reach the full-screen guide's paging or Close.
+[[fixes]]
+id = "android.tv-full-screen-guide-paging-reachable"
+commits = ["86f77aaa6060fbc0f629cb8afbf4be437986d808"]
+source = "clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvGuideUi.kt"
+source_anchor = 'if ((encore || abovePaging != null) && paging != null) pagingFocus.requestFocus() else onToolbarBoundary()'
+test = "clients/android/app/src/androidTest/java/tv/plurx/app/livetv/LiveTvFullscreenFocusTest.kt"
+test_anchor = '@Test fun theFullScreenGuidesCloseAndPagingAreReachableWithTheArrows() {'
