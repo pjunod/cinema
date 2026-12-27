@@ -52,6 +52,8 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.zIndex
@@ -458,6 +460,10 @@ internal fun <T> MediaCardRow(
         val remembers = LocalTvFocusStyle.current == TvFocusStyle.Marquee
         val lastCard = remember { mutableStateOf<FocusRequester?>(null) }
         val railBeside = LocalShellStartInset.current > 0.dp
+        // A remote's Left and Right are the screen's; a right-to-left row ends at the left.
+        val leftToRight = LocalLayoutDirection.current == LayoutDirection.Ltr
+        val pastLast = if (leftToRight) FocusDirection.Right else FocusDirection.Left
+        val pastFirst = if (leftToRight) FocusDirection.Left else FocusDirection.Right
         CompositionLocalProvider(LocalRemoteItemPrefix provides remotePrefix) {
         LazyRow(
             state = remoteRowState,
@@ -473,7 +479,7 @@ internal fun <T> MediaCardRow(
                     // would go on to whatever is furthest right on the page, in
                     // another section. Only a rail beside the page is past the first.
                     onExit = {
-                        if (requestedFocusDirection == FocusDirection.Right || requestedFocusDirection == FocusDirection.Left && !railBeside) cancelFocusChange()
+                        if (requestedFocusDirection == pastLast || requestedFocusDirection == pastFirst && !railBeside) cancelFocusChange()
                     }
                 }
                 .focusGroup(),

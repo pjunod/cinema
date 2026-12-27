@@ -12,7 +12,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -72,5 +74,27 @@ class ShelfEndFocusTest {
         rig.focus("Rail")
         rig.press(Key.DirectionRight); assertTrue(rig.focused, "Low Water" in rig.focused)
         rig.press(Key.DirectionLeft); assertTrue(rig.focused, "Rail" in rig.focused)
+    }
+
+    /** Right to left, the rail stands at the right, before the first card, and the last card is at the left. */
+    @Test fun aRightToLeftRowIsLeftForTheRailAndEndsAtItsLastCard() {
+        rig.host(encore = false) {
+            CompositionLocalProvider(LocalShellStartInset provides 88.dp, LocalLayoutDirection provides LayoutDirection.Rtl) {
+                Column {
+                    Row {
+                        TvTextButton(onClick = {}) { androidx.compose.material3.Text("Rail") }
+                        MediaRow("Next up", listOf(film(1, "Low Water"), film(2, "Ash"))) {}
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                        TvTextButton(onClick = {}) { androidx.compose.material3.Text("Group by") }
+                    }
+                }
+            }
+        }
+        rig.focus("Rail")
+        rig.press(Key.DirectionLeft); assertTrue(rig.focused, "Low Water" in rig.focused)
+        rig.press(Key.DirectionLeft, 3); assertTrue(rig.focused, "Ash" in rig.focused)
+        rig.press(Key.DirectionRight); assertTrue(rig.focused, "Low Water" in rig.focused)
+        rig.press(Key.DirectionRight); assertTrue(rig.focused, "Rail" in rig.focused)
     }
 }
