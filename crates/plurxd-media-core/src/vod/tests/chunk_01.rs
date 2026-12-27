@@ -814,7 +814,9 @@ async fn activate_control_route_with_recipe(
         publication_ready_at_ms: plurx_core::domain::MEDIA_SESSION_PUBLICATION_BLOCKED,
         media_origin_ms: 0,
         now_ms,
-        lease_expires_at_ms: now_ms + 60_000,
+        // A serving node renews this lease; no fixture does. It has to outlive
+        // the whole test, or its later durable writes are refused as unowned.
+        lease_expires_at_ms: now_ms + 900_000,
     };
     store
         .activate_media_session(&activation)
