@@ -996,6 +996,7 @@ class Controller internal constructor(
     /** Tunnelled playback that cannot start falls back to ordinary playback ([TunnelingRecovery]). */
     private val tunneling = TunnelingRecovery(
         remembered = { TunnelingMemory.refused(tunnelingRoute()) },
+        here = builtPlayer.tunnelingRefusals,
         proved = { kind, evidence ->
             val remembered = TunnelingMemory.record(context, tunnelingRoute(), kind)
             playbackTelemetry.report(
@@ -1011,8 +1012,7 @@ class Controller internal constructor(
     /** The player whose tunnelling request this controller turned off, if any. */
     private var tunnelingWithheldOn: ExoPlayer? by mutableStateOf(null)
 
-    private fun tunnelingRoute(): String =
-        TunnelingMemory.routeKey(Caps.audioOutputRoute(context)?.devices?.map { it.type })
+    private fun tunnelingRoute(): String = TunnelingMemory.currentRoute(context)
 
     private fun selectorTunneling(target: ExoPlayer = player): Boolean =
         (target.trackSelector as? DefaultTrackSelector)?.parameters?.tunnelingEnabled == true
@@ -1072,6 +1072,11 @@ class Controller internal constructor(
      * kind of sound the selected track is expected to carry. The expectation
      * is the sink's own rule (a coded format the output takes is passed
      * through); [noteSoundTrackOpened] corrects it from the track itself.
+     *
+     * This runs after the selection, when the playback thread may already be
+     * opening the sound track. A refusal remembered for the device is in the
+     * selection itself ([RefusedTunnelingAudioRenderer]); what this adds then
+     * is the request, the note in playback info and the report.
      */
     private fun anticipateSoundTrack(tracks: Tracks) {
         val requested = selectorTunneling()
@@ -1086,11 +1091,7 @@ class Controller internal constructor(
         reportTunnelingWithheld(kind, "selected")
     }
 
-    private fun passthroughEncoding(format: Format): Int? = runCatching {
-        androidx.media3.exoplayer.audio.AudioCapabilities
-            .getCapabilities(context, PLURX_MEDIA_AUDIO_ATTRIBUTES, null)
-            .getEncodingAndChannelConfigForPassthrough(format, PLURX_MEDIA_AUDIO_ATTRIBUTES)?.first
-    }.getOrNull()
+    private fun passthroughEncoding(format: Format): Int? = expectedPassthroughEncoding(context, format)
 
     /** The track itself says what kind of sound it carries and whether it is tunnelled. */
     private fun noteSoundTrackOpened(config: AudioSink.AudioTrackConfig) {
@@ -8508,6 +8509,7 @@ class BuiltPlayer internal constructor(
     internal val continuousSources: ContinuousSourceRegistry = ContinuousSourceRegistry(),
     internal val continuousOutput: ContinuousOutputEvidence = ContinuousOutputEvidence(),
     internal val videoDecoderEvidence: VideoDecoderEvidence = VideoDecoderEvidence(),
+    internal val tunnelingRefusals: TunnelingRefusals = TunnelingRefusals(),
 )
 
 @UnstableApi
@@ -8553,6 +8555,7 @@ private fun buildPipeline(context: Context, vm: AppViewModel, role: PlayerRole):
     val continuousSources = ContinuousSourceRegistry()
     val continuousOutput = ContinuousOutputEvidence()
     val videoDecoderEvidence = VideoDecoderEvidence()
+    val tunnelingRefusals = TunnelingRefusals()
     val player = PlurxPlayerBuilder(context, role).build(
         dataSource = Net.dataSourceFactory(),
         audioLanguage = vm.audioLang,
@@ -8560,6 +8563,7 @@ private fun buildPipeline(context: Context, vm: AppViewModel, role: PlayerRole):
         continuousSources = continuousSources,
         continuousOutput = continuousOutput,
         videoDecoderEvidence = videoDecoderEvidence,
+        tunnelingRefusals = tunnelingRefusals,
     )
     player.addAnalyticsListener(object : AnalyticsListener {
         override fun onMediaItemTransition(eventTime: AnalyticsListener.EventTime, mediaItem: MediaItem?, reason: Int) {
@@ -8575,7 +8579,7 @@ private fun buildPipeline(context: Context, vm: AppViewModel, role: PlayerRole):
             autoTransfers.discard(loadEventInfo.uri.toString())
         }
     })
-    return BuiltPlayer(player, progressiveMediaOrigin, autoTransfers, continuousSources, continuousOutput, videoDecoderEvidence)
+    return BuiltPlayer(player, progressiveMediaOrigin, autoTransfers, continuousSources, continuousOutput, videoDecoderEvidence, tunnelingRefusals)
 }
 
 // Keep the pending language choice tied to one of the two supported caption tasks.

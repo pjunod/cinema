@@ -473,6 +473,41 @@ class Case(unittest.TestCase):
             "operations": [Fake("ops", events)]}), 1)
         self.assertNotIn("validation:skip", state["passes"])
 
+    def test_only_a_skip_reviewed_for_the_ci_image_is_not_a_failure(self):
+        """An effort run failed with 2616 tests run, none failed and one reviewed skip."""
+        self.assertIn("operations:test_dv_two_track_reader.TwoTrackReader.test_transport_stream",
+                      receipts.reviewed_skips())
+        with patch.object(receipts, "reviewed_skips", return_value={"operations:meant"}):
+            for validation, operations, expected in (
+                    ("pass", "skip", 0),   # reviewed
+                    ("skip", "skip", 1),   # the validation skip of the same name is not
+                    ("fail", "skip", 1)):  # a reviewed skip hides no failure
+                with self.subTest(validation=validation):
+                    state, events = journal(), []
+                    suites = {"validation": [Fake("meant", events, validation)],
+                              "operations": [Fake("meant", events, operations)]}
+                    self.assertEqual(self.execute(state, suites), expected)
+                    # Never a pass, so the next run tries it again.
+                    self.assertNotIn("operations:meant", state["passes"])
+                    self.assertTrue(state["complete"])
+
+    def test_a_skip_of_the_numpy_control_fails_although_the_image_probe_expects_it(self):
+        from validation import selected_python_dependencies as dependencies
+
+        control = dependencies.CASE.split(":", 1)[1]
+        self.assertIn("operations:" + control, receipts.reviewed_skips())
+        for outcome, expected in (("skip", 1), ("pass", 0)):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as root, \
+                    patch.object(receipts, "SourceApplicability"), \
+                    patch.object(receipts, "discover", side_effect={
+                        "validation": [Fake("val", [])], "operations": [Fake(control, [])]}.__getitem__), \
+                    patch.object(dependencies, "requirements_for_operations"), \
+                    patch.object(dependencies, "stage"), patch.object(dependencies, "verify_staged"), \
+                    patch.object(dependencies, "IsolatedRgb16Case", return_value=Fake(control, [], outcome)), \
+                    patch("sys.stderr", new=io.StringIO()), patch("sys.stdout", new=io.StringIO()):
+                state = {**journal(), "applicability_commit": COMMIT}
+                self.assertEqual(receipts.execute(state, Path(root) / "receipt.json"), expected)
+
     def test_isolation_corruption_and_incomplete_refuse(self):
         state = journal()
         state["complete"] = True
@@ -546,7 +581,9 @@ class Case(unittest.TestCase):
             def get(self, path):
                 return {"id": 7}
 
-            def pages(self, *args, **kwargs):
+            def pages(self, path, query=None):
+                # The unfiltered list takes the forge longer than the request timeout.
+                assert (path, query) == ("/pulls", {"state": "open", "head": "codex/fix"})
                 return self.pulls
         valid = {"number": 42, "head": {"ref": "codex/fix", "sha": COMMIT,
                                           "repo": {"id": 7}},
