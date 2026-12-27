@@ -115,10 +115,12 @@ struct LibraryView: View {
                         // title and metadata still fit under it.
                         tvPreamble
                         stateContent.padding(.bottom, 36)
-                            .remoteContentBack(to: "library:view") {
-                                // Where Back left the content; Down returns there.
-                                toolbarReturn = contentBookmark
-                            }
+                    }
+                    // Around the preamble too: Back on Clear filters or Retry
+                    // left the library.
+                    .remoteContentBack(to: "library:view") {
+                        // Where Back left the content; Down returns there.
+                        toolbarReturn = contentBookmark
                     }
                     #else
                     stateContent.padding(.bottom, 36)
