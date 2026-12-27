@@ -3277,6 +3277,33 @@ fn an_ask_arriving_while_the_slot_is_busy_is_dispatched_once_it_frees() {
     );
 }
 
+/// A session whose own handoff is unsettled is given no successor, so a
+/// dispatch it could not act on is taken back and made by a later exchange.
+#[test]
+fn a_deferred_ask_is_dispatched_again_and_a_replaced_one_is_not() {
+    let mut state = ControlState::default();
+    let first = selection_at(QualitySelection::Auto {
+        height: None,
+        candidate_id: None,
+    });
+    let second = selection_at(QualitySelection::Manual { height: 720 });
+    let third = selection_at(QualitySelection::Manual { height: 1080 });
+    assert!(!state.observe(&first, None).dispatch_preparation);
+
+    assert!(state.observe(&second, None).dispatch_preparation);
+    state.defer_preparation_ask(&second.desired().digest());
+    assert!(
+        state.observe(&second, None).dispatch_preparation,
+        "the ask is still the viewer's and nothing was staged for it"
+    );
+    assert!(!state.observe(&second, None).dispatch_preparation);
+
+    // A deferral that lands after the viewer moved on changes nothing.
+    assert!(state.observe(&third, None).dispatch_preparation);
+    state.defer_preparation_ask(&second.desired().digest());
+    assert!(!state.observe(&third, None).dispatch_preparation);
+}
+
 /// A packet the server refused cannot move what the viewer is understood
 /// to want.
 ///
@@ -5651,6 +5678,48 @@ async fn preparation_ownership_transfers_before_a_dropped_actor_reply() {
     .expect("durable owner receives the accepted directive");
     assert_eq!(admission.accepted.load(Ordering::Acquire), 1);
     assert!(handle.may_commit_preparation(&staged_incarnation_id).await);
+    handle.abort_actor_for_test();
+}
+
+/// The rolling engine's half of a deferred ask: the command has to reach the
+/// actor, and ahead of the exchange that follows it.
+#[tokio::test]
+async fn a_deferred_ask_reaches_the_actor_before_the_next_exchange() {
+    let handle = RollingControlHandle::spawn_for_test("session-start");
+    let mut request = request();
+    let mut dispatched = Vec::new();
+    for (sequence, height, defer) in [
+        (1, None, false),
+        (2, Some(480), true),
+        (3, Some(480), false),
+        (4, Some(480), false),
+    ] {
+        request.sequence = sequence;
+        if let Some(height) = height {
+            request.selection.quality = QualitySelection::Manual { height };
+        }
+        let accepted = handle
+            .control(LocalControlRequest {
+                session_id: "unused",
+                generation: &request.generation,
+                owner_node_id: "node-a",
+                owner_epoch: request.control_epoch,
+                client_instance_id: &request.client_instance_id,
+                sequence: request.sequence,
+                snapshot: PlaybackDemandSnapshot::from(&request),
+                prepared_successor: PreparedSuccessorObservation::Absent,
+            })
+            .await
+            .expect("accepted exchange");
+        dispatched.push(accepted.selection.dispatch_preparation);
+        if defer {
+            handle
+                .defer_preparation_ask(&request.selection.desired().digest())
+                .await;
+        }
+        tokio::time::sleep(MIN_CONTROL_INTERVAL + Duration::from_millis(20)).await;
+    }
+    assert_eq!(dispatched, [false, true, true, false]);
     handle.abort_actor_for_test();
 }
 
@@ -10785,10 +10854,10 @@ async fn preparation_executor_commits_a_staged_successor() {
     // **And nothing calls it, which is a hole rather than a design.** An
     // activation has `settle_activation_predecessor` to finish the job; a
     // commit has no equivalent, so the successor this test just made
-    // current is refused on both planes from its very first request —
-    // `classify_durable_route` answers `OwnerTransition` for any non-zero
-    // fence and `control_owner_refusal` refuses control on the same
-    // predicate. The pointer moved and the viewer got nothing.
+    // current stays unsettled: `classify_durable_route` answers
+    // `OwnerTransition` for any non-zero fence. Media and control exchanges
+    // are admitted by the prepared marker and the moved pointer; everything
+    // else waits.
     //
     // **Do not fix that by publishing here.** Publishing is only half the
     // transaction and the wrong half first. A committed successor has no
