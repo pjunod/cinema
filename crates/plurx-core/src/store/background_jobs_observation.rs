@@ -381,6 +381,9 @@ pub(crate) const RETRYABLE_KINDS_SQL: &str =
 ///   own packets end before the duration that stream declares. The plain
 ///   `index_video_shortfall` is no verdict: it is what a pass that did not
 ///   check its reads records, and running it again settles which it was.
+/// - `fragment_index_build` / `source_video_damaged`: the pass read the whole
+///   source without a read or demux error, and its video holds NAL units
+///   that do not parse, so no complete index of it can be built.
 /// - `media_probe` / `probe_refused`: FFprobe ran to completion and refused
 ///   the file ([`ProbeError::is_file_verdict`](crate::error::ProbeError)). A
 ///   probe that could not run retries as `probe_failed`.
@@ -388,8 +391,10 @@ pub(crate) const RETRYABLE_KINDS_SQL: &str =
 pub fn failure_is_file_verdict(kind: &str, code: &str) -> bool {
     matches!(
         (kind, code),
-        ("fragment_index_build", "unsupported" | "source_video_short")
-            | ("media_probe", "probe_refused")
+        (
+            "fragment_index_build",
+            "unsupported" | "source_video_short" | "source_video_damaged"
+        ) | ("media_probe", "probe_refused")
     )
 }
 
@@ -403,7 +408,7 @@ macro_rules! file_verdict_sql {
             $kind,
             " = 'fragment_index_build' AND COALESCE(",
             $code,
-            ", '') IN ('unsupported','source_video_short'))",
+            ", '') IN ('unsupported','source_video_short','source_video_damaged'))",
             " OR (",
             $kind,
             " = 'media_probe' AND COALESCE(",
@@ -1170,7 +1175,11 @@ macro_rules! artwork_unheld_sql {
 ///   targets the node that takes it). Only when the job's own requests are
 ///   no longer known (no `analysis` waiter) does the source alone decide.
 ///   `submitted` reads `running`, `ready` reads `succeeded`; once a request
-///   has a job, that job is the later run.
+///   has a job, that job is the later run. A forced request (the
+///   administrator retry) names a generation of its own, which is part of its
+///   job's `cache_key` and so of its `dedupe_key`: that job is found through
+///   the request, and is the same work when it reads the same source bytes
+///   with the same `pipeline_digest`. A cancelled one is passed over.
 /// - `subtitle_text_model_operation` and `subtitle_model_operation` also: a
 ///   newer operation for the same node and model (`target_node_id` and
 ///   `model_id` of the payload), under any key. The self-install pass keys
@@ -1216,6 +1225,23 @@ pub(super) fn later_run_ctes(originals: &str) -> String {
         OR NOT EXISTS (SELECT 1 FROM background_job_waiters served JOIN analysis_requests own
             ON own.request_id = served.request_id
           WHERE served.job_id = original.id AND served.request_scope = 'analysis'))))
+  UNION ALL
+  SELECT original.id, run.id,
+    CASE run.state WHEN 'cancelling' THEN 'running' ELSE run.state END,
+    run.created_at_ms, run.state IN {SUPERSEDING_RUN_STATES_SQL}
+  FROM {originals} original JOIN analysis_requests request ON request.component = 'fragment_index'
+    AND request.file_id = json_extract(original.payload_json, '$.file_id')
+    AND request.source_size = json_extract(original.payload_json, '$.source_size')
+    AND request.source_mtime = json_extract(original.payload_json, '$.source_mtime')
+  JOIN background_job_waiters linked ON linked.request_scope = 'analysis'
+    AND linked.request_id = request.request_id
+  JOIN background_jobs run ON run.id = linked.job_id AND run.kind = original.kind
+    AND run.dedupe_key != original.dedupe_key AND run.state != 'cancelled'
+    AND (run.created_at_ms > original.created_at_ms
+      OR (run.created_at_ms = original.created_at_ms AND run.id > original.id))
+    AND json_extract(run.payload_json, '$.source_sha256') = json_extract(original.payload_json, '$.source_sha256')
+    AND json_extract(run.payload_json, '$.pipeline_digest') = json_extract(original.payload_json, '$.pipeline_digest')
+  WHERE original.kind = 'fragment_index_build'
   UNION ALL
   SELECT original.id, run.id,
     CASE run.state WHEN 'cancelling' THEN 'running' ELSE run.state END,
@@ -1734,6 +1760,7 @@ mod activity_tests {
             for code in [
                 Some("unsupported"),
                 Some("source_video_short"),
+                Some("source_video_damaged"),
                 Some("index_video_shortfall"),
                 Some("index_process_failed"),
                 Some("probe_refused"),
@@ -1757,6 +1784,10 @@ mod activity_tests {
         assert!(super::failure_is_file_verdict(
             "fragment_index_build",
             "source_video_short"
+        ));
+        assert!(super::failure_is_file_verdict(
+            "fragment_index_build",
+            "source_video_damaged"
         ));
         assert!(!super::failure_is_file_verdict(
             "fragment_index_build",

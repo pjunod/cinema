@@ -4662,6 +4662,11 @@ fn sibling_pipe() -> std::io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd
 /// scan refused for anything but the source's own configuration (a truncated
 /// stream, a parser limit) vouches for nothing either: the plain shortfall
 /// stays, which is not a verdict.
+///
+/// Video content FFmpeg read and could not parse, with no read or demux error
+/// in the pass and an HEVC tap read whole, is `source_video_damaged`: the
+/// units are left out of every index of this file, whether or not it covers
+/// the duration, so that too is a verdict about the file.
 fn finish_header_scans(
     outcomes: &mut [IndexOutcome],
     hevc: bool,
@@ -4683,6 +4688,12 @@ fn finish_header_scans(
     // corrects), so a truncated or corrupt source no longer fails the child.
     // FFmpeg's own messages for it are matched in the stderr scan instead.
     let fault = faults.as_ref().and_then(|faults| faults.fault());
+    // The tap may refuse the same units it parses for itself, so only its
+    // whole read is asked for, not a sound scan.
+    let content = faults
+        .as_ref()
+        .and_then(|faults| faults.content_fault())
+        .filter(|_| !hevc || matches!(evidence, Some(Ok(_))));
     let version = || expectation.source_object_version.clone();
     let tap_unsound = matches!(&evidence, Some(Ok(scan))
         if scan.refusal().is_some() && !scan.refused_configuration());
@@ -4701,7 +4712,15 @@ fn finish_header_scans(
             }
             _ => continue,
         };
-        if let Some(fault) = fault {
+        if let Some(content) = content {
+            *outcome = IndexOutcome::Failed(Box::new(IndexFailure::new(
+                IndexFailureCode::SourceVideoDamaged,
+                format!(
+                    "ffmpeg could not parse part of the source's video ({content}) and left it out; the index is incomplete"
+                ),
+                rows,
+            )));
+        } else if let Some(fault) = fault {
             *outcome = IndexOutcome::Failed(Box::new(IndexFailure::new(
                 IndexFailureCode::IndexProcessFailed,
                 format!(

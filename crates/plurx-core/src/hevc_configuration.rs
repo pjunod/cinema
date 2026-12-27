@@ -73,6 +73,13 @@ const SOURCE_FAULTS: &[&str] = &[
     "Invalid data found when processing input",
     "Input/output error",
 ];
+/// What `filter_units` logs, at error level, for a NAL unit whose own header
+/// does not parse, and which it then leaves out. The packet arrived, so this
+/// is the video's content: every read of the same bytes says it again. The
+/// line quotes the `Invalid data found` text as its reason, which alone is
+/// ambiguous between a read and its content.
+const CONTENT_FAULT: &str = "Failed to parse header of NALU";
+const AMBIGUOUS_FAULT: &str = "Invalid data found when processing input";
 /// The faults that end a live copy's range: the source's video read was
 /// damaged or a packet was dropped before the tap or the canonical output.
 /// The two strerror texts of [`SOURCE_FAULTS`] are left out: a live copy
@@ -101,6 +108,7 @@ const FAULT_KEEP: usize = 64;
 pub struct SourceFaults {
     line: Vec<u8>,
     fault: Option<&'static str>,
+    content: Option<&'static str>,
     markers: &'static [&'static str],
 }
 
@@ -109,6 +117,7 @@ impl Default for SourceFaults {
         Self {
             line: Vec::new(),
             fault: None,
+            content: None,
             markers: SOURCE_FAULTS,
         }
     }
@@ -126,12 +135,29 @@ impl SourceFaults {
 
     /// The first FFmpeg message showing the pass read a damaged source.
     pub fn fault(&self) -> Option<&'static str> {
-        self.fault
+        self.fault.or(self.content)
+    }
+
+    /// The fault, when all the pass reported is content its video filter
+    /// could not parse: no read or demux error, which could be why. The
+    /// damage is then the file's own.
+    pub fn content_fault(&self) -> Option<&'static str> {
+        self.content.filter(|_| self.fault.is_none())
     }
 
     fn search(&mut self) {
         let text = String::from_utf8_lossy(&self.line);
-        self.fault = self.markers.iter().copied().find(|m| text.contains(m));
+        let content = text.contains(CONTENT_FAULT);
+        self.fault = self
+            .markers
+            .iter()
+            .copied()
+            .find(|m| text.contains(m) && !(content && *m == AMBIGUOUS_FAULT));
+        // Only the index pass's scan reads content: a live copy's leaves both
+        // texts out.
+        if content && self.markers.contains(&AMBIGUOUS_FAULT) {
+            self.content = Some(CONTENT_FAULT);
+        }
     }
 
     pub fn feed(&mut self, bytes: &[u8]) {
@@ -335,6 +361,43 @@ mod tests {
             b"[mp4 @ 0x1] Non-monotonic DTS in output stream 0:0; previous: 2000, current: 672; changing to 2001.\n",
         );
         assert!(faults.fault().is_none());
+        assert!(faults.content_fault().is_none());
+    }
+
+    /// Content the video filter could not parse is told from a damaged read,
+    /// and any read or demux error in the same pass wins, in either order.
+    #[test]
+    fn unparsed_video_content_is_a_fault_of_the_file_unless_a_read_failed_too() {
+        let unparsed = "[filter_units @ 0x5fee869bce80] Failed to parse header of NALU (type 16): \"Invalid data found when processing input\". Skipping NALU.\n";
+        let scan = |texts: &[&str]| {
+            let mut faults = SourceFaults::default();
+            for text in texts {
+                faults.feed(text.as_bytes());
+            }
+            faults
+        };
+        let faults = scan(&[unparsed, "frame= 1 fps=0\r", unparsed]);
+        assert!(faults.fault().is_some());
+        assert!(faults.content_fault().is_some());
+        for read in [
+            "in.mkv: Input/output error\n",
+            "in.mkv: Invalid data found when processing input\n",
+            "[in#0/matroska @ 0x1] Error during demuxing: Invalid data\n",
+            "[in#0/mov,mp4 @ 0x1] corrupt input packet in stream 0\n",
+        ] {
+            for texts in [[unparsed, read], [read, unparsed]] {
+                let faults = scan(&texts);
+                assert!(faults.fault().is_some(), "{texts:?}");
+                assert!(faults.content_fault().is_none(), "{texts:?}");
+            }
+        }
+        // Another thread's read error glued onto the line still wins.
+        let glued = unparsed.replace(". Skipping", ". in.mkv: Input/output error Skipping");
+        assert!(scan(&[&glued]).content_fault().is_none());
+        // A live copy's scan keeps leaving both texts out.
+        let mut live = SourceFaults::for_live_copy();
+        live.feed(unparsed.as_bytes());
+        assert!(live.fault().is_none());
     }
 
     /// A node-local refusal written by an older reader is analysed again,
