@@ -6,6 +6,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Json;
 use serde_json::{json, Value};
+use tokio::sync::Notify;
 
 use super::*;
 use crate::domain::{ItemKind, LibraryKind, MetadataPatch, NewItem, NewLibrary};
@@ -26,7 +27,8 @@ enum Answer {
     File(&'static [u8]),
     Status(u16),
     RetryAfter(u64),
-    Stall,
+    /// Says that the request arrived, then never answers it.
+    Stall(Arc<Notify>),
 }
 
 impl Answer {
@@ -40,7 +42,10 @@ impl Answer {
                 [(header::RETRY_AFTER, seconds.to_string())],
             )
                 .into_response(),
-            Self::Stall => std::future::pending().await,
+            Self::Stall(arrived) => {
+                arrived.notify_one();
+                std::future::pending().await
+            }
         }
     }
 }
@@ -293,18 +298,41 @@ async fn a_refused_key_stops_the_pass_and_marks_nothing() {
 
 /// A host that stops answering costs one deadline, not one per title. The
 /// title that met it waits a day, so it does not lead the next pass too.
+///
+/// The clock skips the deadline only once a request has reached the stalled
+/// route, so a slow machine cannot spend it earlier. One deadline is proved by
+/// what was asked: a pass that went on would ask about the next title.
 #[tokio::test]
 async fn a_stalled_host_ends_the_pass_and_marks_only_the_title_that_met_it() {
+    let arrived = Arc::new(Notify::new());
+    let stall = Answer::Stall(Arc::clone(&arrived));
     for (list, file, asked) in [
-        (Answer::Stall, Answer::File(PNG), 1),
-        (english_logo(), Answer::Stall, 2),
+        (stall.clone(), Answer::File(PNG), &["/movie/1/images"][..]),
+        (
+            english_logo(),
+            stall,
+            &["/movie/1/images", "/original/1.png"][..],
+        ),
     ] {
         let (fixture, items) = Fixture::matched(3).await;
         let mock = Mock::start(list, file).await;
-        let started = std::time::Instant::now();
-        assert_eq!(fixture.pass(&mock.client()).await, 0);
-        assert!(started.elapsed() < SHORT * 3, "{:?}", started.elapsed());
-        assert_eq!(mock.paths().len(), asked);
+        let client = mock.client();
+        let store = PublicationStore::unfenced(&fixture.store);
+        let titles = fixture.due(0).await;
+        let pass = fetch_title_logos(&store, &client, fixture.dir.path(), &titles);
+        tokio::pin!(pass);
+        let stored = loop {
+            tokio::select! {
+                stored = &mut pass => break stored,
+                () = arrived.notified() => {
+                    tokio::time::pause();
+                    tokio::time::advance(TITLE_LOGO_DEADLINE).await;
+                    tokio::time::resume();
+                }
+            }
+        };
+        assert_eq!(stored, 0);
+        assert_eq!(mock.paths(), asked);
         let due = fixture.due(0).await;
         assert_eq!(
             due.iter().map(|title| title.item_id).collect::<Vec<_>>(),
