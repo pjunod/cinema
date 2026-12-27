@@ -1485,8 +1485,14 @@ class PlaybackControlPreparedReplacementTest {
         assertTrue(committed.contains("\"committed_media_origin_ms\":1800000"), committed)
         assertTrue(committed.contains("\"first_frame_unix_ms\":1788000000000"), committed)
 
+        // The server refuses `switched` without the frame, and with `end`.
+        val switched = ActionAcknowledgement(actionId, AcknowledgementState.SWITCHED, firstFrameUnixMs = 1_788_000_000_000)
+        assertTrue(switched.isValid)
+        assertFalse(switched.copy(firstFrameUnixMs = null).isValid)
+        assertNull(snapshot(demand = PlaybackDemand.END).copy(acknowledgement = switched).sendableAcknowledgement)
+
         assertEquals(
-            listOf("metadata_ready", "buffer_ready", "committed", "failed", "aborted"),
+            listOf("metadata_ready", "buffer_ready", "committed", "switched", "failed", "aborted"),
             AcknowledgementState.entries.map {
                 json.encodeToString(AcknowledgementState.serializer(), it).trim('"')
             },
