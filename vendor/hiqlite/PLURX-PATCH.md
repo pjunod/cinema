@@ -1,7 +1,7 @@
 # Vendored Hiqlite 0.14.0
 
 This directory is the crates.io `hiqlite` 0.14.0 package, licensed under
-Apache-2.0. Plurx carries forty patches for clustered deployments. An
+Apache-2.0. Plurx carries forty-one patches for clustered deployments. An
 upstream release can retire the twelve generic bugs and the one dependency-only
 constraint. Twenty-six patches encode Plurx policies.
 
@@ -51,6 +51,7 @@ made-up URL and prevents the fork from being declared fully tracked.
 | 38 | Stable SQLite plans on the replicated writer | plurx policy | — | Never; use an upstream writer-only configuration once it provides binding-stable plans and preserves schema invalidation. |
 | 39 | 64 MiB page cache on the replicated writer | plurx policy | — | Never; use an upstream writer-only cache configuration once it exists. |
 | 40 | Stage timing on the slow-apply warning | plurx policy | — | Never; Plurx attributes slow applies from production logs. Retire it once upstream reports prepare, execute and recompile figures per applied entry. |
+| 41 | A node holds a committed entry its own storage refuses | generic bug | pending M6 | Upstream release never advances the applied index past an entry that failed for a node-local reason (full disk, I/O, memory, damaged file). |
 
 - `NodeConfig` selects the local node by `Node::id` and rejects duplicate ids.
   Raft ids are durable identities, so a roster such as `1, 3` is valid when an
@@ -744,9 +745,24 @@ patch description remains the historical/local contract; row 19 stays
   Files: `src/store/state_machine/sqlite/apply_stages.rs`,
   `src/store/state_machine/sqlite/mod.rs`, `writer.rs`, `state_machine.rs` and
   `state_machine/apply_diagnostics.rs` beside it, and `src/applied_mark.rs`.
+- A committed entry that fails because of this node (a full disk, an I/O
+  error, no memory) is held and retried, and the applied index stays behind
+  it. Upstream recorded the index before it ran the statement and sent the
+  error only to the leader's caller, so a follower or learner on a full disk
+  skipped entries without a log line and with zero lag, and its replica stayed
+  different for good. A failure every node shares (a constraint, a missing
+  table) is still answered once and passed. A damaged file, or a batch that
+  failed after its first statement, stops the core, keeps the lock file and
+  refuses snapshots, so the next start rebuilds the database. The
+  `a_full_disk_holds_the_entry_until_it_applies`,
+  `a_failure_every_node_shares_is_answered_and_passed`,
+  `a_node_holding_an_entry_still_stops` and
+  `a_half_applied_batch_stops_the_node_and_forces_a_rebuild` tests cover it.
+  Files: `src/store/state_machine/sqlite/writer.rs`,
+  `src/store/state_machine/sqlite/state_machine.rs`, `src/error.rs`.
 
 Remove this vendor when both halves of its exit hold. First, the rows an
-upstream release can retire (rows 1, 8, 9, 10, 11, 17, 18, 19, 26, 28, 32, 34 and 36: the
+upstream release can retire (rows 1, 8, 9, 10, 11, 17, 18, 19, 26, 28, 32, 34, 36 and 41: the
 `generic bug` and `dependency-only` kinds) have met their drop conditions in
 releases Plurx has upgraded to. Second, none of the `plurx policy` rows
 (rows 2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 16, 20, 21, 22, 23, 24, 25, 27, 29, 30, 31, 33, 35, 37, 38, 39 and 40)

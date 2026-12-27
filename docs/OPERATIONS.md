@@ -3006,6 +3006,24 @@ safe, `1` means the complete evidence says no, `2` means configuration or
 authentication is invalid, and `3` means the evidence is incomplete or the
 response is incompatible.
 
+#### A node that cannot store a committed entry
+
+When a node's disk is full, or its database file returns an I/O error, the
+node cannot apply what the cluster has committed. It holds that entry, tries
+again until it succeeds, and applies nothing after it. Its apply lag grows,
+and its log says `this node cannot store a committed entry`, repeated every
+30 seconds. Free the space: the node logs `applied the held entry` and catches
+up by itself. Restarting it does not help while the disk is full. If the node
+is the leader, replicated writes wait with it.
+
+If the log says `this node's database is damaged or half-applied`, the process
+exits, and its next start rebuilds the database from its snapshot and log.
+
+Builds before this change skipped the entry instead: no log line, zero lag,
+and a replica that stayed different from the others. Freeing space or
+restarting does not repair such a node, because its own snapshot carries the
+difference. It has to be rebuilt from a voter.
+
 #### Daily cluster check
 
 1. Open **Settings → Cluster**, press **Refresh**, and read the server
