@@ -2558,28 +2558,7 @@ async fn check_encoded_companion(codec: &str, rate: u32, entry: &str, sibling: b
         .await
         .expect("attested source metadata");
     if sibling {
-        use plurx_core::scan::audio_equivalence::{
-            AudioEquivalenceRecord, PairVerdict, TrackIdentity, Verdict,
-        };
-        let proof = AudioEquivalenceRecord::measured(
-            "fixture",
-            vec![PairVerdict {
-                a: TrackIdentity::of(&file.audio_streams[0]).expect("selected identity"),
-                b: TrackIdentity::of(&file.audio_streams[1]).expect("companion identity"),
-                verdict: Verdict::Equivalent,
-                lag_us: 5000,
-                lag_spread_us: 10,
-                min_score_milli: 990,
-                max_residual_decibel_tenths: -180,
-                windows: 12,
-                voiced: 12,
-                misses: None,
-            }],
-        );
-        rusqlite::Connection::open(&db).expect("open fixture")
-            .execute(
-                "UPDATE files SET probe_json=json_set(probe_json,'$.plurx_audio_equivalence_v1',json(?1)) WHERE id=?2",
-                rusqlite::params![serde_json::to_string(&proof).expect("serialize measurement"),file_id]).expect("publish fixture measurement");
+        record_same_program(&db, &file);
         assert_eq!(
             store
                 .get_file(file_id)
@@ -6003,18 +5982,66 @@ async fn split_copy_admission_prepares_every_soundtrack_only_for_an_eligible_cop
         .is_err());
 }
 
-/// A started title whose soundtracks all begin 120 ms late, so the split's
-/// packet census cannot prove any of them as a source copy.
-struct DelayedSplitStart {
+/// A started AVC title that asked for the indexed split, and the audio its
+/// muxed copy would deliver.
+struct IndexedSplitStart {
     base: tempfile::TempDir,
     manager: TranscodeManager,
     started: StartInfo,
     delivery: plurx_core::playback::audio::AudioDelivery,
 }
 
-async fn start_delayed_split(codec: &str, channels: u8, tracks: usize) -> DelayedSplitStart {
-    use plurx_core::playback::audio::{resolve_audio, AudioAction};
+/// Record the file's first and last soundtracks as measured one programme.
+fn record_same_program(db: &std::path::Path, file: &plurx_core::domain::MediaFile) {
+    use plurx_core::scan::audio_equivalence::{
+        AudioEquivalenceRecord, PairVerdict, TrackIdentity, Verdict,
+    };
+    let identity = |stream: Option<&plurx_core::domain::AudioStream>| {
+        TrackIdentity::of(stream.expect("a soundtrack")).expect("soundtrack identity")
+    };
+    let proof = AudioEquivalenceRecord::measured(
+        "fixture",
+        vec![PairVerdict {
+            a: identity(file.audio_streams.first()),
+            b: identity(file.audio_streams.last()),
+            verdict: Verdict::Equivalent,
+            lag_us: 5000,
+            lag_spread_us: 10,
+            min_score_milli: 990,
+            max_residual_decibel_tenths: -180,
+            windows: 12,
+            voiced: 12,
+            misses: None,
+        }],
+    );
+    let updated = rusqlite::Connection::open(db)
+        .expect("open fixture")
+        .execute(
+            "UPDATE files SET probe_json=json_set(probe_json,'$.plurx_audio_equivalence_v1',json(?1)) WHERE id=?2",
+            rusqlite::params![
+                serde_json::to_string(&proof).expect("serialize measurement"),
+                file.id
+            ],
+        )
+        .expect("publish fixture measurement");
+    assert_eq!(updated, 1);
+}
+
+/// Soundtracks that all begin 120 ms late, so the split's packet census
+/// cannot prove any of them as a source copy.
+async fn start_delayed_split(codec: &str, channels: u8, tracks: usize) -> IndexedSplitStart {
+    start_indexed_split(&vec![codec; tracks], channels, "0.120").await
+}
+
+/// Starts the first of `codecs` for a client that takes only the last one.
+/// Where the two differ, a recorded measurement proves the first and last
+/// soundtracks one programme.
+async fn start_indexed_split(codecs: &[&str], channels: u8, delay: &str) -> IndexedSplitStart {
+    use plurx_core::playback::audio::{resolve_program_audio, AudioAction, AudioSinkEvidence};
     use plurx_core::store::SqliteStore;
+
+    let codec = *codecs.last().expect("a soundtrack");
+    let sibling = codecs[0] != codec;
 
     let base = crate::test_tempdir().expect("indexed split fixture");
     let source = base.path().join("delayed-audio.mp4");
@@ -6028,15 +6055,17 @@ async fn start_delayed_split(codec: &str, channels: u8, tracks: usize) -> Delaye
             "-i",
             "testsrc2=size=320x180:rate=24:duration=6",
             "-itsoffset",
-            "0.120",
+            delay,
             "-f",
             "lavfi",
             "-i",
-            "sine=frequency=440:sample_rate=48000:duration=5.8",
+            // With the encoder's 256-sample delay this fills whole 1536-sample
+            // packets: a partial last one could not be proved for a copy.
+            "sine=frequency=440:sample_rate=48000:duration=5.8,atrim=end_sample=277760",
             "-map",
             "0:v",
         ])
-        .args(std::iter::repeat_n(["-map", "1:a"], tracks).flatten())
+        .args(std::iter::repeat_n(["-map", "1:a"], codecs.len()).flatten())
         .args([
             "-c:v",
             "libx264",
@@ -6046,11 +6075,15 @@ async fn start_delayed_split(codec: &str, channels: u8, tracks: usize) -> Delaye
             "48",
             "-pix_fmt",
             "yuv420p",
-            "-c:a",
-            codec,
             "-ac",
             &channels.to_string(),
         ])
+        .args(
+            codecs
+                .iter()
+                .enumerate()
+                .flat_map(|(track, codec)| [format!("-c:a:{track}"), (*codec).to_owned()]),
+        )
         .arg(&source)
         .output()
         .expect("make delayed audio fixture");
@@ -6059,7 +6092,8 @@ async fn start_delayed_split(codec: &str, channels: u8, tracks: usize) -> Delaye
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
+    let db = base.path().join("test.db");
+    let store: Arc<dyn Store> = Arc::new(SqliteStore::open(&db).expect("store"));
     let probe = plurx_core::scan::probe::probe(&source)
         .await
         .expect("source probe");
@@ -6085,6 +6119,9 @@ async fn start_delayed_split(codec: &str, channels: u8, tracks: usize) -> Delaye
         .put_setting(plurx_core::store::keys::SW_POOL_THREADS, "8")
         .await
         .expect("software pool");
+    if sibling {
+        record_same_program(&db, &seeded);
+    }
     let file = store
         .get_file(file_id)
         .await
@@ -6119,7 +6156,17 @@ async fn start_delayed_split(codec: &str, channels: u8, tracks: usize) -> Delaye
         sink.max_channels = channels;
         claim.sinks.push(sink);
     }
-    let delivery = resolve_audio(
+    if sibling {
+        for sink in &mut claim.sinks {
+            sink.evidence = Some(AudioSinkEvidence {
+                decode: true,
+                ..AudioSinkEvidence::default()
+            });
+        }
+    }
+    let delivery = resolve_program_audio(
+        &file.audio_streams,
+        &file.audio_equivalence,
         file.audio_streams.first(),
         &claim.profile(),
         claim.muxed_copy_route(),
@@ -6131,6 +6178,10 @@ async fn start_delayed_split(codec: &str, channels: u8, tracks: usize) -> Delaye
             codec: codec.into(),
             channels,
         }
+    );
+    assert_eq!(
+        delivery.delivered_index(Some(0)),
+        Some(if sibling { codecs.len() as i64 - 1 } else { 0 })
     );
     let mut request = SessionRequest {
         kind: SessionKind::Copy {
@@ -6153,20 +6204,37 @@ async fn start_delayed_split(codec: &str, channels: u8, tracks: usize) -> Delaye
         ..reopen_request(file_id, "delayed-split-start", "unused", "unused")
     };
     request.prepare_vod_copy_layout();
-    // The split itself prepares: only the copy proof is missing.
+    // The split itself prepares: only the selected track's copy is missing.
     let soundtracks = manager
         .prepare_vod_split_soundtracks(&request, &file, None)
         .await
         .expect("split soundtracks prepare");
-    assert_eq!(soundtracks.len(), tracks);
-    assert!(soundtracks.iter().all(|(_, track)| !track.is_source_copy()));
+    assert_eq!(soundtracks.len(), codecs.len());
+    // The sibling's own proof has a two-second window and is not at stake.
+    let selected = if sibling { 1 } else { codecs.len() };
+    assert!(soundtracks[..selected]
+        .iter()
+        .all(|(_, track)| !track.is_source_copy()));
+    if sibling {
+        // Before the muxed copy's evidence exists the split still gives way,
+        // with the refusal the rolling recovery answers.
+        let cold = create_local_vod(&manager, &request, "test")
+            .await
+            .err()
+            .expect("no copied-audio evidence yet");
+        assert_eq!(
+            crate::transcode::vod_refusal(&cold).map(|(code, _)| code),
+            Some("vod_index_pending"),
+            "{cold}"
+        );
+    }
     // A muxed copy publishes only once its copied-audio evidence exists. Run
     // the real pass, so a late soundtrack it could not prove fails the start.
     manager.vod.prepare_copied_audio_fixture(&file).await;
     let started = create_local_vod(&manager, &request, "test")
         .await
         .expect("VOD start");
-    DelayedSplitStart {
+    IndexedSplitStart {
         base,
         manager,
         started,
@@ -6174,25 +6242,16 @@ async fn start_delayed_split(codec: &str, channels: u8, tracks: usize) -> Delaye
     }
 }
 
-#[tokio::test]
-async fn indexed_split_falls_back_to_muxed_copy_for_delayed_eac3() {
-    let DelayedSplitStart {
-        base,
-        manager,
-        started,
-        delivery,
-    } = start_delayed_split("eac3", 6, 1).await;
-    assert_eq!(
-        started.vod_copy_layout,
-        Some(crate::transcode::VodCopyLayout::Muxed)
-    );
-    assert!(started.playlist_url.ends_with("/index.m3u8"));
-    assert_eq!(started.audio_delivery, Some(delivery));
-
+/// The served muxed init holds one soundtrack, a copied E-AC-3 5.1.
+async fn assert_served_muxed_eac3(
+    base: &tempfile::TempDir,
+    manager: &TranscodeManager,
+    started: &StartInfo,
+) {
     let init = base.path().join("delivered-init.mp4");
     std::fs::write(
         &init,
-        muxed_object(&manager, &started.session_id, "init.mp4").await,
+        muxed_object(manager, &started.session_id, "init.mp4").await,
     )
     .expect("save the served muxed init");
     let report = std::process::Command::new(crate::ffmpeg::ffprobe_bin())
@@ -6200,7 +6259,7 @@ async fn indexed_split_falls_back_to_muxed_copy_for_delayed_eac3() {
             "-v",
             "error",
             "-select_streams",
-            "a:0",
+            "a",
             "-show_entries",
             "stream=codec_name,codec_tag_string,channels",
             "-of",
@@ -6220,6 +6279,24 @@ async fn indexed_split_falls_back_to_muxed_copy_for_delayed_eac3() {
     assert_eq!(streams[0]["codec_name"], "eac3");
     assert_eq!(streams[0]["codec_tag_string"], "ec-3");
     assert_eq!(streams[0]["channels"], 6);
+}
+
+#[tokio::test]
+async fn indexed_split_falls_back_to_muxed_copy_for_delayed_eac3() {
+    let IndexedSplitStart {
+        base,
+        manager,
+        started,
+        delivery,
+    } = start_delayed_split("eac3", 6, 1).await;
+    assert_eq!(
+        started.vod_copy_layout,
+        Some(crate::transcode::VodCopyLayout::Muxed)
+    );
+    assert!(started.playlist_url.ends_with("/index.m3u8"));
+    assert_eq!(started.audio_delivery, Some(delivery));
+
+    assert_served_muxed_eac3(&base, &manager, &started).await;
     manager.stop_session(&started.session_id, "test").await;
 }
 
@@ -6227,7 +6304,7 @@ async fn indexed_split_falls_back_to_muxed_copy_for_delayed_eac3() {
 /// title keeps its split and the viewer keeps in-place language switching.
 #[tokio::test]
 async fn indexed_split_keeps_unproven_stereo_aac_soundtracks_switchable() {
-    let DelayedSplitStart {
+    let IndexedSplitStart {
         base: _base,
         manager,
         started,
@@ -6252,6 +6329,28 @@ async fn indexed_split_with_two_unproven_eac3_soundtracks_keeps_the_selected_cop
         Some(crate::transcode::VodCopyLayout::Muxed)
     );
     assert_eq!(start.started.audio_delivery, Some(start.delivery));
+    start
+        .manager
+        .stop_session(&start.started.session_id, "test")
+        .await;
+}
+
+/// A selected soundtrack the client cannot take has a measured sibling it can.
+/// The muxed copy delivers that sibling, so a split that would encode the
+/// selected soundtrack must not replace it, although it carries the sibling
+/// as an alternate.
+#[tokio::test]
+async fn indexed_split_keeps_the_same_program_sibling_the_muxed_copy_delivers() {
+    // The offset cancels the encoder's delay, so both soundtracks start at
+    // zero and the split can prove the sibling's packets.
+    let start = start_indexed_split(&["ac3", "eac3"], 6, "0.005333").await;
+    assert_eq!(
+        start.started.vod_copy_layout,
+        Some(crate::transcode::VodCopyLayout::Muxed)
+    );
+    assert_eq!(start.delivery.source_index, Some(1));
+    assert_eq!(start.started.audio_delivery, Some(start.delivery));
+    assert_served_muxed_eac3(&start.base, &start.manager, &start.started).await;
     start
         .manager
         .stop_session(&start.started.session_id, "test")
