@@ -604,6 +604,8 @@ final class PlayerController: ObservableObject {
     private var progressiveCaptionObservation: AnyCancellable?
     private var captionOutputObservation: AnyCancellable?
     private var progressiveCaptionTask: Task<Void, Never>?
+    /// Names the newest caption choice, for one still waiting on the first attach.
+    private var progressiveCaptionChoice = 0
     private var manualStoredAIChoice: (viewer: String, request: UUID)?
     // New ordinary sessions have fresh catalogs. Carry the handoff identity
     // until a different subtitle choice takes ownership.
@@ -1402,6 +1404,8 @@ final class PlayerController: ObservableObject {
     }
     private var started = false
     private(set) var loadingTask: Task<Void, Never>?
+    /// The title's first open until it settles, a viewer's retry of it included.
+    private var firstOpen: Task<Void, Never>?
     /// A title owns its decision and all subsequent asynchronous work. A new
     /// title may reuse this controller while an old request is still waking.
     private var lifecycleGeneration = 0
@@ -2846,10 +2850,13 @@ final class PlayerController: ObservableObject {
             return
         }
         #endif
-        Task {
+        let isFirstOpen = recipeRevision.attached == nil
+        let retry = Task {
             guard isCurrentLifecycle(lifecycle) else { return }
             await reopen(at: position)
+            if isFirstOpen, isCurrentLifecycle(lifecycle) { firstOpen = nil }
         }
+        if isFirstOpen { firstOpen = retry }
     }
 
     /// Whether the blocking surface on screen offers another attempt.
@@ -4043,6 +4050,7 @@ final class PlayerController: ObservableObject {
         lifecycleGeneration &+= 1
         loadingTask?.cancel()
         loadingTask = nil
+        firstOpen = nil
         initialDecisionGeneration &+= 1
         initialDecisionDeadlineTask?.cancel()
         initialDecisionDeadlineTask = nil
@@ -4256,7 +4264,9 @@ final class PlayerController: ObservableObject {
         loadingTask = Task {
             await load(startMs: start, lifecycle: lifecycle, generation: generation,
                        file: file, request: request)
+            if isCurrentLifecycle(lifecycle), initialDecisionGeneration == generation { firstOpen = nil }
         }
+        firstOpen = loadingTask
         initialDecisionDeadlineTask = Task {
             guard !Task.isCancelled, isCurrentLifecycle(lifecycle),
                   initialDecisionGeneration == generation, decision == nil else { return }
@@ -5371,6 +5381,7 @@ final class PlayerController: ObservableObject {
         // An attached stream replacement owns the reopen queue until it drains.
         // Retire caption intent through viewerActionEpoch without cancelling
         // that physical owner and stranding its queued newer subtitle change.
+        progressiveCaptionChoice &+= 1
         if !isChangingStream { progressiveCaptionTask?.cancel() }
         progressiveCaptionTask = nil
     }
@@ -5395,14 +5406,59 @@ final class PlayerController: ObservableObject {
     }
 
     private func prepareProgressiveCaptionSelection(replacingAI: Bool = false, _ select: @escaping () -> Bool) {
-        guard started, !player.isExternalPlaybackActive else {
-            showPlaybackNotice("Return playback to this device to show progressive captions.")
-            return
-        }
+        guard progressiveCaptionsCanPlayHere() else { return }
         retireProgressiveCaptionSelection()
         if replacingAI { progressiveCaptions.deselect() }
         deviceCaptions.deselect()
-        let actionEpoch = beginViewerAction(), lifecycle = lifecycleGeneration
+        let actionEpoch = beginViewerAction()
+        guard let opening = firstOpen else {
+            applyProgressiveCaptionSelection(actionEpoch: actionEpoch, select)
+            return
+        }
+        // Until the title's first stream attaches there is no item to take
+        // subtitles off, and until its open settles a default subtitle it
+        // burned in cannot be removed. Wait for the whole open. A seek or quality change meanwhile
+        // moves the viewer epoch without withdrawing this choice, so only its
+        // own token, released by a newer caption or subtitle choice, ends it.
+        selectedSubtitle = nil
+        let lifecycle = lifecycleGeneration, choice = progressiveCaptionChoice
+        let principal = Session.shared.playbackAuthorization.generation
+        progressiveCaptionTask = Task {
+            await opening.value
+            guard isCurrentLifecycle(lifecycle), choice == progressiveCaptionChoice else { return }
+            progressiveCaptionTask = nil
+            guard principal == Session.shared.playbackAuthorization.generation else {
+                objectWillChange.send()
+                return
+            }
+            // A failed open keeps its own message on screen.
+            guard recipeRevision.attached != nil else {
+                if !isPlaybackBlocked { showPlaybackNotice("Captions could not start. Choose them again.") }
+                objectWillChange.send()
+                return
+            }
+            guard progressiveCaptionsCanPlayHere() else {
+                objectWillChange.send()
+                return
+            }
+            applyProgressiveCaptionSelection(actionEpoch: viewerActionEpoch) { [weak self] in
+                if select() { return true }
+                self?.showPlaybackNotice("Captions could not start. Choose them again.")
+                return false
+            }
+        }
+    }
+
+    private func progressiveCaptionsCanPlayHere() -> Bool {
+        guard started, !player.isExternalPlaybackActive else {
+            showPlaybackNotice("Return playback to this device to show progressive captions.")
+            return false
+        }
+        return true
+    }
+
+    private func applyProgressiveCaptionSelection(actionEpoch: Int, _ select: @escaping () -> Bool) {
+        let lifecycle = lifecycleGeneration
         let captionAttempt = snapshotAttempt()
         let route = Self.subtitleSelectionRoute(for: nil, tracks: subtitles,
             activeBurn: activeBurnedSubtitle, isDirectPlayback: isDirectPlayback, activeOverlay: pgsOverlayTrackIndex)
@@ -5501,30 +5557,9 @@ final class PlayerController: ObservableObject {
     }
 
     func selectProgressiveAsset(_ asset: CaptionAsset) {
-        guard started, !player.isExternalPlaybackActive else {
-            showPlaybackNotice("Return playback to this device to show progressive captions.")
-            return
-        }
-        retireProgressiveCaptionSelection()
-        deviceCaptions.deselect()
-        let actionEpoch = beginViewerAction(), lifecycle = lifecycleGeneration
-        let captionAttempt = snapshotAttempt()
-        let route = Self.subtitleSelectionRoute(for: nil, tracks: subtitles,
-            activeBurn: activeBurnedSubtitle, isDirectPlayback: isDirectPlayback, activeOverlay: pgsOverlayTrackIndex)
-        if route == .reopen { recipeRevision.change() }
-        selectedSubtitle = nil
-        progressiveCaptionTask = Task {
-            defer { if attemptStillCurrent(captionAttempt, fence: .progressiveAssetCleanup) { progressiveCaptionTask = nil; objectWillChange.send() } }
-            retainControlSequence(await playbackControl.reportIntent())
-            guard !Task.isCancelled, isCurrentLifecycle(lifecycle), attemptStillCurrent(captionAttempt, fence: .progressiveAssetAfterControl) else { return }
-            let applied = await applySubtitleSelection(nil, route: route, expectedActionEpoch: actionEpoch)
-            guard !Task.isCancelled, isCurrentLifecycle(lifecycle), attemptStillCurrent(captionAttempt, fence: .progressiveAssetAfterSubtitleRemoval), !player.isExternalPlaybackActive else { return }
-            guard applied, activeBurnedSubtitle == nil, !recipeRevision.needsReopen else {
-                showPlaybackNotice("Captions were not selected because subtitle removal did not attach. Try again after the stream change finishes.")
-                return
-            }
-            player.allowsExternalPlayback = false
-            progressiveCaptions.read(asset)
+        prepareProgressiveCaptionSelection {
+            self.progressiveCaptions.read(asset)
+            return true
         }
     }
 
