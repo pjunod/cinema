@@ -855,6 +855,7 @@ struct MediaRow: View {
                             .font(.system(.caption, design: .rounded).weight(.bold))
                         }
                         .shelfActionButtonStyle()
+                        .modifier(EncoreQuietLink())
                         .accessibilityIdentifier("library-open-\(destination.id)")
                         .remoteControl("collection:" + destination.id, label: destination.title) { remoteNavigation.navigate(to: .collection(destination)) }
                     }

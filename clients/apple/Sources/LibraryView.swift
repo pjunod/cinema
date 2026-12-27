@@ -56,13 +56,33 @@ struct LibraryView: View {
         false
         #endif
     }
-    private var presentation: String { chosenPresentation.isEmpty ? (encoreTV ? "grid" : "rows") : chosenPresentation }
+    private var presentation: String { chosenPresentation.isEmpty ? (encoreLayout ? "grid" : "rows") : chosenPresentation }
     private var rows: Bool { presentation != "grid" }
     /// Encore's grid fills the page with whole columns; the other layouts fit
     /// what they can of a fixed width.
+    #if os(tvOS)
     private var posterWidth: CGFloat { encoreTV ? EncoreTVGrid.width(model.posterSize) : model.posterSize.posterWidth }
     private var landscapeWidth: CGFloat { encoreTV ? EncoreTVGrid.landscapeWidth(model.posterSize) : model.posterSize.landscapeWidth }
     private var cardSpacing: CGFloat { encoreTV ? EncoreTVGrid.spacing : 18 }
+    #else
+    @Environment(\.shelfStyle) private var shelfStyle
+    @Environment(\.pageMargin) private var margin
+    @Environment(\.dismiss) private var dismissPage
+    /// The width of the page, and so of Encore's columns.
+    @State private var pageWidth: CGFloat = 0
+    @State private var scrolledPastTitle = false
+    /// What `jumpGroups` was made from.
+    @State private var lettersOf: String?
+    private var shownTitles: String { "\(loadKey):\(filter):\(query)" }
+    private var offersLetters: Bool { sort == .title && !shelfStyle.wide && visibleItems.count > 24 }
+    private var trailingMargin: CGFloat { offersLetters ? EncoreLetterScrubber.width : margin }
+    private var grid: EncoreGridMetrics {
+        EncoreGridMetrics(width: max(1, pageWidth - margin - (rows ? margin : trailingMargin)), wide: shelfStyle.wide, size: model.posterSize)
+    }
+    private var posterWidth: CGFloat { !encoreLayout ? model.posterSize.posterWidth : rows ? shelfStyle.posterWidth(model.posterSize) : grid.cardWidth }
+    private var landscapeWidth: CGFloat { shelfStyle.landscapeWidth(model.posterSize) }
+    private var cardSpacing: CGFloat { encoreLayout ? shelfStyle.spacing : 18 }
+    #endif
 
     private var items: [Item] { state.items }
     private var visibleItems: [Item] { state.visibleItems }
@@ -97,7 +117,10 @@ struct LibraryView: View {
     }
 
     private var columns: [GridItem] {
-        encoreTV ? EncoreTVGrid.columns(model.posterSize) : [GridItem(.adaptive(minimum: model.posterSize.posterWidth), spacing: 18, alignment: .top)]
+        #if os(iOS)
+        if encoreLayout { return grid.items }
+        #endif
+        return encoreTV ? EncoreTVGrid.columns(model.posterSize) : [GridItem(.adaptive(minimum: model.posterSize.posterWidth), spacing: 18, alignment: .top)]
     }
 
     private var searchPrompt: Text? {
@@ -122,60 +145,7 @@ struct LibraryView: View {
 
     var body: some View {
         ScrollViewReader { proxy in
-            VStack(alignment: .leading, spacing: encoreTV ? 0 : 12) {
-                #if !os(tvOS)
-                libraryHeader(proxy: proxy)
-                #endif
-                #if os(tvOS)
-                // One header line: title and count on the left, the tools
-                // and the title filter on the right. It replaces the stacked
-                // title, counter, field and letter index that cost about
-                // 460 pt before the first poster.
-                Group { if encoreTV { encoreToolbar } else { tvToolbar } }
-                    .remoteContentReturn(to: toolbarReturn ?? contentBookmark ?? visibleItems.first.map { "item:\($0.id)" }) { toolbarReturn = nil }
-                #endif
-                ScrollView {
-                    #if os(tvOS)
-                    // However deep the viewer is, one Back returns to the
-                    // toolbar. Back from the toolbar is outside this adapter
-                    // and leaves the library natively.
-                    VStack(alignment: .leading, spacing: 12) {
-                        // Keep the preamble in the results scroll. Only the
-                        // occasional lines (other libraries, clear filters,
-                        // an incomplete load) remain; the one-line header
-                        // above is short enough that a whole poster card,
-                        // title and metadata still fit under it.
-                        if encoreTV {
-                            // Encore's Back leaves the page (contract §4.2).
-                            encorePreamble
-                            stateContent
-                                .padding(.top, EncoreTVBrowseMetrics.contentGap)
-                                .padding(.bottom, 60)
-                        } else {
-                        tvPreamble
-                        stateContent.padding(.bottom, 36)
-                            .remoteContentBack(to: "library:view") {
-                                // Where Back left the content; Down returns there.
-                                toolbarReturn = contentBookmark
-                            }
-                        }
-                    }
-                    #else
-                    stateContent.padding(.bottom, 36)
-                    #endif
-                }
-                .encorePageScroll()
-                .accessibilityIdentifier("library-results")
-                #if os(tvOS)
-                // Bound the results focus section to its viewport, so titles
-                // scrolled above it cannot compete with the fixed toolbar.
-                .focusSection()
-                #endif
-                #if os(iOS)
-                .refreshable { await load() }
-                #endif
-            }
-            .pageMargin()
+            page(proxy)
             .background(Palette.bg.ignoresSafeArea())
             #if os(tvOS)
             // One section for the whole page: Down from the tabs returns to the
@@ -188,7 +158,11 @@ struct LibraryView: View {
             .navigationBarTitleDisplayMode(.inline)
             #endif
             #if os(iOS)
-            .toolbar { libraryToolbar }
+            .toolbar { if !encoreLayout { libraryToolbar } }
+            // Encore draws the title, count and Back itself.
+            .toolbar(encoreLayout ? .hidden : .automatic, for: .navigationBar)
+            .swipeBack()
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { pageWidth = $0 }
             #endif
             .remoteChoicePresentation(isPresented: Binding(get: { choiceMenu != nil }, set: { if !$0 { choiceMenu = nil } }), scope: remoteScope + ":" + (choiceMenu ?? "view")) {
                 if let menu = choiceMenu {
@@ -243,6 +217,71 @@ struct LibraryView: View {
                 remoteNavigation.removeSearch(scope: remoteScope, nonce: searchNonce)
             }
         }
+    }
+
+    @ViewBuilder private func page(_ proxy: ScrollViewProxy) -> some View {
+        #if os(iOS)
+        if encoreLayout { encoreTouchPage(proxy) } else { standardPage(proxy) }
+        #else
+        standardPage(proxy)
+        #endif
+    }
+
+    private func standardPage(_ proxy: ScrollViewProxy) -> some View {
+        VStack(alignment: .leading, spacing: encoreTV ? 0 : 12) {
+            #if !os(tvOS)
+            libraryHeader(proxy: proxy)
+            #endif
+            #if os(tvOS)
+            // One header line: title and count on the left, the tools
+            // and the title filter on the right. It replaces the stacked
+            // title, counter, field and letter index that cost about
+            // 460 pt before the first poster.
+            Group { if encoreTV { encoreToolbar } else { tvToolbar } }
+                .remoteContentReturn(to: toolbarReturn ?? contentBookmark ?? visibleItems.first.map { "item:\($0.id)" }) { toolbarReturn = nil }
+            #endif
+            ScrollView {
+                #if os(tvOS)
+                // However deep the viewer is, one Back returns to the
+                // toolbar. Back from the toolbar is outside this adapter
+                // and leaves the library natively.
+                VStack(alignment: .leading, spacing: 12) {
+                    // Keep the preamble in the results scroll. Only the
+                    // occasional lines (other libraries, clear filters,
+                    // an incomplete load) remain; the one-line header
+                    // above is short enough that a whole poster card,
+                    // title and metadata still fit under it.
+                    if encoreTV {
+                        // Encore's Back leaves the page (contract §4.2).
+                        encorePreamble
+                        stateContent
+                            .padding(.top, EncoreTVBrowseMetrics.contentGap)
+                            .padding(.bottom, 60)
+                    } else {
+                    tvPreamble
+                    stateContent.padding(.bottom, 36)
+                        .remoteContentBack(to: "library:view") {
+                            // Where Back left the content; Down returns there.
+                            toolbarReturn = contentBookmark
+                        }
+                    }
+                }
+                #else
+                stateContent.padding(.bottom, 36)
+                #endif
+            }
+            .encorePageScroll()
+            .accessibilityIdentifier("library-results")
+            #if os(tvOS)
+            // Bound the results focus section to its viewport, so titles
+            // scrolled above it cannot compete with the fixed toolbar.
+            .focusSection()
+            #endif
+            #if os(iOS)
+            .refreshable { await load() }
+            #endif
+        }
+        .pageMargin()
     }
 
     #if os(tvOS)
@@ -347,7 +386,7 @@ struct LibraryView: View {
         #if os(tvOS)
         if encoreTV && visibleItems.isEmpty { encoreEmpty } else { loadedContent }
         #else
-        loadedContent
+        if encoreLayout && visibleItems.isEmpty { encoreTouchEmpty } else { loadedContent }
         #endif
     }
 
@@ -392,14 +431,12 @@ struct LibraryView: View {
                         .padding(.horizontal, tvRowInset)
                         #else
                         HStack {
-                            Text(group.label).font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                            Text(group.label).font(encoreLayout ? shelfStyle.heading : .title2.bold()).accessibilityAddTraits(.isHeader)
                                 .accessibilityIdentifier("library-group-heading-\(group.id)")
                             Text("\(group.items.count)\(complete ? "" : " loaded")").foregroundColor(Palette.muted)
                             Spacer()
-                            Button("View all") { expandedGroup = group.id }
-                            #if os(tvOS)
-                            .shelfActionButtonStyle()
-                            #endif
+                            Button(encoreLayout ? "See all" : "View all") { expandedGroup = group.id }
+                            .modifier(EncoreQuietLink())
                             .accessibilityLabel("View all \(group.label) items")
                             .remoteControl("group:\(group.id)", label: "View all \(group.label) items") { expandedGroup = group.id }
                         }
@@ -487,7 +524,12 @@ struct LibraryView: View {
             .onGeometryChange(for: Int.self) { geometry in
                 LibraryGridPrefetch.columns(width: Double(geometry.size.width),
                                             minimumWidth: Double(posterWidth), spacing: Double(cardSpacing))
-            } action: { columns in
+            } action: { measured in
+                #if os(iOS)
+                let columns = encoreLayout ? grid.columns : measured
+                #else
+                let columns = measured
+                #endif
                 gridColumns = columns
                 if let last = visibleIndices.max() {
                     Task { await state.fetchUntil(LibraryGridPrefetch.exclusiveCount(lastVisibleIndex: last, columns: columns)) }
@@ -564,6 +606,7 @@ struct LibraryView: View {
         }
         .encoreTVKeyboard(isPresented: $typing, text: $query, prompt: "Find a title in this library")
     }
+    #endif
     private var encoreCount: String? {
         guard total > 0 || complete else { return nil }
         return EncoreLibraryCount.text(kind: collection.kind, total: complete ? items.count : total, shown: visibleItems.count,
@@ -577,6 +620,7 @@ struct LibraryView: View {
         default: return presentation.capitalized
         }
     }
+    #if os(tvOS)
     /// The page is short of titles: a failed or partial load, said once above
     /// whatever did arrive.
     @ViewBuilder private var encorePreamble: some View {
@@ -662,13 +706,13 @@ struct LibraryView: View {
     }
     #endif
     private func panelTitle(_ menu: String) -> String {
-        guard encoreTV else { return menu.capitalized }
+        guard encoreLayout else { return menu.capitalized }
         return menu == "filter" ? "Show" : menu.capitalized
     }
     /// Encore folds the two choices without a chip of their own into the panel
     /// they belong to: jumping follows the sort, and poster size is a view.
     private func panelTabs(_ menu: String) -> EncorePanelTabs? {
-        guard encoreTV, menu == "sort" || menu == "view" else { return nil }
+        guard encoreLayout, menu == "sort" || menu == "view" else { return nil }
         let second = menu == "sort" ? EncorePanelTabs.Tab(id: "jump", label: "Jump to") : .init(id: "size", label: "Poster size")
         return EncorePanelTabs(tabs: [.init(id: menu, label: menu == "sort" ? "Sort by" : "Layout"), second],
                                selected: panelPart ?? menu,
@@ -733,6 +777,119 @@ struct LibraryView: View {
         }
     }
     #if os(iOS)
+    // MARK: Encore on iPhone and iPad
+
+    /// Back and Profile stay; the title, the field and the chips scroll away
+    /// on a phone, and stay on a tablet, where they are two short lines.
+    private func encoreTouchPage(_ proxy: ScrollViewProxy) -> some View {
+        VStack(spacing: 0) {
+            EncoreLibraryBar(title: collection.title, showsTitle: scrolledPastTitle && !shelfStyle.wide, wide: shelfStyle.wide,
+                             count: encoreCount, back: { dismissPage() })
+            if shelfStyle.wide { encoreTools }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    if !shelfStyle.wide {
+                        EncoreLibraryTitle(title: collection.title, count: encoreCount).pageMargin()
+                            .onGeometryChange(for: Bool.self) { $0.frame(in: .scrollView).maxY < 6 } action: { scrolledPastTitle = $0 }
+                        encoreTools
+                    }
+                    if let error, !items.isEmpty {
+                        HStack {
+                            Text("Incomplete library: \(error)").font(.subheadline).foregroundStyle(Palette.muted)
+                            Spacer()
+                            Button("Retry") { Task { await state.retry() } }.frame(minHeight: 44)
+                        }
+                        .pageMargin()
+                    }
+                    stateContent
+                        .padding(.leading, margin).padding(.trailing, rows ? 0 : trailingMargin)
+                        .padding(.top, 8).padding(.bottom, 24)
+                }
+            }
+            .accessibilityIdentifier("library-results")
+            .refreshable { await load() }
+            .overlay(alignment: .trailing) {
+                if offersLetters, !rows {
+                    EncoreLetterScrubber(letters: lettersOf == shownTitles ? jumpGroups.map(\.label) : [], jump: { jump(to: $0, proxy) })
+                        .padding(.top, scrolledPastTitle ? 0 : 148)
+                }
+            }
+        }
+    }
+
+    private var encoreTools: some View {
+        let field = EncoreSearchField(prompt: "Search \(collection.title)", text: $query)
+            .remoteControl("library:search", label: "Find a title") {}
+        return Group {
+            if shelfStyle.wide {
+                HStack(spacing: 8) { encoreChips; Spacer(minLength: 12); field.frame(maxWidth: 260) }
+                    .pageMargin().padding(.vertical, 8)
+            } else {
+                VStack(spacing: 0) {
+                    field.pageMargin().padding(.top, 8)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) { encoreChips }.pageMargin()
+                    }
+                    .padding(.top, 6)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var encoreChips: some View {
+        ForEach(["sort", "filter", "view", "files"], id: \.self) { menu in
+            EncoreValueChip(name: panelTitle(menu), value: encoreValue(menu),
+                            active: menu == "filter" && filter != .all) { openChoices(menu) }
+                .accessibilityIdentifier("library:" + menu)
+                .remoteControl("library:" + menu, label: panelTitle(menu)) { openChoices(menu) }
+        }
+    }
+
+    @ViewBuilder private var encoreTouchEmpty: some View {
+        Group {
+            if loading && items.isEmpty || !complete && error == nil {
+                ProgressView().tint(Palette.tint).padding(.top, 80)
+            } else if let error, items.isEmpty {
+                EncoreTouchMessage(symbol: "exclamationmark.triangle", title: "Couldn't load \(collection.title)", detail: error, button: "Try again") {
+                    Task { await state.retry() }
+                }
+            } else if filter != .all || !query.isEmpty {
+                EncoreTouchMessage(symbol: "rectangle.stack", title: "No matching titles", detail: "Nothing here fits what you are showing.", button: "Show everything") {
+                    filter = .all; query = ""
+                }
+            } else {
+                EncoreTouchMessage(symbol: "rectangle.stack", title: "This library is empty",
+                                   detail: presence == .everything ? nil : "Some titles may not be \(presence.label.lowercased()).",
+                                   button: presence == .everything ? "Check again" : "Show all files") {
+                    if presence == .everything { Task { await load() } } else { setPresence(.everything) }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    /// To the first title at or after a letter. The index needs every title,
+    /// so the first touch may have to wait for the rest of the library.
+    private func jump(to letter: String, _ proxy: ScrollViewProxy) {
+        let go = {
+            guard let group = EncoreLetterScrubber.group(for: letter, in: jumpGroups), let item = group.items.first else { return }
+            selectedGroup = group.id
+            proxy.scrollTo(item.id, anchor: .top)
+        }
+        if lettersOf == shownTitles, complete { go(); return }
+        guard !preparingJump else { return }
+        preparingJump = true
+        let identity = shownTitles
+        Task {
+            let groups = await state.groupsForJump()
+            preparingJump = false
+            guard identity == shownTitles else { return }
+            jumpGroups = groups
+            lettersOf = identity
+            go()
+        }
+    }
+
     @ToolbarContentBuilder
     private var libraryToolbar: some ToolbarContent {
         ToolbarItemGroup(placement: .automatic) {
@@ -787,6 +944,30 @@ private struct LibraryGroupView: View {
         false
         #endif
     }
+    #if os(iOS)
+    @Environment(\.shelfStyle) private var shelfStyle
+    @Environment(\.pageMargin) private var margin
+    @State private var pageWidth: CGFloat = 0
+    private var grid: EncoreGridMetrics {
+        EncoreGridMetrics(width: max(1, pageWidth - margin * 2), wide: shelfStyle.wide, size: model.posterSize, landscape: landscape)
+    }
+    private var columns: [GridItem] {
+        encoreLayout ? grid.items
+            : [GridItem(.adaptive(minimum: landscape ? model.posterSize.landscapeWidth : model.posterSize.posterWidth), spacing: 18)]
+    }
+    private var cardWidth: CGFloat {
+        encoreLayout ? grid.cardWidth : landscape ? model.posterSize.landscapeWidth : model.posterSize.posterWidth
+    }
+    #else
+    private var columns: [GridItem] {
+        encoreTV ? EncoreTVGrid.columns(model.posterSize, landscape: landscape)
+            : [GridItem(.adaptive(minimum: landscape ? model.posterSize.landscapeWidth : model.posterSize.posterWidth), spacing: 18)]
+    }
+    private var cardWidth: CGFloat {
+        landscape ? (encoreTV ? EncoreTVGrid.landscapeWidth(model.posterSize) : model.posterSize.landscapeWidth)
+            : (encoreTV ? EncoreTVGrid.width(model.posterSize) : model.posterSize.posterWidth)
+    }
+    #endif
     private var remoteScope: String { parentScope + ":group:" + groupID }
     private var items: [Item] { state.groups.first { $0.id == groupID }?.items ?? [] }
     private func updateOrder() {
@@ -831,15 +1012,14 @@ private struct LibraryGroupView: View {
                         Button("Retry") { Task { await state.retry() } }
                             .remoteControl("group:retry", label: "Retry loading library") { Task { await state.retry() } }
                     }
-                    LazyVGrid(columns: encoreTV ? EncoreTVGrid.columns(model.posterSize, landscape: landscape)
-                              : [GridItem(.adaptive(minimum: landscape ? model.posterSize.landscapeWidth : model.posterSize.posterWidth), spacing: 18)],
+                    LazyVGrid(columns: columns,
                               alignment: encoreTV ? .leading : .center, spacing: encoreTV ? EncoreTVGrid.rowSpacing : 24) {
                         ForEach(items) { item in
                             NavigationLink(value: Route.item(item.id)) {
                                 if landscape {
-                                    LandscapeCard(item: item, width: encoreTV ? EncoreTVGrid.landscapeWidth(model.posterSize) : model.posterSize.landscapeWidth)
+                                    LandscapeCard(item: item, width: cardWidth)
                                 } else {
-                                    PosterCard(item: item, width: encoreTV ? EncoreTVGrid.width(model.posterSize) : model.posterSize.posterWidth)
+                                    PosterCard(item: item, width: cardWidth)
                                 }
                             }.posterButtonStyle()
                                 .titleQuickActions(item)
@@ -870,6 +1050,7 @@ private struct LibraryGroupView: View {
         #if os(tvOS)
         .navigationTitle("")
         #else
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { pageWidth = $0 }
         .navigationTitle(title)
         #endif
         .onAppear {
