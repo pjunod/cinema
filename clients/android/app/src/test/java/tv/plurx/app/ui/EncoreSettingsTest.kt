@@ -13,8 +13,10 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import tv.plurx.app.data.AISubtitlePreferences
+import tv.plurx.app.data.AISubtitleReadiness
 import tv.plurx.app.data.AISubtitleSettings
 import tv.plurx.app.data.AISubtitleSettingsWrite
+import tv.plurx.app.data.AISubtitleSummary
 import tv.plurx.app.data.User
 import tv.plurx.app.data.ViewerLayout
 
@@ -97,6 +99,43 @@ class EncoreSettingsTest {
         rig.press(Key.DirectionDown)
         rig.press(Key.DirectionCenter)
         assertTrue(server.download_match && server.translate_text)
+    }
+
+    /** The answer to the first comes back, with the servers' readiness, while the second waits its turn. */
+    @Test fun aChoiceMadeWhileTheOneBeforeItIsBeingStoredIsStoredToo() {
+        server = server.copy(readiness = AISubtitleReadiness(emptyList(), AISubtitleSummary(nodes = 2, ready = 1)))
+        val vm = rig.viewModel { name, _ -> error(name) }
+        val stored = mutableListOf<AISubtitleSettingsWrite>()
+        var first: kotlin.coroutines.Continuation<Any?>? = null
+        fun store(write: AISubtitleSettingsWrite): AISubtitleSettings {
+            stored += write
+            server = server.copy(revision = "r${stored.size + 1}", download_match = write.download_match, translate_text = write.translate_text,
+                readiness = AISubtitleReadiness(emptyList(), AISubtitleSummary(nodes = 2, ready = 2)))
+            return server.copy(readiness = null)
+        }
+        val api = java.lang.reflect.Proxy.newProxyInstance(javaClass.classLoader, arrayOf(tv.plurx.app.data.PlurxApi::class.java)) { _, method, given ->
+            when (method.name) {
+                "aiSubtitleSettings" -> server
+                "saveAISubtitleSettings" -> if (first != null) store(given[0] as AISubtitleSettingsWrite) else {
+                    @Suppress("UNCHECKED_CAST")
+                    first = given.last() as kotlin.coroutines.Continuation<Any?>
+                    kotlin.coroutines.intrinsics.COROUTINE_SUSPENDED
+                }
+                else -> error(method.name)
+            }
+        }
+        AppViewModel::class.java.getDeclaredField("api").apply { isAccessible = true }.set(vm, api)
+        val shown = SubtitleDefaults(vm)
+        compose.runOnIdle {
+            shown.choose(server.copy(download_match = true))
+            shown.choose(shown.settings!!.copy(translate_text = true))
+            first!!.resumeWith(Result.success(store(shown.settings!!.copy(translate_text = false).update())))
+        }
+        rig.settle()
+        assertEquals(listOf(false, true), stored.map { it.translate_text })
+        assertEquals("the second carries what the first one made", "r2", stored.last().expected_revision)
+        assertTrue(shown.settings!!.download_match && shown.settings!!.translate_text)
+        assertEquals(2, shown.readiness?.summary?.ready)
     }
 
     @Test fun aRefusedChoiceGoesBackToWhatIsStoredAndSaysWhy() {

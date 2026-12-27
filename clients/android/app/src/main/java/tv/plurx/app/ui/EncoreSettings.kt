@@ -281,7 +281,7 @@ private fun SubtitlesPane(pane: PaneFocus, state: SubtitleDefaults, readiness: S
             Toggle(pane, "Also ahead of time for new titles", "Before anyone presses Play", value.ahead_of_time) { state.choose(value.copy(ahead_of_time = it)) }
             Choice(pane, "Who can start AI subtitles", null, SubtitleAudiences.firstOrNull { it.first == value.who } ?: SubtitleAudiences.first(), SubtitleAudiences, { it.second }, { state.choose(value.copy(who = it.first)) })
             Choice(
-                pane, "AI quality", value.readiness?.summary?.let { "Ready on ${it.ready} of ${it.nodes} servers" },
+                pane, "AI quality", state.readiness?.summary?.let { "Ready on ${it.ready} of ${it.nodes} servers" },
                 SubtitleQualities.firstOrNull { it.first == value.quality } ?: SubtitleQualities[1], SubtitleQualities, { it.second }, { state.choose(value.copy(quality = it.first)) },
             )
         }

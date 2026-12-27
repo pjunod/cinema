@@ -592,6 +592,9 @@ private fun PreferenceSwitch(label: String, checked: Boolean, onCheckedChange: (
 internal class SubtitleDefaults(private val vm: AppViewModel) {
     var prefs by mutableStateOf<tv.plurx.app.data.AISubtitlePreferences?>(null)
     var settings by mutableStateOf<tv.plurx.app.data.AISubtitleSettings?>(null)
+    /** Read again after a save. Kept out of [settings], which says whether a newer choice was made meanwhile. */
+    var readiness by mutableStateOf<tv.plurx.app.data.AISubtitleReadiness?>(null)
+        private set
     var status by mutableStateOf("")
         private set
     /** Whether [status] says that something was stored. */
@@ -612,7 +615,7 @@ internal class SubtitleDefaults(private val vm: AppViewModel) {
             if (current()) { prefs = personal; storedPrefs = personal }
             if (api.me().is_admin && current()) {
                 val value = api.aiSubtitleSettings()
-                if (current()) { settings = value; storedSettings = value }
+                if (current()) { settings = value; storedSettings = value; readiness = value.readiness }
             }
         } catch (e: kotlinx.coroutines.CancellationException) { throw e }
         catch (e: Exception) { if (current()) status = e.message ?: "Subtitle preferences are unavailable." }
@@ -633,11 +636,11 @@ internal class SubtitleDefaults(private val vm: AppViewModel) {
         // A choice made while the one before it was being stored carries the older revision.
         val saved = api.saveAISubtitleSettings(value.copy(revision = storedSettings?.revision ?: value.revision).update())
         if (current()) {
-            storedSettings = saved.copy(readiness = value.readiness)
-            if (settings === value) settings = storedSettings
+            storedSettings = saved
+            if (settings === value) settings = saved
         }
         // The save stands whether or not the servers' readiness can be read again.
-        catchingUnlessCancelled { api.aiSubtitleSettings().readiness }.onSuccess { if (current()) settings = settings?.copy(readiness = it) }
+        catchingUnlessCancelled { api.aiSubtitleSettings().readiness }.onSuccess { if (current()) readiness = it }
     }
 
     private suspend fun write(done: String, failed: String, action: suspend () -> Unit): Boolean {
@@ -700,7 +703,7 @@ private fun AISubtitleSettingsSection(vm: AppViewModel) {
             val quality = SubtitleQualities
             ChoicePicker("AI quality", quality.firstOrNull { it.first == value.quality } ?: quality[1],
                 quality, { it.second }, onSelect = { state.settings = value.copy(quality = it.first) })
-            value.readiness?.let { readiness ->
+            state.readiness?.let { readiness ->
                 TextButton(onClick = { details = !details }) {
                     Text("Ready on ${readiness.summary.ready} of ${readiness.summary.nodes} servers")
                 }
