@@ -104,8 +104,9 @@ A play whose title has no copy index asks for one under a coordination request
 for the reader, once for the read that fills the index and once for the
 whole-file check. Until 2026-12-26 it recorded no want, so every reader that
 freed went to work that had asked. Measured that day with nobody watching: 12
-such requests on two domains of one reader, refused up to 3,944 times in 31
-hours, while the reader passed from output preparation to subtitles.
+such requests for seven titles, refused up to 3,944 times in 31 hours. On the
+domain limited to one reader, the reader passed from output preparation to
+subtitles meanwhile.
 
 It now asks in the group of §2.1, under the same rules (level, one at a time
 across both kinds of read and all nodes), whenever the reader is refused and
@@ -123,8 +124,9 @@ playback does not hold the disk. Two rules are its own:
   no turn back: a want is written only while something else reads, and none is
   written while a read of this group runs.
 
-The worker tries again after the busy interval, at most 20 s, so a want does
-not lapse while the request waits.
+The worker polls every 5 to 30 s and leaves a busy request alone for the
+configured interval, at most 20 s, so a want does not lapse while the request
+waits.
 
 ## 3. Bounds
 
@@ -132,7 +134,7 @@ not lapse while the request waits.
 |---|---|
 | Turn unit | milliseconds of reader time per key |
 | Turn bound | a wanting group gets the next free reader for which it is the least-served; the wait is the longest running hold (a 20-minute slice plus one scene, or one unsliced job) per group ahead of it, plus one poll of at most 30 s |
-| A play's index (§2.2) | for each of its two reads: the hold running when it first asks, then as a rule one hold for each group level with it, plus one retry of about 7 s (20 s at most). A group that starts to wait later without any charge may read until it is level: up to the 30-minute cap plus one hold. Preparations never fit in between. The reads of §2.1 and §2.2 share one place in the round and keep no order among themselves, so with k of them waiting the last may wait k rounds |
+| A play's index (§2.2) | for each of its two reads: the hold running when it first asks, then as a rule one hold for each group level with it, plus one poll of at most 30 s. A group that starts to wait later without any charge may read until it is level: up to the 30-minute cap plus one hold. Preparations do not fit in between. The bound does not hold while a subtitle job a user asked for is due on the same reader: the index gives way to it before it asks, so its want can lapse. The reads of §2.1 and §2.2 share one place in the round and keep no order among themselves, so with k of them waiting the last may wait k rounds |
 | Idle bound | a free reader is withheld from a ready worker for at most 60 s, when the group it was kept for has stopped asking or cannot use it. That includes a job that needs a second key which stays full, possible only where a root allows fewer readers than its domain |
 | Banked service | no group's charge stays more than 30 minutes above that of the least-served other group that waits. It is enforced for every group at each charge, so a long hold, or a group that starts waiting late, is not repaid with hours of exclusion |
 | Failed start | a start that fails is charged 10 s and any renewals it reached; it renews its want only if a capacity refusal is again its only obstacle |
