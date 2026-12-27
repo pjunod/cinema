@@ -106,16 +106,22 @@ internal val EncoreTvEdge: Dp = 48.dp
  * Right from the last control on a line, or Up from the end of a toolbar, to
  * the shell's Settings, which is above it.
  */
-internal fun encorePageFocus(shell: ShellFocus? = null): Modifier = Modifier
-    .focusProperties {
+@Composable
+internal fun encorePageFocus(shell: ShellFocus? = null): Modifier {
+    val page = remember { androidx.compose.ui.focus.FocusRequester() }
+    androidx.compose.runtime.DisposableEffect(shell) {
+        shell?.page = page
+        onDispose { shell?.page = androidx.compose.ui.focus.FocusRequester.Default }
+    }
+    return Modifier.focusRequester(page).focusProperties {
         onExit = {
             when (requestedFocusDirection) {
                 FocusDirection.Left, FocusDirection.Right -> cancelFocusChange()
                 FocusDirection.Up -> shell?.take()
             }
         }
-    }
-    .focusGroup()
+    }.focusGroup()
+}
 
 /** What a television may cut off at the bottom of the screen (contract §3). */
 internal val EncoreTvBottom: Dp = 27.dp

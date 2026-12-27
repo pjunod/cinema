@@ -45,6 +45,7 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.foundation.focusGroup
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.focus.onFocusChanged
@@ -333,6 +334,7 @@ private fun MarqueeTvTabs(tabs: MarqueeTabs, selected: String, focus: ShellFocus
                         label = destination.label,
                         active = active,
                         modifier = Modifier
+                            .focusProperties { down = focus.page }
                             .then(if (active) Modifier.focusRequester(selectedTab) else Modifier)
                             .then(if (destination.id == holder) Modifier.focusRequester(focus.selected) else Modifier),
                     ) { onSelect(destination) }
@@ -343,7 +345,7 @@ private fun MarqueeTvTabs(tabs: MarqueeTabs, selected: String, focus: ShellFocus
             tabs.trailing?.let { settings ->
                 MarqueeTvSettings(
                     active = selected == settings.id,
-                    modifier = if (settings.id == holder) Modifier.focusRequester(focus.selected) else Modifier,
+                    modifier = Modifier.focusProperties { down = focus.page }.then(if (settings.id == holder) Modifier.focusRequester(focus.selected) else Modifier),
                 ) { onSelect(settings) }
             }
         }
