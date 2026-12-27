@@ -18,8 +18,10 @@ import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.trackselection.TrackSelector
 import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
 import java.lang.reflect.Proxy
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -82,25 +84,74 @@ class RefusedTunnelingSelectionTest {
         assertEquals(listOf(true, true), tunnels(eac3, refused = setOf(MimeTypes.AUDIO_TRUEHD)))
     }
 
-    /** Decoded sound: this environment's output passes nothing through. */
+    /** Sound the player itself takes here without a decoder; this environment's output passes nothing through. */
+    private val pcm = trueHd.buildUpon().setSampleMimeType(MimeTypes.AUDIO_RAW).setChannelCount(2)
+        .setPcmEncoding(C.ENCODING_PCM_16BIT).build()
+
+    /** What the sound renderer of a player built for [role] answers about tunnelling [pcm], now and later. */
+    private fun offeredBy(role: PlayerRole, refusals: TunnelingRefusals = TunnelingRefusals(), use: (() -> Int) -> Unit) {
+        val player = PlurxPlayerBuilder(context, role)
+            .build(androidx.media3.datasource.okhttp.OkHttpDataSource.Factory(okhttp3.OkHttpClient()), tunnelingRefusals = refusals)
+        try {
+            val sound = (0 until player.rendererCount).map(player::getRenderer).single { it.trackType == C.TRACK_TYPE_AUDIO }
+            use {
+                val support = sound.capabilities.supportsFormat(pcm)
+                assertEquals(C.FORMAT_HANDLED, RendererCapabilities.getFormatSupport(support))
+                RendererCapabilities.getTunnelingSupport(support)
+            }
+        } finally {
+            player.release()
+        }
+    }
+
+    /** The memory is one object for the process; the next test starts without what this one wrote. */
+    @After
+    fun forgetWhatThisTestRemembered() {
+        TunnelingMemory::class.java.getDeclaredField("entries").apply { isAccessible = true }.set(TunnelingMemory, emptyMap<String, String>())
+        context.getSharedPreferences("cinema-playback-device", Context.MODE_PRIVATE).edit().clear().commit()
+    }
+
     @Test
-    fun theBuiltPlayerReadsWhatTheDeviceRemembersForItsPresentOutput() {
-        val aac = trueHd.buildUpon().setSampleMimeType(MimeTypes.AUDIO_AAC).build()
-        // Sound the player itself takes here without a decoder.
-        val pcm = trueHd.buildUpon().setSampleMimeType(MimeTypes.AUDIO_RAW).setChannelCount(2)
-            .setPcmEncoding(C.ENCODING_PCM_16BIT).build()
-        val player = PlurxPlayerBuilder(context, PlayerRole.Finite)
-            .build(androidx.media3.datasource.okhttp.OkHttpDataSource.Factory(okhttp3.OkHttpClient()))
-        val sound = (0 until player.rendererCount).map(player::getRenderer).single { it.trackType == C.TRACK_TYPE_AUDIO }
-        fun offered() = RendererCapabilities.getTunnelingSupport(sound.capabilities.supportsFormat(pcm))
+    @Config(qualifiers = "television")
+    fun theBuiltPlayerReadsWhatTheDeviceRemembersForItsPresentOutput() = offeredBy(PlayerRole.Finite) { offered ->
         assertEquals(RendererCapabilities.TUNNELING_SUPPORTED, offered())
-        assertEquals(false, TunnelingMemory.refuses(context, aac))
         TunnelingMemory.remember(context, "another-output", AudioPathKind.Decoded)
-        assertEquals(false, TunnelingMemory.refuses(context, aac))
+        assertEquals(RendererCapabilities.TUNNELING_SUPPORTED, offered())
         TunnelingMemory.remember(context, TunnelingMemory.currentRoute(context), AudioPathKind.Decoded)
-        assertEquals(true, TunnelingMemory.refuses(context, aac))
         assertEquals(RendererCapabilities.TUNNELING_NOT_SUPPORTED, offered())
-        assertEquals(C.FORMAT_HANDLED, RendererCapabilities.getFormatSupport(sound.capabilities.supportsFormat(pcm)))
-        player.release()
+    }
+
+    /** The viewer goes to another kind of sound, which tunnels again, and comes back: nothing is remembered yet. */
+    @Test
+    @Config(qualifiers = "television")
+    fun theBuiltPlayerReadsWhatItsOwnPlaybackRefused() {
+        val refusals = TunnelingRefusals()
+        val recovery = TunnelingRecovery(remembered = { emptySet() }, proved = { _, _ -> }, here = refusals)
+        offeredBy(PlayerRole.Finite, refusals) { offered ->
+            recovery.refuse(AudioPathKind.passthrough(C.ENCODING_E_AC3), TunnelingEvidence.Stall)
+            assertEquals("another kind", RendererCapabilities.TUNNELING_SUPPORTED, offered())
+            recovery.refuse(AudioPathKind.Decoded, TunnelingEvidence.Stall)
+            assertEquals(RendererCapabilities.TUNNELING_NOT_SUPPORTED, offered())
+        }
+        offeredBy(PlayerRole.Finite) { offered ->
+            assertEquals("another playback", RendererCapabilities.TUNNELING_SUPPORTED, offered())
+        }
+        val unknown = TunnelingRefusals().apply { refuse(null) }
+        offeredBy(PlayerRole.Finite, unknown) { offered ->
+            assertEquals("a failure that did not say", RendererCapabilities.TUNNELING_NOT_SUPPORTED, offered())
+        }
+        val controller = java.io.File("src/main/java/tv/plurx/app/player/Controller.kt").readText()
+        assertTrue(controller.contains("here = builtPlayer.tunnelingRefusals,"))
+        assertTrue(controller.contains("tunnelingRefusals = tunnelingRefusals,"))
+        assertTrue(controller.contains("videoDecoderEvidence, tunnelingRefusals)"))
+    }
+
+    @Test
+    fun aPlayerThatNeverTunnelsDoesNotLookTheRefusalUp() {
+        TunnelingMemory.remember(context, TunnelingMemory.currentRoute(context), AudioPathKind.Decoded)
+        // Not a television, and a successor on any device.
+        listOf(PlayerRole.Finite, PlayerRole.Successor).forEach { role ->
+            offeredBy(role) { offered -> assertEquals(role.name, RendererCapabilities.TUNNELING_SUPPORTED, offered()) }
+        }
     }
 }

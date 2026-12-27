@@ -81,5 +81,8 @@ as before. Once the device has sound again, the kind plays untunnelled.
 - On that play the tunnelled output was still opened and closed again 0.2 s
   later, because the request was turned off only once the tracks were known.
   The selection itself now leaves a remembered kind untunnelled
-  (`RefusedTunnelingAudioRenderer`), so that output is not opened. This part
-  has not run on the device.
+  (`RefusedTunnelingAudioRenderer`), so that output is not opened. The same
+  holds for a kind this playback refused itself and nothing remembers yet
+  (`TunnelingRefusals`): another kind of sound turns tunnelling back on, and
+  the viewer can return to the refused one. This part has not run on the
+  device.
