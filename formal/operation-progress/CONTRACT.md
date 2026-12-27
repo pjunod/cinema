@@ -543,3 +543,30 @@ decide whether an entry is held: `local_failure_kind`, `apply_error`,
 `note_local_failure`, `hold_entry_on_local_failure` and
 `RebuildFlag::condemn`. Model, configuration, property and fairness bytes are
 unchanged. This is source review, not TLC execution or qualification.
+
+## Replica content check — source review on 2026-12-27
+
+Once a day the leader inserts one row that asks every node to digest its own
+database. Three pinned items change for it.
+
+- **Row 27's writer loop.** The update hook records in one atomic that an
+  insert reached the registered table. A snapshot restore and the shutdown
+  path raise a stop flag for whoever is reading. The transaction arm itself is
+  unchanged.
+- **`publish_then_send`.** It still publishes, then replies. Afterwards, only
+  for a committed entry that inserted into the registered table, the writer
+  opens one read-only connection and starts its read before it takes the next
+  request. That is bounded local work after the caller has its answer. A
+  failure is logged and changes no result. The library transaction this
+  package models never inserts into that table.
+- **Row 44's `spawn_background_loops`.** It starts one more independent loop,
+  the replica check. The background worker is still spawned without a shutdown
+  argument, and the new loop holds no library claim, lease or resource.
+
+The digest runs outside the writer, on the pinned connection; its pacing and
+its limits are outside this package. `vendor/hiqlite/src/applied_cut.rs` is
+another file and has no row, as the item-pin rules above accept.
+
+The three pins are refreshed. Model, configuration, property and fairness
+bytes are unchanged. This is source review, not TLC execution or
+qualification.

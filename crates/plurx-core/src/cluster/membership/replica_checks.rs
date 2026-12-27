@@ -92,7 +92,7 @@ pub(super) struct ReplicaCheckCache {
 impl MembershipManager {
     /// The stored checks, from this node's last look. Performs no read.
     #[must_use]
-    pub fn replica_checks(&self) -> Arc<Vec<StoredCheck>> {
+    pub fn last_read_replica_checks(&self) -> Arc<Vec<StoredCheck>> {
         self.inner
             .as_deref()
             .map_or_else(Default::default, |inner| {
@@ -159,7 +159,7 @@ impl MembershipManager {
         if members.len() < 2 {
             return Ok(());
         }
-        let checks = self.replica_checks();
+        let checks = self.last_read_replica_checks();
         let newest = checks.iter().max_by_key(|check| check.id).cloned();
         let incomplete = newest
             .and_then(|check| latest_report(&[check], &members, unix_ms().ok()?))
@@ -178,7 +178,7 @@ impl MembershipManager {
         // Read first: this runs every few minutes, and a write that changes
         // nothing still costs every node a log entry.
         let recent = self
-            .replica_checks()
+            .last_read_replica_checks()
             .iter()
             .any(|check| (0..interval_ms).contains(&now.saturating_sub(check.requested_at_ms)));
         if recent {

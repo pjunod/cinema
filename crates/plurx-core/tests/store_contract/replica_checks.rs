@@ -72,7 +72,7 @@ async fn scenario(cluster: &source_contract::SourceContractCluster) {
 async fn check(cluster: &source_contract::SourceContractCluster) -> ReplicaCheckReport {
     let manager = cluster.membership_manager(0).await;
     let before = manager
-        .replica_checks()
+        .last_read_replica_checks()
         .iter()
         .map(|check| check.id)
         .max()
@@ -97,7 +97,8 @@ async fn check(cluster: &source_contract::SourceContractCluster) -> ReplicaCheck
                     .as_millis(),
             )
             .expect("clock");
-            if let Some(report) = latest_report(&manager.replica_checks(), &members, now) {
+            if let Some(report) = latest_report(&manager.last_read_replica_checks(), &members, now)
+            {
                 if report.check_id > before && report.state == ReplicaCheckState::Complete {
                     return report;
                 }

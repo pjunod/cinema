@@ -166,7 +166,7 @@ mod operations {
         #[must_use]
         pub fn replica_checks(&self) -> Arc<Vec<StoredCheck>> {
             by_backend!(&self.cluster.backend,
-                raft(raft) => raft.membership.replica_checks(),
+                raft(raft) => raft.membership.last_read_replica_checks(),
                 local(_) => Arc::default())
         }
         /// Issued, unused join tokens for the Settings access-token list.
