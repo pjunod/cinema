@@ -388,6 +388,8 @@ struct MarqueeTVPillButtonStyle: ButtonStyle {
                     else if style.restingFill { shape.fill(Palette.onBg.opacity(0.12)) }
                 }
                 .contentShape(shape)
+                // One picture, or the label casts its own shadow on the fill.
+                .compositingGroup()
                 .scaleEffect(reduceMotion ? 1 : (isFocused ? 1.05 : (configuration.isPressed ? 0.98 : 1)))
                 .shadow(color: .black.opacity(isFocused ? 0.5 : 0), radius: 20, y: 10)
                 .opacity(isEnabled ? 1 : 0.45)
@@ -934,6 +936,7 @@ struct MarqueeTVReadingBlockStyle: ButtonStyle {
                         .shadow(color: .black.opacity(0.45), radius: 3)
                         .opacity(isFocused ? 1 : 0)
                 }
+                .compositingGroup()
                 .shadow(color: .black.opacity(isFocused ? 0.4 : 0), radius: 18, y: 8)
                 .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isFocused)
                 .remoteNativeFocus(isFocused)
