@@ -77,7 +77,8 @@ const SOURCE_FAULTS: &[&str] = &[
 /// does not parse, and which it then leaves out. The packet arrived, so this
 /// is the video's content: every read of the same bytes says it again. The
 /// line quotes the `Invalid data found` text as its reason, which alone is
-/// ambiguous between a read and its content.
+/// ambiguous between a read and its content, so only that one quotation is
+/// taken as content ([`SourceFaults::take_content`]).
 const CONTENT_FAULT: &str = "Failed to parse header of NALU";
 const AMBIGUOUS_FAULT: &str = "Invalid data found when processing input";
 /// The faults that end a live copy's range: the source's video read was
@@ -95,9 +96,29 @@ const READ_FAULTS: &[&str] = &[
 /// A line is searched whenever this many bytes are buffered, and again at its
 /// end, so a message glued onto a long unterminated line is still seen.
 const FAULT_CHUNK: usize = 1024;
-/// What survives a mid-line search: longer than any marker, so one split
-/// across two searches is still whole in the next.
-const FAULT_KEEP: usize = 64;
+/// What survives a mid-line search: longer than any marker and than the whole
+/// [`CONTENT_FAULT`] message with its reason, so one split across two searches
+/// is still whole in the next.
+const FAULT_KEEP: usize = 128;
+/// More than [`CONTENT_FAULT`] can be followed by before its reason ends.
+const CONTENT_REASON_MAX: usize = 64;
+
+/// The length of ` (type N): "Invalid data found when processing input` at the
+/// start of `rest`, what follows [`CONTENT_FAULT`] in its message.
+fn content_reason_len(rest: &[u8]) -> Option<usize> {
+    let after = rest.strip_prefix(b" (type ")?;
+    let digits = after
+        .iter()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    if !(1..=3).contains(&digits) {
+        return None;
+    }
+    let after = after[digits..]
+        .strip_prefix(b"): \"")?
+        .strip_prefix(AMBIGUOUS_FAULT.as_bytes())?;
+    Some(rest.len() - after.len())
+}
 
 /// Line-oriented, bounded scan of the child's stderr for [`SOURCE_FAULTS`].
 /// It sees every byte. This is the only thing the index pass still reads
@@ -145,19 +166,47 @@ impl SourceFaults {
         self.content.filter(|_| self.fault.is_none())
     }
 
-    fn search(&mut self) {
-        let text = String::from_utf8_lossy(&self.line);
-        let content = text.contains(CONTENT_FAULT);
-        self.fault = self
-            .markers
-            .iter()
-            .copied()
-            .find(|m| text.contains(m) && !(content && *m == AMBIGUOUS_FAULT));
+    /// Take every whole content message out of the buffer, so the reason it
+    /// quotes is not read as a read error and any other occurrence of that
+    /// text still is. One that gives another reason, or is broken by another
+    /// thread's output, is no verdict about the content: it fails the read.
+    /// `end` says the line is complete; before that, a message at the end of
+    /// the buffer may still be arriving.
+    fn take_content(&mut self, end: bool) {
+        let marker = CONTENT_FAULT.as_bytes();
+        let mut from = 0;
+        while let Some(at) = self.line[from..]
+            .windows(marker.len())
+            .position(|window| window == marker)
+        {
+            let at = from + at;
+            let rest = &self.line[at + marker.len()..];
+            if let Some(reason) = content_reason_len(rest) {
+                self.content = Some(CONTENT_FAULT);
+                // One byte in its place, so the text around it cannot join
+                // into a marker.
+                self.line
+                    .splice(at..at + marker.len() + reason, std::iter::once(b'\n'));
+                from = at + 1;
+            } else {
+                if end || rest.len() >= CONTENT_REASON_MAX {
+                    self.fault = Some(CONTENT_FAULT);
+                }
+                from = at + marker.len();
+            }
+        }
+    }
+
+    fn search(&mut self, end: bool) {
         // Only the index pass's scan reads content: a live copy's leaves both
         // texts out.
-        if content && self.markers.contains(&AMBIGUOUS_FAULT) {
-            self.content = Some(CONTENT_FAULT);
+        if self.markers.contains(&AMBIGUOUS_FAULT) {
+            self.take_content(end);
         }
+        let text = String::from_utf8_lossy(&self.line);
+        self.fault = self
+            .fault
+            .or_else(|| self.markers.iter().copied().find(|m| text.contains(m)));
     }
 
     pub fn feed(&mut self, bytes: &[u8]) {
@@ -166,13 +215,13 @@ impl SourceFaults {
         }
         for &byte in bytes {
             if byte == b'\n' || byte == b'\r' {
-                self.search();
+                self.search(true);
                 self.line.clear();
             } else {
                 self.line.push(byte);
                 if self.line.len() >= FAULT_CHUNK {
-                    self.search();
-                    let keep = self.line.len() - FAULT_KEEP;
+                    self.search(false);
+                    let keep = self.line.len().saturating_sub(FAULT_KEEP);
                     self.line.drain(..keep);
                 }
             }
@@ -394,6 +443,29 @@ mod tests {
         // Another thread's read error glued onto the line still wins.
         let glued = unparsed.replace(". Skipping", ". in.mkv: Input/output error Skipping");
         assert!(scan(&[&glued]).content_fault().is_none());
+        // So does the very text the message quotes, said once more.
+        let twice = unparsed.replace(
+            "NALU.\n",
+            "NALU.in.mkv: Invalid data found when processing input\n",
+        );
+        assert!(scan(&[&twice]).content_fault().is_none());
+        // Another reason, or a broken message, is not known to be content.
+        for other in [
+            unparsed.replace(
+                "Invalid data found when processing input",
+                "Cannot allocate memory",
+            ),
+            unparsed.replace("(type 16)", "(type frame= 1"),
+        ] {
+            let faults = scan(&[&other]);
+            assert!(faults.fault().is_some(), "{other}");
+            assert!(faults.content_fault().is_none(), "{other}");
+        }
+        // Wherever the mid-line search cuts a long line, the message is whole.
+        for lead in 800..1100 {
+            let long = format!("{}{unparsed}", " ".repeat(lead));
+            assert!(scan(&[&long]).content_fault().is_some(), "{lead}");
+        }
         // A live copy's scan keeps leaving both texts out.
         let mut live = SourceFaults::for_live_copy();
         live.feed(unparsed.as_bytes());

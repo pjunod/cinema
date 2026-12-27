@@ -1301,6 +1301,14 @@ async fn unparsed_video_content_is_a_verdict_on_the_file_only_on_a_whole_read() 
         finish_header_scan(&mut outcome, false, faults, None, &proof_expectation());
         assert_eq!(code(&outcome).0, IndexFailureCode::IndexProcessFailed);
 
+        // A shared pass cannot say whose output it was.
+        let mut shared = [build(), built_for_proof()];
+        let faults = scan(UNPARSED.to_owned()).await;
+        finish_header_scans(&mut shared, false, faults, None, &proof_expectation());
+        for outcome in &shared {
+            assert_eq!(code(outcome).0, IndexFailureCode::IndexProcessFailed);
+        }
+
         // An HEVC tap that broke off, or never finished.
         for evidence in [
             read_source_tap(Some(&tap[..tap.len() - 100]), false).await,

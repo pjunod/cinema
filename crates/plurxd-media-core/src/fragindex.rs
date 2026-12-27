@@ -4666,7 +4666,10 @@ fn sibling_pipe() -> std::io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd
 /// Video content FFmpeg read and could not parse, with no read or demux error
 /// in the pass and an HEVC tap read whole, is `source_video_damaged`: the
 /// units are left out of every index of this file, whether or not it covers
-/// the duration, so that too is a verdict about the file.
+/// the duration, so that too is a verdict about the file. Only a pass of one
+/// output gives it: the log is the whole child's and does not say which
+/// output's filter spoke, so a shared pass fails as a pass and each identity
+/// then builds alone.
 fn finish_header_scans(
     outcomes: &mut [IndexOutcome],
     hevc: bool,
@@ -4693,6 +4696,7 @@ fn finish_header_scans(
     let content = faults
         .as_ref()
         .and_then(|faults| faults.content_fault())
+        .filter(|_| outcomes.len() == 1)
         .filter(|_| !hevc || matches!(evidence, Some(Ok(_))));
     let version = || expectation.source_object_version.clone();
     let tap_unsound = matches!(&evidence, Some(Ok(scan))
