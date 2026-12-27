@@ -2084,7 +2084,9 @@ pub(crate) async fn control_authorized(
     // the same binary answers one route two ways depending on which node the
     // client happened to reach. Condition and answer both live in the shared
     // function; this site owns no part of the decision.
-    if let Some(refusal) = super::hls::control_owner_refusal(&route, owner_epoch) {
+    if let Some(refusal) =
+        super::hls::control_exchange_refusal(state.store.as_ref(), &route, owner_epoch).await
+    {
         return refusal;
     }
     super::hls::control_local(&state, &route, request.control, request.deadline_unix_ms).await

@@ -41,7 +41,7 @@ use super::background_jobs_observation::{
 };
 pub use super::background_jobs_observation::{
     BackgroundJobMetrics, JobAttemptObservation, JobCount, JobLabel, NodeJobCompletions,
-    SourceIoHolder, JOB_METRIC_KINDS, JOB_METRIC_SLOTS, JOB_METRIC_STATES,
+    SourceIoHolder, ARTWORK_NOT_HELD, JOB_METRIC_KINDS, JOB_METRIC_SLOTS, JOB_METRIC_STATES,
     JOB_PROCESSING_WINDOW_MS, SOURCE_LEASE_KINDS,
 };
 pub use super::background_jobs_offline::JoinOfflineJob;

@@ -210,7 +210,12 @@ RUN placebo_pc=$(dirname "$(find /opt/dv-dependencies/placebo/lib -name libplace
 # pin whose dovi_tool came from others. A base published before 2026-11-12
 # still carries a DV helper bundle of its own. The runtime stage below
 # discards it and installs the one built from this context.
-FROM ${PLURX_MEDIA_RUNTIME_REPOSITORY}@sha256:cd0f659c669b8c48508860573a4c05514d956ddb81b5c40edfb691b6c5d026d2 AS runtime-assets
+# The speech engines are the other exception. The line below identifies their
+# stage of docker/Dockerfile.media-runtime and the files it builds from, as
+# `scripts/media-runtime pin` recorded them. A contract fails when they change
+# without a pin, and the runtime stage compares the image's own record.
+# subtitle-engine-recipe-sha256: 1c754809aa585bf01ced7aaaf6b30f7b8913672baf521f75c116e8ab6a5ae955
+FROM ${PLURX_MEDIA_RUNTIME_REPOSITORY}@sha256:73282be7da2c2f45c4001b04c87ba9ca17bac2f8622d1092e560fb9221f25f56 AS runtime-assets
 
 # M5's CI image uses the shipped runtime's media assets, not a second ffmpeg
 # install on a persistent runner. These two tool images are pinned by index
@@ -358,7 +363,7 @@ RUN npm ci --prefix /opt/plurx-ci/web-types --no-audit --no-fund \
 # runtime assertions could report a result.
 FROM runtime-assets AS runtime
 ARG PLURX_BUILD_SHA=""
-ARG PLURX_MEDIA_RUNTIME_DIGEST="sha256:cd0f659c669b8c48508860573a4c05514d956ddb81b5c40edfb691b6c5d026d2"
+ARG PLURX_MEDIA_RUNTIME_DIGEST="sha256:73282be7da2c2f45c4001b04c87ba9ca17bac2f8622d1092e560fb9221f25f56"
 ENV PLURX_MEDIA_RUNTIME_DIGEST=${PLURX_MEDIA_RUNTIME_DIGEST}
 # The fleet rollout inspects this label on the pulled image ID before it trusts
 # checkout-owned deployment policy. Redeclare the build arg in this final stage:
@@ -428,6 +433,22 @@ RUN --mount=type=bind,from=dv-processing-helpers,source=/opt/dv-controls,target=
     || { echo 'FATAL: the pinned media runtime built dovi_tool from another parser than this tree.' >&2; \
          diff /usr/share/doc/dovi_tool/build-inputs.sha256 /opt/dv-controls/dovi-tool-inputs.sha256 >&2; \
          echo 'Publish a new media runtime and pin it: docs/ci/MEDIA-RUNTIME.md.' >&2; exit 1; }
+
+# The runtime's speech engines must have been built from this tree's recipe
+# (scripts/subtitle-engine-inputs.sh): a stale runtime pin would ship without
+# an engine the daemon looks for, and every node would report it missing.
+RUN --mount=type=bind,source=scripts/subtitle-engine-inputs.sh,target=/engine-inputs/scripts/subtitle-engine-inputs.sh \
+    --mount=type=bind,source=scripts/build-subtitle-engine,target=/engine-inputs/scripts/build-subtitle-engine \
+    --mount=type=bind,source=scripts/subtitle-engine-manifest.json,target=/engine-inputs/scripts/subtitle-engine-manifest.json \
+    --mount=type=bind,source=licenses/whisper.cpp.LICENSE.txt,target=/engine-inputs/licenses/whisper.cpp.LICENSE.txt \
+    --mount=type=bind,source=licenses/whisper-models.LICENSE.txt,target=/engine-inputs/licenses/whisper-models.LICENSE.txt \
+    --mount=type=bind,source=crates/plurxd-media-core/src/subtitle_models/self-test.wav,target=/engine-inputs/crates/plurxd-media-core/src/subtitle_models/self-test.wav \
+    sh /engine-inputs/scripts/subtitle-engine-inputs.sh /engine-inputs > /tmp/subtitle-engine-inputs.sha256 \
+    && { cmp /tmp/subtitle-engine-inputs.sha256 /usr/share/doc/subtitle-engine/build-inputs.sha256 \
+      || { echo 'FATAL: the pinned media runtime built its speech engines from other inputs than this tree.' >&2; \
+           diff /usr/share/doc/subtitle-engine/build-inputs.sha256 /tmp/subtitle-engine-inputs.sha256 >&2; \
+           echo 'Publish a new media runtime and pin it: docs/ci/MEDIA-RUNTIME.md.' >&2; exit 1; }; } \
+    && rm /tmp/subtitle-engine-inputs.sha256
 
 # NVIDIA Container Toolkit must also mount the video encode/decode libraries.
 # This default covers direct Docker users; GPU device access is still runtime
