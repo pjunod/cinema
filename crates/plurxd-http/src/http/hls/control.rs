@@ -4654,8 +4654,9 @@ async fn control_local_with_observation(
         })
         .flatten();
     // Work this session will do once its own handoff settles. The client is
-    // told `staging` below and keeps asking: `none` would send it to reopen,
-    // and a reopen is refused until this same handoff settles.
+    // told `staging` below and keeps asking: `none` would end the change, and
+    // the reopen some changes fall back to is refused until this same handoff
+    // settles.
     let preparation_held = preparation_purpose.is_some() && !publication_settled;
     let preparation_purpose = preparation_purpose.filter(|_| publication_settled);
     if preparation_held && result.selection.dispatch_preparation {
@@ -4806,25 +4807,28 @@ async fn control_local_with_observation(
     // field stays absent, which is the tri-state's documented "not evaluated
     // here" — the honest answer for a response written before this exchange
     // evaluated the slot, and never a decline.
+    //
+    // Nor is a decline given while this session's own handoff is unsettled: a
+    // replay of a held exchange, or a slot a background upgrade is using, says
+    // nothing about what this session can do once it settles.
     if !durable_receipt_response {
-        response.delivery.preparation = Some(
-            if matches!(
-                response.action,
-                crate::playback_control::ControlAction::Prepare { .. }
-            ) {
-                "offered"
-            } else if preparation_purpose.is_some()
-                || preparation_held
-                || pending_candidate_for_playback(&route.playback_id)
-                    .is_some_and(|pending| pending == desired_digest)
-                || has_active_preparation_for_ask(&route.playback_id, &desired_digest)
-            {
-                "staging"
-            } else {
-                "none"
-            }
-            .to_owned(),
-        );
+        let answer = if matches!(
+            response.action,
+            crate::playback_control::ControlAction::Prepare { .. }
+        ) {
+            "offered"
+        } else if preparation_purpose.is_some()
+            || preparation_held
+            || pending_candidate_for_playback(&route.playback_id)
+                .is_some_and(|pending| pending == desired_digest)
+            || has_active_preparation_for_ask(&route.playback_id, &desired_digest)
+        {
+            "staging"
+        } else {
+            "none"
+        };
+        response.delivery.preparation =
+            (publication_settled || answer != "none").then(|| answer.to_owned());
     }
     tracing::debug!(
         target: "plurxd::http::hls",

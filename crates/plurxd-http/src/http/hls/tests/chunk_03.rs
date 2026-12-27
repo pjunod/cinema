@@ -2235,6 +2235,12 @@ async fn a_committed_successor_answers_control_while_its_predecessor_drains() {
     assert_eq!(body["delivery"]["preparation"], "staging");
     assert_eq!(body["action"]["type"], "none", "{body}");
     assert_eq!(pending_candidate_for_playback(&playback_id), None);
+    // The same exchange again, its first answer lost: not a decline either.
+    pause().await;
+    let (status, body) =
+        control_body(ingress(exchange(3, Some(480), PlaybackDemand::Active)).await).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["delivery"]["preparation"].is_null(), "{body}");
 
     // What the exemption asks for, one condition at a time.
     let committed = route(successor.session_id.clone()).await;

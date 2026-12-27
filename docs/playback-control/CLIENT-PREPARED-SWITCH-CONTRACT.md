@@ -23,7 +23,8 @@ drains.
 > the predecessor ended. A staged successor still answers `425`. A further
 > quality change made before the drain settles is answered
 > `preparation: "staging"` and is prepared once it has: keep asking, within
-> your ordinary bound. A reopen in that time is refused with
+> your ordinary bound. `none` is not answered in that time; where the server
+> has nothing to say yet the field is absent, which is never a decline. A reopen in that time is refused with
 > `503 media_session_handoff_pending`.
 > A VOD successor's `media_origin_ms` remains `0`; the accepted film position
 > is its `start_seconds`. Clients still echo the offered origin on commit, but

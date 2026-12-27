@@ -9163,8 +9163,8 @@ enum RollingControlCommand {
     /// extra write on the next exchange, which is why it carries no reply.
     RecordDesiredPersisted { digest: String },
     /// [`ControlState::defer_preparation_ask`]. No reply: a dropped command
-    /// costs a prepared switch for one ask, which the client then makes by
-    /// reopening when its own wait runs out.
+    /// costs a prepared switch for one ask, which is then declined once the
+    /// handoff settles.
     DeferPreparationAsk { digest: String },
     StagePreparation {
         staged_incarnation_id: String,
