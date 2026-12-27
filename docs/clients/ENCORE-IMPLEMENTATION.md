@@ -597,6 +597,13 @@ wait does not change. Unit suites need an erased simulator after
 journeys: one still signed in to the journeys' stand-in server fails
 unrelated tests.
 
+Merged with main at `c87e719c66` (one conflict: main's HDR window claim
+now sits in `LibraryChannelPicture`, the picture both Library Channels
+pages share): Android focused tests 1,610, the Apple TV unit suite 1,764
+and the iPhone unit suite 1,788, none failed. Main's status page was over
+its size rule; another effort's commit that retires two finished entries
+is carried here unchanged.
+
 The device walk gained three television steps the review asked for: Next
 up cards stay equally tall under a long episode name; a playing channel
 does not take focus back from a viewer who moved to another row; after
