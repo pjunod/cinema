@@ -380,10 +380,10 @@ internal fun LibraryScreen(
                     contentPadding = PaddingValues(horizontal = side), horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     rowItems(groups, key = { it.key }) { group ->
-                        TextButton(
-                            onClick = { jumpGroup = group.key; scope.launch { rowsState.animateScrollToItem(groups.indexOfFirst { it.key == group.key }) } },
-                            modifier = Modifier.semantics { selected = jumpGroup == group.key },
-                        ) { Text(group.label) }
+                        val jump = { jumpGroup = group.key; scope.launch { rowsState.animateScrollToItem(groups.indexOfFirst { it.key == group.key }) }; Unit }
+                        val chosen = Modifier.semantics { selected = jumpGroup == group.key }
+                        if (LocalEncoreTv.current) EncoreJump(group.label, jump, chosen)
+                        else TextButton(onClick = jump, modifier = chosen) { Text(group.label) }
                     }
                 }
             }
