@@ -376,7 +376,10 @@ struct RemoteChoicePanel: View {
         #else
         if encoreLayout {
             // The native sheet or popover is the card; this is its list.
-            EncoreChoiceList(title: title) {
+            EncoreChoiceList(title: title, tabs: tabs) {
+                if choices.isEmpty, let waiting = tabs?.waiting {
+                    Text(waiting).foregroundStyle(Palette.muted).padding(20)
+                }
                 ForEach(choices) { choice in
                     if let heading = RemoteChoice.heading(before: choice, in: choices) { EncoreChoiceHeading(text: heading) }
                     choiceRow(choice)

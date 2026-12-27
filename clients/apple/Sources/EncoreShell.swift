@@ -85,7 +85,9 @@ struct EncoreNavigationChrome: View {
             let shell = EncoreShellGeometry(phone: HomeTab.usesPhoneBar, compact: horizontalSizeClass == .compact,
                                             width: geometry.size.width, sidebarOpen: sidebarOpen)
             switch shell.style {
-            case .bottomPill: bottomPill.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+            case .bottomPill:
+                bottomPill.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                    .background(alignment: .bottom) { bottomFade }
             case .topPill: topBar(shell).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             case .sidebar: sidebar.frame(width: EncoreShellMetrics.sidebarWidth)
             }
@@ -135,6 +137,20 @@ struct EncoreNavigationChrome: View {
         .accessibilityIdentifier("encore-tab-pill")
     }
 
+    /// The page goes dark under the pill, so a card passing behind it never
+    /// reads as part of it.
+    private var bottomFade: some View {
+        VStack(spacing: 0) {
+            Spacer(minLength: 0)
+            LinearGradient(stops: [.init(color: Palette.bg.opacity(0), location: 0), .init(color: Palette.bg.opacity(0.92), location: 0.7),
+                                   .init(color: Palette.bg, location: 1)], startPoint: .top, endPoint: .bottom)
+                .frame(height: 112)
+        }
+        .ignoresSafeArea(edges: .bottom)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
     // MARK: iPad
 
     private func topBar(_ shell: EncoreShellGeometry) -> some View {
@@ -167,7 +183,7 @@ struct EncoreNavigationChrome: View {
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("encore-tab-pill")
         }
-        .padding(.horizontal, screenHPad)
+        .padding(.horizontal, EncoreMetrics.widePageMargin)
         .padding(.top, 8)
     }
 
@@ -284,7 +300,7 @@ private struct EncoreFloatingSurface: ViewModifier {
     }
 }
 
-private struct EncoreRoundLabel: View {
+struct EncoreRoundLabel: View {
     let symbol: String
     let selected: Bool
     var body: some View {
@@ -372,6 +388,7 @@ private struct EncoreChoiceHeightKey: PreferenceKey {
 /// Encore's list of choices: a title, 44 pt rows and a tick on the current one.
 struct EncoreChoiceList<Rows: View>: View {
     let title: String
+    var tabs: EncorePanelTabs? = nil
     @ViewBuilder let rows: Rows
 
     var body: some View {
@@ -380,6 +397,7 @@ struct EncoreChoiceList<Rows: View>: View {
                 Text(title).font(.headline).foregroundStyle(Palette.onBg)
                     .padding(.horizontal, 20).padding(.top, 22).padding(.bottom, 8)
                     .accessibilityAddTraits(.isHeader)
+                if let tabs { EncoreChoiceSegments(tabs: tabs).padding(.horizontal, 20).padding(.bottom, 6) }
                 rows
             }
             .padding(.bottom, 12)
@@ -399,6 +417,32 @@ struct EncoreChoiceHeading: View {
         Text(text).font(.footnote.weight(.semibold)).foregroundStyle(Palette.muted)
             .padding(.horizontal, 20).padding(.top, 14).padding(.bottom, 2)
             .accessibilityAddTraits(.isHeader)
+    }
+}
+
+/// The lists one sheet or popover holds: `Audio · Subtitles · Version`.
+private struct EncoreChoiceSegments: View {
+    let tabs: EncorePanelTabs
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(tabs.tabs) { tab in
+                let selected = tab.id == tabs.selected
+                Button { tabs.select(tab.id) } label: {
+                    Text(tab.label).font(.subheadline.weight(selected ? .semibold : .medium))
+                        .lineLimit(1).minimumScaleFactor(0.7)
+                        .foregroundStyle(selected ? Palette.onBg : Palette.muted)
+                        .frame(maxWidth: .infinity, minHeight: 40)
+                        .background { if selected { RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Palette.surfaceHi) } }
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .accessibilityIdentifier(EncorePanelTabs.key(tab.id))
+                .remoteControl(EncorePanelTabs.key(tab.id), label: tab.label) { tabs.select(tab.id) }
+            }
+        }
+        .padding(2)
+        .background(Palette.bg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 }
 

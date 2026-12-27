@@ -133,6 +133,11 @@ private struct EncorePosterBadgeModifier: ViewModifier {
 private struct EncoreProgressLineModifier: ViewModifier {
     @Environment(\.encoreLayout) private var encore
     let fraction: Double
+    #if os(tvOS)
+    private let height: CGFloat = 6
+    #else
+    private let height: CGFloat = 4
+    #endif
     func body(content: Content) -> some View {
         content.overlay(alignment: .bottom) {
             if encore, fraction > 0, fraction < 0.98 {
@@ -142,7 +147,7 @@ private struct EncoreProgressLineModifier: ViewModifier {
                         Rectangle().fill(Palette.accentFill).frame(width: geometry.size.width * fraction)
                     }
                 }
-                .frame(height: 6)
+                .frame(height: height)
                 .accessibilityHidden(true)
             }
         }
@@ -158,4 +163,15 @@ extension View {
     func encorePosterMarks(_ item: Item) -> some View {
         modifier(EncorePosterBadgeModifier(item: item))
     }
+}
+
+/// The heading over a group of file facts: the accent, or quiet on Encore's
+/// touch pages, where the accent is kept for what can be pressed.
+struct FactHeadingColor: ViewModifier {
+    #if os(iOS)
+    @Environment(\.encoreLayout) private var encore
+    func body(content: Content) -> some View { content.foregroundStyle(encore ? Palette.muted : Palette.accent.opacity(0.9)) }
+    #else
+    func body(content: Content) -> some View { content.foregroundStyle(Palette.accent.opacity(0.9)) }
+    #endif
 }

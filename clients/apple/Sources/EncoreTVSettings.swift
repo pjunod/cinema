@@ -456,22 +456,11 @@ private struct EncoreTVDiagnosticsPage: View {
     @ObservedObject private var handoff = Caps.PreparedHandoffTelemetry.shared
     @FocusState private var focused: Int?
 
-    private var blocks: [(title: String, lines: [String])] {
-        var change = ["Last change: \(handoff.lastOutcome ?? "none yet")", "Server preparation: \(handoff.lastPreparation ?? "not sent")"]
-        if let measured = handoff.lastSwitch {
-            change += ["Frames at the switch: \(measured.frames)", "Audio at the switch: \(measured.audio)", "Time to the new quality: \(measured.visibleIn)"]
-        }
-        return [("Quality changes", change),
-                ("What measuring a change needs", PreparedSwitchMeasurement.audioRequirements(accessLogAvailable: true).map {
-                    "\($0.title): \($0.met ? "met" : "not met")"
-                })]
-    }
-
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 28) {
                 Text("Diagnostics").font(.system(size: 44, weight: .bold)).foregroundStyle(Palette.onBg).accessibilityAddTraits(.isHeader)
-                ForEach(Array(blocks.enumerated()), id: \.offset) { index, block in
+                ForEach(Array(EncoreDiagnostics.blocks(handoff).enumerated()), id: \.offset) { index, block in
                     // Nothing to press: a stop, so the page can be read and scrolled.
                     Button {} label: {
                         VStack(alignment: .leading, spacing: 12) {
