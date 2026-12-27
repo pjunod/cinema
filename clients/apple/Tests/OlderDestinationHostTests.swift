@@ -82,6 +82,11 @@ final class OlderDestinationHostTests: XCTestCase {
         return seen
     }
 
+    func testTheBarKnowsTheLayoutIsEncore() throws {
+        XCTAssertTrue(try show(.encore).barIsEncore)
+        XCTAssertFalse(try show(.marquee).barIsEncore)
+    }
+
     #if os(tvOS)
     /// Back on a tab's first page goes to the bar the viewer sees.
     func testAPageCanHandFocusToTheTopBar() throws {
@@ -101,5 +106,29 @@ final class OlderDestinationHostTests: XCTestCase {
         XCTAssertFalse(try show(.standard).marqueeTV)
     }
 
+    /// Encore's pages reach the edges of the screen and keep their own content
+    /// below the bar, where there is one.
+    func testEncorePagesFillTheScreenBehindTheBar() throws {
+        let bar = MarqueeTVMetrics.barHeight + MarqueeTVMetrics.barGap
+        let home = try show(.encore), search = try show(.encore, tab: .search), title = try show(.encore, tab: .search, pushed: true)
+        XCTAssertGreaterThan(home.insets.leading, 0, "The page knows where the screen's edge is: \(home.frame) \(home.insets) \(windows[0].safeAreaInsets)")
+        XCTAssertEqual(search.frame.minY, home.frame.minY + bar, accuracy: 1)
+        XCTAssertEqual(title.frame.minY, home.frame.minY, accuracy: 1)
+        XCTAssertEqual(try show(.marquee, tab: .search).insets.leading, 0, "Marquee's page is as it was")
+    }
+    #else
+    /// The page moves over as the sidebar opens, not at the next rotation.
+    func testOpeningTheSidebarMovesThePage() throws {
+        guard UIDevice.current.userInterfaceIdiom == .pad else { throw XCTSkip("Only a tablet has the sidebar") }
+        UserDefaults.standard.set(false, forKey: EncoreShellMetrics.sidebarKey)
+        let seen = try show(.encore)
+        XCTAssertEqual(seen.frame.minX, 0, accuracy: 1)
+        UserDefaults.standard.set(true, forKey: EncoreShellMetrics.sidebarKey)
+        settle(0.5)
+        XCTAssertEqual(seen.frame.minX, EncoreShellMetrics.sidebarWidth, accuracy: 1)
+        UserDefaults.standard.set(false, forKey: EncoreShellMetrics.sidebarKey)
+        settle(0.5)
+        XCTAssertEqual(seen.frame.minX, 0, accuracy: 1)
+    }
     #endif
 }
