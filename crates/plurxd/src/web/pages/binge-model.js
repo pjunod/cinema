@@ -9,14 +9,17 @@
 
 // Every string the binge screens show. `tests/contracts/binge/copy.json` is
 // the same table, and the test holds them equal so the three clients cannot
-// drift. Provisional until checked against the owner's mockup.
+// drift. Checked against the owner's mockups on 2026-12-26.
 const BINGE_COPY=Object.freeze({
-  "consent":"Joining shares what you watch of this show with Curator, by name, even if \"Send watch state to Curator\" is off.",
+  "consent":"Joining shares what you watch of this show with Curator, by name, even if \"Send watch state to Curator\" is off. The binge's members, whoever started it and this server's admins can see which episode you are on.",
   "just_watch_title":"Just watch, don't join",
   "just_watch_body":"Episodes you're watching are kept for up to 21 days. Curator is told someone is watching, not who. In a small household it may still be easy to guess.",
   "what_comes_back":"Episodes from your starting point that were removed will be downloaded again, as space allows.",
   "pause_rule":"If you stop watching for {pause_days} days while an episode is ready for you, you're paused and stop holding episodes. Play the show to pick up again.",
   "rules.window":"Keeps {lookahead} ready ahead of each person, and {keep_after} behind.",
+  "rules.removal":"An episode this binge downloaded is removed once nobody in it is waiting for it. Anyone who is paused or skipped it isn't waited for. It never removes episodes that were already in the library.",
+  "rules.approval":"{approver} approves a binge before it starts. After that, the first episode can take a while.",
+  "rules.approval_unnamed":"The server's owner approves a binge before it starts. After that, the first episode can take a while.",
   "state.pending_approval":"Waiting for {approver} to approve",
   "state.active":"Binging · keeping {lookahead} ready",
   "state.caught_up":"Caught up · new episodes arrive as they air",
@@ -64,6 +67,7 @@ const BINGE_COPY=Object.freeze({
   "ep.skipped":"Skipped",
   "act.start":"Start a binge",
   "act.start_submit":"Start",
+  "start.title":"Binge {show}",
   "act.ask":"Ask {approver}",
   "act.start_at":"Start at",
   "act.season":"Season",
@@ -98,6 +102,7 @@ const BINGE_COPY=Object.freeze({
   "invite.open_plan":"Open binge · join {show}",
   "rail.title":"Binging",
   "rail.next":"Next S{s} E{e}",
+  "rail.with":"With {names}",
   "rail.open":"Open to join",
   "upnext.kicker":"Up next",
   "upnext.ready":"Up next in {n}",
@@ -105,10 +110,13 @@ const BINGE_COPY=Object.freeze({
   "upnext.cancel":"Cancel",
   "upnext.almost":"Almost ready · {pct}%",
   "upnext.almost_plain":"Almost ready",
+  "upnext.almost_auto":"Plays by itself once it's ready.",
+  "upnext.almost_manual":"You can play it once it's ready.",
   "upnext.unavailable":"Not available yet",
   "upnext.missing":"The file for this episode is missing.",
   "upnext.group":"Waiting for {names} to catch up",
   "upnext.group_unknown":"Waiting for others to catch up",
+  "upnext.group_body":"The binge is out of space until they catch up, pause or leave.",
   "err.upgrading":"The server is being upgraded. Try again in a few minutes.",
   "err.unsupported":"This Curator doesn't support binge plans.",
   "err.no_curator":"Binge plans need Curator to be connected.",
@@ -297,6 +305,29 @@ function bingeStatusLine(status,people=[]){
   return {state,waiting};
 }
 
+/**
+ * The Home rail's line for a plan: what it is waiting for, else its state. A
+ * plan nobody approved keeps its state line, which names the approver.
+ * @param {any} plan @param {Array<{id:number, username:string}>} [people]
+ */
+function bingeRailLine(plan,people=[]){
+  const line=bingeStatusLine(plan,people);
+  return plan&&["pending_approval","declined"].includes(plan.state)?line.state:line.waiting||line.state;
+}
+/**
+ * "With Sam and Mia": the other people watching along, or null when there are
+ * none. Someone paused holds nothing, so they are not named.
+ * @param {any} plan @param {any} me the viewer's local id
+ */
+function bingeRailWith(plan,me){
+  const names=[];
+  for(const member of plan&&Array.isArray(plan.members)?plan.members:[]){
+    if(!member||!member.user||member.state!=="active"||(member.user_id!=null&&member.user_id===me))continue;
+    if(!names.includes(member.user))names.push(String(member.user));
+  }
+  return names.length?bingeText("rail.with",{names:bingeJoinNames(names)}):null;
+}
+
 /** The read's entry for one episode, matched by number. @param {any} status @param {number} season @param {number} episode */
 function bingeEpisodeState(status,season,episode){
   if(!status||!Array.isArray(status.episodes))return null;
@@ -420,9 +451,10 @@ function bingeOnDisk(entry){ return !!entry&&(entry.state==="ready"||entry.state
  * @param {{season:number, episode:number, itemId?:any, playable:boolean, offloaded?:boolean, missing?:boolean}} next
  *   `missing`: only the plan knows it, so there is no item to skip
  * @param {any} [me] @param {any[]} [people]
+ * @param {boolean} [autoplay] whether the card counts down once it is Ready
  * @returns {{state:"ready"|"almost"|"unavailable"|"group", line:string, reason:string|null, pct:number|null, canSkip:boolean, countdown:boolean}}
  */
-function bingeUpNextState(status,next,me,people=[]){
+function bingeUpNextState(status,next,me,people=[],autoplay=false){
   const usable=status&&status.supported!==false?status:null;
   const canSkip=!!usable&&next.season>0&&!next.missing&&bingeCanSkip(usable,me);
   const ready={state:/** @type {"ready"} */("ready"),line:bingeText("upnext.kicker"),reason:null,pct:null,canSkip:false,countdown:true};
@@ -433,16 +465,19 @@ function bingeUpNextState(status,next,me,people=[]){
   const inPlan=!!usable&&["member","asked"].includes(bingeRole(usable,me));
   if(inPlan&&usable.waiting==="group"&&!(entry&&(entry.state==="ready"||entry.state==="kept"))){
     const who=bingeNameText(bingeNames(usable,usable.waiting_for||[],people));
+    // The person waited for has nobody else to wait on.
+    const own=bingeMe(usable,me), held=own!=null&&(usable.waiting_for||[]).includes(own);
     return {state:"group",line:who?bingeText("upnext.group",{names:who}):bingeText("upnext.group_unknown"),
-      reason:null,pct:null,canSkip:false,countdown:false};
+      reason:held?null:bingeText("upnext.group_body"),pct:null,canSkip:false,countdown:false};
   }
+  const then=bingeText(autoplay?"upnext.almost_auto":"upnext.almost_manual");
   if(entry&&entry.state==="downloading"){
     const pct=bingePercent(entry.progress);
-    return {state:"almost",line:bingeText("upnext.almost",{pct}),reason:null,pct,canSkip,countdown:false};
+    return {state:"almost",line:bingeText("upnext.almost",{pct}),reason:then,pct,canSkip,countdown:false};
   }
   // Curator has it, the library has not caught up yet.
   if(entry&&(entry.state==="ready"||entry.state==="kept"))
-    return {state:"almost",line:bingeText("upnext.almost_plain"),reason:null,pct:null,canSkip,countdown:false};
+    return {state:"almost",line:bingeText("upnext.almost_plain"),reason:then,pct:null,canSkip,countdown:false};
   const badge=entry?bingeBadge(usable,next.season,next.episode,null,people):null;
   const reason=badge?badge.text:next.offloaded?bingeText("ep.offloaded"):bingeText("upnext.missing");
   return {state:"unavailable",line:bingeText("upnext.unavailable"),reason,pct:null,canSkip,countdown:false};

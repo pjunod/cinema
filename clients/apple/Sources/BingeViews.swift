@@ -677,7 +677,7 @@ struct BingeDialog: View {
 
     private var header: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(request.showTitle)
+            Text(request.kind == .start ? BingeCopy.text("start.title", ["show": request.showTitle]) : request.showTitle)
                 #if os(tvOS)
                 .font(.system(size: 34, weight: .bold))
                 #else
@@ -686,9 +686,12 @@ struct BingeDialog: View {
                 .foregroundStyle(Palette.onBg)
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityAddTraits(.isHeader)
-            Text(step == .justWatch ? BingeCopy.text("just_watch_title") : request.title)
-                .font(bodyFont.weight(.semibold))
-                .foregroundStyle(Palette.muted)
+            // The start dialog's heading already says what it does.
+            if request.kind != .start {
+                Text(step == .justWatch ? BingeCopy.text("just_watch_title") : request.title)
+                    .font(bodyFont.weight(.semibold))
+                    .foregroundStyle(Palette.muted)
+            }
         }
     }
 
@@ -713,7 +716,9 @@ struct BingeDialog: View {
                 "lookahead": bingeCount(defaults.lookahead, "episode", "episodes"),
                 "keep_after": bingeCount(defaults.keepAfter, "episode", "episodes"),
             ]))
+            note(BingeCopy.text("rules.removal"))
             note(BingeCopy.text("pause_rule", ["pause_days": defaults.pauseDays]))
+            note(approval)
             consentAndButtons
         case .ask:
             startAtRow
@@ -729,6 +734,11 @@ struct BingeDialog: View {
             note(BingeCopy.text("what_comes_back"))
             consentAndButtons
         }
+    }
+
+    private var approval: String {
+        guard let approver = request.status?.approver, !approver.isEmpty else { return BingeCopy.text("rules.approval_unnamed") }
+        return BingeCopy.text("rules.approval", ["approver": approver])
     }
 
     private func note(_ text: String) -> some View {
@@ -1215,7 +1225,7 @@ struct BingeRail: View {
         let key = Self.key(card)
         let label: String = {
             if case .open = card.kind { return BingeCopy.text("invite.open_plan", ["show": card.item.title]) }
-            return [card.item.title, card.line, card.next].compactMap { $0 }.joined(separator: ", ")
+            return [card.item.title, card.line, card.next, card.company].compactMap { $0 }.joined(separator: ", ")
         }()
         switch card.kind {
         case .plan:
@@ -1244,6 +1254,9 @@ struct BingeRail: View {
             }
             if let next = card.next {
                 Text(next).font(lineFont).foregroundStyle(Palette.onBg).lineLimit(1)
+            }
+            if let company = card.company {
+                Text(company).font(lineFont).foregroundStyle(Palette.muted).lineLimit(2)
             }
         }
         .frame(width: model.posterSize.posterWidth, alignment: .leading)
