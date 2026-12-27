@@ -5562,7 +5562,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # The optional refusal-stage probe protects the original Start dispatch reserve.
 "crates/plurxd-http/src/http/shared_source_forwarding.rs" = 19
 # run 9504 follow-up: the_ladder waits for the stopped encode's CPU and every_delivery for the completed copy producer (+4).
-"crates/plurxd-http/src/http/shared_source_forwarding_tests.rs" = 15
+# The slow nonowner Start holds the owner's preparation past the peer liveness window with one sleep (+1).
+"crates/plurxd-http/src/http/shared_source_forwarding_tests.rs" = 16
 "crates/plurxd-http/src/http/shared_source_ingress.rs" = 8
 "crates/plurxd-http/src/http/shared_source_playback.rs" = 10
 "crates/plurxd-http/src/http/shared_source_playback/tests.rs" = 72
