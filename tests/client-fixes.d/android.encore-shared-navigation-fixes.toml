@@ -45,7 +45,7 @@ test_anchor = "fun aGridReturnsToTheOpenedPoster()"
 id = "android.live-tv-recordings-back"
 commits = ["fd8aad753d50303ac8dde5d42b60bde191b8fb47"]
 source = "clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvScreen.kt"
-source_anchor = "BackHandler(recordingsOpen && !fullscreen && (television || !wideBrowser)) { recordingsOpen = false }"
+source_anchor = "BackHandler(recordingsOpen && (!fullscreen || tabletop) && (television || encoreTouch || !wideBrowser)) { recordingsOpen = false }"
 test = "clients/android/app/src/test/java/tv/plurx/app/ui/TabRootBackTest.kt"
 test_anchor = "fun aTelevisionsRecordingsGoBackToTheChannelList()"
 
@@ -94,7 +94,7 @@ test_anchor = "fun aRemoteGoesDownFromThePillIntoThePage()"
 id = "android.shelf-ends-hold-focus"
 commits = ["752b040a630e99e01966cb677412e0547541005c"]
 source = "clients/android/app/src/main/java/tv/plurx/app/ui/components/Common.kt"
-source_anchor = "if (requestedFocusDirection == FocusDirection.Right || requestedFocusDirection == FocusDirection.Left && !railBeside) cancelFocusChange()"
+source_anchor = "if (requestedFocusDirection == pastLast || requestedFocusDirection == pastFirst && !railBeside) cancelFocusChange()"
 test = "clients/android/app/src/test/java/tv/plurx/app/ui/components/ShelfEndFocusTest.kt"
 test_anchor = "fun aRemoteStaysOnTheLastAndTheFirstCardInEveryLayout()"
 
@@ -104,7 +104,7 @@ test_anchor = "fun aRemoteStaysOnTheLastAndTheFirstCardInEveryLayout()"
 id = "android.home-refreshes-on-return"
 commits = ["d79430667997813451cc128023b08700c949ae4c"]
 source = "clients/android/app/src/main/java/tv/plurx/app/ui/HomeScreen.kt"
-source_anchor = "if (looked) vm.loadHome()"
+source_anchor = "if (looked) vm.refreshHome()"
 test = "clients/android/app/src/test/java/tv/plurx/app/ui/HomeRefreshTest.kt"
 test_anchor = "fun standardHomeShowsWhatWasWatchedSince()"
 
