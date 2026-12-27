@@ -4755,6 +4755,21 @@ impl ControlState {
         true
     }
 
+    /// Take back a dispatch the caller could not act on yet, so that a later
+    /// exchange still naming this ask dispatches it.
+    ///
+    /// For a session whose own publication handoff is unsettled: nothing is
+    /// staged on it until that settles, and an ask answered once and then
+    /// remembered as dispatched would never be staged. An ask the viewer has
+    /// already replaced is left alone.
+    pub fn defer_preparation_ask(&mut self, desired_digest: &str) {
+        if self.dispatched_digest.as_deref() == Some(desired_digest) {
+            // Not `None`: that is a session which has accepted no exchange,
+            // and would take the next ask as the one it was created for.
+            self.dispatched_digest = Some(String::new());
+        }
+    }
+
     /// Record that a successor has been staged.
     ///
     /// Refused when the slot is occupied. One preparation per playback is the
@@ -9147,6 +9162,10 @@ enum RollingControlCommand {
     /// suppresses is a redundant repeat of it. A dropped command costs one
     /// extra write on the next exchange, which is why it carries no reply.
     RecordDesiredPersisted { digest: String },
+    /// [`ControlState::defer_preparation_ask`]. No reply: a dropped command
+    /// costs a prepared switch for one ask, which the client then makes by
+    /// reopening when its own wait runs out.
+    DeferPreparationAsk { digest: String },
     StagePreparation {
         staged_incarnation_id: String,
         predecessor_incarnation_id: String,
@@ -9311,7 +9330,7 @@ impl RollingControlCommand {
             Self::ApplyProducerFlow { .. } => Some(19),
             Self::SettleProducerFlowSignal { .. } => Some(20),
             Self::StagePreparation { .. } => Some(21),
-            Self::RecordDesiredPersisted { .. } => None,
+            Self::RecordDesiredPersisted { .. } | Self::DeferPreparationAsk { .. } => None,
             #[cfg(target_os = "linux")]
             Self::PreparationRequirement { .. } => None,
             Self::MayCommitPreparation { .. }
@@ -13466,6 +13485,9 @@ impl RollingControlActor {
                 RollingControlCommand::RecordDesiredPersisted { digest } => {
                     self.control.record_desired_persisted(&digest);
                 }
+                RollingControlCommand::DeferPreparationAsk { digest } => {
+                    self.control.defer_preparation_ask(&digest);
+                }
                 RollingControlCommand::StagePreparation {
                     staged_incarnation_id,
                     predecessor_incarnation_id,
@@ -15287,6 +15309,20 @@ impl RollingControlHandle {
             .enqueue_command_factory(|| {
                 (
                     RollingControlCommand::RecordDesiredPersisted {
+                        digest: digest.to_owned(),
+                    },
+                    (),
+                )
+            })
+            .await;
+    }
+
+    /// Leave this ask to a later exchange.
+    pub async fn defer_preparation_ask(&self, digest: &str) {
+        let _ = self
+            .enqueue_command_factory(|| {
+                (
+                    RollingControlCommand::DeferPreparationAsk {
                         digest: digest.to_owned(),
                     },
                     (),
