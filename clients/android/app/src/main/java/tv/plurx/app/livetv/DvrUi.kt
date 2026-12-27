@@ -63,6 +63,7 @@ import tv.plurx.app.ui.EncoreTvBottom
 import tv.plurx.app.ui.EncoreTvEdge
 import tv.plurx.app.ui.LocalEncoreTouch
 import tv.plurx.app.ui.LocalEncoreTv
+import tv.plurx.app.ui.encorePageSides
 import tv.plurx.app.ui.encoreCovered
 import tv.plurx.app.ui.tvTextEntry
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -950,7 +951,7 @@ private fun DvrUnavailable(onBack: () -> Unit) {
 
 /** A page of recordings: its margins, and Encore's one edge on a television. */
 @Composable
-private fun dvrPage(): Modifier = Modifier.fillMaxSize().then(if (LocalEncoreTv.current) Modifier.padding(horizontal = EncoreTvEdge) else if (LocalEncoreTouch.current) Modifier.windowInsetsPadding(safeDisplayInsets()).padding(start = 16.dp, end = 16.dp, top = 16.dp) else Modifier.padding(16.dp))
+private fun dvrPage(): Modifier = Modifier.fillMaxSize().then(if (LocalEncoreTv.current) Modifier.padding(horizontal = EncoreTvEdge) else if (LocalEncoreTouch.current) Modifier.encorePageSides().windowInsetsPadding(safeDisplayInsets()).padding(start = 16.dp, end = 16.dp, top = 16.dp) else Modifier.padding(16.dp))
 
 /** Room to scroll the last row clear of what a television may cut off, or of Encore's floating bar. */
 @Composable

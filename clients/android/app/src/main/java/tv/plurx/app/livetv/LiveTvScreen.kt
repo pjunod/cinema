@@ -148,6 +148,7 @@ import tv.plurx.app.data.Session
 import tv.plurx.app.data.SettingsStore
 import tv.plurx.app.reminders.ReminderAlarms
 import tv.plurx.app.ui.components.safeDisplayInsets
+import tv.plurx.app.ui.encorePageSides
 import tv.plurx.app.ui.FormFactor
 import tv.plurx.app.ui.LiveTvSwitcher
 import tv.plurx.app.ui.LiveTvView
@@ -665,7 +666,7 @@ fun LiveTvScreen(
         Modifier.fillMaxSize().padding(horizontal = EncoreTvEdge)
     } else if (encoreTouch) {
         // A phone's picture runs to both edges; a tablet's page keeps its margin.
-        Modifier.fillMaxSize().windowInsetsPadding(safeDisplayInsets())
+        Modifier.fillMaxSize().encorePageSides().windowInsetsPadding(safeDisplayInsets())
             .then(if (wideBrowser) Modifier.padding(start = 32.dp, end = 32.dp, top = 16.dp) else Modifier)
     } else {
         Modifier.fillMaxSize().windowInsetsPadding(safeDisplayInsets()).padding(16.dp)

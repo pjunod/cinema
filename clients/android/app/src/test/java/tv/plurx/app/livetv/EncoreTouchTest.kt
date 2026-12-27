@@ -115,6 +115,18 @@ class EncoreTouchTest {
         assertTrue(rig.shows("Later"))
     }
 
+    /** Three-button navigation stands at the side of a phone on its side. */
+    @Config(qualifiers = "w892dp-h412dp-land-xhdpi") @Test fun aPhoneOnItsSideKeepsClearOfTheNavigationBar() {
+        open()
+        val before = bounds("Harbor 7").right
+        val page = compose.activity.findViewById<android.view.ViewGroup>(android.R.id.content).getChildAt(0)
+        val bar = androidx.core.view.WindowInsetsCompat.Builder()
+            .setInsets(androidx.core.view.WindowInsetsCompat.Type.navigationBars(), androidx.core.graphics.Insets.of(0, 0, 96, 0)).build()
+        compose.runOnIdle { androidx.core.view.ViewCompat.dispatchApplyWindowInsets(page, bar) }
+        rig.settle()
+        assertEquals(before.value - 48f, bounds("Harbor 7").right.value, 1f)
+    }
+
     @Config(qualifiers = "w800dp-h1280dp-port-xhdpi") @Test fun anUprightTabletKeepsItsActionsOnTheScreen() {
         open()
         assertTrue("${bounds("Change layout")}", bounds("Change layout").width >= 48.dp && bounds("Change layout").right <= 800.dp)
