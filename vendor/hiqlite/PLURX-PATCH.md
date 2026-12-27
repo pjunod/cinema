@@ -51,7 +51,7 @@ made-up URL and prevents the fork from being declared fully tracked.
 | 38 | Stable SQLite plans on the replicated writer | plurx policy | — | Never; use an upstream writer-only configuration once it provides binding-stable plans and preserves schema invalidation. |
 | 39 | 64 MiB page cache on the replicated writer | plurx policy | — | Never; use an upstream writer-only cache configuration once it exists. |
 | 40 | Stage timing on the slow-apply warning | plurx policy | — | Never; Plurx attributes slow applies from production logs. Retire it once upstream reports prepare, execute and recompile figures per applied entry. |
-| 41 | Settle answers owed by the old leader across a leader handoff | generic bug | pending M6 | Upstream client keeps the old leader's stream until it has answered, instead of failing accepted requests when any one of them is forwarded. |
+| 41 | Settle answers owed by the old leader or a refusing proxy across a handoff | generic bug | pending M6 | Upstream client keeps the old leader's or proxy's stream until it has answered, instead of failing accepted requests when any one of them is forwarded. |
 
 - `NodeConfig` selects the local node by `Node::id` and rejects duplicate ids.
   Raft ids are durable identities, so a roster such as `1, 3` is valid when an
@@ -756,11 +756,16 @@ patch description remains the historical/local contract; row 19 stays
   After four seconds, or when the old socket ends, the remaining requests fail
   with an explicit unknown outcome and are not replayed. That error is
   `Connect`, the class Plurx reads as possibly committed. The manager stops and
-  joins its retired streams before it returns. Proxy-mode clients still fail
-  other in-flight requests when one refusal rotates the proxy endpoint. The
+  joins its retired streams before it returns. A proxy-mode client does the
+  same when one refusal moves it to the next proxy. The refusing proxy gets 18
+  seconds, enough for one leader recovery of its own before it answers, and a
+  later refusal from it does not move the client again. The
   `answers_owed_by_the_old_leader_survive_a_leader_handoff`,
   `an_old_leader_that_never_answers_fails_its_requests_at_the_bound`,
-  `an_old_leader_that_dies_fails_its_requests_at_once` and
+  `an_old_leader_that_dies_fails_its_requests_at_once`,
+  `answers_owed_by_a_refusing_proxy_survive_the_proxy_handoff`,
+  `a_refusing_proxy_that_answers_after_its_own_recovery_is_heard`,
+  `a_refusing_proxy_that_never_answers_fails_its_requests_at_the_bound` and
   `stopping_the_manager_settles_and_joins_its_retired_streams` tests cover it,
   and `plurx-cluster-check leader-shutdown` covers it with concurrent writers.
   Source is `src/client/stream.rs`.
