@@ -1,0 +1,173 @@
+import Foundation
+
+/// One reading of how far the picture runs behind the playback clock.
+struct PictureLagSample: Equatable {
+    /// Clock time minus the display time of the newest frame the player's
+    /// video output holds. Nil when it had no new frame to give.
+    var lagMs: Int?
+    /// `AVPlayerItemTrack.currentVideoFrameRate`.
+    var framesPerSecond: Double?
+    /// What the server says it sends. Known only when it encodes the video.
+    var expectedFramesPerSecond: Double?
+    /// The access log's running total.
+    var droppedFrames: Int?
+    var rate: Double = 1
+}
+
+/// Follows the lag of one attached item and decides which readings are worth a
+/// log line. Nothing here changes playback or draws anything.
+///
+/// An overloaded AVPlayer does not drop frames: it shows every frame, later and
+/// later, and its dropped-frame count stays at 0. The lag is the evidence.
+struct PictureLagMonitor {
+    static let sampleEveryMs = 2_000
+    /// A seek, resume or new item settles before the first reading. Those
+    /// owners read the same video output, and a frame read here is one they
+    /// would not see.
+    static let settleMs = 4_000
+    static let behindMs = 500
+    static let caughtUpMs = 250
+    /// While the picture stays behind, one line a minute shows whether the lag
+    /// keeps growing.
+    static let repeatEverySamples = 30
+
+    enum Phase: String { case behind, still_behind, caught_up, summary }
+
+    struct Report: Equatable {
+        let phase: Phase
+        let last: PictureLagSample
+        let maxLagMs: Int?
+        let samples: Int
+        /// Readings for which the output had no new frame. A summary with only
+        /// these means the lag could not be measured, not that it was zero.
+        let unread: Int
+
+        /// The server keeps the first 200 characters.
+        var detail: String {
+            func text(_ value: Int?) -> String { value.map(String.init) ?? "none" }
+            func text(_ value: Double?) -> String {
+                value.flatMap { $0.isFinite && $0 > 0 ? String(format: "%.2f", $0) : nil } ?? "none"
+            }
+            return "phase=\(phase.rawValue) lag_ms=\(text(last.lagMs)) max_lag_ms=\(text(maxLagMs))"
+                + " samples=\(samples) unread=\(unread) fps=\(text(last.framesPerSecond))"
+                + " expected_fps=\(text(last.expectedFramesPerSecond)) dropped=\(text(last.droppedFrames))"
+                + " rate=\(text(last.rate))"
+        }
+    }
+
+    private var attachment: ObjectIdentifier?
+    private var eligibleSinceMs: Int?
+    private var lastSampleMs: Int?
+    private var last: PictureLagSample?
+    private var maxLagMs: Int?
+    private var samples = 0
+    private var unread = 0
+    private var overThreshold = 0
+    private var samplesBehind = 0
+    private(set) var isBehind = false
+
+    /// Whether a reading is due now. `eligible` is false while paused, seeking,
+    /// resuming or changing stream.
+    mutating func isDue(nowMs: Int, eligible: Bool) -> Bool {
+        guard eligible else {
+            eligibleSinceMs = nil
+            overThreshold = 0
+            return false
+        }
+        guard let since = eligibleSinceMs, nowMs >= since else {
+            eligibleSinceMs = nowMs
+            return false
+        }
+        return nowMs - since >= Self.settleMs
+            && (lastSampleMs.map { nowMs - $0 >= Self.sampleEveryMs } ?? true)
+    }
+
+    /// Starts over for another item. The caller takes the old item's summary
+    /// with `finish()` first.
+    func follows(_ item: ObjectIdentifier) -> Bool { attachment == item }
+
+    mutating func attach(_ item: ObjectIdentifier) {
+        self = PictureLagMonitor()
+        attachment = item
+    }
+
+    mutating func observe(_ sample: PictureLagSample, nowMs: Int) -> Report? {
+        lastSampleMs = nowMs
+        last = sample
+        samples += 1
+        guard let lag = sample.lagMs else {
+            unread += 1
+            return nil
+        }
+        maxLagMs = max(maxLagMs ?? lag, lag)
+        overThreshold = lag >= Self.behindMs ? overThreshold + 1 : 0
+        if isBehind {
+            if lag <= Self.caughtUpMs {
+                isBehind = false
+                return report(.caught_up)
+            }
+            samplesBehind += 1
+            return samplesBehind % Self.repeatEverySamples == 0 ? report(.still_behind) : nil
+        }
+        // One late reading is a hiccup. Two in a row is a picture running late.
+        guard overThreshold >= 2 else { return nil }
+        isBehind = true
+        samplesBehind = 0
+        return report(.behind)
+    }
+
+    /// The last line for an item, or nil when too little was read to say anything.
+    mutating func finish() -> Report? {
+        defer { self = PictureLagMonitor() }
+        return samples >= 5 ? report(.summary) : nil
+    }
+
+    private func report(_ phase: Phase) -> Report? {
+        last.map { Report(phase: phase, last: $0, maxLagMs: maxLagMs, samples: samples, unread: unread) }
+    }
+}
+
+/// The facts that name one stream, taken while it plays. The summary is posted
+/// after the next stream may already have replaced them.
+struct PictureLagContext {
+    let method: String
+    let fileId: Int
+    let vcodec: String?
+    let encoder: String?
+    let sessionId: String?
+    let attempt: String
+}
+
+struct ApplePictureLagLog: Encodable {
+    let level = "info"
+    let event = "picture_lag"
+    let message = "Picture behind the playback clock"
+    let ua = "Apple AVPlayer"
+    let method: String
+    let fileId: Int
+    let vcodec: String?
+    let encoder: String?
+    let sessionId: String?
+    let attempt: String
+    let reason: String
+    let detail: String
+    let ms: Int?
+
+    init(_ report: PictureLagMonitor.Report, context: PictureLagContext) {
+        method = context.method
+        fileId = context.fileId
+        vcodec = context.vcodec
+        encoder = context.encoder
+        sessionId = context.sessionId
+        attempt = context.attempt
+        reason = report.phase.rawValue
+        detail = report.detail
+        ms = report.maxLagMs.map { max(0, $0) }
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case level, event, message, ua, method, vcodec, encoder, attempt, reason, detail, ms
+        case fileId = "file_id"
+        case sessionId = "session_id"
+    }
+}

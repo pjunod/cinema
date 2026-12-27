@@ -1464,6 +1464,8 @@ final class PlayerController: ObservableObject {
     private var ttffReason = "cold-start"
     private var diagnosticProbesEnabled = false
     private var stallObservation = PlaybackStallObservationState()
+    private var pictureLag = PictureLagMonitor()
+    private var pictureLagContext: PictureLagContext?
     /// An item that ends before its expected boundary gets one reopen. A
     /// second end at the same position finishes an otherwise uncorroborated
     /// local item, or stops a growing/known-duration stream visibly, instead
@@ -2666,6 +2668,52 @@ final class PlayerController: ObservableObject {
         displayTime.isValid, displayTime.seconds.isFinite
         else { return nil }
         return displayTime.seconds
+    }
+
+    /// Log how far the picture runs behind the clock. Read only: a device that
+    /// cannot keep up shows every frame late instead of dropping any, so the
+    /// access log's dropped count does not show it.
+    private func samplePictureLag(item: AVPlayerItem, playing: Bool) {
+        #if os(iOS)
+        if offlineId != nil { return }
+        #endif
+        let attachment = ObjectIdentifier(item)
+        if !pictureLag.follows(attachment) {
+            finishPictureLag()
+            pictureLag.attach(attachment)
+        }
+        let nowMs = PlaybackControlSession.monotonicMs()
+        // Each excluded state has another reader of the same video output, or
+        // no picture of ours on this device to measure.
+        let eligible = playing && surface.presenting && decision?.source?.videoCodec != nil
+            && seekState.pendingMs == nil && resumeAttempt == nil && startupSurfaceDestination == nil
+            && !isChangingStream && !player.isExternalPlaybackActive
+        guard pictureLag.isDue(nowMs: nowMs, eligible: eligible),
+              let output = seekVideoOutput, item.outputs.contains(where: { $0 === output }) else { return }
+        let clock = output.itemTime(forHostTime: resumeNow())
+        let shown = sampleResumeVideoDisplaySeconds()
+        let sent = sessionStatus.flatMap { $0.id == sessionId ? $0.sentStream : nil }
+        let track = item.tracks.first { $0.assetTrack?.mediaType == .video }
+        let dropped = accessLogSample(for: item)?.values.numberOfDroppedVideoFrames
+        pictureLagContext = PictureLagContext(method: clientLogMethod, fileId: fileId,
+            vcodec: decision?.source?.videoCodec, encoder: encoder, sessionId: sessionId, attempt: playbackAttemptId)
+        let report = pictureLag.observe(PictureLagSample(
+            lagMs: shown.flatMap { clock.seconds.isFinite ? Int(((clock.seconds - $0) * 1_000).rounded()) : nil },
+            framesPerSecond: track.map { Double($0.currentVideoFrameRate) },
+            expectedFramesPerSecond: sent?.video?.frameRate?.value.framesPerSecond,
+            droppedFrames: dropped.flatMap { $0 >= 0 ? $0 : nil },
+            rate: Double(player.rate)), nowMs: nowMs)
+        postPictureLag(report)
+    }
+
+    private func finishPictureLag() {
+        postPictureLag(pictureLag.finish())
+        pictureLagContext = nil
+    }
+
+    private func postPictureLag(_ report: PictureLagMonitor.Report?) {
+        guard let report, let context = pictureLagContext else { return }
+        postClientLog(ApplePictureLagLog(report, context: context))
     }
 
     /// Spend the single repair admission without choosing its route. Timer
@@ -4026,6 +4074,7 @@ final class PlayerController: ObservableObject {
         subtitleTextTranslation.retire()
         let position = positionForPlaybackStop()
         recordDiagnosticPlayback("terminal", action: "stop")
+        finishPictureLag()
         diagnosticAuthorizationGeneration = nil
         cancelAutoCostCatalogRefresh()
         resetAudioRouteReopen()
@@ -8037,6 +8086,7 @@ final class PlayerController: ObservableObject {
                     self.report(self.currentMs)
                     self.reportObservedPlaybackStalls(at: self.currentMs)
                 }
+                self.samplePictureLag(item: item, playing: isActuallyPlaying)
         }
     }
 
