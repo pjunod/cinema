@@ -84,6 +84,7 @@ pub mod sharing_catalogue_details;
 pub mod sharing_dns;
 pub mod sharing_file_locators;
 pub mod sharing_ingress_custody;
+pub mod sharing_invitation_pack;
 pub mod sharing_plex_sessions;
 pub mod sharing_receiver_delivery;
 pub mod sharing_receiver_progress;

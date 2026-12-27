@@ -318,7 +318,7 @@ struct QRCodeScannerView: UIViewControllerRepresentable {
 
     func makeCoordinator() -> Coordinator { Coordinator(onScanned: onScanned) }
 
-    func makeUIViewController(context: Context) -> DataScannerViewController {
+    func makeUIViewController(context: Context) -> QRCodeScannerController {
         let scanner = DataScannerViewController(
             recognizedDataTypes: [.barcode(symbologies: [.qr])],
             qualityLevel: .balanced,
@@ -329,21 +329,22 @@ struct QRCodeScannerView: UIViewControllerRepresentable {
             isHighlightingEnabled: true
         )
         scanner.delegate = context.coordinator
-        DispatchQueue.main.async { try? scanner.startScanning() }
-        return scanner
+        let controller = QRCodeScannerController(scanner: scanner)
+        context.coordinator.unavailable = { [weak controller] in controller?.restart() }
+        context.coordinator.stop = { [weak controller] in controller?.stop() }
+        return controller
     }
 
-    func updateUIViewController(_ scanner: DataScannerViewController, context: Context) {}
+    func updateUIViewController(_ controller: QRCodeScannerController, context: Context) {}
 
-    static func dismantleUIViewController(
-        _ scanner: DataScannerViewController,
-        coordinator: Coordinator
-    ) {
-        scanner.stopScanning()
+    static func dismantleUIViewController(_ controller: QRCodeScannerController, coordinator: Coordinator) {
+        controller.stop()
     }
 
     final class Coordinator: NSObject, DataScannerViewControllerDelegate {
         let onScanned: (String) -> Void
+        var unavailable: () -> Void = {}
+        var stop: () -> Void = {}
         private var finished = false
 
         init(onScanned: @escaping (String) -> Void) {
@@ -356,27 +357,142 @@ struct QRCodeScannerView: UIViewControllerRepresentable {
             allItems: [RecognizedItem]
         ) {
             guard let item = addedItems.first else { return }
-            finish(item, using: dataScanner)
+            finish(item)
         }
 
         func dataScanner(
             _ dataScanner: DataScannerViewController,
             didTapOn item: RecognizedItem
         ) {
-            finish(item, using: dataScanner)
+            finish(item)
+        }
+
+        func dataScanner(
+            _ dataScanner: DataScannerViewController,
+            becameUnavailableWithError error: DataScannerViewController.ScanningUnavailable
+        ) {
+            if !finished { unavailable() }
         }
 
         private func finish(
-            _ item: RecognizedItem,
-            using dataScanner: DataScannerViewController
+            _ item: RecognizedItem
         ) {
             guard !finished,
                   case .barcode(let barcode) = item,
                   let payload = barcode.payloadStringValue else { return }
             finished = true
-            dataScanner.stopScanning()
+            stop()
             onScanned(payload)
         }
+    }
+}
+
+/// Starts the camera once its view is on screen. A start can be refused for a moment, for example right after
+/// camera access is first granted, so it is tried again before the sheet says the camera did not start.
+final class QRCodeScannerController: UIViewController {
+    private let scanner: DataScannerViewController
+    private let notice = UILabel()
+    private var starting: Task<Void, Never>?
+    private var restarts = QRCodeScannerStart.Restarts()
+
+    init(scanner: DataScannerViewController) {
+        self.scanner = scanner
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .black
+        addChild(scanner)
+        scanner.view.frame = view.bounds
+        scanner.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        view.addSubview(scanner.view)
+        scanner.didMove(toParent: self)
+        notice.text = "The camera did not start. Close this and try again."
+        notice.font = .preferredFont(forTextStyle: .body)
+        notice.adjustsFontForContentSizeCategory = true
+        notice.textColor = .white
+        notice.textAlignment = .center
+        notice.numberOfLines = 0
+        notice.isHidden = true
+        notice.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(notice)
+        NSLayoutConstraint.activate([
+            notice.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+            notice.leadingAnchor.constraint(equalTo: view.layoutMarginsGuide.leadingAnchor),
+            notice.trailingAnchor.constraint(equalTo: view.layoutMarginsGuide.trailingAnchor)
+        ])
+        NotificationCenter.default.addObserver(self, selector: #selector(resume),
+                                               name: UIApplication.didBecomeActiveNotification, object: nil)
+    }
+
+    /// Back from another app or a call: the camera may have stopped, and the view does not appear again.
+    @objc private func resume() {
+        guard !restarts.stopped, viewIfLoaded?.window != nil else { return }
+        restarts = QRCodeScannerStart.Restarts()
+        start()
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        start()
+    }
+
+    /// The camera stopped by itself. A start already under way covers it.
+    func restart() {
+        guard starting == nil else { return }
+        // It may still report that it is scanning, and a start would then do nothing.
+        scanner.stopScanning()
+        if restarts.allow() { start() } else { notice.isHidden = false }
+    }
+
+    private func start() {
+        guard starting == nil, !restarts.stopped else { return }
+        starting = Task { [weak self] in
+            let started = await QRCodeScannerStart.run {
+                guard let scanner = self?.scanner else { return true }
+                if !scanner.isScanning { try scanner.startScanning() }
+                return scanner.isScanning
+            }
+            guard !Task.isCancelled else { return }
+            self?.starting = nil
+            self?.notice.isHidden = started
+        }
+    }
+
+    /// For good: a retry still waiting must not turn the camera on again after a scan or a dismissal.
+    func stop() {
+        restarts.stopped = true
+        starting?.cancel()
+        scanner.stopScanning()
+    }
+}
+
+@MainActor
+enum QRCodeScannerStart {
+    /// How often a camera that keeps stopping is started again before the scanner says so.
+    struct Restarts {
+        var stopped = false
+        private var left = 3
+        mutating func allow() -> Bool {
+            guard !stopped, left > 0 else { return false }
+            left -= 1
+            return true
+        }
+    }
+
+    /// Whether the camera started within `attempts` tries, about four seconds with the defaults.
+    static func run(attempts: Int = 16, pause: Duration = .milliseconds(250),
+                    start: () throws -> Bool) async -> Bool {
+        for attempt in 1...attempts {
+            if Task.isCancelled { return false }
+            if (try? start()) == true { return true }
+            if attempt < attempts { try? await Task.sleep(for: pause) }
+        }
+        return false
     }
 }
 #endif

@@ -20,6 +20,7 @@ declare var qrcodegen: {
   QrCode: {
     Ecc: {readonly LOW: CinemaQRErrorCorrection; readonly MEDIUM: CinemaQRErrorCorrection};
     encodeBinary(data: readonly number[], level: CinemaQRErrorCorrection): CinemaQRMatrix;
+    encodeText(text: string, level: CinemaQRErrorCorrection): CinemaQRMatrix;
   };
 };
 declare var jsQR: (

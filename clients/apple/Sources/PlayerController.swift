@@ -604,6 +604,8 @@ final class PlayerController: ObservableObject {
     private var progressiveCaptionObservation: AnyCancellable?
     private var captionOutputObservation: AnyCancellable?
     private var progressiveCaptionTask: Task<Void, Never>?
+    /// Names the newest caption choice, for one still waiting on the first attach.
+    private var progressiveCaptionChoice = 0
     private var manualStoredAIChoice: (viewer: String, request: UUID)?
     // New ordinary sessions have fresh catalogs. Carry the handoff identity
     // until a different subtitle choice takes ownership.
@@ -1402,6 +1404,8 @@ final class PlayerController: ObservableObject {
     }
     private var started = false
     private(set) var loadingTask: Task<Void, Never>?
+    /// The title's first open until it settles, a viewer's retry of it included.
+    private var firstOpen: Task<Void, Never>?
     /// A title owns its decision and all subsequent asynchronous work. A new
     /// title may reuse this controller while an old request is still waking.
     private var lifecycleGeneration = 0
@@ -2846,10 +2850,13 @@ final class PlayerController: ObservableObject {
             return
         }
         #endif
-        Task {
+        let isFirstOpen = recipeRevision.attached == nil
+        let retry = Task {
             guard isCurrentLifecycle(lifecycle) else { return }
             await reopen(at: position)
+            if isFirstOpen, isCurrentLifecycle(lifecycle) { firstOpen = nil }
         }
+        if isFirstOpen { firstOpen = retry }
     }
 
     /// Whether the blocking surface on screen offers another attempt.
@@ -4043,6 +4050,7 @@ final class PlayerController: ObservableObject {
         lifecycleGeneration &+= 1
         loadingTask?.cancel()
         loadingTask = nil
+        firstOpen = nil
         initialDecisionGeneration &+= 1
         initialDecisionDeadlineTask?.cancel()
         initialDecisionDeadlineTask = nil
@@ -4249,14 +4257,16 @@ final class PlayerController: ObservableObject {
         loadingTask?.cancel()
         initialDecisionDeadlineTask?.cancel()
         initialDecisionGeneration &+= 1
-        let generation = initialDecisionGeneration
+        let generation = initialDecisionGeneration, opening = snapshotAttempt()
         let request = initialDecisionRequest
         let file = fileId
         let start = positionForPlaybackIntent()
         loadingTask = Task {
             await load(startMs: start, lifecycle: lifecycle, generation: generation,
                        file: file, request: request)
+            if isCurrentLifecycle(lifecycle), attemptStillCurrent(opening, fence: .firstOpenSettled) { firstOpen = nil }
         }
+        firstOpen = loadingTask
         initialDecisionDeadlineTask = Task {
             guard !Task.isCancelled, isCurrentLifecycle(lifecycle),
                   initialDecisionGeneration == generation, decision == nil else { return }
@@ -5371,6 +5381,7 @@ final class PlayerController: ObservableObject {
         // An attached stream replacement owns the reopen queue until it drains.
         // Retire caption intent through viewerActionEpoch without cancelling
         // that physical owner and stranding its queued newer subtitle change.
+        progressiveCaptionChoice &+= 1
         if !isChangingStream { progressiveCaptionTask?.cancel() }
         progressiveCaptionTask = nil
     }
@@ -5395,14 +5406,59 @@ final class PlayerController: ObservableObject {
     }
 
     private func prepareProgressiveCaptionSelection(replacingAI: Bool = false, _ select: @escaping () -> Bool) {
-        guard started, !player.isExternalPlaybackActive else {
-            showPlaybackNotice("Return playback to this device to show progressive captions.")
-            return
-        }
+        guard progressiveCaptionsCanPlayHere() else { return }
         retireProgressiveCaptionSelection()
         if replacingAI { progressiveCaptions.deselect() }
         deviceCaptions.deselect()
-        let actionEpoch = beginViewerAction(), lifecycle = lifecycleGeneration
+        let actionEpoch = beginViewerAction()
+        guard let opening = firstOpen else {
+            applyProgressiveCaptionSelection(actionEpoch: actionEpoch, select)
+            return
+        }
+        // Until the title's first stream attaches there is no item to take
+        // subtitles off, and until its open settles a default subtitle it
+        // burned in cannot be removed. Wait for the whole open. A seek or quality change meanwhile
+        // moves the viewer epoch without withdrawing this choice, so only its
+        // own token, released by a newer caption or subtitle choice, ends it.
+        selectedSubtitle = nil
+        let lifecycle = lifecycleGeneration, choice = progressiveCaptionChoice
+        let principal = Session.shared.playbackAuthorization.generation
+        progressiveCaptionTask = Task {
+            await opening.value
+            guard isCurrentLifecycle(lifecycle), choice == progressiveCaptionChoice else { return }
+            progressiveCaptionTask = nil
+            guard principal == Session.shared.playbackAuthorization.generation else {
+                objectWillChange.send()
+                return
+            }
+            // A failed open keeps its own message on screen.
+            guard recipeRevision.attached != nil else {
+                if !isPlaybackBlocked { showPlaybackNotice("Captions could not start. Choose them again.") }
+                objectWillChange.send()
+                return
+            }
+            guard progressiveCaptionsCanPlayHere() else {
+                objectWillChange.send()
+                return
+            }
+            applyProgressiveCaptionSelection(actionEpoch: viewerActionEpoch) { [weak self] in
+                if select() { return true }
+                self?.showPlaybackNotice("Captions could not start. Choose them again.")
+                return false
+            }
+        }
+    }
+
+    private func progressiveCaptionsCanPlayHere() -> Bool {
+        guard started, !player.isExternalPlaybackActive else {
+            showPlaybackNotice("Return playback to this device to show progressive captions.")
+            return false
+        }
+        return true
+    }
+
+    private func applyProgressiveCaptionSelection(actionEpoch: Int, _ select: @escaping () -> Bool) {
+        let lifecycle = lifecycleGeneration
         let captionAttempt = snapshotAttempt()
         let route = Self.subtitleSelectionRoute(for: nil, tracks: subtitles,
             activeBurn: activeBurnedSubtitle, isDirectPlayback: isDirectPlayback, activeOverlay: pgsOverlayTrackIndex)
@@ -5501,30 +5557,9 @@ final class PlayerController: ObservableObject {
     }
 
     func selectProgressiveAsset(_ asset: CaptionAsset) {
-        guard started, !player.isExternalPlaybackActive else {
-            showPlaybackNotice("Return playback to this device to show progressive captions.")
-            return
-        }
-        retireProgressiveCaptionSelection()
-        deviceCaptions.deselect()
-        let actionEpoch = beginViewerAction(), lifecycle = lifecycleGeneration
-        let captionAttempt = snapshotAttempt()
-        let route = Self.subtitleSelectionRoute(for: nil, tracks: subtitles,
-            activeBurn: activeBurnedSubtitle, isDirectPlayback: isDirectPlayback, activeOverlay: pgsOverlayTrackIndex)
-        if route == .reopen { recipeRevision.change() }
-        selectedSubtitle = nil
-        progressiveCaptionTask = Task {
-            defer { if attemptStillCurrent(captionAttempt, fence: .progressiveAssetCleanup) { progressiveCaptionTask = nil; objectWillChange.send() } }
-            retainControlSequence(await playbackControl.reportIntent())
-            guard !Task.isCancelled, isCurrentLifecycle(lifecycle), attemptStillCurrent(captionAttempt, fence: .progressiveAssetAfterControl) else { return }
-            let applied = await applySubtitleSelection(nil, route: route, expectedActionEpoch: actionEpoch)
-            guard !Task.isCancelled, isCurrentLifecycle(lifecycle), attemptStillCurrent(captionAttempt, fence: .progressiveAssetAfterSubtitleRemoval), !player.isExternalPlaybackActive else { return }
-            guard applied, activeBurnedSubtitle == nil, !recipeRevision.needsReopen else {
-                showPlaybackNotice("Captions were not selected because subtitle removal did not attach. Try again after the stream change finishes.")
-                return
-            }
-            player.allowsExternalPlayback = false
-            progressiveCaptions.read(asset)
+        prepareProgressiveCaptionSelection {
+            self.progressiveCaptions.read(asset)
+            return true
         }
     }
 
@@ -5887,7 +5922,13 @@ final class PlayerController: ObservableObject {
             while !Task.isCancelled {
                 guard let self, let model = self.model else { return }
                 let requestedAtMs = PlaybackControlSession.monotonicMs()
-                let status = try? await self.requestHlsStatus(model, polledSessionId)
+                var sessionIsGone = false
+                let status: PlaybackSessionStatus?
+                do { status = try await self.requestHlsStatus(model, polledSessionId) }
+                catch {
+                    status = nil
+                    sessionIsGone = Self.sessionIsGone(error)
+                }
                 let observedAtMs = PlaybackControlSession.monotonicMs()
                 guard !Task.isCancelled,
                       self.started,
@@ -5930,9 +5971,20 @@ final class PlayerController: ObservableObject {
                 } else {
                     self.preparationSample = nil
                     self.publishPanelTelemetry(nil, session: polledSessionId)
+                    // 410 is final for this session. Buffered media may still
+                    // be playing, and its item's failure owns recovery; the
+                    // replacement session starts its own poll.
+                    if sessionIsGone { return }
                 }
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
             }
+        }
+    }
+
+    nonisolated static func sessionIsGone(_ error: Error) -> Bool {
+        switch error as? APIError {
+        case .http(410), .refused(status: 410, _, _, _): return true
+        default: return false
         }
     }
 
@@ -7909,7 +7961,10 @@ final class PlayerController: ObservableObject {
                 // Keep an interactive target on screen while its item is being
                 // prepared. Reading the predecessor here was the visible snap
                 // back after a progress-bar or skip-button command.
-                if self.seekState.pendingMs == nil && !self.isChangingStream {
+                // A failed item's clock is not a film position either: one that
+                // failed before its seek reads zero, and recovery reopens at
+                // `currentMs`.
+                if self.seekState.pendingMs == nil && !self.isChangingStream && item.status != .failed {
                     self.currentMs = self.realPositionMs()
                 }
                 // On the same clock that reveals the marker button, so an
@@ -8081,11 +8136,11 @@ final class PlayerController: ObservableObject {
                       self.player.currentItem === item else { return }
                 switch event {
                 case .status(.failed):
-                    await self.handleItemFailure(item)
+                    await self.runItemRecovery { await self.handleItemFailure(item) }
                 case .failedToPlayToEnd(let error):
-                    await self.handleItemFailure(item, fatalError: error)
+                    await self.runItemRecovery { await self.handleItemFailure(item, fatalError: error) }
                 case .playedToEnd:
-                    await self.handleObservedEnd(item)
+                    await self.runItemRecovery { await self.handleObservedEnd(item) }
                 case .playbackStalled:
                     // The existing recovery evidence poll owns the stall
                     // policy; this notification is never a terminal rung.
@@ -8104,6 +8159,16 @@ final class PlayerController: ObservableObject {
                 }
             }
         }
+    }
+
+    /// Recovery replaces the item, and attaching the replacement retires this
+    /// item's observer and cancels the task that delivers its events. Run in
+    /// that task, a recovery cancels itself halfway: the replacement never
+    /// seeks, and its readiness wait throws `CancellationError` over a healthy
+    /// stream. So recovery gets a task of its own. Its fences are the item,
+    /// open and lifecycle checks every recovery already makes.
+    private func runItemRecovery(_ recover: @escaping @MainActor () async -> Void) async {
+        await Task { @MainActor in await recover() }.value
     }
 
     private func handleObservedEnd(_ item: AVPlayerItem) async {
@@ -8209,21 +8274,10 @@ final class PlayerController: ObservableObject {
                   let display = localDisplaySwitchState(), display.manager === manager,
                   !unchangedRetryRuledOut(isTransportFailure: false) else { return false }
             if !display.switching, display.supportsDolbyVision {
-                // Attaching the replacement retires the failed item's observer
-                // and cancels its task. The replacement owns its own seek.
-                return await Task { @MainActor in
-                    guard !Task.isCancelled, attemptStillCurrent(attempt, fence: .displaySwitchRetry),
-                          player.currentItem === item, sessionId == session, !isChangingStream else { return true }
-                    guard ContinuousClock.now < deadline, wantsPlayback, resumeAttempt == nil,
-                          !establishedHDRRetryAttempted,
-                          let current = localDisplaySwitchState(), current.manager === manager,
-                          !current.switching, current.supportsDolbyVision,
-                          !unchangedRetryRuledOut(isTransportFailure: false) else { return false }
-                    establishedHDRRetryAttempted = true
-                    noteSurfaceLogOnly("display_match_retry")
-                    await reopen(at: position, intent: .sameDeliveryRepair)
-                    return true
-                }.value
+                establishedHDRRetryAttempted = true
+                noteSurfaceLogOnly("display_match_retry")
+                await reopen(at: position, intent: .sameDeliveryRepair)
+                return true
             }
             do { try await Task.sleep(for: .milliseconds(100)) } catch { return true }
         }

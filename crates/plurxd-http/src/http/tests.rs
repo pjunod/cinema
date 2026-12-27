@@ -15908,6 +15908,14 @@ async fn sharing_http_claim_approval_rotation_and_pending_catalogue_denial() {
             .expect("once-only invitation"),
     ))
     .expect("bounded invitation");
+    let packed = plurx_core::sharing_invitation_pack::pack(
+        &plurx_core::sharing::ConnectionInvitation::parse(&Secret::from_cleartext(
+            created["invitation"].as_str().expect("invitation text"),
+        ))
+        .expect("created invitation"),
+    )
+    .expect("packed invitation");
+    assert_eq!(created["invitation_qr"], packed.expose());
     call(
         &app,
         put(
