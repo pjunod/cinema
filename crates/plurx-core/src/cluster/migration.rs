@@ -9909,6 +9909,8 @@ pub mod status {
             let view = metrics.snapshot();
             assert_eq!(view.watermark, None);
             assert_eq!(view.watermark_errors, 0);
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            assert_eq!(metrics.quorum_attempt().latest_outcome, Some("cancelled"));
         }
 
         #[tokio::test(start_paused = true)]
@@ -10005,7 +10007,10 @@ pub mod status {
             .await
             .expect("sampler timeout recorded");
             cancel.send(()).expect("cancel sampler");
-            task.await.expect("sampler task");
+            tokio::time::timeout(Duration::from_millis(100), task)
+                .await
+                .expect("sampler cancellation timeout")
+                .expect("sampler task");
             let view = metrics.snapshot();
             assert_eq!(view.watermark, None);
             assert!(view.watermark_errors >= 1);
