@@ -111,7 +111,40 @@ final class TVEncoreLiveNavigationTests: TVNavigationTestCase {
         XCTAssertTrue(app.viewerTab("Home").isSelected)
     }
 
-    private func capture(_ name: String, _ app: XCUIApplication) {
+    /// Full screen: the controls hide, any arrow brings them back, More is a
+    /// side panel, and Back ends on the channel that was playing.
+    func testFullScreenControlsHideOpenMoreAndReturnToTheChannel() throws {
+        executionTimeAllowance = 300
+        let server = try TVNavigationServer(homeTitles: true, liveLineup: true)
+        let app = try openLiveTv(server)
+        defer { server.stop(); app.terminate() }
+        let row = app.buttons["live-tv-channel-4"]
+        assertFocus(row, in: app, context: "Encore channel before full screen", timeout: 15)
+        remote.press(.select)
+        let pause = app.buttons["live-player-play"], more = app.buttons["live-player-more"]
+        assertFocus(app.buttons["live-player-reveal"], in: app, context: "Encore full-screen controls hide", timeout: 25)
+        XCTAssertFalse(pause.exists)
+        press(.right, reaches: pause, "Encore full-screen controls return on Pause", in: app)
+        press(.right, reaches: app.buttons["live-player-guide"], "Encore full-screen Guide", in: app)
+        press(.right, reaches: app.buttons["live-player-channels"], "Encore full-screen Channels", in: app)
+        press(.right, reaches: app.buttons["live-player-info"], "Encore full-screen Info", in: app)
+        press(.right, reaches: more, "Encore full-screen More", in: app)
+        remote.press(.select)
+        assertFocus(app.buttons["choice:captions"], in: app, context: "Encore full-screen More panel", timeout: 10)
+        press(.menu, reaches: more, "Encore full-screen Back restores More", in: app)
+        for _ in 0..<3 { remote.press(.left) }
+        assertFocus(app.buttons["live-player-guide"], in: app, context: "Encore back to full-screen Guide")
+        remote.press(.select)
+        waitUntil("The guide opens over the picture", app: app, timeout: 10) { self.control("live-guide-programme:news:", in: app).exists }
+        capture("Encore guide over the picture", in: app)
+        press(.menu, reaches: app.buttons["live-player-guide"], "Encore full-screen Back closes the guide", in: app)
+        remote.press(.menu)
+        waitUntil("Back hides the controls", app: app, timeout: 5) { !pause.exists }
+        press(.menu, reaches: row, "Encore Back returns to the channel", in: app)
+        XCTAssertTrue(app.buttons["live-view-on-now"].isSelected)
+    }
+
+    private func capture(_ name: String, in app: XCUIApplication) {
         let directory = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("PlurxNavigationCaptures")
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let path = directory.appendingPathComponent(name + ".png")

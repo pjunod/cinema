@@ -1514,7 +1514,7 @@ struct LiveTvGuideGrid: View {
         .task(id: focusDestinationRevision) {
             guard let target = focusDestination else { return }
             let revision = focusDestinationRevision
-            if target.paging == nil { scroll.scrollTo(target.channelId, anchor: .center) }
+            if target.paging == nil { scroll.scrollTo(target.channelId, anchor: encore ? nil : .center) }
             await Task.yield()
             guard !Task.isCancelled, revision == focusDestinationRevision else { return }
             // Armed until native focus confirms it (onChange(of: focusedCell)).
@@ -2331,6 +2331,16 @@ struct LiveTvView: View {
             }
         }
         #endif
+        if fullscreen, let label = dvr.indicatorLabel {
+            choices.append(RemoteChoice(id: "recording", label: "Recording activity", selected: false, detail: label, section: "This channel") {
+                afterRemoteMenu = {
+                    #if os(tvOS)
+                    coverSheetOpener = .pillMore
+                    #endif
+                    showingDvrActivity = true
+                }
+            })
+        }
         if live.playing {
             choices.append(RemoteChoice(id: "captions", label: "Captions", selected: false, section: "This channel",
                                         value: live.captions.selection == .off ? "Off" : live.captions.selection == .automatic ? "Automatic" : "On") {
@@ -2551,11 +2561,7 @@ struct LiveTvView: View {
     /// The page and the fullscreen cover both present the menu. Encore's is a
     /// native sheet, which only the cover can show while it is up.
     private var coverOwnsMenu: Bool {
-        #if os(iOS)
         encoreLayout && fullscreen
-        #else
-        false
-        #endif
     }
 
     var body: some View {
@@ -4585,7 +4591,9 @@ struct LiveTvView: View {
             // No fixed frame: the grid takes the height it is given. A frame
             // of `rows * rowHeight + 54` overflowed whatever was left and put
             // the last rows off the bottom of the screen.
-            .frame(maxHeight: rows.map { CGFloat($0) * LiveTvGridMetrics.rowHeight + 34 } ?? .infinity)
+            .frame(maxHeight: rows.map {
+                encoreLayout ? EncoreLiveMetrics.guideGridHeight(rows: $0) : CGFloat($0) * LiveTvGridMetrics.rowHeight + 34
+            } ?? .infinity)
         } else {
             tvChannelList
         }
@@ -5251,7 +5259,7 @@ struct LiveTvView: View {
             case .right:
                 if let index = row.firstIndex(of: source), index + 1 < row.count { target = row[index + 1] }
             case .up:
-                if dvr.indicatorLabel != nil { target = .pillActivity }
+                if !encoreLayout, dvr.indicatorLabel != nil { target = .pillActivity }
             case .down:
                 if source == .pillActivity { target = .pillPlay }
             default: return false
@@ -5263,7 +5271,7 @@ struct LiveTvView: View {
     }
 
     private func liveSurfaceButtons(focus: FocusState<FocusTarget?>.Binding) -> some View {
-        HStack(spacing: 16) {
+        HStack(spacing: encoreLayout ? 20 : 16) {
             Button { live.togglePause() } label: {
                 Label(
                     live.paused || live.systemPaused ? "Play live" : "Pause",
@@ -5296,19 +5304,45 @@ struct LiveTvView: View {
             .focused(focus, equals: .pillInfo)
             .accessibilityIdentifier("live-player-info")
             .modifier(coverControlInput(from: .pillInfo, focus: focus))
-            Button { coverSheetOpener = .pillMore; showingMore = true } label: {
+            Button {
+                if encoreLayout { openLiveRemoteMenu("more", opener: "live:more") }
+                else { coverSheetOpener = .pillMore; showingMore = true }
+            } label: {
                 Label("More", systemImage: "ellipsis")
             }
             .focused(focus, equals: .pillMore)
             .accessibilityIdentifier("live-player-more")
             .modifier(coverControlInput(from: .pillMore, focus: focus))
-            Spacer()
-            Text("Back hides · Play/Pause \(live.paused ? "resumes" : "pauses")")
-                .font(.system(size: 22, weight: .medium))
-                .foregroundStyle(.white.opacity(0.5))
+            if !encoreLayout {
+                Spacer()
+                Text("Back hides · Play/Pause \(live.paused ? "resumes" : "pauses")")
+                    .font(.system(size: 22, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.5))
+            }
         }
-        .buttonStyle(LiveSurfacePillStyle())
+        .modifier(LiveSurfaceControlStyle(encore: encoreLayout))
         .focusEffectDisabled()
+    }
+
+    private func encoreOverlay(channel: LiveTvChannel?, airing: LiveTvAiring) -> some View {
+        let behind = live.behindEdgeSeconds.flatMap { $0 >= 10 ? "\(Int($0)) s behind" : nil }
+        return ZStack(alignment: .bottom) {
+            LinearGradient(colors: [.clear, .black.opacity(0.92)], startPoint: .top, endPoint: .bottom)
+                .frame(height: EncoreLiveMetrics.surfaceShade)
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
+            NativePlaybackFocusRegion(preferred: coverControl ?? .pillPlay, requested: coverControl,
+                                      changed: { overlayGeneration &+= 1 }) { focus in
+                EncoreLiveOverlay(channel: channel, airing: airing,
+                                  title: airing.now?.title ?? live.title ?? channel?.guideName ?? "Live TV",
+                                  paused: live.paused, behind: behind,
+                                  recording: channel.flatMap { recordingContext(channel: $0, programme: airing.now) },
+                                  message: live.surfaceMessage) { liveSurfaceButtons(focus: focus) }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+        // The panel is modal on the television: focus stays inside it.
+        .disabled(showingInfo)
     }
     #endif
 
@@ -5334,7 +5368,9 @@ struct LiveTvView: View {
             #if os(tvOS)
             liveWaitingTile
             livePausedGlyph
-            if overlayVisible && !temporaryGuide {
+            if overlayVisible && !temporaryGuide && encoreLayout {
+                encoreOverlay(channel: channel, airing: airing)
+            } else if overlayVisible && !temporaryGuide {
                 ZStack(alignment: .top) {
                     LinearGradient(
                         colors: [.black.opacity(0.76), .clear],
@@ -5465,7 +5501,7 @@ struct LiveTvView: View {
                                 )
                             }
                             tvBrowseContent(
-                                contentWidth: max(640, Double(geometry.size.width) - 40),
+                                contentWidth: max(640, Double(geometry.size.width) - (encoreLayout ? 0 : 40)),
                                 rows: LiveTvView.miniGuideRows
                             )
                         }
@@ -5477,9 +5513,11 @@ struct LiveTvView: View {
                             state: { .temporaryGuide },
                             apply: { outcome, _ in applyLiveOutcome(outcome) }
                         )
-                        .padding(20)
-                        .frame(height: LiveTvView.miniGuideHeight)
-                        .background(Palette.bg.opacity(0.86))
+                        .padding(.vertical, 20)
+                        .padding(.horizontal, encoreLayout ? 0 : 20)
+                        .frame(height: encoreLayout ? EncoreLiveMetrics.guideOverPictureHeight(rows: LiveTvView.miniGuideRows)
+                               : LiveTvView.miniGuideHeight)
+                        .background(Palette.bg.opacity(0.86), ignoresSafeAreaEdges: encoreLayout ? .all : [])
                     }
                 }
                 .transition(.move(edge: .bottom))
@@ -5761,6 +5799,18 @@ private struct LiveRemoteProgrammeControl: ViewModifier {
 
 #if os(tvOS)
 /// The temporary guide's Close owns focus inside the mounted player cover.
+private struct LiveSurfaceControlStyle: ViewModifier {
+    let encore: Bool
+    @ViewBuilder func body(content: Content) -> some View {
+        if encore {
+            content.buttonStyle(EncoreLiveActionStyle(height: EncoreLiveMetrics.surfaceActionHeight,
+                                                      font: .system(size: MarqueeTVMetrics.body, weight: .semibold)))
+        } else {
+            content.buttonStyle(LiveSurfacePillStyle())
+        }
+    }
+}
+
 private struct LiveTvGuideCloseButton: View {
     @FocusState private var focused: Bool
     let focusRequested: Bool

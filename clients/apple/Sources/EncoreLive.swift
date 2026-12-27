@@ -64,6 +64,9 @@ enum EncoreLiveMetrics {
     /// Room for a focused row to grow and cast its shadow inside a scroll view.
     static let focusRoom: CGFloat = 40
     static let actionHeight: CGFloat = 64
+    /// Full screen is watched, not browsed, so its controls are larger.
+    static let surfaceActionHeight: CGFloat = 72
+    static let surfaceShade: CGFloat = 620
 
     /// The guide: a cell row with its gap, and the channel column.
     static let guideRowHeight: Double = 112
@@ -71,6 +74,9 @@ enum EncoreLiveMetrics {
     static let guidePagingHeight: CGFloat = 60
     static let guideTimeHeight: CGFloat = 48
     static let guideHeaderHeight: CGFloat = guidePagingHeight + 16 + guideTimeHeight
+    /// The guide over the picture: its title row above `rows` channels.
+    static func guideOverPictureHeight(rows: Int) -> CGFloat { guideGridHeight(rows: rows) + 100 }
+    static func guideGridHeight(rows: Int) -> CGFloat { CGFloat(rows) * CGFloat(guideRowHeight) + guideHeaderHeight }
 
     /// How much of the page On now's picture takes. Large is the drawing; the
     /// smaller sizes give their width to the list.
@@ -122,7 +128,7 @@ extension View {
 }
 
 /// The white plate every focused control on these pages turns into.
-private struct EncoreLivePlate<S: InsettableShape>: ViewModifier {
+struct EncoreLivePlate<S: InsettableShape>: ViewModifier {
     let shape: S
     let resting: Color
     let ink: Color
@@ -387,6 +393,64 @@ struct EncoreGuideChannel: View {
                height: CGFloat(EncoreLiveMetrics.guideRowHeight) - 8, alignment: .leading)
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(watching ? .isSelected : [])
+    }
+}
+
+/// Full-screen Live TV: what is on, over the lower part of the picture. The
+/// picture and its shade reach the edges; every word keeps to the safe area.
+struct EncoreLiveOverlay<Actions: View>: View {
+    let channel: LiveTvChannel?
+    let airing: LiveTvAiring
+    let title: String
+    let paused: Bool
+    /// How far behind the broadcast, once it is worth saying.
+    let behind: String?
+    let recording: String?
+    let message: String?
+    @ViewBuilder let actions: Actions
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 14) {
+                Circle().fill(paused ? Color.white.opacity(0.4) : StatusPalette.color(.danger)).frame(width: 14, height: 14)
+                Text(paused ? "Paused" : (behind ?? "Live")).fontWeight(.semibold)
+                if let channel {
+                    Text("\(channel.guideNumber) · \(channel.guideName)").foregroundStyle(.white.opacity(0.7)).lineLimit(1)
+                }
+                if let recording {
+                    Label(recording, systemImage: "record.circle.fill").lineLimit(1)
+                }
+            }
+            .font(.system(size: MarqueeTVMetrics.body, weight: .medium))
+            HStack(spacing: 28) {
+                Text(title).font(.system(size: 64, weight: .bold)).lineLimit(1).minimumScaleFactor(0.7)
+                if let channel { MarqueePillRow(pills: EncoreLiveFormat.pills(channel), onScrim: true).layoutPriority(1) }
+            }
+            .padding(.top, 8)
+            if let programme = airing.now {
+                HStack(spacing: 24) {
+                    Text(liveTvTime(programme.start)).fixedSize()
+                    LiveTvProgressLine(value: airing.progress ?? 0, height: 8, track: .white.opacity(0.28))
+                    Text(liveTvTime(programme.end)).fixedSize()
+                }
+                .font(.system(size: 25, weight: .semibold))
+                .padding(.top, 24)
+            }
+            if let message {
+                Text(message).font(EncoreLiveMetrics.secondary).foregroundStyle(.white.opacity(0.7)).lineLimit(2).padding(.top, 14)
+            }
+            HStack(spacing: 20) {
+                actions
+                Spacer(minLength: 20)
+                if let next = airing.next {
+                    (Text("Next at \(liveTvTime(next.start))  ").foregroundStyle(.white.opacity(0.7)) + Text(next.title).fontWeight(.semibold))
+                        .font(.system(size: 25, weight: .medium)).lineLimit(1)
+                }
+            }
+            .padding(.top, 32)
+        }
+        .foregroundStyle(.white)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 #endif
