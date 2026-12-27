@@ -349,6 +349,26 @@ its application alias fence. An uncertain commit keeps both charged. The claim
 conflict has its own `ErrorKind::ProducerBusy`, which a rolling start answers
 as waitable capacity (503 `transcode_capacity_pending`).
 
+**Amendment, 2026-12-26 — one failed journal write no longer refuses every
+later stream.** The journal refuses every new prepare and arm behind an
+operation whose COMMIT outcome is unknown. Two faults made that permanent until
+restart: every storage error counted as unknown, even one that never reached
+COMMIT, and nothing ever submitted an uncertain prepare again. Now:
+
+| Where the prepare failed | Certainty | What follows |
+|---|---|---|
+| Before COMMIT, storage errors included | `RolledBack` | Nothing was stored. Later prepares continue and the producer's own cleanup returns the charge. |
+| At COMMIT or after it | `Unknown` | The whole charge stays, and later prepares and arms wait. |
+
+The existing maintenance pass (`maintain_planning_cleanup`) resolves an unknown
+prepare of any kind of producer. Once per pass it submits the same retained
+command with the same operation ID. The journal then finds the stored result, or
+reads that there is none and commits it, so nothing is charged twice. If that
+second attempt is refused after the journal read that the operation is absent,
+the refusal is definite. If the journal still cannot be read, the prepare stays
+unknown and held until the next pass. Resolving refunds nothing: the result goes
+back to its original bundle, and that producer's cleanup settles it.
+
 An existing namespace, including an empty directory, malformed file or dangling
 symlink, is Existing authority, not a reason to retry FirstInstallation. Missing,
 corrupt, future or mismatched authority refuses without rebuilding an empty DB.

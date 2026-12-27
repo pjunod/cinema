@@ -1409,22 +1409,47 @@ impl NodeResourceRuntime {
         Ok(())
     }
 
-    #[expect(
-        dead_code,
-        reason = "Same-command retry of an Unknown prepare is retained; no current production maintenance or fixture invokes this explicit reconciliation step yet."
-    )]
-    pub(crate) async fn retry_preparation(
-        &self,
-        owner: &OwnedPreparation,
-        deadline: Instant,
-    ) -> Result<(), OperationError> {
-        self.validate_preparation(owner)?;
-        owner
-            .state
-            .lock()
-            .await
-            .prepare
-            .retry(&self.journal, deadline)
+    /// Submit each prepare whose COMMIT outcome is unknown once more, as the
+    /// SAME retained command and operation ID: the journal either finds its
+    /// stored result or commits it now, so nothing is charged twice. The
+    /// journal refuses every other prepare behind an uncertain one, so this
+    /// covers every kind of producer and needs no caller to come back. Nothing
+    /// is refunded here; the resolved result stays with its original bundle for
+    /// that producer's own cleanup. Still uncertain means still held.
+    #[cfg(target_os = "linux")]
+    async fn resolve_uncertain_prepares(&self, deadline: Instant) {
+        for id in self.journal.uncertain_prepares() {
+            let Some(state) = self
+                .operations
+                .lock()
+                .ok()
+                .and_then(|book| book.bundles.get(&id).cloned())
+            else {
+                continue;
+            };
+            let resolved = tokio::time::timeout_at(deadline.into(), async {
+                let mut bundle = state.lock().await;
+                // Take a result no caller has read yet before submitting again.
+                let known = bundle.prepare.resolve().await;
+                if !matches!(&known, Err(OperationError::Custody(error))
+                    if error.certainty == CommitCertainty::Unknown)
+                {
+                    return known;
+                }
+                bundle.prepare.retry(&self.journal, deadline)?;
+                bundle.prepare.resolve().await
+            })
+            .await;
+            match resolved {
+                Ok(Ok(_)) => tracing::info!(operation = %id, "uncertain resource prepare resolved"),
+                Ok(Err(error)) => {
+                    tracing::warn!(operation = %id, %error, "uncertain resource prepare was not accepted");
+                }
+                Err(_) => {
+                    tracing::warn!(operation = %id, "uncertain resource prepare is still unresolved");
+                }
+            }
+        }
     }
 
     /// The actual owned launcher is reached only AFTER arm commit. A named root

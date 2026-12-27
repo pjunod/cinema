@@ -921,6 +921,30 @@ impl CustodyJournal {
         }
         Ok(PendingOperation { id, receiver })
     }
+    /// Prepares whose COMMIT outcome is unknown. Each refuses every later
+    /// prepare and arm until `retry` resolves the same command, so finding one
+    /// must not depend on its caller. An operation still running is not one.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn uncertain_prepares(&self) -> Vec<Uuid> {
+        let Ok(book) = self.book.lock() else {
+            return Vec::new();
+        };
+        book.operations
+            .iter()
+            .filter(|(_, owned)| {
+                owned.try_lock().is_ok_and(|operation| {
+                    !operation.queued
+                        && matches!(&operation.result, Some(Err(error))
+                            if error.certainty == CommitCertainty::Unknown)
+                        && matches!(
+                            operation.operation.command,
+                            Command::Prepare { .. } | Command::PrepareTyped { .. }
+                        )
+                })
+            })
+            .map(|(id, _)| *id)
+            .collect()
+    }
     /// Main may forget a completed non-settlement command, including a definitive
     /// failure with no possible commit. Unknown results must retain exact retry.
     /// Durable operation history remains on disk; late UUID reuse still refuses.
@@ -1199,10 +1223,15 @@ fn run(
         }
     }
     let result = transaction::execute(storage, &operation.operation, owner).map_err(|mut e| {
-        if prior_unknown || e.kind == ErrorKind::Storage {
-            e.certainty = CommitCertainty::Unknown;
-        } else if e.certainty == CommitCertainty::NotStarted {
-            e.certainty = CommitCertainty::RolledBack;
+        // A failure before COMMIT stored nothing, storage errors included. It
+        // leaves an EARLIER uncertain COMMIT of this same operation uncertain
+        // unless the transaction itself read that the operation is absent.
+        if e.certainty == CommitCertainty::NotStarted {
+            e.certainty = if prior_unknown {
+                CommitCertainty::Unknown
+            } else {
+                CommitCertainty::RolledBack
+            };
         }
         e.bind(operation.operation.id, affected)
     });
