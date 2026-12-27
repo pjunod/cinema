@@ -72,25 +72,25 @@ jobs:
           chmod 0755 "$installer"
           "$installer" -y --no-modify-path --profile minimal --default-toolchain none
           rm -- "$installer"
-          bin="${CARGO_HOME:-$HOME/.cargo}/bin"
-          printf '%s\n' "$bin" >> "$GITHUB_PATH"
+          cargo_bin="${CARGO_HOME:-$HOME/.cargo}/bin"
+          printf '%s\n' "$cargo_bin" >> "$GITHUB_PATH"
           # Installs exactly what rust-toolchain.toml names.
-          "$bin/rustup" toolchain install --no-self-update
-          "$bin/cargo" --version
+          "$cargo_bin/rustup" toolchain install --no-self-update
+          "$cargo_bin/cargo" --version
       - name: Unpack the pinned FFmpeg the daemon needs to start
         shell: bash
         env:
           FFMPEG_SHA256: b86dc023c64a5a9a410e6e3a938a970460214fae78f31c1553c9f88f1c289b6a
         run: |
           set -euo pipefail
-          tools="$HOME/ffmpeg"
-          mkdir -- "$tools"
-          curl -fsSL --retry 3 --max-time 300 -o "$tools/ffmpeg.tar.xz" \
+          ffmpeg_dir="$HOME/ffmpeg"
+          mkdir -- "$ffmpeg_dir"
+          curl -fsSL --retry 3 --max-time 300 -o "$ffmpeg_dir/ffmpeg.tar.xz" \
             https://github.com/jellyfin/jellyfin-ffmpeg/releases/download/v8.1.3-1/jellyfin-ffmpeg_8.1.3-1_portable_linux64-gpl.tar.xz
-          printf '%s  %s\n' "$FFMPEG_SHA256" "$tools/ffmpeg.tar.xz" | sha256sum -c -
-          tar -xJf "$tools/ffmpeg.tar.xz" -C "$tools" ffmpeg ffprobe
-          "$tools/ffmpeg" -hide_banner -version > /dev/null
-          printf 'PLURX_FFMPEG=%s\nPLURX_FFPROBE=%s\n' "$tools/ffmpeg" "$tools/ffprobe" >> "$GITHUB_ENV"
+          printf '%s  %s\n' "$FFMPEG_SHA256" "$ffmpeg_dir/ffmpeg.tar.xz" | sha256sum -c -
+          tar -xJf "$ffmpeg_dir/ffmpeg.tar.xz" -C "$ffmpeg_dir" ffmpeg ffprobe
+          "$ffmpeg_dir/ffmpeg" -hide_banner -version > /dev/null
+          printf 'PLURX_FFMPEG=%s\nPLURX_FFPROBE=%s\n' "$ffmpeg_dir/ffmpeg" "$ffmpeg_dir/ffprobe" >> "$GITHUB_ENV"
       - name: Prove pairing and rotation survive separate daemon restarts
         shell: bash
         run: |
