@@ -33,6 +33,7 @@ from validation.mobile_versions import (
 # paths alone (see `unbumped_changes`).
 DERIVED_BUILD_NUMBER = "scripts/build-number"
 _README = r"(^|/)README(?:\.[^/]*)?$"
+PLATFORMS = ("ios", "tvos", "android")
 GUARD_LAYOUT = {
     "apple": ("clients/apple/project.yml", "CURRENT_PROJECT_VERSION", "clients/apple",
               (r"(^|/)Tests?/", _README)),
@@ -198,12 +199,35 @@ def unpublished_platforms(source: Path, state: Path, head: str) -> list[str]:
     return platforms
 
 
-def release(base: str, head: str) -> None:
-    """Publish what changed since each platform's last upload, or since ``base`` when given."""
+def state_folder() -> Path:
+    return Path(os.environ.get("PLURX_MOBILE_STATE_DIR", "~/.local/state/noirr/mobile-channels")).expanduser()
+
+
+def automatic_builds_paused() -> bool:
+    """Whether an operator paused Cinema's scheduled builds in the CI Fleet console.
+
+    The console's reporter on this Mac keeps the answer beside the receipts.
+    """
+    try:
+        return "automatic" in json.loads((state_folder() / "pauses.json").read_text()).get("cinema", [])
+    except FileNotFoundError:
+        return False
+
+
+def release(base: str, head: str, wanted: tuple[str, ...] = (), rebuild: bool = False) -> None:
+    """Publish what changed since each platform's last upload, or since ``base`` when given.
+
+    ``wanted`` limits the run to those platforms. ``rebuild`` publishes them
+    although nothing in them changed, to replace a bad build.
+    """
+    if set(wanted) - set(PLATFORMS):
+        raise ValueError(f"platforms must be some of {', '.join(PLATFORMS)}")
+    if rebuild and not wanted:
+        raise ValueError("a rebuild names its platforms")
     source = Path(os.environ.get("PLURX_MOBILE_SOURCE_REPO", "~/code/plurx")).expanduser().resolve()
     ansible = Path(os.environ.get("PLURX_ANSIBLE_DIR", "~/code/ansible/media")).expanduser().resolve()
     inventory = Path(os.environ.get("PLURX_ANSIBLE_INVENTORY", str(ansible / "inventory.yml"))).expanduser()
-    state = Path(os.environ.get("PLURX_MOBILE_STATE_DIR", "~/.local/state/noirr/mobile-channels")).expanduser()
+    state = state_folder()
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
     # Shares the same lock name across apps/repos on this signing controller.
     # Workflow concurrency queues this repo; the file lock also excludes other
@@ -222,12 +246,16 @@ def release(base: str, head: str) -> None:
         # A queued run can publish newer main, but cannot publish an unrelated
         # repository or a history which no longer contains the run's commit.
         subprocess.run(["git", "-C", str(source), "merge-base", "--is-ancestor", head, current], check=True)
-        if base:
+        if rebuild:
+            platforms = [platform for platform in PLATFORMS if platform in wanted]
+        elif base:
             # Manual recovery names its own baseline, uploaded since or not. The
             # controller still skips a build number it already submitted.
             platforms = changed_platforms(source, base, current)
         else:
             platforms = unpublished_platforms(source, state, current)
+        if wanted:
+            platforms = [platform for platform in platforms if platform in wanted]
         if not platforms:
             print("No mobile release inputs changed since the last upload.")
             return
@@ -269,7 +297,11 @@ def main() -> int:
             raise ValueError("mobile channel publishing accepts scheduled or manual runs only")
         if not re.fullmatch(r"[0-9a-f]{40}", args.head):
             raise ValueError("publishing requires the full commit SHA of the run")
-        release(args.base, args.head)
+        if os.environ["GITHUB_EVENT_NAME"] == "schedule" and automatic_builds_paused():
+            print("Automatic Cinema builds are paused in the CI Fleet console; nothing was built.")
+            return 0
+        release(args.base, args.head, tuple(os.environ.get("MOBILE_PLATFORMS", "").split()),
+                os.environ.get("MOBILE_REBUILD", "") == "true")
     except (ValueError, OSError, subprocess.CalledProcessError) as exc:
         print(f"mobile channels: {exc}", file=sys.stderr)
         return 1
