@@ -261,6 +261,10 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
     # insists on all read that variable, from `vars` (a needed job's output in `runs-on` would
     # make the forge fail the whole run when that job fails).
     ARCHIVE_JOB = (".forgejo/workflows/rust-units.yml", "rust_units_archive")
+    # On the compile pool its container names no CPUs: the CPU quota is the bound, and the
+    # runner's slice says which CPUs. Fixed to 0-3, a host's two or three builds shared four.
+    POOL_ARCHIVE_CAPS = {flag: value for flag, value in CAPS.items() if flag != "--cpuset-cpus"}
+    POOL_ARCHIVE_EFFECTIVE = {name: value for name, value in EFFECTIVE.items() if name != "cpuset.cpus.effective"}
     ARCHIVE_SWITCH = "vars.RUST_UNITS_ARCHIVE == 'aws'"
     ARCHIVE_RUNS_ON = ("${{ fromJSON(" + ARCHIVE_SWITCH + " && '[\"ci-nonvoter-archive-amd64\"]'"
                        " || '[\"ci-nonvoter-compile-amd64\"]') }}")
@@ -304,6 +308,16 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
         self.assertEqual(dict(zip(options[::2], options[1::2])), self.UNITS_VM_CAPS)
         for name, value in self.UNITS_VM_EFFECTIVE.items():
             self.assertIn(f"{name}={value}" if " " not in value else f"'{name}={value}'", block)
+
+    def test_the_second_run_of_failures_has_a_shards_bounds_in_a_class_vm(self):
+        # A shard's CPUs and memory, on the class that places any job: the shards policies
+        # admit only the shard by name, so there it would wait for ever.
+        recheck, shard = self.job(self.UNITS_JOB[0], "rust_units_recheck"), self.job(*self.UNITS_JOB)
+        self.assertIn("    runs-on: [ci-fleet-plurx-light-v1]\n", recheck)
+        options = [re.search(r"(?m)^      options: (.+)$", job)[1] for job in (recheck, shard)]
+        self.assertEqual(options[0], options[1])
+        first = [job.split("    steps:\n", 1)[1].split("\n      - ", 1)[0] for job in (recheck, shard)]
+        self.assertEqual(first[0], first[1])
 
     def job(self, path, name, *, archive_vm=False):
         workflow = (ROOT / path).read_text()
@@ -356,10 +370,12 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
         return jobs
 
     def caps_of(self, path, name):
-        return self.GATE_CAPS if (path, name) in self.GATE_JOBS else self.CAPS
+        return (self.GATE_CAPS if (path, name) in self.GATE_JOBS
+                else self.POOL_ARCHIVE_CAPS if (path, name) == self.ARCHIVE_JOB else self.CAPS)
 
     def effective_of(self, path, name):
-        return self.GATE_EFFECTIVE if (path, name) in self.GATE_JOBS else self.EFFECTIVE
+        return (self.GATE_EFFECTIVE if (path, name) in self.GATE_JOBS
+                else self.POOL_ARCHIVE_EFFECTIVE if (path, name) == self.ARCHIVE_JOB else self.EFFECTIVE)
 
     def verifier(self, job, package=False):
         steps = job.split("    steps:\n", 1)[1]
@@ -483,7 +499,7 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
                                              "publish_main"})
                     if (path, name) in self.SIZED_JOBS:
                         self.assertNotIn("CARGO_BUILD_JOBS:", header)
-                        profile = (" --profile archive" if (path, name) == self.ARCHIVE_JOB
+                        profile = (" --profile archive" if name in {"rust_units_archive", "rust_units_baseline"}
                                    else " --profile check" if name in {"rust_compile", "probe"} else "")
                         self.assertIn("      - name: Size Cargo parallelism from the container's limits\n"
                                       f"        run: python3 scripts/ci-cargo-jobs{profile} >> \"$GITHUB_ENV\"\n", job)
@@ -499,6 +515,14 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
                     self.assertNotEqual(result.returncode, 0)
                     self.assertFalse(started)
                     script = script.replace("memory.max=17179869184 ", "memory.max=21474836480 ")
+                if (path, name) == self.ARCHIVE_JOB:
+                    # Any CPUs its slice allows, and no other difference.
+                    self.assertNotIn("cpuset", script)
+                    result, started = self.run_verifier(script, values={**self.EFFECTIVE,
+                                                                        "cpuset.cpus.effective": "4-7"})
+                    self.assertEqual((result.returncode, started), (0, True), result.stderr)
+                    script = script.replace("'cpu.max=400000 100000' ",
+                                            "'cpu.max=400000 100000' cpuset.cpus.effective=0-3 ")
                 scripts.append(script)
         self.assertEqual(len(scripts), 18)
         self.assertEqual(len(set(scripts)), 1, "all eighteen routes must execute the same actual cgroup checks")
@@ -601,7 +625,8 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
             effective = self.effective_of(path, name)
             # The other size of the pool's two containers is refused as well.
             other = (self.EFFECTIVE if effective is self.GATE_EFFECTIVE else self.GATE_EFFECTIVE)["memory.max"]
-            for values in [{**effective, **change} for change in (*changes, {"memory.max": other})]:
+            for values in [{**effective, **change} for change in (*changes, {"memory.max": other})
+                           if change.keys() <= effective.keys()]:
                 with self.subTest(workflow=path, job=name, effective=values):
                     result, started = self.run_verifier(script, values=values)
                     self.assertNotEqual(result.returncode, 0)

@@ -2224,6 +2224,86 @@ class VerdictTests(unittest.TestCase):
         self.assertEqual(result["environment_sensitive"], {"app": ["app t::starved"]})
         self.assertEqual(sum("NEW failure (" in line for line in lines), 1)
 
+    def recheck(self, failing, log):
+        """`recheck` over `failing`: (exit, step outputs, summary text)."""
+        with tempfile.TemporaryDirectory() as directory:
+            failures = Path(directory, "failures.json")
+            failures.write_text(json.dumps({"head": "a" * 40, "base": "b" * 40, "failures": {"app": failing}}))
+            head = Path(directory, "head.log")
+            if log is not None:
+                head.write_text(log)
+            with mock.patch.object(ru, "summarize") as summary, mock.patch.object(ru, "emit") as emit:
+                status = ru.main(["recheck", "--failures", str(failures), "--log", str(head)])
+            return status, dict(call.args for call in emit.call_args_list), "\n".join(summary.call_args.args[0])
+
+    def test_only_a_second_run_that_passes_every_failure_skips_the_merge_base(self):
+        passed, failed = ("        {} [   0.010s] (1/2) app t::{}\n".format(status, "{}") for status in ("PASS", "FAIL"))
+        for log, reproduced in ((passed.format("a") + passed.format("b"), "false"),
+                                (passed.format("a") + failed.format("b"), "true"),
+                                (passed.format("a"), "true"),  # the rerun was stopped before t::b
+                                ("", "true"), (None, "true")):
+            with self.subTest(log=log):
+                status, outputs, text = self.recheck(["app t::a", "app t::b"], log)
+                # Never a pass, and never the phrase ci-fleet reads as "the change broke it".
+                self.assertEqual((status, outputs), (1, {"reproduced": reproduced}))
+                self.assertNotIn("NEW failure (", text)
+                self.assertEqual("the merge-base was not built" in text, reproduced == "false")
+        status, _outputs, text = self.recheck(["app t::a", "app t::b"], passed.format("a") + failed.format("b"))
+        self.assertIn("- ENVIRONMENT-SENSITIVE failure (`app`, failed on its shard, passes when run again at the head; "
+                      "0.010 s): `app t::a`", text)
+        self.assertIn("- `app`, fails again at the head; the merge-base check classifies it: `app t::b`", text)
+
+    def test_the_merge_base_check_waits_for_the_second_run_and_only_its_answer_skips_it(self):
+        workflow = (ROOT / ".forgejo/workflows/rust-units.yml").read_text()
+        recheck, rest = workflow.split("\n  rust_units_recheck:\n", 1)[1].split("\n  rust_units_baseline:\n", 1)
+        baseline, gate = rest.split("\n  gate:\n", 1)
+        self.assertIn("      reproduced: ${{ steps.recheck.outputs.reproduced }}\n", recheck)
+        self.assertIn("needs.verdict.outputs.failures == 'true'", recheck.split("    steps:\n", 1)[0])
+        header = baseline.split("    runs-on:", 1)[0]
+        self.assertIn("needs: [verdict, rust_units_recheck]", header)
+        # A missing answer (the job failed early or never ran) still builds the merge-base.
+        self.assertIn("always() && needs.verdict.outputs.failures == 'true' && "
+                      "needs.rust_units_recheck.outputs.reproduced != 'false'", header)
+        rerun, say = (recheck.split(f"- name: {name}\n", 1)[1].split("\n      - name:", 1)[0] for name in
+                      ("Run the failing tests again at the head", "Say which failures a second run reproduces"))
+        self.assertIn("continue-on-error: true", rerun)
+        self.assertNotIn("continue-on-error", say)
+        # The gate names the second run in its log and decides nothing by it.
+        self.assertEqual([line.strip() for line in gate.splitlines() if "RECHECK" in line],
+                         ["RECHECK: ${{ needs.rust_units_recheck.result }}",
+                          next(line.strip() for line in gate.splitlines() if "echo \"select=" in line)])
+
+    def test_the_merge_base_builds_only_packages_that_can_hold_the_failures(self):
+        members = ("plurx-core", "plurxd", "plurxd-http", "plurx-cluster-check")
+        crates = {name: ru.Crate(name, "crates/" + name) for name in members}
+        for tests, expected in (
+                (["plurx-core a::b", "plurx-core::it c"], ["plurx-core"]),
+                # The merge-base may still hold an HTTP test in the daemon.
+                (["plurxd-http a::b"], ["plurxd", "plurxd-http"]),
+                (["plurxd a::b"], ["plurxd"]),
+                # A crate new at head is no member there: cargo would refuse it.
+                (["plurxd-new a::b", "plurx-core a::b"], ["plurx-core"]),
+                (["plurxd-new a::b"], []),
+                (["plurx-cluster-check a::b"], [])):
+            with self.subTest(tests=tests):
+                self.assertEqual(ru.baseline_packages(tests, crates, ("plurx-cluster-check",)), expected)
+
+    def test_the_merge_base_arguments_come_from_the_tree_named(self):
+        with tempfile.TemporaryDirectory() as directory:
+            failures = Path(directory, "failures.json")
+            for failing, packages in ({"plurxd-media-core": ["plurxd-media-core a::b"]}, ["plurxd-media-core"]), \
+                                     ({"gone": ["gone a::b"]}, []):
+                failures.write_text(json.dumps({"failures": failing}))
+                with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                    self.assertEqual(ru.main(["baseline-packages", "--failures", str(failures),
+                                              "--tree", str(ROOT)]), 0)
+                lines = out.getvalue().splitlines()
+                pairs = list(zip(lines[::2], lines[1::2]))
+                self.assertEqual([value for option, value in pairs if option == "--package"], packages)
+                self.assertEqual({option for option, _value in pairs}, {"--package", "--features"} if packages else set())
+                if packages:
+                    self.assertIn(("--features", "plurxd-media-core/cluster"), pairs)
+
     def head_rerun(self, script, *, tamper=False, seconds=60):
         """`head-rerun` with `script` as cargo-nextest: (exit, log, stdout, arguments, stderr)."""
         with tempfile.TemporaryDirectory() as directory:
@@ -2940,10 +3020,9 @@ class TestDiskTests(unittest.TestCase):
         # run's features does not compile plurxd-media-core's tests, so the
         # step could not classify a failure (lane run 17120).
         step = self.merge_base_step()
-        self.assertEqual(step.count('cargo nextest list --locked --workspace --exclude plurx-cluster-check '
-                                    '"${features[@]}"'), 1)
-        self.assertEqual(step.count('cargo nextest run --locked --workspace --exclude plurx-cluster-check '
-                                    '"${features[@]}"'), 1)
+        self.assertEqual(step.count('whole=(--workspace --exclude plurx-cluster-check "${features[@]}")'), 1)
+        self.assertEqual(step.count('cargo nextest list --locked "${build[@]}" '), 1)
+        self.assertEqual(step.count('cargo nextest run --locked "${build[@]}" '), 1)
         self.assertEqual(step.count("--features plurxd/cluster"), 1)
         self.assertLess(step.index("features=()"), step.index("cargo nextest list"))
         self.assertEqual(ru.LANE_FEATURES, ("plurxd/cluster",))
@@ -2966,6 +3045,34 @@ class TestDiskTests(unittest.TestCase):
                                      cwd=tree, stdout=subprocess.PIPE, text=True, check=True).stdout
                 count, *args = out.splitlines()
                 self.assertEqual((int(count), args), (len(expected), expected), manifest)
+
+    def test_the_merge_base_falls_back_to_the_whole_workspace(self):
+        # The step's own shell up to the listing, with `cargo` and the helper replaced.
+        step = self.merge_base_step()
+        start = step.index("          features=()\n")
+        snippet = textwrap.dedent(step[start:step.index("          base=()\n", start)])
+        whole = "--workspace --exclude plurx-cluster-check"
+        for helper, narrow_fails, expected in (("echo --package; echo app", False, ["--package app"]),
+                                               ("echo --package; echo app", True, ["--package app", whole]),
+                                               ("exit 1", False, [whole]), ("true", False, [whole])):
+            with self.subTest(helper=helper, narrow_fails=narrow_fails), tempfile.TemporaryDirectory() as tree:
+                (Path(tree) / "crates/plurxd").mkdir(parents=True)
+                (Path(tree) / "crates/plurxd/Cargo.toml").write_text("[features]\n")
+                (Path(tree) / "bin").mkdir()
+                for name, body in (("python3", f'case "$*" in *baseline-packages*) {helper} ;; esac'),
+                                   ("cargo", 'echo "$*" >> calls; case "$*" in *--package*) '
+                                             f'exit {int(narrow_fails)} ;; esac')):
+                    (Path(tree) / "bin" / name).write_text("#!/bin/sh\n" + body + "\n")
+                    (Path(tree) / "bin" / name).chmod(0o755)
+                result = subprocess.run(
+                    ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", snippet + 'echo "listed=$listed"'],
+                    cwd=tree, stdout=subprocess.PIPE, text=True, check=True,
+                    env={"PATH": f"{tree}/bin:{os.environ['PATH']}", "RUST_UNITS_TOOLS": tree,
+                         "GITHUB_WORKSPACE": tree, "listing": f"{tree}/listing"})
+                calls = [line.removeprefix("nextest list --locked ").split(" --config-file", 1)[0]
+                         for line in (Path(tree) / "calls").read_text().splitlines()]
+                self.assertEqual(calls, expected)
+                self.assertIn("listed=0", result.stdout)
 
     def test_test_scratch_is_named_through_a_symlink_on_the_same_disk(self):
         # Darwin reaches its temporary directory through /var -> /private/var
