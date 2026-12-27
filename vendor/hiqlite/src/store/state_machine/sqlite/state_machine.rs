@@ -2897,6 +2897,13 @@ mod held_entry_contracts {
             drop(client);
 
             let client = held_node(&root, crate::start::StartupPhase::ClockObservation).await;
+            // Healthy means only that there is a leader. This also waits until
+            // the entries before it are applied.
+            let raft = &client.inner.state.as_ref().unwrap().raft_db.raft;
+            time::timeout(Duration::from_secs(20), raft.ensure_linearizable())
+                .await
+                .expect("the waiting entries apply")
+                .unwrap();
             let leases: i64 = client
                 .query_raw_one("SELECT COUNT(*) AS leases FROM leases", vec![])
                 .await
