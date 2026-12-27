@@ -26,6 +26,14 @@ next run. A platform with no receipt on `main`'s history is published if its
 sources exist, so do not delete receipts to clean up: the next run would
 upload an unchanged app.
 
+The reader files and the caption test clip that the apps bundle from `crates/`
+count as release inputs of the platforms that ship them.
+
+If a run dies after a store accepts a build but before the receipt is written,
+the next run uploads that platform once more under a newer number, or fails on
+the duplicate if `main` has not moved. A failure that persists, such as expired
+signing, is tried again every six hours until it is fixed.
+
 A manual run given a `base_sha` compares with that instead, whether or not the
 platform was uploaded since. Use one to replace a build that a store accepted and then
 rejected in processing. `main` must have moved past that build first: the

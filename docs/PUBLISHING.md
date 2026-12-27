@@ -27,12 +27,10 @@ upload, using the same release-input paths as
 between two runs go out as one build.
 Apple source, resources or project metadata select iOS and tvOS TestFlight;
 Android release source or build metadata select Google Play **internal testing**.
-The reader files and the test clip that the apps bundle from `crates/` select
-the platforms that ship them. Docs, native test changes and other server
-changes upload nothing. Build numbers are derived (`scripts/build-number`), so
-a tree with that script selects platforms by changed paths alone; an older tree skips a
-platform whose client paths changed after its last counter commit. The
-controller guard applies the same rules.
+Docs, native tests and server files the apps do not bundle upload nothing.
+Build numbers are derived (`scripts/build-number`), so a tree with that script
+selects by changed paths alone; an older tree skips a platform whose client
+paths changed after its last counter commit. The controller guard agrees.
 
 The job calls `media/mobile-channels.yml` in the private Ansible repository,
 selecting `cinema` only. This channel playbook is separate from the physical
@@ -156,8 +154,8 @@ the controller.
 **Queued runs and recovery.** Workflow concurrency queues this repository's
 releases without cancelling an upload. A controller file lock also refuses
 overlapping publishers using this entry point; other apps and manual channel
-runs must honor the same lock or run separately. A queued run publishes the
-latest `origin/main`, for the platforms that
+runs must honor the same lock or run separately. A run publishes the latest
+`origin/main`, for platforms that
 [changed since their last upload](ci/MOBILE-SIGNING.md#which-platforms-publish).
 The publisher gets that revision. Rewritten history and non-ancestor baselines are refused
 when the run selects; the playbook's pre-upload check of main reads
@@ -165,18 +163,16 @@ when the run selects; the playbook's pre-upload check of main reads
 merges (the next run publishes them) or a mid-build force-push, which branch
 protection on `main` forbids. Successful upload receipts let retries skip
 version/build/platform/track combinations already submitted. The receipt is
-not a live store query. If a run dies between store acceptance and receipt
-writing, the next scheduled run uploads that platform once more under a newer
-number, or fails on the duplicate if `main` has not moved. A failure that
-persists, such as expired signing, is tried again every six hours until fixed.
+not a live store query; [the next run retries](ci/MOBILE-SIGNING.md#which-platforms-publish)
+a platform that has none.
 
 Use Forgejo's **Run workflow** action on **mobile beta channels**, from
-`main`, to publish without waiting for the next scheduled run. Leave `base_sha`
-empty to publish the platforms that changed since their last upload. To replace
-a bad build, give the full SHA to compare with instead.
+`main`, to publish without waiting. Leave `base_sha` empty to publish what
+changed since the last upload. To replace a bad build, give the full SHA to
+compare with instead.
 There is no build-all override. A manual run from any other branch is skipped.
 The workflow is disabled on the public GitHub mirror.
-It does not require attached devices and does not install apps on them.
+It needs no devices and installs nothing.
 
 **How to read the result.** `uploaded` means the store accepted submission;
 `already uploaded; receipt exists` names a previous submission. Apple still
