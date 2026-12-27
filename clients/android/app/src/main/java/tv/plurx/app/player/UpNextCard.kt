@@ -73,9 +73,9 @@ import tv.plurx.app.ui.theme.Muted
 // states (PHASE3-PLAN §2.5):
 //
 //   Ready              a playable file: 10 s countdown (autoplay on), Play now, Cancel
-//   Almost ready       Curator is fetching it: progress, countdown held, Skip, Close
+//   Almost ready       Curator is fetching it: progress, countdown held, what happens then, Skip, Close
 //   Not available yet  searching, not aired, removed…: the reason, Skip, Close
-//   Waiting on group   the plan waits for someone: their names, Close
+//   Waiting on group   the plan waits for someone: their names, why, Close
 //
 // The next episode is found by AppViewModel.upNext, as autoplay always did. The
 // library learns of an episode only once its file is scanned, so the plan's own
@@ -151,7 +151,7 @@ internal fun UpNextCard(
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
     var focusedKey by remember { mutableStateOf<String?>(null) }
-    val view = bingeUpNextState(status, upNextFacts(target), vm.bingeViewer, people)
+    val view = bingeUpNextState(status, upNextFacts(target), vm.bingeViewer, people, autoplay)
     val play by rememberUpdatedState(onPlay)
     val primary = remember { FocusRequester() }
     val skippable = view.state != UpNextState.Ready && view.canSkip && view.state != UpNextState.Group

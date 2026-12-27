@@ -23,11 +23,7 @@ import androidx.core.content.FileProvider
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
-import com.google.zxing.BinaryBitmap
-import com.google.zxing.DecodeHintType
 import com.google.zxing.RGBLuminanceSource
-import com.google.zxing.common.HybridBinarizer
-import com.google.zxing.qrcode.QRCodeReader
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -211,12 +207,6 @@ private fun readSharingInvitationImage(context: Context, uri: android.net.Uri): 
     return try {
         val pixels = IntArray(image.width * image.height)
         image.getPixels(pixels, 0, image.width, 0, 0, image.width, image.height)
-        val source = RGBLuminanceSource(image.width, image.height, pixels)
-        val reader = QRCodeReader()
-        val hints = mapOf(DecodeHintType.TRY_HARDER to true)
-        val result = runCatching { reader.decode(BinaryBitmap(HybridBinarizer(source)), hints) }.getOrElse {
-            reader.reset(); reader.decode(BinaryBitmap(HybridBinarizer(source.invert())), hints)
-        }
-        SharedSharingValidation.scannedInvitation(result.text)
+        SharedSharingValidation.scannedInvitation(sharingInvitationQRText(RGBLuminanceSource(image.width, image.height, pixels)))
     } finally { image.recycle() }
 }
