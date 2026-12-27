@@ -617,7 +617,9 @@ async function openBingeStart(opener){
   const approver=status.approver;
   const rules=[bingeText("rules.window",{lookahead:bingeCount(Number(defaults.lookahead)||0,"episode","episodes"),
       keep_after:bingeCount(Number(defaults.keep_after)||0,"episode","episodes")}),
-    bingeText("pause_rule",{pause_days:Number(defaults.pause_days)||21})];
+    bingeText("rules.removal"),
+    bingeText("pause_rule",{pause_days:Number(defaults.pause_days)||21}),
+    approver?bingeText("rules.approval",{approver}):bingeText("rules.approval_unnamed")];
   const body=`<form class="binge-form" onsubmit="event.preventDefault();bingeSubmitStart(this)">
     <fieldset class="binge-fieldset"><legend>${esc(bingeText("act.members"))}</legend>
       <div class="binge-member-row"><span class="binge-member-name">${esc(bingeText("member.you"))}</span>${bingeStartAtHtml("binge-start")}</div>
@@ -625,11 +627,11 @@ async function openBingeStart(opener){
       <p class="muted binge-limit" id="binge-invite-limit" aria-live="polite"></p>
     </fieldset>
     <div class="binge-rules">${rules.map(r=>`<p>${esc(r)}</p>`).join("")}</div>
-    <p class="binge-consent">${esc(bingeText("consent"))}</p>
+    <div class="binge-dialog-foot"><p class="binge-consent">${esc(bingeText("consent"))}</p>
     <p class="binge-error" role="alert"></p>
-    <div class="binge-dialog-actions"><button type="submit" class="btnplay" data-binge-primary>${esc(approver?bingeText("act.ask",{approver}):bingeText("act.start_submit"))}</button><button type="button" class="ghost" onclick="this.closest('dialog').close()">${esc(bingeText("act.cancel"))}</button></div>
+    <div class="binge-dialog-actions"><button type="submit" class="btnplay" data-binge-primary>${esc(approver?bingeText("act.ask",{approver}):bingeText("act.start_submit"))}</button><button type="button" class="ghost" onclick="this.closest('dialog').close()">${esc(bingeText("act.cancel"))}</button></div></div>
   </form>`;
-  const d=bingeDialog("binge-start",ctx.showTitle,body,opener,"#binge-start-season");
+  const d=bingeDialog("binge-start",bingeText("start.title",{show:ctx.showTitle}),body,opener,"#binge-start-season");
   d.dataset.showId=String(ctx.showId);
   const [people]=await Promise.all([bingePeople(),bingeFillStartAt("binge-start",ctx.showId,null)]);
   const list=d.querySelector("#binge-people");
@@ -687,9 +689,9 @@ function openBingeJoin(opener,options){
   const body=`<form class="binge-form" onsubmit="event.preventDefault();bingeSubmitJoin(this)">
     ${lead}${bingeStartAtHtml("binge-join")}
     ${mode==="ask"||mode==="open"?`<p class="binge-rules">${esc(bingeText("what_comes_back"))}</p>`:""}
-    <p class="binge-consent">${esc(bingeText("consent"))}</p>
+    <div class="binge-dialog-foot"><p class="binge-consent">${esc(bingeText("consent"))}</p>
     <p class="binge-error" role="alert"></p>
-    <div class="binge-dialog-actions"><button type="submit" class="btnplay" data-binge-primary>${esc(primary)}</button>${secondary}</div>
+    <div class="binge-dialog-actions"><button type="submit" class="btnplay" data-binge-primary>${esc(primary)}</button>${secondary}</div></div>
   </form>`;
   const d=bingeDialog("binge-join",showTitle,body,opener,"#binge-join-season");
   d.dataset.mode=mode;d.dataset.showId=String(showId);
@@ -814,11 +816,11 @@ function bingeRailHtml(view){
   for(const plan of Array.isArray(overview.plans)?overview.plans:[]){
     const item=plan&&plan.show!=null?view.items[String(plan.show)]:null;
     if(!item)continue;
-    const line=bingeStatusLine(plan,view.people).state||"";
+    const line=bingeRailLine(plan,view.people)||"", company=bingeRailWith(plan,me);
     const own=Array.isArray(plan.members)?plan.members.find(m=>m&&m.user_id===me):null;
     const next=own&&own.next&&own.state!=="paused"?bingeText("rail.next",{s:own.next.season,e:own.next.episode}):own&&own.state==="paused"?bingeText("member.paused",{name:bingeText("member.you")}):"";
     const id=esc(exactWireId(item));
-    cards.push(`<a class="poster k-show binge-card" data-binge-key="plan-${Number(plan.plan_id)}" data-remote-item="${id}" href="#/item/${id}">${art(item)}<span class="meta"><span class="t">${esc(item.title)}</span>${line?`<span class="s binge-card-line">${esc(line)}</span>`:""}${next?`<span class="s binge-card-next">${esc(next)}</span>`:""}</span></a>`);
+    cards.push(`<a class="poster k-show binge-card" data-binge-key="plan-${Number(plan.plan_id)}" data-remote-item="${id}" href="#/item/${id}">${art(item)}<span class="meta"><span class="t">${esc(item.title)}</span>${line?`<span class="s binge-card-line">${esc(line)}</span>`:""}${next?`<span class="s binge-card-next">${esc(next)}</span>`:""}${company?`<span class="s binge-card-line">${esc(company)}</span>`:""}</span></a>`);
   }
   // Plans the owner opened that this person is not in: Join, taken at once.
   for(const plan of bingeOpenPlans(overview)){
