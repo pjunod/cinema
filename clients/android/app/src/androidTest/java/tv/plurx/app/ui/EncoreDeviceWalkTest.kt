@@ -742,7 +742,11 @@ class EncoreDeviceWalkTest {
     private fun checkSizes(targets: List<WalkNode>) {
         val least = 48 * density
         // Of a neighbour, what can be seen: a list's rows also run on behind the controls above it.
-        fun reach(node: WalkNode, at: Rect = node.visible): Rect = at.let { Rect(it.center.x - maxOf(it.width, least) / 2, it.center.y - maxOf(it.height, least) / 2, it.center.x + maxOf(it.width, least) / 2, it.center.y + maxOf(it.height, least) / 2) }
+        fun reach(node: WalkNode, at: Rect = node.visible): Rect {
+            val x = maxOf(0f, least - node.frame.width) / 2
+            val y = maxOf(0f, least - node.frame.height) / 2
+            return Rect(at.left - x, at.top - y, at.right + x, at.bottom + y)
+        }
         targets.filter { it.frame.width < least - 1 || it.frame.height < least - 1 }.forEach { small ->
             val own = reach(small, small.frame)
             val crowd = targets.filter { it !== small && it.frame != small.frame && !it.frame.contains(small.frame.center) }.filter { other ->
