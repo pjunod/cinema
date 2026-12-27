@@ -418,6 +418,7 @@ private struct HomeDashboard: View {
     @AppStorage("plurx.tvHomeLayout") private var tvHomeLayoutRaw = TvHomeLayout.classic.rawValue
     @Environment(\.scenePhase) private var scenePhase
     #if os(tvOS)
+    @Environment(\.leaveRootPage) private var leaveRootPage
     @State private var featureTarget: PresentationTarget?
     #endif
     /// The "Binging" rail and the join card its invitation cards open.
@@ -757,8 +758,21 @@ private struct HomeDashboard: View {
             )
             .frame(maxWidth: .infinity)
             .padding(.top, 80)
+            #if os(tvOS)
+            // Nothing here takes focus, and where the system's tab bar is
+            // hidden (Marquee) it cannot either: go to the bar on screen.
+            .task(id: leavesEmptyHome) { if leavesEmptyHome { leaveRootPage?() } }
+            #endif
         }
     }
+
+    #if os(tvOS)
+    /// Home is open on television and holds nothing the remote can reach.
+    private var leavesEmptyHome: Bool {
+        remoteKeys.isEmpty && !(model.homeRows?.rows.values.contains { !$0.items.isEmpty } ?? false)
+            && remoteNavigation.selectedTab == .home && (remoteNavigation.paths[.home] ?? []).isEmpty
+    }
+    #endif
 
     @ViewBuilder
     private func homeSection(_ section: HomeSection) -> some View {
