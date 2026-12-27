@@ -168,6 +168,15 @@ fun HomeScreen(
     // is in the foreground; loadHome() read it on arrival. A poll replaces
     // the rail's data, never its cards' identity, so focus stays put.
     val lifecycle = LocalLifecycleOwner.current.lifecycle
+    // What was watched, added or listed since: sign-in loads Home once, and
+    // every later look at it, from another page or another app, asks again.
+    var looked by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            if (looked) vm.loadHome()
+            looked = true
+        }
+    }
     LaunchedEffect(lifecycle) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (true) {
