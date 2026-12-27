@@ -3160,8 +3160,14 @@ fn readdress_leaves_a_condemned_state_machine_to_hiqlite() {
         .execute_batch("CREATE TABLE samples (at INTEGER)")
         .expect("telemetry schema");
     let snapshot_id = "01a2906f-54c2-7732-9457-698584ae5a45";
-    std::fs::write(state_machine.join("snapshots").join(snapshot_id), b"image")
-        .expect("local snapshot");
+    let snapshot = state_machine.join("snapshots").join(snapshot_id);
+    Connection::open(&snapshot)
+        .expect("local snapshot")
+        .execute_batch(
+            "CREATE TABLE _metadata (key TEXT, data BLOB);
+             INSERT INTO _metadata VALUES ('meta', x'00');",
+        )
+        .expect("snapshot metadata");
     std::fs::write(state_machine.join("snapshots").join("current"), snapshot_id)
         .expect("current snapshot pointer");
     std::fs::write(state_machine.join("lock"), []).expect("lock");
@@ -3189,6 +3195,14 @@ fn readdress_leaves_a_condemned_state_machine_to_hiqlite() {
         .expect_err("the rebuild comes before an address change")
         .to_string();
     assert!(message.contains("must be rebuilt first"), "{message}");
+
+    let active = activated.path().join(HIQLITE_ACTIVE_DIRNAME);
+    assert!(has_intact_state_machine_snapshot(&active).expect("intact snapshot"));
+    std::fs::write(&snapshot, b"image").expect("damage the snapshot");
+    assert!(
+        !has_intact_state_machine_snapshot(&active).expect("damaged snapshot"),
+        "the only database would be given up for a snapshot that cannot be restored"
+    );
 }
 
 /// Activation data lives only in the state machine, so with neither the

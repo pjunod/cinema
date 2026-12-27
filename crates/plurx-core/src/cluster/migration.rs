@@ -1837,8 +1837,8 @@ fn install_default_crypto_provider() {
 /// **Condemned state machine.** Hiqlite marks a database it found damaged, or
 /// left with half of an entry applied, beside its lock file. Preserving that
 /// image would keep the damage and discard the snapshot and log that repair
-/// it, so with a local snapshot recovery is left to Hiqlite here too. Without
-/// one, the image is the only copy of the activated data and is preserved.
+/// it, so with an intact local snapshot recovery is left to Hiqlite here too.
+/// Without one, the image is the only copy of the activated data and is preserved.
 ///
 /// **Missing state machine.** If the database is already gone (auto-heal
 /// deleted it and a crash landed before the rebuild wrote it back), there is
@@ -1884,7 +1884,7 @@ fn readdress_single_voter_if_needed(config: &Config) -> Result<(), StoreError> {
     }
 
     if ungraceful_shutdown && path_exists(&active.join("state_machine").join("lock.rebuild"))? {
-        if has_local_state_machine_snapshot(&active)? {
+        if has_intact_state_machine_snapshot(&active)? {
             if address_changed {
                 return Err(StoreError::Migration(
                     "cluster.advertise_host changed, but this node's database is damaged or \
@@ -1901,8 +1901,8 @@ fn readdress_single_voter_if_needed(config: &Config) -> Result<(), StoreError> {
             return Ok(());
         }
         tracing::error!(
-            "this node's database is damaged or half-applied and there is no local snapshot to \
-             rebuild it from; a sole voter keeps it as it is, because it is the only copy. \
+            "this node's database is damaged or half-applied and there is no intact local \
+             snapshot to rebuild it from; a sole voter keeps it as it is, because it is the only copy. \
              Restore this node from a backup"
         );
     }
@@ -2148,6 +2148,48 @@ fn has_local_state_machine_snapshot(active: &Path) -> Result<bool, StoreError> {
         return Ok(false);
     };
     path_exists(&snapshots.join(id.to_string()))
+}
+
+/// Whether the snapshot Hiqlite would restore can be read from end to end.
+/// Hiqlite deletes the database before it opens that snapshot, so a sole voter
+/// must not give up a damaged database for a snapshot that is damaged too.
+#[cfg(feature = "hiqlite-store")]
+fn has_intact_state_machine_snapshot(active: &Path) -> Result<bool, StoreError> {
+    if !has_local_state_machine_snapshot(active)? {
+        return Ok(false);
+    }
+    let snapshots = active.join("state_machine").join("snapshots");
+    let pending = snapshots.join("pending");
+    let pointer = if path_exists(&pending)? {
+        pending
+    } else {
+        snapshots.join("current")
+    };
+    let value = std::fs::read_to_string(&pointer)
+        .map_err(|error| migration_io("reading", &pointer, error))?;
+    let Ok(id) = uuid::Uuid::parse_str(value.trim()) else {
+        return Ok(false);
+    };
+    let snapshot = snapshots.join(id.to_string());
+    let verdict = Connection::open_with_flags(
+        &snapshot,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .and_then(|connection| {
+        connection.query_row("SELECT data FROM _metadata WHERE key = 'meta'", [], |_| {
+            Ok(())
+        })?;
+        connection.query_row("PRAGMA quick_check(1)", [], |row| row.get::<_, String>(0))
+    });
+    let intact = matches!(&verdict, Ok(verdict) if verdict == "ok");
+    if !intact {
+        tracing::error!(
+            snapshot = %snapshot.display(),
+            ?verdict,
+            "the local state-machine snapshot is damaged"
+        );
+    }
+    Ok(intact)
 }
 
 #[cfg(feature = "hiqlite-store")]
