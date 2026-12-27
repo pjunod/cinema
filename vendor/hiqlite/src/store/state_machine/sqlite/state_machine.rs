@@ -586,8 +586,13 @@ impl StateMachineSqlite {
                 Node did not shut down gracefully - needs manual interaction",
                 path_lock_file
             );
-        } else if let Err(err) = fs::File::create(path_lock_file).await {
-            panic!("Error creating lock file {path_lock_file}: {err}");
+        } else {
+            // An older build's clean stop leaves the mark behind; it says
+            // nothing about the image this start opens.
+            let _ = fs::remove_file(Self::path_condemned(path_lock_file)).await;
+            if let Err(err) = fs::File::create(path_lock_file).await {
+                panic!("Error creating lock file {path_lock_file}: {err}");
+            }
         }
     }
 
@@ -3049,6 +3054,17 @@ mod held_entry_contracts {
             !root.join("state_machine/lock.rebuild").exists(),
             "a clean stop ends the rebuild"
         );
+
+        std::fs::write(root.join("state_machine/lock.rebuild"), []).unwrap();
+        let state = new_test_state(root.to_str().unwrap(), "full.db")
+            .await
+            .unwrap();
+        assert!(
+            !root.join("state_machine/lock.rebuild").exists(),
+            "a mark without a lock is stale"
+        );
+        shutdown_state(&state).await;
+        drop(state);
         fs::remove_dir_all(root).await.unwrap();
     }
 }

@@ -1380,6 +1380,11 @@ impl RebuildFlag {
             Err(_) => std::fs::File::create(&path).map(|_| ()),
             Ok(()) => Ok(()),
         };
+        // Best effort: a power cut must not keep the lock and lose the mark.
+        #[cfg(unix)]
+        if let Some(directory) = std::path::Path::new(&path).parent() {
+            let _ = std::fs::File::open(directory).and_then(|directory| directory.sync_all());
+        }
         if let Err(error) = marked {
             error!(
                 ?error,
