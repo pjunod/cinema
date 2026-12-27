@@ -556,7 +556,7 @@ async fn planning_after_uncertain_commit(
         .await
         .expect_err("the commit outcome is unknown");
     assert!(
-        matches!(&error, OperationError::Custody(error)
+        matches!(&error.0, OperationError::Custody(error)
             if error.certainty == CommitCertainty::Unknown),
         "{error}"
     );
