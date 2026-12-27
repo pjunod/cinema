@@ -193,3 +193,35 @@ the Hisense.
 - Differences from the renderings on every screen: no clock in the shell, a
   gear for Settings, and a badge on 1080p titles as well as 4K.
 
+### Google TV walk on a television, 2026-12-26
+
+The owner asked for the Google TV check on their Hisense (Android TV 14,
+1920×1080). `EncoreDeviceWalkTest` (instrumented, skipped unless started
+with `-e encoreWalk true`) serves a stand-in library from the device, selects
+Encore, walks the screens with real remote keys, saves a picture at every
+step and logs what holds focus. It runs in the side-by-side
+`capabilityProbe` identity, so the installed viewer app is never touched,
+and it restores the probe app's stored data. It starts no playback unless
+`-e encoreWalkPlayer true` is passed.
+
+First sitting, at merge `901b3b2e5c` (browse screens only): 134 steps, none
+failed or skipped. Held on the television: `Resume` has arrival focus on
+Home and on a title page; the band follows the focused card; Back from each
+of the five tab roots puts focus on that tab in the pill and a second Back
+goes Home; a title page returns focus to the poster that opened it in
+Movies, Shows and Search; the track panel opens on the current choice and
+one Back closes it; Search keeps its results.
+
+Seen there and handed to the Android task:
+
+- Right from the last card of a Home row leaves the row for a control in a
+  section further down the page.
+- The library's A–Z jump letters are amber, which the contract keeps for
+  progress and the selected destination.
+- Live TV still has the earlier look (16 dp edge, small text); its Encore
+  screens were not built yet at that merge.
+
+Building the probe's test APK needs `src/debug`'s `MeridianTestActivity`
+lent to the `capabilityProbe` variant and a 5 GB Gradle heap; neither is
+changed in this branch.
+
