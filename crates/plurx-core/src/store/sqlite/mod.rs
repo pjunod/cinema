@@ -1660,9 +1660,15 @@ pub(crate) const MIGRATIONS: &[&str] = &[
 /// migration list prevents the import gate from drifting away from `open`.
 pub const SQLITE_SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
+#[cfg(test)]
+thread_local! {
+    static SCRATCH_REPLAYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The catalogue (`name`, `sql`) of a fresh database migrated through
 /// `version`: the shape oracle for extensions whose objects changed between
 /// versions.
+#[cfg(test)]
 pub(crate) fn catalogue_through(version: usize) -> Result<Vec<(String, String)>, StoreError> {
     catalogue(&SqliteStore::open_migrated_through(version)?)
 }
@@ -2519,11 +2525,29 @@ impl SqliteStore {
 
     /// A fresh in-memory database migrated through `version`.
     pub(crate) fn open_migrated_through(version: usize) -> Result<Connection, StoreError> {
+        #[cfg(test)]
+        SCRATCH_REPLAYS.with(|replays| replays.set(replays.get() + 1));
         let conn = Connection::open_in_memory()?;
-        for (index, sql) in MIGRATIONS.iter().enumerate().take(version) {
-            Self::run_migration_step(&conn, index as i64 + 1, sql, false)?;
-        }
+        Self::migrate_scratch(&conn, 0, version)?;
         Ok(conn)
+    }
+
+    /// How many scratch databases this thread has migrated from empty.
+    #[cfg(test)]
+    pub(crate) fn scratch_replays() -> usize {
+        SCRATCH_REPLAYS.with(std::cell::Cell::get)
+    }
+
+    /// Take a scratch database already at `from` through the steps to `to`.
+    pub(crate) fn migrate_scratch(
+        conn: &Connection,
+        from: usize,
+        to: usize,
+    ) -> Result<(), StoreError> {
+        for (index, sql) in MIGRATIONS.iter().enumerate().take(to).skip(from) {
+            Self::run_migration_step(conn, index as i64 + 1, sql, false)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn migrate(conn: &Connection) -> Result<(), StoreError> {

@@ -212,6 +212,25 @@ class CollectorGuards(unittest.TestCase):
         self.assertFalse((collector.output / 'cov.json').exists())
         self.assertFalse((collector.output / 'receipt.json').exists())
 
+    def test_only_qualification_leaves_the_daemon_restart_test_to_its_vm(self):
+        for qualification, expected in ((True, ['plurxd_http']),
+                                        (False, ['plurxd_http', 'sharing_daemon_restart'])):
+            with self.subTest(qualification=qualification):
+                collector = object.__new__(campaign.Campaign)
+                collector.args = argparse.Namespace(qualification=qualification)
+                collector.env = {'PLURX_SHARING_FIXTURE_IP': '100.127.250.2'}
+                ran = []
+                with patch.dict(campaign.os.environ, collector.env), \
+                     patch.object(campaign.socket, 'socket'), \
+                     patch.object(collector, 'verify_normal_bins'), \
+                     patch.object(collector, 'test_env', return_value={'plurxd': '.', 'plurxd-http': '.'}), \
+                     patch.object(collector, 'artifact', side_effect=lambda _r, _p, target, _k: target), \
+                     patch.object(collector, 'names', return_value={'case'}), \
+                     patch.object(collector, 'run',
+                                  side_effect=lambda _t, command, **_k: ran.append(command[0]) or 0):
+                    collector.sharing({}, {})
+                self.assertEqual(ran, expected)
+
     @staticmethod
     def qualification_metadata(plurxd_default=(), core_required=None,
                                plurxd_siblings=('sharing_daemon_restart', 'zz_later_sibling')):

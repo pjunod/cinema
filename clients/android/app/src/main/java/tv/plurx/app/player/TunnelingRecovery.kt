@@ -89,6 +89,26 @@ internal const val TUNNELED_START_PROGRESS_MS = 1_000L
 internal const val SOUND_OPEN_RETRY_GRACE_MS = 500L
 
 /**
+ * The kinds of sound one playback has stopped tunnelling, whether or not the
+ * device remembers them. Written on the application thread by
+ * [TunnelingRecovery] and read on the playback thread by the track selection
+ * of that playback's player.
+ */
+internal class TunnelingRefusals {
+    @Volatile private var kinds: Set<AudioPathKind> = emptySet()
+    @Volatile private var all = false
+
+    /** Refuses [kind], or every kind when the failure did not say which. */
+    fun refuse(kind: AudioPathKind?) {
+        if (kind == null) all = true else kinds = kinds + kind
+    }
+
+    fun refuses(kind: AudioPathKind): Boolean = all || kind in kinds
+
+    fun any(): Boolean = all || kinds.isNotEmpty()
+}
+
+/**
  * Tunnelled playback that cannot start falls back to ordinary playback.
  *
  * In tunnelled playback the device's audio output is the clock the picture
@@ -120,6 +140,10 @@ internal const val SOUND_OPEN_RETRY_GRACE_MS = 500L
  * ([trackOpened], the fact). Both are told after the playback thread has gone
  * on, so the selection itself also withholds it ([RefusedTunnelingAudioRenderer]).
  *
+ * What this playback refused itself reaches the selection the same way
+ * ([TunnelingRefusals]): tunnelling is requested again for another kind of
+ * sound, and the viewer can come back to the refused one.
+ *
  * [owner] arguments are the player a fact came from. A prepared successor
  * opens its sound track before it serves, so facts are kept per player and a
  * question about another player has no answer.
@@ -128,6 +152,8 @@ internal const val SOUND_OPEN_RETRY_GRACE_MS = 500L
  */
 internal class TunnelingRecovery(
     private val remembered: () -> Set<AudioPathKind>,
+    /** What this playback refuses itself; its player's track selection reads the same object. */
+    private val here: TunnelingRefusals = TunnelingRefusals(),
     private val proved: (AudioPathKind, TunnelingEvidence) -> Unit,
     /** A tunnelled start showed advancing picture and playhead: tunnelling works for it here. */
     private val worked: (AudioPathKind) -> Unit = {},
@@ -141,8 +167,6 @@ internal class TunnelingRecovery(
         var renderedFrames: Int? = null,
     )
 
-    private val refusedHere = mutableSetOf<AudioPathKind>()
-    private var refusesAllHere = false
     private val proven = mutableSetOf<AudioPathKind>()
     private var track: Track? = null
     private var awaitingProof: Pair<AudioPathKind, TunnelingEvidence>? = null
@@ -188,10 +212,10 @@ internal class TunnelingRecovery(
     }
 
     /** Whether this playback will not tunnel [kind]: refused here, or remembered for the device. */
-    fun refuses(kind: AudioPathKind): Boolean = refusesAllHere || kind in refusedHere || kind in remembered()
+    fun refuses(kind: AudioPathKind): Boolean = here.refuses(kind) || kind in remembered()
 
     /** Whether any kind is refused; lets the caller skip predicting the kind when none is. */
-    fun refusesAny(): Boolean = refusesAllHere || refusedHere.isNotEmpty() || remembered().isNotEmpty()
+    fun refusesAny(): Boolean = here.any() || remembered().isNotEmpty()
 
     /**
      * Whether to stop requesting tunnelling now, before the sound track
@@ -317,13 +341,8 @@ internal class TunnelingRecovery(
      * kinds here and proves nothing.
      */
     fun refuse(kind: AudioPathKind?, evidence: TunnelingEvidence) {
-        if (kind == null) {
-            refusesAllHere = true
-            awaitingProof = null
-        } else {
-            refusedHere += kind
-            awaitingProof = kind to evidence
-        }
+        here.refuse(kind)
+        awaitingProof = kind?.let { it to evidence }
         if (kind != null) withheldFor += kind
         track = null
         failingOpen = null
@@ -499,17 +518,18 @@ internal object TunnelingMemory {
         routeKey(Caps.audioOutputRoute(context)?.devices?.map { it.type })
 
     /**
-     * Whether the sound [format] is expected to carry is remembered as one
-     * this output cannot start tunnelled. For the track selection on the
+     * Whether the sound [format] is expected to carry is one this playback
+     * refused ([here]) or one remembered as not starting tunnelled on this
+     * output. For the track selection on the
      * playback thread, before anything opens; the first call in a process may
      * read the file, so not for the main thread.
      */
-    fun refuses(context: Context, format: Format): Boolean {
+    fun refuses(context: Context, format: Format, here: TunnelingRefusals): Boolean {
         load(context)
-        if (entries.isEmpty()) return false
-        val refused = refused(currentRoute(context))
-        if (refused.isEmpty()) return false
-        return (expectedPassthroughEncoding(context, format)?.let(AudioPathKind::passthrough) ?: AudioPathKind.Decoded) in refused
+        val refused = if (entries.isEmpty()) emptySet() else refused(currentRoute(context))
+        if (refused.isEmpty() && !here.any()) return false
+        val kind = expectedPassthroughEncoding(context, format)?.let(AudioPathKind::passthrough) ?: AudioPathKind.Decoded
+        return here.refuses(kind) || kind in refused
     }
 
     /** The output path an entry is for: the sorted Android device types of the active media route. */
