@@ -537,6 +537,9 @@ struct SwiftUIViewerDestinationHost: View {
     let header: AnyView
 
     @StateObject private var nativeChrome = SwiftUITabChromeState()
+    #if os(tvOS)
+    @FocusState private var topBarFocused: Bool
+    #endif
     #if os(iOS)
     @AppStorage(EncoreShellMetrics.sidebarKey) private var encoreSidebarOpen = false
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -611,10 +614,25 @@ struct SwiftUIViewerDestinationHost: View {
                     .disabled(expanded)
                     .allowsHitTesting(!expanded)
                     .accessibilityHidden(expanded)
+                    #if os(tvOS)
+                    // The native tab bar is hidden here, and Menu on a tab's
+                    // first page handed focus to it: nothing on screen was
+                    // focused and the remote was dead. The bar the viewer
+                    // sees takes the press instead (`TVRootPageExit`).
+                    .environment(\.leaveRootPage, marqueeBar ? focusTopBar : nil)
+                    #endif
 
                 if marqueeBar {
                     chrome
                         .frame(width: geometry.size.width, height: MarqueeTVMetrics.barHeight)
+                        #if os(tvOS)
+                        .focused($topBarFocused)
+                        // From another tab, Home; from Home the press leaves the app.
+                        .tvPageExit(selection == .home ? nil : {
+                            selectionChanged(.home)
+                            Task { @MainActor in await Task.yield(); focusTopBar() }
+                        })
+                        #endif
                 }
 
                 #if os(iOS)
@@ -660,6 +678,10 @@ struct SwiftUIViewerDestinationHost: View {
             }
         }
     }
+
+    #if os(tvOS)
+    private func focusTopBar() { topBarFocused = true }
+    #endif
 
     @ViewBuilder private var nativeTabs: some View {
         #if os(iOS)

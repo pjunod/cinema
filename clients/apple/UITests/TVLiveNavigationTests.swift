@@ -265,5 +265,28 @@ final class TVLiveNavigationTests: TVNavigationTestCase {
         assertFocus(channel, in: app, context: "Live fullscreen Back restores channel")
         XCTAssertEqual(server.requestCount("POST /api/v1/live-tv/channels/news/sessions"), 1)
     }
+
+    /// Marquee hides the system tab bar. Back on a tab's first page used to
+    /// hand focus to that hidden bar, and nothing on screen was focused.
+    func testMarqueeBackReachesItsTopBarThenHome() throws {
+        let server = try TVNavigationServer(homeTitles: true)
+        let origin = try server.start()
+        defer { server.stop() }
+        let app = openSignIn(origin: origin, layout: .marquee)
+        defer { app.terminate() }
+        signInToFixture(in: app)
+        let tab = app.viewerTab("Live TV")
+        XCTAssertTrue(tab.waitForExistence(timeout: 45), app.debugDescription)
+        reachForSetup(tab, in: app, limit: 8)
+        remote.press(.select)
+        let row = app.buttons["live-tv-channel-12.1"]
+        XCTAssertTrue(row.waitForExistence(timeout: 15), app.debugDescription)
+        reachForSetup(row, in: app, limit: 8)
+        remote.press(.menu)
+        let bar = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'viewer-tab-' AND hasFocus == true")).firstMatch
+        XCTAssertTrue(bar.waitForExistence(timeout: 5), "Back must land on the top bar: \(app.debugDescription)")
+        remote.press(.menu)
+        waitUntil("Back from the top bar opens Home", app: app, timeout: 5) { app.viewerTab("Home").isSelected && bar.exists }
+    }
 }
 #endif

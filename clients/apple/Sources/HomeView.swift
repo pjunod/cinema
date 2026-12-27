@@ -282,6 +282,8 @@ struct HomeView: View {
             }
             #if os(iOS)
             .toolbar { EncoreProfileToolbarItem(encore: model.layout == .encore && tab == .search, root: tab) }
+            #else
+            .tvRootPageExit()
             #endif
             .appDestinations()
             .accessibilityElement(children: .contain)
