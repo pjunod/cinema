@@ -839,9 +839,61 @@ final class LibraryChannelPlayerController: ObservableObject {
 
 // MARK: - Browse, guide, and authoring
 
+/// The three arrangements of the Channels screen on television.
+enum LibraryChannelLayout {
+    static let key = "libraryChannelTVLayout"
+    static let standard = "guide_preview"
+    static func name(_ value: String) -> String {
+        switch value {
+        case "guide_over_picture": "Guide over picture"
+        case "channel_browser": "Channel browser"
+        default: "Guide + preview"
+        }
+    }
+    static func choices(current: String, choose: @escaping (String) -> Void) -> [RemoteChoice] {
+        ["guide_preview", "guide_over_picture", "channel_browser"].map { layout in
+            RemoteChoice(id: layout, label: name(layout), selected: current == layout) { choose(layout) }
+        }
+    }
+}
+
+#if os(tvOS)
+/// The layout choice in Live TV's header, where Encore keeps every view's
+/// tools. The other layouts draw it in the Channels screen's own heading.
+struct LibraryChannelLayoutTool: View {
+    @EnvironmentObject private var navigation: RemoteNavigationCoordinator
+    @AppStorage(LibraryChannelLayout.key) private var layout = LibraryChannelLayout.standard
+    @FocusState private var focused: Bool
+    @State private var showing = false
+    private static let scope = "live-tv:channel-layout"
+
+    var body: some View {
+        Button { open() } label: { Label("Layout", systemImage: "rectangle.split.2x1") }
+            .encoreLiveTool()
+            .focused($focused)
+            .accessibilityIdentifier("channel-layout")
+            .accessibilityValue(LibraryChannelLayout.name(layout))
+            .remoteChoicePresentation(isPresented: $showing, scope: Self.scope, onDismiss: { focused = true }) {
+                RemoteChoicePanel(scope: Self.scope, title: "Channels layout",
+                                  choices: LibraryChannelLayout.choices(current: layout) { layout = $0 })
+            }
+    }
+
+    private func open() {
+        navigation.openModal(scope: Self.scope, opener: "channel:layout") { showing = false }
+        showing = true
+    }
+}
+#endif
+
 struct LibraryChannelsView: View {
+    /// Raised by Live TV when this view should take focus as it opens.
+    var focusRequest = 0
+    /// Drawn as a view of Live TV, whose title and profile button it keeps.
+    var embedded = false
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var channelNavigation: RemoteNavigationCoordinator
+    @Environment(\.encoreLayout) private var encoreLayout
     @State private var channelOwner = UUID()
     @State private var channelCoverOwner = UUID()
     @StateObject private var controller = LibraryChannelPlayerController.shared
@@ -860,9 +912,11 @@ struct LibraryChannelsView: View {
     @StateObject private var channelPictureInPicture = PictureInPictureController()
     #if os(tvOS)
     @State private var channelControl: String?
+    /// An arrival asked for before the guide had loaded.
+    @State private var arrivalPending = false
     #endif
     @State private var fullscreen = false
-    @AppStorage("libraryChannelTVLayout") private var tvLayout = "guide_preview"
+    @AppStorage(LibraryChannelLayout.key) private var tvLayout = LibraryChannelLayout.standard
 
     var body: some View {
         GeometryReader { proxy in
@@ -870,12 +924,15 @@ struct LibraryChannelsView: View {
             Group {
                 #if os(tvOS)
                 VStack(alignment: .leading, spacing: 16) {
+                    // Encore's Live TV header names this view and holds its layout.
+                    if !encoreLayout {
                     HStack {
                         Text("Library channels").font(.title2.bold())
                         Spacer()
-                        Button(layoutLabel) { openChannelLayout() }
+                        Button("Layout · " + LibraryChannelLayout.name(tvLayout)) { openChannelLayout() }
                             .accessibilityIdentifier("channel-layout")
                             .remoteControl("channel:layout", label: "Layout") { openChannelLayout() }
+                    }
                     }
                 switch tvLayout {
                 case "guide_over_picture":
@@ -885,12 +942,12 @@ struct LibraryChannelsView: View {
                             .padding().background(Palette.surface.opacity(0.92))
                     }
                 case "channel_browser":
-                    HStack(spacing: 24) {
+                    HStack(alignment: encoreLayout ? .top : .center, spacing: 24) {
                         channelList
                         playerPane.frame(width: proxy.size.width * 0.38)
                     }
                 default:
-                    HStack(spacing: 24) {
+                    HStack(alignment: encoreLayout ? .top : .center, spacing: 24) {
                         playerPane.frame(width: proxy.size.width * 0.58)
                         channelList
                     }
@@ -910,17 +967,18 @@ struct LibraryChannelsView: View {
                 }
                 #endif
             }
-            .padding()
+            .encorePagePadding()
         }
         #if os(tvOS)
         .buttonStyle(TVReadableButtonStyle(prominent: false))
         #endif
-        .navigationTitle("Library channels")
+        .navigationTitle(embedded ? "Live TV" : "Library channels")
         .toolbar {
             #if os(iOS)
             ToolbarItem(placement: .primaryAction) {
                 Button { creating = true } label: { Label("Make a channel", systemImage: "plus") }
             }
+            EncoreProfileToolbarItem(encore: encoreLayout && !embedded, root: .libraryChannels)
             #endif
         }
         .sheet(isPresented: $creating, onDismiss: { creationSeed = nil }) {
@@ -962,10 +1020,8 @@ struct LibraryChannelsView: View {
         .remoteScope("library-channels")
         .background(RemoteOwnedPresentationProbe(navigation: channelNavigation, token: channelOwner, scope: "library-channels"))
         .remoteChoicePresentation(isPresented: $showingLayout, scope: "library-channels:layout") {
-            RemoteChoicePanel(scope: "library-channels:layout", title: "Layout", choices:
-                ["guide_preview", "guide_over_picture", "channel_browser"].map { layout in
-                    RemoteChoice(id: layout, label: layoutName(layout), selected: tvLayout == layout) { tvLayout = layout }
-                })
+            RemoteChoicePanel(scope: "library-channels:layout", title: "Layout",
+                              choices: LibraryChannelLayout.choices(current: tvLayout) { tvLayout = $0 })
         }
         .sheet(item: $programmeDetails, onDismiss: {
             focusedProgrammeId = controller.programmes.contains(where: { $0.id == programmeOpenerId })
@@ -989,6 +1045,10 @@ struct LibraryChannelsView: View {
                 .buttonStyle(TVReadableButtonStyle(prominent: false))
                 #endif
         }
+        #if os(tvOS)
+        .onChange(of: focusRequest, initial: true) { _, request in if request > 0 { arrivalPending = true; arrive() } }
+        .onChange(of: controller.programmes.map(\.id)) { _, _ in arrive() }
+        #endif
         .task {
             await controller.load(model: model)
             while !Task.isCancelled {
@@ -1002,25 +1062,21 @@ struct LibraryChannelsView: View {
         }
     }
 
+    #if os(tvOS)
+    /// The programme that is on, on the channel being watched or the first one.
+    private func arrive() {
+        guard arrivalPending, let channel = controller.watching ?? controller.channels.first else { return }
+        let now = Int64(Date().timeIntervalSince1970 * 1_000)
+        let guide = controller.programmes.filter { $0.channelId == channel.id }
+        guard let target = guide.first(where: { $0.isOnNow(atMs: now) }) ?? guide.first else { return }
+        arrivalPending = false
+        focusedProgrammeId = target.id
+    }
+    #endif
+
     private func openChannelLayout() {
         channelNavigation.openModal(scope: "library-channels:layout", opener: "channel:layout") { showingLayout = false }
         showingLayout = true
-    }
-
-    private func layoutName(_ value: String) -> String {
-        switch value {
-        case "guide_over_picture": "Guide over picture"
-        case "channel_browser": "Channel browser"
-        default: "Guide + preview"
-        }
-    }
-
-    private var layoutLabel: String {
-        switch tvLayout {
-        case "guide_over_picture": "Layout · Guide over picture"
-        case "channel_browser": "Layout · Channel browser"
-        default: "Layout · Guide + preview"
-        }
     }
 
     private var playerPane: some View {

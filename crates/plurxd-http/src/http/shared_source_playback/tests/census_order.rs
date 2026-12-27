@@ -10,9 +10,8 @@ use std::sync::Arc;
 /// census registers as one of them, and before the copy head does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sharing_source_a_first_play_census_reads_as_the_starts_foreground() {
-    let mut fixture =
+    let fixture =
         real_source_start_fixture_with(SourceFixtureMode::RangeDolbyVisionConverted, None).await;
-    fixture.keep_fixture_membership_stable().await;
     let store = Arc::clone(&fixture.state.store);
     let file = store
         .get_file(1)

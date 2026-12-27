@@ -41,10 +41,12 @@ import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.semantics.SemanticsPropertyKey
 import androidx.compose.ui.semantics.SemanticsPropertyReceiver
 import androidx.compose.ui.semantics.semantics
@@ -333,7 +335,6 @@ fun LoginScreen(vm: AppViewModel, busy: Boolean, error: String?) {
     val deviceSignIn by vm.deviceSignIn.collectAsStateWithLifecycle()
     var codeRequest by remember { mutableStateOf(0) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    val focus = LocalFocusManager.current
     // Polls only while this screen is composed and the app is in front.
     LaunchedEffect(vm, lifecycle, codeRequest) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) { vm.runDeviceSignIn() }
@@ -368,14 +369,26 @@ fun LoginScreen(vm: AppViewModel, busy: Boolean, error: String?) {
         // Last, so the form's D-pad order is the same with or without it.
         val scanned = (deviceSignIn as? DeviceSignInState.Waiting)?.scanned == true
         if (scanned || deviceSignIn == DeviceSignInState.Denied) {
-            TvTextButton(onClick = {
-                // This button goes away with the old code; leave focus behind.
-                focus.moveFocus(FocusDirection.Up)
+            NewSignInCodeButton {
                 vm.retryDeviceSignIn()
                 codeRequest++
-            }) { Text("Get a new code", color = Muted) }
+            }
         }
     }
+}
+
+/** Goes away with the old code, so the focus of a remote or a hardware
+ *  keyboard moves to the form first. By touch that would open the on-screen
+ *  keyboard over the new code. */
+@Composable
+internal fun NewSignInCodeButton(onClick: () -> Unit) {
+    val focus = LocalFocusManager.current
+    val input = LocalInputModeManager.current
+    val television = currentFormFactor() == FormFactor.Television
+    TvTextButton(onClick = {
+        if (television || input.inputMode == InputMode.Keyboard) focus.moveFocus(FocusDirection.Up)
+        onClick()
+    }) { Text("Get a new code", color = Muted) }
 }
 
 @Composable
@@ -391,10 +404,7 @@ internal fun AuthTextField(
     trailingIcon: (@Composable () -> Unit)? = null,
     downFocus: FocusRequester? = null,
 ) {
-    val television = currentFormFactor() == FormFactor.Television
-    var editing by remember { mutableStateOf(false) }
-    var activationInProgress by remember { mutableStateOf(false) }
-
+    val entry = tvTextEntry(downFocus)
     OutlinedTextField(
         value = value,
         onValueChange = onValueChange,
@@ -404,8 +414,28 @@ internal fun AuthTextField(
         leadingIcon = leadingIcon,
         trailingIcon = trailingIcon,
         visualTransformation = visualTransformation,
-        keyboardOptions = keyboardOptions.copy(showKeyboardOnFocus = !television || editing),
-        modifier = modifier
+        keyboardOptions = keyboardOptions.copy(showKeyboardOnFocus = entry.showKeyboard),
+        modifier = modifier.then(entry.modifier),
+    )
+}
+
+/** [showKeyboard] is false on a television until Select; [modifier] goes on the field. */
+internal class TvTextEntry(val showKeyboard: Boolean, val modifier: Modifier)
+
+/**
+ * How a television types: a field with focus is a stop like any other, Select
+ * enters editing and opens the keyboard, and Select again belongs to the field.
+ * With [arrowsLeave] the field is one stop until then: arrows leave it rather
+ * than move a cursor nobody sees. Physical keys for text fields are decoded
+ * here only.
+ */
+@Composable
+internal fun tvTextEntry(downFocus: FocusRequester? = null, arrowsLeave: Boolean = false): TvTextEntry {
+    val focusManager = LocalFocusManager.current
+    val television = currentFormFactor() == FormFactor.Television
+    var editing by remember { mutableStateOf(false) }
+    var activationInProgress by remember { mutableStateOf(false) }
+    return TvTextEntry(!television || editing, Modifier
             .semantics { authTextEditing = editing }
             .onFocusChanged { focus ->
                 if (!focus.isFocused) {
@@ -418,6 +448,17 @@ internal fun AuthTextField(
                 // physical key decoding in this shared form adapter.
                 if (television && downFocus != null && event.nativeKeyEvent.action == KeyEvent.ACTION_DOWN && event.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
                     downFocus.requestFocus(); return@onPreviewKeyEvent true
+                }
+                val way = if (!television || !arrowsLeave || editing) null else when (event.nativeKeyEvent.keyCode) {
+                    KeyEvent.KEYCODE_DPAD_LEFT -> FocusDirection.Left
+                    KeyEvent.KEYCODE_DPAD_RIGHT -> FocusDirection.Right
+                    KeyEvent.KEYCODE_DPAD_UP -> FocusDirection.Up
+                    KeyEvent.KEYCODE_DPAD_DOWN -> FocusDirection.Down
+                    else -> null
+                }
+                if (way != null) {
+                    if (event.nativeKeyEvent.action == KeyEvent.ACTION_DOWN) focusManager.moveFocus(way)
+                    return@onPreviewKeyEvent true
                 }
                 if (!television || !event.nativeKeyEvent.isTvSelectKey()) {
                     return@onPreviewKeyEvent false
@@ -442,8 +483,7 @@ internal fun AuthTextField(
                     }
                     else -> false
                 }
-            },
-    )
+            })
 }
 
 private fun KeyEvent.isTvSelectKey(): Boolean =

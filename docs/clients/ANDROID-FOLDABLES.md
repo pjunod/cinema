@@ -36,7 +36,7 @@ playback restarted from the last reported position. The activity now handles
 `density` (Compose reads the new density from the configuration; the app has
 no density-qualified resources besides launcher icons) and `colorMode` (a
 screen with different wide-gamut or HDR capability changes it; nothing in the
-app reads it, and display HDR capability is already followed through
+app reads it (the window's own colour mode, §12, is a separate thing), and display HDR capability is already followed through
 `DisplayManager`). The debug-only `MeridianTestActivity` carries the same
 list. `adb shell wm density <n>` reproduces the old relaunch on any device.
 
@@ -601,3 +601,45 @@ the tent angles at which a clamshell's cover screen shows the app; the
 route a real Bluetooth device reports; and the battery cost of decoding
 video into no surface. The emulator checks are listed in
 the pull request that built this.
+
+## 12. HDR on an upright phone
+
+Android raises the panel for HDR only when one HDR layer covers a share of
+the display that the phone's maker picks (`minimumHdrPercentOfScreen` in the
+display configuration; AOSP's default is half). The picture's own layer was
+the only HDR layer the app showed, and a 16:9 picture on an upright or
+half-folded phone covers under a quarter of the display. Measured on a Razr
+Ultra 2025 (Android 17, threshold 0.5 on the inner screen, 0.33 on the
+cover): upright, `HdrBrightnessModifier` stayed at `NO_HDR` and HDR peaks
+were held to SDR white, 172 nits; on its side the same film reached 803. A
+Pixel 11 Pro XL sets the threshold to 0 and was never affected.
+
+While a video host shows an HDR picture the window's colour mode is
+`COLOR_MODE_HDR` (`player/HdrWindow.kt`): the platform's way for an app to
+say its window holds HDR content. The window is then the HDR layer that is
+counted, and the phone treats the upright picture as it treats the one on
+its side. Every video host claims it through `HdrPicture`: the library
+player, shared libraries' player, downloads, Live TV and library channels. A host claims only for a
+picture that is decoding as PQ, HLG or Dolby Vision. The library player
+also drops its claim in picture-in-picture, behind a failure and while
+listening with the picture off; downloads behind a failure and while
+listening. The mode goes back to default when the last claim ends. The
+player, its view and its surface are untouched by the change
+(`HdrWindowRenderingTest`, on a phone).
+
+What the app does not decide:
+
+- The mode is asked for only where the display holds SDR at its own
+  brightness beside HDR (`Display.isHdrSdrRatioAvailable`, Android 14 on):
+  elsewhere the platform would make the window wide-gamut instead, and on
+  older panels raising brightness raises the controls too. Televisions and
+  older phones are therefore unchanged.
+- The platform drops the mode where the display's colour mode is not
+  wide-gamut. On the Razr that is every Colours setting but Natural: with a
+  saturated setting the window's request is ignored and the upright picture
+  stays at SDR brightness.
+- How far the panel rises is the maker's curve (`sdrHdrRatioMap`).
+
+A black layer tagged BT.2020 PQ behind the picture also passes the
+threshold, in every colour mode, and was measured doing so. It was not
+built: its only purpose is to defeat the maker's rule.

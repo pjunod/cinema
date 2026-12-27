@@ -851,6 +851,7 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "dv_refit_demands",
     "publish_dv_refit_job",
     "dv_refit_curves",
+    "dv_refit_title",
     "dv_refit_curves_by_digest",
     "rebind_dv_refit",
     "prune_dv_refit",
@@ -859,6 +860,8 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     // request and by creating key, and the later report/waiting writes. All
     // six run on every backend in store_contract/scan_request_v2.rs.
     "enqueue_library_work_v2",
+    // The DVR sweep's repeated offers: store_contract/background_jobs.rs.
+    "offer_library_work",
     "scan_request_v2",
     "scan_request_by_key",
     "set_scan_request_waiting_on",
@@ -24416,7 +24419,17 @@ fn contract_inventory_matches_every_store_method() {
     // SETTINGS_METHODS, covered on both backends by
     // prefixed_settings_are_listed_and_removed_by_key. No new trait or
     // supertrait of `Store`.
-    assert_eq!(declared.len(), 720, "review the Store method count");
+    // 720 -> 721: `dv_refit_title` reads a title's current F+ record without
+    // its scenes, for the pairing record a FEL receipt cites. Named in
+    // BACKGROUND_JOB_METHODS, covered on both backends by the supersession
+    // case in store_contract/dv_refit_jobs.rs.
+    // No new trait or supertrait of `Store`.
+    // 721 -> 722: `offer_library_work` admits the scan request every node's DVR
+    // sweep repeats, once per interval. Named in BACKGROUND_JOB_METHODS, covered
+    // on both backends by
+    // background_library_offers_from_every_node_run_once_per_interval. No new
+    // trait or supertrait of `Store`.
+    assert_eq!(declared.len(), 722, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"

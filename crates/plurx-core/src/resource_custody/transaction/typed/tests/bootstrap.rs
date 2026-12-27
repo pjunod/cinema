@@ -828,9 +828,14 @@ fn journal_keeps_unknown_peak_without_an_exact_rolling_copy_extinction() {
     batch.obligations[0].memory_claim = MemoryClaim::UnknownProducerPeak;
     let incoming = [(MemoryClaim::default(), vector(1))];
     let (handle, member, plan) = arm(&mut f);
+    let owner = f.owner;
     let assert_producer_conflict = |storage: &mut storage::Storage| {
+        let live = LiveOwner {
+            id: owner,
+            ended: &storage.ended_obligations,
+        };
         let tx = storage.connection.transaction().unwrap();
-        let result = check_memory_claim_combination(&tx, incoming);
+        let result = check_memory_claim_combination(&tx, live, incoming);
         assert_eq!(result.unwrap_err().kind, ErrorKind::Conflict);
     };
     assert_producer_conflict(&mut f.storage);

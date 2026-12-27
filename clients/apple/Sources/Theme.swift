@@ -18,6 +18,28 @@ extension ViewerTheme {
     }
 }
 
+/// The selected theme, handed down the view tree and into UIKit. A palette
+/// colour is one object that follows the theme, so without a change here a
+/// shape or symbol already drawn has no reason to be drawn again. Nil outside
+/// the app's own tree, where the stored theme is used.
+struct ViewerThemeTrait: UITraitDefinition {
+    static let defaultValue: ViewerTheme? = nil
+    static let affectsColorAppearance = true
+}
+
+private struct ViewerThemeKey: EnvironmentKey, UITraitBridgedEnvironmentKey {
+    static let defaultValue: ViewerTheme? = nil
+    static func read(from traits: UITraitCollection) -> ViewerTheme? { traits[ViewerThemeTrait.self] }
+    static func write(to traits: inout UIMutableTraits, value: ViewerTheme?) { traits[ViewerThemeTrait.self] = value }
+}
+
+extension EnvironmentValues {
+    var viewerTheme: ViewerTheme? {
+        get { self[ViewerThemeKey.self] }
+        set { self[ViewerThemeKey.self] = newValue }
+    }
+}
+
 private struct PaletteValues {
     let bg: UInt32
     let surface: UInt32
@@ -60,6 +82,10 @@ enum Palette {
     static var surface: Color { adaptive(\.surface) }
     static var surfaceHi: Color { adaptive(\.surfaceHi) }
     static var accent: Color { adaptive(\.accent) }
+    /// `accent`, fixed to the theme it was read under, for a container's tint.
+    /// UIKit compares the old tint with the new one; `accent` follows the stored
+    /// theme, so both read the same and the control keeps its old colour.
+    static var tint: Color { adaptive(\.accent, ownTheme: true) }
     static var buttonInk: Color { adaptive(\.buttonInk) }
     static var onBg: Color { adaptive(\.onBg) }
     static var muted: Color { adaptive(\.muted) }
@@ -100,6 +126,7 @@ enum Palette {
     private struct ColorKey: Hashable {
         let theme: ViewerTheme
         let role: KeyPath<PaletteValues, UInt32>
+        var ownTheme = false
     }
     private static let colors = OSAllocatedUnfairLock<[ColorKey: Color]>(uncheckedState: [:])
 
@@ -107,12 +134,15 @@ enum Palette {
         ViewerTheme(rawValue: UserDefaults.standard.string(forKey: "plurx.theme") ?? "") ?? .noirr
     }
 
-    private static func adaptive(_ role: KeyPath<PaletteValues, UInt32>) -> Color {
-        let key = ColorKey(theme: storedTheme, role: role)
+    /// An ordinary colour resolves the theme in its surroundings, so a view
+    /// SwiftUI does not evaluate again still follows a new one. `ownTheme` is
+    /// for `tint` alone.
+    private static func adaptive(_ role: KeyPath<PaletteValues, UInt32>, ownTheme: Bool = false) -> Color {
+        let key = ColorKey(theme: storedTheme, role: role, ownTheme: ownTheme)
         return colors.withLockUnchecked { colors in
             if let color = colors[key] { return color }
             let color = Color(uiColor: UIColor { traits in
-                UIColor(rgb: values(theme: storedTheme, dark: traits.userInterfaceStyle != .light)[keyPath: role])
+                UIColor(rgb: values(theme: ownTheme ? key.theme : traits[ViewerThemeTrait.self] ?? storedTheme, dark: traits.userInterfaceStyle != .light)[keyPath: role])
             })
             colors[key] = color
             return color
@@ -270,7 +300,7 @@ struct AccentProminentButtonStyle: PrimitiveButtonStyle {
         .buttonStyle(.borderedProminent)
         // The app already tints with the accent; said here too because an untinted
         // button on a television draws a grey fill, where this ink is lost.
-        .tint(Palette.accent)
+        .tint(Palette.tint)
     }
 }
 
@@ -544,15 +574,25 @@ struct TVMediaCardButtonStyle: ButtonStyle {
         let configuration: ButtonStyle.Configuration
         @Environment(\.isFocused) private var isFocused
         @Environment(\.accessibilityReduceMotion) private var reduceMotion
+        @Environment(\.encoreLayout) private var encoreLayout
 
-        var body: some View {
+        @ViewBuilder var body: some View {
+            // Encore rings the artwork, as Marquee's Home does, and never the copy.
+            if encoreLayout {
+                configuration.label
+                    .environment(\.marqueeCardFocused, isFocused)
+                    .remoteNativeFocus(isFocused)
+            } else { ringed }
+        }
+
+        private var ringed: some View {
             let shape = RoundedRectangle(cornerRadius: 13, style: .continuous)
             // A stroke is centred on its path, so the path sits half a ring
             // width further out than the clearance.
             let ringShape = shape.inset(
                 by: -(TVMediaCardButtonStyle.contentClearance + TVMediaCardButtonStyle.ringWidth / 2)
             )
-            configuration.label
+            return configuration.label
                 .background(Palette.bg.opacity(isFocused ? 0.96 : 0), in: shape)
                 .overlay {
                     ringShape

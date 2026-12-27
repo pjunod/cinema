@@ -36,7 +36,7 @@ class AndroidPlayerBuilderContract(unittest.TestCase):
                 "val videoDecoderEvidence = VideoDecoderEvidence()",
                 "videoDecoderEvidence = videoDecoderEvidence",
                 "return BuiltPlayer(player, progressiveMediaOrigin, autoTransfers, "
-                "continuousSources, continuousOutput, videoDecoderEvidence)",
+                "continuousSources, continuousOutput, videoDecoderEvidence, tunnelingRefusals)",
             ),
             "livetv/LiveTvPlayer.kt": (
                 "PlayerRole.LiveTv",

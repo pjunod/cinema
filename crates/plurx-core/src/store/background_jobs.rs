@@ -41,7 +41,7 @@ use super::background_jobs_observation::{
 };
 pub use super::background_jobs_observation::{
     BackgroundJobMetrics, JobAttemptObservation, JobCount, JobLabel, NodeJobCompletions,
-    SourceIoHolder, JOB_METRIC_KINDS, JOB_METRIC_SLOTS, JOB_METRIC_STATES,
+    SourceIoHolder, ARTWORK_NOT_HELD, JOB_METRIC_KINDS, JOB_METRIC_SLOTS, JOB_METRIC_STATES,
     JOB_PROCESSING_WINDOW_MS, SOURCE_LEASE_KINDS,
 };
 pub use super::background_jobs_offline::JoinOfflineJob;
@@ -114,6 +114,9 @@ pub(crate) const ENCODED_OUTPUT_SQLITE_SCHEMA: i64 = 97;
 // Scheduled full-library ticks reuse an equivalent pending request inside this
 // same admission statement. Reads on individual schedulers cannot deduplicate
 // competing voters, and terminal receipts must not suppress the next scan.
+// A library offer (`library_offer_interval_ms`), which every node repeats until
+// its result is visible, also reuses a finished request made within that
+// interval: the cluster runs it once per interval, not once per node.
 // Both backends execute the same admission statement and schema trigger.
 // The returned snapshot is the verdict that authorized the mutation, not a
 // follow-up read which might observe a different concurrent request.
@@ -565,6 +568,19 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
      AND waiter.request_digest = json_extract(body, '$.request.request_digest')
      AND waiter.state = 'pending' AND job.state IN ('queued','running')
    ORDER BY waiter.created_at_ms, waiter.request_id LIMIT 1), json_extract(body, '$.request.request_id')))
+ WHEN json_type(body, '$.library_offer_interval_ms') IS NOT NULL
+ THEN json_set(body, '$.request.request_id', COALESCE((
+   SELECT waiter.request_id FROM background_library_requests intent
+   JOIN background_job_waiters waiter ON waiter.request_scope = 'library' AND waiter.request_id = intent.request_id
+   LEFT JOIN background_jobs job ON job.id = intent.job_id
+   WHERE intent.library_id = json_extract(body, '$.payload.library_id')
+     AND waiter.request_digest = json_extract(body, '$.request.request_digest')
+     AND ((waiter.state = 'pending' AND job.state IN ('queued','running'))
+       OR (waiter.state IN ('succeeded','failed')
+         -- Bounded both ways: a receipt dated ahead by a fast clock cannot
+         -- hold every later offer until the other nodes catch up.
+         AND abs(json_extract(body, '$.now_ms') - waiter.created_at_ms) < json_extract(body, '$.library_offer_interval_ms')))
+   ORDER BY waiter.created_at_ms DESC, waiter.request_id LIMIT 1), json_extract(body, '$.request.request_id')))
  ELSE body END AS body FROM input
 ), snapshot AS MATERIALIZED (
   SELECT body,
@@ -1507,14 +1523,20 @@ fn wanted_job_keys_sql() -> String {
 }
 
 /// At most [`WAITING_JOBS_PER_KEY`] queued jobs of `$1.kind` for each key that
-/// kind has to wait on, for [`BackgroundJobStore::jobs_waiting_for_reader`].
+/// kind has to wait on, for [`BackgroundJobStore::jobs_waiting_for_reader`]:
+/// oldest first from the key's cursor in `$1.after`, then round to the ones
+/// before it.
 fn waiting_jobs_sql() -> String {
     let now = "json_extract($1,'$.now_ms')";
     format!(
         "WITH {wanted}
         SELECT json_object('key',wanted_key,'job',{JOB_JSON}) AS result_json FROM (
           SELECT background_jobs.*,wanted.resource_key AS wanted_key,
-            ROW_NUMBER() OVER (PARTITION BY wanted.resource_key ORDER BY created_at_ms,id) AS nth
+            ROW_NUMBER() OVER (PARTITION BY wanted.resource_key ORDER BY
+              EXISTS(SELECT 1 FROM json_each($1,'$.after') cursor WHERE cursor.key=wanted.resource_key
+                AND (background_jobs.created_at_ms,background_jobs.id)
+                  <(json_extract(cursor.value,'$.created_at_ms'),json_extract(cursor.value,'$.id'))),
+              created_at_ms,id) AS nth
           FROM wanted CROSS JOIN background_jobs
           WHERE kind=json_extract($1,'$.kind') AND payload_version=1 AND state='queued'
             AND EXISTS (SELECT 1 FROM background_job_required_resources required
@@ -1537,8 +1559,17 @@ fn waiting_jobs_sql() -> String {
     )
 }
 
-/// Jobs one key offers to [`BackgroundJobStore::jobs_waiting_for_reader`].
-const WAITING_JOBS_PER_KEY: usize = 8;
+/// Jobs one key offers to [`BackgroundJobStore::jobs_waiting_for_reader`] in
+/// one call. The caller checks each against its node, so this bounds a pass.
+pub const WAITING_JOBS_PER_KEY: usize = 128;
+
+/// Where a key's next [`BackgroundJobStore::jobs_waiting_for_reader`] starts:
+/// at this job, or the first one after it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReaderWaitCursor {
+    pub created_at_ms: i64,
+    pub id: String,
+}
 
 /// A queued job and a key with no reader for it.
 #[derive(Debug, Clone, Deserialize)]
@@ -4307,6 +4338,12 @@ pub trait BackgroundJobStore: Send + Sync {
         &self,
         file_id: i64,
     ) -> Result<Option<super::dv_refit_jobs::RefitCurveTable>, StoreError>;
+    /// The title row of the file's current F+ table, without its scenes: a
+    /// non-authoritative read, from this node's replica where it has one.
+    async fn dv_refit_title(
+        &self,
+        file_id: i64,
+    ) -> Result<Option<super::dv_refit_jobs::RefitTitle>, StoreError>;
     /// One of the file's F+ curve tables by digest: the current one, or one
     /// superseded within the last seven days.
     async fn dv_refit_curves_by_digest(
@@ -4444,6 +4481,15 @@ pub trait BackgroundJobStore: Send + Sync {
     async fn enqueue_library_work(
         &self,
         request: NewLibraryWork,
+    ) -> Result<EnqueueOutcome, StoreError>;
+    /// Admit targeted library work that every node offers again and again
+    /// until its result is visible. An equivalent offer that is still pending,
+    /// or that was made less than `interval_ms` ago and has finished, answers
+    /// for this one ([`EnqueueOutcome::Existing`]).
+    async fn offer_library_work(
+        &self,
+        request: NewLibraryWork,
+        interval_ms: i64,
     ) -> Result<EnqueueOutcome, StoreError>;
     async fn library_work_requests(
         &self,
@@ -4643,14 +4689,16 @@ pub trait BackgroundJobStore: Send + Sync {
         now_ms: i64,
     ) -> Result<bool, StoreError>;
     /// Queued jobs of `kind` that wait for a reader and whose group has no
-    /// fresh want, a few for each key: the caller picks one this node can
+    /// fresh want, a page for each key: the caller picks one this node can
     /// execute and passes it to [`Self::want_reader_for_jobs`]. This
-    /// process's own rows, and none while nothing is contended.
+    /// process's own rows, and none while nothing is contended. `after` names
+    /// the job each key's page starts at; a page goes round past the newest.
     async fn jobs_waiting_for_reader(
         &self,
         kind: JobKind,
         node_id: &str,
         now_ms: i64,
+        after: &std::collections::BTreeMap<String, ReaderWaitCursor>,
     ) -> Result<Vec<ReaderWait>, StoreError>;
     /// [`Self::want_reader_for_jobs`] for the analysis requests this node's
     /// claim would take. Asked after a claim that found none.
@@ -6043,6 +6091,12 @@ LIMIT 1
     ) -> Result<Option<super::dv_refit_jobs::RefitCurveTable>, StoreError> {
         super::dv_refit_jobs::curves(self, file_id).await
     }
+    async fn dv_refit_title(
+        &self,
+        file_id: i64,
+    ) -> Result<Option<super::dv_refit_jobs::RefitTitle>, StoreError> {
+        super::dv_refit_jobs::title(self, file_id).await
+    }
     async fn dv_refit_curves_by_digest(
         &self,
         file_id: i64,
@@ -6236,6 +6290,13 @@ LIMIT 1
     ) -> Result<EnqueueOutcome, StoreError> {
         super::background_jobs_library::enqueue(self, request).await
     }
+    async fn offer_library_work(
+        &self,
+        request: NewLibraryWork,
+        interval_ms: i64,
+    ) -> Result<EnqueueOutcome, StoreError> {
+        super::background_jobs_library::offer(self, request, interval_ms).await
+    }
     async fn library_work_requests(
         &self,
         query: LibraryWorkQuery,
@@ -6253,7 +6314,7 @@ LIMIT 1
         request: NewLibraryWork,
         seed: super::scan_request_v2::ScanRequestV2Seed,
     ) -> Result<EnqueueOutcome, StoreError> {
-        super::background_jobs_library::enqueue_with(self, request, Some(seed)).await
+        super::background_jobs_library::enqueue_with(self, request, Some(seed), None).await
     }
     async fn scan_request_v2(
         &self,
@@ -7813,13 +7874,16 @@ LIMIT 1
         kind: JobKind,
         node_id: &str,
         now_ms: i64,
+        after: &std::collections::BTreeMap<String, ReaderWaitCursor>,
     ) -> Result<Vec<ReaderWait>, StoreError> {
         if !identifier(node_id) || now_ms < 0 {
             return Err(invalid("invalid reader wait query"));
         }
         self.queue_sql(
             waiting_jobs_sql(),
-            encode(&serde_json::json!({"kind": kind, "node_id": node_id, "now_ms": now_ms}))?,
+            encode(&serde_json::json!({
+                "kind": kind, "node_id": node_id, "now_ms": now_ms, "after": after,
+            }))?,
             false,
             false,
         )

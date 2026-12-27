@@ -170,7 +170,6 @@ enum AttemptFence: String, CaseIterable, Sendable {
     case mediaNodeRetryVerified = "media_node_retry_verified"
     case startupSurfaceFrame = "startup_surface_frame"
     case displaySwitchObservation = "display_switch_observation"
-    case displaySwitchRetry = "display_switch_retry"
     case displaySwitchFallback = "display_switch_fallback"
     case blackFrameDecoderAcknowledgement = "black_frame_decoder_acknowledgement"
     case itemDecoderAcknowledgement = "item_decoder_acknowledgement"
@@ -200,6 +199,8 @@ enum AttemptFence: String, CaseIterable, Sendable {
     case recoveryEvidenceAfterStagedPoll = "recovery_evidence_after_staged_poll"
     /// A mounted display may arrive while the initial decision is waiting.
     case autoInitialLayout = "auto_initial_layout"
+    /// Only the newest initial decision may mark the title's first open settled.
+    case firstOpenSettled = "first_open_settled"
     /// A catalog refresh belongs to this title and viewer's recipe choice.
     case autoCatalogRefresh = "auto_catalog_refresh"
     /// Missing-cost refresh retains the same title and viewer-recipe scopes.
@@ -233,12 +234,6 @@ enum AttemptFence: String, CaseIterable, Sendable {
     case progressiveCaptionAfterControl = "progressive_caption_after_control"
     /// Caption generation after awaited subtitle removal.
     case progressiveCaptionAfterSubtitleRemoval = "progressive_caption_after_subtitle_removal"
-    /// Only the current cached-caption selection may clear its owned task.
-    case progressiveAssetCleanup = "progressive_asset_cleanup"
-    /// Cached-caption selection after the control report.
-    case progressiveAssetAfterControl = "progressive_asset_after_control"
-    /// Cached-caption reading after awaited subtitle removal.
-    case progressiveAssetAfterSubtitleRemoval = "progressive_asset_after_subtitle_removal"
     /// A refreshed translated-caption index belongs to the requesting viewer action.
     case translatedCaptionDecision = "translated_caption_decision"
     /// A refresh failure may be shown only to the requesting viewer action.
@@ -248,6 +243,8 @@ enum AttemptFence: String, CaseIterable, Sendable {
     case directAudioDecision = "direct_audio_decision"
     case directAudioRefusal = "direct_audio_refusal"
     case directAudioCreate = "direct_audio_create"
+    /// The decision asked for because the display gained HDR.
+    case displayHDRDecision = "display_hdr_decision"
 
     /// The epochs this fence depends on — exactly the fields its old
     /// conjunction compared.
@@ -263,7 +260,6 @@ enum AttemptFence: String, CaseIterable, Sendable {
         case .mediaNodeRetryVerified: return [.open]
         case .startupSurfaceFrame: return [.open, .viewerAction]
         case .displaySwitchObservation: return [.open, .viewerAction]
-        case .displaySwitchRetry: return [.open, .viewerAction]
         case .displaySwitchFallback: return [.open, .viewerAction]
         case .blackFrameDecoderAcknowledgement: return [.lifecycle, .viewerAction]
         case .itemDecoderAcknowledgement: return [.open, .viewerAction]
@@ -280,6 +276,7 @@ enum AttemptFence: String, CaseIterable, Sendable {
         case .recoveryEvidencePoll: return [.open]
         case .recoveryEvidenceAfterStagedPoll: return [.open]
         case .autoInitialLayout: return [.initialDecision]
+        case .firstOpenSettled: return [.initialDecision]
         case .autoCatalogRefresh: return [.lifecycle, .viewerAction]
         case .autoMissingCostCatalogRefresh: return [.lifecycle, .viewerAction]
         case .autoQualityOffer: return [.lifecycle, .viewerAction]
@@ -293,14 +290,12 @@ enum AttemptFence: String, CaseIterable, Sendable {
         case .progressiveCaptionCleanup: return [.viewerAction]
         case .progressiveCaptionAfterControl: return [.viewerAction]
         case .progressiveCaptionAfterSubtitleRemoval: return [.viewerAction]
-        case .progressiveAssetCleanup: return [.viewerAction]
-        case .progressiveAssetAfterControl: return [.viewerAction]
-        case .progressiveAssetAfterSubtitleRemoval: return [.viewerAction]
         case .translatedCaptionDecision: return [.viewerAction]
         case .translatedCaptionFailure: return [.viewerAction]
         case .directAudioDecision: return [.open, .viewerAction]
         case .directAudioRefusal: return [.viewerAction]
         case .directAudioCreate: return [.viewerAction]
+        case .displayHDRDecision: return [.open]
         }
     }
 
