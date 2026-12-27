@@ -510,7 +510,9 @@ on, so a probe republish drops the record.
   selected track, so a client does not take it for the original.
 - **Built (parity test):** the route table in `playback/audio.rs` covers
   direct play, TrueHD Atmos, E-AC-3 JOC, DTS-HD MA 7.1, ALAC and the prepared
-  TrueHD rendition beside the five server routes.
+  TrueHD rendition beside the five server routes. Where a route encodes what
+  the client could take, the test requires the reason to name its packager.
+- **Still open:** [who meets the remaining copy cells](AUDIO-CARRIER-QUALIFICATION.md#2-cells-to-qualify).
 
 ### 3.4 Atmos for receivers without TrueHD [F-9]
 
