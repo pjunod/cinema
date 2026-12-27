@@ -3,6 +3,7 @@ package tv.plurx.app.data
 import android.app.Application
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -24,6 +25,12 @@ class RecentSearchesTest {
         store.saveOrigin(here, "cluster-a")
         store.saveSession(here, "token", "viewer", 7)
         listOf("cluster-a:7", "cluster-a:8", "cluster-b:7").forEach { store.rememberSearch(it, "night") }
+    }
+
+    /** The store outlives the test: a server left in it is the next app model's server. */
+    @After fun leaveNoServer() = runBlocking {
+        store.clearServer()
+        store.rememberSearch("cluster-b:7", null)
     }
 
     @Test fun signingOutForgetsTheViewersOwn() = runBlocking {

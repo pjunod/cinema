@@ -155,6 +155,7 @@ class EncoreNavigationTest {
         } finally {
             server.stop(0)
             tv.plurx.app.data.Session.token = null
+            tv.plurx.app.data.Session.origin = ""
         }
     }
 
