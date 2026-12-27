@@ -226,4 +226,16 @@ class EncoreTouchDetailTest {
         assertEquals(3, foldedEpisodes(episodes(2)))
         assertEquals(0, foldedEpisodes(episodes(1)))
     }
+
+    @Test @Config(qualifiers = "sw412dp-w892dp-h412dp-land-xhdpi") fun aSidewaysPhonesPlayIsClearOfTheBar() {
+        page(24)
+        // The bar is 64 dp high, 12 dp above the system's own 24.
+        val foot = control("Resume S2 · E4 · 25 min left").fetchSemanticsNode().boundsInRoot.bottom / compose.activity.resources.displayMetrics.density
+        assertTrue("Play ends at $foot of 412 dp", foot <= 412 - 100)
+    }
+
+    @Test fun aFileWithoutSoundSaysNothingOfIt() {
+        assertEquals("Subtitles off · 4K", encoreSelectionLine(encoreSelection(file.copy(audio_streams = emptyList()), tv.plurx.app.player.PreplayTracks())).replace(" HDR10", ""))
+        assertTrue(encoreSelectionLine(encoreSelection(file, tv.plurx.app.player.PreplayTracks())).startsWith("English"))
+    }
 }

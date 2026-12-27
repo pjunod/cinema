@@ -3,6 +3,7 @@ package tv.plurx.app.ui
 import android.app.Application
 import android.app.Instrumentation
 import android.app.UiAutomation
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.os.SystemClock
@@ -12,6 +13,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.semantics.Role
 import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
@@ -55,6 +57,9 @@ import java.util.concurrent.TimeUnit
  * It asserts only what the navigation contract fixes (ENCORE-DESIGN-CONTRACT.md
  * §4.2): the activity survives, Back from a tab's first page reaches the pill
  * and then Home, and a title page gives focus back to the card that opened it.
+ * By touch it also asserts what only a real screen can show ([checkPage],
+ * [checkEnd]): nothing to tap under the system bars or the cutout, nothing
+ * left under the floating bar, and nothing too small for a finger.
  * The rest is recorded. Results are in the app's external files directory,
  * under `encore-walk/`; stored preferences are put back at the end.
  */
@@ -289,48 +294,198 @@ class EncoreDeviceWalkTest {
         return result
     }
 
-    /** The phone's short walk, by touch. */
+    /**
+     * A phone's or a tablet's walk, by touch and Back: every page of Encore,
+     * each checked against the real insets when it opens and at its end.
+     */
     private fun touchWalk() {
-        section("phone-home") { step("home-arrival", "none"); swipeUp("home-scrolled") }
-        section("phone-libraries") {
-            if (!tapTab("Libraries")) return@section
-            if (!tap("library-open") { it.label.startsWith("Walk films") }) return@section
-            swipeUp("library-scrolled")
+        val area = WalkScreen.safeArea(activity)
+        note("window ${area.window}, density ${area.density}, font scale ${activity.resources.configuration.fontScale}, tablet $tablet; ${area.description}")
+        section("home") {
+            step("home-arrival", "none")
+            checkPage()
+            expect("Home leads with a feature card and its Resume button") { screen().nodes.any { "encore-feature" in it.tags && it.label == "Resume" && it.tappable } }
+            expect("a Next up card names its show, then the episode") { screen().nodes.any { EncoreWalkFixture.NEXT_UP in it.label } }
+            toEnd("home-end")
+        }
+        section("title") {
+            goTo("Home", again = true)
+            if (!tapOn("feature-details") { "encore-feature" in it.tags && it.label == "Details" && it.role == Role.Button }) return@section
+            val page = scope()
+            checkPage()
+            checkActions(expected = 3)
+            selectionSheet(page, dragged = true)
+            if (tapOn("title-more") { it.label == "More" && it.role == Role.Button && !it.inPhoneBar }) {
+                expect("Tags is one of the sheet's lines") {
+                    val lines = screen().nodes.filter { it.role == Role.Button && it.tappable && it.label.isNotEmpty() }
+                    lines.firstOrNull { it.label == "Tags…" }?.let { tags -> tags.frame.height >= 56 * density - 1 && lines.count { it.frame.left == tags.frame.left && it.frame.width == tags.frame.width } > 1 } == true
+                }
+                sheet("title-more", page)
+            }
+            endOfTitle("title-end")
+            backTo("title-back", homeScope ?: return@section)
+        }
+        section("libraries") {
+            goTo("Libraries") ?: return@section
+            checkPage()
+            toEnd("libraries-end")
+        }
+        section("library") {
+            goTo("Libraries") ?: return@section
+            if (!tapOn("library-open") { it.label.startsWith("Walk films") }) return@section
             val library = scope()
-            if (!tap("title-open") { "City of Lanterns" in it.label }) return@section
-            swipeUp("title-scrolled")
-            backTo("title-back", library)
-        }
-        section("phone-shows") {
-            if (!tapTab("Libraries")) return@section
-            if (screen().find { it.label.startsWith("Walk series") } == null) press("libraries-back", KeyEvent.KEYCODE_BACK)
-            if (!tap("shows-open") { it.label.startsWith("Walk series") }) return@section
-            tap("show-open") { "Beacon Street" in it.label }
-            swipeUp("show-scrolled")
-        }
-        section("phone-search") {
-            if (!tapTab("Search")) return@section
-            search()
-            val results = scope()
-            if (tap("search-result-open") { "Northern Passage" in it.label }) backTo("search-result-back", results)
-        }
-        section("phone-live") { tapTab("Live TV") }
-        section("phone-settings") {
-            if (!tapTab("More")) return@section
-            if (tap("settings-open") { it.label == "Settings" }) swipeUp("settings-scrolled")
-        }
-        listOf("Search", "Live TV").forEach { tab ->
-            section("phone-back-${tab.lowercase().replace(" ", "-")}") {
-                if (!tapTab(tab)) return@section
-                press("back", KeyEvent.KEYCODE_BACK)
-                expect("Back from $tab goes Home") { atHome() }
+            checkPage()
+            listOf("Sort", "Show", "View", "Files").forEach { chip ->
+                if (tapOn("library-${chip.lowercase()}") { it.label.startsWith("$chip:") && it.tappable }) sheet("library-${chip.lowercase()}", library)
+            }
+            // A library opens in rows; the letters belong to the grid.
+            if (tapOn("library-view-again") { it.label.startsWith("View:") && it.tappable }) {
+                tap("library-grid") { it.label == "Grid" && it.role == Role.Button }
+                expect("the View chip says Grid") { screen().nodes.any { it.label.startsWith("View:") && it.label.endsWith("Grid") } }
+                checkPage()
+            }
+            if (tapOn("library-title") { "City of Lanterns" in it.label && it.tappable }) {
+                checkPage()
+                endOfTitle("library-title-end")
+                backTo("library-title-back", library)
+            }
+            screen().find { it.tags.firstOrNull() == "library-scrubber" }?.let { letters ->
+                val area = WalkScreen.safeArea(activity)
+                val end = floor(screen().nodes)
+                expect("the letters clear the bar and the system's: ${letters.frame} above $end") { letters.frame.top >= area.safe.top && letters.frame.bottom <= end + 1 }
+                touch(letters.frame.center.x, letters.frame.top + letters.frame.height * 19.5f / 27, letters.frame.top + letters.frame.height * 19.5f / 27)
+                step("library-letter-s", "tap S in the letters")
+                expect("the letter S brings Salt and Thunder on screen") { screen().nodes.any { "Salt and Thunder" in it.label && it.onScreen } }
+            } ?: skip("library-letters", "no letters on this page")
+            toEnd("library-end")
+            if (tapOn("library-find") { it.label == "Find a title" && it.role == Role.Button }) {
+                checkKeyboard()
+                closeKeyboard("library-find")
+                tapOn("library-find-close") { it.label == "Close search" }
             }
         }
+        section("show") {
+            goTo("Libraries") ?: return@section
+            if (!tapOn("shows-open") { it.label.startsWith("Walk series") }) return@section
+            val library = scope()
+            if (!tapOn("show-open") { "Beacon Street" in it.label && it.tappable }) return@section
+            val page = scope()
+            checkPage()
+            checkActions(expected = 3)
+            if (tapOn("show-season-2") { it.label == "Season 2" && it.tappable }) {
+                expect("Season 2 is the chosen chip") { screen().nodes.any { it.label == "Season 2" && it.selected } }
+                checkPage()
+            }
+            tapOn("show-season-1") { it.label == "Season 1" && it.tappable }
+            if (!tablet) tapOn("show-unfold") { it.label.startsWith("Episodes 1 to 2 watched") }
+            endOfTitle("show-end")
+            if (tapOn("episode-open", if (tablet) .8f else .5f) { it.label.startsWith("5. Signal Lost") && it.tappable }) {
+                val episode = scope()
+                checkPage()
+                expect("the episode opened its own page") { scope() != page }
+                selectionSheet(episode)
+                endOfTitle("episode-end")
+                backTo("episode-back", page)
+            }
+            backTo("show-back", library)
+        }
+        section("search") {
+            goTo("Search") ?: return@section
+            checkPage()
+            if (!tapOn("search-field") { it.editable }) return@section
+            checkKeyboard()
+            type(EncoreWalkFixture.SEARCH)
+            waitFor(6_000) { screen().nodes.any { "Northern Passage" in it.label && !it.editable } }
+            step("search-typed", "typed ${EncoreWalkFixture.SEARCH}")
+            checkKeyboard()
+            val results = scope()
+            expect("a result can be seen above the keyboard") {
+                val top = WalkScreen.safeArea(activity).keyboardTop
+                top == null || screen().nodes.any { NORTH in it.label && it.tappable && !it.editable && it.visible.height > 48 * density && it.visible.top + 48 * density < top }
+            }
+            if (tapOn("search-result-open") { NORTH in it.label && it.tappable && !it.editable }) {
+                expect("the keyboard does not follow to the title page") { !keyboard() }
+                checkPage()
+                backTo("search-result-back", results)
+                expect("the results are still there after Back") { screen().nodes.count { NORTH in it.label && it.tappable && !it.editable } > 1 }
+                closeKeyboard("search")
+                toEnd("search-end")
+            }
+            if (tapOn("search-clear") { it.label == "Clear" && it.tappable }) {
+                closeKeyboard("search-clear")
+                expect("the search is offered again under Recent searches") { screen().nodes.any { it.label == EncoreWalkFixture.SEARCH && it.tappable } }
+                checkPage()
+                if (tapOn("search-recent") { it.label == EncoreWalkFixture.SEARCH && it.tappable && !it.editable })
+                    expect("a recent search finds its results again") { screen().nodes.any { NORTH in it.label && it.tappable && !it.editable } }
+            }
+        }
+        section("live") {
+            goTo("Live TV") ?: return@section
+            checkPage()
+            LiveTvView.entries.forEach { view ->
+                if (view != LiveTvView.OnNow && !tapOn("live-${view.name.lowercase()}") { it.label == view.label && it.role == Role.Tab && !it.inPhoneBar && !it.inRail }) return@forEach
+                expect("${view.label} is the chosen view") { screen().nodes.any { it.label == view.label && it.selected && !it.inPhoneBar && !it.inRail } }
+                checkPage()
+                expect("${view.label} is inside Live TV") { screen().nodes.any { it.label == "Live TV" && it.selected && (it.inPhoneBar || it.inRail) } }
+                if (!tablet) expect("${view.label} has Live TV's heading") { screen().nodes.any { it.label == "Live TV" && !it.inPhoneBar && it.visible.height > 24 * density } }
+                expect("no words about focus under a finger") { screen().nodes.none { "FOCUSED" in it.label } }
+                if (view == LiveTvView.Channels) expect("one channel is counted as one") { screen().nodes.any { it.label.startsWith("1 scheduled channel ·") } }
+                if (view == LiveTvView.Guide && tapOn("live-programme") { "The Tide Report" in it.label && it.tappable }) sheet("live-programme", scope(), ticked = false)
+                if (tablet && view == LiveTvView.OnNow) {
+                    toEnd("live-onnow-picture-end", .3f, to = .6f)
+                    toEnd("live-onnow-end", .85f, from = .6f)
+                } else toEnd("live-${view.name.lowercase()}-end", if (tablet) .7f else .5f)
+            }
+            if (tapOn("live-onnow-again") { it.label == LiveTvView.OnNow.label && it.role == Role.Tab }) {
+                val live = scope()
+                if (tapOn("live-more") { it.label == "More" && !it.inPhoneBar && it.role == Role.Button }) sheet("live-more", live, ticked = false)
+            }
+        }
+        section("more") {
+            // A tablet's rail has every destination.
+            if (!tablet && tapOn("more-open") { it.inPhoneBar && it.label == "More" }) {
+                checkDialog()
+                press("more-back", KeyEvent.KEYCODE_BACK)
+                expect("Back closes More and keeps the page") { screen().nodes.any { it.inPhoneBar } }
+            }
+            listOf("Recordings", "Channels", "Downloads").forEach { name ->
+                goTo(name) ?: return@forEach
+                checkPage()
+                if (name == "Downloads") expect("Downloads has a page's title") { screen().nodes.any { it.label == name && it.heading } }
+            }
+        }
+        section("settings") {
+            goTo("Settings") ?: return@section
+            checkPage()
+            if (tablet) toEnd("settings-end", .2f, to = .32f) else toEnd("settings-end")
+            val settings = scope()
+            SettingsCategory.entries.forEach { category ->
+                if (!tapOn("settings-${category.name.lowercase()}", .2f) { (it.label == category.label || it.label.startsWith("${category.label} · ")) && it.tappable && !it.inRail }) return@forEach
+                checkPage()
+                if (category == SettingsCategory.Playback) changeQuality(settings)
+                if (tablet) toEnd("settings-${category.name.lowercase()}-end", .75f, from = .32f) else toEnd("settings-${category.name.lowercase()}-end")
+                if (!tablet) {
+                    press("settings-${category.name.lowercase()}-back", KeyEvent.KEYCODE_BACK)
+                    expect("Back from ${category.label} returns to the categories") { screen().nodes.any { it.label == "Settings" && it.heading } }
+                }
+            }
+        }
+        if (!tablet) section("sideways") { sideways() }
+        listOf("Libraries", "Live TV", "Search", "Settings", "Recordings", "Channels", "Downloads").forEach { tab ->
+            section("back-${tab.lowercase().replace(" ", "-")}") {
+                goTo("Home")
+                goTo(tab) ?: return@section
+                press("back", KeyEvent.KEYCODE_BACK)
+                expect("Back from $tab's first page goes Home") { atHome() }
+            }
+        }
+        section("back-home") { expect("on Home nothing is left for Back to close, so it leaves the app") { atHome() && !onMain { activity.onBackPressedDispatcher.hasEnabledCallbacks() } } }
         if (mayPlay) section("phone-player") {
             if (!tapTab("Search")) return@section
             search(EncoreWalkFixture.PLAYER_TITLE, EncoreWalkFixture.PLAYER_TITLE)
             if (!tap("player-title") { EncoreWalkFixture.PLAYER_TITLE in it.label && !it.editable }) return@section
             val page = scope()
+            expect("a file without sound does not offer None") { screen().nodes.none { it.label.startsWith("None") || "Audio None" in it.label } }
             if (!tap("player-open", playing = true) { it.label.trim().startsWith("Play") && it.role == Role.Button }) return@section
             waitFor(15_000) { playing() }
             note("the silent clip is playing: ${playing()}")
@@ -487,6 +642,20 @@ class EncoreDeviceWalkTest {
 
     private fun tapTab(tab: String): Boolean = tap("tab-${tab.lowercase().replace(" ", "-")}") { it.inPhoneBar && it.label == tab }
 
+    /** Opens a destination from the bar, More or the rail, at its first page, and returns that page. */
+    private fun goTo(name: String, again: Boolean = false): String? {
+        val id = "tab-${name.lowercase().replace(" ", "-")}"
+        fun direct() = screen().nodes.firstOrNull { (it.inPhoneBar || it.inRail) && it.label == name }
+        // From inside a destination its own tab returns to its first page or does nothing, so go by way of Home.
+        if (!again && !atHome()) for (attempt in 1..5) { if (atHome()) break; send(KeyEvent.KEYCODE_BACK); settle() }
+        if (name == "Home") return if (atHome() || direct() != null && tap(id) { (it.inPhoneBar || it.inRail) && it.label == name }) scope() else null
+        val opened = if (direct() != null) tapOn(id, .03f) { (it.inPhoneBar || it.inRail) && it.label == name }
+            else tap("$id-more") { it.inPhoneBar && it.label == "More" } && tap(id) { it.label == name && it.role == Role.Tab }
+        if (!opened) return null
+        expect("$name opened from the navigation") { !atHome() }
+        return scope()
+    }
+
     private fun tap(name: String, playing: Boolean = false, accept: (WalkNode) -> Boolean): Boolean {
         waitFor(3_000) { screen().find(accept)?.onScreen == true }
         val target = screen().find(accept)?.takeIf { it.onScreen } ?: return false.also { skip(name, "not on this page") }
@@ -500,21 +669,262 @@ class EncoreDeviceWalkTest {
         return true
     }
 
-    private fun swipeUp(name: String) {
-        val display = context.resources.displayMetrics
-        touch(display.widthPixels / 2f, display.heightPixels * .7f, display.heightPixels * .35f)
-        step(name, "swipe up")
+    /** [tap], after bringing the element out from behind the bar or from further down or along the page. [column] is where a finger drags. */
+    private fun tapOn(name: String, column: Float = middle, accept: (WalkNode) -> Boolean): Boolean {
+        waitFor(3_000) { screen().find(accept) != null }
+        val area = WalkScreen.safeArea(activity)
+        for (attempt in 1..16) {
+            val nodes = screen().nodes
+            val target = nodes.firstOrNull { it.onScreen && accept(it) } ?: nodes.firstOrNull(accept)
+            val floor = if (target?.inPhoneBar == true || target?.inRail == true) area.window.bottom else floor(nodes)
+            val y = area.window.height
+            when {
+                target != null && target.visible.width > minOf(target.frame.width, 48 * density) * .6f && target.visible.height > target.frame.height * .4f && target.visible.center.y < floor -> return tap(name, accept = accept)
+                // Off the side of a row that scrolls sideways.
+                target != null && target.frame.top < floor && target.frame.bottom > area.safe.top && target.frame.left >= area.window.right - 24 * density ->
+                    drag(area.window.width * .8f, target.frame.center.y, area.window.width * .3f, target.frame.center.y)
+                target != null && target.frame.top < area.safe.top -> drag(area.window.width * column, y * .4f, area.window.width * column, y * .65f)
+                else -> drag(area.window.width * column, y * .7f, area.window.width * column, y * .4f)
+            }
+            settle()
+            if (screen().nodes == nodes && attempt > 1) break
+        }
+        return false.also { skip(name, "not on this page, or it cannot be scrolled into reach") }
     }
 
-    private fun touch(x: Float, fromY: Float, toY: Float) {
+    /** Types with the keys of a keyboard into the field that has focus, as a viewer would. */
+    private fun type(text: String) = instrumentation.sendStringSync(text)
+
+    private fun touch(x: Float, fromY: Float, toY: Float) = drag(x, fromY, x, toY, hold = false)
+
+    /** A finger from one place to another. With [hold] it rests before it lifts, so the page stays where it was put. */
+    private fun drag(fromX: Float, fromY: Float, toX: Float, toY: Float, hold: Boolean = true) {
         requireActivity()
         val down = SystemClock.uptimeMillis()
-        val moves = if (fromY == toY) 0 else 12
-        fun send(action: Int, y: Float) = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, x, y, 0)
+        val moves = if (fromY == toY && fromX == toX) 0 else 12
+        fun send(action: Int, x: Float, y: Float) = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, x, y, 0)
             .also { instrumentation.sendPointerSync(it); it.recycle() }
-        send(MotionEvent.ACTION_DOWN, fromY)
-        for (move in 1..moves) { SystemClock.sleep(16); send(MotionEvent.ACTION_MOVE, fromY + (toY - fromY) * move / moves) }
-        send(MotionEvent.ACTION_UP, toY)
+        send(MotionEvent.ACTION_DOWN, fromX, fromY)
+        for (move in 1..moves) { SystemClock.sleep(16); send(MotionEvent.ACTION_MOVE, fromX + (toX - fromX) * move / moves, fromY + (toY - fromY) * move / moves) }
+        if (hold && moves > 0) repeat(8) { SystemClock.sleep(25); send(MotionEvent.ACTION_MOVE, toX, toY) }
+        send(MotionEvent.ACTION_UP, toX, toY)
+    }
+
+    /* What only a real screen shows. */
+
+    private val tablet by lazy { activity.resources.configuration.smallestScreenWidthDp >= 600 }
+    /** Where a finger scrolls the page itself: on a tablet, its first column. */
+    private val middle get() = if (tablet) .3f else .5f
+    private val density get() = activity.resources.displayMetrics.density
+    private var homeScope: String? = null
+
+    /** The lowest a page's own content can be seen whole: the floating bar's top, or the system bar's. */
+    private fun floor(nodes: List<WalkNode>): Float {
+        val area = WalkScreen.safeArea(activity)
+        return minOf(nodes.filter { it.inPhoneBar }.minOfOrNull { it.frame.top } ?: area.safe.bottom, area.keyboardTop ?: Float.MAX_VALUE)
+    }
+
+    private fun fail(what: String) {
+        note("FAILED $what")
+        if (broken.none { it == "$part: $what" }) broken += "$part: $what"
+    }
+
+    /** Elements that answer a tap, without a sheet's scrim, which is the whole window. */
+    private fun List<WalkNode>.targets(area: SafeArea) = filter { it.tappable && it.onScreen && !(it.frame.width >= area.window.width * .98f && it.frame.height >= area.window.height * .8f) }
+
+    /**
+     * The page as it opened: nothing to tap under the status bar, the cutout
+     * or the system's own bar beside it, the navigation clear of the gesture
+     * bar, and room for a finger on every control.
+     */
+    private fun checkPage() {
+        if (atHome()) homeScope = scope()
+        val area = WalkScreen.safeArea(activity)
+        val targets = screen().nodes.targets(area)
+        targets.filter { it.visible.top < area.safe.top - 1 && it.frame.top >= area.window.top }.forEach { fail("under the status bar or cutout: $it, safe from ${area.safe.top}") }
+        targets.filter { it.frame.left < area.safe.left - 1 && it.frame.left >= area.window.left || it.visible.right > area.safe.right + 1 && it.frame.right <= area.window.right }.forEach { fail("under the cutout or bar at the side: $it, safe ${area.safe}") }
+        targets.filter { (it.inPhoneBar || it.inRail) && it.visible.bottom > area.safe.bottom + 1 }.forEach { fail("under the gesture bar: $it, safe to ${area.safe.bottom}") }
+        checkSizes(targets)
+        checkTexts()
+    }
+
+    /**
+     * Compose gives a smaller control the space around it up to 48 dp, so
+     * what counts is that space, and that no neighbour stands in it.
+     */
+    private fun checkSizes(targets: List<WalkNode>) {
+        val least = 48 * density
+        // Of a neighbour, what can be seen: a list's rows also run on behind the controls above it.
+        fun reach(node: WalkNode, at: Rect = node.visible): Rect {
+            val x = maxOf(0f, least - node.frame.width) / 2
+            val y = maxOf(0f, least - node.frame.height) / 2
+            return Rect(at.left - x, at.top - y, at.right + x, at.bottom + y)
+        }
+        targets.filter { it.frame.width < least - 1 || it.frame.height < least - 1 }.forEach { small ->
+            val own = reach(small, small.frame)
+            val crowd = targets.filter { it !== small && it.frame != small.frame && !it.frame.contains(small.frame.center) }.filter { other ->
+                val shared = own.intersect(reach(other))
+                shared.width > 2 * density && shared.height > 2 * density
+            }
+            val size = "${(small.frame.width / density).toInt()}x${(small.frame.height / density).toInt()} dp"
+            // A sheet's handle is the only one without words.
+            if (crowd.isNotEmpty()) fail("less than 48 dp to touch: ${if (small.label.isEmpty()) "a sheet's handle, which has no name either," else small.toString()} is $size and shares its room with \"${crowd.first().label}\"")
+            else if (noted.add("$part $size ${small.label.take(24)}")) note("drawn at $size with 48 dp free to touch: $small")
+        }
+    }
+    private val noted = mutableSetOf<String>()
+
+    /** A long title may end in dots. The words on a control may not, at any text size. */
+    private fun checkTexts() {
+        val cut = WalkScreen.cutTexts().distinct()
+        note("cut texts: ${cut.joinToString(" | ").ifEmpty { "none" }}")
+        cut.filter { it in CONTROLS }.forEach { fail("a control's words are cut: $it") }
+    }
+
+    /** Both columns of a title page where it has two, or its one. */
+    private fun endOfTitle(name: String) {
+        if (!screen().nodes.any { "encore-detail-beside" in it.tags }) return toEnd(name)
+        toEnd(name, .3f, to = .5f)
+        toEnd("$name-beside", .8f, from = .5f)
+    }
+
+    /**
+     * Scrolls to the end of the page, where nothing may be left behind the
+     * bar. A page of two columns is asked one at a time: [column] is where the
+     * finger goes and [from], [to] what part of the width it answers for.
+     */
+    private fun toEnd(name: String, column: Float = middle, from: Float = 0f, to: Float = 1f) {
+        val area = WalkScreen.safeArea(activity)
+        for (swipe in 1..14) {
+            val before = screen().nodes
+            touch(area.window.width * column, area.window.height * .7f, area.window.height * .3f)
+            settle()
+            if (screen().nodes == before) break
+        }
+        step(name, "swipe up to the end")
+        checkEnd(from, to)
+    }
+
+    private fun checkEnd(from: Float, to: Float) {
+        val area = WalkScreen.safeArea(activity)
+        val part = area.window.width * from..area.window.width * to
+        val nodes = screen().nodes.filter { it.inPhoneBar || it.frame.center.x in part }
+        val end = floor(nodes)
+        nodes.filter { !it.inPhoneBar && !it.inRail && it.onScreen && (it.tappable || it.label.isNotEmpty()) && it.visible.bottom > end + 1 && it.frame.height < area.window.height * .8f }
+            .forEach { fail("still behind the bar at the end of the page: $it, bar from $end") }
+        // What scrolled up may pass under the page's own Back.
+        checkSizes(nodes.targets(area).filter { it.frame.top > area.safe.top + 80 * density })
+    }
+
+    /** A dialog or a sheet: whole, between the system's bars. */
+    private fun checkDialog() {
+        val area = WalkScreen.safeArea(activity)
+        val targets = screen().nodes.targets(area)
+        targets.filter { it.visible.top < area.safe.top - 1 || it.visible.bottom > area.safe.bottom + 1 && it.visible.bottom >= it.frame.bottom - 1 }.forEach { fail("a choice under a system bar: $it, safe ${area.safe}") }
+        checkSizes(targets)
+        checkTexts()
+    }
+
+    /** The open sheet: its current choice is ticked, it clears the bars, and one Back closes it onto [page]. */
+    private fun sheet(name: String, page: String, ticked: Boolean = name != "title-more") {
+        expect("$name opened a sheet") { !activity.hasWindowFocusNow() }
+        checkDialog()
+        if (ticked) expect("$name shows its current choice ticked") { screen().nodes.any { it.selected && it.role != Role.Tab } }
+        press("$name-back", KeyEvent.KEYCODE_BACK)
+        expect("one Back closes $name and keeps the page") { activity.hasWindowFocusNow() && scope() == page }
+    }
+    private fun MainActivity.hasWindowFocusNow() = onMain { hasWindowFocus() }
+
+    private fun selectionSheet(page: String, dragged: Boolean = false) {
+        if (!tapOn("tracks-open") { it.label.startsWith("Audio ") && it.role == Role.Button }) return
+        listOf("Subtitles", "Version").forEach { tab ->
+            expect("the list before $tab has its choice ticked") { screen().nodes.any { it.selected && it.role != Role.Tab } }
+            checkDialog()
+            tap("tracks-${tab.lowercase()}") { it.label == tab && it.role == Role.Tab }
+        }
+        sheet("tracks", page)
+        // The bar at its top is only drawn, so the sheet itself has to follow a finger.
+        if (dragged && tapOn("tracks-again") { it.label.startsWith("Audio ") && it.role == Role.Button }) {
+            val tab = screen().find { it.label == "Audio" && it.role == Role.Tab } ?: return skip("tracks-drag", "no sheet to drag")
+            touch(WalkScreen.safeArea(activity).window.width / 2, tab.frame.top - 14 * density, WalkScreen.safeArea(activity).window.height * .97f)
+            step("tracks-drag", "drag down from the bar")
+            expect("a drag closes the sheet and keeps the page") { activity.hasWindowFocusNow() && scope() == page }
+        }
+    }
+
+    /** One wide primary button over [expected] equal ones. */
+    private fun checkActions(expected: Int) {
+        val nodes = screen().nodes.filter { it.role == Role.Button && it.onScreen }
+        val primary = nodes.firstOrNull { it.label.startsWith("Resume") || it.label.startsWith("Play ") && it.frame.width > 200 * density } ?: return fail("no primary button on the title page")
+        val row = nodes.filter { it.frame.top > primary.frame.bottom }.groupBy { it.frame.top }.minByOrNull { it.key }?.value.orEmpty()
+        note("primary \"${primary.label}\" ${primary.frame}; then ${row.joinToString { "\"${it.label}\" ${it.frame.width}" }}")
+        if (row.size != expected) fail("${row.size} secondary buttons, not $expected")
+        if (row.isNotEmpty() && row.maxOf { it.frame.width } - row.minOf { it.frame.width } > 2) fail("the secondary buttons are not equally wide")
+        // The nodes' own row, not their words: a button that shrank its words says so in the picture.
+        if (row.isNotEmpty() && (row.first().frame.left - primary.frame.left > 2 || primary.frame.right - row.last().frame.right > 2)) fail("the secondary buttons do not end where the primary one does")
+    }
+
+    /** With the keyboard open, the field it types into is whole and above it. */
+    private fun checkKeyboard() {
+        if (!waitFor(4_000) { keyboard() }) return fail("no keyboard opened for the field")
+        SystemClock.sleep(600)
+        val area = WalkScreen.safeArea(activity)
+        val top = area.keyboardTop ?: return fail("no keyboard opened for the field")
+        val field = screen().nodes.firstOrNull { it.editable } ?: return fail("no text field on the page")
+        note("the keyboard starts at $top; the field is $field")
+        if (field.visible.bottom > top || field.visible.height < field.frame.height - 1 || field.frame.top < area.safe.top) fail("the keyboard at $top hides the field: $field")
+    }
+
+    /** Settings · Playback · Quality, to another value and back. */
+    private fun changeQuality(page: String) {
+        val row = { node: WalkNode -> node.label.startsWith("Quality") && node.tappable }
+        val before = screen().find(row)?.label ?: return skip("settings-quality", "no Quality row")
+        fun pick(name: String, wanted: String) {
+            if (!tapOn(name, if (tablet) .75f else .5f, row)) return
+            checkDialog()
+            expect("the Quality sheet has its current choice ticked") { screen().nodes.any { it.selected && it.role != Role.Tab } }
+            tap("$name-pick") { it.label == wanted && it.role == Role.Button }
+            waitFor(4_000) { activity.hasWindowFocusNow() }
+            expect("the Quality row says $wanted") { screen().find(row)?.label?.endsWith(wanted) == true }
+        }
+        pick("settings-quality", "720p")
+        pick("settings-quality-restore", "Auto")
+        expect("the Quality row is as it was, on the same page") { screen().find(row)?.label == before && scope() == page }
+    }
+
+    /** A phone on its side keeps its bar, and the cutout is at the side. */
+    private fun sideways() {
+        goTo("Home")
+        onMain { activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE }
+        try {
+            if (!waitFor(6_000) { WalkScreen.safeArea(activity).window.let { it.width > it.height } }) return skip("sideways", "the window did not turn")
+            step("sideways-home", "turned")
+            note(WalkScreen.safeArea(activity).description)
+            checkPage()
+            toEnd("sideways-home-end")
+            listOf("Libraries", "Live TV", "Search", "Settings").forEach { tab ->
+                goTo(tab) ?: return@forEach
+                checkPage()
+                val columns = when (tab) { "Live TV" -> .6f; "Settings" -> .4f; else -> null }
+                val end = "sideways-${tab.lowercase().replace(" ", "-")}-end"
+                if (columns == null) toEnd(end) else { toEnd("$end-first", .2f, to = columns); toEnd(end, .8f, from = columns) }
+                if (tab == "Search" && tapOn("sideways-search-field") { it.editable }) { checkKeyboard(); step("sideways-search-keyboard", "none"); closeKeyboard("sideways-search") }
+            }
+            goTo("Libraries")
+            if (tapOn("sideways-library") { it.label.startsWith("Walk films") }) {
+                checkPage()
+                if (tapOn("sideways-title") { "City of Lanterns" in it.label && it.tappable }) {
+                    checkPage()
+                    val foot = floor(screen().nodes)
+                    expect("a sideways title page opens with Play clear of the bar at $foot") { screen().nodes.any { it.role == Role.Button && (it.label.startsWith("Play") || it.label.startsWith("Resume")) && it.frame.width > 200 * density && it.frame.bottom <= foot } }
+                    endOfTitle("sideways-title-end")
+                }
+            }
+        } finally {
+            onMain { activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT }
+            waitFor(6_000) { WalkScreen.safeArea(activity).window.let { it.height > it.width } }
+            settle()
+        }
     }
 
     /* What is on screen. */
@@ -593,8 +1003,12 @@ class EncoreDeviceWalkTest {
         val ARROWS = setOf(KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT)
 
         /** Controls that play, record, download, delete or sign out. */
-        val UNTOUCHED = Regex("^\\W*(play|resume|start over|watch\\b|watch from|full screen|record\\b|download\\b|delete|remove|sign out|change server|mark |make channel|get it back)|play episode",
+        val UNTOUCHED = Regex("^\\W*(play\\b|resume|start over|watch\\b|watch from|full screen|record\\b|download\\b|delete|remove|sign out|change server|mark |make channel|get it back)|play episode",
             RegexOption.IGNORE_CASE)
+        /** The start of every movie and show the search finds. */
+        const val NORTH = "North"
+        /** Words that stand side by side with others, where large text runs out of room first. */
+        val CONTROLS = LiveTvView.entries.map { it.label } + listOf("Audio", "Subtitles", "Version", "Pause", "Play live", "Mute", "Unmute", "Full screen", "More", "Resume", "Details", "Make a channel")
         val PICKERS = listOf("Appearance", "Theme", "Poster size", "Dark", "Marquee")
     }
 }

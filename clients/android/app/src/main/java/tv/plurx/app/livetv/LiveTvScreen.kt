@@ -1657,10 +1657,11 @@ private fun LiveTvMobileSchedule(
     val rowHeight = if (LocalEncoreTouch.current) 52.dp else 44.dp
     var pickerOpen by remember { mutableStateOf(false) }
     Column(modifier) {
-        // The channel picker and the Grid toggle share one 44 dp row, so the
-        // schedule itself gets the screen.
+        // The channel picker and the Grid toggle share one row, so the schedule
+        // itself gets the screen. Both draw small; the row holds the 48 dp a
+        // finger gets, which would otherwise reach into the first programme.
         Row(
-            Modifier.fillMaxWidth().height(44.dp).padding(horizontal = 12.dp),
+            Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box {
@@ -2791,10 +2792,11 @@ private fun LiveTvFocusedProgramme(
     val type = LiveTvTypography.current()
     if (eyebrow && channel != null) {
         Text(
-            "FOCUSED · ${channel.guide_number} ${channel.guide_name}" +
+            // Only a remote has a focus to name; a finger chose this one.
+            (if (currentFormFactor() == FormFactor.Television) "FOCUSED · " else "") + "${channel.guide_number} ${channel.guide_name}" +
                 (selectedProgramme?.let { " · ${liveTvTime(it.start)}–${liveTvTime(it.end)}" } ?: ""),
             style = type.eyebrow,
-            color = MaterialTheme.colorScheme.primary,
+            color = if (LocalEncoreTouch.current) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.primary,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )

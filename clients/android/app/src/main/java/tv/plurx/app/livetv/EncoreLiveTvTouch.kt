@@ -48,6 +48,7 @@ import androidx.compose.ui.unit.sp
 import tv.plurx.app.remote.RemoteChoice
 import tv.plurx.app.remote.RemoteOutcome
 import tv.plurx.app.ui.EncoreChip
+import tv.plurx.app.ui.EncoreFitRow
 import tv.plurx.app.ui.EncoreSegments
 import tv.plurx.app.ui.LiveTvView
 import tv.plurx.app.ui.LocalLiveTvSwitcher
@@ -122,13 +123,13 @@ internal fun EncoreLiveControls(
     onMore: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    Row(modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(if (stacked) 8.dp else 12.dp)) {
+    EncoreFitRow(modifier.fillMaxWidth(), gap = if (stacked) 8.dp else 12.dp) {
         @Composable
         fun control(icon: ImageVector, label: String, enabled: Boolean = playing, act: () -> Unit) {
             val shape = encoreCorner()
-            val frame = Modifier.weight(1f).height(if (stacked) 56.dp else 48.dp).clip(shape).background(SurfaceHi).border(1.dp, Outline, shape)
-                .clickable(enabled = enabled, role = Role.Button, onClick = act).alpha(if (enabled) 1f else 0.45f)
-            val text = @Composable { Text(label, color = OnBg, fontSize = if (stacked) 12.sp else 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+            val frame = Modifier.height(if (stacked) 56.dp else 48.dp).clip(shape).background(SurfaceHi).border(1.dp, Outline, shape)
+                .clickable(enabled = enabled, role = Role.Button, onClick = act).alpha(if (enabled) 1f else 0.45f).padding(horizontal = if (stacked) 4.dp else 10.dp)
+            val text = @Composable { Text(label, color = OnBg, fontSize = if (stacked) 12.sp else 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1) }
             if (stacked) Column(frame, horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterVertically)) {
                 Icon(icon, contentDescription = null, tint = OnBg, modifier = Modifier.size(20.dp)); text()
             } else Row(frame, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally)) {

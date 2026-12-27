@@ -84,6 +84,13 @@ enum class DvrChip(val label: String) {
     Reminders("Reminders"),
 }
 
+/** One of [DvrCellActions]. Encore draws buttons off the television, amber for the main one alone. */
+@Composable
+private fun DvrCellAction(label: String, onClick: () -> Unit, modifier: Modifier = Modifier, enabled: Boolean = true, primary: Boolean = false) {
+    if (LocalEncoreTouch.current) tv.plurx.app.ui.EncoreButton(label, { if (enabled) onClick() }, modifier, primary = primary, busy = !enabled, compact = true)
+    else TvTextButton(onClick = onClick, modifier = modifier, enabled = enabled, compact = true) { Text(label, style = LiveTvTypography.current().primary) }
+}
+
 /**
  * Record · Record series · Remind me, beside Watch.
  *
@@ -122,41 +129,17 @@ fun DvrCellActions(
             // same press. A viewer who reads "Watch at 8:00" and a viewer who
             // reads "Remind me" both want the same thing, and one reminder per
             // airing is what the server stores whichever they press.
-            TvTextButton(
-                modifier = watchModifier,
-                onClick = if (airing) onWatch else onRemind,
-                enabled = channel.watchable || !airing,
-                compact = true,
-            ) {
-                Text(
-                    if (airing) "Watch" else "Watch at ${liveTvTime(programme.start)}",
-                    style = type.primary,
-                )
-            }
+            DvrCellAction(if (airing) "Watch" else "Watch at ${liveTvTime(programme.start)}", if (airing) onWatch else onRemind, watchModifier, enabled = channel.watchable || !airing, primary = true)
             when {
-                row != null && row.recording -> TvTextButton(
-                    onClick = { onStop(row.id) },
-                    compact = true,
-                ) { Text("Stop recording", style = type.primary) }
-                row != null && row.pending -> TvTextButton(
-                    onClick = { onStop(row.id) },
-                    compact = true,
-                ) { Text("Don't record", style = type.primary) }
-                else -> TvTextButton(onClick = onRecord, compact = true) {
-                    Text("Record", style = type.primary)
-                }
+                row != null && row.recording -> DvrCellAction("Stop recording", { onStop(row.id) })
+                row != null && row.pending -> DvrCellAction("Don't record", { onStop(row.id) })
+                else -> DvrCellAction("Record", onRecord)
             }
-            TvTextButton(onClick = onRecordSeries, compact = true) {
-                Text("Record series", style = type.primary)
-            }
+            DvrCellAction("Record series", onRecordSeries)
             if (reminder == null) {
-                TvTextButton(onClick = onRemind, compact = true) {
-                    Text("Remind me", style = type.primary)
-                }
+                DvrCellAction("Remind me", onRemind)
             } else {
-                TvTextButton(onClick = { onForgetReminder(reminder.id) }, compact = true) {
-                    Text("Forget reminder", style = type.primary)
-                }
+                DvrCellAction("Forget reminder", { onForgetReminder(reminder.id) })
             }
         }
         Text(

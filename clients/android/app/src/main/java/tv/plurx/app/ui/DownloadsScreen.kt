@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -76,6 +77,7 @@ fun DownloadsScreen(
     }
     val side = pageSide()
     val tabRoot = LocalTabRoot.current
+    val encore = LocalEncoreTouch.current
     var profileToDelete by remember { mutableStateOf<Pair<String, Long>?>(null) }
 
     LaunchedEffect(vm.serverInstanceId, vm.currentUserId) {
@@ -110,12 +112,12 @@ fun DownloadsScreen(
 
     Column(Modifier.fillMaxSize().navigationBarsPadding()) {
         SafeTopRow(
-            Modifier.fillMaxWidth().padding(start = if (tabRoot) side else side - 12.dp, end = side, top = 8.dp),
+            Modifier.fillMaxWidth().padding(start = if (tabRoot) side else side - 12.dp, end = side, top = if (encore) 0.dp else 8.dp).then(if (encore) Modifier.heightIn(min = 52.dp) else Modifier),
         ) {
             if (!tabRoot) TvIconButton(onClick = onBack) {
                 Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
             }
-            Text("Downloads", style = MaterialTheme.typography.titleLarge)
+            if (encore) EncorePageTitle("Downloads") else Text("Downloads", style = MaterialTheme.typography.titleLarge)
             Spacer(Modifier.weight(1f))
             Text(
                 formatBytes(
@@ -134,7 +136,7 @@ fun DownloadsScreen(
             ) {
                 Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(42.dp), tint = Muted)
                 Text("No downloads yet", style = MaterialTheme.typography.titleMedium)
-                Text("Tap Download on a video or book to use it without a connection.", color = Muted)
+                Text("Tap Download on a video or book to use it without a connection.", color = Muted, textAlign = if (encore) androidx.compose.ui.text.style.TextAlign.Center else null)
             }
             return@Column
         }

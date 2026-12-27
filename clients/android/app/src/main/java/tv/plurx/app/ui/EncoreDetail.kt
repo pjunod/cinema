@@ -473,7 +473,7 @@ internal fun DetailMorePanel(
         }
         onFile?.let { row("file", "File details", "Video, Dolby Vision, preparation and diagnostics", act = it) }
     }, note = "Nothing more for this title.") { first ->
-        if (item.kind == "movie" || item.kind == "show") Column(first.padding(start = 14.dp, end = 14.dp, top = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) { ItemTagsSection(vm, item.id) }
+        if (item.kind == "movie" || item.kind == "show") Column(if (LocalEncoreTouch.current) first else first.padding(start = 14.dp, end = 14.dp, top = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) { ItemTagsSection(vm, item.id) }
     }), onClose)
 }
 

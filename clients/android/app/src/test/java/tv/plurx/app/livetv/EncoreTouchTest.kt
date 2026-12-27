@@ -16,6 +16,21 @@ import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.height
 import androidx.compose.ui.unit.width
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.width
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.isDialog
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.Dp
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -29,8 +44,11 @@ import tv.plurx.app.remote.RemoteChoice
 import tv.plurx.app.remote.RemoteOutcome
 import tv.plurx.app.ui.EncorePanel
 import tv.plurx.app.ui.EncorePanelTab
+import tv.plurx.app.ui.EncoreSegments
 import tv.plurx.app.ui.EncoreTvRig
 import tv.plurx.app.ui.LiveTvView
+
+private val VIEWS = listOf("On now", "Guide", "Recordings", "Channels")
 
 /** Encore's Live TV and its sheets under a finger (ENCORE-DESIGN-CONTRACT.md §5.2, §5.3). */
 @RunWith(RobolectricTestRunner::class)
@@ -165,5 +183,60 @@ class EncoreTouchTest {
         rig.tap("Quality French")
         assertEquals(1, closed)
         assertEquals(listOf("French"), chosen)
+    }
+
+    /** The sheet closes by Back, by a touch beside it and by a drag; the bar at its top is only drawn. */
+    @Test fun everyControlOfASheetHasANameAndRoomForAFinger() {
+        sheet("Audio", "Subtitles", chosen = mutableListOf()) {}
+        val controls = compose.onAllNodes(hasClickAction() and hasAnyAncestor(isDialog())).fetchSemanticsNodes()
+        assertTrue(controls.size >= 4)
+        val density = compose.activity.resources.displayMetrics.density
+        controls.forEach { control ->
+            val name = control.config.getOrNull(SemanticsProperties.Text)?.joinToString() ?: control.config.getOrNull(SemanticsProperties.ContentDescription)?.joinToString()
+            assertFalse("${control.config}", name.isNullOrEmpty())
+            assertTrue("$name: ${control.boundsInRoot}", control.boundsInRoot.height >= 48 * density - 1)
+        }
+    }
+
+    private fun largeText(scale: Float, width: Dp, shown: Int = 0, content: @Composable () -> Unit = { EncoreSegments(VIEWS, shown, {}) }) {
+        rig.host(touch = true) {
+            CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, scale)) { Box(Modifier.width(width)) { content() } }
+        }
+    }
+
+    private fun assertWhole(vararg names: String) = names.forEach { name ->
+        val laid = mutableListOf<TextLayoutResult>()
+        compose.onNode(hasText(name) and !hasClickAction(), useUnmergedTree = true).performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(laid) }
+        laid.single().let { assertTrue("$name wants ${it.multiParagraph.maxIntrinsicWidth} of ${it.size}", it.lineCount == 1 && it.multiParagraph.maxIntrinsicWidth <= it.size.width) }
+    }
+
+    @Test fun largeTextTakesItsRoomFromShorterViews() {
+        largeText(1.3f, 380.dp)
+        assertWhole(*VIEWS.toTypedArray())
+        assertTrue(bounds("Recordings").width > bounds("Guide").width)
+        VIEWS.forEach { assertTrue("$it is out of sight: ${bounds(it)}", bounds(it).left >= 0.dp && bounds(it).right <= 380.dp) }
+    }
+
+    @Test fun atTheUsualSizeTheViewsAreEqual() {
+        largeText(1f, 380.dp)
+        assertEquals(bounds("Recordings").width.value, bounds("Guide").width.value, 1f)
+    }
+
+    @Test fun whatNoLongerFitsScrollsToTheViewOnScreen() {
+        largeText(2f, 380.dp, shown = 3)
+        assertWhole(*VIEWS.toTypedArray())
+        assertTrue("${bounds("Channels")}", bounds("Channels").right <= 380.dp && bounds("Channels").width >= 48.dp)
+    }
+
+    @Test fun theLiveControlsKeepTheirWordsWithLargeText() {
+        largeText(1.3f, 440.dp) { EncoreLiveControls(false, false, false, stacked = false, {}, {}, {}, {}) }
+        assertWhole("Pause", "Mute", "Full screen", "More")
+    }
+
+    @Config(qualifiers = "w1280dp-h800dp-land-xhdpi") @Test fun aTabletsGuidePreviewHasButtonsForAFinger() {
+        open()
+        rig.tap("Guide")
+        listOf("Watch", "Record", "Record series", "Remind me").forEach { assertTrue("$it: ${bounds(it)}", bounds(it).height >= 48.dp) }
+        assertFalse(rig.shows("FOCUSED"))
     }
 }
