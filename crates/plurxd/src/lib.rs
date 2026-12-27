@@ -1170,6 +1170,23 @@ fn print_cluster_status(status: &crate::http::cluster_operations::ClusterOperati
         "safe_to_restart_one: {}",
         status.verdict.safe_to_restart_one
     );
+    if let Some(check) = &status.replica_check {
+        use plurx_core::cluster::replica_check::ReplicaCheckState;
+        let started = i64::try_from(status.observed_at_unix_ms)
+            .unwrap_or(i64::MAX)
+            .saturating_sub(check.requested_at_ms);
+        println!(
+            "replica_check: {}, {} nodes compared, {} differ, started {}h ago",
+            match check.state {
+                ReplicaCheckState::Running => "running",
+                ReplicaCheckState::Complete => "complete",
+                ReplicaCheckState::Incomplete => "incomplete",
+            },
+            check.compared_nodes.len(),
+            check.mismatches.len(),
+            started.max(0) / 3_600_000,
+        );
+    }
     if let Some(candidate) = status.verdict.candidate_node_id.as_deref() {
         println!("candidate_node_id: {candidate}");
     }
@@ -1185,7 +1202,15 @@ fn print_cluster_status(status: &crate::http::cluster_operations::ClusterOperati
         );
     }
     for warning in &status.verdict.warnings {
-        println!("WARNING {}: {}", warning.code, warning.message);
+        println!(
+            "WARNING {}{}: {}",
+            warning.code,
+            warning
+                .node_id
+                .as_deref()
+                .map_or_else(String::new, |node| format!(" [{node}]")),
+            warning.message
+        );
     }
 }
 

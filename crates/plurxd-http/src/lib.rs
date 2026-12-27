@@ -816,6 +816,7 @@ fn spawn_background_loops(
         background_shutdown.clone(),
     ));
     state.cluster.start_heartbeat_with_relay();
+    state.cluster.spawn_replica_checks();
     tokio::spawn(std::sync::Arc::clone(&state.media_pool).poll_loop());
     tokio::spawn(
         std::sync::Arc::clone(&state.media_pool)

@@ -143,6 +143,10 @@ pub struct NodeConfig {
     /// row only. Each must also be in `applied_mark_tables`.
     #[cfg(feature = "sqlite")]
     pub applied_mark_deletes_only: Vec<Cow<'static, str>>,
+    /// Plurx patch 42: a table whose committed inserts pin a read-only view of
+    /// the database at that log entry, for [`crate::Client::local_db_applied_cuts`].
+    #[cfg(feature = "sqlite")]
+    pub applied_cut_table: Option<Cow<'static, str>>,
     /// Specific TLS certificates for the Raft traffic. Overwrites `tls_auto_certificates`.
     pub tls_raft: Option<ServerTlsConfig>,
     /// Specific TLS certificates for the API traffic. Overwrites `tls_auto_certificates`.
@@ -211,6 +215,8 @@ impl Default for NodeConfig {
             applied_mark_tables: Vec::new(),
             #[cfg(feature = "sqlite")]
             applied_mark_deletes_only: Vec::new(),
+            #[cfg(feature = "sqlite")]
+            applied_cut_table: None,
             tls_raft: None,
             tls_api: None,
             secret_raft: String::default(),
@@ -387,6 +393,8 @@ impl NodeConfig {
             applied_mark_tables: Vec::new(),
             #[cfg(feature = "sqlite")]
             applied_mark_deletes_only: Vec::new(),
+            #[cfg(feature = "sqlite")]
+            applied_cut_table: None,
             tls_raft: ServerTlsConfig::from_env("RAFT"),
             tls_api: ServerTlsConfig::from_env("API"),
             secret_raft: env::var("HQL_SECRET_RAFT").expect("HQL_SECRET_RAFT not found"),

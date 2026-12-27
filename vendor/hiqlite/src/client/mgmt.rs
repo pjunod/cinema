@@ -478,6 +478,17 @@ impl Client {
         Ok(state.raft_db.applied_mark.handle())
     }
 
+    /// Plurx patch 42: receive this node's read cuts, one per committed insert
+    /// into `NodeConfig::applied_cut_table`. A new receiver replaces the last
+    /// one. Remote clients return an error; there is no HTTP fallback.
+    #[cfg(feature = "sqlite")]
+    pub fn local_db_applied_cuts(&self) -> Result<crate::AppliedCutReceiver, Error> {
+        let state = self.inner.state.as_ref().ok_or_else(|| {
+            Error::Connect("local read cuts require a local node client".to_owned())
+        })?;
+        Ok(state.raft_db.applied_mark.cuts.subscribe())
+    }
+
     /// Plurx patch 30: stop this node's database Raft from starting an
     /// election on its own timer, for the rest of this process. A stopping
     /// node calls it first so that it never campaigns again; it still votes,

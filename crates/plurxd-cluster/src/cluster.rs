@@ -107,6 +107,8 @@ mod operations {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use plurx_core::cluster::replica_check::StoredCheck;
+
     use super::Purpose;
     use crate::serving_fence::{OwnedWorkInventory, PlannedOutageFenceToken, RestartDrainStatus};
     use plurx_core::cluster::clock::ClusterClockGuard;
@@ -158,6 +160,14 @@ mod operations {
             by_backend!(&self.cluster.backend,
                 raft(raft) => raft.membership.issue_learner_token(ttl).await,
                 unavailable)
+        }
+        /// The replica content checks this node last read; no read happens
+        /// here. A standalone node has no other replica to compare with.
+        #[must_use]
+        pub fn replica_checks(&self) -> Arc<Vec<StoredCheck>> {
+            by_backend!(&self.cluster.backend,
+                raft(raft) => raft.membership.replica_checks(),
+                local(_) => Arc::default())
         }
         /// Issued, unused join tokens for the Settings access-token list.
         pub async fn list_issued_join_tokens(
@@ -1228,6 +1238,15 @@ impl Cluster {
         if let Backend::Raft(raft) = &self.backend {
             raft.membership.register_media_relay_acquisition();
             tokio::spawn(raft.membership.clone().heartbeat_loop());
+        }
+    }
+
+    /// Compare this node's database with the other nodes' once a day. A
+    /// standalone node has no other replica.
+    pub fn spawn_replica_checks(&self) {
+        #[cfg(feature = "cluster")]
+        if let Backend::Raft(raft) = &self.backend {
+            tokio::spawn(raft.membership.clone().replica_check_loop());
         }
     }
 

@@ -3396,6 +3396,7 @@ fn placement_view_names_each_node_and_why_it_cannot_own() {
         nodes,
         verdict,
         maintenance: Vec::new(),
+        replica_check: None,
     };
     let mut peers = BTreeMap::new();
     peers.insert("node-2".to_owned(), None);
@@ -3445,6 +3446,7 @@ fn local_placement_view_reports_an_unavailable_egress() {
         nodes,
         verdict,
         maintenance: Vec::new(),
+        replica_check: None,
     };
     let mut local = placement_test_snapshot("node-1");
     local.egress_pressure = crate::media_pool::PressureBand::Unavailable;
@@ -3460,6 +3462,63 @@ fn local_placement_view_reports_an_unavailable_egress() {
         .expect("placement fixture");
     assert!(!view.eligible_owner);
     assert_eq!(view.reason.as_deref(), Some("egress_unavailable"));
+}
+
+#[test]
+fn a_replica_check_names_the_node_and_table_and_never_blocks_a_restart() {
+    use plurx_core::cluster::replica_check::{StoredResult, TableDigest};
+
+    let membership = test_membership("node-1", 3);
+    let nodes = test_observations(&membership);
+    let verdict = rollout_verdict(&membership, &nodes);
+    let mut aggregate = ClusterOperationsAggregate {
+        schema_version: 1,
+        observed_at_unix_ms: 1_000,
+        membership,
+        nodes,
+        verdict,
+        maintenance: Vec::new(),
+        replica_check: None,
+    };
+    let answer = |content: &str| StoredResult {
+        applied_index: 7,
+        tables: BTreeMap::from([("settings".to_owned(), TableDigest(4, content.to_owned()))]),
+    };
+    let mut check = StoredCheck {
+        id: 1,
+        requested_at_ms: 900,
+        results: BTreeMap::from([
+            ("node-1".to_owned(), answer("a")),
+            ("node-2".to_owned(), answer("a")),
+            ("node-3".to_owned(), answer("a")),
+        ]),
+    };
+
+    let mut equal = aggregate.clone();
+    annotate_replica_check(&mut equal, std::slice::from_ref(&check));
+    assert_eq!(equal.verdict.warnings, aggregate.verdict.warnings);
+    assert_eq!(
+        equal.replica_check.expect("a report").state,
+        ReplicaCheckState::Complete
+    );
+
+    check.results.insert("node-3".to_owned(), answer("b"));
+    let blockers = aggregate.verdict.blockers.clone();
+    annotate_replica_check(&mut aggregate, &[check.clone()]);
+    let warning = aggregate.verdict.warnings.last().expect("a warning");
+    assert_eq!(warning.code, "replica_rows_differ");
+    assert_eq!(warning.node_id.as_deref(), Some("node-3"));
+    assert!(warning
+        .message
+        .contains("settings (4 rows, different content)"));
+    assert_eq!(aggregate.verdict.blockers, blockers);
+
+    check.results.remove("node-3");
+    aggregate.observed_at_unix_ms = 10 * 60 * 60 * 1000;
+    annotate_replica_check(&mut aggregate, &[check]);
+    let warning = aggregate.verdict.warnings.last().expect("a warning");
+    assert_eq!(warning.code, "replica_check_incomplete");
+    assert_eq!(warning.node_id.as_deref(), Some("node-3"));
 }
 
 #[tokio::test]

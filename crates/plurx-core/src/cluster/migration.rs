@@ -4683,6 +4683,11 @@ pub fn production_hiqlite_defaults_with_read_pool(read_pool_size: usize) -> Node
             .iter()
             .map(|table| Cow::Borrowed(*table))
             .collect(),
+        // Vendor patch 42: the replica content check reads every node's
+        // database at the entry that inserts here.
+        applied_cut_table: Some(Cow::Borrowed(
+            super::membership::replica_checks::REPLICA_CHECK_TABLE,
+        )),
         // Snapshot frequency, disaster-recovery retention, and WAL sync retain
         // Hiqlite's established values. The heartbeat/election window above
         // admits measured durable recovery responses; the snapshot transfer

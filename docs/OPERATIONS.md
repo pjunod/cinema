@@ -3038,7 +3038,9 @@ not repair such a replica; rebuild it from a voter.
 4. Confirm recent snapshot build/install outcomes are successful when present.
    "None observed" is not by itself corruption; pair it with Raft/WAL state and
    the snapshot counters in `/metrics`.
-5. Confirm active owned media sessions and the proxy's direct-play connection
+5. Check [**Database comparison**](cluster/REPLICA-CONTENT-CHECK.md#reports)
+   is recent and equal; zero lag is no proof.
+6. Confirm active owned media sessions and the proxy's direct-play connection
    count are understood before maintenance.
 
 Raw checks remain useful when the admin page cannot load:
