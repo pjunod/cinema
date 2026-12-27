@@ -30,7 +30,9 @@ import kotlin.concurrent.thread
  *
  * Nothing can play unless [playable]: a playback decision is refused and a
  * channel start answers that the tuners are busy, whatever the walk selects.
- * The one clip it can play is Meridian's silent `meridian-owner-green.mp4`.
+ * The one clip it can play is Meridian's silent `meridian-owner-green.mp4`. A
+ * channel, once started, broadcasts that clip's first two seconds over and over
+ * (`encore-walk-live.ts`, the same picture copied into a broadcast's container).
  */
 internal class EncoreWalkFixture(private val playable: Boolean) : AutoCloseable {
     private val socket = ServerSocket(0, 64, InetAddress.getByName("127.0.0.1"))
@@ -45,6 +47,10 @@ internal class EncoreWalkFixture(private val playable: Boolean) : AutoCloseable 
     private val pictures = ConcurrentHashMap<String, ByteArray>()
     private val clip by lazy {
         InstrumentationRegistry.getInstrumentation().context.assets.open("meridian-owner-green.mp4").use { it.readBytes() }
+    }
+
+    private val broadcast by lazy {
+        InstrumentationRegistry.getInstrumentation().context.assets.open("encore-walk-live.ts").use { it.readBytes() }
     }
 
     private val movies: List<Item> = MOVIES.mapIndexed { index, title ->
@@ -91,7 +97,8 @@ internal class EncoreWalkFixture(private val playable: Boolean) : AutoCloseable 
         val id = season.id * 100 + index + 1
         val tracked = season.id == seasonId(201, 1)
         Item(
-            id = id, library_id = SHOW_LIBRARY, kind = "episode", parent_id = season.id, title = title, show_title = season.show_title,
+            id = id, library_id = SHOW_LIBRARY, kind = "episode", parent_id = season.id,
+            title = when (id) { LONG_EPISODE -> LONG_TITLE; SHORT_EPISODE -> SHORT_TITLE; else -> title }, show_title = season.show_title,
             season_number = season.season_number, episode_number = index + 1, air_date = "2024-03-%02d".format(index + 1),
             overview = "The station loses its signal in the storm, and somebody on the pier keeps answering anyway.",
             poster = "/api/v1/images/$id/backdrop", backdrop = season.backdrop, runtime_ms = 47L * 60_000,
@@ -109,7 +116,8 @@ internal class EncoreWalkFixture(private val playable: Boolean) : AutoCloseable 
     private val everything: Map<Long, Item> =
         (movies + shows + seasonsById.values + seasonsById.values.flatMap(::episodes)).associateBy { it.id }
     private val partEpisode = episodes(seasonsById.getValue(seasonId(201, 1)))[2]
-    private val nextEpisode = episodes(seasonsById.getValue(seasonId(203, 1)))[0]
+    /** The first episodes of three shows. The second has a name no card has room for, the third one that fits on its line. */
+    private val nextEpisodes = listOf(203L, 204L, 206L).map { episodes(seasonsById.getValue(seasonId(it, 1)))[0] }
 
     private fun file(item: Item): MediaFileDto {
         // What the clip really is. A richer description would have the player ask for a conversion this server cannot make.
@@ -218,6 +226,7 @@ internal class EncoreWalkFixture(private val playable: Boolean) : AutoCloseable 
             return if (!playable) refused("409 Conflict", "playback_unavailable", "This walk does not play anything.")
             else ok(json.encodeToString(Decision(id()!!, "direct_play", "$origin/media.mp4")))
         }
+        if (playable && parts[0] == "live-tv" && "sessions" in parts) return live(method, parts) ?: missing(method, path)
         if (method != "GET") return when {
             path.endsWith("/sessions") && parts[0] in setOf("live-tv", "library-channels") ->
                 refused("409 Conflict", "tuner_unavailable", "This walk does not play anything.")
@@ -234,7 +243,7 @@ internal class EncoreWalkFixture(private val playable: Boolean) : AutoCloseable 
             path == "/libraries/$MOVIE_LIBRARY/items" -> ok(page(movies, uri))
             path == "/libraries/$SHOW_LIBRARY/items" -> ok(page(shows, uri))
             path == "/hubs" -> ok(json.encodeToString(Hubs(
-                continue_watching = listOf(movies[3], partEpisode, movies[6]), next_up = listOf(nextEpisode),
+                continue_watching = listOf(movies[3], partEpisode, movies[6]), next_up = nextEpisodes,
                 recently_added = (movies + shows).sortedByDescending { it.added_at },
             )))
             path.startsWith("/lists/") -> ok(json.encodeToString(ItemList(if (path.endsWith("watchlist")) listOf(movies[5], shows[2]) else listOf(movies[9]))))
@@ -260,6 +269,31 @@ internal class EncoreWalkFixture(private val playable: Boolean) : AutoCloseable 
             path == "/library-channels/guide" -> ok(json.encodeToString(libraryChannel().let { listOfNotNull(it.now, it.next) }))
             path == "/library-channels/$LIBRARY_CHANNEL" -> ok(json.encodeToString(libraryChannel()))
             else -> missing(method, path)
+        }
+    }
+
+    /** One started channel: a playlist that moves on with the clock, always over the same two seconds. */
+    private fun live(method: String, parts: List<String>): Answer? {
+        if (parts.getOrNull(1) == "channels") {
+            val channel = channels.firstOrNull { it.id == parts.getOrNull(2) } ?: return null
+            val session = "walk-live-${channel.id}"
+            return ok(json.encodeToString(LiveTvStarted(session, channel, live = true, playlist_url = "/api/v1/live-tv/sessions/$session/master.m3u8")))
+        }
+        val playlist = "application/vnd.apple.mpegurl"
+        return when (parts.getOrNull(3)) {
+            null -> if (method == "DELETE") ok("{}") else null
+            "keepalive" -> ok("{}")
+            "status" -> ok(json.encodeToString(LiveTvStatus("active")))
+            "master.m3u8" -> Answer("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=200000,CODECS=\"avc1.64000d\",RESOLUTION=320x180\nindex.m3u8\n".toByteArray(), type = playlist)
+            "index.m3u8" -> {
+                // 26 pictures, twelve a second.
+                val first = (System.currentTimeMillis() - nowMs) * 12 / 26_000
+                Answer(buildString {
+                    append("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:3\n#EXT-X-MEDIA-SEQUENCE:$first\n#EXT-X-DISCONTINUITY-SEQUENCE:$first\n")
+                    for (part in first until first + 6) append("#EXT-X-DISCONTINUITY\n#EXTINF:2.16667,\n$part.ts\n")
+                }.toByteArray(), type = playlist)
+            }
+            else -> if (parts[3].endsWith(".ts")) Answer(broadcast, type = "video/mp2t") else null
         }
     }
 
@@ -356,8 +390,16 @@ internal class EncoreWalkFixture(private val playable: Boolean) : AutoCloseable 
         const val TOKEN = "encore-walk-fixture-token"
         const val PLAYER_TITLE = "Quiet Signal"
         const val SEARCH = "north"
-        /** What the one Next up card says. */
+        /** What the first Next up card says. */
         const val NEXT_UP = "Deep Field · S1 · E1 · Low Water"
+        /** The first episode of East Pier, the second Next up card. */
+        const val LONG_TITLE = "The Long Way Round the Harbour Wall in the Last Week of Winter"
+        private const val LONG_EPISODE = 2_040_101L
+        /** The first episode of Gravity Hill, the third: without a card this short a row that grows would grow alike. */
+        private const val SHORT_TITLE = "Fog"
+        private const val SHORT_EPISODE = 2_060_101L
+        /** The shows on the three Next up cards. */
+        val NEXT_SHOWS = listOf("Deep Field", "East Pier", "Gravity Hill")
         private const val MOVIE_LIBRARY = 7L
         private const val SHOW_LIBRARY = 8L
         private const val FILE_BASE = 500_000_000L
@@ -372,7 +414,7 @@ internal class EncoreWalkFixture(private val playable: Boolean) : AutoCloseable 
             "Northern Line", "Quarry Road", "Tidewater", "Winterhold",
         )
         val EPISODES = listOf("Low Water", "The Second Bell", "Storm Glass", "Ferryman", "Signal Lost", "Undertow", "Open Channel", "Landfall")
-        private val CHANNELS = listOf("WALK One", "WALK News", "Harbour Arts", "Retro Reel", "Coast Sport", "WALK Kids")
+        val CHANNELS = listOf("WALK One", "WALK News", "Harbour Arts", "Retro Reel", "Coast Sport", "WALK Kids")
         private val PROGRAMMES = listOf("Morning Ledger", "The Tide Report", "Garden Hour", "Lighthouse Kitchen", "Evening Ledger", "Small Boats", "Quiz Pier")
     }
 }
