@@ -2754,7 +2754,7 @@ struct DetailView: View {
         return badges
     }
 
-    private static func tvRuntimeLabel(_ durationMs: Int) -> String {
+    static func tvRuntimeLabel(_ durationMs: Int) -> String {
         let totalMinutes = max(1, durationMs / 60_000)
         let hours = totalMinutes / 60
         let minutes = totalMinutes % 60

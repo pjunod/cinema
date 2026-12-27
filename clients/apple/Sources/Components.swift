@@ -1151,7 +1151,7 @@ func cardShelfMetadata(_ item: Item) -> String {
     return parts.joined(separator: "  ")
 }
 
-private func shortDate(_ raw: String) -> String {
+func shortDate(_ raw: String) -> String {
     let datePart = String(raw.prefix(10))
     let parser = DateFormatter()
     parser.locale = Locale(identifier: "en_US_POSIX")
