@@ -1655,10 +1655,11 @@ private fun LiveTvMobileSchedule(
     val rowHeight = if (LocalEncoreTouch.current) 52.dp else 44.dp
     var pickerOpen by remember { mutableStateOf(false) }
     Column(modifier) {
-        // The channel picker and the Grid toggle share one 44 dp row, so the
-        // schedule itself gets the screen.
+        // The channel picker and the Grid toggle share one row, so the schedule
+        // itself gets the screen. Both draw small; the row holds the 48 dp a
+        // finger gets, which would otherwise reach into the first programme.
         Row(
-            Modifier.fillMaxWidth().height(44.dp).padding(horizontal = 12.dp),
+            Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box {
