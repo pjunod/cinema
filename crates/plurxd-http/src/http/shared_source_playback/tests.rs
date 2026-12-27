@@ -6123,23 +6123,31 @@ async fn actual_source_http_start() {
             .len(),
         1
     );
-    // Hold the actual returned HTTP Body, not an invented publication
-    // flag. The actor cannot settle physical/body/SQL obligations while
-    // the complete Start transport still owns this response guard.
-    let held = Box::pin(fixture_start(
-        axum::extract::State((*fixture.state).clone()),
-        rotated.clone(),
-        axum::extract::Path((
-            fixture.reference.item_id.as_str().to_owned(),
-            fixture.reference.file_id.as_str().to_owned(),
-        )),
-        axum::body::Body::from(fixture.request.clone()),
-    ))
-    .await
-    .expect("actual guarded HTTP response");
+    // Hold the actual actor guard, as the Start handler's returned Body does.
+    // A `fixture_start` response is already copied client-side and holds none.
+    let (_, held) = owned
+        .actor
+        .open_start_response(Instant::now() + Duration::from_secs(5))
+        .await
+        .expect("actual guarded Start response");
     let retiring = owned.actor.clone();
     let retirement = tokio::spawn(async move { retiring.retire_for_test().await });
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // The ended route is the last thing retirement writes before it waits for
+    // the held Body.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while fixture
+        .state
+        .store
+        .media_session_route_by_incarnation(&decoded.incarnation_id().to_string())
+        .await
+        .expect("retiring route read")
+        .expect("retained route")
+        .state
+        != "ended"
+    {
+        assert!(Instant::now() < deadline, "retirement ends its own route");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert!(
         !retirement.is_finished(),
         "actual returned Start Body keeps retirement barrier"
@@ -6159,6 +6167,15 @@ async fn actual_source_http_start() {
         .await
         .expect("revoked retry");
     assert!(!revoked.status().is_success());
+    assert!(
+        !retirement.is_finished(),
+        "a revocation does not lift the held Body's barrier"
+    );
+    assert_eq!(
+        fixture.held_source_bindings().await,
+        1,
+        "the reservation is not released under the held Body"
+    );
     drop(held);
     tokio::time::timeout(Duration::from_secs(15), retirement)
         .await
@@ -6166,6 +6183,7 @@ async fn actual_source_http_start() {
         .expect("detached retirement task")
         .expect("actual physical/body/SQL settlement");
     assert_eq!(owned.actor.settlement_status(), Some(Ok(())));
+    assert_eq!(fixture.held_source_bindings().await, 0);
     assert_eq!(fixture.state.transcode.test_software_threads_in_use(), 0);
     let _ = stop.send(());
     server

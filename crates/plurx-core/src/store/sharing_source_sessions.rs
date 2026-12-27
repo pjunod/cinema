@@ -1597,13 +1597,44 @@ async fn settle_terminal_worker<T: Backend>(
     {
         return Ok(SourceReleaseOutcome::Refused);
     }
-    let PlaybackPrincipal::Sharing {
-        grant_id,
-        viewer_key,
-    } = &binding.principal
-    else {
-        return Err(invalid());
+    let Some(mut observed) = terminal_release_witness(backend, assignment, terminal).await? else {
+        return Ok(SourceReleaseOutcome::Refused);
     };
+    for _ in 0..4 {
+        let outcome = propose_terminal_release(backend, assignment, terminal, &observed).await?;
+        if outcome != SourceReleaseOutcome::Refused {
+            return Ok(outcome);
+        }
+        // Revoking the grant expires this ended session's job lease, and can
+        // commit between the witness read and the release. Propose again only
+        // when a compared row moved; an unchanged witness is a real refusal,
+        // and a row that is no longer this owner's yields no witness.
+        let Some(current) = terminal_release_witness(backend, assignment, terminal).await? else {
+            return Ok(SourceReleaseOutcome::Refused);
+        };
+        if current == observed {
+            return Ok(SourceReleaseOutcome::Refused);
+        }
+        observed = current;
+    }
+    Err(invalid())
+}
+
+/// The mutable rows a terminal release compares in its own write.
+#[derive(PartialEq, Eq)]
+struct TerminalReleaseWitness {
+    /// The exact job lease as an SQL predicate; `0` when there is none.
+    lease_guard: String,
+    previous_update: i64,
+}
+
+/// `None` when a row is not this owner's to release.
+async fn terminal_release_witness<T: Backend>(
+    backend: &T,
+    assignment: &SourceDispatchAssignment,
+    terminal: &crate::domain::MediaSessionRoute,
+) -> Result<Option<TerminalReleaseWitness>, StoreError> {
+    let binding = &assignment.binding;
     let resource = format!("session:{}", binding.incarnation_id);
     let leases = backend.sharing_read("SELECT json_array(owner_node_id,fence,revision,expires_at_ms) AS payload FROM job_leases WHERE resource=$1",vec![resource.into()]).await?;
     let lease_guard = match leases.as_slice() {
@@ -1617,7 +1648,7 @@ async fn settle_terminal_worker<T: Backend>(
                 || expires < 0
                 || expires > terminal.lease_expires_at_ms
             {
-                return Ok(SourceReleaseOutcome::Refused);
+                return Ok(None);
             }
             format!("owner_node_id={} AND fence={fence} AND revision={revision} AND expires_at_ms={expires}",quote(&node))
         }
@@ -1629,8 +1660,33 @@ async fn settle_terminal_worker<T: Backend>(
         .and_then(|value| value.parse::<i64>().ok())
         .filter(|value| *value >= 0 && *value < i64::MAX)
     else {
-        return Ok(SourceReleaseOutcome::Refused);
+        return Ok(None);
     };
+    Ok(Some(TerminalReleaseWitness {
+        lease_guard,
+        previous_update,
+    }))
+}
+
+async fn propose_terminal_release<T: Backend>(
+    backend: &T,
+    assignment: &SourceDispatchAssignment,
+    terminal: &crate::domain::MediaSessionRoute,
+    witness: &TerminalReleaseWitness,
+) -> Result<SourceReleaseOutcome, StoreError> {
+    let binding = &assignment.binding;
+    let PlaybackPrincipal::Sharing {
+        grant_id,
+        viewer_key,
+    } = &binding.principal
+    else {
+        return Err(invalid());
+    };
+    let TerminalReleaseWitness {
+        lease_guard,
+        previous_update,
+    } = witness;
+    let previous_update = *previous_update;
     let now = now_ms()?.max(previous_update + 1);
     let receipt = format!(
         "{:x}",
