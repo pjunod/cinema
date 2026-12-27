@@ -185,11 +185,12 @@ internal fun qualityFacts(file: MediaFileDto): List<MediaFact> = buildList {
     resolutionFact(file)?.let(::add)
     dynamicRangeFact(file)?.takeIf { it.label != "SDR" }?.let(::add)
     val stream = preferredAudioStream(file.audio_streams) ?: return@buildList
-    audioMark(stream.codec, stream.title)?.let { (mark, spoken) ->
-        add(MediaFact(MediaFactKind.Audio, if (mark == "ATMOS") "Atmos" else if (mark == "TRUEHD") "TrueHD" else mark, spoken))
-    }
+    audioMark(stream.codec, stream.title)?.let { (mark, spoken) -> add(MediaFact(MediaFactKind.Audio, audioPill(mark), spoken)) }
     channelLabel(stream.channels)?.let { add(MediaFact(MediaFactKind.Audio, it, "$it channels")) }
 }
+
+/** An [audioMark] as a pill names it. */
+internal fun audioPill(mark: String): String = when (mark) { "ATMOS" -> "Atmos"; "TRUEHD" -> "TrueHD"; else -> mark }
 
 /**
  * One compact pill per active enhancement, right after the dynamic-range
@@ -495,7 +496,7 @@ private fun preferredAudioStream(streams: List<AudioStream>): AudioStream? =
         ?: streams.firstOrNull()
 
 /** An audio format's short mark and how it is said aloud. */
-private fun audioMark(codec: String?, title: String?): Pair<String, String>? {
+internal fun audioMark(codec: String?, title: String?): Pair<String, String>? {
     val normalized = codec?.lowercase().orEmpty()
     return when {
         title?.contains("atmos", ignoreCase = true) == true -> "ATMOS" to "Dolby Atmos"

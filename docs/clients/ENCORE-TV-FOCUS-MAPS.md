@@ -69,6 +69,30 @@ are built.
 - **Return:** the poster that was opened, scrolled into view. If it has gone,
   the one now in its place.
 
+### Title page (`EncoreDetail.kt`, `DetailScreen.kt`)
+
+- **Arrival:** `Resume` or `Play`, in the page's first frame. A show or season
+  shows `Play` while the server is asked which episode is next; the label
+  changes and focus does not. A title with nothing to play arrives on More. A
+  page that cannot load arrives on `Try again`.
+- **Actions:** Resume or Play · Start over · Watchlist · More, with Skip
+  episode before More while a binge plan is active. Left / Right walk them and
+  stop at both ends. Up goes to the tab pill (System). Entering the line from
+  above or below returns to the action last used.
+- **Audio, subtitles and version line:** Down from the actions. Select opens
+  the side panel with the three lists.
+- **Season's episodes, or a show's seasons:** Down from the line. The row is
+  entered on this episode, or on the one Play means, and afterwards on the
+  card it was left on. Up returns to the line. Other editions are the next row
+  down. The header stays unless a row below needs the room.
+- **Select:** a card opens its own title page. The episode whose page this is
+  returns focus to Resume or Play.
+- **More:** Mark watched · Favorite · Go to the season or show · File details,
+  as a side panel; tags follow on a film or show. Marking watched returns
+  focus to More. File details is a second panel, and Back from it returns to
+  More.
+- **Return:** the card that opened another page.
+
 ### Side panel (`EncorePanel.kt`)
 
 Every Encore picker on a television: Sort, Show, Files, View, Group by, a

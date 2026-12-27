@@ -131,6 +131,9 @@ private data class DetailLoad(
     val error: String? = null,
 )
 
+/** Which episode a show or season plays; [target] null when it has none to play. */
+private class SeriesAnswer(val target: EpisodePlaybackTarget?)
+
 @Composable
 fun DetailScreen(
     vm: AppViewModel,
@@ -158,22 +161,23 @@ fun DetailScreen(
     // page can be drawn, so the page draws first and the button resolves
     // behind it.
     val detail = load?.detail
-    val seriesPlayback by produceState<EpisodePlaybackTarget?>(null, detail) {
+    val series by produceState<SeriesAnswer?>(null, detail) {
         val loaded = detail ?: return@produceState
-        value = try {
+        value = SeriesAnswer(try {
             vm.seriesPlayback(loaded)
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
             null
-        }
+        })
     }
 
     when {
         load == null -> Box(Modifier.fillMaxSize()) {
             LoadingBox()
-            DetailBackButton(onBack)
+            if (!LocalEncoreTv.current) DetailBackButton(onBack)
         }
+        load?.error != null && LocalEncoreTv.current -> EncoreMessage(load?.error.orEmpty(), "Try again") { refresh++ }
         load?.error != null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             DetailBackButton(onBack)
             Text(load?.error.orEmpty(), color = MaterialTheme.colorScheme.error)
@@ -182,7 +186,8 @@ fun DetailScreen(
             vm = vm,
             layout = vm.preferences.collectAsStateWithLifecycle().value.layout,
             detail = load!!.detail!!,
-            seriesPlayback = seriesPlayback,
+            seriesPlayback = series?.target,
+            seriesPending = series == null,
             onPlay = onPlay,
             onOpenItem = onOpenItem,
             onViewPhoto = onViewPhoto,
@@ -209,6 +214,8 @@ internal fun DetailContent(
     onMakeChannel: (Item) -> Unit,
     onWatchedChanged: () -> Unit,
     onBack: () -> Unit,
+    /** Whether which episode Play means is still being asked. */
+    seriesPending: Boolean = false,
 ) {
     val meridian = layout == tv.plurx.app.data.ViewerLayout.Meridian
     val marquee = layout.marqueeFamily
@@ -219,10 +226,21 @@ internal fun DetailContent(
     var startingEpisodeId by remember(item.id) { mutableStateOf<Long?>(null) }
     // Scores and list flags arrive beside the item, never holding the page.
     var annotations by remember(item.id) { mutableStateOf<ItemAnnotations?>(null) }
-    LaunchedEffect(item.id) {
-        if (item.kind == "movie" || item.kind == "show") {
-            annotations = catchingUnlessCancelled { vm.annotations(item.id) }.getOrNull()
-        }
+    val encoreTv = LocalEncoreTv.current
+    // The lists hold movies and shows. Encore's television page offers the
+    // watchlist on an episode too, for the show it belongs to.
+    val listedId = if (item.kind == "movie" || item.kind == "show") item.id
+    else if (encoreTv) detail.ancestors.firstOrNull { it.kind == "show" }?.id else null
+    LaunchedEffect(item.id, listedId) {
+        if (listedId != null) annotations = catchingUnlessCancelled { vm.annotations(listedId) }.getOrNull()
+    }
+    // The rest of an episode's season, for the row under it. Kept with the
+    // page, so coming back from one of them finds its card at once.
+    var siblings by rememberEntryPresentation("detail:siblings", item.id) { mutableStateOf<List<Item>?>(null) }
+    if (encoreTv) LaunchedEffect(detail) {
+        val season = item.parent_id?.takeIf { item.kind == "episode" }
+        val found = season?.let { id -> catchingUnlessCancelled { vm.itemDetail(id) }.getOrNull()?.children?.filter { it.kind == "episode" } }
+        siblings = found ?: siblings.orEmpty()
     }
     // The viewer's pre-play track choice, per file, for this item only. Keyed
     // on the item so opening the next one starts from the server's defaults
@@ -293,7 +311,16 @@ internal fun DetailContent(
         },
         detail = detail,
     )
-    RemoteOrder(remoteKeys) { key ->
+    RemoteOrder(if (encoreTv) encoreDetailKeys(
+        actions = detailActionKeys(
+            marquee = true, play = seriesPlayback != null || best != null && item.isPlayable, startOver = canResume && best != null && item.isPlayable,
+            lists = annotations != null, binge = bingeKeys.takeIf { binge?.context?.kind == "episode" }.orEmpty(), bingeIsStrip = false, back = false,
+        ) - "detail:favorite",
+        selection = best != null && item.isPlayableVideo, strip = bingeKeys.takeUnless { binge?.context?.kind == "episode" }.orEmpty(),
+        detail = detail, siblings = siblings.orEmpty(),
+    ) else remoteKeys) { key ->
+        // Encore's page scrolls to whatever takes focus; its rows find their own cards.
+        if (encoreTv) return@RemoteOrder
         val (pane, index) = detailRemoteTarget(key, marquee, detail, split != null, childColumns, tabletop != null)
         if (pane != DetailPane.Top) scope.launch { (if (pane == DetailPane.Children) childList else remoteList).scrollToItem(index) }
     }
@@ -417,66 +444,66 @@ internal fun DetailContent(
         }
     }
 
-        val mediaSection: androidx.compose.foundation.lazy.LazyListScope.() -> Unit = { if (detail.files.isNotEmpty()) {
-            item {
-                Column(Modifier.then(if (marquee) Modifier.focusRequester(mediaFocus) else Modifier).padding(horizontal = side, vertical = 22.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    if (marquee) {
-                        // Contract: the section is "Info"; a sub-label stays where it says more.
-                        Text("Info", style = MaterialTheme.typography.titleMedium)
-                        best?.takeIf { item.isPlayableVideo }?.let { Text(englishAvailability(it), color = Muted, style = MaterialTheme.typography.bodySmall) }
-                        when {
-                            item.isAudiobook -> "Parts & chapters"
-                            detail.files.size > 1 -> "Versions"
-                            else -> null
-                        }?.let { Text(it, color = Muted, style = MaterialTheme.typography.labelLarge) }
-                    } else {
-                        Text(
-                            when {
-                                item.isAudiobook -> "Parts & chapters"
-                                detail.files.size > 1 -> "Versions"
-                                else -> "Media"
-                            },
-                            style = MaterialTheme.typography.titleMedium,
-                        )
-                    }
-                    if (item.isPlayableVideo && detail.files.size > 1 && best != null) {
-                        ChoicePicker(label = "Version", value = best, options = detail.files, optionLabel = { it.filename }, onSelect = { selectedVersion = it.id }, optionDetail = { it.dv_facts })
-                    }
-                    (if (item.isPlayableVideo && best != null) listOf(best) else detail.files).forEachIndexed { index, file ->
-                        val chosen = (trackChoices[file.id] ?: PreplayTracks.NONE)
-                            .withCurrentSubtitles(file.subtitle_streams)
-                        VersionCard(
-                            vm = vm,
-                            file = file,
-                            showPlay = !item.isPlayableVideo && !item.isBook && detail.files.size > 1 && file.available,
-                            playStartMs = if (item.isAudiobook && canResume && best?.id == file.id) {
-                                audiobookLocalPosition(resumeMs, file.part_offset_ms)
-                            } else {
-                                0L
-                            },
-                            onPlay = { startMs ->
-                                onPlay(
-                                    item.id,
-                                    file.id,
-                                    if (item.isAudiobook) startMs else if (canResume) resumeMs else 0L,
-                                    chosen,
-                                )
-                            },
-                            label = if (detail.files.size > 1) (if (item.isAudiobook) "Part ${index + 1}" else "Version ${index + 1}") else null,
-                            showChapters = item.isAudiobook,
-                            // A video's tracks are a choice; an audiobook part
-                            // or a book has nothing here worth a picker.
-                            showTracks = item.isPlayableVideo,
-                            tracks = chosen,
-                            onSubtitlesChanged = onWatchedChanged,
-                            onTracks = { picked ->
-                                trackChoices = trackChoices + (file.id to picked)
-                            },
-                        )
-                    }
-                }
+    @Composable
+    fun MediaInfo() {
+        Column(Modifier.then(if (marquee) Modifier.focusRequester(mediaFocus) else Modifier).padding(horizontal = side, vertical = 22.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            if (marquee) {
+                // Contract: the section is "Info"; a sub-label stays where it says more.
+                Text("Info", style = MaterialTheme.typography.titleMedium)
+                best?.takeIf { item.isPlayableVideo }?.let { Text(englishAvailability(it), color = Muted, style = MaterialTheme.typography.bodySmall) }
+                when {
+                    item.isAudiobook -> "Parts & chapters"
+                    detail.files.size > 1 -> "Versions"
+                    else -> null
+                }?.let { Text(it, color = Muted, style = MaterialTheme.typography.labelLarge) }
+            } else {
+                Text(
+                    when {
+                        item.isAudiobook -> "Parts & chapters"
+                        detail.files.size > 1 -> "Versions"
+                        else -> "Media"
+                    },
+                    style = MaterialTheme.typography.titleMedium,
+                )
             }
-        } }
+            if (item.isPlayableVideo && detail.files.size > 1 && best != null) {
+                ChoicePicker(label = "Version", value = best, options = detail.files, optionLabel = { it.filename }, onSelect = { selectedVersion = it.id }, optionDetail = { it.dv_facts })
+            }
+            (if (item.isPlayableVideo && best != null) listOf(best) else detail.files).forEachIndexed { index, file ->
+                val chosen = (trackChoices[file.id] ?: PreplayTracks.NONE)
+                    .withCurrentSubtitles(file.subtitle_streams)
+                VersionCard(
+                    vm = vm,
+                    file = file,
+                    showPlay = !item.isPlayableVideo && !item.isBook && detail.files.size > 1 && file.available,
+                    playStartMs = if (item.isAudiobook && canResume && best?.id == file.id) {
+                        audiobookLocalPosition(resumeMs, file.part_offset_ms)
+                    } else {
+                        0L
+                    },
+                    onPlay = { startMs ->
+                        onPlay(
+                            item.id,
+                            file.id,
+                            if (item.isAudiobook) startMs else if (canResume) resumeMs else 0L,
+                            chosen,
+                        )
+                    },
+                    label = if (detail.files.size > 1) (if (item.isAudiobook) "Part ${index + 1}" else "Version ${index + 1}") else null,
+                    showChapters = item.isAudiobook,
+                    // A video's tracks are a choice; an audiobook part
+                    // or a book has nothing here worth a picker.
+                    showTracks = item.isPlayableVideo,
+                    tracks = chosen,
+                    onSubtitlesChanged = onWatchedChanged,
+                    onTracks = { picked ->
+                        trackChoices = trackChoices + (file.id to picked)
+                    },
+                )
+            }
+        }
+    }
+        val mediaSection: androidx.compose.foundation.lazy.LazyListScope.() -> Unit = { if (detail.files.isNotEmpty()) item { MediaInfo() } }
 
         val editionsSection: androidx.compose.foundation.lazy.LazyListScope.() -> Unit = {
         if (detail.editions.isNotEmpty()) {
@@ -565,6 +592,33 @@ internal fun DetailContent(
         }
         }
 
+    if (encoreTv) {
+        val file = playbackFile(item, if (item.isPlayableVideo && best != null) listOf(best) else detail.files, if (canResume) resumeMs else 0L)
+        val first = if (item.isAudiobook) detail.files.firstOrNull { it.available } ?: file else file
+        fun play(target: MediaFileDto, fromMs: Long) = onPlay(item.id, target.id, fromMs, trackChoices[target.id] ?: PreplayTracks.NONE)
+        EncoreDetail(
+            vm = vm, detail = detail, best = best, durationMs = durationMs,
+            annotations = annotations, onAnnotations = { annotations = it }, listedId = listedId,
+            siblings = siblings, seriesPlayback = seriesPlayback,
+            pending = seriesPending && item.kind in setOf("show", "season"), canResume = canResume,
+            tracks = best?.let { (trackChoices[it.id] ?: PreplayTracks.NONE).withCurrentSubtitles(it.subtitle_streams) } ?: PreplayTracks.NONE,
+            onTracks = { picked -> best?.let { trackChoices = trackChoices + (it.id to picked) } },
+            onVersion = { selectedVersion = it },
+            binge = binge, primaryFocus = primaryFocus,
+            onPrimary = when {
+                item.kind == "photo" -> ({ onViewPhoto(item.id) })
+                item.isBook -> null
+                // A show's or season's episode is another item, with its own defaults.
+                seriesPlayback != null -> ({ seriesPlayback.playback.let { onPlay(it.itemId, it.fileId, it.startMs, PreplayTracks.NONE) } })
+                file != null && item.isPlayable -> ({ play(file, if (!canResume) 0L else if (item.isAudiobook) audiobookLocalPosition(resumeMs, file.part_offset_ms) else resumeMs) })
+                else -> null
+            },
+            onStartOver = if (canResume && first != null && item.isPlayable) ({ play(first, 0L) }) else null,
+            onOpenItem = onOpenItem, onReload = onWatchedChanged,
+            media = if (item.isPlayableVideo || detail.files.isEmpty()) null else ({ MediaInfo() }),
+        )
+        return
+    }
     Box(Modifier.fillMaxSize().then(paneNodeModifier)) {
         if (split == null) {
             // Flat and half folded share this one list, so its scroll and its
@@ -1230,61 +1284,7 @@ private fun VersionCard(
         FactSection("Video", videoFacts(file))
         FactSection("Dolby Vision", dolbyVisionFacts(file))
         if (showTracks && file.video_codec != null && file.available) {
-            // What plays on THIS device, answered by `/decision` for its own
-            // capabilities. Hidden until it answers, and when the server
-            // returns no row; opening it never starts work, only Prepare does.
-            val scope = rememberCoroutineScope()
-            val context = androidx.compose.ui.platform.LocalContext.current
-            var picture by remember(file.id) { mutableStateOf<Picture?>(null) }
-            var asked by remember(file.id) { mutableIntStateOf(0) }
-            var preparing by remember(file.id) { mutableStateOf(false) }
-            var jobSheet by remember(file.id) { mutableStateOf<String?>(null) }
-            jobSheet?.let { id ->
-                tv.plurx.app.ui.components.EnhancementWorkSheet(
-                    jobId = id,
-                    load = vm::enhancementWork,
-                    prioritize = vm::prioritizeEnhancementWork,
-                    cancel = vm::cancelEnhancementWork,
-                    onDismiss = { jobSheet = null; asked += 1 },
-                )
-            }
-            LaunchedEffect(file.id, asked) {
-                picture = try {
-                    vm.picture(file.id)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Exception) {
-                    null
-                }
-            }
-            picture?.let { shown ->
-                PictureRow(
-                    picture = shown,
-                    preparing = preparing,
-                    onPrepare = {
-                        scope.launch {
-                            preparing = true
-                            val outcome = try {
-                                vm.prepareEnhancements(file.id)
-                            } catch (e: CancellationException) {
-                                throw e
-                            } catch (_: Exception) {
-                                tv.plurx.app.ui.components.PrepareOutcome(false, null)
-                            }
-                            val accepted = outcome.accepted
-                            android.widget.Toast.makeText(
-                                context,
-                                if (accepted) "Preparing enhancements"
-                                else outcome.message ?: "Couldn\u2019t prepare enhancements",
-                                android.widget.Toast.LENGTH_SHORT,
-                            ).show()
-                            preparing = false
-                            if (accepted) asked += 1
-                        }
-                    },
-                    onViewJob = { jobSheet = it },
-                )
-            }
+            PictureSection(vm, file)
         }
         FactSection("File", fileFacts(file))
         if (!file.available) {
@@ -1311,14 +1311,7 @@ private fun VersionCard(
         }
         if (showTracks) {
             Text("Preparation", style = MaterialTheme.typography.labelLarge)
-            Text(when (file.vod_index_status) {
-                "indexed" -> "VOD HLS ready · seekable timeline analyzed"
-                "partial" -> "VOD HLS ready for some delivery routes"
-                "pending" -> "VOD analysis pending"
-                "refused" -> "VOD analysis refused · live recovery may be available"
-                "unsupported" -> "VOD analysis unsupported for this codec"
-                else -> "Preparation status not reported"
-            }, color = Muted)
+            Text(preparationLine(file), color = Muted)
             file.vod_index_refusal?.let { Text(it, color = Muted, style = MaterialTheme.typography.bodySmall) }
             Text("Diagnostics", style = MaterialTheme.typography.labelLarge)
             Text(if (file.probed) "Media metadata available." else "Media metadata has not been read yet.", color = Muted)
@@ -1337,6 +1330,102 @@ private fun VersionCard(
             }
         }
     }
+}
+
+/** What the chosen subtitle costs to show, as the server prices it; null when nothing was chosen. */
+@Composable
+internal fun preplayCost(vm: AppViewModel, file: MediaFileDto, tracks: PreplayTracks): PreplaySubtitleCost? {
+    // Pricing a subtitle is the server's answer too. Ask `/decision` with the
+    // pending selection and read `selection`; a newer choice supersedes the
+    // request in flight, and no choice asks nothing at all.
+    val cost by produceState<PreplaySubtitleCost?>(null, file.id, tracks) {
+        val chosen = tracks.subtitle?.index
+        value = if (chosen == null) {
+            null
+        } else {
+            try {
+                preplaySubtitleCost(vm.decision(file.id, tracks), chosen)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // A preflight that could not be made claims nothing. The
+                // in-player path still discloses the burn when playback starts.
+                null
+            }
+        }
+    }
+    return cost
+}
+
+/** What plays on this device, with Prepare when the server offers it. */
+@Composable
+internal fun PictureSection(vm: AppViewModel, file: MediaFileDto, modifier: Modifier = Modifier) {
+    // What plays on THIS device, answered by `/decision` for its own
+    // capabilities. Hidden until it answers, and when the server
+    // returns no row; opening it never starts work, only Prepare does.
+    val scope = rememberCoroutineScope()
+    val context = androidx.compose.ui.platform.LocalContext.current
+    var picture by remember(file.id) { mutableStateOf<Picture?>(null) }
+    var asked by remember(file.id) { mutableIntStateOf(0) }
+    var preparing by remember(file.id) { mutableStateOf(false) }
+    var jobSheet by remember(file.id) { mutableStateOf<String?>(null) }
+    jobSheet?.let { id ->
+        tv.plurx.app.ui.components.EnhancementWorkSheet(
+            jobId = id,
+            load = vm::enhancementWork,
+            prioritize = vm::prioritizeEnhancementWork,
+            cancel = vm::cancelEnhancementWork,
+            onDismiss = { jobSheet = null; asked += 1 },
+        )
+    }
+    LaunchedEffect(file.id, asked) {
+        picture = try {
+            vm.picture(file.id)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+    }
+    picture?.let { shown ->
+        PictureRow(
+            picture = shown,
+            preparing = preparing,
+            onPrepare = {
+                scope.launch {
+                    preparing = true
+                    val outcome = try {
+                        vm.prepareEnhancements(file.id)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        tv.plurx.app.ui.components.PrepareOutcome(false, null)
+                    }
+                    val accepted = outcome.accepted
+                    android.widget.Toast.makeText(
+                        context,
+                        if (accepted) "Preparing enhancements"
+                        else outcome.message ?: "Couldn\u2019t prepare enhancements",
+                        android.widget.Toast.LENGTH_SHORT,
+                    ).show()
+                    preparing = false
+                    if (accepted) asked += 1
+                }
+            },
+            onViewJob = { jobSheet = it },
+            modifier = modifier,
+        )
+    }
+}
+
+/** How ready the file is to stream, in the server's terms. */
+internal fun preparationLine(file: MediaFileDto): String = when (file.vod_index_status) {
+    "indexed" -> "VOD HLS ready · seekable timeline analyzed"
+    "partial" -> "VOD HLS ready for some delivery routes"
+    "pending" -> "VOD analysis pending"
+    "refused" -> "VOD analysis refused · live recovery may be available"
+    "unsupported" -> "VOD analysis unsupported for this codec"
+    else -> "Preparation status not reported"
 }
 
 /**
@@ -1358,25 +1447,7 @@ private fun TrackFactsCard(
     onTracks: (PreplayTracks) -> Unit,
     onSubtitlesChanged: () -> Unit,
 ) {
-    // Pricing a subtitle is the server's answer too. Ask `/decision` with the
-    // pending selection and read `selection`; a newer choice supersedes the
-    // request in flight, and no choice asks nothing at all.
-    val cost by produceState<PreplaySubtitleCost?>(null, file.id, tracks) {
-        val chosen = tracks.subtitle?.index
-        value = if (chosen == null) {
-            null
-        } else {
-            try {
-                preplaySubtitleCost(vm.decision(file.id, tracks), chosen)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                // A preflight that could not be made claims nothing. The
-                // in-player path still discloses the burn when playback starts.
-                null
-            }
-        }
-    }
+    val cost = preplayCost(vm, file, tracks)
     val aiSelection = remember(file.id, Session.playbackAuthorization().generation) { ItemSubtitleSelection() }
     TrackFactsSection(
         file = file,
@@ -1626,7 +1697,7 @@ private fun childrenHeading(kind: String): String = when (kind) {
     else -> "Contents"
 }
 
-private fun seriesPlayLabel(target: EpisodePlaybackTarget): String {
+internal fun seriesPlayLabel(target: EpisodePlaybackTarget): String {
     val episode = target.episode
     val number = if (episode.season_number != null && episode.episode_number != null) {
         "S${episode.season_number} E${episode.episode_number}"
@@ -1636,13 +1707,13 @@ private fun seriesPlayLabel(target: EpisodePlaybackTarget): String {
     return if (target.playback.startMs > 0L) "Resume $number" else "Play $number"
 }
 
-private fun markWatchedLabel(kind: String): String = when (kind) {
+internal fun markWatchedLabel(kind: String): String = when (kind) {
     "show" -> "Mark all watched"
     "season" -> "Mark season watched"
     else -> "Mark watched"
 }
 
-private fun markUnwatchedLabel(kind: String): String = when (kind) {
+internal fun markUnwatchedLabel(kind: String): String = when (kind) {
     "show" -> "Mark all unwatched"
     "season" -> "Mark season unwatched"
     else -> "Mark unwatched"

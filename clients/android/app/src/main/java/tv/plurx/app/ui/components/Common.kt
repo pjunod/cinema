@@ -42,6 +42,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
@@ -298,6 +299,10 @@ fun MediaRow(
     cardModifier: @Composable (Item) -> Modifier = { Modifier },
     /** A card to scroll to when the row is first drawn, by item id. */
     revealItem: Long? = null,
+    /** Puts the revealed card at the start of the row, even when it was in sight. */
+    revealAtStart: Boolean = false,
+    /** The card a remote enters the row on before it has been in it (rows that remember, below). */
+    enterItem: Long? = null,
     /** Lines under each card's title instead of its year; null keeps the year. */
     captions: ((Item) -> List<String>)? = null,
     /** The item as its card draws it, when that differs from what it opens. */
@@ -319,6 +324,8 @@ fun MediaRow(
     remoteKey = remoteKey,
     cardModifier = cardModifier,
     revealKey = revealItem?.toString(),
+    revealAtStart = revealAtStart,
+    enterKey = enterItem?.toString(),
     onOpen = onOpen,
 )
 
@@ -348,6 +355,8 @@ internal fun <T> MediaCardRow(
     cardModifier: @Composable (T) -> Modifier = { Modifier },
     /** A card to scroll to when it is named, by its [key]. */
     revealKey: String? = null,
+    revealAtStart: Boolean = false,
+    enterKey: String? = null,
     onOpen: (T) -> Unit,
 ) {
     if (cards.isEmpty()) return
@@ -358,7 +367,7 @@ internal fun <T> MediaCardRow(
     val remoteScope = rememberCoroutineScope()
     LaunchedEffect(revealKey) {
         val index = if (revealKey == null) -1 else cards.indexOfFirst { key(it) == revealKey }
-        if (index >= 0 && remoteRowState.layoutInfo.visibleItemsInfo.none { it.index == index }) remoteRowState.scrollToItem(index)
+        if (index >= 0 && revealAtStart || index >= 0 && remoteRowState.layoutInfo.visibleItemsInfo.none { it.index == index }) remoteRowState.scrollToItem(index)
     }
     RemoteRealizer { wanted ->
         val index = cards.indexOfFirst { remotePrefix + ":" + key(it) == wanted }
@@ -434,7 +443,7 @@ internal fun <T> MediaCardRow(
                 // Marquee asks every row to remember its last-focused card
                 // (design reference §3 rule 5); Standard and Meridian keep the
                 // container's own hand-off unchanged.
-                .then(if (remembers) Modifier.focusProperties { onEnter = { lastCard.value?.requestFocus() } } else Modifier)
+                .then(if (remembers) Modifier.focusProperties { onEnter = { if (requestedFocusDirection != FocusDirection.Enter) lastCard.value?.requestFocus() } } else Modifier)
                 .focusGroup(),
             contentPadding = PaddingValues(horizontal = side),
             horizontalArrangement = Arrangement.spacedBy(14.dp),
@@ -442,7 +451,7 @@ internal fun <T> MediaCardRow(
             items(cards, key = key) { card ->
                 PosterCard(
                     item(card),
-                    modifier = cardModifier(card).then(if (remembers) heldAsLast(lastCard) else Modifier).then(cardFocusOrder),
+                    modifier = cardModifier(card).then(if (remembers) heldAsLast(lastCard, first = key(card) == enterKey) else Modifier).then(cardFocusOrder),
                     captions = captions?.invoke(card),
                     remoteId = key(card),
                     width = posterWidth,
@@ -457,8 +466,10 @@ internal fun <T> MediaCardRow(
 
 /** Makes [last] this card while it was the row's last with focus, until it scrolls out of the row. */
 @Composable
-private fun heldAsLast(last: MutableState<FocusRequester?>): Modifier {
+private fun heldAsLast(last: MutableState<FocusRequester?>, first: Boolean): Modifier {
     val own = remember { FocusRequester() }
+    // [first] stands in until the row has been entered.
+    LaunchedEffect(own, first) { if (first && last.value == null) last.value = own }
     DisposableEffect(own) { onDispose { if (last.value === own) last.value = null } }
     return Modifier.focusRequester(own).onFocusChanged { if (it.isFocused) last.value = own }
 }

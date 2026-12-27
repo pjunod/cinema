@@ -4,6 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusGroup
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -62,6 +63,7 @@ import tv.plurx.app.remote.RemoteChoice
 import tv.plurx.app.remote.RemoteOutcome
 import tv.plurx.app.remote.remoteAction
 import tv.plurx.app.remote.rememberRemoteMenu
+import tv.plurx.app.ui.components.MarqueeFocusWhite
 import tv.plurx.app.ui.components.RequestInitialFocus
 import tv.plurx.app.ui.theme.Accent
 import tv.plurx.app.ui.theme.Bg
@@ -81,13 +83,22 @@ import tv.plurx.app.ui.theme.SurfaceHi
  * "Side panel".
  */
 
-/** One list of a panel. [note] is what an empty list says instead. */
-internal data class EncorePanelTab(val label: String, val choices: List<RemoteChoice>, val note: String? = null)
+/**
+ * One list of a panel. [note] is what an empty list says instead. [content] is
+ * the page's own, under the list; in a panel with nothing to choose, the
+ * modifier it is given goes on the control that takes the first focus.
+ */
+internal class EncorePanelTab(
+    val label: String,
+    val choices: List<RemoteChoice> = emptyList(),
+    val note: String? = null,
+    val content: (@Composable (Modifier) -> Unit)? = null,
+)
 
 /**
  * [tabs] with one entry is a plain list: choosing closes it. With more, their
  * names stand over the list and choosing keeps the panel open, so audio and
- * subtitles are one visit. [content] adds the page's own rows under the list.
+ * subtitles are one visit.
  */
 @Composable
 internal fun EncorePanel(
@@ -95,7 +106,6 @@ internal fun EncorePanel(
     tabs: List<EncorePanelTab>,
     onClose: () -> Unit,
     initialTab: Int = 0,
-    content: @Composable () -> Unit = {},
 ) {
     var open by rememberSaveable { mutableIntStateOf(initialTab) }
     val tab = open.coerceIn(tabs.indices)
@@ -179,11 +189,23 @@ internal fun EncorePanel(
                         }
                     }
                     if (choices.isEmpty()) tabs[tab].note?.let { Text(it, color = Muted, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(14.dp)) }
-                    content()
+                    tabs[tab].content?.invoke(if (choices.isEmpty() && !many) Modifier.focusRequester(arrival) else Modifier)
                 }
             }
         }
     }
+}
+
+/** Text in a panel that the remote can stop on, so a long page of facts scrolls. */
+@Composable
+internal fun EncoreReadable(modifier: Modifier = Modifier, content: @Composable () -> Unit) {
+    var focused by remember { mutableStateOf(false) }
+    val shape = MaterialTheme.shapes.medium
+    Box(
+        modifier.fillMaxWidth().onFocusChanged { focused = it.isFocused }
+            .border(if (focused) 2.dp else 1.dp, if (focused) MarqueeFocusWhite else androidx.compose.ui.graphics.Color.Transparent, shape)
+            .focusable().padding(horizontal = 14.dp, vertical = 8.dp),
+    ) { content() }
 }
 
 @Composable

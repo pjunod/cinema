@@ -32,6 +32,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
 import androidx.compose.material3.Text
+import androidx.compose.material3.Typography
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -118,6 +119,9 @@ internal fun encoreShapes(theme: Shapes): Shapes =
         extraSmall = RoundedCornerShape(6.dp), small = RoundedCornerShape(6.dp), medium = RoundedCornerShape(8.dp),
         large = RoundedCornerShape(12.dp), extraLarge = RoundedCornerShape(8.dp),
     )
+
+/** Nothing on a television is under 12 sp (contract §3); the theme's smallest label is. */
+internal fun encoreType(theme: Typography): Typography = theme.copy(labelSmall = theme.labelSmall.copy(fontSize = 12.sp, lineHeight = 16.sp))
 
 /** A title's artwork across the top of the screen, behind the pill, faded into the page wherever text sits. */
 @Composable

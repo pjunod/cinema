@@ -403,7 +403,7 @@ internal fun MainNav(
         tv.plurx.app.ui.LocalPageEdge provides if (encore && television) tv.plurx.app.ui.EncoreTvEdge else null,
     ) {
     // Always this wrapper, so changing layout does not rebuild the pages under it.
-    MaterialTheme(MaterialTheme.colorScheme, if (encore && television) tv.plurx.app.ui.encoreShapes(MaterialTheme.shapes) else MaterialTheme.shapes, MaterialTheme.typography) {
+    MaterialTheme(MaterialTheme.colorScheme, if (encore && television) tv.plurx.app.ui.encoreShapes(MaterialTheme.shapes) else MaterialTheme.shapes, if (encore && television) tv.plurx.app.ui.encoreType(MaterialTheme.typography) else MaterialTheme.typography) {
     NavHost(navController = nav, startDestination = "viewer", modifier = if (encore) Modifier.padding(start = shellStart).then(if (television) tv.plurx.app.ui.EncorePageFocus else Modifier) else if (marquee) Modifier.padding(
         start = shellStart, top = marqueeInsets.top, bottom = marqueeInsets.bottom,
     ).then(if (chromeVisible && formFactor == FormFactor.Compact) Modifier.navigationBarsPadding() else Modifier) else Modifier.padding(
@@ -524,7 +524,7 @@ internal fun MainNav(
             tv.plurx.app.ui.DETAIL_ROUTE,
             arguments = listOf(navArgument("id") { type = NavType.LongType }),
         ) { entry ->
-            ViewerPage(nav, entry, behindBar = true) {
+            ViewerPage(nav, entry, behindBar = true, behindPill = encore && television) {
             DetailScreen(
                 vm = vm,
                 itemId = entry.arguments!!.getLong("id"),
