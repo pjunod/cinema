@@ -371,6 +371,7 @@ fn a_switch_onto_media_that_never_published_aborts_the_preparation() {
             effective_selection: selection.clone(),
         },
         action: ControlAction::Prepare {
+            expires_in_ms: None,
             delivered_dolby_vision_profile: None,
             delivered_hdr10plus: None,
             processed_transition: None,
@@ -2374,6 +2375,7 @@ fn a_commit_naming_an_origin_the_offer_did_not_is_refused() {
                     },
                 },
                 action: ControlAction::Prepare {
+                    expires_in_ms: None,
                     delivered_dolby_vision_profile: None,
                     delivered_hdr10plus: None,
                     processed_transition: None,
@@ -2633,6 +2635,7 @@ fn the_preparation_action_is_a_transaction_not_a_report() {
 fn a_relayed_preparation_cannot_point_a_client_anywhere() {
     let session = uuid::Uuid::new_v4().to_string();
     let honest = ControlAction::Prepare {
+        expires_in_ms: None,
         delivered_dolby_vision_profile: None,
         delivered_hdr10plus: None,
         processed_transition: None,
@@ -2662,6 +2665,7 @@ fn a_relayed_preparation_cannot_point_a_client_anywhere() {
         (
             "a protocol-relative URL onto another host",
             ControlAction::Prepare {
+                expires_in_ms: None,
                 delivered_dolby_vision_profile: None,
                 delivered_hdr10plus: None,
                 processed_transition: None,
@@ -2677,6 +2681,7 @@ fn a_relayed_preparation_cannot_point_a_client_anywhere() {
         (
             "an absolute URL onto another host",
             ControlAction::Prepare {
+                expires_in_ms: None,
                 delivered_dolby_vision_profile: None,
                 delivered_hdr10plus: None,
                 processed_transition: None,
@@ -2692,6 +2697,7 @@ fn a_relayed_preparation_cannot_point_a_client_anywhere() {
         (
             "no session at all",
             ControlAction::Prepare {
+                expires_in_ms: None,
                 delivered_dolby_vision_profile: None,
                 delivered_hdr10plus: None,
                 processed_transition: None,
@@ -2707,6 +2713,7 @@ fn a_relayed_preparation_cannot_point_a_client_anywhere() {
         (
             "no action id to fence the acknowledgement with",
             ControlAction::Prepare {
+                expires_in_ms: None,
                 delivered_dolby_vision_profile: None,
                 delivered_hdr10plus: None,
                 processed_transition: None,
@@ -2722,6 +2729,7 @@ fn a_relayed_preparation_cannot_point_a_client_anywhere() {
         (
             "an action id that acknowledgements cannot parse",
             ControlAction::Prepare {
+                expires_in_ms: None,
                 delivered_dolby_vision_profile: None,
                 delivered_hdr10plus: None,
                 processed_transition: None,
@@ -2737,6 +2745,7 @@ fn a_relayed_preparation_cannot_point_a_client_anywhere() {
         (
             "a backslash-relative URL, which browsers treat as //",
             ControlAction::Prepare {
+                expires_in_ms: None,
                 delivered_dolby_vision_profile: None,
                 delivered_hdr10plus: None,
                 processed_transition: None,
@@ -2752,6 +2761,7 @@ fn a_relayed_preparation_cannot_point_a_client_anywhere() {
         (
             "the session named only in a query parameter",
             ControlAction::Prepare {
+                expires_in_ms: None,
                 delivered_dolby_vision_profile: None,
                 delivered_hdr10plus: None,
                 processed_transition: None,
@@ -2767,6 +2777,7 @@ fn a_relayed_preparation_cannot_point_a_client_anywhere() {
         (
             "the session named only in a fragment",
             ControlAction::Prepare {
+                expires_in_ms: None,
                 delivered_dolby_vision_profile: None,
                 delivered_hdr10plus: None,
                 processed_transition: None,
@@ -2782,6 +2793,7 @@ fn a_relayed_preparation_cannot_point_a_client_anywhere() {
         (
             "a path that climbs out of the session's own",
             ControlAction::Prepare {
+                expires_in_ms: None,
                 delivered_dolby_vision_profile: None,
                 delivered_hdr10plus: None,
                 processed_transition: None,
@@ -2797,6 +2809,7 @@ fn a_relayed_preparation_cannot_point_a_client_anywhere() {
         (
             "encoded dot segments normalized after validation",
             ControlAction::Prepare {
+                expires_in_ms: None,
                 delivered_dolby_vision_profile: None,
                 delivered_hdr10plus: None,
                 processed_transition: None,
@@ -2812,6 +2825,7 @@ fn a_relayed_preparation_cannot_point_a_client_anywhere() {
         (
             "an internal backslash normalized as a path separator",
             ControlAction::Prepare {
+                expires_in_ms: None,
                 delivered_dolby_vision_profile: None,
                 delivered_hdr10plus: None,
                 processed_transition: None,
@@ -2827,6 +2841,7 @@ fn a_relayed_preparation_cannot_point_a_client_anywhere() {
         (
             "an arbitrary same-origin route containing the session id",
             ControlAction::Prepare {
+                expires_in_ms: None,
                 delivered_dolby_vision_profile: None,
                 delivered_hdr10plus: None,
                 processed_transition: None,
@@ -2842,6 +2857,7 @@ fn a_relayed_preparation_cannot_point_a_client_anywhere() {
         (
             "a session id that is not one",
             ControlAction::Prepare {
+                expires_in_ms: None,
                 delivered_dolby_vision_profile: None,
                 delivered_hdr10plus: None,
                 processed_transition: None,
@@ -2859,6 +2875,7 @@ fn a_relayed_preparation_cannot_point_a_client_anywhere() {
             // zero); only one outside the representable range is garbage.
             "an origin outside the representable media range",
             ControlAction::Prepare {
+                expires_in_ms: None,
                 delivered_dolby_vision_profile: None,
                 delivered_hdr10plus: None,
                 processed_transition: None,
@@ -2878,6 +2895,7 @@ fn a_relayed_preparation_cannot_point_a_client_anywhere() {
     let mut invalid_selection = effective_selection;
     invalid_selection.height = MAX_HEIGHT + 1;
     let invalid_nested = ControlAction::Prepare {
+        expires_in_ms: None,
         delivered_dolby_vision_profile: None,
         delivered_hdr10plus: None,
         processed_transition: None,
@@ -2912,6 +2930,7 @@ fn a_relayed_preparation_cannot_point_a_client_anywhere() {
 fn a_relayed_preparation_needs_the_declared_vocabulary() {
     let session = uuid::Uuid::new_v4().to_string();
     let action = ControlAction::Prepare {
+        expires_in_ms: None,
         delivered_dolby_vision_profile: None,
         delivered_hdr10plus: None,
         processed_transition: None,
@@ -2934,9 +2953,28 @@ fn a_relayed_preparation_needs_the_declared_vocabulary() {
     );
 }
 
+/// `later` is the same offer as `earlier`. Only the advisory time left is
+/// rendered again each time it is sent, so it must be present in both and may
+/// only shrink.
+#[track_caller]
+fn assert_same_offer(later: &ControlAction, earlier: &ControlAction) {
+    let expires = |action: &ControlAction| match action {
+        ControlAction::Prepare { expires_in_ms, .. } => {
+            expires_in_ms.expect("a sent offer carries its time left")
+        }
+        other => panic!("expected a prepare, got {other:?}"),
+    };
+    assert_eq!(
+        later.without_advisory_deadline(),
+        earlier.without_advisory_deadline()
+    );
+    assert!(expires(later) <= expires(earlier));
+}
+
 fn prepare_action() -> ControlAction {
     let session = uuid::Uuid::new_v4().to_string();
     ControlAction::Prepare {
+        expires_in_ms: None,
         delivered_dolby_vision_profile: None,
         delivered_hdr10plus: None,
         processed_transition: None,
@@ -4039,7 +4077,7 @@ fn preparation_acknowledgements_are_fenced_recorded_and_replayed() {
             ControlAcceptance::new(None, Some(&successor)).acknowledging(metadata.clone()),
         )
         .expect("metadata progress");
-    assert_eq!(progress.2, first.2);
+    assert_same_offer(&progress.2, &first.2);
     assert_eq!(state.preparation_directive(), None);
     assert_eq!(
         state
@@ -4067,7 +4105,7 @@ fn preparation_acknowledgements_are_fenced_recorded_and_replayed() {
             ControlAcceptance::new(None, Some(&successor)).acknowledging(buffered.clone()),
         )
         .expect("buffer progress");
-    assert_eq!(buffered_response.2, first.2);
+    assert_same_offer(&buffered_response.2, &first.2);
     assert_eq!(
         state
             .prepared_action
@@ -4095,7 +4133,7 @@ fn preparation_acknowledgements_are_fenced_recorded_and_replayed() {
             ControlAcceptance::new(None, Some(&successor)).acknowledging(stale),
         )
         .expect("stale acknowledgement is harmless");
-    assert_eq!(ignored.2, first.2);
+    assert_same_offer(&ignored.2, &first.2);
     assert_eq!(state.preparation_directive(), None);
 
     let committed = ActionAcknowledgement {
@@ -4707,7 +4745,7 @@ fn a_changed_payload_cannot_consume_the_next_sequence() {
         .expect("the rejected payload did not consume sequence two");
     assert_eq!(recovered.0, ControlDisposition::Accepted);
     assert_eq!(recovered.1, 2);
-    assert_eq!(recovered.2, accepted.2);
+    assert_same_offer(&recovered.2, &accepted.2);
 }
 
 #[test]
@@ -5543,7 +5581,7 @@ async fn a_staged_successor_round_trips_through_the_actor_mailbox() {
         .await
         .expect("rolling actor replays the preparation");
     assert_eq!(replay.disposition, ControlDisposition::Replay);
-    assert_eq!(replay.action, accepted.action);
+    assert_same_offer(&replay.action, &accepted.action);
 
     assert_eq!(
         handle
@@ -17912,6 +17950,158 @@ fn a_copy_is_not_a_rung_for_auto_or_original() {
         decide_preparation(view(&copy), view(&rung), Some(&caps), roomy()),
         PreparationDecision::Unchanged,
     );
+}
+
+/// AC-5: a `Prepare` tells the client how long the server will still keep the
+/// preparation, rendered from the immutable deadline each time it is sent, so
+/// a delayed retry or re-announcement never reports the original lifetime.
+#[test]
+fn a_prepare_carries_the_time_left_before_its_preparation_deadline() {
+    let action_id = uuid::Uuid::new_v4().to_string();
+    let selection = EffectiveSelection {
+        audio_alternates: false,
+        candidate_id: None,
+        quality_auto: true,
+        height: 2160,
+        audio_track: None,
+        subtitle_burn: None,
+        audio_offset_ms: 0,
+        codec: "hevc".to_owned(),
+        dynamic_range: None,
+    };
+    let deadline_ms = 1_700_000_330_000_i64;
+    let stored = ControlAction::Prepare {
+        expires_in_ms: None,
+        delivered_dolby_vision_profile: None,
+        delivered_hdr10plus: None,
+        processed_transition: None,
+        enhancement: None,
+        control: None,
+        action_id: action_id.clone(),
+        session_id: "session".to_owned(),
+        playlist_url: "/hls/session/index.m3u8".to_owned(),
+        media_origin_ms: 0,
+        effective_selection: Box::new(selection.clone()),
+    };
+    let mut state = ControlState {
+        prepared_action: Some(PreparedActionBinding {
+            successor: PreparedSuccessorAction {
+                delivered_dolby_vision_profile: None,
+                delivered_hdr10plus: None,
+                processed_transition: None,
+                enhancement: None,
+                control: None,
+                staged_incarnation_id: uuid::Uuid::new_v4().to_string(),
+                deadline_ms,
+                session_id: "session".to_owned(),
+                playlist_url: "/hls/session/index.m3u8".to_owned(),
+                media_origin_ms: 0,
+                effective_selection: selection.clone(),
+            },
+            action: stored.clone(),
+            acknowledgement: None,
+        }),
+        ..ControlState::default()
+    };
+    let expires = |action: ControlAction| match action {
+        ControlAction::Prepare { expires_in_ms, .. } => expires_in_ms,
+        other => panic!("expected a prepare, got {other:?}"),
+    };
+
+    // First announcement, then the same action again 200 s later: the second
+    // is smaller, and both come from the one deadline.
+    assert_eq!(
+        expires(state.render_prepare_deadline(&stored, deadline_ms - 330_000)),
+        Some(330_000)
+    );
+    assert_eq!(
+        expires(state.render_prepare_deadline(&stored, deadline_ms - 130_000)),
+        Some(130_000)
+    );
+    // At or past the deadline it is zero, never negative or wrapped.
+    assert_eq!(
+        expires(state.render_prepare_deadline(&stored, deadline_ms)),
+        Some(0)
+    );
+    assert_eq!(
+        expires(state.render_prepare_deadline(&stored, deadline_ms + 5_000)),
+        Some(0)
+    );
+    // Rendering never writes the number back into the kept action.
+    assert_eq!(
+        state
+            .prepared_action
+            .as_ref()
+            .map(|binding| &binding.action),
+        Some(&stored)
+    );
+
+    // A replayed Prepare whose binding is gone (committed, expired or
+    // replaced) reports zero, so a client still staging it withdraws.
+    state.prepared_action = None;
+    assert_eq!(
+        expires(state.render_prepare_deadline(&stored, deadline_ms - 100_000)),
+        Some(0)
+    );
+
+    // Every other action passes through untouched.
+    assert_eq!(
+        state.render_prepare_deadline(&ControlAction::None, deadline_ms),
+        ControlAction::None
+    );
+
+    // What is kept for later replay drops the advisory number again.
+    let rendered = ControlState {
+        prepared_action: None,
+        ..ControlState::default()
+    }
+    .render_prepare_deadline(&stored, 0);
+    assert_eq!(rendered.without_advisory_deadline(), stored);
+}
+
+/// AC-5 wire compatibility: the field is optional and omitted when absent, so
+/// an older client never sees it, and an older server's offer still parses.
+#[test]
+fn a_prepare_without_a_deadline_serializes_exactly_as_before() {
+    let selection = EffectiveSelection {
+        audio_alternates: false,
+        candidate_id: None,
+        quality_auto: true,
+        height: 1080,
+        audio_track: None,
+        subtitle_burn: None,
+        audio_offset_ms: 0,
+        codec: "h264".to_owned(),
+        dynamic_range: None,
+    };
+    let without = ControlAction::Prepare {
+        expires_in_ms: None,
+        delivered_dolby_vision_profile: None,
+        delivered_hdr10plus: None,
+        processed_transition: None,
+        enhancement: None,
+        control: None,
+        action_id: "a".to_owned(),
+        session_id: "s".to_owned(),
+        playlist_url: "/hls/s/index.m3u8".to_owned(),
+        media_origin_ms: 0,
+        effective_selection: Box::new(selection),
+    };
+    let json = serde_json::to_value(&without).expect("serialize");
+    assert!(json.get("expires_in_ms").is_none(), "{json}");
+    let parsed: ControlAction = serde_json::from_value(json.clone()).expect("old shape parses");
+    assert_eq!(parsed, without);
+
+    let mut with = json;
+    with["expires_in_ms"] = serde_json::json!(12_345);
+    let parsed: ControlAction = serde_json::from_value(with).expect("new shape parses");
+    assert!(matches!(
+        parsed,
+        ControlAction::Prepare {
+            expires_in_ms: Some(12_345),
+            ..
+        }
+    ));
 }
 
 #[test]
