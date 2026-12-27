@@ -265,6 +265,7 @@ impl JobManager {
             self.coordinator.node_id(),
             filter,
             &pipeline,
+            &self.subtitle_reader_search,
         )
         .await
         {

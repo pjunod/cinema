@@ -538,6 +538,10 @@ pub struct JobManager {
     /// Content jobs this node cannot currently read. These exclusions remain
     /// node-local so another voter can claim the row immediately.
     fragment_index_refusals: Mutex<HashMap<String, i64>>,
+    /// Where the searches for a build and for a subtitle job to ask for a
+    /// reader with stand on each full disk.
+    fragment_reader_search: crate::background_jobs::ReaderSearch,
+    pub(crate) subtitle_reader_search: crate::background_jobs::ReaderSearch,
     /// Copy-video identities this executor found it cannot emit for another
     /// node's fragment-index request, with when it found that. The claim
     /// leaves other nodes' rows naming one of them alone, so an idle node
@@ -2551,6 +2555,8 @@ impl JobManager {
             producing_title: std::sync::Mutex::new(None),
             pretranscode_refusals: Mutex::new(HashMap::new()),
             fragment_index_refusals: Mutex::new(HashMap::new()),
+            fragment_reader_search: Default::default(),
+            subtitle_reader_search: Default::default(),
             analysis_executor_refusals: std::sync::Mutex::new(HashMap::new()),
             shared_pass_marks: Mutex::new(HashMap::new()),
             last_pretranscode_cache_sweep_ms: AtomicI64::new(0),
@@ -10803,6 +10809,7 @@ impl JobManager {
                 &node_id,
                 &excluded,
                 &worker.pipeline(),
+                &self.fragment_reader_search,
             )
             .await
             {
