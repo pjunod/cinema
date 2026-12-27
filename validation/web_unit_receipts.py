@@ -41,8 +41,9 @@ WRAPPED_JOB_SHA256 = 'b2de0a8b789cc74ba31cb8a4a88fe680dbb22827238267bc04128aa872
 # difference from 38a5236165d8 is a comment. Steps unchanged. Then the CI image pin
 # moved (2026-12-23); passes from the earlier image are not reused. That image carries
 # tsc, so the job is back on the light class: only runs-on, the swap option and a
-# comment changed. Passes from `general` runners are not reused.
-CURRENT_JOB_SHA256 = '1e33dafd96c99c42d45bcda252794e5b4c7815347ff2abdffbc5779d5b49ba36'
+# comment changed. Passes from `general` runners are not reused. Then its container went
+# from 7 to 4 GiB; steps unchanged, and passes from the 7 GiB container are not reused.
+CURRENT_JOB_SHA256 = '6ddc159a3bac3a706a0006a90d7719fb6cccd3a2183ffc28fe78f51e67054913'
 # `make web-unit-check` is pinned by recipe, not by file: validation/recipe_pins.py.
 # The exact pre-migration wrapper executed CI8682 originals but could not
 # recognize its own producer. Admit only those reviewed bytes, never an
