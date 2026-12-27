@@ -96,6 +96,37 @@ class PythonReceiptCase(unittest.TestCase):
         self.assertEqual(events, ["bad", "new"])
         self.assertEqual(state["passes"]["validation:good"], old)
 
+    def test_a_failed_run_ends_by_naming_the_failed_tests(self):
+        """A first-suite failure is not left above the second suite's `OK`."""
+        class Parts(unittest.TestCase):
+            def test_parts(self):
+                for part in range(3):
+                    with self.subTest(part=part):
+                        self.fail("each part")
+
+            @unittest.expectedFailure
+            def test_surprise(self):
+                pass
+
+        def last_line(validation, operations):
+            output = io.StringIO()
+            with tempfile.TemporaryDirectory() as root, \
+                    patch("sys.stderr", new=output), patch("sys.stdout", new=output):
+                receipts.execute(journal(), Path(root) / "receipt.json",
+                                 {"validation": validation, "operations": operations})
+            return output.getvalue().rstrip().rpartition("\n")[2]
+
+        self.assertEqual(last_line([Fake("bad", [], "fail"), Fake("good", [])], [Fake("ops", [])]),
+                         "Python units failed: 1: validation:bad")
+        parts, surprise = Parts("test_parts"), Parts("test_surprise")
+        self.assertEqual(last_line([parts, surprise], [Fake("unreviewed", [], "skip")]),
+                         "Python units failed: 3: operations:unreviewed, "
+                         f"validation:{parts.id()}, validation:{surprise.id()}")
+        self.assertEqual(last_line([Fake(f"bad{n}", [], "fail") for n in range(7)], [Fake("ops", [])]),
+                         "Python units failed: 7: validation:bad0, validation:bad1, validation:bad2, "
+                         "validation:bad3, validation:bad4 and 2 more")
+        self.assertNotIn("Python units failed", last_line([Fake("good", [])], [Fake("ops", [])]))
+
     def test_current_applicability_rejects_changed_bodies_and_retains_bound_candidates(self):
         """ONE fake-source control; never execute the repository test inventory."""
         import hashlib

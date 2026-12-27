@@ -800,6 +800,24 @@ def reviewed_skips():
     return {names[row["suite"]] + ":" + row["test"] for row in rows}
 
 
+def failed_units(suite_name, result):
+    """The `suite:test` IDs that made a result fail, subtests under their test."""
+    broken = [test for test, _ in result.failures + result.errors] + result.unexpectedSuccesses
+    return {suite_name + ":" + (test.test_case if isinstance(test, unittest.case._SubTest) else test).id()
+            for test in broken}
+
+
+def print_failed_units(failed, shown=5):
+    """Name the failed tests on the step's last line.
+
+    The suites run one after the other and print thousands of lines, so a
+    failure in the first is otherwise followed by the second one's `OK`.
+    """
+    names = sorted(failed)
+    more = f" and {len(names) - shown} more" if len(names) > shown else ""
+    print(f"Python units failed: {len(names)}: " + ", ".join(names[:shown]) + more, flush=True)
+
+
 class RecordingResult(unittest.TextTestResult):
     def __init__(self, *args, journal, path, suite, known_ids, success_checks=None, **kwargs):
         super().__init__(*args, **kwargs)
@@ -872,7 +890,7 @@ def execute(journal, path, suites=None):
     allowed_skips = reviewed_skips()
     if isolated_case is not None:
         allowed_skips.discard("operations:" + isolated_case.id())
-    failed = False
+    failed = set()
     for suite_name in SUITES:
         tests = inventories[suite_name]
         skipped = set()
@@ -896,14 +914,17 @@ def execute(journal, path, suites=None):
                     skipped.add(test_key)
                     print(f"reviewed skip: {test_key} ({reason})")
                 else:
-                    failed = True
+                    failed.add(test_key)
                     print(f"skipped without review, so this run fails: {test_key} ({reason})")
-            failed |= not result.wasSuccessful() or bool(result.expectedFailures)
+            failed |= failed_units(suite_name, result)
+            failed |= {suite_name + ":" + test.id() for test, _ in result.expectedFailures}
         require(all(suite_name + ":" + test_id in journal["passes"]
                     or suite_name + ":" + test_id in skipped for test_id in ids)
                 or failed, "Unknown unit outcome")
     journal["complete"] = True
     atomic_json(path, journal)
+    if failed:
+        print_failed_units(failed)
     return 1 if failed else 0
 
 

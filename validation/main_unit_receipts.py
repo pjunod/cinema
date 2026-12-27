@@ -410,8 +410,12 @@ class MainResult(receipts.RecordingResult):
         receipts.atomic_json(self.path, self.journal)
 
 
-def execute(journal, path, suites=None, *, reviewed=None):
-    """Keep main unittest semantics: a legitimate skip is not a cached pass."""
+def execute(journal, path, suites=None, *, reviewed=None, failed=None):
+    """Keep main unittest semantics: a legitimate skip is not a cached pass.
+
+    The IDs of the tests that failed are added to `failed`.
+    """
+    failed = failed if failed is not None else set()
     require(journal.get('applicability_commit') == journal['commit'], 'Missing current-source prepare')
     reviewed = reviewed if reviewed is not None else ReviewedInputs(journal['commit'])
     if suites is None:
@@ -442,7 +446,6 @@ def execute(journal, path, suites=None, *, reviewed=None):
     require(not journal['fixture_errors'], 'Unresolved fixture errors')
     inventories = {name: list(suites[name]) if suites is not None else receipts.discover(name)
                    for name in receipts.SUITES}
-    failed = False
     for name, tests in inventories.items():
         ids = {test.id() for test in tests}
         require(tests and len(ids) == len(tests), 'Empty/duplicate current discovery')
@@ -452,11 +455,11 @@ def execute(journal, path, suites=None, *, reviewed=None):
             result = unittest.TextTestRunner(verbosity=2, resultclass=lambda *a, **kw:
                 MainResult(*a, **kw, journal=journal, path=path, suite=name,
                                          known_ids=ids, reviewed=reviewed)).run(unittest.TestSuite(pending))
+            failed |= receipts.failed_units(name, result) | set(journal['fixture_errors'])
             require({test.id() for test in pending} <= result.observed, 'Unknown pending unit outcome')
-            failed |= not result.wasSuccessful() or bool(journal['fixture_errors'])
     journal['complete'] = True
     receipts.atomic_json(path, journal)
-    return int(failed)
+    return int(bool(failed))
 
 
 def main(argv=None):
@@ -493,10 +496,14 @@ def main(argv=None):
     journal = receipts.bounded_json(PATH.read_bytes())
     validate_journal(journal, scope, run, commit, completed=False)
     require(journal['complete'] is False, 'Attempt already complete')
+    failed = set()
     try:
-        return execute(journal, PATH, reviewed=reviewed)
+        return execute(journal, PATH, reviewed=reviewed, failed=failed)
     finally:
         emit_snapshot(receipts.bounded_json(PATH.read_bytes()), 'final')
+        # After the journal, whose encoded lines would bury it.
+        if failed:
+            receipts.print_failed_units(failed)
 
 
 if __name__ == '__main__':
