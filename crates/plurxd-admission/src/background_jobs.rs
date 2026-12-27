@@ -4189,8 +4189,9 @@ pub(crate) mod tests {
             .await
             .expect("file");
         let now = unix_ms().expect("clock");
+        let build_id = |n: usize| uuid::Uuid::from_u128(n as u128 + 1).to_string();
         let build = |n: usize, created_at_ms: i64, digest: &str| {
-            let id = format!("build-{n:04}");
+            let id = build_id(n);
             store.enqueue_job(EnqueueJob {
                 id: id.clone(),
                 payload: JobPayload::FragmentIndexBuild {
@@ -4221,7 +4222,7 @@ pub(crate) mod tests {
         // The oldest build of all has the disk's one reader.
         build(0, now - 10_000, "cafe").await.expect("running build");
         let running = store
-            .background_job("build-0000")
+            .background_job(&build_id(0))
             .await
             .expect("read")
             .expect("job");
