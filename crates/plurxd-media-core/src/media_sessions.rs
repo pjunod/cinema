@@ -1215,8 +1215,8 @@ where
 }
 
 mod control_authority;
-pub use control_authority::classify_control_owner;
 pub(crate) use control_authority::verify_control_authority;
+pub use control_authority::{authorize_control_exchange, classify_control_owner};
 
 /// The one way production code reads a session-keyed route through the
 /// node's applied view (E1c, §4.4), counted by the site that asked and by
@@ -4263,7 +4263,8 @@ impl MediaSessionCoordinator {
     /// fenced. Before commit the live preparation ledger is the authority;
     /// after commit the prepared-response marker plus the playback pointer is.
     /// Status uses the same exact preparation authority as media so a client
-    /// can inspect the successor it is already decoding. Mutating control,
+    /// can inspect the successor it is already decoding. Control follows the
+    /// commit too, and only the commit ([`authorize_control_exchange`]).
     /// Delete and passive presence retain `route_resolution_before` until
     /// predecessor projection finishes.
     pub async fn media_route_resolution_before(
@@ -4456,20 +4457,15 @@ impl MediaSessionCoordinator {
         let staged_authorized = staged.as_ref().is_some_and(|staged| {
             staged.staged_incarnation_id == route.incarnation_id && staged.deadline_ms > now_ms
         });
-        let committed_authorized = if !staged_authorized && prepared_successor_route(route) {
-            let current = tokio::time::timeout_at(
+        let committed_authorized = !staged_authorized
+            && tokio::time::timeout_at(
                 tokio::time::Instant::from_std(request_deadline),
-                self.store
-                    .media_session_route_for_playback(&route.principal, &route.playback_id),
+                control_authority::committed_prepared_successor(self.store.as_ref(), route),
             )
             .await
             .map_err(|_| {
                 StoreError::Database("prepared media authorization timed out".to_owned())
             })??;
-            current.is_some_and(|current| same_media_route(&current, route))
-        } else {
-            false
-        };
         Ok(classify_prepared_media_route(
             resolution,
             staged_authorized || committed_authorized,

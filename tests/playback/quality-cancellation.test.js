@@ -177,3 +177,40 @@ test("a later viewer command retires the standing selection override",()=>{
   assert.equal(h.scope.retainedQualityChange(h.player),null);
   assert.equal(h.scope.playbackControlSelection(h.player).quality.height,1080);
 });
+
+// The shipped supersede, settle and fallback together, with the change a
+// viewer's pause or seek interrupts.
+function interruptedHarness(){
+  const h=manualHarness();
+  Object.assign(h.scope,{cancelNextEpisodePreparation(){},clearAutoplayNextPreparation(){},
+    clearPlaybackControlWaiters(){}});
+  vm.runInContext(["supersedePlaybackControlIntent","settleDirectedChange","supersedeDirectedChange","requestQualityChange"].map(declaration).join("\n"),h.scope);
+  return h;
+}
+
+test("a manual change interrupted by a pause or seek is over once its successor fails",()=>{
+  const h=interruptedHarness();
+  h.scope.supersedePlaybackControlIntent(h.player);
+  assert.equal(h.change.settled,false,"the successor may still commit");
+  assert.equal(h.scope.fallBackDirectedChange(h.player,h.change,"failed"),false,"it may not reopen over the viewer");
+  assert.equal(h.change.settled,true);assert.equal(h.change.outcome,"superseded");
+  assert.equal(h.opens.length,0);assert.equal(h.seeks.length,0);assert.equal(h.notices.length,0);
+  assert.equal(h.player.sessionId,"incumbent");
+});
+
+test("a manual change interrupted while its owner is being asked is over at once",async()=>{
+  const h=interruptedHarness();
+  h.scope.discoverQualityControl=async()=>{h.scope.supersedePlaybackControlIntent(h.player);};
+  h.scope.awaitPreparedOffer=()=>{throw Error("no offer may be awaited");};
+  assert.equal(await h.scope.requestQualityChange(h.player,"manual",null,null,h.baseline),"superseded");
+  assert.notEqual(h.player.directedChange,h.change);
+  assert.equal(h.player.directedChange.settled,true);
+  assert.equal(h.opens.length,0);
+});
+
+test("an old change cannot settle the one that replaced it",()=>{
+  const h=interruptedHarness(),newer={...h.change,intentGeneration:3};
+  h.player.controlIntentGeneration=3;h.player.directedChange=newer;
+  assert.equal(h.scope.fallBackDirectedChange(h.player,h.change,"failed"),false);
+  assert.equal(newer.settled,false);assert.equal(h.change.settled,false);
+});

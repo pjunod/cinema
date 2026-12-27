@@ -1406,6 +1406,23 @@ impl TranscodeManager {
         }
     }
 
+    /// Leave this ask to a later exchange, on whichever engine owns the
+    /// session ([`crate::playback_control::ControlState::defer_preparation_ask`]).
+    pub async fn defer_preparation_ask(&self, session_id: &str, digest: &str) {
+        if self.vod.defer_preparation_ask(session_id, digest).await {
+            return;
+        }
+        let control = self
+            .sessions
+            .lock()
+            .await
+            .get(session_id)
+            .map(|session| session.control.clone());
+        if let Some(control) = control {
+            control.defer_preparation_ask(digest).await;
+        }
+    }
+
     pub fn session_adoption_token(&self, session_id: &str) -> Option<SessionAdoptionToken> {
         Some(SessionAdoptionToken {
             gate: self.session_adoption_gate(session_id)?,

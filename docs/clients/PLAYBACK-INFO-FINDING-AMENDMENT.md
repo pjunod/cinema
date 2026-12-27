@@ -1,6 +1,6 @@
 # Playback info — one sentence when frames keep dropping
 
-**Status:** accepted by the owner 2026-12-21, not built · **Written:** 2026-12-21 ·
+**Status:** accepted by the owner 2026-12-21; built on web and Android, Apple open (§8, logging only) · **Written:** 2026-12-21 ·
 **Owner:** Claude, effort `E-7E65CF2210` · **Amends:**
 [PLAYBACK-INFO-DESIGN.md](PLAYBACK-INFO-DESIGN.md) §2.1, §2.4, §4 and §5
 
@@ -9,7 +9,8 @@ playback, or what the viewer could do about it. This amendment adds one
 sentence, and a second one with a suggestion when there is something useful to
 try. It starts with a single case: frames that keep dropping.
 
-Nothing is built yet.
+The contract field, the web part and the Android part are built (§6). No real
+device has been checked yet.
 
 ## 1. What the viewer sees
 
@@ -33,7 +34,7 @@ The Playback health page opens with the same sentence and the suggestion:
 | Frames keep dropping, and the viewer can choose a lower quality | Frames keep dropping during playback. | Try a lower quality. |
 | Frames keep dropping, and there is no lower quality to choose | Frames keep dropping during playback. | None |
 | Auto is reopening the stream because of the drops | None until the new stream plays | None |
-| Nothing found, or the player cannot count dropped frames | None | None |
+| Nothing found, or the player cannot tell | None | None |
 
 - The glyph on the first line keeps its meaning, which is buffering. The two
   lines can both carry one. While the player is buffering, the first line
@@ -49,7 +50,7 @@ The Playback health page opens with the same sentence and the suggestion:
 
 ## 2. When it appears and when it goes
 
-Apple and Android already decide when drops are sustained, in
+Apple and Android already have a rule for sustained drops, in
 `AutoDecodePressureWindow`
 ([Apple](../../clients/apple/Sources/PlayerControllerSupport.swift),
 [Android](../../clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt)).
@@ -65,6 +66,11 @@ what counts:
   pause or stream change was in progress. On the web the page must also be
   visible, because browsers drop frames in hidden tabs.
 
+**Limit on the web.** For a copied stream with a very high bitrate, the web
+player keeps less than 10 seconds buffered on purpose. In a simulated buffer,
+the sentence still appeared at 69 Mb/s and never did at 80 Mb/s. The rule
+prefers a missing sentence to a false one. Check it on a real title (§6).
+
 The sentence goes away after 30 seconds of normal playback without another
 qualifying pair of intervals, and at once when the player attaches to a new stream. Time spent
 paused, seeking or buffering does not count towards the 30 seconds. The 30
@@ -78,6 +84,10 @@ quality, where a suggestion helps most, the result is discarded and the viewer
 is told nothing. The window also starts again when the candidate changes. Each
 client needs a second instance that depends only on the attached stream. Auto's
 own instance and its behaviour do not change.
+
+On Android the sentence is held back from the moment Auto asks for the reopen
+until the new stream is attached. If the old stream is still playing 30 seconds
+later, the reopen did not happen and the sentence can show again.
 
 **Sample on a timer, every 2 seconds.** Android's detector takes a sample only
 when Media3 reports dropped frames, and it reports them in batches of 50. A
@@ -97,7 +107,7 @@ Auto is on.
 | Surface | Dropped-frame count | Work |
 | --- | --- | --- |
 | Web | `getVideoPlaybackQuality()` | Port the window to JavaScript. Keep it apart from the [frame-drop recorder](FRAME-DROP-RECORDER.md), which the viewer can turn off. |
-| Apple | AVPlayer's access log | Add the second window. First confirm on a device that the count rises: the design (§8) and the fixture both say this player does not report it, while Auto already depends on it. |
+| Apple | None that can be used: AVPlayer's access log stays at 0 when the device cannot keep up | A different sentence, from how far the picture runs behind the clock (§8). |
 | Android | Media3's decoder counters | Add the second window. |
 | Linux player | mpv's renderer and decoder counts | Later. It has its own panel outside the shared fixture. |
 
@@ -163,12 +173,12 @@ its effort lands.
    D, R, T and C and never draws an empty one.
 2. **Android, then Apple.** *Check:* the same cases on each client's window,
    one test that the sentence shows on Original quality, and one that the
-   television pages do not change when it appears. Apple starts with
-   the device check in §3.
+   television pages do not change when it appears. Apple follows §8.
 3. **On a real device per surface.** *Check:* a title that the device cannot
    play smoothly shows the sentence on Original, and a normal title played for
    30 minutes never does. The second check matters more: a false warning is
-   worse than a missing one.
+   worse than a missing one. On the web, also play a copied title of about
+   80 Mb/s or more, where the buffer limit in §2 applies.
 
 ## 7. Alternatives that were not chosen
 
@@ -180,3 +190,67 @@ its effort lands.
   §5.13 does, and the
   [comparison lab document](CINEMA-COMPARISON-LAB.md#playback-info-evidence)
   already describes it.
+
+## 8. Apple: the picture falls behind instead
+
+The owner accepted this section on 2026-12-27. The readings are built and
+nothing is drawn yet.
+
+On an iPhone Air (iOS 27.3), an overloaded AVPlayer dropped no frames. It showed
+every frame, later and later. Each test frame carried its number in the picture,
+and the number on screen was read when playback paused after 10 seconds:
+
+| Clip | Picture behind the clock | `currentVideoFrameRate` | Access log's dropped count |
+| --- | --- | --- | --- |
+| 4K, 24 fps | 0.03 s | 24 | 0 |
+| 4K, 60 fps | 0.00 s | 60 | 0 |
+| 8K, 60 fps | 1.9 s | 48 | 0 |
+| 4K, 60 fps, beside five more | 4.4 s | 32 | 0 |
+
+So "Frames keep dropping" would be false on Apple. The sentence there is:
+
+| Sentence | Suggestion |
+| --- | --- |
+| The picture keeps falling behind during playback. | Try a lower quality, when the viewer can choose one. |
+
+**The evidence is the lag itself:** the playback clock minus the display time of
+the newest frame, from the video output the player already keeps on its item. It
+needs no expected frame rate. That matters because the server names one only for
+video it encodes, and a copied or directly played original is where a device is
+most likely to be overloaded.
+
+**First, log only.** `PictureLagMonitor` takes a reading every 2 seconds, after 4
+seconds of undisturbed playback, and never during a seek, resume, stream change,
+external playback, picture in picture or the background. The lag is in real time
+at any playback speed. It posts a `picture_lag` client log:
+
+- when two readings in a row are at least 0.5 seconds late, at most once a
+  minute;
+- once a minute while that lasts;
+- when two readings in a row are under 0.5 seconds again;
+- as a summary when the item is replaced or stopped, if it had at least 5
+  readings.
+
+A reading with no new frame counts as unread, not as no lag. These numbers are
+starting points; the device checks settle them.
+
+**Before the sentence is drawn,** on an iPhone and an Apple TV:
+
+- a real title the device cannot keep up with, for more than 2 minutes, to see
+  whether the lag levels off and whether the dropped count then rises;
+- 30 minutes each of normal 23.976, 25, 29.97, 50 and 59.94 fps titles, with no
+  `behind` line;
+- variable frame rate, interlaced sources and a speed of 1.5;
+- seeking, pausing, and coming back from the background, picture in picture and
+  AirPlay;
+- HDR and Dolby Vision, where the output may give no frame to read, and Apple
+  TV's frame-rate matching;
+- memory, in the app and in the system's display process, with and without the
+  readings. On the iPhone Air this is done for 35 seconds of 4K at 60 fps SDR and
+  24 fps HDR10: the display process peaked at 373 to 388 MB with the readings and
+  369 to 412 MB without. The long titles above still need it, and so does Apple
+  TV.
+
+Auto's trigger on Apple still waits for dropped frames, so it does not see this
+either. The server also refuses decode evidence that names no dropped frames.
+That needs its own change to both.

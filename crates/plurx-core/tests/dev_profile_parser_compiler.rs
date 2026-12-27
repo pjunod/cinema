@@ -88,3 +88,19 @@ fn every_parser_compile_crate_is_optimized_in_the_dev_profile() {
          inside the macOS parser compile"
     );
 }
+
+/// Tests that open a store spend their time in SQLite's parser, replaying the
+/// schema history: at -O0 that doubled the CPU of every one of them.
+#[test]
+fn bundled_sqlite_is_optimized_in_the_dev_profile() {
+    let manifest = parse("Cargo.toml", include_str!("../../../Cargo.toml"));
+    let level = manifest["profile"]["dev"]["package"]
+        .get("libsqlite3-sys")
+        .and_then(|package| package.get("opt-level"))
+        .and_then(toml::Value::as_integer);
+    assert_eq!(
+        level,
+        Some(3),
+        "keep `[profile.dev.package.libsqlite3-sys] opt-level = 3` in the workspace Cargo.toml"
+    );
+}

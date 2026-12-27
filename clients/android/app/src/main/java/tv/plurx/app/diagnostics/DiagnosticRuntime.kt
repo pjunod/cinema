@@ -26,7 +26,9 @@ internal object DiagnosticRuntime {
     private lateinit var store: DiagnosticStore
     private lateinit var platform: DiagnosticPlatform
     lateinit var recorder: DiagnosticRecorder; private set
-    private val owner = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    /** Made by the first report task: every API request names [record], and
+     * that alone must not need a Main dispatcher. */
+    private val owner by lazy { CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate) }
     private var workRevision = 0L
     private var localExportRevision = 0L
     private var localExport: DiagnosticLocalExport? = null
