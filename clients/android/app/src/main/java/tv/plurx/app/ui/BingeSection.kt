@@ -477,6 +477,8 @@ internal fun BingeHomeRail(
     rowFocusRequester: FocusRequester?,
     previousRowFocusRequester: FocusRequester?,
     nextRowFocusRequester: FocusRequester?,
+    /** The page's own hold on a card, given the show it stands for. */
+    cardModifier: @Composable (Item) -> Modifier = { Modifier },
     onOpenItem: (Long) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
@@ -515,7 +517,7 @@ internal fun BingeHomeRail(
         previousRowFocusRequester = previousRowFocusRequester,
         nextRowFocusRequester = nextRowFocusRequester,
         captions = { card -> bingeRailLines(card, home.shows.getValue(card.show).title, me, home.people) },
-        cardModifier = { card -> Modifier.focusRequester(requester(card.id)) },
+        cardModifier = { card -> Modifier.focusRequester(requester(card.id)).then(cardModifier(home.shows.getValue(card.show))) },
         onOpen = { card ->
             when (card) {
                 is BingeRailCard.Plan -> onOpenItem(card.show)

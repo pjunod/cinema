@@ -3699,6 +3699,7 @@ async fn local_operations_reads_cached_worker_capacity_and_never_refreshes_it() 
     sample.children = vec!["private process purpose".into()];
     sample.child_count = 1;
     sample.analysis_engine = Some("a".repeat(64));
+    sample.analysis_build = Some("private build".into());
     state.peer_status_cache.store_local_workers(sample);
     state
         .store
@@ -3713,6 +3714,7 @@ async fn local_operations_reads_cached_worker_capacity_and_never_refreshes_it() 
     );
     assert!(workers.children.is_empty());
     assert!(workers.analysis_engine.is_none());
+    assert!(workers.analysis_build.is_none());
     assert_eq!(workers.child_count, 1);
     tokio::time::advance(PEER_STATUS_CACHE_TTL).await;
     assert!(

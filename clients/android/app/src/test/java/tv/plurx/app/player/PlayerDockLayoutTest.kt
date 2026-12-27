@@ -275,7 +275,7 @@ class PlayerDockLayoutTest {
                         releaseDate = "Mar 18, 2016", runtimeLabel = "1h 2m", overview = overview,
                         positionMs = 121_000, durationMs = 3_726_000, pendingMs = case.scrubMs, previews = previews, isPlaying = true, requestInitialFocus = false,
                         touchpad = DockTouchpad(case.touchpad, {}, WindowBrightness(null), {}) { ScrubChapter("The Pilot Boat", null).takeIf { case.episode } },
-                        mediaFacts = listOf(MediaFact(MediaFactKind.Resolution, "2160P"), MediaFact(MediaFactKind.DynamicRange, "Dolby Vision"), MediaFact(MediaFactKind.Audio, "DD 5.1")),
+                        mediaFacts = listOf(MediaFact(MediaFactKind.Resolution, "4K"), MediaFact(MediaFactKind.DynamicRange, "Dolby Vision"), MediaFact(MediaFactKind.Audio, "DD 5.1")),
                         onNextEpisode = if (case.episode && !stage.hasCompanion) ({}) else null,
                         onShowCompanion = if (!case.companionShown) ({}) else null,
                         onClose = {}, onPlayPause = {}, onSeekBack30 = {}, onSeekBack = {}, onSeekForward = {}, onSeekForward30 = {},

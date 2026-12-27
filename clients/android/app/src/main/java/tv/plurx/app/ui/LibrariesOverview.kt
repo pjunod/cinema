@@ -159,6 +159,8 @@ internal fun MeridianLibraries(
     lastOpened: Set<Long> = emptySet(),
     onOpenItem: (Long) -> Unit = {},
     error: String? = null,
+    /** The way to libraries other Cinemas share, where the shell has no destination for them. */
+    onSharedLibraries: (() -> Unit)? = null,
 ) {
     val now = System.currentTimeMillis() / 1000
     val cards = libraries.map { library ->
@@ -173,19 +175,22 @@ internal fun MeridianLibraries(
     }
     val header: @Composable (Modifier) -> Unit = { modifier ->
         Column(modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text("Libraries", style = MaterialTheme.typography.headlineMedium)
+            if (LocalEncoreTouch.current) EncorePageTitle("Libraries") else Text("Libraries", style = MaterialTheme.typography.headlineMedium)
             if (libraries.isNotEmpty()) Text(librariesHeaderLine(libraries, totals), color = Muted, style = MaterialTheme.typography.bodyMedium)
             notice?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
+            onSharedLibraries?.let { SharedLibrariesEntry(it) }
         }
     }
     val formFactor = currentFormFactor()
     val television = formFactor == FormFactor.Television
+    val touch = LocalEncoreTouch.current
     // The shell pads for its own chrome; the status bar and cutouts are the screen's.
     val screen = Modifier.fillMaxSize().then(
         if (television) Modifier
+        else if (touch) Modifier.encorePageSides().windowInsetsPadding(safeDisplayInsets().only(WindowInsetsSides.Top))
         else Modifier.windowInsetsPadding(safeDisplayInsets().only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)).navigationBarsPadding(),
     )
-    val side = if (television) mediaRowSide(formFactor, LocalShellStartInset.current) else formFactor.horizontalPadding()
+    val side = if (television) rowSide() else pageSide()
     when {
         cards.isEmpty() -> Column(screen.padding(horizontal = side, vertical = 16.dp)) {
             header(Modifier)
@@ -198,7 +203,7 @@ internal fun MeridianLibraries(
                 columns = if (formFactor == FormFactor.Compact) GridCells.Fixed(1) else GridCells.Adaptive(360.dp),
                 state = rememberLazyGridState(),
                 modifier = screen,
-                contentPadding = PaddingValues(start = side, end = side, top = 16.dp, bottom = 24.dp),
+                contentPadding = PaddingValues(start = side, end = side, top = 16.dp, bottom = if (touch) 16.dp + encoreCovered() else 24.dp + LocalShellInsets.current.bottom),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
@@ -236,7 +241,7 @@ private fun KindTile(kind: String, size: androidx.compose.ui.unit.Dp) {
 
 @Composable
 private fun LastOpenedMark(modifier: Modifier = Modifier) {
-    Text("Last opened", color = Accent, style = MaterialTheme.typography.labelMedium, modifier = modifier)
+    Text("Last opened", color = if (LocalEncoreTouch.current) Muted else Accent, style = MaterialTheme.typography.labelMedium, modifier = modifier)
 }
 
 /** Artwork, or a neutral block where there is none yet. */
@@ -275,7 +280,7 @@ private fun LibraryCard(card: LibraryCardModel, onLibrary: (Library) -> Unit) {
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     repeat(if (card.items.isEmpty()) 6 else minOf(card.items.size, 6)) { index ->
-                        Artwork(card.items.getOrNull(index), landscape, Modifier.size(if (landscape) 160.dp else 60.dp, 90.dp).clip(RoundedCornerShape(8.dp)))
+                        Artwork(card.items.getOrNull(index), landscape, Modifier.size(if (landscape) 160.dp else 60.dp, 90.dp).clip(if (LocalEncoreTouch.current) encoreCorner(8.dp) else RoundedCornerShape(8.dp)))
                     }
                 }
             }
@@ -298,7 +303,8 @@ private fun LibraryCard(card: LibraryCardModel, onLibrary: (Library) -> Unit) {
  *   left from).
  * - Up from a poster returns to the card the row belongs to, never a diagonal
  *   neighbour. The row has no View all: its card opens the library.
- * - Up from a card reaches the shell's tab pill.
+ * - Up from a card reaches Shared libraries under the title when the page has
+ *   it (Encore), then the shell's tab pill.
  * - Select opens; focus alone only changes which library the Latest row shows.
  * - Back is never consumed here: it goes to the NavHost.
  */
@@ -310,7 +316,7 @@ private fun TvLibraries(
     onOpenItem: (Long) -> Unit,
     lastOpened: Set<Long>,
 ) {
-    val side = mediaRowSide(FormFactor.Television, LocalShellStartInset.current)
+    val side = rowSide()
     val libraries = cards.map { it.library }
     val start = defaultLibraryIndex(libraries, lastOpened)
     var focusedId by rememberSaveable { mutableStateOf<Long?>(null) }

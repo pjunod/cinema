@@ -666,7 +666,7 @@ test("Home render generations refuse out-of-order route completions", async () =
   const phases = [];
   const api = (url) => new Promise((resolve, reject) => requests.push({ url, resolve, reject }));
   const harness = new Function(
-    "document", "location", "api", "homeGroup", "buildHomeSections", "layoutChrome", "layoutView", "wireRails", "restoreScroll", "setPagePhase", "registerLayoutPresentation", "homeRowsArrived", "bingeHomeRail", "bingeWatchHome",
+    "document", "location", "api", "homeGroup", "buildHomeSections", "layoutChrome", "layoutView", "wireRails", "restoreScroll", "setPagePhase", "registerLayoutPresentation", "homeRowsArrived", "bingeHomeRail", "bingeWatchHome", "titleLogoKeep",
     `let PAGE_RENDER_GENERATION=0,PHOTO_SET=[],LB_AT=-1;
      ${shippedTopLevelSource("viewHome")};
      return {viewHome,navigate:(hash)=>{location.hash=hash;PAGE_RENDER_GENERATION++;}};`,
@@ -678,6 +678,8 @@ test("Home render generations refuse out-of-order route completions", async () =
     (page, value) => { page.homeRows = value; return false; },
     // The Binging rail has its own read (pages/binge.js); Home only waits on it.
     () => Promise.resolve(null), () => {},
+    // A logo already on screen moves into the new markup (detail/helpers.js).
+    () => {},
   );
 
   const current = harness.viewHome();
