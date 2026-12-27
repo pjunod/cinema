@@ -2,8 +2,8 @@
 
 This directory is the crates.io `hiqlite` 0.14.0 package, licensed under
 Apache-2.0. Plurx carries forty-one patches for clustered deployments. An
-upstream release can retire the twelve generic bugs and the one dependency-only
-constraint. Twenty-six patches encode Plurx policies.
+upstream release can retire the thirteen generic bugs and the one dependency-only
+constraint. Twenty-seven patches encode Plurx policies.
 
 **Owner:** Paul Junod (repository owner). `pending M6` means the generic fix
 still needs a public upstream issue or pull request; it is deliberately not a
@@ -752,14 +752,22 @@ patch description remains the historical/local contract; row 19 stays
   skipped entries without a log line and with zero lag, and its replica stayed
   different for good. A failure every node shares (a constraint, a missing
   table) is still answered once and passed. A damaged file, or a batch that
-  failed after its first statement, stops the core, keeps the lock file and
-  refuses snapshots, so the next start rebuilds the database. The
+  failed after it changed something, stops the core, keeps the lock file and
+  refuses snapshots, so the next start rebuilds the database. Every teardown
+  releases a held entry before it waits for the snapshot executor, so a node
+  can stop, or give up a startup, while its disk is full; the entry applies at
+  the next start. A stop that cannot record the applied index keeps the lock
+  file instead of panicking. Entries that commit during a hold wait in
+  OpenRaft's unbounded apply queue, and a holding leader stays leader. The
   `a_full_disk_holds_the_entry_until_it_applies`,
   `a_failure_every_node_shares_is_answered_and_passed`,
-  `a_node_holding_an_entry_still_stops` and
+  `a_node_holding_an_entry_still_stops`,
+  `a_cancelled_startup_releases_the_entry_it_holds`,
+  `a_stop_that_cannot_record_the_index_forces_a_rebuild` and
   `a_half_applied_batch_stops_the_node_and_forces_a_rebuild` tests cover it.
   Files: `src/store/state_machine/sqlite/writer.rs`,
-  `src/store/state_machine/sqlite/state_machine.rs`, `src/error.rs`.
+  `src/store/state_machine/sqlite/state_machine.rs`, `src/error.rs`,
+  `src/startup_cleanup.rs`, `src/client/mgmt.rs`.
 
 Remove this vendor when both halves of its exit hold. First, the rows an
 upstream release can retire (rows 1, 8, 9, 10, 11, 17, 18, 19, 26, 28, 32, 34, 36 and 41: the

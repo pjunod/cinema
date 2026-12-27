@@ -377,7 +377,9 @@ CREATE TABLE IF NOT EXISTS _metadata
                                         "Error binding param on position {} to query {}: {:?}",
                                         idx, q.sql, err
                                     );
-                                    params_err = Some(Error::QueryParams(err.to_string().into()));
+                                    params_err = Some(apply_error(err, |err| {
+                                        Error::QueryParams(err.to_string().into())
+                                    }));
                                     break;
                                 }
 
@@ -385,12 +387,19 @@ CREATE TABLE IF NOT EXISTS _metadata
                             }
 
                             if let Some(err) = params_err {
+                                let res = hold_entry_on_local_failure(
+                                    Err(err),
+                                    &conn,
+                                    &mut sm_data,
+                                    previous,
+                                    &mut needs_rebuild,
+                                );
                                 publish_then_send(
                                     &mark,
                                     Some(&conn),
                                     sm_data.last_applied_log_id,
                                     q.tx,
-                                    Err(err),
+                                    res,
                                     WriterReply::Execute,
                                 );
                                 continue;
@@ -486,7 +495,9 @@ CREATE TABLE IF NOT EXISTS _metadata
                                         "Error binding param on position {} to query {}: {:?}",
                                         idx, q.sql, err
                                     );
-                                    params_err = Some(Error::QueryParams(err.to_string().into()));
+                                    params_err = Some(apply_error(err, |err| {
+                                        Error::QueryParams(err.to_string().into())
+                                    }));
                                     break;
                                 }
 
@@ -494,12 +505,19 @@ CREATE TABLE IF NOT EXISTS _metadata
                             }
 
                             if let Some(err) = params_err {
+                                let res = hold_entry_on_local_failure(
+                                    Err(err),
+                                    &conn,
+                                    &mut sm_data,
+                                    previous,
+                                    &mut needs_rebuild,
+                                );
                                 publish_then_send(
                                     &mark,
                                     Some(&conn),
                                     sm_data.last_applied_log_id,
                                     q.tx,
-                                    Err(err),
+                                    res,
                                     WriterReply::ExecuteReturning,
                                 );
                                 continue;
@@ -632,12 +650,15 @@ CREATE TABLE IF NOT EXISTS _metadata
                                 match param.into_sql_txn_ctx(ctx) {
                                     Ok(param) => {
                                         if let Err(err) = stmt.raw_bind_parameter(idx, param) {
-                                            let err = format!(
-                                                "Error binding param on position {idx} to query \
-                                                {sql}: {err:?}"
-                                            );
-                                            query_err =
-                                                Some(Error::QueryParams(err.to_string().into()));
+                                            query_err = Some(apply_error(err, |err| {
+                                                Error::QueryParams(
+                                                    format!(
+                                                        "Error binding param on position {idx} \
+                                                        to query {sql}: {err:?}"
+                                                    )
+                                                    .into(),
+                                                )
+                                            }));
                                             break 'outer;
                                         }
                                     }
@@ -715,6 +736,9 @@ CREATE TABLE IF NOT EXISTS _metadata
                         if let Some(err) = query_err {
                             let rollback_succeeded = match txn.rollback() {
                                 Ok(()) => true,
+                                // SQLite already rolled back by itself, as it
+                                // does for a full disk.
+                                Err(_) if conn.is_autocommit() => false,
                                 Err(e) => {
                                     error!("Error during txn rollback: {:?}", e);
                                     false
@@ -793,6 +817,7 @@ CREATE TABLE IF NOT EXISTS _metadata
                             info!("Query::Batch:\n{}", req.sql);
                         }
 
+                        let before = image_change_marks(&conn);
                         let mut batch = Batch::new(&conn, req.sql.as_ref());
                         // we can at least assume 2 statements in a batch execute
                         let mut res = Vec::with_capacity(2);
@@ -803,14 +828,14 @@ CREATE TABLE IF NOT EXISTS _metadata
                             match batch.next() {
                                 Ok(Some(mut stmt)) => match stmt.execute([]) {
                                     Err(e) if local_failure_kind(&e).is_some() => {
-                                        err = Some(batch_local_failure(e, res.is_empty()));
+                                        err = Some(apply_error(e, Error::from));
                                         break;
                                     }
                                     done => res.push(done.map_err(Error::from)),
                                 },
                                 Ok(None) => break,
                                 Err(e) if local_failure_kind(&e).is_some() => {
-                                    err = Some(batch_local_failure(e, res.is_empty()));
+                                    err = Some(apply_error(e, Error::from));
                                     break;
                                 }
                                 Err(e) => {
@@ -820,9 +845,13 @@ CREATE TABLE IF NOT EXISTS _metadata
                             }
                         }
 
+                        let unchanged = before.is_some() && before == image_change_marks(&conn);
+                        let err = err.map(|err| batch_local_failure(err, unchanged));
                         // DDL and table rebuilds travel here; the hook reports
                         // them under a temporary name or not at all.
-                        mark.note_every_table();
+                        if !unchanged {
+                            mark.note_every_table();
+                        }
                         if let Some(err) = err {
                             let res = hold_entry_on_local_failure(
                                 Err(err),
@@ -1171,8 +1200,15 @@ CREATE TABLE IF NOT EXISTS _metadata
                 "This node's database is damaged or half-applied: keeping the lock file, so \
                  the next start rebuilds it from the snapshot and the log"
             );
-        } else {
-            persist_metadata(&conn, &sm_data).expect("Error persisting metadata");
+        } else if let Err(error) = persist_metadata(&conn, &sm_data) {
+            // The rows are ahead of the index recorded beside them, so a start
+            // that trusted this image would apply entries twice.
+            error!(
+                ?error,
+                "This node's storage refuses the applied index: keeping the lock file, so the \
+                 next start rebuilds the database from the snapshot and the log"
+            );
+            needs_rebuild = true;
         }
 
         if let Err(err) = conn.execute("PRAGMA optimize", []) {
@@ -1267,13 +1303,19 @@ fn migration_error(error: rusqlite::Error) -> Error {
     apply_error(error, Error::from)
 }
 
-/// A batch commits statement by statement, so it can run again only when its
-/// first statement is the one that failed.
-fn batch_local_failure(error: rusqlite::Error, nothing_applied: bool) -> Error {
-    match apply_error(error, Error::from) {
+/// What moves when a statement changes this image: the rows this connection
+/// has changed, and the schema cookie. `None` when they cannot be read.
+fn image_change_marks(conn: &rusqlite::Connection) -> Option<(u64, i64)> {
+    Some((conn.total_changes(), schema_version(conn)?))
+}
+
+/// A batch commits statement by statement, so it can run again only while
+/// none of its statements has changed the image.
+fn batch_local_failure(error: Error, unchanged: bool) -> Error {
+    match error {
         Error::LocalStorage { message, rebuild } => Error::LocalStorage {
             message,
-            rebuild: rebuild || !nothing_applied,
+            rebuild: rebuild || !unchanged,
         },
         error => error,
     }

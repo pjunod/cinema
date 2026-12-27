@@ -307,6 +307,14 @@ cluster-wal-check: # Run exact Hiqlite and WAL recovery regressions
 	  --lib -- --exact
 	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
 	  --no-default-features --features auto-heal,cache,macros,sqlite \
+	  store::state_machine::sqlite::state_machine::held_entry_contracts::a_cancelled_startup_releases_the_entry_it_holds \
+	  --lib -- --exact
+	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
+	  --no-default-features --features auto-heal,cache,macros,sqlite \
+	  store::state_machine::sqlite::state_machine::held_entry_contracts::a_stop_that_cannot_record_the_index_forces_a_rebuild \
+	  --lib -- --exact
+	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
+	  --no-default-features --features auto-heal,cache,macros,sqlite \
 	  store::state_machine::sqlite::state_machine::held_entry_contracts::a_half_applied_batch_stops_the_node_and_forces_a_rebuild \
 	  --lib -- --exact
 	PLURX_EXPECT_TEST_COUNT=3 $(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \

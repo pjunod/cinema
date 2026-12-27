@@ -900,8 +900,8 @@ impl StateMachineSqlite {
     /// outcome here but applying it too. While a full disk or an I/O error
     /// lasts, the entry is retried and the applied index stays behind it: the
     /// node reports lag, and catches up by itself once the storage recovers.
-    /// The error returned instead, when the image is damaged or the writer has
-    /// stopped, stops this node's Raft core rather than skip the entry.
+    /// The error returned instead, when the image is damaged or this node is
+    /// stopping, stops this node's Raft core rather than skip the entry.
     async fn apply_until_stored<T>(
         &self,
         log_id: &LogId<NodeId>,
@@ -957,7 +957,16 @@ impl StateMachineSqlite {
                 );
                 reported = Some(std::time::Instant::now());
             }
-            time::sleep(delay).await;
+            // Only between attempts: the entry is not applied here, so a node
+            // that is stopping can leave it for its next start.
+            tokio::select! {
+                () = time::sleep(delay) => {}
+                () = self.storage_owner.held_entries_released() => {
+                    return Err(stopped(format!(
+                        "this node is stopping before its storage accepted the entry: {message}"
+                    )));
+                }
+            }
             delay = (delay * 2).min(APPLY_RETRY_MAX);
         }
     }
@@ -2628,14 +2637,25 @@ mod held_entry_contracts {
 
     /// Bound the live database to `pages`, so the writer meets a genuine
     /// `SQLITE_FULL`. Asks the writer itself: the limit is per connection.
-    async fn limit_database_pages(write_tx: &flume::Sender<WriterRequest>, pages: u32, at: u64) {
+    async fn limit_database_pages(write_tx: &flume::Sender<WriterRequest>, pages: u32) {
+        set_writer_pragma(write_tx, format!("PRAGMA max_page_count={pages}")).await;
+    }
+
+    /// Runs beside the log: the applied index stays where it is.
+    async fn set_writer_pragma(write_tx: &flume::Sender<WriterRequest>, pragma: String) {
+        let (tx, rx) = oneshot::channel();
+        write_tx
+            .send_async(WriterRequest::MetadataRead(tx))
+            .await
+            .unwrap();
+        let applied = rx.await.unwrap().last_applied_log_id;
         let (tx, rx) = oneshot::channel();
         write_tx
             .send_async(WriterRequest::Query(writer::Query::ExecuteReturning(
                 writer::SqlExecuteReturning {
-                    sql: format!("PRAGMA max_page_count={pages}").into(),
+                    sql: pragma.into(),
                     params: vec![],
-                    last_applied_log_id: Some(LogId::new(CommittedLeaderId::new(3, 1), at)),
+                    last_applied_log_id: applied,
                     tx,
                 },
             )))
@@ -2657,7 +2677,7 @@ mod held_entry_contracts {
             .await
             .unwrap();
         // SQLite never lowers the limit below the current size: no new page.
-        limit_database_pages(&state.write_tx, 1, 1).await;
+        limit_database_pages(&state.write_tx, 1).await;
         state
     }
 
@@ -2686,6 +2706,12 @@ mod held_entry_contracts {
                 QueryWrite::Transaction(vec![full_disk_query("SELECT 1"), full_disk_query(INSERT)]),
             ),
             ("batch", QueryWrite::Batch(INSERT.into())),
+            (
+                "batch-unchanged-prefix",
+                QueryWrite::Batch(
+                    format!("CREATE TABLE IF NOT EXISTS leases (body BLOB); {INSERT}").into(),
+                ),
+            ),
         ];
         for (name, write) in writes {
             let root = std::env::temp_dir().join(format!("hiqlite-full-{name}-{}", Uuid::now_v7()));
@@ -2704,7 +2730,7 @@ mod held_entry_contracts {
             );
             assert!(!applying.is_finished(), "{name}: the entry was dropped");
 
-            limit_database_pages(&write_tx, 1_000_000, 1).await;
+            limit_database_pages(&write_tx, 1_000_000).await;
             let (replies, state) = time::timeout(Duration::from_secs(20), applying)
                 .await
                 .expect("the entry applies once there is space")
@@ -2749,49 +2775,140 @@ mod held_entry_contracts {
         fs::remove_dir_all(root).await.unwrap();
     }
 
-    /// Stopping a node whose disk is still full must neither wait for space
-    /// nor record the held entry as applied.
-    #[tokio::test]
-    async fn a_node_holding_an_entry_still_stops() {
-        let root = std::env::temp_dir().join(format!("hiqlite-held-stop-{}", Uuid::now_v7()));
-        let mut state = full_disk_state(&root).await;
-        let write_tx = state.write_tx.clone();
-        let applying = tokio::spawn(async move {
-            state
-                .apply([full_disk_entry(
-                    2,
-                    QueryWrite::Execute(full_disk_query(
-                        "INSERT INTO leases VALUES (zeroblob(262144))",
-                    )),
-                )])
-                .await
-        });
-        time::sleep(Duration::from_millis(300)).await;
-        let (ack, stopped) = oneshot::channel();
-        write_tx
-            .send_async(WriterRequest::Shutdown(ack))
-            .await
-            .unwrap();
-        stopped.await.expect("the writer stops");
-        time::timeout(Duration::from_secs(10), applying)
-            .await
-            .expect("the held apply ends with the writer")
-            .unwrap()
-            .expect_err("the entry was not applied");
+    const HELD_INSERT: &str = "INSERT INTO leases VALUES (zeroblob(262144))";
 
-        let state = new_test_state(root.to_str().unwrap(), "full.db")
+    /// Stopping a node whose disk is still full must not wait for space, and
+    /// must leave the entry for the next start, on both production teardowns.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_holding_an_entry_still_stops() {
+        for (retained, phase) in [
+            (true, crate::start::StartupPhase::ClockObservation),
+            (false, crate::start::StartupPhase::Normal),
+        ] {
+            let root = std::env::temp_dir().join(format!("hiqlite-held-stop-{}", Uuid::now_v7()));
+            fs::create_dir_all(&root).await.unwrap();
+            let client = held_node(&root, phase).await;
+            client
+                .execute("CREATE TABLE leases (body BLOB NOT NULL)", vec![])
+                .await
+                .unwrap();
+            let raft_db = &client.inner.state.as_ref().unwrap().raft_db;
+            limit_database_pages(&raft_db.sql_writer, 1).await;
+            let writing = client.clone();
+            let write = tokio::spawn(async move { writing.execute(HELD_INSERT, vec![]).await });
+            time::sleep(Duration::from_millis(300)).await;
+            assert!(!write.is_finished(), "the entry is held");
+
+            time::timeout(Duration::from_secs(20), async {
+                if retained {
+                    client.shutdown_retained_startup().await
+                } else {
+                    client.shutdown().await
+                }
+            })
             .await
+            .expect("a held entry does not hold the shutdown")
             .unwrap();
-        let (ack, metadata) = oneshot::channel();
-        state
-            .write_tx
-            .send_async(WriterRequest::MetadataRead(ack))
-            .await
-            .unwrap();
-        let applied = metadata.await.unwrap().last_applied_log_id;
-        assert_eq!(applied.map(|id| id.index), Some(1), "it applies again next");
+            write.abort();
+            let _ = write.await;
+            assert!(!root.join("db/state_machine/lock").exists(), "a clean stop");
+            drop(client);
+
+            let client = held_node(&root, crate::start::StartupPhase::ClockObservation).await;
+            let leases: i64 = client
+                .query_raw_one("SELECT COUNT(*) AS leases FROM leases", vec![])
+                .await
+                .unwrap()
+                .get("leases");
+            assert_eq!(leases, 1, "the next start applies the entry, once");
+            client.shutdown_retained_startup().await.unwrap();
+            drop(client);
+            fs::remove_dir_all(root).await.unwrap();
+        }
+    }
+
+    async fn held_node(root: &std::path::Path, phase: crate::start::StartupPhase) -> crate::Client {
+        let reserve = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (raft, api) = (reserve(), reserve());
+        let config = crate::NodeConfig {
+            node_id: 1,
+            nodes: vec![Node {
+                id: 1,
+                addr_raft: raft.local_addr().unwrap().to_string(),
+                addr_api: api.local_addr().unwrap().to_string(),
+            }],
+            data_dir: root.join("db").to_string_lossy().into_owned().into(),
+            listen_addr_api: "127.0.0.1".into(),
+            listen_addr_raft: "127.0.0.1".into(),
+            secret_raft: "held-entry-raft-secret".into(),
+            secret_api: "held-entry-api-secret".into(),
+            ..Default::default()
+        };
+        drop((raft, api));
+        let client =
+            crate::start::start_node_inner::<crate::empty::Empty>(Box::new(config), None, phase)
+                .await
+                .unwrap();
+        client.wait_until_healthy_db().await;
+        client
+    }
+
+    /// `Raft::new` applies the committed tail inline, so a cancelled startup
+    /// has to end that wait too, or its cleanup never finishes.
+    #[tokio::test]
+    async fn a_cancelled_startup_releases_the_entry_it_holds() {
+        let root = std::env::temp_dir().join(format!("hiqlite-held-start-{}", Uuid::now_v7()));
+        let mut state = full_disk_state(&root).await;
+        let writer = state.write_tx.clone();
+        let producers = state.storage_owner.drain();
+        let wal = hiqlite_wal::LogStore::<TypeConfigSqlite>::start_staged(
+            root.join("wal").to_string_lossy().into_owned(),
+            hiqlite_wal::LogSync::Immediate,
+            1024 * 1024,
+        )
+        .await
+        .unwrap();
+        let startup = tokio::spawn(crate::startup_cleanup::construct_db_raft(
+            async move {
+                let error = state
+                    .apply([full_disk_entry(
+                        2,
+                        QueryWrite::Execute(full_disk_query(HELD_INSERT)),
+                    )])
+                    .await
+                    .expect_err("the entry was not applied");
+                Err(openraft::error::Fatal::StorageError(error))
+            },
+            producers,
+            wal.shutdown_handle(),
+            writer.clone(),
+            None,
+        ));
+        time::sleep(Duration::from_millis(300)).await;
+        startup.abort();
+        assert!(startup.await.is_err_and(|error| error.is_cancelled()));
+        time::timeout(Duration::from_secs(20), async {
+            while !writer.is_disconnected() {
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the cleanup reaches the writer");
+        assert!(!root.join("state_machine/lock").exists());
+        drop(wal);
+        fs::remove_dir_all(root).await.unwrap();
+    }
+
+    /// The disk can refuse the applied index itself. The rows are then ahead
+    /// of the recorded index, so the image must not be trusted again.
+    #[tokio::test]
+    async fn a_stop_that_cannot_record_the_index_forces_a_rebuild() {
+        let root = std::env::temp_dir().join(format!("hiqlite-held-index-{}", Uuid::now_v7()));
+        let state = full_disk_state(&root).await;
+        set_writer_pragma(&state.write_tx, "PRAGMA query_only=1".to_owned()).await;
         shutdown_state(&state).await;
         drop(state);
+        assert!(root.join("state_machine/lock").exists());
         fs::remove_dir_all(root).await.unwrap();
     }
 

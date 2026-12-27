@@ -14,6 +14,7 @@ pub(crate) type Keepalive = Option<std::sync::Arc<dyn Send + Sync>>;
 pub(crate) struct SqliteStorageOwner {
     lifetime: tokio::sync::watch::Sender<()>,
     retirement: tokio::sync::watch::Sender<bool>,
+    held_entries: tokio::sync::watch::Sender<bool>,
 }
 
 #[cfg(feature = "sqlite")]
@@ -22,6 +23,7 @@ impl Default for SqliteStorageOwner {
         Self {
             lifetime: tokio::sync::watch::channel(()).0,
             retirement: tokio::sync::watch::channel(false).0,
+            held_entries: tokio::sync::watch::channel(false).0,
         }
     }
 }
@@ -32,15 +34,27 @@ impl SqliteStorageOwner {
         SqliteStorageDrain {
             lifetime: self.lifetime.subscribe(),
             retirement: self.retirement.clone(),
+            held_entries: self.held_entries.clone(),
         }
     }
 
     pub(crate) async fn retirement_requested(&self) {
-        let mut retirement = self.retirement.subscribe();
-        while !*retirement.borrow_and_update() {
-            if retirement.changed().await.is_err() {
-                return;
-            }
+        requested(&self.retirement).await;
+    }
+
+    /// Plurx patch 41: the node is stopping, so an apply waiting for its
+    /// storage to recover gives up the wait.
+    pub(crate) async fn held_entries_released(&self) {
+        requested(&self.held_entries).await;
+    }
+}
+
+#[cfg(feature = "sqlite")]
+async fn requested(signal: &tokio::sync::watch::Sender<bool>) {
+    let mut signal = signal.subscribe();
+    while !*signal.borrow_and_update() {
+        if signal.changed().await.is_err() {
+            return;
         }
     }
 }
@@ -50,6 +64,7 @@ impl SqliteStorageOwner {
 pub(crate) struct SqliteStorageDrain {
     lifetime: tokio::sync::watch::Receiver<()>,
     retirement: tokio::sync::watch::Sender<bool>,
+    held_entries: tokio::sync::watch::Sender<bool>,
 }
 
 #[cfg(feature = "sqlite")]
@@ -57,7 +72,15 @@ impl SqliteStorageDrain {
     /// Stop only work still waiting for snapshot storage admission. Accepted
     /// applies, installs, builds and publication retain their full lifetimes.
     pub(crate) fn request_retirement(&self) {
+        self.release_held_entries();
         self.retirement.send_replace(true);
+    }
+
+    /// Plurx patch 41: end the wait of an entry this node's storage refuses.
+    /// Every teardown calls this before it waits for the snapshot executor,
+    /// whose accepted install can be queued behind that entry.
+    pub(crate) fn release_held_entries(&self) {
+        self.held_entries.send_replace(true);
     }
 
     pub(crate) async fn wait(&self) {
@@ -232,6 +255,7 @@ impl StartupStorageOwner {
         self.protect(async move {
             stopped.store(true, Ordering::Relaxed);
             snapshots.request_shutdown();
+            producers.release_held_entries();
             // Never cancel an accepted durable snapshot to satisfy a caller
             // deadline. Retain this owner until it releases storage ownership.
             while !snapshots.wait_for_shutdown(Duration::from_secs(5)).await {

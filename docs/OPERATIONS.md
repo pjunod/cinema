@@ -3008,21 +3008,22 @@ response is incompatible.
 
 #### A node that cannot store a committed entry
 
-When a node's disk is full, or its database file returns an I/O error, the
-node cannot apply what the cluster has committed. It holds that entry, tries
-again until it succeeds, and applies nothing after it. Its apply lag grows,
-and its log says `this node cannot store a committed entry`, repeated every
-30 seconds. Free the space: the node logs `applied the held entry` and catches
-up by itself. Restarting it does not help while the disk is full. If the node
-is the leader, replicated writes wait with it.
+A node whose disk is full, or whose database file returns an I/O error, holds
+the committed entry it cannot apply and tries again. Its apply lag grows, and
+it logs `this node cannot store a committed entry` every 30 seconds. Free the
+space soon: waiting entries are kept in memory. The node then logs `applied the
+held entry` and catches up by itself.
 
-If the log says `this node's database is damaged or half-applied`, the process
-exits, and its next start rebuilds the database from its snapshot and log.
+- **Do not restart it while the disk is full.** The next start meets the same
+  entry before the node rejoins, and can time out or rebuild the database.
+- **If it is the leader**, replicated writes in the whole cluster wait with it.
 
-Builds before this change skipped the entry instead: no log line, zero lag,
-and a replica that stayed different from the others. Freeing space or
-restarting does not repair such a node, because its own snapshot carries the
-difference. It has to be rebuilt from a voter.
+`this node's database is damaged or half-applied` means the process exits and
+its next start rebuilds the database from its own snapshot and log. If it exits
+again at the same index, that snapshot is damaged: rebuild from another voter.
+
+Older builds skipped the entry with no log line and zero lag. A restart does
+not repair such a replica; rebuild it from a voter.
 
 #### Daily cluster check
 
