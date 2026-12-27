@@ -1169,6 +1169,40 @@ async fn transfer_startup_burst_reads_full_windows_before_epoch_pacing() {
     projections.abort();
 }
 
+/// Background work shares a source only while its foreground reader publishes
+/// a current grant, so a burst that outlives its epoch must renew it.
+#[tokio::test]
+async fn a_startup_burst_renews_the_grant_it_outlives() {
+    let window = SOURCE_WINDOW_CONTROL;
+    let bytes = vec![7; 3 * window];
+    let (observer, owner) = SourceObserver::transfer_fixture(bytes.len() as u64);
+    let (input, _file, _budget) = input_with_observer(&bytes, window, None, Some(observer)).await;
+    let projections = owner.accept_projections();
+    read_source(&input.state, 0, bytes.len() as u64)
+        .await
+        .expect("first burst read");
+    let expired = {
+        let mut budget = input.state.budget.lock().await;
+        let grant = budget.grant.as_mut().expect("published grant");
+        grant.epoch_id -= 2;
+        grant.expires_at_ms -= 2 * crate::source_custody::SERVICE_EPOCH_MS;
+        grant.epoch_id
+    };
+    read_source(&input.state, window as u64, 2 * window as u64)
+        .await
+        .expect("burst read in a later epoch");
+    let budget = input.state.budget.lock().await;
+    let renewed = budget.grant.as_ref().expect("renewed grant");
+    assert!(
+        renewed.epoch_id > expired,
+        "the burst left an expired grant"
+    );
+    assert_eq!(budget.used, 0, "the burst was charged to the epoch grant");
+    drop(budget);
+    input.close_and_wait().await.expect("close source");
+    projections.abort();
+}
+
 /// Bytes of index in an hour of 24 fps MP4. A probe reads it once, and a
 /// producer with a video and an audio demuxer reads it twice.
 const HOUR_OF_MP4_INDEX: u64 = 5 * 1024 * 1024 / 2;

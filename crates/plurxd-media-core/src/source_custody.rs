@@ -141,10 +141,14 @@ pub(crate) const BACKGROUND_QUANTUM: u64 = 1_048_576;
 /// with two demuxers. A grant sized from the bitrate alone made such a title
 /// sleep out the rest of the epoch in the middle of its own index.
 ///
-/// 16 MiB covers two demuxers on a three-hour film and is what an ordinary
-/// 9 Mbps title may already read in its first epoch. It is spent once per
-/// opened input. Direct and shared transfers register once per range request,
-/// so they must keep ignoring it: repeated ranges would escape pacing.
+/// 16 MiB is what an ordinary 9 Mbps title may already read in its first
+/// epoch. Read in transport chunks, as probes and two-demuxer producers do,
+/// it covers that index twice for a three-hour film. An input with larger
+/// windows is charged a whole window per seek, so it covers fewer opens.
+///
+/// It is granted per opened input, including an input reopened in a loop.
+/// Direct and shared transfers register once per range request, so they must
+/// keep ignoring it: repeated ranges would escape pacing.
 const CONTAINER_OPEN_BYTES: u64 = 16 * 1024 * 1024;
 
 pub use plurxd_admission::source_budget::source_pressure_changed;
