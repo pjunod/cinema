@@ -1,0 +1,27 @@
+# A choice panel asked for 460 pt whatever screen it was on, so it ran off
+# both edges of a phone.
+[[fixes]]
+id = "apple.choice-panel-fits-the-screen"
+commits = ["6994f7500038e496f6200904c9e3b092fe839a31"]
+source = "clients/apple/Sources/RemoteNavigationViews.swift"
+source_anchor = "return min(preferred, max(0, available - 2 * screenMargin))"
+test = "clients/apple/Tests/RemoteChoicePanelLayoutTests.swift"
+test_anchor = "func testAPanelIsNeverWiderThanTheScreen() {"
+
+# A Marquee Home row on Apple TV was re-entered on its first card.
+[[fixes]]
+id = "apple.marquee-tv-row-reentry"
+commits = ["2e025519b705abda59964e9532d69ef16b1acbaf"]
+source = "clients/apple/Sources/Marquee.swift"
+source_anchor = ".defaultFocus(focus, MarqueeCardFocus(shelf: shelf, item: remembered ?? items[0].id), priority: .userInitiated)"
+test = "clients/apple/UITests/TVMarqueeNavigationTests.swift"
+test_anchor = "func testAHomeRowIsReenteredOnTheCardItWasLeftOn() throws {"
+
+# A focused Marquee pill's label cast its own shadow on the white fill.
+[[fixes]]
+id = "apple.marquee-tv-pill-shadow"
+commits = ["4e402df80f5edf543011c5f451709abb0359acb0"]
+source = "clients/apple/Sources/Marquee.swift"
+source_anchor = "// One picture, or the label casts its own shadow on the fill."
+test = "clients/apple/UITests/TVMarqueeNavigationTests.swift"
+test_anchor = "func testAFocusedTabIsEvenlyWhite() throws {"

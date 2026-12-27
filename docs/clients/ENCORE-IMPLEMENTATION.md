@@ -225,3 +225,35 @@ Building the probe's test APK needs `src/debug`'s `MeridianTestActivity`
 lent to the `capabilityProbe` variant and a 5 GB Gradle heap; neither is
 changed in this branch.
 
+### Apple TV browse screens, 2026-12-26
+
+Home (arrival and browsing), library, title page, track panel, search and
+Settings under Encore on Apple TV. tvOS and iOS compile; the Encore unit
+suites and 19 of 20 remote-driven journeys passed on the simulator. Nothing
+has run on an Apple TV.
+
+- Shared pieces: `EncoreTVPanel.swift` (`EncoreSidePanel`; every existing
+  `remoteChoicePresentation` picker uses it under Encore on tvOS),
+  `EncoreTVBrowse.swift` (toolbar, grid, chips), `EncoreTVHome.swift`,
+  `EncoreTVDetail.swift`, `EncoreTVSearch.swift`, `EncoreTVSettings.swift`;
+  `EncoreTitleFacts.swift` and `EncoreSubtitleSettings.swift` are
+  cross-platform. A page takes its first focus through `EncoreTVPageEntry`.
+- Two Marquee defects were fixed for Marquee as well: a Home row is
+  re-entered on the card it was left on, and a focused tab is evenly white.
+  Both are in the contract's §7.
+- Back goes page, then its tab, then Home, then leaves the app.
+- Settings arrives on the Playback category and the pane follows focus;
+  values apply when chosen, subtitle settings included. `Quick resume` and
+  `Seamless quality changes` are plain names for existing stored settings.
+  Pushed system pages (Live TV setup, sharing, remotes) keep their forms.
+- Home leaves the featured title out of Continue Watching. Landscape cards
+  carry no resolution badge. There is no genre in the facts line because
+  the model has none.
+- Library opens in Grid; Jump to sits in the Sort panel and Poster size in
+  the View panel. Choosing in the track panel closes it.
+- The watched mark is white and row headings are muted on television, so
+  amber stays for progress and the selected tab.
+- Open: `TVSecondaryNavigationTests/testMovieAboutReadsFinalRegionAndRestoresMovie`
+  (Standard) failed once and passed three repeats on a loaded machine; the
+  view it reads was refactored here, so it is rerun before review.
+

@@ -367,6 +367,8 @@ schemes:
             - TVNavigationTests
             - TVMeridianNavigationTests
             - TVEncoreNavigationTests
+            - TVEncoreBrowseNavigationTests
+            - TVMarqueeNavigationTests
             - TVSecondaryNavigationTests
             - TVPlaybackNavigationTests
             - TVLiveNavigationTests
@@ -388,6 +390,8 @@ schemes:
             - TVNavigationTests
             - TVMeridianNavigationTests
             - TVEncoreNavigationTests
+            - TVEncoreBrowseNavigationTests
+            - TVMarqueeNavigationTests
             - TVSecondaryNavigationTests
             - TVPlaybackNavigationTests
             - TVLiveNavigationTests

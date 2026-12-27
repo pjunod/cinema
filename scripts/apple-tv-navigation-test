@@ -63,6 +63,13 @@ REQUIRED = [
     "TVHomeNavigationTests/testTitlePageShowsTheLogoInPlaceOfTheTitle",
     "TVMeridianNavigationTests/testPanelOwnsNativeFocusAndBackPreservesLibraryRoute",
     "TVEncoreNavigationTests/testTheTopBarAndTheLiveTVViewsFollowTheRemote",
+    "TVEncoreBrowseNavigationTests/testHomeOpensOnResumeAndTheBandFollowsFocus",
+    "TVEncoreBrowseNavigationTests/testTheLibraryOpensOnItsFirstTitleAndReturnsToTheOpenedOne",
+    "TVEncoreBrowseNavigationTests/testATitleOpensOnResumeAndItsPickerOnTheCurrentChoice",
+    "TVEncoreBrowseNavigationTests/testSearchKeepsItsResultsAndClearReturnsToTheField",
+    "TVEncoreBrowseNavigationTests/testSettingsPanesFollowTheirCategoriesAndApplyAtOnce",
+    "TVMarqueeNavigationTests/testAHomeRowIsReenteredOnTheCardItWasLeftOn",
+    "TVMarqueeNavigationTests/testAFocusedTabIsEvenlyWhite",
     "TVConnectionNavigationTests/testSavedConnectionRecoveryReportAndRetryKeepCredentials",
     "TVConnectionNavigationTests/testSignInCanChooseAnotherServerAndReconnectWithNativeRemote",
 ]

@@ -177,6 +177,8 @@ recorded in the delivery ledger. They change no layout's look or structure.
 | Android TV: moving back to a row lands on the nearest poster, not the card it was left on | A row gives focus back to the card it was left on | GTV-05 |
 | Android TV: `Clear` in Search vanishes under focus, which jumps to the first tab | Clearing a search gives focus to the field | GTV-16 |
 | iPhone: choice panels are 460 pt wide on a 393 pt screen | A panel is never wider than the screen | IOS-01 |
+| Apple TV, Marquee: a Home row is re-entered on its first card | A row is re-entered on the card it was left on | found while building |
+| Apple TV, Marquee: a focused tab's label casts its own shadow on the white fill | A focused tab is evenly white | found while building |
 
 Anything else the builders find that is a defect rather than a design choice
 is handled the same way and added to this table in the same commit.
