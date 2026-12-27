@@ -1,6 +1,6 @@
 # The hiqlite fork and what it drags in — decide the ownership, then cut the graph
 
-**Status:** implementation in progress (M1-M3 merged, M4 merged as far as candle allows; M0 measured and M5 (d) in [#558](http://forge.lan:3000/noirr/plurx/pulls/558), M5 (b)-(c) declined on M0's numbers); M6 two accepted mechanisms, fifteen generic rows pending as of 2026-11-19 · **Executes:** §4.3 / F-sc-11 / F-hist-12 /
+**Status:** implementation in progress (M1-M3 merged, M4 merged as far as candle allows; M0 measured and M5 (d) in [#558](http://forge.lan:3000/noirr/plurx/pulls/558), M5 (b)-(c) declined on M0's numbers); M6 two accepted mechanisms, sixteen generic rows pending as of 2026-12-27 · **Executes:** §4.3 / F-sc-11 / F-hist-12 /
 F-build-ops-codehealth-5, -6, -7 from
 [ARCHITECTURE-REVIEW-2026-09-20.md](../reviews/ARCHITECTURE-REVIEW-2026-09-20.md)
 · **Written:** 2026-09-20 against `main` @ `0f02b7ea`
@@ -1190,8 +1190,14 @@ from 2026-11-18 are generic row 34. They stop the SQL writer even if the WAL
 shutdown fails, return errors when the writer has stopped and remove failed
 snapshot images and journals. The 2026-11-17 listener fix is row 35. It retains
 caller-owned listeners through startup without releasing and rebinding their
-reserved addresses. Both are pending M6. The ledgers now contain
-seventeen generic rows, with fifteen pending and two accepted.
+reserved addresses. Both are pending M6. The ledgers then contained
+sixteen generic rows, with fourteen pending and two accepted.
+
+**Rows 41 and 42 added, 2026-12-27.** The ledgers now contain
+eighteen generic rows, with sixteen pending and two accepted. Hiqlite 41 keeps the old leader's client
+stream until it has answered what it accepted, instead of failing those
+requests when another one is forwarded. Hiqlite 42 holds a committed entry that
+a node's own storage refuses, instead of recording it as applied.
 
 [Upstream PR 374](https://github.com/sebadob/hiqlite/pull/374) merged on
 2026-10-05 as

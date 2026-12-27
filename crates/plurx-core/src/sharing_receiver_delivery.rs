@@ -15,6 +15,15 @@ impl IngressCustodyMembers {
     ) -> Result<(String, String, i64, i64), crate::error::StoreError> {
         match *self {}
     }
+    pub fn boot_guard(
+        &self,
+        _node: usize,
+        _boot: usize,
+        _cutoff: usize,
+        _observed: usize,
+    ) -> String {
+        match *self {}
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

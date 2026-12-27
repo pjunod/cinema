@@ -41,7 +41,7 @@ use super::background_jobs_observation::{
 };
 pub use super::background_jobs_observation::{
     BackgroundJobMetrics, JobAttemptObservation, JobCount, JobLabel, NodeJobCompletions,
-    SourceIoHolder, JOB_METRIC_KINDS, JOB_METRIC_SLOTS, JOB_METRIC_STATES,
+    SourceIoHolder, ARTWORK_NOT_HELD, JOB_METRIC_KINDS, JOB_METRIC_SLOTS, JOB_METRIC_STATES,
     JOB_PROCESSING_WINDOW_MS, SOURCE_LEASE_KINDS,
 };
 pub use super::background_jobs_offline::JoinOfflineJob;
@@ -114,6 +114,9 @@ pub(crate) const ENCODED_OUTPUT_SQLITE_SCHEMA: i64 = 97;
 // Scheduled full-library ticks reuse an equivalent pending request inside this
 // same admission statement. Reads on individual schedulers cannot deduplicate
 // competing voters, and terminal receipts must not suppress the next scan.
+// A library offer (`library_offer_interval_ms`), which every node repeats until
+// its result is visible, also reuses a finished request made within that
+// interval: the cluster runs it once per interval, not once per node.
 // Both backends execute the same admission statement and schema trigger.
 // The returned snapshot is the verdict that authorized the mutation, not a
 // follow-up read which might observe a different concurrent request.
@@ -565,6 +568,19 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
      AND waiter.request_digest = json_extract(body, '$.request.request_digest')
      AND waiter.state = 'pending' AND job.state IN ('queued','running')
    ORDER BY waiter.created_at_ms, waiter.request_id LIMIT 1), json_extract(body, '$.request.request_id')))
+ WHEN json_type(body, '$.library_offer_interval_ms') IS NOT NULL
+ THEN json_set(body, '$.request.request_id', COALESCE((
+   SELECT waiter.request_id FROM background_library_requests intent
+   JOIN background_job_waiters waiter ON waiter.request_scope = 'library' AND waiter.request_id = intent.request_id
+   LEFT JOIN background_jobs job ON job.id = intent.job_id
+   WHERE intent.library_id = json_extract(body, '$.payload.library_id')
+     AND waiter.request_digest = json_extract(body, '$.request.request_digest')
+     AND ((waiter.state = 'pending' AND job.state IN ('queued','running'))
+       OR (waiter.state IN ('succeeded','failed')
+         -- Bounded both ways: a receipt dated ahead by a fast clock cannot
+         -- hold every later offer until the other nodes catch up.
+         AND abs(json_extract(body, '$.now_ms') - waiter.created_at_ms) < json_extract(body, '$.library_offer_interval_ms')))
+   ORDER BY waiter.created_at_ms DESC, waiter.request_id LIMIT 1), json_extract(body, '$.request.request_id')))
  ELSE body END AS body FROM input
 ), snapshot AS MATERIALIZED (
   SELECT body,
@@ -4451,6 +4467,15 @@ pub trait BackgroundJobStore: Send + Sync {
         &self,
         request: NewLibraryWork,
     ) -> Result<EnqueueOutcome, StoreError>;
+    /// Admit targeted library work that every node offers again and again
+    /// until its result is visible. An equivalent offer that is still pending,
+    /// or that was made less than `interval_ms` ago and has finished, answers
+    /// for this one ([`EnqueueOutcome::Existing`]).
+    async fn offer_library_work(
+        &self,
+        request: NewLibraryWork,
+        interval_ms: i64,
+    ) -> Result<EnqueueOutcome, StoreError>;
     async fn library_work_requests(
         &self,
         query: LibraryWorkQuery,
@@ -6248,6 +6273,13 @@ LIMIT 1
     ) -> Result<EnqueueOutcome, StoreError> {
         super::background_jobs_library::enqueue(self, request).await
     }
+    async fn offer_library_work(
+        &self,
+        request: NewLibraryWork,
+        interval_ms: i64,
+    ) -> Result<EnqueueOutcome, StoreError> {
+        super::background_jobs_library::offer(self, request, interval_ms).await
+    }
     async fn library_work_requests(
         &self,
         query: LibraryWorkQuery,
@@ -6265,7 +6297,7 @@ LIMIT 1
         request: NewLibraryWork,
         seed: super::scan_request_v2::ScanRequestV2Seed,
     ) -> Result<EnqueueOutcome, StoreError> {
-        super::background_jobs_library::enqueue_with(self, request, Some(seed)).await
+        super::background_jobs_library::enqueue_with(self, request, Some(seed), None).await
     }
     async fn scan_request_v2(
         &self,

@@ -1975,28 +1975,43 @@ async fn restored_join_admission_fixture() {
 }
 
 #[cfg(feature = "hiqlite-store")]
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_accepted_join_that_never_answers_is_reported_as_ambiguous() {
     use axum::routing::post;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    const TIMEOUT: Duration = Duration::from_millis(50);
+    // Only the accepted request moves the clock, so the client cannot time out
+    // before the coordinator has the request, however slow the machine is.
+    let _clock_held = crate::occupy_blocking_thread();
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("join mock listener");
     let address = listener.local_addr().expect("join mock address");
+    let received = Arc::new(AtomicUsize::new(0));
+    let requests = Arc::clone(&received);
     tokio::spawn(async move {
         let app = axum::Router::new().route(
             "/join",
-            post(|| async { std::future::pending::<axum::http::StatusCode>().await }),
+            post(move || async move {
+                requests.fetch_add(1, Ordering::Relaxed);
+                tokio::time::advance(TIMEOUT).await;
+                std::future::pending::<axum::http::StatusCode>().await
+            }),
         );
         let _ = axum::serve(listener, app).await;
     });
     let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_millis(50))
-        .timeout(Duration::from_millis(50))
+        .connect_timeout(TIMEOUT)
+        .timeout(TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("bounded test client");
-    let started = std::time::Instant::now();
+    let started = tokio::time::Instant::now();
 
     let error = post_join_url(
         &client,
@@ -2009,7 +2024,12 @@ async fn an_accepted_join_that_never_answers_is_reported_as_ambiguous() {
     assert!(matches!(error, StoreError::Migration(_)));
     assert!(error.to_string().contains("join_request_ambiguous"));
     assert!(error.to_string().contains("re-run the same staged join"));
-    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(started.elapsed(), TIMEOUT);
+    assert_eq!(
+        received.load(Ordering::Relaxed),
+        1,
+        "an accepted join is never sent twice"
+    );
 }
 
 #[cfg(feature = "hiqlite-store")]
