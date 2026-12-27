@@ -128,7 +128,33 @@ class PreparedControlHandoffTest {
         wireHandoff("terminal", false)
     }
 
-    private fun wireHandoff(responseAction: String, transfer: Boolean) {
+    /** The predecessor's drain, and the successor's closed control, end on this report. */
+    @Test fun anAcceptedCommitTellsThePredecessorTheViewerHasSwitched() = runBlocking {
+        wireHandoff("none", true)
+    }
+
+    /** The Controller owns the real player, so its call is pinned in the source. */
+    @Test fun theControllerReportsTheSwitchBeforeItGivesUpThePredecessorsSelection() {
+        val source = java.io.File("src/main/java/tv/plurx/app/player/Controller.kt").readText()
+        val delivered = source.substringAfter("private fun acknowledgementDelivered(").substringBefore("startPlaybackControl(bootstrap, claim)")
+        val read = delivered.indexOf("switchedSnapshot(it, value)")
+        val released = delivered.indexOf("pendingPreparedControlHandoff = null")
+        val sent = delivered.indexOf("playbackControl.endAfterFinalExchange(vm.viewModelScope, switched)")
+        assertTrue(read in 0 until released)
+        assertTrue(released < sent)
+    }
+
+    /** `end` may not carry it, and `end` here would claim the session on screen is over. */
+    @Test fun aTitleEndingDuringTheSwitchStillReportsIt() = runBlocking {
+        wireHandoff("none", true, ended = true)
+    }
+
+    @Test fun anOlderServerRefusingTheReportIsAskedOnce() = runBlocking {
+        wireHandoff("none", true, refusesSwitched = true)
+    }
+
+    private fun wireHandoff(responseAction: String, transfer: Boolean, ended: Boolean = false,
+        refusesSwitched: Boolean = false) {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val session = PlaybackControlSession(scope)
         val json = Json { ignoreUnknownKeys = true; explicitNulls = false }
@@ -163,6 +189,10 @@ class PreparedControlHandoffTest {
                 commitReceived.countDown()
                 check(allowCommitAnswer.await(5, TimeUnit.SECONDS))
             }
+            if (refusesSwitched && request.acknowledgement?.state == AcknowledgementState.SWITCHED) {
+                return@addInterceptor Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                    .code(400).message("Bad Request").body("".toResponseBody()).build()
+            }
             val type = if (isCommit) responseAction else "none"
             val extra = if (type == "terminal") ",\"code\":\"source_unavailable\",\"message\":\"Source unavailable\"" else ""
             val body = """{"protocol":"${PlaybackControl.PROTOCOL}","generation":"${request.generation}",
@@ -180,7 +210,8 @@ class PreparedControlHandoffTest {
                         val effective = pending.action.effectiveSelection!!
                         check(intent.adoptCommittedAutomaticCandidate(effective.candidateId, effective.height,
                             effective.qualityAuto, pending.candidateOwner))
-                        session.end()
+                        session.endAfterFinalExchange(scope, switchedSnapshot(PlaybackControlMapping.snapshot(
+                            observed.get().copy(isEnded = ended))!!, acknowledgement)) {}
                         observed.set(initial.copy(selection = standing.copy(quality =
                             QualitySelection.AutoCandidate(intent.automaticCandidateHeight, intent.automaticCandidateId!!))))
                         session.begin(pending.bootstrap!!, observed::get, transport = transport)
@@ -203,7 +234,23 @@ class PreparedControlHandoffTest {
                 assertEquals(successor, next!!.generation)
                 assertEquals(QualitySelection.AutoCandidate(2160, successorCandidate), next.selection.quality)
                 assertNull(next.acknowledgement)
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                fun reports() = requests.filter { it.second.acknowledgement?.state == AcknowledgementState.SWITCHED }
+                while (reports().isEmpty() && System.nanoTime() < deadline) Thread.sleep(10)
+                // Longer than a refused exchange waits before it goes again.
+                if (refusesSwitched) Thread.sleep(700)
+                val (path, report) = reports().single()
+                assertEquals(oldBootstrap.url, path)
+                assertEquals(predecessor, report.generation)
+                assertEquals(commit.sequence + 1, report.sequence)
+                assertEquals(actionId, report.acknowledgement!!.actionId)
+                assertEquals(committed().firstFrameUnixMs, report.acknowledgement!!.firstFrameUnixMs)
+                assertEquals(pending.standingSelection, report.selection)
+                assertEquals(PlaybackDemand.ACTIVE, report.demand)
+                assertFalse("the predecessor must not prepare another stream",
+                    PlaybackControl.PREPARE_REPLACEMENT_ACTION in report.supportedActions.orEmpty())
             } else {
+                assertFalse(requests.any { it.second.acknowledgement?.state == AcknowledgementState.SWITCHED })
                 assertEquals(originalCandidate, intent.automaticCandidateId)
                 assertEquals(0, requests.count { it.first == bootstrap.url })
             }

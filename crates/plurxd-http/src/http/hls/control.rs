@@ -2976,7 +2976,9 @@ async fn control_inner_observed(
                 .map(|cause| cause.durable_reason()),
         }))).into_response();
     }
-    if let Some(refusal) = control_owner_refusal(&route, Some(owner_epoch)) {
+    if let Some(refusal) =
+        control_exchange_refusal(state.store.as_ref(), &route, Some(owner_epoch)).await
+    {
         return refusal;
     }
     if route.owner_node_id != state.node_id {
@@ -3480,15 +3482,11 @@ pub(crate) fn control_error(
     response
 }
 
-/// Whether this route can authorize control at all, and the answer if not.
+/// Whether this route's handoff and lease are settled, and the answer if not.
 ///
-/// The *condition* lives here with the answer on purpose. Two of the three
-/// gates that call this — public ingress and the owner side of the relay —
-/// are separate call sites that could drift, and only the ingress one is
-/// reachable from a test (the relay's needs a signed internal request and
-/// there is no harness). Keeping the predicate here leaves those sites with
-/// no logic of their own to get wrong: the remaining failure mode is deleting
-/// the call, not answering differently from the plane next door.
+/// The gate of the quality-intent and quality-schedule endpoints. A control
+/// exchange asks [`control_exchange_refusal`], which also admits a committed
+/// prepared successor.
 pub(in crate::http) fn control_owner_refusal(
     route: &MediaSessionRoute,
     owner_epoch: Option<u64>,
@@ -3496,6 +3494,35 @@ pub(in crate::http) fn control_owner_refusal(
     let now_unix_ms = unix_ms();
     (route.publication_ready_at_ms != 0 || route.lease_expires_at_ms <= now_unix_ms)
         .then(|| control_owner_answer(route, owner_epoch, now_unix_ms))
+}
+
+/// [`control_owner_refusal`] for a control exchange, which a committed
+/// prepared successor accepts while its predecessor drains
+/// ([`crate::media_sessions::authorize_control_exchange`]). Public ingress and
+/// the owner side of the relay both ask here, so neither has logic of its own
+/// to drift; the owner's re-read before it mutates asks the same function.
+pub(in crate::http) async fn control_exchange_refusal(
+    store: &dyn plurx_core::store::Store,
+    route: &MediaSessionRoute,
+    owner_epoch: Option<u64>,
+) -> Option<Response> {
+    let now_unix_ms = unix_ms();
+    match crate::media_sessions::authorize_control_exchange(store, route, now_unix_ms).await {
+        Ok(()) => None,
+        Err(crate::playback_control::ControlStateError::Unavailable) => {
+            crate::playback_control::record(crate::playback_control::MetricOutcome::Unavailable);
+            Some(control_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "control_unavailable",
+                "whether this session is current could not be read",
+                Some(route.incarnation_id.clone()),
+                owner_epoch,
+                Some(500),
+                None,
+            ))
+        }
+        Err(_) => Some(control_owner_answer(route, owner_epoch, now_unix_ms)),
+    }
 }
 
 /// The control-plane answer for a route that is no longer authorizing control
@@ -3847,6 +3874,10 @@ async fn control_local_with_observation(
     };
     let ledger_unavailable = staged_read.is_err();
     let staged_generation = staged_read.ok().flatten();
+    // A committed successor answers control before its own handoff settles
+    // ([`control_exchange_refusal`]). One preparation settles at a time, so
+    // until then this session is neither offered a successor nor given one.
+    let publication_settled = route.publication_ready_at_ms == 0;
     // Staging is detached from the exchange that requested it, so only a
     // later exchange can see the durable result. End never announces new
     // work: its owner-local transaction aborts any slot the session held.
@@ -3856,6 +3887,8 @@ async fn control_local_with_observation(
         crate::playback_control::PreparedSuccessorObservation::NotRequested
     } else if ledger_unavailable {
         crate::playback_control::PreparedSuccessorObservation::Unavailable
+    } else if !publication_settled {
+        crate::playback_control::PreparedSuccessorObservation::Absent
     } else {
         match staged_successor_action(state, route, staged_generation.clone()).await {
             Ok(Some(successor)) => {
@@ -4620,8 +4653,22 @@ async fn control_local_with_observation(
                 })
         })
         .flatten();
+    // Work this session will do once its own handoff settles. The client is
+    // told `staging` below and keeps asking: `none` would end the change, and
+    // the reopen some changes fall back to is refused until this same handoff
+    // settles.
+    let preparation_held = preparation_purpose.is_some() && !publication_settled;
+    let preparation_purpose = preparation_purpose.filter(|_| publication_settled);
+    if preparation_held && result.selection.dispatch_preparation {
+        // The actor counts the ask as dispatched, and it was not.
+        state
+            .transcode
+            .defer_preparation_ask(&route.session_id, &desired_digest)
+            .await;
+    }
     if result.disposition == crate::playback_control::ControlDisposition::Accepted
         && !durable_receipt_response
+        && publication_settled
     {
         if request.generation == route.incarnation_id
             && request.demand == crate::playback_control::PlaybackDemand::Active
@@ -4729,13 +4776,14 @@ async fn control_local_with_observation(
     // it is a restatement of what `action` already is, which is what keeps the
     // two from ever disagreeing.
     //
-    // `staging` covers three different truths that the client must treat
-    // identically — this exchange just dispatched a candidate, a candidate
-    // spawned by an earlier exchange is still doing its Store reads, or a
-    // successor is registered and priming. A client that could distinguish them
-    // would have nothing different to do with the distinction.
+    // `staging` covers four different truths that the client must treat
+    // identically — this exchange just dispatched a candidate, it would have
+    // but this session's own handoff has yet to settle, a candidate spawned by
+    // an earlier exchange is still doing its Store reads, or a successor is
+    // registered and priming. A client that could distinguish them would have
+    // nothing different to do with the distinction.
     //
-    // Every one of the three is measured against *this exchange's*
+    // Every one of the four is measured against *this exchange's*
     // `desired_digest`, which is what keeps `staging` honest across a change of
     // mind: work still winding down for the selection the viewer just left is
     // not work being done for the ask they are waiting on, and saying `staging`
@@ -4759,24 +4807,28 @@ async fn control_local_with_observation(
     // field stays absent, which is the tri-state's documented "not evaluated
     // here" — the honest answer for a response written before this exchange
     // evaluated the slot, and never a decline.
+    //
+    // Nor is a decline given while this session's own handoff is unsettled: a
+    // replay of a held exchange, or a slot a background upgrade is using, says
+    // nothing about what this session can do once it settles.
     if !durable_receipt_response {
-        response.delivery.preparation = Some(
-            if matches!(
-                response.action,
-                crate::playback_control::ControlAction::Prepare { .. }
-            ) {
-                "offered"
-            } else if preparation_purpose.is_some()
-                || pending_candidate_for_playback(&route.playback_id)
-                    .is_some_and(|pending| pending == desired_digest)
-                || has_active_preparation_for_ask(&route.playback_id, &desired_digest)
-            {
-                "staging"
-            } else {
-                "none"
-            }
-            .to_owned(),
-        );
+        let answer = if matches!(
+            response.action,
+            crate::playback_control::ControlAction::Prepare { .. }
+        ) {
+            "offered"
+        } else if preparation_purpose.is_some()
+            || preparation_held
+            || pending_candidate_for_playback(&route.playback_id)
+                .is_some_and(|pending| pending == desired_digest)
+            || has_active_preparation_for_ask(&route.playback_id, &desired_digest)
+        {
+            "staging"
+        } else {
+            "none"
+        };
+        response.delivery.preparation =
+            (publication_settled || answer != "none").then(|| answer.to_owned());
     }
     tracing::debug!(
         target: "plurxd::http::hls",

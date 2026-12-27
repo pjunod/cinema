@@ -77,6 +77,7 @@ import tv.plurx.app.ui.LocalEncoreTouch
 import tv.plurx.app.ui.components.ChoicePicker
 import tv.plurx.app.ui.components.safeDisplayInsets
 import tv.plurx.app.ui.currentFormFactor
+import tv.plurx.app.player.HdrPicture
 import java.text.DateFormat
 import java.util.Date
 
@@ -221,18 +222,22 @@ private fun LibraryChannelPlayerPane(
     }
 }
 
+/** The channel's picture, wherever a layout puts it; it claims the window for HDR itself. */
 @Composable
-internal fun LibraryChannelPicture(controller: LibraryChannelPlayer) = AndroidView(
-    factory = { context ->
-        PlayerView(context).apply {
-            layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-            useController = false
-            player = controller.player
-        }
-    },
-    update = { it.player = controller.player },
-    modifier = Modifier.fillMaxSize(),
-)
+internal fun LibraryChannelPicture(controller: LibraryChannelPlayer) {
+    HdrPicture(controller.player)
+    AndroidView(
+        factory = { context ->
+            PlayerView(context).apply {
+                layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                useController = false
+                player = controller.player
+            }
+        },
+        update = { it.player = controller.player },
+        modifier = Modifier.fillMaxSize(),
+    )
+}
 
 @Composable
 private fun LibraryChannelList(
