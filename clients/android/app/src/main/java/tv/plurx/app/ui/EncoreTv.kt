@@ -101,13 +101,43 @@ internal val LocalEncoreTv = staticCompositionLocalOf { false }
 internal val EncoreTvEdge: Dp = 48.dp
 
 /**
- * The page under the pill, for focus: only Up and Back leave it. Android's
- * search by position would otherwise take Right from the last control on a
- * line to the shell's Settings, which is above it.
+ * The page under the pill, for focus: only Up and Back leave it, and Up goes
+ * to the tab on screen. Android's search by position would otherwise take
+ * Right from the last control on a line, or Up from the end of a toolbar, to
+ * the shell's Settings, which is above it.
  */
-internal val EncorePageFocus: Modifier = Modifier
-    .focusProperties { onExit = { if (requestedFocusDirection == FocusDirection.Left || requestedFocusDirection == FocusDirection.Right) cancelFocusChange() } }
+internal fun encorePageFocus(shell: ShellFocus? = null): Modifier = Modifier
+    .focusProperties {
+        onExit = {
+            when (requestedFocusDirection) {
+                FocusDirection.Left, FocusDirection.Right -> cancelFocusChange()
+                FocusDirection.Up -> shell?.take()
+            }
+        }
+    }
     .focusGroup()
+
+/** What a television may cut off at the bottom of the screen (contract §3). */
+internal val EncoreTvBottom: Dp = 27.dp
+
+/**
+ * For a list that runs off the bottom of the screen: focus scrolls a row
+ * clear of what the television may cut off, and no further.
+ */
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+@Composable
+internal fun ClearOfEdge(content: @Composable () -> Unit) {
+    val clear = with(androidx.compose.ui.platform.LocalDensity.current) { EncoreTvBottom.toPx() }
+    val scroll = remember(clear) {
+        object : androidx.compose.foundation.gestures.BringIntoViewSpec {
+            override fun calculateScrollDistance(offset: Float, size: Float, containerSize: Float): Float {
+                val past = offset + size - (containerSize - clear)
+                return if (offset < 0f) offset else if (past > 0f) minOf(past, offset) else 0f
+            }
+        }
+    }
+    androidx.compose.runtime.CompositionLocalProvider(androidx.compose.foundation.gestures.LocalBringIntoViewSpec provides scroll, content = content)
+}
 
 /** How far the full-bleed artwork reaches down the screen before it has faded into the page. */
 internal val EncoreArtworkHeight: Dp = 400.dp
@@ -177,6 +207,8 @@ internal fun EncoreButton(
     icon: ImageVector? = null,
     primary: Boolean = false,
     busy: Boolean = false,
+    /** The smaller size, for actions beside something else rather than under a title. */
+    compact: Boolean = false,
 ) {
     var focused by remember { mutableStateOf(false) }
     val shape = MaterialTheme.shapes.medium
@@ -187,13 +219,13 @@ internal fun EncoreButton(
             .onFocusChanged { focused = it.isFocused }
             .encoreFocusFill(focused, shape, rest = if (primary) Palette.accentFill else SurfaceColor.copy(alpha = 0.92f), border = if (primary) null else Outline)
             .clickable(role = Role.Button, onClick = onClick)
-            .height(42.dp)
-            .padding(horizontal = 20.dp),
+            .height(if (compact) 36.dp else 42.dp)
+            .padding(horizontal = if (compact) 15.dp else 20.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        icon?.let { Icon(it, contentDescription = null, tint = ink, modifier = Modifier.size(18.dp)) }
-        Text(label, color = ink, fontSize = 15.sp, fontWeight = if (focused || primary) FontWeight.Bold else FontWeight.SemiBold, maxLines = 1)
+        icon?.let { Icon(it, contentDescription = null, tint = ink, modifier = Modifier.size(if (compact) 15.dp else 18.dp)) }
+        Text(label, color = ink, fontSize = if (compact) 13.sp else 15.sp, fontWeight = if (focused || primary) FontWeight.Bold else FontWeight.SemiBold, maxLines = 1)
     }
 }
 

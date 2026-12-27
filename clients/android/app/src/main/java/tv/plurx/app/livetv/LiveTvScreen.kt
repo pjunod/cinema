@@ -81,6 +81,18 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Text
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.material.icons.filled.MoreHoriz
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.StarBorder
+import tv.plurx.app.ui.EncoreChip
+import tv.plurx.app.ui.EncoreMessage
+import tv.plurx.app.ui.EncorePanel
+import tv.plurx.app.ui.EncorePanelTab
+import tv.plurx.app.ui.EncoreTvBottom
+import tv.plurx.app.ui.EncoreTvEdge
+import tv.plurx.app.ui.LocalEncoreTv
+import tv.plurx.app.ui.ClearOfEdge
 import tv.plurx.app.ui.LocalWindowFold
 import tv.plurx.app.ui.rememberNodeFold
 import tv.plurx.app.ui.components.TvIconButton
@@ -93,6 +105,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.focusGroup
+import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
@@ -197,6 +211,7 @@ fun LiveTvScreen(
     val backFocus = remember { FocusRequester() }
     val formFactor = currentFormFactor()
     val television = formFactor == FormFactor.Television
+    val encoreTv = LocalEncoreTv.current
     val liveInfo = state.watching?.takeIf { showingInfo || liveStripPinned }?.let { channel ->
         rememberLiveTvPlaybackInfo(channel, state.status, state.statusSession, controller.player, state.paused, state.statusObservedAtMs)
     }
@@ -389,6 +404,15 @@ fun LiveTvScreen(
             overlayVisible -> overlayVisible = false
             else -> fullscreen = false
         }
+    }
+
+    // Leaving full screen returns to the channel that was playing, whichever
+    // was in focus when it was entered.
+    LaunchedEffect(encoreTv, fullscreen, state.watching?.id) {
+        val watching = state.watching?.id ?: return@LaunchedEffect
+        if (!encoreTv || !fullscreen) return@LaunchedEffect
+        tvFocusedChannelId = watching
+        if (guideFocusTarget?.channelId != watching) { guideFocusTarget = null; guideAnchorTime = null }
     }
 
     // Recordings is a view over the one it was opened from, so Back returns
@@ -625,6 +649,8 @@ fun LiveTvScreen(
 
     val screenModifier = if (fullscreen || isInPip || tabletop) {
         Modifier.fillMaxSize()
+    } else if (encoreTv) {
+        Modifier.fillMaxSize().padding(horizontal = EncoreTvEdge)
     } else {
         Modifier.fillMaxSize().windowInsetsPadding(safeDisplayInsets()).padding(16.dp)
     }.then(screenNodeModifier)
@@ -661,7 +687,8 @@ fun LiveTvScreen(
             )
         }
         if (!television && !fullscreen && !isInPip && !tabletop) phoneTopBar()
-        if (!fullscreen && !isInPip && !recordingsOpen && !state.busy && !state.playing) {
+        // Encore's television page offers them in the picture's place.
+        if (!encoreTv && !fullscreen && !isInPip && !recordingsOpen && !state.busy && !state.playing) {
             state.capacityOffer?.let { offer ->
                 val choices = liveTvWatchableChoices(offer, state.channels)
                 if (choices.isNotEmpty()) {
@@ -1126,7 +1153,16 @@ fun LiveTvScreen(
         val closeKey = token + ":close"
         val watchKey = token + ":watch"
         val currentAiring = programme.start <= now && now < programme.end && channel.watchable && state.channels.any { it == channel && it.watchable }
-        ModalBottomSheet(onDismissRequest = { detail = null }) {
+        if (encoreTv) EncoreProgrammePanel(
+            channel, programme, dvrState, now,
+            onWatch = { controller.watch(channel) },
+            onRecord = { dvr?.record(channel.id, programme.start) },
+            onRecordSeries = { recordSeries(channel.id, programme.start) },
+            onRemind = { remind(channel.id, programme.start) },
+            onStop = ::stopRecording,
+            onForgetReminder = { id -> dvr?.forgetReminder(id) },
+            onClose = { detail = null },
+        ) else ModalBottomSheet(onDismissRequest = { detail = null }) {
             val owned = RemoteOwnedWindow(token, listOf(closeKey) + if (currentAiring) listOf(watchKey) else emptyList(), RemotePresentationKind.ProgrammeDetails) { if (detail == selected) detail = null }
             if (!owned) RemoteRestricted()
             val closeRequester = remember(token) { FocusRequester() }
@@ -1660,6 +1696,9 @@ private fun WideLiveTvBrowser(
     var layoutOpen by remember { mutableStateOf(false) }
     var moreOpen by remember { mutableStateOf(false) }
     val guideFocus = remember { FocusRequester() }
+    val encore = LocalEncoreTv.current
+    // The channel this page put focus on, as opposed to one the viewer moved to.
+    var placedOn by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(channels, focusedChannelId) {
         if (channels.none { it.id == focusedChannelId }) {
             val oldIndex = state.channels.indexOfFirst { it.id == focusedChannelId }
@@ -1671,8 +1710,18 @@ private fun WideLiveTvBrowser(
                     kotlin.math.abs(candidateIndex - oldIndex)
                 }
             }
-            replacement?.let(onFocusedChannel)
+            replacement?.let { placedOn = it.id; onFocusedChannel(it) }
         }
+    }
+    // Encore arrives on the channel being watched, which a channel resumed a
+    // moment after the list appears still is. A viewer who has moved stays put.
+    LaunchedEffect(encore, state.watching?.id, focusedChannelId) {
+        val watching = state.watching?.takeIf { encore && focusedChannelId == placedOn && it.id != placedOn } ?: return@LaunchedEffect
+        if (channels.none { it.id == watching.id }) return@LaunchedEffect
+        // After the list has taken its first focus, which reports itself here.
+        repeat(2) { androidx.compose.runtime.withFrameNanos { } }
+        placedOn = watching.id
+        onFocusedChannel(watching)
     }
     val activeFocusId = if (browse == LiveTvBrowseView.Guide) {
         guideFocusTarget?.channelId ?: focusedChannelId
@@ -1691,6 +1740,7 @@ private fun WideLiveTvBrowser(
 
     var searchOpen by remember { mutableStateOf(false) }
     val type = LiveTvTypography.current()
+    val switcher = LocalLiveTvSwitcher.current
 
     // Tabletop: the picture fills the half above the hinge, the same player
     // drawn by one more host (LiveTvPlayerSurface); everything else is below.
@@ -1724,7 +1774,43 @@ private fun WideLiveTvBrowser(
     // and More off the row.
     // Tabletop draws edge to edge for the picture; the rest keeps a margin.
     val tabletopMargin = if (tabletopPicture != null) 16.dp else 0.dp
-    FlowRow(
+    val status = buildString {
+        val shown = channels.size
+        val total = state.channels.size
+        append(if (shown == total) "$total channels" else "$shown of $total channels")
+        if (state.playing) append(" · 1 tuner in use")
+        dvr.indicatorLabel()?.let { append(" · $it") }
+        state.guide?.freshness?.takeIf { it != "fresh" }?.let {
+            append(if (it == "stale") " · guide is stale" else " · no guide data")
+        }
+        // Encore's On now says it in the picture's place.
+        state.message.takeIf { it.isNotEmpty() && it != LIVE_TV_STEADY_MESSAGE && !(encore && !recordingsOpen && browse == LiveTvBrowseView.List) }
+            ?.let { append(" · $it") }
+        // The programme panel closes on a choice, so what came of it is said here.
+        if (encore) dvr.message.takeIf { it.isNotEmpty() }?.let { append(" · $it") }
+    }
+    val viewFocus = remember { FocusRequester() }
+    if (encore) EncoreLiveTvHeader(
+        shown = if (recordingsOpen) LiveTvView.Recordings else if (browse == LiveTvBrowseView.Guide) LiveTvView.Guide else LiveTvView.OnNow,
+        onView = { view ->
+            if (view == LiveTvView.Channels) switcher?.onView(view)
+            else {
+                onRecordings(view == LiveTvView.Recordings)
+                if (view != LiveTvView.Recordings) onBrowse(if (view == LiveTvView.Guide) LiveTvBrowseView.Guide else LiveTvBrowseView.List)
+            }
+        },
+        status = if (recordingsOpen) dvrStatusLine(dvr) else status,
+        viewFocus = viewFocus,
+    ) {
+        if (!recordingsOpen) {
+            EncoreChip(
+                "Favorites", onToggleFavorites, selected = favoritesOnly,
+                icon = if (favoritesOnly) Icons.Filled.Star else Icons.Filled.StarBorder,
+            )
+            EncoreChip(null, { searchOpen = true }, value = search.take(16).ifEmpty { null }, icon = Icons.Filled.Search, description = "Find a channel")
+        }
+        EncoreChip(null, { moreOpen = true }, icon = Icons.Filled.MoreHoriz, description = "More")
+    } else FlowRow(
         Modifier.fillMaxWidth().padding(horizontal = tabletopMargin).padding(bottom = 12.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -1753,23 +1839,12 @@ private fun WideLiveTvBrowser(
             onBrowse(LiveTvBrowseView.Guide)
         }
         LiveTvSegment("Recordings", recordingsOpen) { onRecordings(true) }
-        LocalLiveTvSwitcher.current?.takeIf { LiveTvView.Channels in it.views }?.let { switcher ->
+        switcher?.takeIf { LiveTvView.Channels in it.views }?.let { switcher ->
             LiveTvSegment(LiveTvView.Channels.label, false) { switcher.onView(LiveTvView.Channels) }
         }
         // Tabletop drops the status line so the toolbar keeps to one row.
         if (tabletopPicture == null) Text(
-            buildString {
-                val shown = channels.size
-                val total = state.channels.size
-                append(if (shown == total) "$total channels" else "$shown of $total channels")
-                if (state.playing) append(" · 1 tuner in use")
-                dvr.indicatorLabel()?.let { append(" · $it") }
-                state.guide?.freshness?.takeIf { it != "fresh" }?.let {
-                    append(if (it == "stale") " · guide is stale" else " · no guide data")
-                }
-                state.message.takeIf { it.isNotEmpty() && it != LIVE_TV_STEADY_MESSAGE }
-                    ?.let { append(" · $it") }
-            },
+            status,
             style = type.secondary,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             maxLines = 1,
@@ -1837,6 +1912,19 @@ private fun WideLiveTvBrowser(
         }
     }
 
+    if (encore && moreOpen) EncorePanel("Live TV", listOf(EncorePanelTab("Live TV", buildList {
+        fun add(key: String, label: String, detail: String? = null, act: () -> Unit) =
+            add(RemoteChoice(key, label, detail = detail) { act(); RemoteOutcome.Applied })
+        if (state.playing) {
+            add("mute", if (state.muted) "Unmute" else "Mute", act = controller::toggleMute)
+            add("captions", "Captions", act = onCaptions)
+        }
+        dvr.indicatorLabel()?.let { add("activity", "Recording activity", it, onOpenRecordingActivity) }
+        if (!state.busy) add("refresh", "Refresh channels", act = onReload)
+        add("protected", if (hideProtected) "Show protected channels" else "Hide protected channels", "Channels this server cannot play", onToggleProtected)
+        if (state.message.contains("leanup")) add("cleanup", "Retry cleanup", "The last channel has not confirmed that it stopped") { controller.stop() }
+    })), onClose = { moreOpen = false })
+
     if (searchOpen) {
         AlertDialog(
             onDismissRequest = { searchOpen = false },
@@ -1885,6 +1973,13 @@ private fun WideLiveTvBrowser(
         return
     }
 
+    if (encore && channels.isEmpty()) {
+        RequestInitialFocus(viewFocus, enabled = state.channels.isEmpty() && state.busy)
+        if (state.busy) Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text(state.message, style = type.primary) }
+        else if (state.channels.isEmpty()) EncoreMessage(state.message, "Try again", onReload)
+        else EncoreMessage("No channel matches.", "Show every channel", onClearFilters, arrives = false)
+        return
+    }
     if (channels.isEmpty()) {
         Box(Modifier.fillMaxSize().background(Color.Black)) {
             // In tabletop the picture is already drawn above the hinge.
@@ -1922,6 +2017,34 @@ private fun WideLiveTvBrowser(
         onNow = onGuideNow,
         onLater = onGuideLater,
     )
+
+    if (encore) {
+        if (browse == LiveTvBrowseView.Guide) LiveTvTelevisionGrid(
+            state = state, channels = channels, now = now, guideWindowStart = guideWindowStart, paging = paging,
+            playingChannelId = state.watching?.id, marks = dvr.marks, onAiring = selectAiring, onFuture = onDetail,
+            guideFocusTarget = guideFocusTarget, guideAnchorTime = guideAnchorTime, onGuideNavigation = onGuideNavigation,
+            onFocusedChannel = onFocusedChannel, onToolbarBoundary = { viewFocus.requestFocus() },
+            modifier = Modifier.fillMaxSize(),
+        ) else Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(20.dp)) {
+            val shown = state.watching ?: focused
+            val firstAction = remember { FocusRequester() }
+            EncoreWatchPane(
+                firstAction,
+                state, shown, shown?.let { controller.airing(it, now) }?.now, now, dvr, playerSurface,
+                onFullscreen = onFullscreen, onWatch = selectAiring, onStop = { controller.stop() }, onOffer = controller::watchOffered,
+                onRecord = onRecord, onStopRecording = onStopRecording, modifier = Modifier.width(520.dp),
+            )
+            ClearOfEdge {
+                LiveTvOnNowList(
+                    channels = channels, controller = controller, now = now, watchingChannelId = state.watching?.id,
+                    focusedChannelId = focusedChannelId, onFocused = onFocusedChannel, onSelect = selectAiring,
+                    // By position, Left would find the toolbar from the first rows.
+                    modifier = Modifier.weight(1f).focusProperties { onExit = { if (requestedFocusDirection == FocusDirection.Left) firstAction.requestFocus() } },
+                )
+            }
+        }
+        return
+    }
 
     // Tabletop: under the toolbar, what is on and the guide or On now list.
     if (tabletopPicture != null) {
@@ -2308,7 +2431,7 @@ private fun LiveTvTelevisionGrid(
     modifier: Modifier = Modifier,
 ) {
     BoxWithConstraints(modifier) {
-        val dimensions = LiveTvGridMetrics.forTelevision(maxWidth)
+        val dimensions = if (LocalEncoreTv.current) encoreGuideDimensions(maxWidth) else LiveTvGridMetrics.forTelevision(maxWidth)
         val window = remember(guideWindowStart) {
             LiveTvGuideWindow(
                 guideWindowStart,
@@ -2362,6 +2485,7 @@ private fun LiveTvOnNowList(
     var pendingRequester by remember { mutableStateOf<FocusRequester?>(null) }
     // The list takes focus when it opens and moves it only while it has it:
     // turning Favorites on from the toolbar used to throw focus down here.
+    val encore = LocalEncoreTv.current
     val listHoldsFocus = remember { booleanArrayOf(false) }
     val heldFocus = remember(channels) { listHoldsFocus[0] }
     var arrived by remember { mutableStateOf(false) }
@@ -2385,7 +2509,13 @@ private fun LiveTvOnNowList(
         val index = channels.indexOfFirst { "live-channel:" + it.id == key }
         if (index >= 0) remoteWork.launch { listState.scrollToItem(index) }
     }
-    LazyColumn(modifier.onFocusChanged { listHoldsFocus[0] = it.hasFocus }, state = listState, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+    LazyColumn(modifier.onFocusChanged { listHoldsFocus[0] = it.hasFocus }.then(
+        // Encore's list is one stop beside the picture: it is entered on the channel last in focus.
+        if (encore) Modifier.focusProperties { onEnter = { if (requestedFocusDirection == FocusDirection.Right) requesters[focusedChannelId]?.requestFocus() } }.focusGroup() else Modifier,
+    ), state = listState,
+        verticalArrangement = Arrangement.spacedBy(if (encore) 5.dp else 2.dp),
+        contentPadding = PaddingValues(bottom = if (encore) EncoreTvBottom else 0.dp),
+    ) {
         items(channels, key = { it.id }) { channel ->
             val requester = remember(channel.id) { FocusRequester() }
             DisposableEffect(channel.id, requester) {
@@ -2396,14 +2526,18 @@ private fun LiveTvOnNowList(
                     if (pendingRequester === requester) pendingRequester = null
                 }
             }
-            LiveTvBrowserRow(
+            val rowModifier = Modifier.remoteAction("live-channel:" + channel.id, channel.title, enabled = channel in semanticChannels, deferred = { action -> if (action.type != "select") null else RemoteDeferredEffect(RemoteDeferredBinding(semanticScope, controller.remoteOwnerToken, channel.id), { semanticNavigation?.scope == semanticScope }, { check -> controller.admitRemoteChannel(channel, check) }) }) { if (channel.watchable) { onSelect(channel); RemoteOutcome.Applied } else RemoteOutcome.Unavailable }.focusRequester(requester)
+            if (encore) EncoreChannelRow(
+                channel, controller.stationLogo(channel), controller.airing(channel, now), now, watchingChannelId == channel.id,
+                onSelect = { onSelect(channel) }, modifier = rowModifier.onFocusChanged { if (it.isFocused) onFocused(channel) },
+            ) else LiveTvBrowserRow(
                 channel = channel,
                 logo = controller.stationLogo(channel),
                 airing = controller.airing(channel, now),
                 watching = watchingChannelId == channel.id,
                 onFocused = { onFocused(channel) },
                 onSelect = { onSelect(channel) },
-                modifier = Modifier.remoteAction("live-channel:" + channel.id, channel.title, enabled = channel in semanticChannels, deferred = { action -> if (action.type != "select") null else RemoteDeferredEffect(RemoteDeferredBinding(semanticScope, controller.remoteOwnerToken, channel.id), { semanticNavigation?.scope == semanticScope }, { check -> controller.admitRemoteChannel(channel, check) }) }) { if (channel.watchable) { onSelect(channel); RemoteOutcome.Applied } else RemoteOutcome.Unavailable }.focusRequester(requester),
+                modifier = rowModifier,
             )
         }
     }
@@ -2741,7 +2875,7 @@ private fun LiveTvOverlay(
                         }
                     }
                     BoxWithConstraints(Modifier.weight(1f)) {
-                        val dimensions = LiveTvGridMetrics.forTelevision(maxWidth)
+                        val dimensions = if (LocalEncoreTv.current) encoreGuideDimensions(maxWidth) else LiveTvGridMetrics.forTelevision(maxWidth)
                         val window = remember(guideWindowStart) {
                             LiveTvGuideWindow(
                                 guideWindowStart,

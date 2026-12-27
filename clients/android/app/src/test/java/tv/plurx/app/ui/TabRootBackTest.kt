@@ -185,6 +185,8 @@ class TabRootBackTest {
         open("live-tv")
         // Not the shell's own tab of the same name.
         fun view(name: String) = hasText(name) and hasClickAction() and SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button)
+        // The view shown last is saved, and may be another test's.
+        compose.onNode(view("On now")).performSemanticsAction(SemanticsActions.OnClick)
         compose.onNode(view("Recordings")).performSemanticsAction(SemanticsActions.OnClick)
         compose.onNode(view("Recordings") and isSelected()).assertExists()
         systemBack()

@@ -66,6 +66,7 @@ import tv.plurx.app.remote.remoteAction
 import tv.plurx.app.remote.rememberRemoteMenu
 import tv.plurx.app.ui.components.MarqueeFocusWhite
 import tv.plurx.app.ui.components.RequestInitialFocus
+import tv.plurx.app.ui.components.inFlight
 import tv.plurx.app.ui.theme.Accent
 import tv.plurx.app.ui.theme.Bg
 import tv.plurx.app.ui.theme.Muted
@@ -279,20 +280,27 @@ internal fun EncoreChip(
     icon: ImageVector? = null,
     /** What the chip is called aloud when it is only an [icon]. */
     description: String? = null,
+    /** The view or filter on screen: filled and in the accent, as a tab is. Null for a chip that is neither. */
+    selected: Boolean? = null,
+    /** False keeps the chip in place and in reach while there is nothing for it to do. */
+    enabled: Boolean = true,
 ) {
     var focused by remember { mutableStateOf(false) }
     Row(
         modifier
             .onFocusChanged { focused = it.isFocused }
-            .encoreFocusFill(focused, CircleShape, rest = SurfaceColor, border = Outline)
-            .clickable(role = Role.Button, onClick = onClick)
+            .then(if (selected == null) Modifier else Modifier.semantics { this.selected = selected })
+            .inFlight(!enabled)
+            .encoreFocusFill(focused, CircleShape, rest = if (selected == true) SurfaceHi else SurfaceColor, border = Outline)
+            .clickable(role = Role.Button) { if (enabled) onClick() }
             .height(32.dp)
             .padding(horizontal = if (label == null) 8.dp else 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        icon?.let { Icon(it, contentDescription = description, tint = encoreInk(focused), modifier = Modifier.size(16.dp)) }
-        label?.let { Text(it, color = if (value == null) encoreInk(focused) else encoreQuietInk(focused), fontSize = 13.sp, fontWeight = if (value == null) FontWeight.SemiBold else null, maxLines = 1) }
+        val ink = encoreInk(focused, if (selected == true) Accent else OnBg)
+        icon?.let { Icon(it, contentDescription = description, tint = ink, modifier = Modifier.size(16.dp)) }
+        label?.let { Text(it, color = if (value == null) ink else encoreQuietInk(focused), fontSize = 13.sp, fontWeight = if (value == null) FontWeight.SemiBold else null, maxLines = 1) }
         value?.let { Text(it, color = encoreInk(focused), fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1) }
     }
 }

@@ -89,7 +89,7 @@ internal class EncoreTvRig(private val compose: AndroidComposeTestRule<ActivityS
                     LocalTvFocusStyle provides TvFocusStyle.Marquee, LocalEncoreTv provides encore,
                     LocalPageEdge provides EncoreTvEdge, LocalTabRoot provides true,
                 ) {
-                    NavHost(nav, "page", EncorePageFocus) {
+                    NavHost(nav, "page", encorePageFocus()) {
                         composable("page") { page() }
                         composable("detail") { androidx.compose.material3.Text("The title page") }
                     }
