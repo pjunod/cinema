@@ -110,12 +110,24 @@ setting's value, and the title page's tracks.
 - **Back:** closes the panel, once, from anywhere in it.
 - **Return:** the control that opened it.
 
-### `View all` rows and Search (`RowScreen.kt`, `SearchScreen.kt`)
+### Search (`SearchScreen.kt`)
 
-- **Arrival:** a `View all` page arrives on its first poster, and waits on
-  Back while it loads. Search arrives on its field.
-- **Return:** the poster that was opened. Search keeps its results; a new
-  query forgets the poster.
+- **Arrival:** the field. Coming back to an answered search arrives on the
+  poster that was opened.
+- **Line:** the field, then Clear while there is a query, then the count. Select types
+  in the field; until then every direction leaves it. Right goes to Clear,
+  Down to the results (System), Up to the tab pill (System).
+- **Clear:** empties the field and moves focus to it.
+- **Results:** System. Up from the top row reaches the line.
+- **A search that failed:** focus stays on the field, because the viewer may be
+  typing. Down reaches `Try again`, which returns focus to the field.
+- **Return:** the poster that was opened, with its results. A new query
+  forgets it.
+
+### `View all` rows (`RowScreen.kt`)
+
+- **Arrival:** the first poster, waiting on Back while the page loads.
+- **Return:** the poster that was opened.
 - **Moves:** System.
 
 ### Live TV's views (`LiveTvScreen.kt`, `LibraryChannelsScreen.kt`, `DvrUi.kt`)

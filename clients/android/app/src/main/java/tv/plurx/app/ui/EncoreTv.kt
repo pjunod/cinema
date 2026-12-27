@@ -269,9 +269,9 @@ internal fun encoreMeta(item: Item, durationMs: Long? = item.runtime_ms): String
 
 /** A page that could not load: what went wrong and the way on, which has focus. */
 @Composable
-internal fun EncoreMessage(message: String, action: String, onAction: () -> Unit) {
+internal fun EncoreMessage(message: String, action: String, onAction: () -> Unit, arrives: Boolean = true) {
     val focus = remember { androidx.compose.ui.focus.FocusRequester() }
-    tv.plurx.app.ui.components.RequestInitialFocus(focus)
+    tv.plurx.app.ui.components.RequestInitialFocus(focus, enabled = arrives)
     Box(Modifier.fillMaxSize().padding(horizontal = EncoreTvEdge), contentAlignment = Alignment.Center) {
         androidx.compose.foundation.layout.Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(16.dp)) {
             Text(message, color = OnBg, style = MaterialTheme.typography.bodyLarge)
@@ -297,7 +297,13 @@ internal fun EncoreField(value: String, onValueChange: (String) -> Unit, placeho
             // Until Select opens it the field is one stop: arrows leave it
             // rather than move a cursor nobody sees.
             .onPreviewKeyEvent { event ->
-                val way = when (event.key) { Key.DirectionLeft -> FocusDirection.Left; Key.DirectionRight -> FocusDirection.Right; else -> null }
+                val way = when (event.key) {
+                    Key.DirectionLeft -> FocusDirection.Left
+                    Key.DirectionRight -> FocusDirection.Right
+                    Key.DirectionUp -> FocusDirection.Up
+                    Key.DirectionDown -> FocusDirection.Down
+                    else -> null
+                }
                 if (entry.showKeyboard || way == null) false
                 else { if (event.type == KeyEventType.KeyDown) focus.moveFocus(way); true }
             }

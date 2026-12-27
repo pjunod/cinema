@@ -177,7 +177,7 @@ fun DetailScreen(
             LoadingBox()
             if (!LocalEncoreTv.current) DetailBackButton(onBack)
         }
-        load?.error != null && LocalEncoreTv.current -> EncoreMessage(load?.error.orEmpty(), "Try again") { refresh++ }
+        load?.error != null && LocalEncoreTv.current -> EncoreMessage(load?.error.orEmpty(), "Try again", { refresh++ })
         load?.error != null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             DetailBackButton(onBack)
             Text(load?.error.orEmpty(), color = MaterialTheme.colorScheme.error)
