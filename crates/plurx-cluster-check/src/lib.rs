@@ -357,7 +357,13 @@ pub async fn run(args: Vec<String>) -> Result<()> {
             if args.get(2).is_some() {
                 bail!("leader-shutdown-load accepts no arguments");
             }
-            run_leader_shutdown_under_write_load_case().await
+            run_leader_shutdown_under_write_load_case(1).await
+        }
+        Some("leader-shutdown-concurrent-load") => {
+            if args.get(2).is_some() {
+                bail!("leader-shutdown-concurrent-load accepts no arguments");
+            }
+            run_leader_shutdown_under_write_load_case(CONCURRENT_FOLLOWER_LANES).await
         }
         Some("learner") => run_learner_membership_case().await.map(|_| ()),
         Some("proxy-fixture") => failure_drills::run_proxy_fixture_command().await,
@@ -5453,13 +5459,15 @@ async fn run_degraded_four_voter_leader_self_leave_case() -> Result<()> {
     Ok(())
 }
 
-/// The four stop-time handoff cases, in the order `controller()` and the
+/// The stop-time handoff cases, in the order `controller()` and the
 /// `leader-shutdown` mode run them.
 async fn run_leader_shutdown_cases() -> Result<()> {
     println!("cluster-check: a stopping leader hands off before it stops");
     run_leader_shutdown_handoff_case().await?;
     println!("cluster-check: a stopping leader hands off under write load");
-    run_leader_shutdown_under_write_load_case().await?;
+    run_leader_shutdown_under_write_load_case(1).await?;
+    println!("cluster-check: a stopping leader answers a follower's concurrent writes");
+    run_leader_shutdown_under_write_load_case(CONCURRENT_FOLLOWER_LANES).await?;
     println!("cluster-check: a stopping follower moves nothing");
     run_follower_shutdown_noop_case().await?;
     println!("cluster-check: a stopping leader with no live follower stops in order");
@@ -5468,6 +5476,8 @@ async fn run_leader_shutdown_cases() -> Result<()> {
     run_departing_voter_never_campaigns_case().await
 }
 
+/// Writes the follower keeps in flight in the concurrent write-load case.
+const CONCURRENT_FOLLOWER_LANES: u32 = 16;
 /// How often the leader-shutdown cases sample the survivors' Raft view.
 const LEADER_SHUTDOWN_SAMPLE_EVERY: Duration = Duration::from_millis(100);
 /// A leader must be older than its 4 s leader lease before the handoff, or it
@@ -5721,7 +5731,12 @@ async fn run_leader_shutdown_handoff_case() -> Result<()> {
 /// refused it, and the survivors went one election without a leader. Now the
 /// candidate wins at once, no writer sees a failure, and every acknowledged
 /// row is committed.
-async fn run_leader_shutdown_under_write_load_case() -> Result<()> {
+///
+/// `follower_lanes` is how many writes the follower keeps in flight. They
+/// share one stream to the leader, so with several of them the first refusal
+/// moves the client to the successor while the old leader still owes the
+/// others an answer. Each must get that answer rather than a failure.
+async fn run_leader_shutdown_under_write_load_case(follower_lanes: u32) -> Result<()> {
     let (mut cluster, _root, leader) = start_leader_shutdown_cluster("write load").await?;
     let survivors = (1..=3)
         .filter(|node_id| *node_id != leader)
@@ -5731,9 +5746,9 @@ async fn run_leader_shutdown_under_write_load_case() -> Result<()> {
         Response::Metrics { current_term, .. } => current_term,
         other => bail!("leader metrics: {other:?}"),
     };
-    for writer in [leader, follower] {
+    for (writer, lanes) in [(leader, 1), (follower, follower_lanes)] {
         cluster
-            .request(writer, Request::StartWriteLoad { writer })
+            .request(writer, Request::StartWriteLoad { writer, lanes })
             .await?
             .require_ok()?;
     }
@@ -5787,7 +5802,8 @@ async fn run_leader_shutdown_under_write_load_case() -> Result<()> {
         }
     }
     println!(
-        "cluster-check: leader-shutdown under load won={won} outcome={outcome} \
+        "cluster-check: leader-shutdown under load follower_lanes={follower_lanes} \
+         won={won} outcome={outcome} \
          leader={leader} successor={successor:?} term={term_before}->{term_after} \
          handoff_ms={elapsed_ms} request_ms={} longest_leaderless_gap_ms={} \
          longest_handover_ms={} writers={reports:?} committed={committed:?}",
@@ -8593,6 +8609,8 @@ pub enum Request {
     /// forwarding to the leader when this voter follows.
     StartWriteLoad {
         writer: u64,
+        /// Writes this voter keeps in flight.
+        lanes: u32,
     },
     /// Stop this voter's writer and report what it observed.
     StopWriteLoad,
@@ -11625,8 +11643,8 @@ async fn handle_request(
             membership_ref(membership)?.trigger_local_election().await?;
             Ok(Response::Ok)
         }
-        Request::StartWriteLoad { writer } => {
-            write_load::start(client.clone(), writer).await?;
+        Request::StartWriteLoad { writer, lanes } => {
+            write_load::start(client.clone(), writer, lanes).await?;
             Ok(Response::Ok)
         }
         Request::StopWriteLoad => {
