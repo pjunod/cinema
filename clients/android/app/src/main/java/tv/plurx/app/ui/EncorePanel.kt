@@ -43,11 +43,6 @@ import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.input.key.Key
-import androidx.compose.ui.input.key.KeyEventType
-import androidx.compose.ui.input.key.key
-import androidx.compose.ui.input.key.onPreviewKeyEvent
-import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
@@ -131,6 +126,7 @@ internal fun EncorePanel(
         // A new window gives focus to its first control, which is a name; until the
         // panel has placed focus itself, that does not open the name's list.
         var arrived by remember { mutableStateOf(false) }
+        val inList = remember { booleanArrayOf(false) }
         RequestInitialFocus(arrival, token = entered, reinforce = false) { arrived = true }
         Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.6f)).padding(vertical = 27.dp, horizontal = EncoreTvEdge), contentAlignment = Alignment.CenterEnd) {
             val shape = MaterialTheme.shapes.large
@@ -152,7 +148,12 @@ internal fun EncorePanel(
                                 .focusRequester(names[index])
                                 .then(if (index == tab && choices.isEmpty()) Modifier.focusRequester(arrival) else Modifier)
                                 .then(menu.action("tab:$index", item.label) { open = index; RemoteOutcome.Applied }),
-                            onFocus = { if (arrived) open = index },
+                            onFocus = {
+                                // Left or Right from a list comes by way of the next
+                                // name: that list opens and takes the focus.
+                                if (arrived) { if (inList[0] && index != tab) entered++; open = index }
+                                inList[0] = false
+                            },
                             onOpen = { open = index },
                         )
                     }
@@ -160,17 +161,7 @@ internal fun EncorePanel(
                 Column(
                     Modifier
                         .weight(1f).fillMaxWidth()
-                        .onPreviewKeyEvent { event ->
-                            val step = when (event.key) { Key.DirectionLeft -> -1; Key.DirectionRight -> 1; else -> 0 }
-                            if (!many || step == 0) return@onPreviewKeyEvent false
-                            if (event.type == KeyEventType.KeyDown && tab + step in tabs.indices) {
-                                // By way of the name, which opens its list: the
-                                // rows in focus are about to go.
-                                names[tab + step].requestFocus()
-                                entered++
-                            }
-                            true
-                        }
+                        .onFocusChanged { if (it.hasFocus) inList[0] = true }
                         .verticalScroll(rememberScrollState())
                         .focusProperties { onEnter = { if (requestedFocusDirection == FocusDirection.Down && choices.isNotEmpty()) arrival.requestFocus() } }
                         .focusGroup()
@@ -188,6 +179,10 @@ internal fun EncorePanel(
                                 },
                                 modifier = Modifier
                                     .semantics { selected = choice.selected }
+                                    .focusProperties {
+                                        names.getOrNull(tab - 1)?.let { left = it }
+                                        names.getOrNull(tab + 1)?.let { right = it }
+                                    }
                                     .then(if (index == current) Modifier.focusRequester(arrival) else Modifier)
                                     .then(menu.action("$tab:${choice.key}", choice.label) { choice.activate().also { if (!many && it == RemoteOutcome.Applied) menu.close() } }),
                                 trailing = if (choice.selected) Icons.Filled.Check else null,

@@ -53,12 +53,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.input.key.Key
-import androidx.compose.ui.input.key.KeyEventType
-import androidx.compose.ui.input.key.key
-import androidx.compose.ui.input.key.onPreviewKeyEvent
-import androidx.compose.ui.input.key.type
-import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -321,8 +315,7 @@ internal fun EncoreMessage(message: String, action: String, onAction: () -> Unit
 /** A search field on a television: Select types into it ([tvTextEntry]). */
 @Composable
 internal fun EncoreField(value: String, onValueChange: (String) -> Unit, placeholder: String, modifier: Modifier = Modifier, height: Dp = 44.dp) {
-    val entry = tvTextEntry()
-    val focus = LocalFocusManager.current
+    val entry = tvTextEntry(arrowsLeave = true)
     var focused by remember { mutableStateOf(false) }
     BasicTextField(
         value = value,
@@ -332,19 +325,6 @@ internal fun EncoreField(value: String, onValueChange: (String) -> Unit, placeho
         cursorBrush = SolidColor(OnBg),
         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search, showKeyboardOnFocus = entry.showKeyboard),
         modifier = modifier.onFocusChanged { focused = it.isFocused }.then(entry.modifier)
-            // Until Select opens it the field is one stop: arrows leave it
-            // rather than move a cursor nobody sees.
-            .onPreviewKeyEvent { event ->
-                val way = when (event.key) {
-                    Key.DirectionLeft -> FocusDirection.Left
-                    Key.DirectionRight -> FocusDirection.Right
-                    Key.DirectionUp -> FocusDirection.Up
-                    Key.DirectionDown -> FocusDirection.Down
-                    else -> null
-                }
-                if (entry.showKeyboard || way == null) false
-                else { if (event.type == KeyEventType.KeyDown) focus.moveFocus(way); true }
-            }
             .semantics { contentDescription = placeholder },
         decorationBox = { field ->
             Row(

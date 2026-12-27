@@ -412,10 +412,13 @@ internal class TvTextEntry(val showKeyboard: Boolean, val modifier: Modifier)
 /**
  * How a television types: a field with focus is a stop like any other, Select
  * enters editing and opens the keyboard, and Select again belongs to the field.
- * Physical keys for text fields are decoded here only.
+ * With [arrowsLeave] the field is one stop until then: arrows leave it rather
+ * than move a cursor nobody sees. Physical keys for text fields are decoded
+ * here only.
  */
 @Composable
-internal fun tvTextEntry(downFocus: FocusRequester? = null): TvTextEntry {
+internal fun tvTextEntry(downFocus: FocusRequester? = null, arrowsLeave: Boolean = false): TvTextEntry {
+    val focusManager = LocalFocusManager.current
     val television = currentFormFactor() == FormFactor.Television
     var editing by remember { mutableStateOf(false) }
     var activationInProgress by remember { mutableStateOf(false) }
@@ -432,6 +435,17 @@ internal fun tvTextEntry(downFocus: FocusRequester? = null): TvTextEntry {
                 // physical key decoding in this shared form adapter.
                 if (television && downFocus != null && event.nativeKeyEvent.action == KeyEvent.ACTION_DOWN && event.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
                     downFocus.requestFocus(); return@onPreviewKeyEvent true
+                }
+                val way = if (!television || !arrowsLeave || editing) null else when (event.nativeKeyEvent.keyCode) {
+                    KeyEvent.KEYCODE_DPAD_LEFT -> FocusDirection.Left
+                    KeyEvent.KEYCODE_DPAD_RIGHT -> FocusDirection.Right
+                    KeyEvent.KEYCODE_DPAD_UP -> FocusDirection.Up
+                    KeyEvent.KEYCODE_DPAD_DOWN -> FocusDirection.Down
+                    else -> null
+                }
+                if (way != null) {
+                    if (event.nativeKeyEvent.action == KeyEvent.ACTION_DOWN) focusManager.moveFocus(way)
+                    return@onPreviewKeyEvent true
                 }
                 if (!television || !event.nativeKeyEvent.isTvSelectKey()) {
                     return@onPreviewKeyEvent false
