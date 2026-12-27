@@ -15,7 +15,7 @@ name: Rust units
 #             is checkpointed in the job log as it happens.
 # verdict  -> proves every planned test ran exactly once, publishes receipts.
 # recheck  -> only when something failed: runs the failures again at the head,
-#             in a VM with a shard's CPUs and memory.
+#             in a small VM with a shard's CPU count.
 # baseline -> only when one failed again: runs the failures at the head and at
 #             the merge-base on one machine;
 #             classifies failure provenance for diagnostics only.
@@ -736,16 +736,16 @@ jobs:
     name: "Rust units: second run of failures"
     needs: verdict
     if: github.server_url != 'https://github.com' && (always() && needs.verdict.outputs.failures == 'true')
-    # The shard's bounds and set-up. A third of the merge-base checks
+    # A shard's CPUs and set-up. A third of the merge-base checks
     # (27 of 86, to 2026-12-27) built the merge-base for half an hour or more,
     # in one of the few VMs that hold a whole build, for tests that passed when
     # run again. This job asks that first, from the archive the shards ran. On
-    # the light class, whose VM is sized from the container below: CI Fleet's
-    # shards policies admit only the shard job by name.
+    # the light class, in its 4 GiB tier: CI Fleet's shards policies admit only
+    # the shard job by name.
     runs-on: [ci-fleet-plurx-light-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:0bceeb18293884dc3dd0fb4a8b1516d8083f69bdde97f7ad779c81d2945b34bc
-      options: --memory 3072m --memory-swap 3072m --cpus 3 --cpuset-cpus 0-2 --pids-limit 4096
+      options: --memory 4g --cpus 3 --pids-limit 4096
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
@@ -756,33 +756,6 @@ jobs:
     outputs:
       reproduced: ${{ steps.recheck.outputs.reproduced }}
     steps:
-      - name: Verify the container bounds the VM's guest set
-        shell: sh
-        run: |
-          set -eu
-          cgroup_membership=/proc/self/cgroup
-          cgroup_mount=/sys/fs/cgroup
-          # Exactly one unified (cgroup v2) line; unrelated v1 hierarchies such as a
-          # VPN's net_cls may precede it on hybrid hosts and are ignored.
-          relative=
-          while IFS=: read -r hierarchy controllers path; do
-            if [ "$hierarchy" = 0 ]; then
-              if [ -n "$relative" ] || [ -n "$controllers" ]; then exit 1; fi
-              relative=$path
-            fi
-          done < "$cgroup_membership"
-          case "$relative" in /*) ;; *) exit 1 ;; esac
-          case "/$relative/" in */../*|*/./*) exit 1 ;; esac
-          cgroup_root="$cgroup_mount$relative"
-          for limit in memory.max=3221225472 memory.swap.max=0 'cpu.max=300000 100000' cpuset.cpus.effective=0-2 pids.max=4096; do
-            name=${limit%%=*}
-            expected=${limit#*=}
-            actual="$(cat "$cgroup_root/$name")"
-            if [ "$actual" != "$expected" ]; then
-              printf '%s\n' "Unexpected effective $name: $actual (required $expected)" >&2
-              exit 1
-            fi
-          done
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false

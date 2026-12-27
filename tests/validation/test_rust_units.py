@@ -2257,6 +2257,8 @@ class VerdictTests(unittest.TestCase):
         workflow = (ROOT / ".forgejo/workflows/rust-units.yml").read_text()
         recheck, rest = workflow.split("\n  rust_units_recheck:\n", 1)[1].split("\n  rust_units_baseline:\n", 1)
         baseline, gate = rest.split("\n  gate:\n", 1)
+        # CI Fleet's shards policies admit only the shard job by name; there it would wait for ever.
+        self.assertIn("    runs-on: [ci-fleet-plurx-light-v1]\n", recheck)
         self.assertIn("      reproduced: ${{ steps.recheck.outputs.reproduced }}\n", recheck)
         self.assertIn("needs.verdict.outputs.failures == 'true'", recheck.split("    steps:\n", 1)[0])
         header = baseline.split("    runs-on:", 1)[0]
@@ -2735,7 +2737,7 @@ class RepositoryContractTests(unittest.TestCase):
         self.assertNotIn("adopt:", call)
 
     def test_a_workspace_scope_run_publishes_its_workspace_receipt_once(self):
-        verdict = self.workflow.split("\n  verdict:\n", 1)[1].split("\n  rust_units_baseline:\n", 1)[0]
+        verdict = self.workflow.split("\n  verdict:\n", 1)[1].split("\n  rust_units_recheck:\n", 1)[0]
         gate = self.workflow.split("\n  gate:\n", 1)[1]
         # One step carries the receipt or the failures: the runner has no room for a 24th upload step.
         self.assertIn("name: ${{ steps.verdict.outputs.workspace_receipt || "
@@ -2990,7 +2992,7 @@ class TestDiskTests(unittest.TestCase):
 
     def test_the_verdict_job_can_read_shard_logs(self):
         workflow = (ROOT / ".forgejo/workflows/rust-units.yml").read_text()
-        verdict = workflow.split("\n  verdict:\n", 1)[1].split("\n  rust_units_baseline:\n", 1)[0]
+        verdict = workflow.split("\n  verdict:\n", 1)[1].split("\n  rust_units_recheck:\n", 1)[0]
         step = verdict.split("        id: verdict\n", 1)[1].split("      - name:", 1)[0]
         self.assertIn("GITHUB_TOKEN: ${{ github.token }}", step)
 

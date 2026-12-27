@@ -200,7 +200,7 @@ The stage is six jobs (names are part of receipt authentication):
    one receipt per crate, and lists failures.
 5. **`Rust units: second run of failures`** runs only when something failed:
    exactly those tests again at the head, from the shards' archive, in a
-   container of a shard's size. If every one passes, they are
+   light VM (3 CPUs, 4 GiB). If every one passes, they are
    **environment-sensitive**: still red, each still needs a pass on a shard,
    and the merge-base is not built. Diagnostic. A flaky test the change adds
    reads as environment-sensitive here, not as new.

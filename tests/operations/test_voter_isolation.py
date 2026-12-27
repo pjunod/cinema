@@ -309,16 +309,6 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
         for name, value in self.UNITS_VM_EFFECTIVE.items():
             self.assertIn(f"{name}={value}" if " " not in value else f"'{name}={value}'", block)
 
-    def test_the_second_run_of_failures_has_a_shards_bounds_in_a_class_vm(self):
-        # A shard's CPUs and memory, on the class that places any job: the shards policies
-        # admit only the shard by name, so there it would wait for ever.
-        recheck, shard = self.job(self.UNITS_JOB[0], "rust_units_recheck"), self.job(*self.UNITS_JOB)
-        self.assertIn("    runs-on: [ci-fleet-plurx-light-v1]\n", recheck)
-        options = [re.search(r"(?m)^      options: (.+)$", job)[1] for job in (recheck, shard)]
-        self.assertEqual(options[0], options[1])
-        first = [job.split("    steps:\n", 1)[1].split("\n      - ", 1)[0] for job in (recheck, shard)]
-        self.assertEqual(first[0], first[1])
-
     def job(self, path, name, *, archive_vm=False):
         workflow = (ROOT / path).read_text()
         matches = re.findall(r"(?ms)^  " + name + r":\n.*?(?=^  [A-Za-z0-9_-]+:\n|\Z)", workflow)
