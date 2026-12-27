@@ -658,7 +658,9 @@ fun LiveTvScreen(
     }
 
 
-    val screenModifier = if (fullscreen || isInPip || tabletop) {
+    // In parentheses: `.then` after the last branch belongs to that branch, and
+    // every one of these has to measure the page for the fold.
+    val screenModifier = (if (fullscreen || isInPip || tabletop) {
         Modifier.fillMaxSize()
     } else if (encoreTv) {
         Modifier.fillMaxSize().padding(horizontal = EncoreTvEdge)
@@ -668,7 +670,7 @@ fun LiveTvScreen(
             .then(if (wideBrowser) Modifier.padding(start = 32.dp, end = 32.dp, top = 16.dp) else Modifier)
     } else {
         Modifier.fillMaxSize().windowInsetsPadding(safeDisplayInsets()).padding(16.dp)
-    }.then(screenNodeModifier)
+    }).then(screenNodeModifier)
     CompositionLocalProvider(LocalRemoteLiveTune provides { channel ->
         RemoteDeferredEffect(RemoteDeferredBinding(remoteScope, controller.remoteOwnerToken, channel.id), { remoteNavigation?.scope == remoteScope }, { check -> controller.admitRemoteChannel(channel, check) })
     }) {
