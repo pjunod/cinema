@@ -24,18 +24,11 @@ use tokio::task::JoinHandle;
 
 const MAX_LOCAL_DIRECT_OWNERS: usize = 64;
 
-/// The retirement ticket a settling slot finishes.
-struct SettlingTicket {
-    ticket: AsyncMutex<DirectSourceRetirementTicket>,
-    #[cfg(any(test, feature = "test-support"))]
-    fixture_returning: FixtureReturning,
-}
-type SharedTicket = Arc<SettlingTicket>;
+type SharedTicket = Arc<AsyncMutex<DirectSourceRetirementTicket>>;
 
-/// What a test runs inside an owner task as the last step before the task
-/// returns to Tokio.
-#[cfg(any(test, feature = "test-support"))]
-type FixtureReturning = Arc<std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>>;
+/// The last step an owner task runs before it returns to Tokio, from
+/// `TranscodeManagerHooks::local_direct_task_returning`. Production: `None`.
+pub type LocalDirectTaskReturning = Option<Arc<dyn Fn() + Send + Sync>>;
 
 /// The waker every owner task's join handle is polled with. Tokio calls it
 /// after it has marked the task finished, so the pass it wakes can always
@@ -57,8 +50,6 @@ pub(crate) struct LocalDirectOwners {
     // range request of a direct play holds a slot until it is reconciled.
     finished: Arc<Notify>,
     finished_waker: Waker,
-    #[cfg(any(test, feature = "test-support"))]
-    fixture_returning: FixtureReturning,
 }
 impl Default for LocalDirectOwners {
     fn default() -> Self {
@@ -68,8 +59,6 @@ impl Default for LocalDirectOwners {
             last_service_generation: AtomicU64::new(0),
             finished_waker: Waker::from(Arc::new(OwnerTaskFinished(Arc::clone(&finished)))),
             finished,
-            #[cfg(any(test, feature = "test-support"))]
-            fixture_returning: Default::default(),
         }
     }
 }
@@ -95,8 +84,6 @@ struct LocalDirectPayload {
     changed: Notify,
     service_generation: Option<u64>,
     service: Mutex<DirectDeliveryService>,
-    #[cfg(any(test, feature = "test-support"))]
-    fixture_returning: FixtureReturning,
 }
 
 #[derive(Default)]
@@ -257,8 +244,8 @@ impl TranscodeManager {
                 .checked_add(2 * size_of::<usize>())?
                 .checked_add(3 * (alignment - 1))
         }
-        let original = Self::prepare_local_retirement(None);
-        let finalizer = Self::finish_local_retirement(None);
+        let original = Self::prepare_local_retirement(None, None);
+        let finalizer = Self::finish_local_retirement(None, None);
         let body_state = size_of::<(
             Arc<DirectSourceOwner>,
             DirectSourceBody,
@@ -267,7 +254,7 @@ impl TranscodeManager {
             u64,
         )>();
         let bytes = arc_layout::<LocalDirectEntry>()?
-            .checked_add(arc_layout::<SettlingTicket>()?)?
+            .checked_add(arc_layout::<AsyncMutex<DirectSourceRetirementTicket>>()?)?
             .checked_add(size_of_val(&original))?
             .checked_add(size_of_val(&finalizer))?
             .checked_add(size_of::<
@@ -278,8 +265,11 @@ impl TranscodeManager {
         u64::try_from(bytes).ok()
     }
 
-    fn spawn_original(entry: Arc<LocalDirectEntry>) -> DirectSourceApplicationWorker {
-        let future = Self::prepare_local_retirement(Some(Arc::clone(&entry)));
+    fn spawn_original(
+        entry: Arc<LocalDirectEntry>,
+        returning: LocalDirectTaskReturning,
+    ) -> DirectSourceApplicationWorker {
+        let future = Self::prepare_local_retirement(Some(Arc::clone(&entry)), returning);
         let owner = Arc::clone(&entry.owner);
         owner
             .spawn_application_worker(BudgetedWorker {
@@ -443,15 +433,14 @@ impl TranscodeManager {
                             changed: Notify::new(),
                             service_generation,
                             service: Mutex::new(DirectDeliveryService::default()),
-                            #[cfg(any(test, feature = "test-support"))]
-                            fixture_returning: Arc::clone(
-                                &self.local_direct_owners.fixture_returning,
-                            ),
                         })
                         .expect("one original local direct payload"),
                 );
                 drop(lease);
-                let worker = Self::spawn_original(Arc::clone(&entry));
+                let worker = Self::spawn_original(
+                    Arc::clone(&entry),
+                    self.hooks.get().local_direct_task_returning(),
+                );
                 *slot = Some(LocalDirectRecord::Active {
                     entry: Arc::clone(&entry),
                     worker,
@@ -496,6 +485,7 @@ impl TranscodeManager {
 
     async fn prepare_local_retirement(
         entry: Option<Arc<LocalDirectEntry>>,
+        returning: LocalDirectTaskReturning,
     ) -> Result<DirectSourceRetirementTicket, DirectSourceError> {
         let entry = entry.expect("registered local direct worker");
         loop {
@@ -514,8 +504,7 @@ impl TranscodeManager {
                 .await
             {
                 Ok(ticket) => {
-                    #[cfg(any(test, feature = "test-support"))]
-                    if let Some(returning) = entry.fixture_returning.get() {
+                    if let Some(returning) = returning {
                         returning();
                     }
                     return Ok(ticket);
@@ -532,16 +521,15 @@ impl TranscodeManager {
 
     async fn finish_local_retirement(
         ticket: Option<SharedTicket>,
+        returning: LocalDirectTaskReturning,
     ) -> Result<(), DirectSourceError> {
         let cell = ticket.expect("registered local direct retirement");
         let result = cell
-            .ticket
             .lock()
             .await
             .finish_retirement(Instant::now() + Duration::from_secs(305))
             .await;
-        #[cfg(any(test, feature = "test-support"))]
-        if let Some(returning) = cell.fixture_returning.get() {
+        if let Some(returning) = returning {
             returning();
         }
         result
@@ -598,21 +586,6 @@ impl TranscodeManager {
                 .count(),
         )
     }
-    /// Run `returning` inside every owner task as its last step, after its
-    /// work is done and before Tokio can mark the task finished.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn fixture_on_local_direct_task_returning(
-        &self,
-        returning: impl Fn() + Send + Sync + 'static,
-    ) {
-        assert!(
-            self.local_direct_owners
-                .fixture_returning
-                .set(Box::new(returning))
-                .is_ok(),
-            "one returning step per manager"
-        );
-    }
     #[cfg(any(test, feature = "test-support"))]
     pub fn fixture_drive_local_direct(self: &Arc<Self>) {
         self.reconcile_local_direct_owners(true);
@@ -655,12 +628,11 @@ impl TranscodeManager {
                     let Some(LocalDirectRecord::Active { protection, .. }) = slot.take() else {
                         unreachable!("only joined direct readers prepare a retirement ticket");
                     };
-                    let ticket = Arc::new(SettlingTicket {
-                        ticket: AsyncMutex::new(ticket),
-                        #[cfg(any(test, feature = "test-support"))]
-                        fixture_returning: Arc::clone(&self.local_direct_owners.fixture_returning),
-                    });
-                    let settle = Self::finish_local_retirement(Some(Arc::clone(&ticket)));
+                    let ticket = Arc::new(AsyncMutex::new(ticket));
+                    let settle = Self::finish_local_retirement(
+                        Some(Arc::clone(&ticket)),
+                        self.hooks.get().local_direct_task_returning(),
+                    );
                     *slot = Some(LocalDirectRecord::Settling {
                         ticket,
                         worker: Some(tokio::spawn(settle)),
@@ -684,7 +656,10 @@ impl TranscodeManager {
                     },
                     None if retry_settle => {
                         retry_settle = false;
-                        let settle = Self::finish_local_retirement(Some(Arc::clone(ticket)));
+                        let settle = Self::finish_local_retirement(
+                            Some(Arc::clone(ticket)),
+                            self.hooks.get().local_direct_task_returning(),
+                        );
                         *worker = Some(tokio::spawn(settle));
                     }
                     None => return,

@@ -937,16 +937,21 @@ async fn a_direct_range_task_that_returns_slowly_still_frees_its_owner_slot() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let play = TicklessDirectPlay::start().await;
     let returns = Arc::new(AtomicUsize::new(0));
-    play.node
+    let returning = {
+        let returns = Arc::clone(&returns);
+        move || {
+            returns.fetch_add(1, Ordering::SeqCst);
+            tokio::task::block_in_place(|| std::thread::sleep(Duration::from_millis(500)));
+        }
+    };
+    *play
+        .node
         .state
         .transcode
-        .fixture_on_local_direct_task_returning({
-            let returns = Arc::clone(&returns);
-            move || {
-                returns.fetch_add(1, Ordering::SeqCst);
-                tokio::task::block_in_place(|| std::thread::sleep(Duration::from_millis(500)));
-            }
-        });
+        .test_hooks()
+        .local_direct_task_returning
+        .lock()
+        .expect("returning hook") = Some(Arc::new(returning));
     match play.node.try_open().await {
         Ok(opened) => drop(opened),
         Err(error) => panic!("range refused: {error:?}"),
