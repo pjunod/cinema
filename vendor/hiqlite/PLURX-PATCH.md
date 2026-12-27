@@ -754,7 +754,9 @@ patch description remains the historical/local contract; row 19 stays
   different for good. A failure every node shares (a constraint, a missing
   table) is still answered once and passed. A damaged file, or a batch that
   failed after it changed something, stops the core, keeps the lock file and
-  refuses snapshots, so the next start rebuilds the database. Every teardown
+  refuses snapshots, so the next start rebuilds the database. Such an image is
+  also marked with `lock.rebuild` until a clean stop, because Plurx otherwise
+  keeps a sole voter's database after a crash. Every teardown
   releases a held entry before it waits for the snapshot executor, so a node
   can stop, or give up a startup, while its disk is full; the entry applies at
   the next start. A stop that cannot record the applied index keeps the lock
@@ -762,6 +764,7 @@ patch description remains the historical/local contract; row 19 stays
   OpenRaft's unbounded apply queue, and a holding leader stays leader. The
   `a_full_disk_holds_the_entry_until_it_applies`,
   `a_failure_every_node_shares_is_answered_and_passed`,
+  `a_batch_whose_first_statement_fails_is_held`,
   `a_node_holding_an_entry_still_stops`,
   `a_cancelled_startup_releases_the_entry_it_holds`,
   `a_stop_that_cannot_record_the_index_forces_a_rebuild` and

@@ -3020,7 +3020,8 @@ held entry` and catches up by itself.
 
 `this node's database is damaged or half-applied` means the process exits and
 its next start rebuilds the database from its own snapshot and log. If it exits
-again at the same index, that snapshot is damaged: rebuild from another voter.
+again at the same index, that snapshot is damaged: rebuild from another voter,
+or restore a one-node install from a backup.
 
 Older builds skipped the entry with no log line and zero lag. A restart does
 not repair such a replica; rebuild it from a voter.
