@@ -12,6 +12,14 @@ describes the state on the day it was written, and
 merged-pull-request rule it held in `STATUS.md`.
 
 
+## 2026-11-19 · Dolby Vision F+ curve fit (FEL RPU re-fit)
+
+- **2026-11-19 · Dolby Vision F+ curve fit (FEL RPU re-fit):** Owner Claude (claude-opus-5-5, from Codex 2026-11-18). Milestones 1–6 landed as #1565 (`8630ee431`) through `scripts/land` with the train off; all 50 Regression-Test lines carried. The nearest-Q12 production RPU passes all 48 native points and controls, and the full lane passed on `f8a7f5ab3`. The landed main merge ran preflight only (`Landed-Untested`, by Paul's order), so the combined tree has no lane run. Not deployed; physical playback and milestone 7 re-encode trials remain. [Ledger](../streaming/FEL-RPU-REFIT-BUILD.md).
+
+## 2026-11-09 · HDR enhancement source budget
+
+- **2026-11-09 · HDR enhancement source budget:** [scope and validation](../streaming/HDR-ENHANCEMENT-SOURCE-BUDGET.md). Owner Codex. Independent current-main port preserves measured Original video budgets and exact backend-bound FEL recipes while retaining current source custody and post-first-frame upgrades. Fresh compiler checks and all 39 focused Rust regressions pass; PR #1477 merged after the applicable current-head fast lane passed. Picture fidelity and deployment remain open.
+
 ## 2026-11-03 · Processed VOD successor root reuse
 
 Owner: Sol (source), coordinator (native/publication); [PR #1225](http://forge.lan:3000/noirr/plurx/pulls/1225), not deployed. Exact `a857f488b` passed pinned fmt/all-target Clippy and fresh test linkage; fifteen focused contracts have valid passes (eight current, seven retained). Independent review and bounded closures are approved. Exact-root reuse preserves identity, owner and reservation fences; serialized requests grant no authority. The PR records the main gate and landing.
