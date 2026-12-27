@@ -200,6 +200,8 @@ enum AttemptFence: String, CaseIterable, Sendable {
     case recoveryEvidenceAfterStagedPoll = "recovery_evidence_after_staged_poll"
     /// A mounted display may arrive while the initial decision is waiting.
     case autoInitialLayout = "auto_initial_layout"
+    /// Only the newest initial decision may mark the title's first open settled.
+    case firstOpenSettled = "first_open_settled"
     /// A catalog refresh belongs to this title and viewer's recipe choice.
     case autoCatalogRefresh = "auto_catalog_refresh"
     /// Missing-cost refresh retains the same title and viewer-recipe scopes.
@@ -274,6 +276,7 @@ enum AttemptFence: String, CaseIterable, Sendable {
         case .recoveryEvidencePoll: return [.open]
         case .recoveryEvidenceAfterStagedPoll: return [.open]
         case .autoInitialLayout: return [.initialDecision]
+        case .firstOpenSettled: return [.initialDecision]
         case .autoCatalogRefresh: return [.lifecycle, .viewerAction]
         case .autoMissingCostCatalogRefresh: return [.lifecycle, .viewerAction]
         case .autoQualityOffer: return [.lifecycle, .viewerAction]

@@ -4257,14 +4257,14 @@ final class PlayerController: ObservableObject {
         loadingTask?.cancel()
         initialDecisionDeadlineTask?.cancel()
         initialDecisionGeneration &+= 1
-        let generation = initialDecisionGeneration
+        let generation = initialDecisionGeneration, opening = snapshotAttempt()
         let request = initialDecisionRequest
         let file = fileId
         let start = positionForPlaybackIntent()
         loadingTask = Task {
             await load(startMs: start, lifecycle: lifecycle, generation: generation,
                        file: file, request: request)
-            if isCurrentLifecycle(lifecycle), initialDecisionGeneration == generation { firstOpen = nil }
+            if isCurrentLifecycle(lifecycle), attemptStillCurrent(opening, fence: .firstOpenSettled) { firstOpen = nil }
         }
         firstOpen = loadingTask
         initialDecisionDeadlineTask = Task {
