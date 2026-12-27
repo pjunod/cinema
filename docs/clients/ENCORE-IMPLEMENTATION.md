@@ -335,3 +335,33 @@ shows controls over a picture. New files: `Sources/EncoreLive.swift`,
 - Journeys start on the On now view (`-plurx.liveTvView`), because Live TV
   remembers the last view.
 
+### Android phone and tablet screens, 2026-12-26
+
+Encore's Home, Libraries and a library, title and show pages, Search and
+Settings on phones and tablets. 415 focused JVM tests pass. Nothing here has
+run on a device; real insets, cutouts, TalkBack and the keyboard over Search
+are untested, and font scale 1.3 and a sideways phone were checked by eye on
+four pages only.
+
+- Shared defect fixed for every layout: Home refreshes when it is returned
+  to, so it shows what was watched since it was opened.
+- Recent searches are new: kept on the device per server and profile, at
+  most eight, saved when a result is opened, cleared by `Forget`.
+- Episodes: tapping the still plays; tapping the words opens the episode's
+  page. On a phone, two or more watched episodes at the start of a season
+  fold into one line.
+- The three secondary buttons are the first three that apply of Start over,
+  Watchlist, Download, Favorite (shows only), Mark watched; `More` holds the
+  rest and `Make a channel`.
+- Two columns start at 840 dp of content width, so a wide phone held
+  sideways gets them too. The tablet library shows eight columns.
+- Settings reuses the television's rows on touch; switches are neutral, not
+  amber; download settings sit under Playback; the fold setting shows only
+  on devices with a hinge. `Group by` left Home and lives in Settings as
+  `Home layout`. With nothing in progress, Home features the newest addition
+  with `Play`.
+- Amber is also used for watched ticks and the scrubber's current letter,
+  following the renderings.
+- The title page's download, watchlist and watched logic was pulled out for
+  reuse; other layouts are meant to behave as before.
+

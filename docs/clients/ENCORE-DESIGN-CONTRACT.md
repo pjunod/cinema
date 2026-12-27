@@ -177,6 +177,7 @@ recorded in the delivery ledger. They change no layout's look or structure.
 | Android TV: moving back to a row lands on the nearest poster, not the card it was left on | A row gives focus back to the card it was left on | GTV-05 |
 | Android TV: `Clear` in Search vanishes under focus, which jumps to the first tab | Clearing a search gives focus to the field | GTV-16 |
 | Android TV: Right at the end of a row jumps to a control in another section | A row's first and last cards hold focus | seen on the television walk |
+| Android: Home loads once at sign-in, so coming back from the player still offers the old place and rows | Home shows what was watched since it was opened | found while building |
 | Android TV: Live TV's guide opens with focus on nothing a remote can use, and Favorites loses focus to the list it filtered | The guide opens on the programme being watched; Favorites keeps focus | GTV-09, GTV-12 |
 | iPhone: choice panels are 460 pt wide on a 393 pt screen | A panel is never wider than the screen | IOS-01 |
 | Apple TV, Marquee: a Home row is re-entered on its first card | A row is re-entered on the card it was left on | found while building |

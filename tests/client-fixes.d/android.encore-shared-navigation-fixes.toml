@@ -97,3 +97,13 @@ source = "clients/android/app/src/main/java/tv/plurx/app/ui/components/Common.kt
 source_anchor = "if (requestedFocusDirection == FocusDirection.Right || requestedFocusDirection == FocusDirection.Left && !railBeside) cancelFocusChange()"
 test = "clients/android/app/src/test/java/tv/plurx/app/ui/components/ShelfEndFocusTest.kt"
 test_anchor = "fun aRemoteStaysOnTheLastAndTheFirstCardInEveryLayout()"
+
+# Home loaded once at sign-in, so coming back from the player or another app
+# still offered the old place and the old rows.
+[[fixes]]
+id = "android.home-refreshes-on-return"
+commits = ["d79430667997813451cc128023b08700c949ae4c"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/HomeScreen.kt"
+source_anchor = "if (looked) vm.loadHome()"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/HomeRefreshTest.kt"
+test_anchor = "fun standardHomeShowsWhatWasWatchedSince()"
