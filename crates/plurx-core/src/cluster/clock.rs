@@ -258,12 +258,13 @@ mod tests {
         assert!(metrics.contains(&line("grant", "unknown", 1)), "{metrics}");
         assert!(metrics.contains(&line("entry", "unknown", 0)), "{metrics}");
         // A local mint is not a seam; its later expiry is an entry refusal.
+        guard.hold_boottime_for_test();
         let short = guard
             .capture_continuous()
             .expect("healthy local BOOTTIME")
             .deadline_after(Duration::from_millis(20))
             .expect("live local cutoff");
-        std::thread::sleep(Duration::from_millis(40));
+        guard.advance_held_boottime_for_test(Duration::from_millis(20));
         assert!(short.entry_remaining().is_err());
         let metrics = guard.prometheus();
         assert!(metrics.contains(&line("grant", "unknown", 1)), "{metrics}");
