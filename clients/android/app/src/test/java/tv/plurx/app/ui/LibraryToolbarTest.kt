@@ -38,4 +38,15 @@ class LibraryToolbarTest {
         assertFalse(libraryArrivalFocusOnPoster(television = true, arrivalDone = false, backFocused = true, hasTitles = false))
         assertFalse(libraryArrivalFocusOnPoster(television = false, arrivalDone = false, backFocused = true, hasTitles = true))
     }
+
+    @Test fun aReturnGoesToTheOpenedTitleOrTheOneInItsPlace() {
+        val shown = listOf(1L, 2L, 3L)
+        assertEquals(2L, libraryReturnTitle(2, 1, shown, complete = false))
+        // It may only not have loaded yet, so wait rather than land elsewhere.
+        assertEquals(null, libraryReturnTitle(9, 8, shown, complete = false))
+        assertEquals(3L, libraryReturnTitle(9, 8, shown, complete = true))
+        assertEquals(2L, libraryReturnTitle(9, 1, shown, complete = false))
+        assertEquals(null, libraryReturnTitle(null, 0, shown, complete = true))
+        assertEquals(null, libraryReturnTitle(9, 0, emptyList(), complete = true))
+    }
 }

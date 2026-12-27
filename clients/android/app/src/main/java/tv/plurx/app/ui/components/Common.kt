@@ -30,6 +30,7 @@ import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -291,6 +292,9 @@ fun MediaRow(
     previousRowFocusRequester: FocusRequester? = null,
     nextRowFocusRequester: FocusRequester? = null,
     remoteKey: String = title,
+    /** The item to scroll to and hold with [revealFocusRequester], for a screen that gives focus back to it. */
+    revealId: Long? = null,
+    revealFocusRequester: FocusRequester? = null,
     onOpen: (Item) -> Unit,
 ) = MediaCardRow(
     title = title,
@@ -306,6 +310,8 @@ fun MediaRow(
     previousRowFocusRequester = previousRowFocusRequester,
     nextRowFocusRequester = nextRowFocusRequester,
     remoteKey = remoteKey,
+    revealKey = revealId?.toString(),
+    cardModifier = { if (it.id == revealId && revealFocusRequester != null) Modifier.focusRequester(revealFocusRequester) else Modifier },
     onOpen = onOpen,
 )
 
@@ -335,6 +341,8 @@ internal fun <T> MediaCardRow(
     /** Lines under each card's title instead of its year; null keeps the year. */
     captions: ((T) -> List<String>)? = null,
     cardModifier: (T) -> Modifier = { Modifier },
+    /** The [key] of a card the row must bring on screen, so its owner can focus it. */
+    revealKey: String? = null,
     onOpen: (T) -> Unit,
 ) {
     if (cards.isEmpty()) return
@@ -346,6 +354,10 @@ internal fun <T> MediaCardRow(
     RemoteRealizer { wanted ->
         val index = cards.indexOfFirst { remotePrefix + ":" + key(it) == wanted }
         if (index >= 0) remoteScope.launch { remoteRowState.scrollToItem(index) }
+    }
+    LaunchedEffect(revealKey) {
+        val index = if (revealKey == null) -1 else cards.indexOfFirst { key(it) == revealKey }
+        if (index >= 0 && remoteRowState.layoutInfo.visibleItemsInfo.none { it.index == index }) remoteRowState.scrollToItem(index)
     }
     Column(Modifier.padding(vertical = 10.dp)) {
         androidx.compose.foundation.layout.Row(

@@ -52,12 +52,14 @@ import tv.plurx.app.ui.components.RequestInitialFocus
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -95,6 +97,18 @@ import tv.plurx.app.remote.*
  */
 internal fun libraryArrivalFocusOnPoster(television: Boolean, arrivalDone: Boolean, backFocused: Boolean, hasTitles: Boolean): Boolean =
     television && !arrivalDone && backFocused && hasTitles
+
+/**
+ * The title a television gives focus back to: the one the viewer opened, or,
+ * once it is certain that one is no longer listed (watched under Unwatched,
+ * say), whichever title now stands in its place. Null while it may still load.
+ */
+internal fun libraryReturnTitle(opened: Long?, openedIndex: Int, shown: List<Long>, complete: Boolean): Long? = when {
+    opened == null || shown.isEmpty() -> null
+    opened in shown -> opened
+    complete || shown.size > openedIndex -> shown[openedIndex.coerceIn(shown.indices)]
+    else -> null
+}
 
 private fun LazyListLayoutInfo.roomBelow(): Float {
     val last = visibleItemsInfo.lastOrNull()?.takeIf { it.index == totalItemsCount - 1 } ?: return Float.POSITIVE_INFINITY
@@ -174,6 +188,14 @@ internal fun LibraryScreen(
             if (index >= 0) scope.launch { gridState.scrollToItem(index) }
         }
     }
+    // Kept with the back stack entry, so coming back from a title finds it.
+    var openedTitle by rememberSaveable(libraryIds) { mutableStateOf<Long?>(null) }
+    var openedIndex by rememberSaveable(libraryIds) { mutableIntStateOf(0) }
+    val open: (Long) -> Unit = { id ->
+        openedTitle = id
+        openedIndex = shown.indexOfFirst { it.id == id }.coerceAtLeast(0)
+        onOpenItem(id)
+    }
     LaunchedEffect(pager) { pager.ensure(40) }
     LaunchedEffect(pager, gridState, rows) {
         if (rows) return@LaunchedEffect
@@ -222,6 +244,32 @@ internal fun LibraryScreen(
         reinforce = false,
         onFocusRequested = { arrivalDone = true },
     )
+    // Coming back from a title, a television returns to it rather than starting
+    // again (focus rule 5). Back holds focus meanwhile, as on arrival, and
+    // leaving Back first is again the viewer's choice.
+    var returning by remember(libraryIds) { mutableStateOf(television && openedTitle != null) }
+    val returnFocus = remember { FocusRequester() }
+    val returnTitle = if (returning) libraryReturnTitle(openedTitle, openedIndex, shown.map { it.id }, load.complete) else null
+    LaunchedEffect(pager, returning) { if (returning) pager.ensure(openedIndex + 40) }
+    LaunchedEffect(returnTitle, rows, backFocused && backSettled, groups) {
+        if (returnTitle == null || !backFocused || !backSettled) return@LaunchedEffect
+        if (rows) {
+            val index = groups.indexOfFirst { group -> group.items.any { it.id == returnTitle } }
+            if (index < 0) return@LaunchedEffect
+            if (rowsState.layoutInfo.visibleItemsInfo.none { it.index == index }) rowsState.scrollToItem(index)
+        } else {
+            val index = shown.indexOfFirst { it.id == returnTitle }
+            if (gridState.layoutInfo.visibleItemsInfo.none { it.index == index }) gridState.scrollToItem(index)
+        }
+        // The card composes a frame or two after a scroll, and its row may scroll too.
+        repeat(10) {
+            withFrameNanos { }
+            if (runCatching { returnFocus.requestFocus() }.getOrDefault(false)) {
+                returning = false
+                return@LaunchedEffect
+            }
+        }
+    }
     var searching by rememberSaveable(libraryIds) { mutableStateOf(query.isNotBlank()) }
     val searchFocus = remember { FocusRequester() }
     RequestInitialFocus(searchFocus, enabled = searching, reinforce = false)
@@ -314,7 +362,7 @@ internal fun LibraryScreen(
                         .focusRequester(backFocus)
                         .onFocusChanged {
                             // Leaving Back ends the arrival: coming back to it later is the viewer's choice.
-                            if (backFocused && backSettled && !it.isFocused) arrivalDone = true
+                            if (backFocused && backSettled && !it.isFocused) { arrivalDone = true; returning = false }
                             backFocused = it.isFocused
                         },
                 ) {
@@ -384,7 +432,9 @@ internal fun LibraryScreen(
                         remoteKey = "library-group:" + group.key,
                         items = group.items, posterWidth = rowWidth, landscape = landscape,
                         arrivalFocusRequester = if (first) firstRowFocus else null,
-                        onViewAll = { expandedGroup = group.key }, onOpen = { onOpenItem(it.id) },
+                        revealId = returnTitle?.takeIf { id -> group.items.any { it.id == id } },
+                        revealFocusRequester = returnFocus,
+                        onViewAll = { expandedGroup = group.key }, onOpen = { open(it.id) },
                     )
                 }
             }
@@ -396,7 +446,12 @@ internal fun LibraryScreen(
                 verticalArrangement = Arrangement.spacedBy(22.dp),
             ) {
                 itemsIndexed(shown, key = { _, item -> item.id }) { index, item ->
-                    PosterCard(item, modifier = if (index == 0) Modifier.focusRequester(firstPosterFocus) else Modifier, width = posterWidth) { onOpenItem(item.id) }
+                    PosterCard(
+                        item,
+                        modifier = (if (index == 0) Modifier.focusRequester(firstPosterFocus) else Modifier)
+                            .then(if (item.id == returnTitle) Modifier.focusRequester(returnFocus) else Modifier),
+                        width = posterWidth,
+                    ) { open(item.id) }
                 }
             }
         }
@@ -414,7 +469,7 @@ internal fun LibraryScreen(
         val semanticIds = semanticItems.map { it.id }.toSet()
         val keys = listOf("library-expanded:$token:close") + (if (load.error != null) listOf("library-expanded:$token:retry") else emptyList()) + semanticItems.map { "$prefix:${it.id}" }
         val expandedGrid = rememberLazyGridState()
-        val currentOpen by rememberUpdatedState(onOpenItem)
+        val currentOpen by rememberUpdatedState(open)
         val currentRetry by rememberUpdatedState(retry)
         var owned by remember(token) { mutableStateOf(false) }
         fun closeExpanded() { navigation?.closeMenu(token); expandedGroup = null }
