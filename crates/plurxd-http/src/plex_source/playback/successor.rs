@@ -478,6 +478,13 @@ impl PlexSession {
                                 control: served.start.control.clone().map(Box::new),
                                 media_origin_ms: served.start.media_origin_ms.unwrap_or(0),
                                 effective_selection: Box::new(served.effective.clone()),
+                                // From this slot's own deadline, for this
+                                // answer only (the slot is live, so it is
+                                // positive). A kept answer drops it.
+                                expires_in_ms: u64::try_from(
+                                    slot.deadline.saturating_duration_since(now).as_millis(),
+                                )
+                                .ok(),
                             };
                             "offered"
                         }

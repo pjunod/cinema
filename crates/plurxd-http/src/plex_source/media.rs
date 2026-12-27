@@ -808,7 +808,13 @@ async fn control(
         }
     }
     if acknowledgement {
-        session.retain_acknowledgement_reply(&exchange, &body);
+        // The kept bytes are served again later, when the time left would no
+        // longer be true, so they go without it. A client that sees no value
+        // never lengthens the deadline it already holds.
+        response.action = response.action.without_advisory_deadline();
+        if let Ok(kept) = serde_json::to_vec(&response) {
+            session.retain_acknowledgement_reply(&exchange, &kept);
+        }
     }
     // The commit answer is retained first: the predecessor then ends as
     // superseded, and a lost answer still replays.

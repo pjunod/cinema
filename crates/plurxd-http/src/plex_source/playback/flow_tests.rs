@@ -2602,6 +2602,44 @@ mod successors {
         assert_eq!(status, StatusCode::CONFLICT);
     }
 
+    #[tokio::test]
+    async fn an_offer_says_how_long_it_is_kept_and_its_replayed_answer_does_not() {
+        let h = harness().await;
+        let (answer, predecessor) = playing(&h, "tv-deadline").await;
+        let (offer, sequence) = ask_until_settled(&h, &answer, predecessor, 2, 480).await;
+        let (action_id, _) = offered(&offer);
+        let left = |answer: &Value| answer["action"]["expires_in_ms"].as_u64();
+        let whole = super::super::successor::SUCCESSOR_DEADLINE.as_millis() as u64;
+        let first = left(&offer).expect("time left");
+        assert!(first > 0 && first <= whole, "{first}");
+
+        // A progress report restates the offer with the time left now, from
+        // the same deadline.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let report = exchange(
+            &answer,
+            sequence + 1,
+            480,
+            true,
+            Some(json!({"action_id": action_id, "state": "metadata_ready"})),
+        );
+        let (status, body) = control(&h, predecessor, &report).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let reported = json_of(&body);
+        assert_eq!(offered(&reported).0, action_id);
+        assert!(left(&reported).expect("time left") < first);
+
+        // Its kept answer is the same offer without a number that has aged.
+        let (status, body) = control(&h, predecessor, &report).await;
+        assert_eq!(status, StatusCode::OK);
+        let mut expected = reported;
+        expected["action"]
+            .as_object_mut()
+            .expect("action")
+            .remove("expires_in_ms");
+        assert_eq!(json_of(&body), expected);
+    }
+
     /// The Start answer of a registered session, as its client holds it.
     fn start_answer(h: &Harness, session: Uuid) -> Value {
         let held = h
