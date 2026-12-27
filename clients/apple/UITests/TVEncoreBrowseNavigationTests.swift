@@ -6,7 +6,7 @@ import XCTest
 @MainActor
 final class TVEncoreBrowseNavigationTests: TVNavigationTestCase {
     private func openHome(_ server: TVNavigationServer) throws -> XCUIApplication {
-        let app = openSignIn(origin: try server.start(), layout: .encore, theme: "marquee")
+        let app = openSignIn(origin: try server.start(), layout: .encore, posterSize: "m", theme: "marquee")
         signInToFixture(in: app)
         return app
     }
@@ -97,6 +97,18 @@ final class TVEncoreBrowseNavigationTests: TVNavigationTestCase {
         assertFocus(app.buttons["choice:title"], in: app, context: "Encore Sort opens on its value")
         remote.press(.menu)
         assertFocus(sort, in: app, context: "Encore Sort returns to its chip", captureOnSuccess: false)
+
+        // The search chip opens the television's keyboard and says what was typed.
+        remote.press(.left)
+        let find = app.buttons["library:search"]
+        assertFocus(find, in: app, context: "Encore Library search chip", captureOnSuccess: false)
+        remote.press(.select)
+        typeInSystemKeyboard("tide", in: app)
+        dismissKeyboard(in: app)
+        assertFocus(find, in: app, context: "Encore Library filtered", timeout: 10)
+        waitUntil("The count follows the filter", app: app, timeout: 5) {
+            app.staticTexts["library-loaded-summary"].label.hasSuffix("of 33 movies")
+        }
     }
 
     func testATitleOpensOnResumeAndItsPickerOnTheCurrentChoice() throws {
@@ -160,6 +172,104 @@ final class TVEncoreBrowseNavigationTests: TVNavigationTestCase {
         assertFocus(app.descendants(matching: .any)["info:facts:0"].firstMatch, in: app, context: "Encore Title technical details")
         remote.press(.menu)
         assertFocus(more, in: app, context: "Encore technical details return to More", captureOnSuccess: false)
+    }
+
+    func testSearchKeepsItsResultsAndClearReturnsToTheField() throws {
+        let server = try TVNavigationServer(showcase: true)
+        defer { server.stop() }
+        let app = try openHome(server)
+        defer { app.terminate() }
+        XCTAssertTrue(app.buttons["theater-play"].waitForExistence(timeout: 20), app.debugDescription)
+        remote.press(.up)
+        let search = app.viewerTab("Search")
+        for _ in 0..<5 where !search.hasFocus { remote.press(.right) }
+        assertFocus(search, in: app, context: "Encore Search tab", captureOnSuccess: false)
+        remote.press(.select)
+        let field = app.buttons["search:field"]
+        assertFocus(field, in: app, context: "Encore Search arrival", timeout: 10)
+        remote.press(.select)
+        typeInSystemKeyboard("the", in: app)
+        dismissKeyboard(in: app)
+        assertFocus(field, in: app, context: "Encore Search returns to its field", timeout: 10)
+        let results = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "search:item:"))
+        XCTAssertTrue(results.firstMatch.waitForExistence(timeout: 10), app.debugDescription)
+        let count = app.staticTexts["search:count"].label
+        XCTAssertEqual(count, "\(results.count) results")
+
+        remote.press(.down); remote.press(.right)
+        let opened = app.buttons.matching(NSPredicate(format: "hasFocus == true")).firstMatch.identifier
+        XCTAssertTrue(opened.hasPrefix("search:item:"), opened)
+        assertFocus(app.buttons[opened], in: app, context: "Encore Search results")
+        remote.press(.select)
+        waitUntil("The result opens", app: app, timeout: 10) { !field.exists }
+        remote.press(.menu)
+        assertFocus(app.buttons[opened], in: app, context: "Encore Search restores the opened result", timeout: 10)
+        XCTAssertEqual(app.staticTexts["search:count"].label, count)
+
+        remote.press(.up)
+        assertFocus(field, in: app, context: "Encore Search field from the results", captureOnSuccess: false)
+        remote.press(.right)
+        let clear = app.buttons["search:clear"]
+        assertFocus(clear, in: app, context: "Encore Search Clear", captureOnSuccess: false)
+        remote.press(.select)
+        assertFocus(field, in: app, context: "Encore Clear hands focus to the field")
+        waitUntil("Clear empties the page", app: app, timeout: 5) { !clear.exists && results.count == 0 }
+
+        // Contract 4.2: a tab's root, then the tabs, then Home.
+        remote.press(.menu)
+        assertFocus(search, in: app, context: "Encore Back reaches the tabs", captureOnSuccess: false)
+        remote.press(.menu)
+        assertFocus(app.viewerTab("Home"), in: app, context: "Encore Back from the tabs opens Home")
+        XCTAssertTrue(app.buttons["theater-play"].waitForExistence(timeout: 10), app.debugDescription)
+    }
+
+    func testSettingsPanesFollowTheirCategoriesAndApplyAtOnce() throws {
+        let server = try TVNavigationServer(showcase: true)
+        defer { server.stop() }
+        let app = try openHome(server)
+        defer { app.terminate() }
+        XCTAssertTrue(app.buttons["theater-play"].waitForExistence(timeout: 20), app.debugDescription)
+        remote.press(.up)
+        let gear = app.viewerTab("Settings")
+        for _ in 0..<6 where !gear.hasFocus { remote.press(.right) }
+        assertFocus(gear, in: app, context: "Encore Settings button", captureOnSuccess: false)
+        remote.press(.select)
+        assertFocus(app.buttons["settings-category-Playback"], in: app, context: "Encore Settings arrival", timeout: 10)
+        remote.press(.down); remote.press(.down)
+        let appearance = app.buttons["settings-category-Appearance"]
+        assertFocus(appearance, in: app, context: "Encore Appearance category", captureOnSuccess: false)
+        remote.press(.right)
+        assertFocus(app.buttons["settings-viewer-layout"], in: app, context: "Encore Settings pane starts on its first row")
+        for _ in 0..<3 { remote.press(.down) }
+        let size = app.buttons["settings-poster-size"]
+        assertFocus(size, in: app, context: "Encore Settings pane")
+        let before = size.value as? String ?? ""
+        remote.press(.select)
+        let ticked = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'choice:' AND isSelected == true")).firstMatch
+        assertFocus(ticked, in: app, context: "Encore setting opens on its value")
+        remote.press(.down); remote.press(.select)
+        assertFocus(size, in: app, context: "Encore setting returns to its row", timeout: 10, captureOnSuccess: false)
+        waitUntil("The value applies when chosen", app: app, timeout: 5) { (size.value as? String ?? "") != before }
+        remote.press(.left)
+        assertFocus(appearance, in: app, context: "Encore Left returns to the category", captureOnSuccess: false)
+        remote.press(.right)
+        assertFocus(size, in: app, context: "Encore pane remembers its row", captureOnSuccess: false)
+        remote.press(.menu)
+        assertFocus(appearance, in: app, context: "Encore Back returns to the category", captureOnSuccess: false)
+
+        // A page of its own comes back to the row that opened it.
+        let help = app.buttons["settings-category-Help"]
+        for _ in 0..<5 where !help.hasFocus { remote.press(.down) }
+        remote.press(.right); remote.press(.down)
+        let diagnostics = app.buttons["settings-diagnostics"]
+        assertFocus(diagnostics, in: app, context: "Encore Diagnostics row")
+        remote.press(.select)
+        XCTAssertTrue(app.buttons["settings-device-captions"].waitForExistence(timeout: 10), app.debugDescription)
+        assertFocus(app.descendants(matching: .any)["diagnostics:0"].firstMatch, in: app, context: "Encore Diagnostics page")
+        remote.press(.menu)
+        assertFocus(diagnostics, in: app, context: "Encore Diagnostics returns to its row", timeout: 10, captureOnSuccess: false)
+        remote.press(.menu); remote.press(.menu)
+        assertFocus(gear, in: app, context: "Encore Back from Settings reaches its button", captureOnSuccess: false)
     }
 }
 #endif
