@@ -170,8 +170,15 @@ final class AttemptScopesTests: XCTestCase {
         XCTAssertFalse(fence.isCurrent(captured, now: Self.attempt(bumping: .viewerAction, also: .seek)))
     }
 
+    /// The player holds its model weakly, so the test holds it until it ends.
+    @MainActor private var models: [AppModel] = []
+
+    /// Pass a model without services: these tests build about 180, and a
+    /// Bonjour browser per model slows every later test in the process.
     @MainActor
     private func start(_ controller: PlayerController, model: AppModel, file: Int = 1) {
+        if models.isEmpty { addTeardownBlock { @MainActor [weak self] in self?.models = [] } }
+        models.append(model)
         controller.start(model: model, itemId: file, fileId: file, startMs: 0,
                          durationMs: 600_000, title: "Title \(file)")
     }
@@ -184,7 +191,7 @@ final class AttemptScopesTests: XCTestCase {
     func testEveryMigratedFenceRefusesAContinuationAcrossAViewerPause() {
         for fence in AttemptFence.allCases {
             let controller = PlayerController()
-            start(controller, model: AppModel())
+            start(controller, model: AppModel(startServices: false))
             let captured = controller.snapshotAttempt()
             XCTAssertTrue(controller.attemptStillCurrent(captured, fence: fence))
             XCTAssertNil(controller.lastAttemptStaleDetail, "a current fence raised attempt_stale")
@@ -275,7 +282,7 @@ final class AttemptScopesTests: XCTestCase {
             // viewer action; the caller checks its seek before awaiting.
             if fence == .seekIntent || fence == .seekIntentAfterControl { continue }
             let controller = PlayerController()
-            let model = AppModel()
+            let model = AppModel(startServices: false)
             start(controller, model: model)
             let captured = controller.snapshotAttempt()
 
@@ -311,7 +318,7 @@ final class AttemptScopesTests: XCTestCase {
     @MainActor
     func testLateSeekContinuationIsRefusedAfterViewerPause() {
         let controller = PlayerController()
-        start(controller, model: AppModel())
+        start(controller, model: AppModel(startServices: false))
         controller.seek(toMs: 90_000)
         let recovery = controller.snapshotAttempt()
 
@@ -334,7 +341,7 @@ final class AttemptScopesTests: XCTestCase {
     @MainActor
     func testPreparedAlignmentSurvivesViewerPause() {
         let controller = PlayerController()
-        start(controller, model: AppModel())
+        start(controller, model: AppModel(startServices: false))
         let captured = controller.snapshotAttempt()
 
         controller.togglePlayPause()

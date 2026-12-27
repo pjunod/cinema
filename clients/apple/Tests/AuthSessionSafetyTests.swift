@@ -85,8 +85,8 @@ final class AuthSessionSafetyTests: XCTestCase {
     private let server = #"{"instance_id":"saved-instance","name":"Test Cinema"}"#
     /// When to give up on something that must happen, never how fast it should
     /// be: a wait returns the moment it does. A saved session asks five things
-    /// in turn before it asks for Home, and on the CI simulator each stubbed
-    /// request costs about 0.45 s, so 3 s failed there about one run in three.
+    /// in turn before it asks for Home, and what earlier tests leave running in
+    /// this process can slow each of them.
     private let patience: TimeInterval = 30
 
     private func withModel(findSavedServers: @escaping () async -> [DiscoveredServer] = { [] },
