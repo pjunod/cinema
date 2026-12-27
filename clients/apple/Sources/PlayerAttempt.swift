@@ -170,7 +170,6 @@ enum AttemptFence: String, CaseIterable, Sendable {
     case mediaNodeRetryVerified = "media_node_retry_verified"
     case startupSurfaceFrame = "startup_surface_frame"
     case displaySwitchObservation = "display_switch_observation"
-    case displaySwitchRetry = "display_switch_retry"
     case displaySwitchFallback = "display_switch_fallback"
     case blackFrameDecoderAcknowledgement = "black_frame_decoder_acknowledgement"
     case itemDecoderAcknowledgement = "item_decoder_acknowledgement"
@@ -263,7 +262,6 @@ enum AttemptFence: String, CaseIterable, Sendable {
         case .mediaNodeRetryVerified: return [.open]
         case .startupSurfaceFrame: return [.open, .viewerAction]
         case .displaySwitchObservation: return [.open, .viewerAction]
-        case .displaySwitchRetry: return [.open, .viewerAction]
         case .displaySwitchFallback: return [.open, .viewerAction]
         case .blackFrameDecoderAcknowledgement: return [.lifecycle, .viewerAction]
         case .itemDecoderAcknowledgement: return [.open, .viewerAction]

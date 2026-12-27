@@ -98,7 +98,6 @@ final class AttemptScopesTests: XCTestCase {
         // Startup and display retry work belongs to the captured open and viewer action.
         .startupSurfaceFrame: [.open, .viewerAction],
         .displaySwitchObservation: [.open, .viewerAction],
-        .displaySwitchRetry: [.open, .viewerAction],
         .displaySwitchFallback: [.open, .viewerAction],
         // The exact pre/post-acknowledgement continuations each keep the
         // conjunction of the handler they continue; none is widened.
@@ -236,7 +235,6 @@ final class AttemptScopesTests: XCTestCase {
             .mediaNodeRetryVerified: .open,
             .startupSurfaceFrame: .open,
             .displaySwitchObservation: .open,
-            .displaySwitchRetry: .open,
             .displaySwitchFallback: .open,
             .blackFrameDecoderAcknowledgement: .lifecycle,
             .itemDecoderAcknowledgement: .open,
